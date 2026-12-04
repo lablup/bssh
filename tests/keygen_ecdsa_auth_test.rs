@@ -22,7 +22,7 @@ use std::time::Duration;
 use bssh::keygen;
 use bssh::server::BsshServer;
 use bssh::server::config::ServerConfig;
-use bssh::ssh::tokio_client::{AuthMethod, Client, ServerCheckMethod};
+use bssh::ssh::tokio_client::{AuthMethod, Client, ServerCheckMethod, SshConnectionConfig};
 
 const HOST_KEY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -74,14 +74,24 @@ async fn start_server(authorized_keys_dir: &Path) -> u16 {
     panic!("server did not start listening on port {port}");
 }
 
-async fn connect(port: u16, key: &Path) -> Result<Client, bssh::ssh::tokio_client::Error> {
+/// Connect with `known_hosts` redirected into `known_hosts_dir`, so the run
+/// never touches the developer's real `~/.ssh/known_hosts`.
+async fn connect(
+    port: u16,
+    key: &Path,
+    known_hosts_dir: &Path,
+) -> Result<Client, bssh::ssh::tokio_client::Error> {
+    let known_hosts = known_hosts_dir.join("known_hosts").display().to_string();
+    let config = SshConnectionConfig::new()
+        .with_known_hosts_files(Some(vec![known_hosts]), Some(vec!["/dev/null".to_string()]));
     tokio::time::timeout(
         Duration::from_secs(30),
-        Client::connect(
+        Client::connect_with_ssh_config(
             ("127.0.0.1", port),
             "alice",
             AuthMethod::with_key_file(key, None),
             ServerCheckMethod::NoCheck,
+            &config,
         ),
     )
     .await
@@ -105,13 +115,14 @@ async fn generated_p384_key_authenticates_and_unlisted_key_is_rejected() {
     let public_key = std::fs::read_to_string(keys.path().join("id_ecdsa.pub")).unwrap();
     write_authorized_keys(authorized.path(), public_key.trim_end());
     let port = start_server(authorized.path()).await;
+    let known_hosts = tempfile::tempdir().unwrap();
 
-    let client = connect(port, &listed)
+    let client = connect(port, &listed, known_hosts.path())
         .await
         .expect("listed ECDSA P-384 key must authenticate");
     drop(client);
 
-    match connect(port, &unlisted).await {
+    match connect(port, &unlisted, known_hosts.path()).await {
         Err(bssh::ssh::tokio_client::Error::KeyAuthFailed) => {}
         Err(error) => panic!("unlisted key failed for the wrong reason: {error:?}"),
         Ok(_) => panic!("an ECDSA P-384 key missing from authorized_keys must be rejected"),

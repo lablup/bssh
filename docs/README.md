@@ -139,8 +139,11 @@ bssh-server -c /etc/bssh/server.yaml
 SSH key generation tool compatible with OpenSSH key formats.
 
 ```bash
-# Generate Ed25519 key (recommended)
+# Generate the default key: ECDSA P-384 at ~/.ssh/id_ecdsa
 bssh-keygen
+
+# Generate Ed25519 key (~/.ssh/id_ed25519)
+bssh-keygen -t ed25519
 
 # Generate RSA key
 bssh-keygen -t rsa -b 4096
