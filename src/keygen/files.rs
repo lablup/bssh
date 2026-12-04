@@ -119,10 +119,35 @@ pub fn write_pair(path: &Path, private: &[u8], public: &[u8], overwrite: bool) -
     if overwrite {
         check_output(path, true)?;
     }
-    publish(&private_temp, path, overwrite)?;
+    publish_pair(&private_temp, &public_temp, path, &pub_path, overwrite)
+}
+
+/// Publish both staged halves.
+///
+/// When replacing, the public half goes first: if it cannot be saved (for
+/// example a locked or concurrently replaced `.pub`), no new private key has
+/// been published. A new key is published private half first, because
+/// `hard_link` may find either destination taken by another writer.
+fn publish_pair(
+    private_temp: &Temporary,
+    public_temp: &Temporary,
+    path: &Path,
+    pub_path: &Path,
+    overwrite: bool,
+) -> Result<()> {
+    if overwrite {
+        publish(public_temp, pub_path, true)?;
+        return publish(private_temp, path, true).with_context(|| {
+            format!(
+                "Cannot save private key; public key replaced at {}",
+                pub_path.display()
+            )
+        });
+    }
+    publish(private_temp, path, false)?;
     // Do not unlink a published private path on failure: another writer
     // could have replaced that directory entry in the meantime.
-    publish(&public_temp, &pub_path, overwrite).with_context(|| {
+    publish(public_temp, pub_path, false).with_context(|| {
         format!(
             "Cannot save public key; private key retained at {}",
             path.display()
@@ -138,4 +163,25 @@ pub fn write_private(path: &Path, private: &[u8], overwrite: bool) -> Result<()>
         check_path(path, true)?;
     }
     publish(&staged, path, overwrite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.pub` that cannot be replaced after the preflight check (here a
+    /// non-empty directory) must not leave a new private key behind.
+    #[test]
+    fn replacing_pair_leaves_no_private_key_when_public_publish_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_ed25519");
+        let pub_path = public_path(&path);
+        let private_temp = stage(&path, b"private", false).unwrap();
+        let public_temp = stage(&pub_path, b"public", true).unwrap();
+        fs::create_dir(&pub_path).unwrap();
+        fs::write(pub_path.join("occupied"), "x").unwrap();
+
+        assert!(publish_pair(&private_temp, &public_temp, &path, &pub_path, true).is_err());
+        assert!(!path.exists(), "orphaned private key left behind");
+    }
 }
