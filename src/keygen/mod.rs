@@ -15,13 +15,18 @@
 //! SSH key generation module
 //!
 //! This module provides functionality for generating SSH key pairs in OpenSSH format,
-//! supporting Ed25519 (recommended) and RSA algorithms.
+//! supporting ECDSA (NIST P-256, P-384, and P-521), Ed25519, and RSA algorithms.
+//! `bssh-keygen` generates ECDSA P-384 by default, following OpenSSH.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use bssh::keygen::{generate_ed25519, generate_rsa};
+//! use bssh::keygen::{generate_ecdsa, generate_ed25519, generate_rsa};
 //! use std::path::Path;
+//!
+//! // Generate an ECDSA P-384 key
+//! let result = generate_ecdsa(Path::new("/tmp/id_ecdsa"), 384, Some("user@host")).unwrap();
+//! println!("Fingerprint: {}", result.fingerprint);
 //!
 //! // Generate an Ed25519 key
 //! let result = generate_ed25519(Path::new("/tmp/id_ed25519"), Some("user@host")).unwrap();
@@ -32,11 +37,12 @@
 //! println!("Fingerprint: {}", result.fingerprint);
 //! ```
 
+pub mod ecdsa;
 pub mod ed25519;
 pub mod rsa;
 pub mod security_key;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 
 /// Result of key generation containing the key material and metadata
@@ -48,16 +54,40 @@ pub struct GeneratedKey {
     pub public_key_openssh: String,
     /// SHA256 fingerprint of the public key
     pub fingerprint: String,
-    /// Key type (ed25519 or rsa-BITS)
+    /// Key type (ed25519, ecdsa-BITS, or rsa-BITS)
     pub key_type: String,
+}
+
+/// Generate an ECDSA key pair on a NIST curve
+///
+/// ECDSA P-384 is the default key type of `bssh-keygen`, matching OpenSSH.
+///
+/// # Arguments
+///
+/// * `output_path` - Path where the private key will be written (public key goes to path.pub)
+/// * `bits` - Curve size in bits: 256 (P-256), 384 (P-384), or 521 (P-521)
+/// * `comment` - Optional comment to include in the key (defaults to "bssh-keygen")
+///
+/// # Returns
+///
+/// Returns `GeneratedKey` containing the key material and fingerprint
+///
+/// # Errors
+///
+/// Returns an error, without writing any file, if `bits` is not 256, 384, or 521,
+/// and returns an error if key generation or writing fails.
+pub fn generate_ecdsa(
+    output_path: &Path,
+    bits: u32,
+    comment: Option<&str>,
+) -> Result<GeneratedKey> {
+    ecdsa::generate(output_path, bits, comment)
 }
 
 /// Generate an Ed25519 key pair
 ///
-/// Ed25519 keys are recommended for most use cases due to their:
-/// - Strong security with compact key size
-/// - Fast key generation and signing
-/// - Resistance to side-channel attacks
+/// Ed25519 keys offer strong security with a compact key size and fast
+/// key generation and signing.
 ///
 /// # Arguments
 ///
@@ -74,7 +104,6 @@ pub fn generate_ed25519(output_path: &Path, comment: Option<&str>) -> Result<Gen
 /// Generate an RSA key pair
 ///
 /// RSA keys are supported for compatibility with older systems.
-/// Ed25519 is recommended for new deployments.
 ///
 /// # Arguments
 ///
@@ -94,6 +123,35 @@ pub fn generate_ed25519(output_path: &Path, comment: Option<&str>) -> Result<Gen
 /// - Key generation fails
 pub fn generate_rsa(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<GeneratedKey> {
     rsa::generate(output_path, bits, comment)
+}
+
+/// Write a private key file with secure permissions (0600 on Unix)
+pub(crate) fn write_private_key(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600) // -rw------- (owner read/write only)
+            .open(path)
+            .with_context(|| format!("Failed to create private key file: {}", path.display()))?;
+
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

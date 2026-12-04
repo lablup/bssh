@@ -16,18 +16,16 @@
 //!
 //! RSA is a widely-used public key cryptographic algorithm.
 //! While still secure when used with sufficient key sizes (2048+ bits),
-//! Ed25519 is recommended for new deployments due to its:
-//! - Faster key generation and operations
-//! - Smaller key sizes
-//! - Better resistance to implementation errors
+//! elliptic curve keys (ECDSA, the `bssh-keygen` default, or Ed25519) are
+//! preferred for new deployments because of their faster operations and
+//! smaller key sizes.
 //!
 //! RSA key generation is provided for compatibility with legacy systems.
 
-use super::GeneratedKey;
+use super::{GeneratedKey, write_private_key};
 use anyhow::{Context, Result, bail};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use ssh_key::LineEnding;
-use std::io::Write;
 use std::path::Path;
 
 /// Minimum allowed RSA key size in bits
@@ -35,6 +33,29 @@ const MIN_RSA_BITS: u32 = 2048;
 
 /// Maximum allowed RSA key size in bits
 const MAX_RSA_BITS: u32 = 16384;
+
+/// Validate an RSA key size (2048-16384 bits) without generating anything.
+///
+/// # Errors
+///
+/// Returns an error if `bits` is outside the supported range.
+pub fn validate_bits(bits: u32) -> Result<()> {
+    if bits < MIN_RSA_BITS {
+        bail!(
+            "RSA key size must be at least {} bits for security. Got: {}",
+            MIN_RSA_BITS,
+            bits
+        );
+    }
+    if bits > MAX_RSA_BITS {
+        bail!(
+            "RSA key size must not exceed {} bits. Got: {}",
+            MAX_RSA_BITS,
+            bits
+        );
+    }
+    Ok(())
+}
 
 /// Generate an RSA SSH key pair
 ///
@@ -55,21 +76,7 @@ const MAX_RSA_BITS: u32 = 16384;
 /// - Key size exceeds 16384 bits
 /// - Key generation fails
 pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<GeneratedKey> {
-    // Validate key size
-    if bits < MIN_RSA_BITS {
-        bail!(
-            "RSA key size must be at least {} bits for security. Got: {}",
-            MIN_RSA_BITS,
-            bits
-        );
-    }
-    if bits > MAX_RSA_BITS {
-        bail!(
-            "RSA key size must not exceed {} bits. Got: {}",
-            MAX_RSA_BITS,
-            bits
-        );
-    }
+    validate_bits(bits)?;
 
     tracing::info!(bits = bits, "Generating RSA key pair");
 
@@ -120,34 +127,6 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
         fingerprint,
         key_type: format!("rsa-{}", bits),
     })
-}
-
-/// Write private key file with secure permissions (0600 on Unix)
-fn write_private_key(path: &Path, content: &str) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600) // -rw------- (owner read/write only)
-            .open(path)
-            .with_context(|| format!("Failed to create private key file: {}", path.display()))?;
-
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

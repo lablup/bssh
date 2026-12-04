@@ -21,11 +21,10 @@
 //! - Deterministic signatures (no random number needed for signing)
 //! - Resistance to side-channel attacks
 
-use super::GeneratedKey;
+use super::{GeneratedKey, write_private_key};
 use anyhow::{Context, Result};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use ssh_key::LineEnding;
-use std::io::Write;
 use std::path::Path;
 
 /// Generate an Ed25519 SSH key pair
@@ -81,34 +80,6 @@ pub fn generate(output_path: &Path, comment: Option<&str>) -> Result<GeneratedKe
         fingerprint,
         key_type: "ed25519".to_string(),
     })
-}
-
-/// Write private key file with secure permissions (0600 on Unix)
-fn write_private_key(path: &Path, content: &str) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600) // -rw------- (owner read/write only)
-            .open(path)
-            .with_context(|| format!("Failed to create private key file: {}", path.display()))?;
-
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-            .with_context(|| format!("Failed to write private key: {}", path.display()))?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

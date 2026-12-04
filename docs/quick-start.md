@@ -97,7 +97,7 @@ auth:
     authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
 ```
 
-Ensure the user's public key is in their `~/.ssh/authorized_keys` file.
+Ensure the user's public key is in their `~/.ssh/authorized_keys` file. If the user has no key yet, `bssh-keygen` creates one: by default an ECDSA P-384 key at `~/.ssh/id_ecdsa` (pass `-t ed25519` for an Ed25519 key). Append the `.pub` file to `authorized_keys`.
 
 #### Option B: Password Authentication
 

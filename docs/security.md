@@ -50,7 +50,7 @@ auth:
 ```
 
 **Best Practices:**
-- Use Ed25519 keys (`bssh-keygen -t ed25519`)
+- Use elliptic curve keys: `bssh-keygen` generates ECDSA P-384 by default, and `bssh-keygen -t ed25519` generates Ed25519
 - Protect private keys with passphrases
 - Restrict authorized_keys file permissions to 0600
 - Regularly rotate keys (annually or when personnel changes)
