@@ -15,16 +15,20 @@
 //! bssh-keygen binary - SSH key pair generation tool
 //!
 //! This binary provides a command-line interface for generating SSH key pairs
-//! in OpenSSH format, supporting Ed25519 (recommended) and RSA algorithms.
+//! in OpenSSH format, supporting ECDSA (NIST P-256, P-384, P-521), Ed25519,
+//! and RSA algorithms. Like OpenSSH, the default is ECDSA P-384.
 //!
 //! # Usage
 //!
 //! ```bash
-//! # Generate Ed25519 key (default, recommended)
+//! # Generate ECDSA P-384 key (default) at ~/.ssh/id_ecdsa
 //! bssh-keygen
 //!
+//! # Generate ECDSA P-256 key
+//! bssh-keygen -t ecdsa -b 256
+//!
 //! # Generate Ed25519 key with custom output path
-//! bssh-keygen -f ~/.ssh/my_key
+//! bssh-keygen -t ed25519 -f ~/.ssh/my_key
 //!
 //! # Generate RSA key with 4096 bits
 //! bssh-keygen -t rsa -b 4096
@@ -40,17 +44,20 @@ use clap::{ArgAction, Parser};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+/// Default RSA key size in bits when `-b` is not given
+const DEFAULT_RSA_BITS: u32 = 4096;
+
 /// Broadcast SSH Key Generator - Generate SSH key pairs in OpenSSH format
 #[derive(Parser, Debug)]
 #[command(name = "bssh-keygen")]
 #[command(version)]
 #[command(about = "Generate SSH key pairs in OpenSSH format", long_about = None)]
 struct Cli {
-    /// Key type: ed25519 (recommended), rsa, ed25519-sk, or ecdsa-sk
+    /// Key type: ecdsa (default), ed25519, rsa, ed25519-sk, or ecdsa-sk
     #[arg(
         short = 't',
         long = "type",
-        default_value = "ed25519",
+        default_value = "ecdsa",
         value_name = "TYPE"
     )]
     key_type: String,
@@ -59,14 +66,10 @@ struct Cli {
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// RSA key bits (only for RSA, minimum 2048)
-    #[arg(
-        short = 'b',
-        long = "bits",
-        default_value = "4096",
-        value_name = "BITS"
-    )]
-    bits: u32,
+    /// Key bits. RSA: 2048-16384, default 4096; ECDSA: 256, 384, or 521,
+    /// default 384. Ignored for ed25519.
+    #[arg(short = 'b', long = "bits", value_name = "BITS")]
+    bits: Option<u32>,
 
     /// Comment for the key
     #[arg(short = 'C', long = "comment", value_name = "COMMENT")]
@@ -117,12 +120,15 @@ fn main() -> Result<()> {
 
     // Validate key type early
     let key_type = cli.key_type.to_lowercase();
-    if !matches!(key_type.as_str(), "ed25519" | "rsa") {
+    if !matches!(key_type.as_str(), "ecdsa" | "ed25519" | "rsa") {
         anyhow::bail!(
-            "Unknown key type: '{}'. Supported types: ed25519 (recommended), rsa, ed25519-sk, ecdsa-sk",
+            "Unknown key type: '{}'. Supported types: ecdsa (default), ed25519, rsa, ed25519-sk, ecdsa-sk",
             cli.key_type
         );
     }
+
+    // Resolve and validate the key size before any prompt or file write
+    let bits = resolve_bits(&key_type, cli.bits)?;
 
     // Determine output path
     let output = match cli.output {
@@ -137,6 +143,7 @@ fn main() -> Result<()> {
             }
 
             match key_type.as_str() {
+                "ecdsa" => ssh_dir.join("id_ecdsa"),
                 "ed25519" => ssh_dir.join("id_ed25519"),
                 "rsa" => ssh_dir.join("id_rsa"),
                 _ => unreachable!(),
@@ -169,8 +176,9 @@ fn main() -> Result<()> {
 
     // Generate key
     let result = match key_type.as_str() {
+        "ecdsa" => keygen::generate_ecdsa(&output, bits, cli.comment.as_deref())?,
         "ed25519" => keygen::generate_ed25519(&output, cli.comment.as_deref())?,
-        "rsa" => keygen::generate_rsa(&output, cli.bits, cli.comment.as_deref())?,
+        "rsa" => keygen::generate_rsa(&output, bits, cli.comment.as_deref())?,
         _ => unreachable!(),
     };
 
@@ -188,6 +196,26 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolve `-b` for a software key type and validate it.
+///
+/// ECDSA defaults to 384 bits and RSA to 4096 bits. Ed25519 has a fixed size,
+/// so `-b` is ignored for it, as OpenSSH does.
+fn resolve_bits(key_type: &str, bits: Option<u32>) -> Result<u32> {
+    match key_type {
+        "ecdsa" => {
+            let bits = bits.unwrap_or(keygen::ecdsa::DEFAULT_ECDSA_BITS);
+            keygen::ecdsa::validate_bits(bits)?;
+            Ok(bits)
+        }
+        "rsa" => {
+            let bits = bits.unwrap_or(DEFAULT_RSA_BITS);
+            keygen::rsa::validate_bits(bits)?;
+            Ok(bits)
+        }
+        _ => Ok(0),
+    }
 }
 
 /// Create the .ssh directory with proper permissions (0700)

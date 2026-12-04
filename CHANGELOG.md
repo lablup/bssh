@@ -5,6 +5,16 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Behavior Changes
+
+- **`bssh-keygen` now generates ECDSA P-384 by default** (#369). Running `bssh-keygen` without `-t` writes an `ecdsa-sha2-nistp384` key to `~/.ssh/id_ecdsa` instead of an Ed25519 key to `~/.ssh/id_ed25519`, following OpenSSH's change of its default key type. Scripts that relied on the old default must pass `-t ed25519`. `bssh-server gen-host-key` keeps its Ed25519 default.
+
+### New Features
+
+- Added software ECDSA key generation to `bssh-keygen` with `-t ecdsa`. `-b` selects the NIST P-256, P-384 (default), or P-521 curve; any other size fails before a prompt or file write. `-b` now defaults per key type (ECDSA 384, RSA 4096) and is still ignored for Ed25519 (#369).
+
 ## [3.1.3] - 2026-11-23
 
 ### New Features

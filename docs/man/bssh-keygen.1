@@ -1,6 +1,6 @@
 .\" Manpage for bssh-keygen
 .\" Contact the maintainers to correct errors or typos.
-.TH BSSH-KEYGEN 1 "November 2026" "v3.1.3" "User Commands"
+.TH BSSH-KEYGEN 1 "December 2026" "v3.1.3" "User Commands"
 
 .SH NAME
 bssh-keygen \- SSH key pair generation tool
@@ -21,19 +21,23 @@ bssh-keygen \- SSH key pair generation tool
 
 .SH DESCRIPTION
 .B bssh-keygen
-generates SSH key pairs in OpenSSH format. It supports Ed25519 (recommended), RSA, and authenticator-backed ed25519-sk and ecdsa-sk algorithms.
+generates SSH key pairs in OpenSSH format. It supports ECDSA (NIST P-256, P-384, and P-521), Ed25519, RSA, and authenticator-backed ed25519-sk and ecdsa-sk algorithms.
 Generated keys are compatible with OpenSSH and can be used for SSH authentication.
 
-By default, bssh-keygen generates an Ed25519 key pair and saves it to
-\fI~/.ssh/id_ed25519\fR (private key) and \fI~/.ssh/id_ed25519.pub\fR (public key).
+By default, bssh-keygen generates an ECDSA P-384 key pair, as OpenSSH
+ssh-keygen does, and saves it to \fI~/.ssh/id_ecdsa\fR (private key) and
+\fI~/.ssh/id_ecdsa.pub\fR (public key). Use \fB-t ed25519\fR for the previous
+default.
 
 .SH OPTIONS
 .TP
 .BR \-t ", " \-\-type " " \fITYPE\fR
 Specifies the type of key to generate. Supported types:
 .RS
+.IP \fBecdsa\fR 10
+(default) ECDSA key on a NIST curve. Use \fB-b\fR to select P-256, P-384 (default), or P-521.
 .IP \fBed25519\fR 10
-(default, recommended) Ed25519 elliptic curve key. Provides strong security with compact key size
+Ed25519 elliptic curve key. Provides strong security with compact key size
 and fast operations.
 .IP \fBed25519-sk\fR 10
 Ed25519 FIDO security key. Requires a compatible attached authenticator.
@@ -46,20 +50,19 @@ RSA key. Use \fB-b\fR to specify key size. Supported for compatibility with lega
 .TP
 .BR \-f ", " \-\-file " " \fIFILE\fR
 Output file path for the private key. The public key is saved to \fIFILE.pub\fR.
-Default: \fI~/.ssh/id_<type>\fR (e.g., ~/.ssh/id_ed25519 for Ed25519 keys)
+Default: \fI~/.ssh/id_<type>\fR (e.g., ~/.ssh/id_ecdsa for ECDSA keys, ~/.ssh/id_ed25519 for Ed25519 keys)
 
 .TP
 .BR \-b ", " \-\-bits " " \fIBITS\fR
-Number of bits for RSA key. Only applicable when \fB-t rsa\fR is specified.
+Key size in bits. The accepted values and default depend on the key type.
+An invalid size fails before any prompt or file is written.
 .RS
-.IP "Minimum:" 10
-2048 bits
-.IP "Maximum:" 10
-16384 bits
-.IP "Default:" 10
-4096 bits
-.IP "Recommended:" 10
-4096 bits for new deployments
+.IP "ecdsa:" 10
+256, 384, or 521 (the NIST P-256, P-384, and P-521 curves). Default: 384.
+.IP "rsa:" 10
+2048 to 16384. Default: 4096.
+.IP "ed25519:" 10
+Fixed size; \fB-b\fR is ignored.
 .RE
 
 .TP
@@ -131,7 +134,13 @@ Display help message and exit.
 Display version information and exit.
 
 .SH KEY TYPES
-.SS Ed25519 (Recommended)
+.SS ECDSA (Default)
+ECDSA keys use the NIST P-256, P-384, or P-521 curve and are written as
+ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, or ecdsa-sha2-nistp521 keys.
+P-384 is the default, matching OpenSSH ssh-keygen, whose default key type
+changed from Ed25519 to ECDSA P-384.
+
+.SS Ed25519
 Ed25519 is a modern elliptic curve signature algorithm that provides:
 .IP \(bu 2
 128-bit security level (equivalent to RSA-3072)
@@ -144,11 +153,11 @@ Deterministic signatures
 .IP \(bu 2
 Resistance to side-channel attacks
 .PP
-Ed25519 is recommended for all new key generation.
+Select it with \fB-t ed25519\fR.
 
 .SS RSA
 RSA is a widely-used public key algorithm. While still secure with sufficient key sizes
-(2048+ bits), Ed25519 is preferred due to:
+(2048+ bits), elliptic curve keys (ECDSA or Ed25519) are preferred due to:
 .IP \(bu 2
 Faster key generation and operations
 .IP \(bu 2
@@ -201,24 +210,30 @@ SHA256 fingerprint of the key
 The public key content
 
 .SH EXAMPLES
-.SS Generate Ed25519 Key (Recommended)
+.SS Generate ECDSA P-384 Key (Default)
 .nf
 $ bssh-keygen
-Your identification has been saved in /home/user/.ssh/id_ed25519
-Your public key has been saved in /home/user/.ssh/id_ed25519.pub
+Your identification has been saved in /home/user/.ssh/id_ecdsa
+Your public key has been saved in /home/user/.ssh/id_ecdsa.pub
 The key fingerprint is:
 SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 Public key:
-ssh-ed25519 AAAA... bssh-keygen
+ecdsa-sha2-nistp384 AAAA... bssh-keygen
+.fi
+
+.SS Generate ECDSA P-256 or P-521 Key
+.nf
+$ bssh-keygen -t ecdsa -b 256
+$ bssh-keygen -t ecdsa -b 521
 .fi
 
 .SS Generate Ed25519 Key with Custom Path
 .nf
-$ bssh-keygen -f ~/.ssh/my_server_key
+$ bssh-keygen -t ed25519 -f ~/.ssh/my_server_key
 .fi
 
-.SS Generate Ed25519 Key with Custom Comment
+.SS Generate Key with Custom Comment
 .nf
 $ bssh-keygen -C "john@workstation"
 .fi
@@ -252,6 +267,14 @@ cat ./deploy_key.pub
 
 .SH FILES
 .TP
+.I ~/.ssh/id_ecdsa
+Default ECDSA private key, and the default output of bssh-keygen.
+
+.TP
+.I ~/.ssh/id_ecdsa.pub
+Default ECDSA public key.
+
+.TP
 .I ~/.ssh/id_ed25519
 Default Ed25519 private key.
 
@@ -278,8 +301,8 @@ Never share or expose private key files.
 .IP \(bu 2
 The ~/.ssh directory is created with permissions 0700 (owner only) if it doesn't exist.
 .IP \(bu 2
-Ed25519 is recommended over RSA for new keys due to its stronger security properties
-and resistance to various attack classes.
+Elliptic curve keys (ECDSA, the default, or Ed25519) are preferred over RSA for
+new keys.
 .IP \(bu 2
 For RSA keys, use at least 2048 bits. 4096 bits is recommended.
 .IP \(bu 2

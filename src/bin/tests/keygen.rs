@@ -19,8 +19,8 @@ fn test_cli_parsing() {
 #[test]
 fn test_cli_defaults() {
     let cli = Cli::try_parse_from(["bssh-keygen"]).unwrap();
-    assert_eq!(cli.key_type, "ed25519");
-    assert_eq!(cli.bits, 4096);
+    assert_eq!(cli.key_type, "ecdsa");
+    assert_eq!(cli.bits, None);
     assert!(cli.output.is_none());
     assert!(cli.comment.is_none());
     assert!(!cli.yes);
@@ -37,7 +37,7 @@ fn test_cli_ed25519() {
 fn test_cli_rsa() {
     let cli = Cli::try_parse_from(["bssh-keygen", "-t", "rsa", "-b", "2048"]).unwrap();
     assert_eq!(cli.key_type, "rsa");
-    assert_eq!(cli.bits, 2048);
+    assert_eq!(cli.bits, Some(2048));
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn test_cli_full_options() {
     .unwrap();
 
     assert_eq!(cli.key_type, "rsa");
-    assert_eq!(cli.bits, 4096);
+    assert_eq!(cli.bits, Some(4096));
     assert_eq!(cli.output, Some(PathBuf::from("/tmp/test_key")));
     assert_eq!(cli.comment, Some("test@example.com".to_string()));
     assert!(cli.yes);
@@ -173,13 +173,13 @@ fn cli_help_and_security_key_options() {
 #[test]
 fn cli_software_key_defaults() {
     let cli = Cli::try_parse_from(["bssh-keygen"]).unwrap();
-    assert_eq!(cli.key_type, "ed25519");
-    assert_eq!(cli.bits, 4096);
+    assert_eq!(cli.key_type, "ecdsa");
+    assert_eq!(cli.bits, None);
     assert!(cli.output.is_none());
     assert!(!cli.download_resident);
     let cli = Cli::try_parse_from(["bssh-keygen", "-t", "rsa", "-b", "2048", "-y", "-q", "-vvv"])
         .unwrap();
-    assert_eq!(cli.bits, 2048);
+    assert_eq!(cli.bits, Some(2048));
     assert!(cli.yes && cli.quiet);
     assert_eq!(cli.verbose, 3);
 }
@@ -211,4 +211,26 @@ fn new_key_confirmation_does_not_authorize_later_overwrite() {
         confirm_security_key_output(&path, true).unwrap(),
         Some(true)
     );
+}
+
+#[test]
+fn resolve_bits_applies_per_type_defaults_and_limits() {
+    assert_eq!(resolve_bits("ecdsa", None).unwrap(), 384);
+    for bits in [256, 384, 521] {
+        assert_eq!(resolve_bits("ecdsa", Some(bits)).unwrap(), bits);
+    }
+    for bits in [0, 224, 2048, 4096] {
+        let error = resolve_bits("ecdsa", Some(bits)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("ECDSA key size must be 256, 384, or 521 bits. Got: {bits}")
+        );
+    }
+    assert_eq!(resolve_bits("rsa", None).unwrap(), 4096);
+    assert_eq!(resolve_bits("rsa", Some(2048)).unwrap(), 2048);
+    assert!(resolve_bits("rsa", Some(1024)).is_err());
+    assert!(resolve_bits("rsa", Some(384)).is_err());
+    // Ed25519 has a fixed size, so -b is ignored.
+    assert!(resolve_bits("ed25519", Some(384)).is_ok());
+    assert!(resolve_bits("ed25519", Some(1)).is_ok());
 }
