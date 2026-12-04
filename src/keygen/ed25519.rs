@@ -21,7 +21,7 @@
 //! - Deterministic signatures (no random number needed for signing)
 //! - Resistance to side-channel attacks
 
-use super::{GeneratedKey, write_private_key};
+use super::{GeneratedKey, write_key_pair};
 use anyhow::{Context, Result};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use ssh_key::LineEnding;
@@ -60,13 +60,8 @@ pub fn generate(output_path: &Path, comment: Option<&str>) -> Result<GeneratedKe
         .context("Failed to encode public key to OpenSSH format")?;
     let public_key_openssh = format!("{} {}", public_key_base64, comment_str);
 
-    // Write private key with secure permissions
-    write_private_key(output_path, &private_key_pem)?;
-
-    // Write public key
-    let pub_path = format!("{}.pub", output_path.display());
-    std::fs::write(&pub_path, format!("{}\n", public_key_openssh))
-        .with_context(|| format!("Failed to write public key to {}", pub_path))?;
+    // Stage both halves, then publish them (private key mode 0600)
+    write_key_pair(output_path, &private_key_pem, &public_key_openssh)?;
 
     tracing::info!(
         path = %output_path.display(),

@@ -22,10 +22,11 @@
 //!
 //! RSA key generation is provided for compatibility with legacy systems.
 
-use super::{GeneratedKey, write_private_key};
+use super::{GeneratedKey, write_key_pair};
 use anyhow::{Context, Result, bail};
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::keys::{HashAlg, PrivateKey};
 use ssh_key::LineEnding;
+use ssh_key::private::RsaKeypair;
 use std::path::Path;
 
 /// Minimum allowed RSA key size in bits
@@ -57,6 +58,17 @@ pub fn validate_bits(bits: u32) -> Result<()> {
     Ok(())
 }
 
+/// Generate an RSA private key with a modulus of exactly `bits` bits.
+///
+/// `PrivateKey::random` with `Algorithm::Rsa` always uses ssh-key's default
+/// size (4096), so the keypair is built from `RsaKeypair::random` instead.
+pub fn random_key(bits: u32) -> Result<PrivateKey> {
+    validate_bits(bits)?;
+    let keypair = RsaKeypair::random(&mut rand::rng(), bits as usize)
+        .context("Failed to generate RSA key")?;
+    Ok(PrivateKey::from(keypair))
+}
+
 /// Generate an RSA SSH key pair
 ///
 /// # Arguments
@@ -80,15 +92,7 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
 
     tracing::info!(bits = bits, "Generating RSA key pair");
 
-    // Generate key pair using cryptographically secure RNG
-    // Use SHA-256 for the RSA signature hash algorithm
-    let keypair = PrivateKey::random(
-        &mut rand::rng(),
-        Algorithm::Rsa {
-            hash: Some(HashAlg::Sha256),
-        },
-    )
-    .context("Failed to generate RSA key")?;
+    let keypair = random_key(bits)?;
 
     // Get public key and fingerprint
     let public_key = keypair.public_key();
@@ -106,13 +110,8 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
         .context("Failed to encode public key to OpenSSH format")?;
     let public_key_openssh = format!("{} {}", public_key_base64, comment_str);
 
-    // Write private key with secure permissions
-    write_private_key(output_path, &private_key_pem)?;
-
-    // Write public key
-    let pub_path = format!("{}.pub", output_path.display());
-    std::fs::write(&pub_path, format!("{}\n", public_key_openssh))
-        .with_context(|| format!("Failed to write public key to {}", pub_path))?;
+    // Stage both halves, then publish them (private key mode 0600)
+    write_key_pair(output_path, &private_key_pem, &public_key_openssh)?;
 
     tracing::info!(
         path = %output_path.display(),

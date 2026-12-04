@@ -203,14 +203,8 @@ fn ssh_directory_permissions() {
 fn new_key_confirmation_does_not_authorize_later_overwrite() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("key");
-    assert_eq!(
-        confirm_security_key_output(&path, false).unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        confirm_security_key_output(&path, true).unwrap(),
-        Some(true)
-    );
+    assert_eq!(confirm_output(&path, false).unwrap(), Some(false));
+    assert_eq!(confirm_output(&path, true).unwrap(), Some(true));
 }
 
 #[test]

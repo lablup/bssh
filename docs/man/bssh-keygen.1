@@ -115,7 +115,9 @@ confirmation unless \fB-y\fR is specified. Cannot be combined with \fB-f\fR.
 
 .TP
 .BR \-y ", " \-\-yes
-Overwrite existing key files without prompting for confirmation.
+Overwrite existing key files without prompting for confirmation. A symlink or
+other non-regular file at the private or public key path is always refused,
+even with \fB-y\fR.
 
 .TP
 .BR \-q ", " \-\-quiet
@@ -299,7 +301,12 @@ Default directory for SSH keys. Created with permissions 0700 if it doesn't exis
 Private key files are created with permissions 0600 (owner read/write only).
 Never share or expose private key files.
 .IP \(bu 2
-The ~/.ssh directory is created with permissions 0700 (owner only) if it doesn't exist.
+Both key files are written to new temporary files and renamed into place, so
+replacing an existing key never keeps its old permissions and never writes
+through a link.
+.IP \(bu 2
+The ~/.ssh directory, and any missing parent directory of \fB-f\fR, is
+created with permissions 0700 (owner only) if it doesn't exist.
 .IP \(bu 2
 Elliptic curve keys (ECDSA, the default, or Ed25519) are preferred over RSA for
 new keys.

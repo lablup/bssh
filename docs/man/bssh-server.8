@@ -108,7 +108,10 @@ Default: ed25519
 
 .TP
 .BR \-o ", " \-\-output " " \fIFILE\fR
-Output file path for the generated key. Required.
+Output file path for the generated key. Required. The key is written to a
+new file with permissions 0600 and renamed over the output, so an existing
+file is replaced without keeping its permissions. A symlink or other
+non-regular file at the output path is refused.
 
 .TP
 .BR \-\-bits " " \fIBITS\fR

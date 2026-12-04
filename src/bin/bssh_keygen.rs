@@ -151,27 +151,15 @@ fn main() -> Result<()> {
         }
     };
 
-    // Ensure parent directory exists
-    if let Some(parent) = output.parent()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-    }
+    ensure_parent_dir(&output)?;
 
-    // Check if file exists and prompt for overwrite
-    if output.exists() && !cli.yes {
-        print!("{} already exists. Overwrite? (y/n) ", output.display());
-        io::stdout().flush()?;
-
-        let mut response = String::new();
-        io::stdin().read_line(&mut response)?;
-        if !response.trim().eq_ignore_ascii_case("y") {
-            if !cli.quiet {
-                println!("Aborted.");
-            }
-            return Ok(());
+    // Refuse symlinks and non-regular files at either half (even with -y),
+    // and confirm before replacing an existing key pair.
+    if confirm_output(&output, cli.yes)?.is_none() {
+        if !cli.quiet {
+            println!("Aborted.");
         }
+        return Ok(());
     }
 
     // Generate key
@@ -240,19 +228,33 @@ fn create_ssh_directory(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn confirm_security_key_output(path: &std::path::Path, yes: bool) -> Result<Option<bool>> {
-    use keygen::security_key::{check_output, public_path};
+/// Create a missing parent directory of `output` owner-only (0700 on Unix).
+fn ensure_parent_dir(output: &std::path::Path) -> Result<()> {
+    match output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        Some(parent) if !parent.exists() => keygen::files::create_private_dir(parent),
+        _ => Ok(()),
+    }
+}
+
+/// Check both key files and ask before replacing existing ones.
+///
+/// Returns `None` when the user declines, otherwise whether existing files
+/// may be replaced.
+fn confirm_output(path: &std::path::Path, yes: bool) -> Result<Option<bool>> {
+    use keygen::files::{check_output, public_path};
     // Inspect both files, including dangling links, before any prompt.
     check_output(path, true)?;
     if yes {
         return Ok(Some(true));
     }
-    if !path.exists() && !public_path(path).exists() {
+    let public = public_path(path);
+    if !path.exists() && !public.exists() {
         return Ok(Some(false));
     }
     print!(
-        "{} or its public key already exists. Overwrite? (y/n) ",
-        path.display()
+        "{} or {} already exists. Overwrite? (y/n) ",
+        path.display(),
+        public.display()
     );
     io::stdout().flush()?;
     let mut response = String::new();
@@ -289,7 +291,7 @@ fn run_security_key(cli: &Cli) -> Result<()> {
         let names = sk::resident_filenames(&keys);
         for (key, name) in keys.into_iter().zip(names) {
             let path = directory.join(name);
-            let Some(overwrite) = confirm_security_key_output(&path, cli.yes)? else {
+            let Some(overwrite) = confirm_output(&path, cli.yes)? else {
                 break;
             };
             let saved = sk::save_resident_at(key, &path, overwrite)?;
@@ -320,10 +322,8 @@ fn run_security_key(cli: &Cli) -> Result<()> {
             directory.join(basename)
         }
     };
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let Some(overwrite) = confirm_security_key_output(&output, cli.yes)? else {
+    ensure_parent_dir(&output)?;
+    let Some(overwrite) = confirm_output(&output, cli.yes)? else {
         return Ok(());
     };
     let challenge = options.challenge_bytes()?;

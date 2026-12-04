@@ -18,7 +18,7 @@
 //! (`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`).
 //! P-384 is the default key type of `bssh-keygen`, matching OpenSSH.
 
-use super::{GeneratedKey, write_private_key};
+use super::{GeneratedKey, write_key_pair};
 use anyhow::{Context, Result, bail};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use ssh_key::{EcdsaCurve, LineEnding};
@@ -82,11 +82,7 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
         .context("Failed to encode public key to OpenSSH format")?;
     let public_key_openssh = format!("{public_key_base64} {comment_str}");
 
-    write_private_key(output_path, &private_key_pem)?;
-
-    let pub_path = format!("{}.pub", output_path.display());
-    std::fs::write(&pub_path, format!("{public_key_openssh}\n"))
-        .with_context(|| format!("Failed to write public key to {pub_path}"))?;
+    write_key_pair(output_path, &private_key_pem, &public_key_openssh)?;
 
     tracing::info!(
         path = %output_path.display(),
