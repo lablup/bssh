@@ -9,8 +9,8 @@ use bssh::ssh::tokio_client::sftp_client::SftpClient;
 use russh_sftp::client::{Config as ClientConfig, RawSftpSession};
 use russh_sftp::extensions::{self, LimitsExtension};
 use russh_sftp::protocol::{
-    Attrs, Data, ExtendedReply, FileAttributes, Handle, OpenFlags, Packet, Status, StatusCode,
-    Version,
+    Attrs, Data, ExtendedReply, FileAttributes, Handle, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -197,12 +197,12 @@ impl russh_sftp::server::Handler for HugeAdvertisedLimitsHandler {
     ) -> Result<Handle, Self::Error> {
         Ok(Handle {
             id,
-            handle: "huge".to_owned(),
+            handle: "huge".into(),
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        if handle != "huge" {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        if handle.as_bytes() != b"huge" {
             return Err(SftpError::invalid_handle());
         }
 
@@ -218,11 +218,11 @@ impl russh_sftp::server::Handler for HugeAdvertisedLimitsHandler {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        if handle != "huge" {
+        if handle.as_bytes() != b"huge" {
             return Err(SftpError::invalid_handle());
         }
         self.observed
@@ -245,11 +245,11 @@ impl russh_sftp::server::Handler for HugeAdvertisedLimitsHandler {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         _offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        if handle != "huge" {
+        if handle.as_bytes() != b"huge" {
             return Err(SftpError::invalid_handle());
         }
         self.observed
@@ -265,7 +265,7 @@ impl russh_sftp::server::Handler for HugeAdvertisedLimitsHandler {
         })
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -465,13 +465,13 @@ impl russh_sftp::server::Handler for ShortReadHandler {
     ) -> Result<Handle, Self::Error> {
         Ok(Handle {
             id,
-            handle: "short".to_owned(),
+            handle: "short".into(),
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let len = self.data.len() as u64;
-        if handle != "short" {
+        if handle.as_bytes() != b"short" {
             return Err(SftpError::invalid_handle());
         }
         Ok(Attrs {
@@ -486,11 +486,11 @@ impl russh_sftp::server::Handler for ShortReadHandler {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        if handle != "short" {
+        if handle.as_bytes() != b"short" {
             Err(SftpError::invalid_handle())
         } else if offset >= self.data.len() as u64 {
             Err(SftpError::eof())
@@ -508,7 +508,7 @@ impl russh_sftp::server::Handler for ShortReadHandler {
         }
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -572,12 +572,12 @@ impl russh_sftp::server::Handler for EmptyDataBeforeEofHandler {
     ) -> Result<Handle, Self::Error> {
         Ok(Handle {
             id,
-            handle: "empty".to_owned(),
+            handle: "empty".into(),
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        if handle != "empty" {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        if handle.as_bytes() != b"empty" {
             return Err(SftpError::invalid_handle());
         }
         Ok(Attrs {
@@ -592,11 +592,11 @@ impl russh_sftp::server::Handler for EmptyDataBeforeEofHandler {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         _len: u32,
     ) -> Result<Data, Self::Error> {
-        if handle != "empty" {
+        if handle.as_bytes() != b"empty" {
             return Err(SftpError::invalid_handle());
         }
         if offset == 0 {
@@ -608,7 +608,7 @@ impl russh_sftp::server::Handler for EmptyDataBeforeEofHandler {
         Err(SftpError::eof())
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(Status {
             id,
             status_code: StatusCode::Ok,

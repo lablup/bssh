@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use bssh::server::sftp_loop;
 use bssh::ssh::tokio_client::sftp_client::SftpClient;
-use russh_sftp::protocol::{Handle, OpenFlags, Packet, Status, StatusCode, Version};
+use russh_sftp::protocol::{Handle, OpenFlags, Packet, SftpHandle, Status, StatusCode, Version};
 
 #[derive(Clone)]
 struct RecordingHandler {
@@ -55,14 +55,14 @@ impl russh_sftp::server::Handler for RecordingHandler {
         self.ops.lock().unwrap().push("open".to_owned());
         Ok(Handle {
             id,
-            handle: filename,
+            handle: filename.into(),
         })
     }
 
     async fn write(
         &mut self,
         id: u32,
-        _handle: String,
+        _handle: SftpHandle,
         _offset: u64,
         _data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -80,7 +80,7 @@ impl russh_sftp::server::Handler for RecordingHandler {
         Ok(Packet::Status(ok(id)))
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         self.ops.lock().unwrap().push("close".to_owned());
         Ok(ok(id))
     }
