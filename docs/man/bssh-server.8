@@ -108,7 +108,16 @@ Default: ed25519
 
 .TP
 .BR \-o ", " \-\-output " " \fIFILE\fR
-Output file path for the generated key. Required.
+Output file path for the generated key. Required. The key is written to a
+new file with permissions 0600 and renamed over the output, so an existing
+file is replaced without keeping its permissions. A symlink or other
+non-regular file at the output path is refused. On Linux the temporary file is
+created unnamed (\fBO_TMPFILE\fR) where the filesystem supports it, and is
+briefly named \fI.bssh-keygen-<hex>\fR in the output directory before the
+rename that replaces the output; elsewhere it is named from the start. The
+named file is removed if the command receives SIGINT, SIGTERM, SIGHUP, or
+SIGQUIT. SIGKILL, a crash, or a power loss can leave that file (mode 0600,
+holding the private key) behind.
 
 .TP
 .BR \-\-bits " " \fIBITS\fR

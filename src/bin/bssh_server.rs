@@ -137,7 +137,12 @@ async fn main() -> Result<()> {
             key_type,
             output,
             bits,
-        }) => gen_host_key(&key_type, &output, bits),
+        }) => {
+            // Only this subcommand stages key files; the server installs its
+            // own shutdown handling in run_server.
+            bssh::keygen::files::install_interrupt_cleanup()?;
+            gen_host_key(&key_type, &output, bits)
+        }
         Some(Commands::Version) => show_version(),
     }
 }
@@ -357,7 +362,7 @@ fn check_config(cli: &Cli) -> Result<()> {
 }
 
 /// Generate SSH host keys
-fn gen_host_key(key_type: &str, output: &PathBuf, _bits: u32) -> Result<()> {
+fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32) -> Result<()> {
     use russh::keys::PrivateKey;
     use ssh_key::LineEnding;
 
@@ -368,49 +373,19 @@ fn gen_host_key(key_type: &str, output: &PathBuf, _bits: u32) -> Result<()> {
                 .context("Failed to generate Ed25519 key")?
         }
         "rsa" => {
-            if _bits < 2048 {
-                anyhow::bail!("RSA key size must be at least 2048 bits");
-            }
-            tracing::info!(bits = _bits, "Generating RSA host key");
-            PrivateKey::random(
-                &mut rand::rng(),
-                russh::keys::Algorithm::Rsa {
-                    hash: Some(russh::keys::HashAlg::Sha256),
-                },
-            )
-            .context("Failed to generate RSA key")?
+            tracing::info!(bits, "Generating RSA host key");
+            bssh::keygen::rsa::random_key(bits)?
         }
         _ => {
             anyhow::bail!("Unknown key type: {}. Use 'ed25519' or 'rsa'", key_type);
         }
     };
 
-    // Write the key atomically with correct permissions from the start (prevents race condition)
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let key_data = key.to_openssh(LineEnding::LF)?;
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600) // Set permissions atomically
-            .open(output)
-            .context("Failed to create host key file")?;
-
-        file.write_all(key_data.as_bytes())
-            .context("Failed to write host key")?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        // On non-Unix systems, fall back to default method
-        key.write_openssh_file(output, LineEnding::LF)
-            .context("Failed to write host key")?;
-    }
+    // Stage in a new 0600 file and rename it over the output, so an existing
+    // file's permissions never carry over and a symlink is never followed.
+    let key_data = key.to_openssh(LineEnding::LF)?;
+    bssh::keygen::files::write_private(output, key_data.as_bytes(), true)
+        .context("Failed to write host key")?;
 
     println!("✓ Host key generated: {}", output.display());
     println!("\nAdd this to your configuration file or use -k/--host-key argument:");

@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added software ECDSA key generation to `bssh-keygen` with `-t ecdsa`. `-b` selects the NIST P-256, P-384 (default), or P-521 curve; any other size fails before a prompt or file write. `-b` now defaults per key type (ECDSA 384, RSA 4096) and is still ignored for Ed25519 (#369).
 
+### Security
+
+- `bssh-keygen` and `bssh-server gen-host-key` no longer write a new private key into an existing file's inode. Keys are staged in a new 0600 file and renamed into place, so overwriting a world-readable key file (with `-y` or after confirming) no longer leaves the new private key world-readable (#371).
+- `bssh-keygen` refuses a symlink or other non-regular file at the private or public key path, even with `-y`, instead of writing through a dangling link. The overwrite prompt names both files, both halves are staged before either is published so a failed public key write no longer leaves an orphaned private key (when replacing an existing pair the public half is published first, so a failure cannot leave a new private key beside an old public key), and missing parent directories of `-f` are created 0700 (#371).
+- An interrupted `bssh-keygen` or `bssh-server gen-host-key` no longer leaves the staged private key behind. Staged files are tracked and removed on SIGINT, SIGTERM, SIGHUP, and SIGQUIT before the process exits with the signal's status. On Linux they are created with `O_TMPFILE` where supported: a new key stays unnamed until published, and when replacing an existing key the inode is briefly named `.bssh-keygen-<hex>` before the rename (covered by the signal cleanup, not by SIGKILL). A named staged file can also be left by SIGKILL on other platforms, and by Ctrl+C on Windows. The destination directory is synced after a key is published on Unix (#371).
+- `bssh-keygen` no longer replaces a file that appears at the key path after it found none there: existing files are replaced only with `-y` or a confirmed prompt, and otherwise the new key is published without replacing anything. The overwrite-aware `keygen::generate_with_overwrite` is added for this; the existing `generate_*` functions still replace existing regular files (#371).
+- Publishing without replacing no longer requires hard links, so new keys and security-key enrollments work on filesystems such as FAT and exFAT. It uses `renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on macOS, and `MoveFileExW` without replace on Windows, then a hard link, and only where neither is supported a final existence check plus rename, which has a short documented race (#371).
+
+### Bug Fixes
+
+- `-b`/`--bits` for RSA now takes effect in `bssh-keygen` and `--bits` in `bssh-server gen-host-key`. Both previously always wrote a 4096-bit key; `bssh-keygen -t rsa -b 2048` reported `rsa-2048` for a 4096-bit key. `gen-host-key` now accepts 2048 to 16384 bits, as `bssh-keygen` does. The default stays 4096 (#371).
+
 ## [3.1.3] - 2026-11-23
 
 ### New Features

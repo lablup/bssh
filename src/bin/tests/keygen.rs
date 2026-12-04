@@ -203,14 +203,24 @@ fn ssh_directory_permissions() {
 fn new_key_confirmation_does_not_authorize_later_overwrite() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("key");
-    assert_eq!(
-        confirm_security_key_output(&path, false).unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        confirm_security_key_output(&path, true).unwrap(),
-        Some(true)
-    );
+    assert_eq!(confirm_output(&path, false).unwrap(), Some(false));
+    assert_eq!(confirm_output(&path, true).unwrap(), Some(true));
+}
+
+/// A key file created after the preflight check found nothing must not be
+/// replaced by the new key, while -y still replaces existing files.
+#[test]
+fn new_key_refuses_file_created_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("id_ed25519");
+    let overwrite = confirm_output(&path, false).unwrap().unwrap();
+    std::fs::write(&path, "planted").unwrap();
+    assert!(keygen::generate_with_overwrite("ed25519", &path, 0, None, overwrite).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "planted");
+
+    let overwrite = confirm_output(&path, true).unwrap().unwrap();
+    keygen::generate_with_overwrite("ed25519", &path, 0, None, overwrite).unwrap();
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), "planted");
 }
 
 #[test]

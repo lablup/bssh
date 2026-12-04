@@ -15,9 +15,8 @@ use crate::ssh::security_key::{
     SecurityKeyProvider, SkAlgorithm, SkEnrollRequest, SkEnrollResponse, SkResidentKey,
 };
 
-#[path = "sk_files.rs"]
-mod files;
-pub use files::{check_output, public_path};
+use super::files;
+pub use super::files::{check_output, public_path};
 
 /// Parsed OpenSSH `-O` security-key options.
 #[derive(Debug, Clone)]
