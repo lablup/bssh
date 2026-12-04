@@ -164,6 +164,15 @@ fn sigterm_between_stage_and_publish_removes_staged_key() {
     }
 
     let dir = tempfile::tempdir().unwrap();
+    /// Kills and reaps the child on drop, so no failure path leaves it running.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -174,7 +183,9 @@ fn sigterm_between_stage_and_publish_removes_staged_key() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+        .map(KillOnDrop)
         .unwrap();
+    let child = &mut child.0;
     let deadline = Instant::now() + Duration::from_secs(20);
     while !dir.path().join("ready").exists() {
         if child.try_wait().unwrap().is_some() || Instant::now() > deadline {

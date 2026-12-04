@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-/// Remove staged key files on SIGINT, SIGTERM, and SIGHUP, then terminate.
+/// Remove staged key files on SIGINT, SIGTERM, SIGHUP, and SIGQUIT, then terminate.
 ///
 /// A background thread waits for the signals. On delivery it removes every
 /// registered `.bssh-keygen-<hex>` file and terminates the process with the
@@ -17,6 +17,7 @@ use anyhow::Result;
 /// Call it once at startup of a program that writes key files. Later calls
 /// do nothing. On non-Unix platforms it does nothing; there, and on every
 /// platform for `SIGKILL`, a named staged file can be left behind.
+/// A new key staged unnamed on Linux has no file to remove.
 ///
 /// # Errors
 ///
@@ -41,11 +42,11 @@ pub fn install_interrupt_cleanup() -> Result<()> {
 mod unix {
     use super::super::staged::{registry, remove_all};
     use anyhow::{Context, Result};
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use signal_hook::iterator::Signals;
 
     pub(super) fn install() -> Result<()> {
-        let watched: Vec<i32> = [SIGINT, SIGTERM, SIGHUP]
+        let watched: Vec<i32> = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
             .into_iter()
             .filter(|&signal| !is_ignored(signal))
             .collect();

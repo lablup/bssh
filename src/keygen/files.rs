@@ -10,12 +10,15 @@
 //! an old file's permissions never carry over to a new key.
 //!
 //! On Linux a staged file is created with `O_TMPFILE` where the filesystem
-//! supports it, so it has no name until it is linked to its destination and
-//! nothing is left behind even after `SIGKILL`. Elsewhere it is a named
-//! `.bssh-keygen-<hex>` file that is tracked in a process-wide registry;
-//! [`install_interrupt_cleanup`] removes registered files on SIGINT, SIGTERM,
-//! and SIGHUP. A named staged file can still be left behind by `SIGKILL` or
-//! a power loss, and on Windows by Ctrl+C.
+//! supports it. For a new key it stays unnamed until it is linked to its
+//! destination, so even `SIGKILL` leaves nothing behind. When replacing an
+//! existing key (and in the copy fallback) the inode is first linked to a
+//! registered `.bssh-keygen-<hex>` name and then renamed. Elsewhere the file
+//! is named from the start. Registered names are tracked in a process-wide
+//! registry; [`install_interrupt_cleanup`] removes them on SIGINT, SIGTERM,
+//! SIGHUP, and SIGQUIT. A named staged file can still be left behind by
+//! `SIGKILL` or a power loss, and on Windows by Ctrl+C. After a successful
+//! publish the destination directory is synced on Unix.
 //!
 //! A new key is published without replacing anything, so
 //! a file that appears after the preflight check is refused rather than
@@ -89,7 +92,28 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
 fn publish(staged: &Staged, path: &Path, overwrite: bool) -> Result<()> {
     staged
         .publish(path, overwrite)
-        .with_context(|| format!("Failed to save key file: {}", path.display()))
+        .with_context(|| format!("Failed to save key file: {}", path.display()))?;
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Flush the directory entry of a published file to disk (Unix only).
+///
+/// Best effort: the key is already in place, and filesystems that reject
+/// directory fsync (`EINVAL`, unsupported) are not an error.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Write a private key and its public half (a newline is appended).

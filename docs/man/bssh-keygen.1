@@ -316,12 +316,15 @@ system provides one, then a hard link; on filesystems that support neither
 which leaves a short window in which a concurrently created file is replaced.
 .IP \(bu 2
 On Linux the temporary files are created unnamed (\fBO_TMPFILE\fR) where the
-filesystem supports it, so they never appear in the key directory. Elsewhere
-they are named \fI.bssh-keygen-<hex>\fR in the key directory and removed on
-SIGINT, SIGTERM, and SIGHUP before the program exits with the signal's
+filesystem supports it. They stay unnamed for new keys; when replacing an
+existing key (\fB-y\fR or a confirmed prompt) the file is briefly named
+\fI.bssh-keygen-<hex>\fR in the key directory before the rename. Elsewhere
+they are named from the start. Named temporary files are removed on
+SIGINT, SIGTERM, SIGHUP, and SIGQUIT before the program exits with the signal's
 conventional status. A named temporary file holding the private key (mode
 0600) can still be left behind by SIGKILL, a crash, or a power loss, and on
-Windows by Ctrl+C; remove such files by hand.
+Windows by Ctrl+C; remove such files by hand. After the keys are saved the
+key directory is synced on Unix.
 .IP \(bu 2
 The ~/.ssh directory, and any missing parent directory of \fB-f\fR, is
 created with permissions 0700 (owner only) if it doesn't exist.
