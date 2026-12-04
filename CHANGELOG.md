@@ -5,15 +5,19 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Behavior Changes
-
-- **`bssh-keygen` now generates ECDSA P-384 by default** (#369). Running `bssh-keygen` without `-t` writes an `ecdsa-sha2-nistp384` key to `~/.ssh/id_ecdsa` instead of an Ed25519 key to `~/.ssh/id_ed25519`, following OpenSSH's change of its default key type. Scripts that relied on the old default must pass `-t ed25519`. `bssh-server gen-host-key` keeps its Ed25519 default.
+## [3.2.0] - 2026-12-04
 
 ### New Features
 
 - Added software ECDSA key generation to `bssh-keygen` with `-t ecdsa`. `-b` selects the NIST P-256, P-384 (default), or P-521 curve; any other size fails before a prompt or file write. `-b` now defaults per key type (ECDSA 384, RSA 4096) and is still ignored for Ed25519 (#369).
+
+### Improvements
+
+None
+
+### Bug Fixes
+
+- `-b`/`--bits` for RSA now takes effect in `bssh-keygen` and `--bits` in `bssh-server gen-host-key`. Both previously always wrote a 4096-bit key; `bssh-keygen -t rsa -b 2048` reported `rsa-2048` for a 4096-bit key. `gen-host-key` now accepts 2048 to 16384 bits, as `bssh-keygen` does. The default stays 4096 (#371).
 
 ### Security
 
@@ -23,9 +27,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bssh-keygen` no longer replaces a file that appears at the key path after it found none there: existing files are replaced only with `-y` or a confirmed prompt, and otherwise the new key is published without replacing anything. The overwrite-aware `keygen::generate_with_overwrite` is added for this; the existing `generate_*` functions still replace existing regular files (#371).
 - Publishing without replacing no longer requires hard links, so new keys and security-key enrollments work on filesystems such as FAT and exFAT. It uses `renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on macOS, and `MoveFileExW` without replace on Windows, then a hard link, and only where neither is supported a final existence check plus rename, which has a short documented race (#371).
 
-### Bug Fixes
+### CI/CD Improvements
 
-- `-b`/`--bits` for RSA now takes effect in `bssh-keygen` and `--bits` in `bssh-server gen-host-key`. Both previously always wrote a 4096-bit key; `bssh-keygen -t rsa -b 2048` reported `rsa-2048` for a 4096-bit key. `gen-host-key` now accepts 2048 to 16384 bits, as `bssh-keygen` does. The default stays 4096 (#371).
+- Fixed the 3.1.3 Launchpad PPA signing failure: `dpkg-buildpackage` now uses the gpg signing backend explicitly, since the ubuntu-26.04 runner image selected a backend the passphrase wrapper does not support (#366).
+- The Homebrew formula updater writes a `version` stanza only when Homebrew misreads the version from the release url, which `brew audit` in the tap requires (#367).
+- Fixed the 3.1.3 Launchpad PPA build failure: the workflow strips files that dpkg-source leaves out of the source tarball (`*.o`, `*.a`, and similar) from vendored crates and rewrites their `.cargo-checksum.json`, which fixed the offline build failure on ring's pregenerated objects (#368).
+
+### Technical Details
+
+- Key file publication for software keys, security keys, and host keys now lives in a shared `keygen::files` module with staging, no-replace publishing, and signal cleanup submodules; the duplicated private key writers were removed (#369, #371).
+- ECDSA keys are generated through `ssh-key`'s `PrivateKey::random` with no new crates, and RSA keys through `RsaKeypair::random` so the requested size is used (#369, #371).
+
+### Dependencies
+
+None
+
+### Breaking Changes
+
+- **`bssh-keygen` now generates ECDSA P-384 by default** (#369). Running `bssh-keygen` without `-t` writes an `ecdsa-sha2-nistp384` key to `~/.ssh/id_ecdsa` instead of an Ed25519 key to `~/.ssh/id_ed25519`, following OpenSSH's change of its default key type. Scripts that relied on the old default must pass `-t ed25519`. `bssh-server gen-host-key` keeps its Ed25519 default.
+
+### Known Issues
+
+- Host keys presented during rekey were still not re-verified, pending upstream russh support (#336).
+- Multihop destination-constrained agent authentication remained blocked because russh cannot send `publickey-hostbound-v00@openssh.com` (#327).
+- `cargo deny` still reported RUSTSEC-2026-0543 (chrono) through `russh-sftp` 3.0.1, which needs an upstream change.
+- nix 0.31.4 remained in the tree through russh-cryptovec 0.62.0 and rustyline 19.0.0 (#365).
+- The Windows key-file publishing path (`MoveFileExW`) was compile-checked only; no Windows CI runner executes it. Ctrl+C on Windows does not remove a staged key file.
+- `bssh-server gen-host-key` still replaced an existing host key without confirmation, and the `-y` shown for it in `docs/container-deployment.md` was not accepted (#373).
 
 ## [3.1.3] - 2026-11-23
 
@@ -1288,6 +1316,7 @@ None
 - russh library for native SSH implementation
 - Cross-platform support (Linux and macOS)
 
+[3.2.0]: https://github.com/lablup/bssh/compare/v3.1.3...v3.2.0
 [3.1.3]: https://github.com/lablup/bssh/compare/v3.1.2...v3.1.3
 [3.1.2]: https://github.com/lablup/bssh/compare/v3.1.1...v3.1.2
 [3.1.1]: https://github.com/lablup/bssh/compare/v3.1.0...v3.1.1
