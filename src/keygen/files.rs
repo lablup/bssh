@@ -4,15 +4,35 @@
 //! Key file publication shared by every key generator.
 //!
 //! Key material is never written into an existing inode. Each file is staged
-//! in a fresh `create_new` file in the destination directory (mode 0600 for
-//! private keys on Unix), synced, and then moved into place. Moving replaces
-//! the directory entry, so a symlink or hard link at the destination is never
-//! followed and an old file's permissions never carry over to a new key.
+//! in a fresh file in the destination directory (mode 0600 for private keys
+//! on Unix), synced, and then moved into place. Moving replaces the directory
+//! entry, so a symlink or hard link at the destination is never followed and
+//! an old file's permissions never carry over to a new key.
+//!
+//! On Linux a staged file is created with `O_TMPFILE` where the filesystem
+//! supports it, so it has no name until it is linked to its destination and
+//! nothing is left behind even after `SIGKILL`. Elsewhere it is a named
+//! `.bssh-keygen-<hex>` file that is tracked in a process-wide registry;
+//! [`install_interrupt_cleanup`] removes registered files on SIGINT, SIGTERM,
+//! and SIGHUP. A named staged file can still be left behind by `SIGKILL` or
+//! a power loss, and on Windows by Ctrl+C.
+//!
+//! A new key is published without replacing anything, so
+//! a file that appears after the preflight check is refused rather than
+//! overwritten.
+
+mod interrupt;
+mod noreplace;
+mod staged;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Context, Result, ensure};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use staged::{Staged, stage};
+use std::fs;
 use std::path::{Path, PathBuf};
+
+pub use interrupt::install_interrupt_cleanup;
 
 /// Path of the public half that belongs to the private key at `path`.
 pub fn public_path(path: &Path) -> PathBuf {
@@ -61,56 +81,23 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create directory: {}", path.display()))
 }
 
-struct Temporary(PathBuf);
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn stage(path: &Path, content: &[u8], public: bool) -> Result<Temporary> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let temporary = parent.join(format!(".bssh-keygen-{:032x}", rand::random::<u128>()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if public { 0o644 } else { 0o600 });
-    }
-    let mut file = options
-        .open(&temporary)
-        .with_context(|| format!("Cannot create temporary key file for {}", path.display()))?;
-    let temporary = Temporary(temporary);
-    file.write_all(content)?;
-    if public {
-        file.write_all(b"\n")?;
-    }
-    file.sync_all()?;
-    Ok(temporary)
-}
-
 /// Move a staged file to `path`.
 ///
-/// With `overwrite`, rename replaces the directory entry. Without it,
-/// `hard_link` atomically refuses a destination that appeared after the
-/// preflight check.
-fn publish(staged: &Temporary, path: &Path, overwrite: bool) -> Result<()> {
-    if overwrite {
-        fs::rename(&staged.0, path)
-    } else {
-        fs::hard_link(&staged.0, path)
-    }
-    .with_context(|| format!("Failed to save key file: {}", path.display()))
+/// With `overwrite`, rename replaces the directory entry. Without it, the
+/// move atomically refuses a destination that appeared after the preflight
+/// check.
+fn publish(staged: &Staged, path: &Path, overwrite: bool) -> Result<()> {
+    staged
+        .publish(path, overwrite)
+        .with_context(|| format!("Failed to save key file: {}", path.display()))
 }
 
 /// Write a private key and its public half (a newline is appended).
 ///
 /// Both halves are staged before either is published, so a failure to stage
-/// the public key leaves neither file behind.
+/// the public key leaves neither file behind. Without `overwrite`, an
+/// existing file at either path is refused, including one created after the
+/// preflight check.
 pub fn write_pair(path: &Path, private: &[u8], public: &[u8], overwrite: bool) -> Result<()> {
     check_output(path, overwrite)?;
     let pub_path = public_path(path);
@@ -126,11 +113,11 @@ pub fn write_pair(path: &Path, private: &[u8], public: &[u8], overwrite: bool) -
 ///
 /// When replacing, the public half goes first: if it cannot be saved (for
 /// example a locked or concurrently replaced `.pub`), no new private key has
-/// been published. A new key is published private half first, because
-/// `hard_link` may find either destination taken by another writer.
+/// been published. A new key is published private half first, because the
+/// no-replace move may find either destination taken by another writer.
 fn publish_pair(
-    private_temp: &Temporary,
-    public_temp: &Temporary,
+    private_temp: &Staged,
+    public_temp: &Staged,
     path: &Path,
     pub_path: &Path,
     overwrite: bool,
@@ -163,25 +150,4 @@ pub fn write_private(path: &Path, private: &[u8], overwrite: bool) -> Result<()>
         check_path(path, true)?;
     }
     publish(&staged, path, overwrite)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A `.pub` that cannot be replaced after the preflight check (here a
-    /// non-empty directory) must not leave a new private key behind.
-    #[test]
-    fn replacing_pair_leaves_no_private_key_when_public_publish_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("id_ed25519");
-        let pub_path = public_path(&path);
-        let private_temp = stage(&path, b"private", false).unwrap();
-        let public_temp = stage(&pub_path, b"public", true).unwrap();
-        fs::create_dir(&pub_path).unwrap();
-        fs::write(pub_path.join("occupied"), "x").unwrap();
-
-        assert!(publish_pair(&private_temp, &public_temp, &path, &pub_path, true).is_err());
-        assert!(!path.exists(), "orphaned private key left behind");
-    }
 }

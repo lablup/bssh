@@ -105,6 +105,9 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // Remove a staged private key if the process is interrupted.
+    keygen::files::install_interrupt_cleanup()?;
+
     // Initialize logging based on verbosity (only if not quiet)
     if !cli.quiet {
         logging::init_logging_console_only(cli.verbose);
@@ -155,20 +158,23 @@ fn main() -> Result<()> {
 
     // Refuse symlinks and non-regular files at either half (even with -y),
     // and confirm before replacing an existing key pair.
-    if confirm_output(&output, cli.yes)?.is_none() {
+    let Some(overwrite) = confirm_output(&output, cli.yes)? else {
         if !cli.quiet {
             println!("Aborted.");
         }
         return Ok(());
-    }
-
-    // Generate key
-    let result = match key_type.as_str() {
-        "ecdsa" => keygen::generate_ecdsa(&output, bits, cli.comment.as_deref())?,
-        "ed25519" => keygen::generate_ed25519(&output, cli.comment.as_deref())?,
-        "rsa" => keygen::generate_rsa(&output, bits, cli.comment.as_deref())?,
-        _ => unreachable!(),
     };
+
+    // Generate the key. Existing files are replaced only when -y was given or
+    // the prompt was confirmed; otherwise a file that appears meanwhile is
+    // refused rather than overwritten.
+    let result = keygen::generate_with_overwrite(
+        &key_type,
+        &output,
+        bits,
+        cli.comment.as_deref(),
+        overwrite,
+    )?;
 
     // Display output
     if !cli.quiet {

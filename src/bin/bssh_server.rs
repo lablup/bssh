@@ -137,7 +137,12 @@ async fn main() -> Result<()> {
             key_type,
             output,
             bits,
-        }) => gen_host_key(&key_type, &output, bits),
+        }) => {
+            // Only this subcommand stages key files; the server installs its
+            // own shutdown handling in run_server.
+            bssh::keygen::files::install_interrupt_cleanup()?;
+            gen_host_key(&key_type, &output, bits)
+        }
         Some(Commands::Version) => show_version(),
     }
 }

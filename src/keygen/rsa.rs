@@ -88,6 +88,18 @@ pub fn random_key(bits: u32) -> Result<PrivateKey> {
 /// - Key size exceeds 16384 bits
 /// - Key generation fails
 pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<GeneratedKey> {
+    generate_with_overwrite(output_path, bits, comment, true)
+}
+
+/// Like [`generate`], but an existing key file is replaced only with
+/// `overwrite`. Without it, a file at either path is refused, including one
+/// created while the key is being generated.
+pub fn generate_with_overwrite(
+    output_path: &Path,
+    bits: u32,
+    comment: Option<&str>,
+    overwrite: bool,
+) -> Result<GeneratedKey> {
     validate_bits(bits)?;
 
     tracing::info!(bits = bits, "Generating RSA key pair");
@@ -111,7 +123,12 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
     let public_key_openssh = format!("{} {}", public_key_base64, comment_str);
 
     // Stage both halves, then publish them (private key mode 0600)
-    write_key_pair(output_path, &private_key_pem, &public_key_openssh)?;
+    write_key_pair(
+        output_path,
+        &private_key_pem,
+        &public_key_openssh,
+        overwrite,
+    )?;
 
     tracing::info!(
         path = %output_path.display(),

@@ -62,6 +62,18 @@ pub fn validate_bits(bits: u32) -> Result<()> {
 ///
 /// Returns an error before touching any file if `bits` is not a supported curve size.
 pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<GeneratedKey> {
+    generate_with_overwrite(output_path, bits, comment, true)
+}
+
+/// Like [`generate`], but an existing key file is replaced only with
+/// `overwrite`. Without it, a file at either path is refused, including one
+/// created while the key is being generated.
+pub fn generate_with_overwrite(
+    output_path: &Path,
+    bits: u32,
+    comment: Option<&str>,
+    overwrite: bool,
+) -> Result<GeneratedKey> {
     let curve = curve_for_bits(bits)?;
 
     tracing::info!(bits = bits, "Generating ECDSA key pair");
@@ -82,7 +94,12 @@ pub fn generate(output_path: &Path, bits: u32, comment: Option<&str>) -> Result<
         .context("Failed to encode public key to OpenSSH format")?;
     let public_key_openssh = format!("{public_key_base64} {comment_str}");
 
-    write_key_pair(output_path, &private_key_pem, &public_key_openssh)?;
+    write_key_pair(
+        output_path,
+        &private_key_pem,
+        &public_key_openssh,
+        overwrite,
+    )?;
 
     tracing::info!(
         path = %output_path.display(),

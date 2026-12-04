@@ -126,12 +126,51 @@ pub fn generate_rsa(output_path: &Path, bits: u32, comment: Option<&str>) -> Res
     rsa::generate(output_path, bits, comment)
 }
 
-/// Write a generated key pair, replacing any existing regular files.
+/// Generate a software key pair, replacing existing key files only with
+/// `overwrite`.
+///
+/// `key_type` is `ecdsa`, `ed25519`, or `rsa`; `bits` is ignored for Ed25519.
+/// The `generate_*` functions above always replace existing regular files.
+/// Without `overwrite`, an existing file at either path is refused, including
+/// one created after the caller checked for it, and is left unchanged.
+///
+/// # Errors
+///
+/// Returns an error for an unknown key type or an invalid size, when either
+/// destination exists without `overwrite` or is not a regular file, and when
+/// generation or writing fails.
+pub fn generate_with_overwrite(
+    key_type: &str,
+    output_path: &Path,
+    bits: u32,
+    comment: Option<&str>,
+    overwrite: bool,
+) -> Result<GeneratedKey> {
+    match key_type {
+        "ecdsa" => ecdsa::generate_with_overwrite(output_path, bits, comment, overwrite),
+        "ed25519" => ed25519::generate_with_overwrite(output_path, comment, overwrite),
+        "rsa" => rsa::generate_with_overwrite(output_path, bits, comment, overwrite),
+        _ => anyhow::bail!("Unknown key type: {key_type}"),
+    }
+}
+
+/// Write a generated key pair, replacing existing regular files only with
+/// `overwrite`.
 ///
 /// Symlinks and other non-regular files at either path are refused.
-pub(crate) fn write_key_pair(path: &Path, private_key: &str, public_key: &str) -> Result<()> {
-    files::write_pair(path, private_key.as_bytes(), public_key.as_bytes(), true)
-        .with_context(|| format!("Failed to write key pair: {}", path.display()))
+pub(crate) fn write_key_pair(
+    path: &Path,
+    private_key: &str,
+    public_key: &str,
+    overwrite: bool,
+) -> Result<()> {
+    files::write_pair(
+        path,
+        private_key.as_bytes(),
+        public_key.as_bytes(),
+        overwrite,
+    )
+    .with_context(|| format!("Failed to write key pair: {}", path.display()))
 }
 
 #[cfg(test)]
@@ -269,6 +308,22 @@ mod tests {
             let mode = fs::metadata(&key_path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{name} private key mode");
             assert_eq!(fs::read_to_string(&key_path).unwrap(), key.private_key_pem);
+        }
+    }
+
+    #[test]
+    fn test_generate_without_overwrite_keeps_existing_files() {
+        for key_type in ["ecdsa", "ed25519", "rsa"] {
+            let temp_dir = tempdir().unwrap();
+            let key_path = temp_dir.path().join("key");
+            let bits = if key_type == "rsa" { 2048 } else { 256 };
+            fs::write(&key_path, "planted").unwrap();
+            assert!(generate_with_overwrite(key_type, &key_path, bits, None, false).is_err());
+            assert_eq!(fs::read_to_string(&key_path).unwrap(), "planted");
+            assert!(!temp_dir.path().join("key.pub").exists());
+
+            generate_with_overwrite(key_type, &key_path, bits, None, true).unwrap();
+            assert_ne!(fs::read_to_string(&key_path).unwrap(), "planted");
         }
     }
 

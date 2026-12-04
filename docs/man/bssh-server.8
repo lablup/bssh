@@ -111,7 +111,11 @@ Default: ed25519
 Output file path for the generated key. Required. The key is written to a
 new file with permissions 0600 and renamed over the output, so an existing
 file is replaced without keeping its permissions. A symlink or other
-non-regular file at the output path is refused.
+non-regular file at the output path is refused. On Linux the temporary file is
+created unnamed (\fBO_TMPFILE\fR) where the filesystem supports it; elsewhere
+it is named \fI.bssh-keygen-<hex>\fR in the output directory and is removed
+if the command receives SIGINT, SIGTERM, or SIGHUP. SIGKILL, a crash, or a
+power loss can leave that file (mode 0600, holding the private key) behind.
 
 .TP
 .BR \-\-bits " " \fIBITS\fR
