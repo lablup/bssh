@@ -303,7 +303,9 @@ Never share or expose private key files.
 .IP \(bu 2
 Both key files are written to new temporary files and renamed into place, so
 replacing an existing key never keeps its old permissions and never writes
-through a link.
+through a link. Both files are staged before either is published, and when an
+existing pair is replaced the public key is published first, so a failed write
+never leaves a new private key beside an old public key.
 .IP \(bu 2
 The ~/.ssh directory, and any missing parent directory of \fB-f\fR, is
 created with permissions 0700 (owner only) if it doesn't exist.

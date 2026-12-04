@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - `bssh-keygen` and `bssh-server gen-host-key` no longer write a new private key into an existing file's inode. Keys are staged in a new 0600 file and renamed into place, so overwriting a world-readable key file (with `-y` or after confirming) no longer leaves the new private key world-readable (#371).
-- `bssh-keygen` refuses a symlink or other non-regular file at the private or public key path, even with `-y`, instead of writing through a dangling link. The overwrite prompt names both files, both halves are staged before either is published so a failed public key write no longer leaves an orphaned private key, and missing parent directories of `-f` are created 0700 (#371).
+- `bssh-keygen` refuses a symlink or other non-regular file at the private or public key path, even with `-y`, instead of writing through a dangling link. The overwrite prompt names both files, both halves are staged before either is published so a failed public key write no longer leaves an orphaned private key (when replacing an existing pair the public half is published first, so a failure cannot leave a new private key beside an old public key), and missing parent directories of `-f` are created 0700 (#371).
 
 ### Bug Fixes
 
