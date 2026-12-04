@@ -29,7 +29,7 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error;
 use russh_sftp::client::rawsession::{Limits, SftpResult};
 use russh_sftp::extensions;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// READ reply framing: packet_len(4) + type(1) + id(4) + data_len(4).
@@ -176,7 +176,7 @@ impl SftpClient {
         let handle = self.session.opendir(path).await?.handle;
         let mut entries = Vec::new();
         let listing = loop {
-            match self.session.readdir(handle.as_str()).await {
+            match self.session.readdir(&handle).await {
                 Ok(name) => entries.extend(
                     name.files
                         .into_iter()
@@ -210,7 +210,7 @@ impl SftpClient {
 /// reply. A handle dropped without it is closed in the background.
 pub struct RemoteFile {
     session: Arc<RawSftpSession>,
-    handle: String,
+    handle: SftpHandle,
     negotiated: Negotiated,
     pos: u64,
     closed: bool,
@@ -241,7 +241,7 @@ impl RemoteFile {
     }
 
     fn effective_write_len(&self) -> SftpResult<usize> {
-        let handle_len = u32::try_from(self.handle.len()).map_err(|_| {
+        let handle_len = u32::try_from(self.handle.as_bytes().len()).map_err(|_| {
             Error::UnexpectedBehavior("SFTP handle length exceeds protocol limit".to_owned())
         })?;
         let overhead = WRITE_OVERHEAD_LENGTH
@@ -366,7 +366,7 @@ impl RemoteFile {
         let chunk_size = self.effective_read_len()?;
         let file_end = self
             .session
-            .fstat(self.handle.as_str())
+            .fstat(&self.handle)
             .await
             .ok()
             .and_then(|attrs| attrs.attrs.size)
@@ -378,15 +378,16 @@ impl RemoteFile {
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut in_flight = FuturesUnordered::new();
         let mut eof = false;
-        let read_request = |session: Arc<RawSftpSession>, handle: String, off: u64, len: u32| async move {
-            match session.read(handle, off, len).await {
-                Ok(data) => SftpResult::Ok((off, len, Some(data.data))),
-                Err(Error::Status(s)) if s.status_code == StatusCode::Eof => {
-                    SftpResult::Ok((off, len, None))
+        let read_request =
+            |session: Arc<RawSftpSession>, handle: SftpHandle, off: u64, len: u32| async move {
+                match session.read(handle, off, len).await {
+                    Ok(data) => SftpResult::Ok((off, len, Some(data.data))),
+                    Err(Error::Status(s)) if s.status_code == StatusCode::Eof => {
+                        SftpResult::Ok((off, len, None))
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            }
-        };
+            };
 
         loop {
             while !eof
@@ -474,13 +475,13 @@ impl RemoteFile {
         if !self.negotiated.fsync {
             return Ok(());
         }
-        self.session.fsync(self.handle.as_str()).await.map(|_| ())
+        self.session.fsync(&self.handle).await.map(|_| ())
     }
 
     /// Close the handle and wait for the server to confirm it.
     pub async fn close(mut self) -> SftpResult<()> {
         self.closed = true;
-        self.session.close(self.handle.as_str()).await.map(|_| ())
+        self.session.close(&self.handle).await.map(|_| ())
     }
 }
 

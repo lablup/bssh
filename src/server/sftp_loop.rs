@@ -105,7 +105,8 @@ enum ReadError {
     Eof,
     /// The request backlog exceeded `Config::max_buffered_request_bytes`.
     BacklogExceeded(usize),
-    /// Any other framing or I/O failure; the session keeps reading.
+    /// Any other framing or I/O failure. It ends the session: after an
+    /// over-limit length the unread body would be misread as the next frame.
     Other(String),
 }
 
@@ -303,7 +304,7 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
     }
 }
 
-/// Drive one SFTP session over `stream` until EOF.
+/// Drive one SFTP session over `stream` until EOF or a read error.
 ///
 /// Architecture: a reader task frames client packets and feeds a queue that
 /// is unbounded in request count and bounded in bytes, so the transport keeps
@@ -346,9 +347,10 @@ where
         loop {
             reader_gate.wait_for_room(read_ahead).await;
             let item = read_packet(&mut read_half, max_packet_len).await;
-            // Stop on EOF; keep reading after other errors to preserve the
-            // previous loop's behavior (it warned and retried).
-            let stop = matches!(item, Err(ReadError::Eof));
+            // Stop after any read error. A framing error leaves the stream
+            // desynchronized, so reading on would only misparse what follows
+            // (the same fix as russh-sftp 4.0, upstream issue #104).
+            let stop = item.is_err();
             let len = item.as_ref().map_or(0, Bytes::len);
             if reader_gate.queued.fetch_add(len, Ordering::SeqCst) + len > budget {
                 // Only reachable while responses are blocked: the client
@@ -421,7 +423,8 @@ where
                 break 'session;
             }
             Queued::ReadError(err) => {
-                warn!("{}", err);
+                warn!("sftp: terminating session: {err}");
+                break 'session;
             }
             Queued::Malformed => {
                 if let Err(err) = write_half
@@ -537,12 +540,12 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use russh_sftp::protocol::{Handle, OpenFlags, Write};
+    use russh_sftp::protocol::{Handle, OpenFlags, SftpHandle, Write};
 
     /// Call log entry for the mock handler's write method.
     #[derive(Debug, Clone, PartialEq)]
     struct WriteCall {
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: usize,
     }
@@ -551,7 +554,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct Shared {
         /// Sparse file image keyed by handle.
-        files: HashMap<String, Vec<u8>>,
+        files: HashMap<SftpHandle, Vec<u8>>,
         /// Every write call the handler received, in order.
         write_calls: Vec<WriteCall>,
         /// Offsets whose writes must fail with `StatusCode::Failure`.
@@ -593,10 +596,10 @@ mod tests {
                     .lock()
                     .unwrap()
                     .files
-                    .insert(filename.clone(), Vec::new());
+                    .insert(SftpHandle::from(filename.clone()), Vec::new());
                 Ok(Handle {
                     id,
-                    handle: filename,
+                    handle: filename.into(),
                 })
             }
         }
@@ -604,7 +607,7 @@ mod tests {
         fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
@@ -638,7 +641,7 @@ mod tests {
             }
         }
 
-        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+        async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
             Ok(Status {
                 id,
                 status_code: StatusCode::Ok,
@@ -650,7 +653,7 @@ mod tests {
         async fn read(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: SftpHandle,
             _offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, Self::Error> {
@@ -678,7 +681,7 @@ mod tests {
     fn write_packet(id: u32, handle: &str, offset: u64, data: Vec<u8>) -> Bytes {
         encode(Packet::Write(Write {
             id,
-            handle: handle.to_string(),
+            handle: handle.into(),
             offset,
             data,
         }))
@@ -687,7 +690,7 @@ mod tests {
     fn read_request_packet(id: u32, handle: &str, offset: u64, len: u32) -> Bytes {
         encode(Packet::Read(russh_sftp::protocol::Read {
             id,
-            handle: handle.to_string(),
+            handle: handle.into(),
             offset,
             len,
         }))
@@ -777,7 +780,7 @@ mod tests {
         }
         requests.push(encode(Packet::Close(russh_sftp::protocol::Close {
             id: 99,
-            handle: "h".to_string(),
+            handle: "h".into(),
         })));
 
         let responses = run_session(requests, 6, Arc::clone(&shared), Config::default()).await;
@@ -791,7 +794,7 @@ mod tests {
 
         let shared = shared.lock().unwrap();
         // Coalescing must not change the file image.
-        assert_eq!(shared.files.get("h"), Some(&payload));
+        assert_eq!(shared.files.get(&SftpHandle::from("h")), Some(&payload));
         // All four queued sequential writes merge into a single call.
         assert_eq!(
             shared.write_calls,
@@ -837,6 +840,49 @@ mod tests {
         );
     }
 
+    /// An over-limit length prefix ends the session instead of misreading
+    /// the unread body as further frames. Requests queued before it are
+    /// still answered. The client keeps its write half open, so only the
+    /// framing error can end the session here.
+    #[tokio::test]
+    async fn oversized_packet_ends_session() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let cfg = Config::default();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let session = tokio::spawn(async move {
+            let mut handler = MockHandler { shared };
+            process_stream(server, &mut handler, &cfg).await;
+        });
+
+        let (mut client_rd, mut client_wr) = tokio::io::split(client);
+        client_wr.write_all(&open_packet(1, "h")).await.unwrap();
+        let oversized = Config::default().max_client_packet_len + 1;
+        client_wr.write_all(&oversized.to_be_bytes()).await.unwrap();
+        client_wr.write_all(&[0xFF; 4000]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("session must end on a framing error while the client stays connected")
+            .unwrap();
+
+        let mut buf = Vec::new();
+        client_rd.read_to_end(&mut buf).await.unwrap();
+        let mut frames = Bytes::from(buf);
+        let mut responses = Vec::new();
+        while frames.len() >= 4 {
+            let length = frames.get_u32() as usize;
+            let mut frame = frames.split_to(length);
+            responses.push(Packet::try_from(&mut frame).expect("response must decode"));
+        }
+        assert_eq!(
+            responses.len(),
+            1,
+            "only the OPEN gets a reply: {responses:?}"
+        );
+        assert_eq!(response_id(&responses[0]), 1);
+        drop(client_wr);
+    }
+
     #[tokio::test]
     async fn different_handles_are_not_merged() {
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -854,8 +900,8 @@ mod tests {
 
         let shared = shared.lock().unwrap();
         assert_eq!(shared.write_calls.len(), 2);
-        assert_eq!(shared.write_calls[0].handle, "a");
-        assert_eq!(shared.write_calls[1].handle, "b");
+        assert_eq!(shared.write_calls[0].handle, SftpHandle::from("a"));
+        assert_eq!(shared.write_calls[1].handle, SftpHandle::from("b"));
     }
 
     #[tokio::test]
@@ -898,7 +944,7 @@ mod tests {
         let mut expected = vec![1u8; 16];
         expected.extend_from_slice(&[2; 16]);
         expected.extend_from_slice(&[3; 16]);
-        assert_eq!(shared.files.get("h"), Some(&expected));
+        assert_eq!(shared.files.get(&SftpHandle::from("h")), Some(&expected));
     }
 
     #[tokio::test]
@@ -1086,7 +1132,10 @@ mod tests {
         for response in &responses[1..] {
             assert_eq!(status_of(response).1, StatusCode::Ok);
         }
-        assert_eq!(shared.lock().unwrap().files.get("h"), Some(&expected));
+        assert_eq!(
+            shared.lock().unwrap().files.get(&SftpHandle::from("h")),
+            Some(&expected)
+        );
     }
 
     /// The deadlock shape of lablup/bssh#227 with a tiny read-ahead: the

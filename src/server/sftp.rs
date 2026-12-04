@@ -50,8 +50,8 @@ use std::sync::Arc;
 use russh_sftp::{
     extensions::{self, LimitsExtension},
     protocol::{
-        Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
-        StatusCode, Version,
+        Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
+        Status, StatusCode, Version,
     },
 };
 use tokio::fs::{self, File, OpenOptions};
@@ -383,7 +383,7 @@ pub struct SftpHandler {
     cwd: PathBuf,
 
     /// Open file and directory handles (shared for async access).
-    handles: Arc<Mutex<HashMap<String, OpenHandle>>>,
+    handles: Arc<Mutex<HashMap<SftpHandle, OpenHandle>>>,
 
     /// Counter for generating unique handle IDs.
     handle_counter: u64,
@@ -442,9 +442,9 @@ impl SftpHandler {
     }
 
     /// Generate a new unique handle ID.
-    fn new_handle(&mut self) -> String {
+    fn new_handle(&mut self) -> SftpHandle {
         self.handle_counter += 1;
-        format!("h{}", self.handle_counter)
+        SftpHandle::from(format!("h{}", self.handle_counter))
     }
 
     /// Resolve a client path to an absolute filesystem path.
@@ -662,7 +662,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             user = %self.user_info.username,
             path = %filename,
             flags = ?pflags,
-            handle = %handle_id,
+            handle = ?handle_id,
             "Opening file"
         );
 
@@ -760,7 +760,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> impl std::future::Future<Output = Result<Data, Self::Error>> + Send {
@@ -771,7 +771,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             let capped_len = len.min(MAX_READ_SIZE);
             if len > MAX_READ_SIZE {
                 tracing::warn!(
-                    handle = %handle,
+                    handle = ?handle,
                     requested = len,
                     capped = capped_len,
                     "Read size exceeds maximum, capping to MAX_READ_SIZE"
@@ -809,7 +809,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             buffer.truncate(bytes_read);
 
             tracing::trace!(
-                handle = %handle,
+                handle = ?handle,
                 offset = offset,
                 requested = len,
                 read = bytes_read,
@@ -824,7 +824,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
@@ -862,7 +862,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
 
             tracing::trace!(
-                handle = %handle,
+                handle = ?handle,
                 offset = offset,
                 written = data_len,
                 "Wrote data to file"
@@ -881,14 +881,14 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn close(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
         let handles = Arc::clone(&self.handles);
         let user = self.user_info.username.clone();
 
         tracing::debug!(
             user = %user,
-            handle = %handle,
+            handle = ?handle,
             "Closing handle"
         );
 
@@ -921,7 +921,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         tracing::debug!(
             user = %self.user_info.username,
             path = %path,
-            handle = %handle_id,
+            handle = ?handle_id,
             "Opening directory"
         );
 
@@ -1011,7 +1011,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn readdir(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
         let handles = Arc::clone(&self.handles);
 
@@ -1051,7 +1051,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             *position = end;
 
             tracing::trace!(
-                handle = %handle,
+                handle = ?handle,
                 returned = files.len(),
                 remaining = remaining,
                 "Read directory entries"
@@ -1130,7 +1130,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn fstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
         let handles = Arc::clone(&self.handles);
 
@@ -1365,7 +1365,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
         let handles = Arc::clone(&self.handles);
