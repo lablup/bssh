@@ -270,6 +270,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
             DEFAULT_HOSTBASED_ACCEPTED_ALGORITHMS,
         )?,
     )?;
+    output.optional("ignoreunknown", config.ignore_unknown.as_deref())?;
     output.line(
         "casignaturealgorithms",
         resolve_signature_policy(

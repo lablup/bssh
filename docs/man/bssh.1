@@ -1055,6 +1055,22 @@ Example:
 .I AddKeysToAgent yes
 
 .TP
+.B IgnoreUnknown
+Comma-separated pattern list (wildcards and
+.I !
+negation as in
+.BR Host )
+of unknown option names to skip without a warning. Only options that appear after this line are affected, and recognized options are never skipped.
+.I bssh -G
+prints the value as
+.IR ignoreunknown .
+.IP
+Example:
+.nf
+.I IgnoreUnknown UseKeychain,AddKeysToAgent
+.fi
+
+.TP
 .B UseKeychain
 .B (macOS only)
 Specifies whether to use the macOS Keychain for storing SSH key passphrases.

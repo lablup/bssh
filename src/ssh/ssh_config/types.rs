@@ -202,6 +202,9 @@ pub struct SshHostConfig {
     /// Canonical values for accepted keywords whose runtime behavior is not
     /// implemented. Retaining them makes `-G` an honest inspection surface.
     pub unimplemented_options: BTreeMap<String, Vec<String>>,
+    /// Raw `IgnoreUnknown` pattern list; unknown keywords matching it are
+    /// dropped while parsing instead of being warned about or retained.
+    pub ignore_unknown: Option<String>,
     /// Unknown keywords retained so strict inspection modes can reject them.
     pub unknown_options: BTreeMap<String, Vec<String>>,
 }

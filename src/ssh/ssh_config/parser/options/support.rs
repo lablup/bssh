@@ -16,6 +16,7 @@ pub(super) enum RuntimeConsumer {
     Session,
     Forwarding,
     Multiplexing,
+    ConfigParsing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +27,8 @@ pub(super) struct KeywordSpec {
 
 use KeywordSupport::{Runtime, Unimplemented};
 use RuntimeConsumer::{
-    Authentication, Forwarding, HostVerification, Multiplexing, NodeResolution, Proxy, Session,
-    Transport,
+    Authentication, ConfigParsing, Forwarding, HostVerification, Multiplexing, NodeResolution,
+    Proxy, Session, Transport,
 };
 
 pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
@@ -295,6 +296,7 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
         "revokedhostkeys",
         Runtime(HostVerification),
     ),
+    ("ignoreunknown", "ignoreunknown", Runtime(ConfigParsing)),
 ];
 
 pub(super) fn keyword_spec(keyword: &str) -> Option<KeywordSpec> {
@@ -313,8 +315,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ACCEPTED_SPELLING_COUNT: usize = 108;
-    const RUNTIME_SPELLING_COUNT: usize = 63;
+    const ACCEPTED_SPELLING_COUNT: usize = 109;
+    const RUNTIME_SPELLING_COUNT: usize = 64;
     const UNIMPLEMENTED_SPELLING_COUNT: usize = 45;
 
     #[test]
@@ -419,6 +421,7 @@ mod tests {
             ("stdinnull", Session),
             ("securitykeyprovider", Authentication),
             ("revokedhostkeys", HostVerification),
+            ("ignoreunknown", ConfigParsing),
         ];
         let runtime = ACCEPTED_KEYWORDS
             .iter()
