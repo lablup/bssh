@@ -519,6 +519,9 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
     if base.visual_host_key.is_none() && overlay.visual_host_key.is_some() {
         base.visual_host_key = overlay.visual_host_key;
     }
+    if base.ignore_unknown.is_none() && overlay.ignore_unknown.is_some() {
+        base.ignore_unknown = overlay.ignore_unknown.clone();
+    }
     if base.host_key_alias.is_none() && overlay.host_key_alias.is_some() {
         base.host_key_alias = overlay.host_key_alias.clone();
     }

@@ -49,6 +49,8 @@ Authenticator-hosted (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@open
 
 Each first-wave directive in #281 has a runtime consumer and behavior/policy test. Registry tests in `src/ssh/ssh_config/parser/options/support.rs` enforce one classification per keyword/alias. `canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file` checks named, source-located, once-only warnings. These checks prevent silent discard, not all semantic incompatibility.
 
+`IgnoreUnknown` drops later unknown keywords that match its pattern list without a warning, and they are not retained, so `-G` does not reject them; known keywords are never dropped, and `-G` prints `ignoreunknown` when it is set, as OpenSSH does. OpenSSH takes the list only from blocks that apply to the destination (first value obtained), while bssh parses blocks before the destination is known and applies every `IgnoreUnknown` line to later lines of the same source. This is never stricter than OpenSSH. A pattern list given with `-o` applies to later `-o` options only, not to configuration files.
+
 Named-regress acceptance is separate: historical results include candidate failures in `dynamic-forward`, `percent` and `rekey`, environmental `forwarding`, and a whitespace-path-related `ssh-tty` skip. Environmental evidence is not a candidate pass. #281 stays open until integrated regression and behavior requirements are satisfied or explicitly revised.
 
 ## Previously excluded scope

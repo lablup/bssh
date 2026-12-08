@@ -35,6 +35,11 @@ use crate::ssh::ssh_config::types::SshHostConfig;
 use anyhow::Result;
 use std::collections::HashSet;
 
+/// Whether `keyword` (already lowercased) is an accepted `ssh_config` keyword.
+pub(super) fn is_known_keyword(keyword: &str) -> bool {
+    support::keyword_spec(keyword).is_some()
+}
+
 /// Parse a configuration option for a host
 ///
 /// This function dispatches option parsing to the appropriate
@@ -83,6 +88,17 @@ pub fn parse_option(
     match keyword {
         // Basic options
         "hostname" | "user" | "port" => basic::parse_basic_option(host, keyword, args, line_number),
+
+        // Parser directives
+        "ignoreunknown" => {
+            if args.len() != 1 || args[0].is_empty() {
+                anyhow::bail!(
+                    "IgnoreUnknown expects exactly one pattern list at line {line_number}"
+                );
+            }
+            host.ignore_unknown = Some(args[0].clone());
+            Ok(())
+        }
 
         // Authentication options
         "identityfile"

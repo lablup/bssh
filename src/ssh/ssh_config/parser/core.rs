@@ -21,6 +21,7 @@ use crate::ssh::ssh_config::include::{
     IncludedFile, resolve_includes, resolve_includes_for_host_at_pass,
 };
 use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
+use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
 use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, SshHostConfig};
 use anyhow::{Context, Result};
@@ -216,6 +217,7 @@ fn parse_cli_options_with_emission(
         block_type: Some(ConfigBlock::Host(vec!["*".to_string()])),
         ..Default::default()
     };
+    let mut ignored_unknown = IgnoredUnknown::default();
     for (index, option) in options.iter().enumerate() {
         let option_number = index + 1;
         if option.contains(['\r', '\n']) {
@@ -230,6 +232,10 @@ fn parse_cli_options_with_emission(
         if keyword.is_empty() {
             anyhow::bail!("-o option #{option_number} has no keyword");
         }
+        if ignored_unknown.ignores(&keyword) {
+            continue;
+        }
+        ignored_unknown.note(&keyword, &args);
         parse_option_first_with_emission(
             &mut overlay,
             &keyword,
@@ -242,6 +248,39 @@ fn parse_cli_options_with_emission(
     }
 
     Ok(Some(overlay))
+}
+
+/// Patterns from `IgnoreUnknown` directives seen so far in one source.
+///
+/// OpenSSH drops an unknown keyword silently when it matches the
+/// `IgnoreUnknown` list already in effect, so only later lines are affected.
+/// Unlike OpenSSH, which only takes the list from blocks that apply to the
+/// destination, every `IgnoreUnknown` line contributes here because blocks are
+/// parsed before the destination is known; the result is never stricter.
+#[derive(Default)]
+struct IgnoredUnknown {
+    patterns: Vec<String>,
+}
+
+impl IgnoredUnknown {
+    fn note(&mut self, keyword: &str, args: &[String]) {
+        if keyword != "ignoreunknown" {
+            return;
+        }
+        if let Some(list) = args.first() {
+            self.patterns.extend(
+                list.split(',')
+                    .filter(|pattern| !pattern.is_empty())
+                    .map(str::to_ascii_lowercase),
+            );
+        }
+    }
+
+    fn ignores(&self, keyword: &str) -> bool {
+        !self.patterns.is_empty()
+            && !options::is_known_keyword(keyword)
+            && matches_host_pattern(keyword, &self.patterns)
+    }
 }
 
 fn parse_included_files(
@@ -288,6 +327,7 @@ fn parse_lines<'a>(
     const MAX_VALUE_LENGTH: usize = 4096; // 4KB for individual values
 
     let mut configs = Vec::new();
+    let mut ignored_unknown = IgnoredUnknown::default();
     let mut current_config: Option<SshHostConfig> = None;
     let mut current_match: Option<MatchBlock> = None;
     let mut in_match_block = false;
@@ -399,9 +439,10 @@ fn parse_lines<'a>(
         // Parse configuration option
         let (keyword, args) = parse_option_line(line, line_number, MAX_VALUE_LENGTH)?;
 
-        if keyword.is_empty() {
+        if keyword.is_empty() || ignored_unknown.ignores(&keyword) {
             continue;
         }
+        ignored_unknown.note(&keyword, &args);
 
         // Apply option to current config block
         if in_match_block {

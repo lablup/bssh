@@ -412,3 +412,15 @@ fn security_key_provider_renders_its_raw_value_and_first_match_wins() {
     }
     assert!(SshConfig::parse("Host *\n    SecurityKeyProvider a b\n").is_err());
 }
+
+#[test]
+fn ignore_unknown_is_dumped_only_when_set() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let config = SshConfig::parse("IgnoreUnknown UseKeychain,foo*\nHost target\n").unwrap();
+    let output = render_resolved_config("target", &config.find_host_config("target")).unwrap();
+    assert!(output.contains("\nignoreunknown UseKeychain,foo*\n"));
+
+    let config = SshConfig::parse("Host target\n").unwrap();
+    let output = render_resolved_config("target", &config.find_host_config("target")).unwrap();
+    assert!(!output.contains("ignoreunknown"));
+}

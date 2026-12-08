@@ -2005,3 +2005,61 @@ async fn include_errors_use_structured_source_lines_not_source_comments() {
         "a user-authored Source comment must not influence provenance: {chain}"
     );
 }
+
+#[test]
+fn test_ignore_unknown_drops_later_matching_unknown_options() {
+    let content = r#"
+FooBar yes
+IgnoreUnknown UseKeychain,foo*,!fooqux
+FooBaz yes
+FooQux yes
+BarQux yes
+Host example.com
+    IgnoreUnknown hostonly
+    HostOnly yes
+"#;
+    let hosts = parse(content).unwrap();
+    let unknown: Vec<&String> = hosts
+        .iter()
+        .flat_map(|host| host.unknown_options.keys())
+        .collect();
+    // FooBar precedes the directive, FooQux is negated, and BarQux does not
+    // match; FooBaz and HostOnly are dropped.
+    assert_eq!(unknown, ["barqux", "foobar", "fooqux"]);
+    assert_eq!(
+        hosts[0].ignore_unknown.as_deref(),
+        Some("UseKeychain,foo*,!fooqux")
+    );
+}
+
+#[test]
+fn test_ignore_unknown_never_drops_known_keywords() {
+    let content = "IgnoreUnknown *\nHost example.com\n    User alice\n    Bogus 1\n";
+    let hosts = parse(content).unwrap();
+    let host = hosts
+        .iter()
+        .find(|host| host.host_patterns == ["example.com"])
+        .unwrap();
+    assert_eq!(host.user.as_deref(), Some("alice"));
+    assert!(hosts.iter().all(|host| host.unknown_options.is_empty()));
+}
+
+#[test]
+fn test_ignore_unknown_rejects_missing_or_extra_values() {
+    assert!(parse("IgnoreUnknown\n").is_err());
+    assert!(parse("IgnoreUnknown a b\n").is_err());
+}
+
+#[test]
+fn test_ignore_unknown_applies_to_later_cli_options() {
+    let options = [
+        "Foo=1".to_string(),
+        "IgnoreUnknown=foo,bar".to_string(),
+        "Foo=2".to_string(),
+        "Bar=3".to_string(),
+    ];
+    let overlay = parse_cli_options_silently(&options).unwrap().unwrap();
+    assert_eq!(overlay.unknown_options.keys().collect::<Vec<_>>(), ["foo"]);
+    assert_eq!(overlay.unknown_options["foo"], ["1"]);
+    assert_eq!(overlay.ignore_unknown.as_deref(), Some("foo,bar"));
+}
