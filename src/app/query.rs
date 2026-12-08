@@ -116,8 +116,10 @@ pub fn handle_query(query: &str) {
             );
         }
         "kex" | "kexalgorithms" => {
-            println!("curve25519-sha256\ncurve25519-sha256@libssh.org");
-            println!("ecdh-sha2-nistp256\necdh-sha2-nistp384\necdh-sha2-nistp521");
+            println!(
+                "{}",
+                bssh::ssh::tokio_client::supported_kex_names().join("\n")
+            );
         }
         "compression" => {
             // bssh can negotiate eager RFC 4253 zlib compression. Delayed

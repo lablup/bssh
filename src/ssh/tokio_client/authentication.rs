@@ -2503,8 +2503,6 @@ mod policy_execution_tests {
 
     #[test]
     fn local_rsa_signer_emits_the_selected_wire_signature_algorithm() {
-        use russh::keys::ssh_encoding::Decode as _;
-
         let directory = tempfile::TempDir::new().unwrap();
         let key_path = directory.path().join("rsa-key");
         crate::keygen::generate_rsa(&key_path, 2048, None).unwrap();
@@ -2515,10 +2513,9 @@ mod policy_execution_tests {
             None,
         ] {
             let encoded = sign_local_private_key(Arc::clone(&key), hash, b"authenticate").unwrap();
-            let mut reader = encoded.as_slice();
-            let signature = russh::keys::ssh_key::Signature::decode(&mut reader).unwrap();
+            // try_from rejects trailing bytes, so this also checks the blob is fully consumed.
+            let signature = russh::keys::ssh_key::Signature::try_from(encoded.as_slice()).unwrap();
             assert_eq!(signature.algorithm(), Algorithm::Rsa { hash });
-            assert!(reader.is_empty());
         }
     }
 

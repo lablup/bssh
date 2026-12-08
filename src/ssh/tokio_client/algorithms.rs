@@ -152,6 +152,18 @@ pub fn supported_cipher_names() -> Vec<String> {
         .collect()
 }
 
+/// Key exchange algorithms a configuration may name, as `ssh -Q kex` lists
+/// them: every algorithm russh implements except the `none` placeholder.
+#[must_use]
+pub fn supported_kex_names() -> Vec<String> {
+    kex::ALL_KEX_ALGORITHMS
+        .iter()
+        .map(|value| value.as_ref())
+        .filter(|value| *value != "none")
+        .map(str::to_string)
+        .collect()
+}
+
 #[must_use]
 pub fn supported_mac_names() -> Vec<String> {
     selectable_macs()
@@ -436,6 +448,32 @@ mod tests {
     }
 
     #[test]
+    fn post_quantum_kex_algorithms_resolve() {
+        for name in [
+            "mlkem768x25519-sha256",
+            "mlkem768nistp256-sha256",
+            "mlkem1024nistp384-sha384",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ] {
+            let resolved = resolve_kex(&[String::from(name)]).unwrap();
+            assert_eq!(resolved[0].as_ref(), name);
+            assert!(supported_kex_names().iter().any(|value| value == name));
+        }
+        // The OpenSSH 10 hybrid pair from a typical ~/.ssh/config line.
+        let resolved = resolve_kex(&[
+            String::from("mlkem768x25519-sha256"),
+            String::from("sntrup761x25519-sha512"),
+        ])
+        .unwrap();
+        assert_eq!(
+            &resolved[..2],
+            [kex::MLKEM768X25519_SHA256, kex::SNTRUP761X25519_SHA512]
+        );
+        assert!(!supported_kex_names().iter().any(|value| value == "none"));
+    }
+
+    #[test]
     fn configured_kex_preserves_protocol_extension_markers() {
         let resolved = resolve_kex(&[String::from("curve25519-sha256")]).unwrap();
         assert_eq!(resolved[0], kex::CURVE25519);
@@ -508,7 +546,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let nondefault = Algorithm::Dsa;
+        // SHA-1 `ssh-rsa` is supported but, as in OpenSSH, not offered by default.
+        let nondefault = Algorithm::Rsa { hash: None };
         assert!(!defaults.contains(&nondefault));
         let prepended = resolve_host_keys(&[format!("^{}", nondefault.as_ref())])
             .unwrap()
@@ -604,7 +643,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let nondefault = Algorithm::Dsa.to_string();
+        // SHA-1 `ssh-rsa` is supported but, as in OpenSSH, not offered by default.
+        let nondefault = Algorithm::Rsa { hash: None }.to_string();
         assert!(!defaults.contains(&nondefault));
         let prepended = resolve_pubkey_algorithms(&[format!("^{nondefault}")]).unwrap();
         assert_eq!(prepended.first(), Some(&nondefault));
