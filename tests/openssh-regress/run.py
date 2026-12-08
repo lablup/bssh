@@ -243,10 +243,31 @@ def prepare_client_wrapper(tree: Path, client: Path) -> Path:
     turns ordinary transfer tests into accidental stress tests. The padded
     wrapper keeps that fixture deterministic while still execing the exact
     requested client.
+
+    The OpenSSH scripts enumerate algorithms with `ssh -Q` and then create keys
+    and servers for each one using the reference ssh-keygen and sshd. A `-Q`
+    query is therefore answered with the candidate's list restricted to names
+    the reference ssh also reports, so algorithms newer than the pinned
+    OpenSSH release (such as ML-DSA composite keys) are not handed to tools
+    that cannot use them. Queries the reference does not understand pass
+    through unchanged.
     """
     wrapper = tree / "regress" / ".bssh-openssh-client"
     wrapper.parent.mkdir(parents=True, exist_ok=True)
-    contents = f'#!/bin/sh\nexec {shlex.quote(str(client))} "$@"\n#'.encode()
+    candidate = shlex.quote(str(client))
+    reference = shlex.quote(str(tree / "ssh"))
+    contents = (
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 2 ] && [ "$1" = "-Q" ] &&'
+        f' ref=$({reference} -Q "$2" 2>/dev/null); then\n'
+        f'  out=$({candidate} -Q "$2") || exit $?\n'
+        "  printf '%s\\n' \"$out\" | BSSH_REGRESS_REF=\"$ref\" awk"
+        " 'BEGIN { n = split(ENVIRON[\"BSSH_REGRESS_REF\"], a, \"\\n\");"
+        " for (i = 1; i <= n; i++) s[a[i]] = 1 } s[$0]'\n"
+        "  exit 0\n"
+        "fi\n"
+        f'exec {candidate} "$@"\n#'
+    ).encode()
     if len(contents) < CLIENT_WRAPPER_BYTES:
         contents += b"x" * (CLIENT_WRAPPER_BYTES - len(contents) - 1) + b"\n"
     wrapper.write_bytes(contents)

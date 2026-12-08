@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -107,11 +108,7 @@ class EnvironmentTests(unittest.TestCase):
             wrapper = Path(env["TEST_SSH_SSH"])
             self.assertEqual(wrapper.stat().st_size, openssh_regress.CLIENT_WRAPPER_BYTES)
             self.assertTrue(os.access(wrapper, os.X_OK))
-            self.assertTrue(
-                wrapper.read_text(encoding="utf-8").startswith(
-                    f'#!/bin/sh\nexec \'{client}\' "$@"\n#'
-                )
-            )
+            self.assertIn(f'exec \'{client}\' "$@"\n#', wrapper.read_text(encoding="utf-8"))
 
         expected = {
             "TEST_SSH_SCP",
@@ -131,6 +128,34 @@ class EnvironmentTests(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(env))
         self.assertEqual(env["MALLOC_OPTIONS"], "CFGJRSUX")
+
+    def test_client_wrapper_limits_queries_to_reference_algorithms(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            reference = tree / "ssh"
+            reference.write_text(
+                '#!/bin/sh\n[ "$2" = key ] || exit 1\nprintf "ssh-ed25519\\nssh-rsa\\n"\n',
+                encoding="utf-8",
+            )
+            client = tree / "candidate bssh"
+            client.write_text(
+                '#!/bin/sh\nif [ "$1" = -Q ]; then\n'
+                'printf "ssh-ed25519\\nssh-mldsa44-ed25519\\nssh-rsa\\n"\n'
+                'else echo "args:$*"; fi\n',
+                encoding="utf-8",
+            )
+            reference.chmod(0o700)
+            client.chmod(0o700)
+            wrapper = openssh_regress.prepare_client_wrapper(tree, client)
+
+            def run(*args: str) -> str:
+                return subprocess.run(
+                    [str(wrapper), *args], capture_output=True, text=True, check=True
+                ).stdout
+
+            self.assertEqual(run("-Q", "key"), "ssh-ed25519\nssh-rsa\n")
+            self.assertEqual(run("-Q", "cipher"), "ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa\n")
+            self.assertEqual(run("-V"), "args:-V\n")
 
     def test_process_timeout_terminates_the_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
