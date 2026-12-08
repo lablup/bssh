@@ -15,7 +15,8 @@
 //! SSH key generation module
 //!
 //! This module provides functionality for generating SSH key pairs in OpenSSH format,
-//! supporting ECDSA (NIST P-256, P-384, and P-521), Ed25519, and RSA algorithms.
+//! supporting ECDSA (NIST P-256, P-384, and P-521), Ed25519, RSA, and the
+//! post-quantum ML-DSA composite types (`mldsa44-ed25519`, `mldsa87-p384`).
 //! `bssh-keygen` generates ECDSA P-384 by default, following OpenSSH.
 //!
 //! # Example
@@ -40,6 +41,7 @@
 pub mod ecdsa;
 pub mod ed25519;
 pub mod files;
+pub mod mldsa;
 pub mod rsa;
 pub mod security_key;
 
@@ -55,7 +57,7 @@ pub struct GeneratedKey {
     pub public_key_openssh: String,
     /// SHA256 fingerprint of the public key
     pub fingerprint: String,
-    /// Key type (ed25519, ecdsa-BITS, or rsa-BITS)
+    /// Key type (ed25519, ecdsa-BITS, rsa-BITS, mldsa44-ed25519, or mldsa87-p384)
     pub key_type: String,
 }
 
@@ -129,7 +131,8 @@ pub fn generate_rsa(output_path: &Path, bits: u32, comment: Option<&str>) -> Res
 /// Generate a software key pair, replacing existing key files only with
 /// `overwrite`.
 ///
-/// `key_type` is `ecdsa`, `ed25519`, or `rsa`; `bits` is ignored for Ed25519.
+/// `key_type` is `ecdsa`, `ed25519`, `rsa`, `mldsa44-ed25519`, or
+/// `mldsa87-p384`; `bits` is ignored for the fixed-size types.
 /// The `generate_*` functions above always replace existing regular files.
 /// Without `overwrite`, an existing file at either path is refused, including
 /// one created after the caller checked for it, and is left unchanged.
@@ -150,7 +153,12 @@ pub fn generate_with_overwrite(
         "ecdsa" => ecdsa::generate_with_overwrite(output_path, bits, comment, overwrite),
         "ed25519" => ed25519::generate_with_overwrite(output_path, comment, overwrite),
         "rsa" => rsa::generate_with_overwrite(output_path, bits, comment, overwrite),
-        _ => anyhow::bail!("Unknown key type: {key_type}"),
+        other => match mldsa::MlDsaKeyType::from_name(other) {
+            Some(mldsa_type) => {
+                mldsa::generate_with_overwrite(mldsa_type, output_path, comment, overwrite)
+            }
+            None => anyhow::bail!("Unknown key type: {key_type}"),
+        },
     }
 }
 

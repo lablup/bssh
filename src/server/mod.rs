@@ -206,9 +206,7 @@ impl BsshServer {
         // and https://github.com/lablup/bssh/issues/220.
         // Like the client, never offer SHA-1 `ssh-rsa` host-key signatures.
         let base_preferred = russh::Preferred {
-            key: std::borrow::Cow::Borrowed(
-                crate::ssh::tokio_client::algorithms::default_host_key_algorithms(),
-            ),
+            key: std::borrow::Cow::Owned(advertised_host_key_algorithms(&keys)),
             ..russh::Preferred::DEFAULT
         };
         let preferred = if self.config.compression {
@@ -499,9 +497,46 @@ fn load_host_key(path: impl AsRef<Path>) -> Result<russh::keys::PrivateKey> {
         .with_context(|| format!("Failed to load host key from {}", path.display()))
 }
 
+/// Host-key algorithms the server advertises: the client defaults (OpenSSH's
+/// order, without SHA-1 `ssh-rsa`), followed by the algorithm of any loaded
+/// host key the defaults leave out, such as `ssh-mldsa87-p384`. Without the
+/// extension a server whose only key is of such a type would offer nothing.
+/// russh still offers only the entries a loaded key can serve.
+fn advertised_host_key_algorithms(keys: &[russh::keys::PrivateKey]) -> Vec<russh::keys::Algorithm> {
+    let mut algorithms =
+        crate::ssh::tokio_client::algorithms::default_host_key_algorithms().to_vec();
+    for key in keys {
+        let algorithm = key.algorithm();
+        let covered = algorithms
+            .iter()
+            .any(|candidate| match (candidate, &algorithm) {
+                (russh::keys::Algorithm::Rsa { .. }, russh::keys::Algorithm::Rsa { .. }) => true,
+                _ => candidate == &algorithm,
+            });
+        if !covered {
+            algorithms.push(algorithm);
+        }
+    }
+    algorithms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_host_keys_extend_defaults_with_loaded_key_types() {
+        use russh::keys::{Algorithm, PrivateKey};
+        let defaults = crate::ssh::tokio_client::algorithms::default_host_key_algorithms();
+
+        let ed25519 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        assert_eq!(advertised_host_key_algorithms(&[ed25519]), defaults);
+
+        let mldsa87 = PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa87P384).unwrap();
+        let advertised = advertised_host_key_algorithms(&[mldsa87.clone(), mldsa87]);
+        assert_eq!(&advertised[..defaults.len()], defaults);
+        assert_eq!(&advertised[defaults.len()..], [Algorithm::MlDsa87P384]);
+    }
 
     #[test]
     fn test_server_creation() {

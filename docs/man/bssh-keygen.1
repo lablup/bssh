@@ -21,7 +21,7 @@ bssh-keygen \- SSH key pair generation tool
 
 .SH DESCRIPTION
 .B bssh-keygen
-generates SSH key pairs in OpenSSH format. It supports ECDSA (NIST P-256, P-384, and P-521), Ed25519, RSA, and authenticator-backed ed25519-sk and ecdsa-sk algorithms.
+generates SSH key pairs in OpenSSH format. It supports ECDSA (NIST P-256, P-384, and P-521), Ed25519, RSA, the post-quantum ML-DSA composite types mldsa44-ed25519 and mldsa87-p384, and authenticator-backed ed25519-sk and ecdsa-sk algorithms.
 Generated keys are compatible with OpenSSH and can be used for SSH authentication.
 
 By default, bssh-keygen generates an ECDSA P-384 key pair, as OpenSSH
@@ -39,6 +39,10 @@ Specifies the type of key to generate. Supported types:
 .IP \fBed25519\fR 10
 Ed25519 elliptic curve key. Provides strong security with compact key size
 and fast operations.
+.IP \fBmldsa44-ed25519\fR 10
+Post-quantum composite key (\fBssh-mldsa44-ed25519\fR): ML-DSA-44 paired with Ed25519, as specified in draft-ietf-sshm-composite-sigs. A signature verifies only if both components verify. Compatible with OpenSSH 10.6 and later; OpenSSH 10.5 used the experimental name \fBssh-mldsa44-ed25519@openssh.com\fR and does not interoperate. Default file: \fI~/.ssh/id_mldsa44_ed25519\fR.
+.IP \fBmldsa87-p384\fR 10
+Post-quantum composite key (\fBssh-mldsa87-p384\fR): ML-DSA-87 paired with ECDSA P-384. OpenSSH does not implement this type yet, so it works only with peers that do, such as bssh-server. Default file: \fI~/.ssh/id_mldsa87_p384\fR.
 .IP \fBed25519-sk\fR 10
 Ed25519 FIDO security key. Requires a compatible attached authenticator.
 .IP \fBecdsa-sk\fR 10

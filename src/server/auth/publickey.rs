@@ -626,6 +626,8 @@ fn is_key_type(s: &str) -> bool {
             | "ecdsa-sha2-nistp521"
             | "sk-ssh-ed25519@openssh.com"
             | "sk-ecdsa-sha2-nistp256@openssh.com"
+            | "ssh-mldsa44-ed25519"
+            | "ssh-mldsa87-p384"
     )
 }
 
@@ -698,6 +700,8 @@ mod tests {
         assert!(is_key_type("ssh-ed25519"));
         assert!(is_key_type("ssh-rsa"));
         assert!(is_key_type("ecdsa-sha2-nistp256"));
+        assert!(is_key_type("ssh-mldsa44-ed25519"));
+        assert!(is_key_type("ssh-mldsa87-p384"));
         assert!(!is_key_type("no-pty"));
         assert!(!is_key_type("command=\"/bin/date\""));
     }
@@ -787,6 +791,30 @@ mod tests {
         assert!(result.is_ok());
         let key = result.unwrap();
         assert!(key.options.no_pty);
+    }
+
+    #[test]
+    fn test_parse_authorized_key_line_mldsa_composites() {
+        let verifier = PublicKeyVerifier::new(PublicKeyAuthConfig::default());
+        for algorithm in [
+            russh::keys::Algorithm::MlDsa44Ed25519,
+            russh::keys::Algorithm::MlDsa87P384,
+        ] {
+            let key = russh::keys::PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap();
+            let encoded = key.public_key().to_openssh().unwrap();
+
+            let plain = verifier
+                .parse_authorized_key_line(&format!("{encoded} pq@example"))
+                .unwrap();
+            assert_eq!(plain.key.algorithm(), algorithm);
+            assert_eq!(plain.comment, Some("pq@example".to_string()));
+
+            let restricted = verifier
+                .parse_authorized_key_line(&format!("no-pty {encoded}"))
+                .unwrap();
+            assert!(restricted.options.no_pty);
+            assert_eq!(&restricted.key, key.public_key());
+        }
     }
 
     #[test]

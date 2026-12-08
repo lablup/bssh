@@ -95,7 +95,7 @@ argon2 = "0.6"
 rand = "0.10"
 # Pinned to match russh's ssh-key (0.66.1 uses =0.7.0-rc.13) so the workspace
 # resolves a single ssh-key version instead of 0.6 + 0.7-rc side by side.
-ssh-key = { version = "=0.7.0-rc.13", features = ["std"] }
+ssh-key = { version = "=0.7.0-rc.13", features = ["std", "mldsa44-ed25519", "mldsa87-p384"] }
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 serde_json = "1.0"
 opentelemetry = "0.33"

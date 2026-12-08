@@ -18,14 +18,17 @@ use bssh::diagnosticln as eprintln;
 
 /// Key types bssh can verify and authenticate with, as `(plain, certificate)`
 /// name pairs in the order the reference `ssh -Q key` prints them. The
-/// FIDO `sk-*` certificate names do not derive from their plain names by
-/// suffixing, so the table spells both out.
+/// FIDO `sk-*` and composite ML-DSA certificate names do not derive from
+/// their plain names by suffixing, so the table spells both out.
 const KEY_TYPES: &[(&str, &str)] = &[
     ("ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"),
     (
         "sk-ssh-ed25519@openssh.com",
         "sk-ssh-ed25519-cert-v01@openssh.com",
     ),
+    ("ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519-cert"),
+    // OpenSSH does not implement mldsa87-p384; bssh lists it with mldsa44.
+    ("ssh-mldsa87-p384", "ssh-mldsa87-p384-cert"),
     (
         "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp256-cert-v01@openssh.com",
@@ -163,8 +166,9 @@ mod tests {
         }
     }
 
-    /// Reference lists from the pinned OpenSSH 10.3p1 `ssh -Q`, minus the
-    /// `webauthn-sk-*` signature names bssh does not verify.
+    /// Reference lists from OpenSSH 10.6p1 `ssh -Q`, minus the
+    /// `webauthn-sk-*` signature names bssh does not verify, plus
+    /// `ssh-mldsa87-p384`, which OpenSSH does not implement.
     #[test]
     fn key_queries_match_the_reference_client_order() {
         assert!(is_supported_query("key-cert"));
@@ -173,6 +177,8 @@ mod tests {
             [
                 "ssh-ed25519",
                 "sk-ssh-ed25519@openssh.com",
+                "ssh-mldsa44-ed25519",
+                "ssh-mldsa87-p384",
                 "ecdsa-sha2-nistp256",
                 "ecdsa-sha2-nistp384",
                 "ecdsa-sha2-nistp521",
@@ -185,6 +191,8 @@ mod tests {
             [
                 "ssh-ed25519-cert-v01@openssh.com",
                 "sk-ssh-ed25519-cert-v01@openssh.com",
+                "ssh-mldsa44-ed25519-cert",
+                "ssh-mldsa87-p384-cert",
                 "ecdsa-sha2-nistp256-cert-v01@openssh.com",
                 "ecdsa-sha2-nistp384-cert-v01@openssh.com",
                 "ecdsa-sha2-nistp521-cert-v01@openssh.com",
@@ -202,7 +210,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            &key_sig_names()[14..],
+            &key_sig_names()[18..],
             [
                 "rsa-sha2-256",
                 "rsa-sha2-256-cert-v01@openssh.com",
@@ -210,7 +218,7 @@ mod tests {
                 "rsa-sha2-512-cert-v01@openssh.com",
             ]
         );
-        assert_eq!(key_sig_names().len(), 18);
+        assert_eq!(key_sig_names().len(), 22);
         assert!(!key_sig_names().iter().any(|name| name.contains("webauthn")));
     }
 

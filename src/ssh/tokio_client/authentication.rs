@@ -452,6 +452,22 @@ pub(crate) fn public_key_allowed(
     accepted.contains(&algorithm.to_string())
 }
 
+/// The experimental ML-DSA name OpenSSH 10.5 wrote into key files
+/// (`ssh-mldsa44-ed25519@openssh.com`). OpenSSH 10.6 renamed it to the
+/// draft-ietf-sshm-composite-sigs name that ssh-key implements, so such a key
+/// parses only as an opaque algorithm and cannot sign.
+pub(crate) fn legacy_mldsa_key_name(algorithm: &russh::keys::ssh_key::Algorithm) -> Option<&str> {
+    match algorithm {
+        russh::keys::ssh_key::Algorithm::Other(name)
+            if name.as_str().starts_with("ssh-mldsa")
+                && name.as_str().ends_with("@openssh.com") =>
+        {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn policy_hashes(
     algorithm: &russh::keys::ssh_key::Algorithm,
     accepted: &[String],
@@ -2449,6 +2465,20 @@ mod policy_execution_tests {
         .unwrap();
         assert!(certificate_policy_hashes(&rsa, &cert_sha1_opt_in).contains(&None));
         assert!(!public_key_allowed(&rsa, &["ssh-ed25519".into()]));
+    }
+
+    #[test]
+    fn legacy_openssh_mldsa_key_names_are_recognized() {
+        use russh::keys::ssh_key::{Algorithm, AlgorithmName};
+        let legacy =
+            Algorithm::Other(AlgorithmName::new("ssh-mldsa44-ed25519@openssh.com").unwrap());
+        assert_eq!(
+            legacy_mldsa_key_name(&legacy),
+            Some("ssh-mldsa44-ed25519@openssh.com")
+        );
+        assert_eq!(legacy_mldsa_key_name(&Algorithm::MlDsa44Ed25519), None);
+        let unrelated = Algorithm::Other(AlgorithmName::new("ssh-foo@example.com").unwrap());
+        assert_eq!(legacy_mldsa_key_name(&unrelated), None);
     }
 
     #[tokio::test]
