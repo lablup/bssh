@@ -139,9 +139,9 @@ class EnvironmentTests(unittest.TestCase):
             )
             client = tree / "candidate bssh"
             client.write_text(
-                '#!/bin/sh\nif [ "$1" = -Q ]; then\n'
+                '#!/bin/sh\ncase " $* " in *" -Q "*)\n'
                 'printf "ssh-ed25519\\nssh-mldsa44-ed25519\\nssh-rsa\\n"\n'
-                'else echo "args:$*"; fi\n',
+                ';; *) echo "args:$*" ;; esac\n',
                 encoding="utf-8",
             )
             reference.chmod(0o700)
@@ -155,7 +155,9 @@ class EnvironmentTests(unittest.TestCase):
 
             self.assertEqual(run("-Q", "key"), "ssh-ed25519\nssh-rsa\n")
             self.assertEqual(run("-Q", "cipher"), "ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa\n")
+            self.assertEqual(run("-E/tmp/log", "-Q", "key"), "ssh-ed25519\nssh-rsa\n")
             self.assertEqual(run("-V"), "args:-V\n")
+            self.assertEqual(run("-Q", "key", "host"), "ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa\n")
 
     def test_process_timeout_terminates_the_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
