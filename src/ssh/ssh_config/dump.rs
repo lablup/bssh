@@ -664,6 +664,7 @@ fn identity_files(config: &SshHostConfig) -> Vec<String> {
         "id_ecdsa_sk",
         "id_ed25519",
         "id_ed25519_sk",
+        "id_mldsa44_ed25519",
     ];
     let is_expanded_default = dirs::home_dir().is_some_and(|home| {
         config.identity_files.len() == default_names.len()
@@ -750,7 +751,7 @@ fn format_rekey(limit: RekeyLimit) -> Vec<String> {
     vec![data.to_string(), time.to_string()]
 }
 
-const DEFAULT_HOSTBASED_ACCEPTED_ALGORITHMS: &str = "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256";
+const DEFAULT_HOSTBASED_ACCEPTED_ALGORITHMS: &str = "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-mldsa44-ed25519-cert,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-mldsa44-ed25519";
 
 const DEFAULT_CA_SIGNATURE_ALGORITHMS: &str = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256";
 
@@ -775,6 +776,10 @@ const SUPPORTED_SIGNATURE_ALGORITHMS: &[&str] = &[
     "rsa-sha2-256-cert-v01@openssh.com",
     "rsa-sha2-512",
     "rsa-sha2-512-cert-v01@openssh.com",
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa44-ed25519-cert",
+    "ssh-mldsa87-p384",
+    "ssh-mldsa87-p384-cert",
 ];
 
 fn resolve_signature_policy(configured: &[String], defaults: &str) -> Result<String> {

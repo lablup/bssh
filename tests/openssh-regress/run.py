@@ -31,6 +31,27 @@ PIN_FILE = HERE / "openssh-version"
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 16 * 1024 * 1024
 CLIENT_WRAPPER_BYTES = 1024 * 1024
+# A call consisting only of `-E` log options and `-Q <query>` is answered with
+# the candidate's list restricted to names the reference ssh also reports.
+QUERY_FILTER_WRAPPER = """#!/bin/sh
+query= prev= other=
+for arg in "$@"; do
+  if [ "$prev" = -Q ]; then query=$arg
+  elif [ "$prev" = -E ]; then :
+  else
+    case "$arg" in -Q|-E|-E?*) ;; *) other=1 ;; esac
+  fi
+  prev=$arg
+done
+if [ -n "$query" ] && [ -z "$other" ] &&
+  ref=$(@REFERENCE@ -Q "$query" 2>/dev/null); then
+  out=$(@CANDIDATE@ "$@") || exit $?
+  printf '%s\\n' "$out" | BSSH_REGRESS_REF="$ref" awk \\
+    'BEGIN { n = split(ENVIRON["BSSH_REGRESS_REF"], a, "\\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 } s[$0]'
+  exit 0
+fi
+exec @CANDIDATE@ "$@"
+#"""
 TRUNCATION_NOTICE = b"\n...[output truncated by harness]...\n"
 FAILURE_PATTERN = re.compile(
     r"(?:^|\b)(?:FAIL(?:ED)?|FATAL|ERROR|Error|error|timed out|unexpected argument)(?:\b|:)",
@@ -243,10 +264,25 @@ def prepare_client_wrapper(tree: Path, client: Path) -> Path:
     turns ordinary transfer tests into accidental stress tests. The padded
     wrapper keeps that fixture deterministic while still execing the exact
     requested client.
+
+    The OpenSSH scripts enumerate algorithms with `ssh -Q` (through their log
+    wrapper, so the call also carries `-E<logfile>`) and then create keys
+    and servers for each one using the reference ssh-keygen and sshd. A `-Q`
+    query is therefore answered with the candidate's list restricted to names
+    the reference ssh also reports, so algorithms newer than the pinned
+    OpenSSH release (such as ML-DSA composite keys) are not handed to tools
+    that cannot use them. Queries the reference does not understand pass
+    through unchanged.
     """
     wrapper = tree / "regress" / ".bssh-openssh-client"
     wrapper.parent.mkdir(parents=True, exist_ok=True)
-    contents = f'#!/bin/sh\nexec {shlex.quote(str(client))} "$@"\n#'.encode()
+    candidate = shlex.quote(str(client))
+    reference = shlex.quote(str(tree / "ssh"))
+    contents = (
+        QUERY_FILTER_WRAPPER.replace("@REFERENCE@", reference)
+        .replace("@CANDIDATE@", candidate)
+        .encode()
+    )
     if len(contents) < CLIENT_WRAPPER_BYTES:
         contents += b"x" * (CLIENT_WRAPPER_BYTES - len(contents) - 1) + b"\n"
     wrapper.write_bytes(contents)

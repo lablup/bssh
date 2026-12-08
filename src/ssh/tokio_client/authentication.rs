@@ -452,6 +452,22 @@ pub(crate) fn public_key_allowed(
     accepted.contains(&algorithm.to_string())
 }
 
+/// The experimental ML-DSA name OpenSSH 10.5 wrote into key files
+/// (`ssh-mldsa44-ed25519@openssh.com`). OpenSSH 10.6 renamed it to the
+/// draft-ietf-sshm-composite-sigs name that ssh-key implements, so such a key
+/// parses only as an opaque algorithm and cannot sign.
+pub(crate) fn legacy_mldsa_key_name(algorithm: &russh::keys::ssh_key::Algorithm) -> Option<&str> {
+    match algorithm {
+        russh::keys::ssh_key::Algorithm::Other(name)
+            if name.as_str().starts_with("ssh-mldsa")
+                && name.as_str().ends_with("@openssh.com") =>
+        {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn policy_hashes(
     algorithm: &russh::keys::ssh_key::Algorithm,
     accepted: &[String],
@@ -2451,6 +2467,20 @@ mod policy_execution_tests {
         assert!(!public_key_allowed(&rsa, &["ssh-ed25519".into()]));
     }
 
+    #[test]
+    fn legacy_openssh_mldsa_key_names_are_recognized() {
+        use russh::keys::ssh_key::{Algorithm, AlgorithmName};
+        let legacy =
+            Algorithm::Other(AlgorithmName::new("ssh-mldsa44-ed25519@openssh.com").unwrap());
+        assert_eq!(
+            legacy_mldsa_key_name(&legacy),
+            Some("ssh-mldsa44-ed25519@openssh.com")
+        );
+        assert_eq!(legacy_mldsa_key_name(&Algorithm::MlDsa44Ed25519), None);
+        let unrelated = Algorithm::Other(AlgorithmName::new("ssh-foo@example.com").unwrap());
+        assert_eq!(legacy_mldsa_key_name(&unrelated), None);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn prompt_mutex_serializes_only_actual_user_interactions() {
@@ -2503,8 +2533,6 @@ mod policy_execution_tests {
 
     #[test]
     fn local_rsa_signer_emits_the_selected_wire_signature_algorithm() {
-        use russh::keys::ssh_encoding::Decode as _;
-
         let directory = tempfile::TempDir::new().unwrap();
         let key_path = directory.path().join("rsa-key");
         crate::keygen::generate_rsa(&key_path, 2048, None).unwrap();
@@ -2515,10 +2543,9 @@ mod policy_execution_tests {
             None,
         ] {
             let encoded = sign_local_private_key(Arc::clone(&key), hash, b"authenticate").unwrap();
-            let mut reader = encoded.as_slice();
-            let signature = russh::keys::ssh_key::Signature::decode(&mut reader).unwrap();
+            // try_from rejects trailing bytes, so this also checks the blob is fully consumed.
+            let signature = russh::keys::ssh_key::Signature::try_from(encoded.as_slice()).unwrap();
             assert_eq!(signature.algorithm(), Algorithm::Rsa { hash });
-            assert!(reader.is_empty());
         }
     }
 

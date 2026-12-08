@@ -85,7 +85,7 @@ enum Commands {
 
     /// Generate host keys
     GenHostKey {
-        /// Key type (ed25519 or rsa)
+        /// Key type (ed25519, rsa, mldsa44-ed25519, or mldsa87-p384)
         #[arg(short = 't', long, default_value = "ed25519", value_name = "TYPE")]
         key_type: String,
 
@@ -366,7 +366,8 @@ fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32) -> Result<(
     use russh::keys::PrivateKey;
     use ssh_key::LineEnding;
 
-    let key = match key_type.to_lowercase().as_str() {
+    let key_type = key_type.to_lowercase();
+    let key = match key_type.as_str() {
         "ed25519" => {
             tracing::info!("Generating Ed25519 host key");
             PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
@@ -376,8 +377,18 @@ fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32) -> Result<(
             tracing::info!(bits, "Generating RSA host key");
             bssh::keygen::rsa::random_key(bits)?
         }
-        _ => {
-            anyhow::bail!("Unknown key type: {}. Use 'ed25519' or 'rsa'", key_type);
+        other => {
+            let Some(mldsa_type) = bssh::keygen::mldsa::MlDsaKeyType::from_name(other) else {
+                anyhow::bail!(
+                    "Unknown key type: {key_type}. Use 'ed25519', 'rsa', 'mldsa44-ed25519', or 'mldsa87-p384'"
+                );
+            };
+            tracing::info!(
+                key_type = mldsa_type.name(),
+                "Generating ML-DSA composite host key"
+            );
+            PrivateKey::random(&mut rand::rng(), mldsa_type.algorithm())
+                .with_context(|| format!("Failed to generate {} key", mldsa_type.name()))?
         }
     };
 

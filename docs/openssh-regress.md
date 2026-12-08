@@ -20,6 +20,8 @@ The first full invocation builds `target/debug/bssh`, clones `V_10_3_P1` under `
 
 Each client runs through a padded 1 MiB shell wrapper. OpenSSH's upstream `test-exec.sh` copies its SSH executable into the generic transfer fixture; using the Rust debug binary directly would make that fixture hundreds of MiB on some platforms and turn compatibility checks into debug-symbol transfer benchmarks. The wrapper executes the exact candidate or reference client while keeping fixture size stable across platforms.
 
+The wrapper also answers a two-argument `ssh -Q <query>` with the candidate's list restricted to names the pinned reference `ssh` reports for the same query. The upstream scripts create a key and an sshd configuration for every listed algorithm using the reference ssh-keygen and sshd, so an algorithm bssh supports but the pinned OpenSSH release does not (for example ML-DSA composite keys against V_10_3_P1) would otherwise fail every test. Queries the reference does not understand pass through unchanged.
+
 `make openssh-regress-update` writes the full per-test table to `tests/openssh-regress/results.json` and updates the current platform's minimum passing and eligible-result floors in `baseline.json`. Review both diffs before committing them. Never update the baseline merely to make an unexplained regression green.
 
 ## Interpret results

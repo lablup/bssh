@@ -283,7 +283,7 @@ fn signature_algorithm_modifiers_resolve_against_independent_defaults() {
         (
             "HostbasedAcceptedAlgorithms +ssh-rsa\n",
             "hostbasedacceptedalgorithms",
-            ",rsa-sha2-256,ssh-rsa",
+            ",rsa-sha2-256,ssh-mldsa44-ed25519,ssh-rsa",
         ),
         (
             "HostbasedAcceptedAlgorithms -*cert*\n",

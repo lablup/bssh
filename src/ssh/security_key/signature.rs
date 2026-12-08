@@ -72,8 +72,8 @@ pub fn encode_signature(
             }
             let mut inner = Vec::new();
             for component in [&response.sig_r, &response.sig_s] {
-                Mpint::from_positive_bytes(component)
-                    .encode(&mut inner)
+                Mpint::from_bytes(component)
+                    .and_then(|mpint| mpint.encode(&mut inner))
                     .map_err(|_| SecurityKeyError::InvalidResponse("malformed ECDSA component"))?;
             }
             inner
@@ -93,7 +93,6 @@ pub fn encode_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::ssh_encoding::Decode;
     use russh::keys::ssh_key::{Algorithm, Signature};
 
     fn response(sig_r: &[u8], sig_s: &[u8]) -> SkSignResponse {
@@ -119,7 +118,7 @@ mod tests {
         expected.extend_from_slice(&0x1234_5678u32.to_be_bytes());
         assert_eq!(blob, expected);
 
-        let decoded = Signature::decode(&mut blob.as_slice()).unwrap();
+        let decoded = Signature::try_from(blob.as_slice()).unwrap();
         assert_eq!(decoded.algorithm(), Algorithm::SkEd25519);
         assert_eq!(&decoded.as_bytes()[..64], &sig);
         assert_eq!(&decoded.as_bytes()[64..], &[0x01, 0x12, 0x34, 0x56, 0x78]);
@@ -147,7 +146,7 @@ mod tests {
         expected.extend_from_slice(&0x1234_5678u32.to_be_bytes());
         assert_eq!(blob, expected);
 
-        let decoded = Signature::decode(&mut blob.as_slice()).unwrap();
+        let decoded = Signature::try_from(blob.as_slice()).unwrap();
         assert_eq!(decoded.algorithm(), Algorithm::SkEcdsaSha2NistP256);
         assert_eq!(decoded.as_bytes().len(), inner.len() + 5);
     }

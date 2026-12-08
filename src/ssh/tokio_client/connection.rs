@@ -1508,8 +1508,8 @@ impl ConnectionInfoState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         info.kex_algorithm = Some(names.kex.as_ref().to_string());
         info.host_key_algorithm = Some(names.key.as_str().to_string());
-        info.cipher_client_to_server = Some(names.cipher.as_ref().to_string());
-        info.cipher_server_to_client = Some(names.cipher.as_ref().to_string());
+        info.cipher_client_to_server = Some(names.client_cipher.as_ref().to_string());
+        info.cipher_server_to_client = Some(names.server_cipher.as_ref().to_string());
         info.mac_client_to_server = Some(names.client_mac.as_ref().to_string());
         info.mac_server_to_client = Some(names.server_mac.as_ref().to_string());
         info.compression_client_to_server =
@@ -3597,13 +3597,13 @@ fn kex_diagnostic_lines(names: &russh::Names) -> [String; 5] {
         format!("debug1: kex: host key algorithm: {}", names.key.as_str()),
         format!(
             "debug1: kex: client->server cipher: {} MAC: {} compression: {}",
-            names.cipher.as_ref(),
+            names.client_cipher.as_ref(),
             names.client_mac.as_ref(),
             compression_name(&names.client_compression),
         ),
         format!(
             "debug1: kex: server->client cipher: {} MAC: {} compression: {}",
-            names.cipher.as_ref(),
+            names.server_cipher.as_ref(),
             names.server_mac.as_ref(),
             compression_name(&names.server_compression),
         ),

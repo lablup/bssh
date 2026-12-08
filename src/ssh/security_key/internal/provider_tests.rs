@@ -18,7 +18,6 @@
 use std::sync::{Arc, Mutex};
 
 use p256::ecdsa::signature::Verifier as _;
-use russh::keys::ssh_encoding::Decode as _;
 use russh::keys::ssh_key::Signature;
 use russh::keys::ssh_key::public::{Ed25519PublicKey, KeyData, SkEcdsaSha2NistP256, SkEd25519};
 
@@ -82,7 +81,7 @@ pub(super) fn public_key(device: &MockAuthenticator) -> KeyData {
 }
 
 pub(super) fn verify(public: &KeyData, blob: &[u8]) {
-    let signature = Signature::decode(&mut &blob[..]).unwrap();
+    let signature = Signature::try_from(blob).unwrap();
     public.verify(DATA, &signature).unwrap();
 }
 
@@ -134,7 +133,7 @@ fn a_mutated_signature_does_not_verify() {
         .unwrap();
     response.counter += 1;
     let blob = encode_signature(SkAlgorithm::Ed25519, &response).unwrap();
-    let signature = Signature::decode(&mut &blob[..]).unwrap();
+    let signature = Signature::try_from(blob.as_slice()).unwrap();
     assert!(
         public_key(&devices[0].lock().unwrap())
             .verify(DATA, &signature)

@@ -672,6 +672,17 @@ impl AuthContext {
                     self.policy.security_key_provider.clone(),
                 ));
             }
+            if let Some(name) = identity
+                .algorithm
+                .as_ref()
+                .and_then(crate::ssh::tokio_client::authentication::legacy_mldsa_key_name)
+            {
+                tracing::warn!(
+                    path = %identity.path.display(),
+                    "Skipping identity of type {name}: this experimental OpenSSH 10.5 ML-DSA name is \
+                     unsupported; regenerate the key with OpenSSH 10.6+ or `bssh-keygen -t mldsa44-ed25519`"
+                );
+            }
             if identity.algorithm.as_ref().is_none_or(|algorithm| {
                 crate::ssh::tokio_client::authentication::public_key_allowed(algorithm, &accepted)
             }) {
@@ -700,6 +711,7 @@ impl AuthContext {
             "id_ecdsa",
             "id_ecdsa_sk",
             "id_dsa",
+            "id_mldsa44_ed25519",
         ]
         .into_iter()
         .map(|name| ssh_dir.join(name))
@@ -755,6 +767,7 @@ mod tests {
             "id_ed25519",
             "id_rsa",
             "id_ecdsa",
+            "id_mldsa44_ed25519",
         ] {
             assert!(names.iter().any(|found| found == name), "{name}: {names:?}");
         }

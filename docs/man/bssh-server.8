@@ -103,7 +103,7 @@ File is created with secure permissions (0600).
 .SS gen-host-key Options
 .TP
 .BR \-t ", " \-\-type " " \fITYPE\fR
-Key type to generate: \fBed25519\fR (recommended) or \fBrsa\fR.
+Key type to generate: \fBed25519\fR (recommended), \fBrsa\fR, or one of the post-quantum ML-DSA composite types \fBmldsa44-ed25519\fR (OpenSSH 10.6 and later clients) and \fBmldsa87-p384\fR.
 Default: ed25519
 
 .TP
@@ -249,6 +249,9 @@ bssh-server gen-host-key -t ed25519 -o /etc/bssh/ssh_host_ed25519_key
 
 # Generate RSA key
 bssh-server gen-host-key -t rsa -o /etc/bssh/ssh_host_rsa_key --bits 4096
+
+# Generate a post-quantum ML-DSA-44/Ed25519 composite key
+bssh-server gen-host-key -t mldsa44-ed25519 -o /etc/bssh/ssh_host_mldsa44_ed25519_key
 .fi
 
 .SS Hash Password for Configuration

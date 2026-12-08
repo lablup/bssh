@@ -53,7 +53,8 @@ const DEFAULT_RSA_BITS: u32 = 4096;
 #[command(version)]
 #[command(about = "Generate SSH key pairs in OpenSSH format", long_about = None)]
 struct Cli {
-    /// Key type: ecdsa (default), ed25519, rsa, ed25519-sk, or ecdsa-sk
+    /// Key type: ecdsa (default), ed25519, rsa, mldsa44-ed25519, mldsa87-p384,
+    /// ed25519-sk, or ecdsa-sk
     #[arg(
         short = 't',
         long = "type",
@@ -67,7 +68,7 @@ struct Cli {
     output: Option<PathBuf>,
 
     /// Key bits. RSA: 2048-16384, default 4096; ECDSA: 256, 384, or 521,
-    /// default 384. Ignored for ed25519.
+    /// default 384. Ignored for ed25519 and the mldsa types.
     #[arg(short = 'b', long = "bits", value_name = "BITS")]
     bits: Option<u32>,
 
@@ -123,9 +124,10 @@ fn main() -> Result<()> {
 
     // Validate key type early
     let key_type = cli.key_type.to_lowercase();
-    if !matches!(key_type.as_str(), "ecdsa" | "ed25519" | "rsa") {
+    let mldsa_type = keygen::mldsa::MlDsaKeyType::from_name(&key_type);
+    if mldsa_type.is_none() && !matches!(key_type.as_str(), "ecdsa" | "ed25519" | "rsa") {
         anyhow::bail!(
-            "Unknown key type: '{}'. Supported types: ecdsa (default), ed25519, rsa, ed25519-sk, ecdsa-sk",
+            "Unknown key type: '{}'. Supported types: ecdsa (default), ed25519, rsa, mldsa44-ed25519, mldsa87-p384, ed25519-sk, ecdsa-sk",
             cli.key_type
         );
     }
@@ -149,7 +151,7 @@ fn main() -> Result<()> {
                 "ecdsa" => ssh_dir.join("id_ecdsa"),
                 "ed25519" => ssh_dir.join("id_ed25519"),
                 "rsa" => ssh_dir.join("id_rsa"),
-                _ => unreachable!(),
+                _ => ssh_dir.join(mldsa_type.expect("validated key type").default_file_name()),
             }
         }
     };

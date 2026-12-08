@@ -1223,6 +1223,8 @@ fn algorithm_display_name(key: &PublicKey) -> String {
         Algorithm::Dsa => "DSA".to_string(),
         Algorithm::SkEd25519 => "ED25519-SK".to_string(),
         Algorithm::SkEcdsaSha2NistP256 => "ECDSA-SK".to_string(),
+        Algorithm::MlDsa44Ed25519 => "MLDSA44-ED25519".to_string(),
+        Algorithm::MlDsa87P384 => "MLDSA87-P384".to_string(),
         other => other.as_str().to_uppercase(),
     }
 }

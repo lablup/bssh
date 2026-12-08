@@ -152,6 +152,18 @@ pub fn supported_cipher_names() -> Vec<String> {
         .collect()
 }
 
+/// Key exchange algorithms a configuration may name, as `ssh -Q kex` lists
+/// them: every algorithm russh implements except the `none` placeholder.
+#[must_use]
+pub fn supported_kex_names() -> Vec<String> {
+    kex::ALL_KEX_ALGORITHMS
+        .iter()
+        .map(|value| value.as_ref())
+        .filter(|value| *value != "none")
+        .map(str::to_string)
+        .collect()
+}
+
 #[must_use]
 pub fn supported_mac_names() -> Vec<String> {
     selectable_macs()
@@ -221,8 +233,10 @@ fn supported_key_algorithms() -> Vec<Algorithm> {
 }
 
 /// OpenSSH's default plain host-key order (`KEX_DEFAULT_PK_ALG` in
-/// `myproposal.h`): Ed25519, the ECDSA curves, the FIDO `sk-*` types, then
-/// the SHA-2 RSA signatures. The SHA-1 `ssh-rsa` signature is not offered;
+/// `myproposal.h`): Ed25519, the ECDSA curves, the FIDO `sk-*` types, the
+/// SHA-2 RSA signatures, then the post-quantum `ssh-mldsa44-ed25519`
+/// composite (OpenSSH 10.6). `ssh-mldsa87-p384` is supported but, as OpenSSH
+/// does not implement it, is offered only when configured. The SHA-1 `ssh-rsa` signature is not offered;
 /// `HostKeyAlgorithms +ssh-rsa` opts back in. bssh does not verify
 /// `webauthn-sk-ecdsa-sha2-nistp256@openssh.com`, so that entry is absent.
 pub(crate) fn default_host_key_algorithms() -> &'static [Algorithm] {
@@ -246,6 +260,7 @@ pub(crate) fn default_host_key_algorithms() -> &'static [Algorithm] {
             Algorithm::Rsa {
                 hash: Some(russh::keys::HashAlg::Sha256),
             },
+            Algorithm::MlDsa44Ed25519,
         ]
     });
     &DEFAULTS
@@ -261,6 +276,13 @@ pub(crate) struct HostKeyAlgorithms {
 }
 
 const CERTIFICATE_SUFFIX: &str = "-cert-v01@openssh.com";
+
+/// Whether `name` is a certificate algorithm. OpenSSH names most of them
+/// `*-cert-v01@openssh.com`, but the composite ML-DSA certificates follow
+/// draft-ietf-sshm-composite-sigs and end in `-cert` (`ssh-mldsa44-ed25519-cert`).
+fn is_certificate_name(name: &str) -> bool {
+    name.ends_with(CERTIFICATE_SUFFIX) || name.ends_with("-cert")
+}
 
 /// Certificate names first, then plain names, as OpenSSH orders them.
 fn host_key_names(algorithms: &[Algorithm]) -> Vec<String> {
@@ -290,7 +312,7 @@ pub(crate) fn resolve_host_keys(values: &[String]) -> Result<HostKeyAlgorithms, 
     )?;
     let mut policy = HostKeyAlgorithms::default();
     for name in resolved {
-        let (parsed, list) = if name.ends_with(CERTIFICATE_SUFFIX) {
+        let (parsed, list) = if is_certificate_name(&name) {
             (certificate_algorithm(&name), &mut policy.certificates)
         } else {
             (Algorithm::new(&name), &mut policy.keys)
@@ -436,6 +458,53 @@ mod tests {
     }
 
     #[test]
+    fn composite_mldsa_names_resolve_as_keys_and_certificates() {
+        let policy = resolve_host_keys(&[
+            String::from("ssh-mldsa87-p384-cert"),
+            String::from("ssh-mldsa87-p384"),
+        ])
+        .unwrap();
+        assert_eq!(policy.certificates, vec![Algorithm::MlDsa87P384]);
+        assert_eq!(policy.keys, vec![Algorithm::MlDsa87P384]);
+
+        // mldsa87-p384 is selectable but, as in OpenSSH, not a default.
+        assert!(!default_pubkey_algorithms().contains(&String::from("ssh-mldsa87-p384")));
+        let appended = resolve_pubkey_algorithms(&[String::from("+ssh-mldsa87-p384")]).unwrap();
+        assert_eq!(
+            appended.last().map(String::as_str),
+            Some("ssh-mldsa87-p384")
+        );
+        let removed = resolve_pubkey_algorithms(&[String::from("-ssh-mldsa*")]).unwrap();
+        assert!(!removed.iter().any(|name| name.contains("mldsa")));
+    }
+
+    #[test]
+    fn post_quantum_kex_algorithms_resolve() {
+        for name in [
+            "mlkem768x25519-sha256",
+            "mlkem768nistp256-sha256",
+            "mlkem1024nistp384-sha384",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ] {
+            let resolved = resolve_kex(&[String::from(name)]).unwrap();
+            assert_eq!(resolved[0].as_ref(), name);
+            assert!(supported_kex_names().iter().any(|value| value == name));
+        }
+        // The OpenSSH 10 hybrid pair from a typical ~/.ssh/config line.
+        let resolved = resolve_kex(&[
+            String::from("mlkem768x25519-sha256"),
+            String::from("sntrup761x25519-sha512"),
+        ])
+        .unwrap();
+        assert_eq!(
+            &resolved[..2],
+            [kex::MLKEM768X25519_SHA256, kex::SNTRUP761X25519_SHA512]
+        );
+        assert!(!supported_kex_names().iter().any(|value| value == "none"));
+    }
+
+    #[test]
     fn configured_kex_preserves_protocol_extension_markers() {
         let resolved = resolve_kex(&[String::from("curve25519-sha256")]).unwrap();
         assert_eq!(resolved[0], kex::CURVE25519);
@@ -508,7 +577,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let nondefault = Algorithm::Dsa;
+        // SHA-1 `ssh-rsa` is supported but, as in OpenSSH, not offered by default.
+        let nondefault = Algorithm::Rsa { hash: None };
         assert!(!defaults.contains(&nondefault));
         let prepended = resolve_host_keys(&[format!("^{}", nondefault.as_ref())])
             .unwrap()
@@ -604,7 +674,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let nondefault = Algorithm::Dsa.to_string();
+        // SHA-1 `ssh-rsa` is supported but, as in OpenSSH, not offered by default.
+        let nondefault = Algorithm::Rsa { hash: None }.to_string();
         assert!(!defaults.contains(&nondefault));
         let prepended = resolve_pubkey_algorithms(&[format!("^{nondefault}")]).unwrap();
         assert_eq!(prepended.first(), Some(&nondefault));
@@ -631,6 +702,7 @@ mod tests {
             "sk-ecdsa-sha2-nistp256@openssh.com",
             "rsa-sha2-512",
             "rsa-sha2-256",
+            "ssh-mldsa44-ed25519",
         ];
         let plain = default_host_key_algorithms()
             .iter()
@@ -645,6 +717,7 @@ mod tests {
                 "sk-ecdsa-sha2-nistp256@openssh.com" => {
                     "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com".to_string()
                 }
+                "ssh-mldsa44-ed25519" => "ssh-mldsa44-ed25519-cert".to_string(),
                 other => format!("{other}-cert-v01@openssh.com"),
             })
             .collect::<Vec<_>>();
