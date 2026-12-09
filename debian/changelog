@@ -1,3 +1,15 @@
+bssh (3.3.0-1~jammy1) jammy; urgency=medium
+
+  * Added sntrup761 and ML-KEM key exchange; OpenSSH 10 default KEX order.
+  * Added ML-DSA composite keys ssh-mldsa44-ed25519 and ssh-mldsa87-p384.
+  * Added the IgnoreUnknown ssh_config option.
+  * DSA (ssh-dss) keys are no longer accepted.
+  * Fixed an SFTP server desync on over-limit packet lengths.
+  * Updated serde_json for RUSTSEC-2026-0649, -0650 and -0659.
+  * Moved to serde-saphyr 3; quoted numbers in YAML configs still load.
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Wed, 09 Dec 2026 18:00:00 +0900
+
 bssh (3.2.0-1~jammy1) jammy; urgency=medium
 
   * bssh-keygen now generates ECDSA P-384 by default (-t ed25519 for the old default).

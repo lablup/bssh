@@ -12,6 +12,7 @@ A high-performance SSH client with **SSH-compatible syntax** for both single-hos
 
 ## Recent Updates
 
+- **v3.3.0 (2026/12/09):** Added post-quantum sntrup761 and ML-KEM key exchange with OpenSSH 10's default order, ML-DSA composite host and user keys, and the `IgnoreUnknown` ssh_config option; dropped DSA keys and fixed the serde_json advisories.
 - **v3.2.0 (2026/12/04):** Made ECDSA P-384 the default `bssh-keygen` key type with new ECDSA generation, hardened key file writes against permission carry-over, symlinks and interrupted runs, and made RSA `-b`/`--bits` take effect.
 - **v3.1.3 (2026/11/23):** Replaced the deprecated `serde_yaml` and unmaintained `chrono` with `serde-saphyr` and `jiff`, upgraded to russh 0.65.2 to clear the rsa timing advisory, and moved macOS release builds to macos-26.
 - **v3.1.2 (2026/11/10):** Fixed the server password verifier so unusable or malformed stored hashes take the same dummy-hash path as unknown users, and added a load-time warning for users whose hash format cannot log in (SHA-crypt, `/etc/shadow` values).

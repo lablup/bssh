@@ -5,6 +5,58 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-09
+
+### New Features
+
+- Added the post-quantum key exchange methods `sntrup761x25519-sha512` (also as `sntrup761x25519-sha512@openssh.com`), `mlkem768nistp256-sha256`, and `mlkem1024nistp384-sha384`. The client and server default order now starts with `mlkem768x25519-sha256` and `sntrup761x25519-sha512`, as in OpenSSH 10, and a config line such as `KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512`, which bssh rejected before, now loads (#375).
+- Added the ML-DSA composite keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` (draft-ietf-sshm-composite-sigs) for host and user authentication, including their `-cert` certificates. `bssh-keygen -t` and `bssh-server gen-host-key -t` generate them, bssh-server reads them from `authorized_keys`, and `~/.ssh/id_mldsa44_ed25519` is a default identity. `ssh-mldsa44-ed25519` is last in the default `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`, as in OpenSSH 10.6 (#375).
+- Added the `IgnoreUnknown` ssh_config option. Unknown keywords after it that match its pattern list are dropped without a warning, so `bssh -G` accepts configs that carry `IgnoreUnknown UseKeychain`, and `-G` prints `ignoreunknown`. Unlike OpenSSH, each `IgnoreUnknown` line applies to the later lines of its source regardless of the enclosing `Host` or `Match` block (#376).
+
+### Improvements
+
+- `bssh -Q kex` lists the key exchange methods russh implements instead of a fixed list, and the two cipher directions are reported separately (#375).
+- Quoted numbers and booleans in YAML config files (`port: "2222"`, `enabled: "true"`) keep loading after the move to serde-saphyr 3, which reads quoted scalars as strings. Invalid values report the expected range (#377).
+
+### Bug Fixes
+
+- Fixed bssh-server's SFTP loop leaving the body of an over-limit packet unread, which desynchronized the session and logged one warning per 4 bytes (the fix for upstream russh-sftp issue #104). Any read error now ends the session after already queued requests are answered (#374).
+
+### Security
+
+- Updated serde_json to 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#377).
+- Replaced the yanked pin-project-lite 0.2.18 with 0.2.19 (#374).
+- bssh-server logs SFTP handles with Debug formatting, which escapes client-controlled bytes (#374).
+
+### CI/CD Improvements
+
+- The OpenSSH regress client wrapper restricts `-Q` answers, including the log wrapper's `-E<log> -Q ...` form, to names the pinned OpenSSH 10.3 reference also reports, so the suite no longer tries to build ML-DSA keys with the reference `ssh-keygen` (#375).
+
+### Technical Details
+
+- russh-sftp 4 makes handles the opaque byte type `SftpHandle`; the client keeps non-UTF-8 handles from third-party servers byte-exact (#374).
+- Numeric and boolean fields of the client and server YAML config types use the new `utils::yaml_scalar` deserializers, which accept plain or quoted values and reject out-of-range numbers, signs on unsigned types, padding, and non-core boolean spellings (#377).
+
+### Dependencies
+
+- russh 0.65.4 to 0.66.1 with the `kex-sntrup` feature, and ssh-key 0.7.0-rc.12 to 0.7.0-rc.13 to match russh's pin (#375).
+- russh-sftp 3.0.1 to 4.0.0 and windows-sys 0.61 to 0.101 (#374).
+- serde-saphyr 2.2.0 to 3.0.0 (granit-parser 3.0.1) and serde_json 1.0.154 to 1.0.157 (#377).
+- Removed the unused owo-colors dependency (#377).
+
+### Breaking Changes
+
+- **DSA (`ssh-dss`) keys are no longer accepted** (#375). russh 0.66 moved DSA behind an opt-in feature, and OpenSSH 10 removed it as well. Replace DSA keys with Ed25519, ECDSA, or RSA keys.
+
+### Known Issues
+
+- Host keys presented during rekey were still not re-verified, pending upstream russh support (#336).
+- Multihop destination-constrained agent authentication remained blocked because russh cannot send `publickey-hostbound-v00@openssh.com` (#327).
+- `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` was not supported or advertised, because neither ssh-key 0.7.0 nor russh 0.66.1 verifies WebAuthn signatures (#345).
+- `bssh-server gen-host-key` still replaced an existing host key without confirmation (#373).
+- nix 0.31.4 remained in the tree through russh-cryptovec 0.66.0 and rustyline 19.0.0.
+- The Windows key-file publishing path (`MoveFileExW`) was compile-checked only; no Windows CI runner executes it.
+
 ## [3.2.0] - 2026-12-04
 
 ### New Features
@@ -1316,6 +1368,7 @@ None
 - russh library for native SSH implementation
 - Cross-platform support (Linux and macOS)
 
+[3.3.0]: https://github.com/lablup/bssh/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/lablup/bssh/compare/v3.1.3...v3.2.0
 [3.1.3]: https://github.com/lablup/bssh/compare/v3.1.2...v3.1.3
 [3.1.2]: https://github.com/lablup/bssh/compare/v3.1.1...v3.1.2
