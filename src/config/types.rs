@@ -53,7 +53,10 @@ pub enum JumpHostConfig {
         host: String,
         #[serde(default)]
         user: Option<String>,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+        )]
         port: Option<u16>,
         #[serde(default)]
         ssh_key: Option<String>,
@@ -67,9 +70,21 @@ pub enum JumpHostConfig {
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Defaults {
     pub user: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub port: Option<u16>,
     pub ssh_key: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub parallel: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub timeout: Option<u64>,
     /// Jump host specification for all connections.
     /// Supports both string format and structured format with optional ssh_key.
@@ -78,9 +93,17 @@ pub struct Defaults {
     /// SSH keepalive interval in seconds.
     /// Sends keepalive packets to prevent idle connection timeouts.
     /// Default: 30 seconds. Set to 0 to disable.
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub server_alive_interval: Option<u64>,
     /// Maximum keepalive messages without response before disconnect.
     /// Default: 3
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub server_alive_count_max: Option<usize>,
 }
 
@@ -108,7 +131,7 @@ pub struct InteractiveConfig {
     #[serde(default)]
     pub node_switch_prefix: Option<String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub show_timestamps: bool,
 
     #[serde(default)]
@@ -157,9 +180,21 @@ pub struct Cluster {
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct ClusterDefaults {
     pub user: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub port: Option<u16>,
     pub ssh_key: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub parallel: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub timeout: Option<u64>,
     /// Jump host specification for this cluster.
     /// Supports both string format and structured format with optional ssh_key.
@@ -168,9 +203,17 @@ pub struct ClusterDefaults {
     /// SSH keepalive interval in seconds.
     /// Sends keepalive packets to prevent idle connection timeouts.
     /// Default: 30 seconds. Set to 0 to disable.
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub server_alive_interval: Option<u64>,
     /// Maximum keepalive messages without response before disconnect.
     /// Default: 3
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub server_alive_count_max: Option<usize>,
 }
 
@@ -181,7 +224,10 @@ pub enum NodeConfig {
     Simple(String),
     Detailed {
         host: String,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+        )]
         port: Option<u16>,
         #[serde(default)]
         user: Option<String>,

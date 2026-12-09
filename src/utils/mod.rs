@@ -18,6 +18,7 @@ pub mod fs;
 pub mod logging;
 pub mod output;
 pub mod sanitize;
+pub mod yaml_scalar;
 
 pub use buffer_pool::{BufferPool, PooledBuffer, global_buffer_pool};
 pub use fs::{format_bytes, resolve_source_files, walk_directory};

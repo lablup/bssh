@@ -86,7 +86,10 @@ pub struct ServerSettings {
     /// Port to listen on.
     ///
     /// Default: 2222 (to avoid conflicts with system SSH on port 22)
-    #[serde(default = "default_port")]
+    #[serde(
+        default = "default_port",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub port: u16,
 
     /// Paths to SSH host private key files.
@@ -101,7 +104,10 @@ pub struct ServerSettings {
     /// Maximum number of concurrent connections.
     ///
     /// Default: 100
-    #[serde(default = "default_max_connections")]
+    #[serde(
+        default = "default_max_connections",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub max_connections: usize,
 
     /// Connection timeout in seconds.
@@ -110,7 +116,10 @@ pub struct ServerSettings {
     /// Set to 0 to disable timeout.
     ///
     /// Default: 300 (5 minutes)
-    #[serde(default = "default_timeout")]
+    #[serde(
+        default = "default_timeout",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub timeout: u64,
 
     /// SSH keepalive interval in seconds.
@@ -119,7 +128,10 @@ pub struct ServerSettings {
     /// Set to 0 to disable keepalives.
     ///
     /// Default: 60 (1 minute)
-    #[serde(default = "default_keepalive")]
+    #[serde(
+        default = "default_keepalive",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub keepalive_interval: u64,
 
     /// Advertise SSH transport compression (`zlib`, `zlib@openssh.com`).
@@ -136,7 +148,7 @@ pub struct ServerSettings {
     /// every deployed client.
     ///
     /// Default: false
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub compression: bool,
 
     /// Maximum SSH channel packet size in bytes advertised to clients.
@@ -149,7 +161,10 @@ pub struct ServerSettings {
     /// than a TCP frame.
     ///
     /// Default: 65535
-    #[serde(default = "default_maximum_packet_size")]
+    #[serde(
+        default = "default_maximum_packet_size",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub maximum_packet_size: u32,
 
     /// SSH channel flow-control window size in bytes advertised to clients.
@@ -160,7 +175,10 @@ pub struct ServerSettings {
     /// higher to keep bulk SFTP/SCP uploads from stalling on window updates.
     ///
     /// Default: 8388608 (8 MiB)
-    #[serde(default = "default_window_size")]
+    #[serde(
+        default = "default_window_size",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub window_size: u32,
 }
 
@@ -278,7 +296,10 @@ pub struct ShellConfig {
     /// Set to 0 for no timeout.
     ///
     /// Default: 3600 (1 hour)
-    #[serde(default = "default_command_timeout")]
+    #[serde(
+        default = "default_command_timeout",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub command_timeout: u64,
 }
 
@@ -289,7 +310,10 @@ pub struct SftpConfig {
     /// Enable SFTP subsystem.
     ///
     /// Default: true
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub enabled: bool,
 
     /// Optional chroot directory for SFTP operations.
@@ -318,7 +342,10 @@ pub struct ScpConfig {
     /// Enable SCP protocol support.
     ///
     /// Default: true
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub enabled: bool,
 
     /// Optional chroot directory for SCP transfers.
@@ -337,7 +364,7 @@ pub struct FilterConfig {
     /// Enable file transfer filtering.
     ///
     /// Default: false
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub enabled: bool,
 
     /// Default action when no rules match.
@@ -390,13 +417,19 @@ pub struct FilterRule {
     /// Minimum file size in bytes.
     ///
     /// Files smaller than this size will not match.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub min_size: Option<u64>,
 
     /// Maximum file size in bytes.
     ///
     /// Files larger than this size will not match.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
     pub max_size: Option<u64>,
 
     /// Composite rule configuration.
@@ -497,7 +530,7 @@ pub struct AuditConfig {
     /// Enable audit logging.
     ///
     /// Default: false
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub enabled: bool,
 
     /// Audit log exporters.
@@ -531,6 +564,7 @@ pub enum AuditExporterConfig {
         /// Logstash host.
         host: String,
         /// Logstash port.
+        #[serde(deserialize_with = "crate::utils::yaml_scalar::lenient")]
         port: u16,
     },
 }
@@ -542,7 +576,10 @@ pub struct SecurityConfig {
     /// Maximum authentication attempts before banning IP.
     ///
     /// Default: 5
-    #[serde(default = "default_max_auth_attempts")]
+    #[serde(
+        default = "default_max_auth_attempts",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub max_auth_attempts: u32,
 
     /// Time window in seconds for counting authentication attempts.
@@ -550,13 +587,19 @@ pub struct SecurityConfig {
     /// Failed attempts outside this window are not counted toward the ban threshold.
     ///
     /// Default: 300 (5 minutes)
-    #[serde(default = "default_auth_window")]
+    #[serde(
+        default = "default_auth_window",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub auth_window: u64,
 
     /// Ban duration in seconds after exceeding max auth attempts.
     ///
     /// Default: 300 (5 minutes)
-    #[serde(default = "default_ban_time")]
+    #[serde(
+        default = "default_ban_time",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub ban_time: u64,
 
     /// IP addresses that are never banned (whitelist).
@@ -570,7 +613,10 @@ pub struct SecurityConfig {
     /// Maximum number of concurrent sessions per user.
     ///
     /// Default: 10
-    #[serde(default = "default_max_sessions_per_user")]
+    #[serde(
+        default = "default_max_sessions_per_user",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub max_sessions_per_user: usize,
 
     /// Idle session timeout in seconds.
@@ -579,7 +625,10 @@ pub struct SecurityConfig {
     /// Set to 0 to disable.
     ///
     /// Default: 3600 (1 hour)
-    #[serde(default = "default_idle_timeout")]
+    #[serde(
+        default = "default_idle_timeout",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
     pub idle_timeout: u64,
 
     /// Maximum session duration in seconds (optional).
@@ -588,7 +637,7 @@ pub struct SecurityConfig {
     /// Set to 0 to disable.
     ///
     /// Default: 0 (disabled)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub session_timeout: u64,
 
     /// Allowed IP ranges in CIDR notation.
@@ -756,6 +805,68 @@ impl Default for SecurityConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_quoted_numbers_and_booleans_load() {
+        // serde-saphyr 3 reads quoted scalars as strings; keep accepting the
+        // quoted spellings that earlier releases loaded.
+        let yaml = r#"
+server:
+  port: "2222"
+  max_connections: "50"
+  timeout: "600"
+  keepalive_interval: "30"
+  compression: "true"
+  maximum_packet_size: "65536"
+  window_size: "2097152"
+shell:
+  command_timeout: "7200"
+sftp:
+  enabled: "false"
+filter:
+  enabled: "true"
+  rules:
+    - action: deny
+      min_size: "1024"
+      max_size: "4096"
+audit:
+  enabled: "true"
+  exporters:
+    - type: logstash
+      host: logs.example.com
+      port: "5044"
+security:
+  max_auth_attempts: "3"
+  auth_window: "120"
+  ban_time: "600"
+  max_sessions_per_user: "5"
+  idle_timeout: "900"
+  session_timeout: "3600"
+"#;
+        let config: ServerFileConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(config.server.port, 2222);
+        assert_eq!(config.server.max_connections, 50);
+        assert_eq!(config.server.timeout, 600);
+        assert!(config.server.compression);
+        assert_eq!(config.server.maximum_packet_size, 65536);
+        assert_eq!(config.server.window_size, 2_097_152);
+        assert_eq!(config.shell.command_timeout, 7200);
+        assert!(!config.sftp.enabled);
+        assert!(config.filter.enabled);
+        assert_eq!(config.filter.rules[0].min_size, Some(1024));
+        assert_eq!(config.filter.rules[0].max_size, Some(4096));
+        assert!(config.audit.enabled);
+        assert!(matches!(
+            config.audit.exporters[0],
+            AuditExporterConfig::Logstash { port: 5044, .. }
+        ));
+        assert_eq!(config.security.max_auth_attempts, 3);
+        assert_eq!(config.security.auth_window, 120);
+        assert_eq!(config.security.ban_time, 600);
+        assert_eq!(config.security.max_sessions_per_user, 5);
+        assert_eq!(config.security.idle_timeout, 900);
+        assert_eq!(config.security.session_timeout, 3600);
+    }
 
     #[test]
     fn test_default_config() {
