@@ -673,3 +673,64 @@ clusters:
         Some("hop1.example.com,hop2.example.com".to_string())
     );
 }
+
+#[test]
+fn test_quoted_numbers_and_booleans_load() {
+    // serde-saphyr 3 reads quoted scalars as strings; config files written for
+    // earlier releases still quote numbers and booleans.
+    let yaml = r#"
+defaults:
+  port: "2222"
+  parallel: "8"
+  timeout: '60'
+  server_alive_interval: "15"
+  server_alive_count_max: "4"
+  jump_host:
+    host: bastion.example.com
+    port: "2200"
+
+interactive:
+  show_timestamps: "true"
+
+clusters:
+  prod:
+    nodes:
+      - host: web1.example.com
+        port: "2201"
+      - web2.example.com
+    port: "2022"
+    timeout: "90"
+"#;
+
+    let config: Config = serde_saphyr::from_str(yaml).unwrap();
+    assert_eq!(config.defaults.port, Some(2222));
+    assert_eq!(config.defaults.parallel, Some(8));
+    assert_eq!(config.defaults.timeout, Some(60));
+    assert_eq!(config.defaults.server_alive_interval, Some(15));
+    assert_eq!(config.defaults.server_alive_count_max, Some(4));
+    assert!(matches!(
+        config.defaults.jump_host,
+        Some(super::types::JumpHostConfig::Detailed {
+            port: Some(2200),
+            ..
+        })
+    ));
+    assert!(config.interactive.show_timestamps);
+
+    let prod = config.get_cluster("prod").unwrap();
+    assert_eq!(prod.defaults.port, Some(2022));
+    assert_eq!(prod.defaults.timeout, Some(90));
+    assert!(matches!(
+        &prod.nodes[0],
+        NodeConfig::Detailed {
+            port: Some(2201),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn test_invalid_quoted_port_is_rejected() {
+    let yaml = "defaults:\n  port: \"70000\"\n";
+    assert!(serde_saphyr::from_str::<Config>(yaml).is_err());
+}
