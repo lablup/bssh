@@ -58,6 +58,11 @@ pub(super) fn parse_connection_option(
             if args.is_empty() {
                 anyhow::bail!("ConnectTimeout requires a value at line {line_number}");
             }
+            // OpenSSH parses `none` to the unset value, so it does not occupy
+            // the option under first-match and a later block may still set it.
+            if args[0].eq_ignore_ascii_case("none") {
+                return Ok(());
+            }
             let timeout: u32 = args[0].parse().with_context(|| {
                 format!(
                     "Invalid ConnectTimeout value '{}' at line {}",
@@ -155,4 +160,44 @@ pub(super) fn parse_connection_option(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_connect_timeout(value: &str) -> Result<Option<u32>> {
+        let mut host = SshHostConfig::default();
+        parse_connection_option(&mut host, "connecttimeout", &[value.to_string()], 3)?;
+        Ok(host.connect_timeout)
+    }
+
+    #[test]
+    fn connect_timeout_accepts_seconds_zero_and_none() {
+        assert_eq!(parse_connect_timeout("15").unwrap(), Some(15));
+        assert_eq!(parse_connect_timeout("0").unwrap(), Some(0));
+        assert_eq!(parse_connect_timeout("none").unwrap(), None);
+        assert_eq!(parse_connect_timeout("NONE").unwrap(), None);
+    }
+
+    #[test]
+    fn connect_timeout_rejects_other_non_numeric_values() {
+        for value in ["never", "-1", "1m", ""] {
+            let error = parse_connect_timeout(value).expect_err(value);
+            assert!(
+                error.to_string().contains("Invalid ConnectTimeout value"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_timeout_none_does_not_occupy_the_option_under_first_match() {
+        let config = crate::ssh::SshConfig::parse(
+            "Host a\n  ConnectTimeout none\nHost b\n  ConnectTimeout 0\nHost *\n  ConnectTimeout 12\n",
+        )
+        .expect("valid ssh_config");
+        assert_eq!(config.find_host_config("a").connect_timeout, Some(12));
+        assert_eq!(config.find_host_config("b").connect_timeout, Some(0));
+    }
 }

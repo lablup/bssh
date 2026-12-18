@@ -1247,7 +1247,7 @@ Options:
   --strict-host-key-checking <MODE>       Host key checking mode (yes/no/accept-new) [default: accept-new]
   --parallel <PARALLEL>                   Maximum parallel connections [default: 10]
   --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300]
-  --connect-timeout <SECONDS>             SSH connection timeout in seconds (minimum: 1) [default: 30]
+  --connect-timeout <SECONDS>             SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)
   --server-alive-interval <SECONDS>       SSH keepalive interval in seconds (0 to disable) [default: 30]
   --server-alive-count-max <COUNT>        Max keepalive messages without response [default: 3]
   --output-dir <OUTPUT_DIR>               Output directory for command results

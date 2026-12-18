@@ -250,7 +250,7 @@ mod tests {
                 host: "host".to_string(),
                 port: 22,
                 seconds: 1,
-                stage: "connection setup or authentication",
+                stage: "banner exchange",
             },
         )))];
         assert_eq!(

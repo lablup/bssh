@@ -209,12 +209,11 @@ pub struct Cli {
 
     #[arg(
         long = "connect-timeout",
-        default_value = "30",
         value_name = "SECONDS",
         value_parser = clap::value_parser!(u64).range(1..),
-        help = "SSH connection timeout in seconds (minimum: 1)"
+        help = "SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)"
     )]
-    pub connect_timeout: u64,
+    pub connect_timeout: Option<u64>,
 
     #[arg(
         long = "server-alive-interval",

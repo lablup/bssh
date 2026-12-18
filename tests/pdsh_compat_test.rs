@@ -245,8 +245,8 @@ fn test_pdsh_to_bssh_default_timeouts() {
     let pdsh_cli = PdshCli::parse_from_args(args);
     let bssh_cli = pdsh_cli.to_bssh_cli();
 
-    // Default connect timeout is 30s
-    assert_eq!(bssh_cli.connect_timeout, 30);
+    // No -t: ssh_config ConnectTimeout, else 30s, applies at connect time
+    assert_eq!(bssh_cli.connect_timeout, None);
     // Default command timeout (None - will use config or 300s default)
     assert_eq!(bssh_cli.timeout, None);
 }
@@ -257,7 +257,7 @@ fn test_pdsh_to_bssh_custom_timeouts() {
     let pdsh_cli = PdshCli::parse_from_args(args);
     let bssh_cli = pdsh_cli.to_bssh_cli();
 
-    assert_eq!(bssh_cli.connect_timeout, 10);
+    assert_eq!(bssh_cli.connect_timeout, Some(10));
     assert_eq!(bssh_cli.timeout, Some(600));
 }
 

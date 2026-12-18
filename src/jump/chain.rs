@@ -27,9 +27,7 @@ use super::rate_limiter::ConnectionRateLimiter;
 use crate::security::Password;
 use crate::ssh::SessionPurpose;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::tokio_client::{
-    AuthMethod, Error as SshError, SshConnectionConfig, SshConnectionConfigResolver,
-};
+use crate::ssh::tokio_client::{AuthMethod, SshConnectionConfig, SshConnectionConfigResolver};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
@@ -51,8 +49,10 @@ use tracing::{debug, info, warn};
 pub struct JumpHostChain {
     /// The jump hosts in order (empty for direct connections)
     jump_hosts: Vec<JumpHost>,
-    /// Connection timeout for each hop
-    connect_timeout: Duration,
+    /// Command-line connect timeout override (`--connect-timeout`). Each hop
+    /// and the destination otherwise use their own ssh_config
+    /// `ConnectTimeout`, else the 30-second default.
+    connect_timeout: Option<u64>,
     /// Command timeout for operations
     command_timeout: Duration,
     /// Maximum retry attempts for failed connections
@@ -108,7 +108,7 @@ impl JumpHostChain {
 
         Self {
             jump_hosts,
-            connect_timeout: Duration::from_secs(30),
+            connect_timeout: None,
             command_timeout: Duration::from_secs(300),
             max_retries: 3,
             base_retry_delay: 1000,
@@ -165,6 +165,7 @@ impl JumpHostChain {
             .map(|resolver| resolver.resolve_for_host(host))
             .unwrap_or_else(|| self.ssh_connection_config.clone())
             .with_session_purpose(self.session_purpose)
+            .with_connect_timeout_override(self.connect_timeout)
     }
 
     /// Materialize a ProxyJump alias without losing fields explicitly supplied
@@ -193,6 +194,7 @@ impl JumpHostChain {
         self.ssh_connection_config
             .clone()
             .with_session_purpose(self.session_purpose)
+            .with_connect_timeout_override(self.connect_timeout)
     }
 
     /// Create a direct connection chain (no jump hosts)
@@ -200,9 +202,14 @@ impl JumpHostChain {
         Self::new(Vec::new())
     }
 
-    /// Set connection timeout for each hop
-    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = timeout;
+    /// Set the command-line connect timeout override in seconds.
+    ///
+    /// `None` lets every hop and the destination use its own ssh_config
+    /// `ConnectTimeout` (or the 30-second default). The bound covers each
+    /// hop's carrier and its SSH banner and key exchange, never
+    /// authentication.
+    pub fn with_connect_timeout(mut self, seconds: Option<u64>) -> Self {
+        self.connect_timeout = seconds;
         self
     }
 
@@ -279,7 +286,6 @@ impl JumpHostChain {
                 destination_user,
                 dest_auth_method,
                 dest_strict_mode,
-                self.connect_timeout,
                 &self.rate_limiter,
                 &ssh_connection_config,
             )
@@ -362,7 +368,6 @@ impl JumpHostChain {
                 dest_use_password,
                 self.ssh_password.clone(),
                 dest_strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
-                self.connect_timeout,
                 &self.rate_limiter,
                 &ssh_connection_config,
             )
@@ -381,7 +386,6 @@ impl JumpHostChain {
             destination_user,
             dest_auth_method,
             dest_strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
-            self.connect_timeout,
             &self.rate_limiter,
             &ssh_connection_config,
         )
@@ -475,23 +479,18 @@ impl JumpHostChain {
             &effective_user,
         );
 
-        let client = tokio::time::timeout(
-            self.connect_timeout,
-            crate::ssh::tokio_client::Client::connect_with_ssh_config(
-                (jump_host.host.as_str(), jump_host.effective_port()),
-                &effective_user,
-                auth_method,
-                check_method,
-                &ssh_connection_config,
-            ),
+        // The hop's own ConnectTimeout (with the CLI override applied by
+        // connection_config_for_jump_host) bounds its TCP connect and its
+        // banner and key exchange inside the client; authentication is not
+        // bounded.
+        let client = crate::ssh::tokio_client::Client::connect_with_ssh_config(
+            (jump_host.host.as_str(), jump_host.effective_port()),
+            &effective_user,
+            auth_method,
+            check_method,
+            &ssh_connection_config,
         )
         .await
-        .map_err(|_| SshError::ConnectionTimeout {
-            host: jump_host.host.clone(),
-            port: jump_host.effective_port(),
-            seconds: self.connect_timeout.as_secs(),
-            stage: "first jump-host connection setup or authentication",
-        })?
         .with_context(|| {
             format!(
                 "Failed to establish connection to first jump host: {}:{}",
@@ -558,11 +557,11 @@ mod tests {
     #[test]
     fn test_chain_configuration() {
         let chain = JumpHostChain::direct()
-            .with_connect_timeout(Duration::from_secs(45))
+            .with_connect_timeout(Some(45))
             .with_command_timeout(Duration::from_secs(600))
             .with_retry_config(5, 2000);
 
-        assert_eq!(chain.connect_timeout, Duration::from_secs(45));
+        assert_eq!(chain.connect_timeout, Some(45));
         assert_eq!(chain.command_timeout, Duration::from_secs(600));
         assert_eq!(chain.max_retries, 5);
         assert_eq!(chain.base_retry_delay, 2000);
@@ -690,5 +689,64 @@ Host effective-target
             },
             "the destination must retain its original alias policy instead of re-resolving HostName"
         );
+    }
+    /// A hop's own `Host` block sets its connect timeout: with `ConnectTimeout
+    /// 1` on the bastion and no command-line flag, a bastion that never sends
+    /// a banner fails in about a second, and the error names the hop.
+    #[tokio::test]
+    async fn jump_hop_uses_its_own_connect_timeout() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent bastion");
+        let port = listener.local_addr().expect("bastion address").port();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let ssh_config = SshConfig::parse(&format!(
+            "Host bastion\n    HostName 127.0.0.1\n    Port {port}\n    ConnectTimeout 1\n"
+        ))
+        .expect("valid ssh_config");
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
+        let password = Arc::new(Password::new("unused".to_string()).expect("password"));
+        let chain = JumpHostChain::new(vec![JumpHost::new("bastion".to_string(), None, None)])
+            .with_ssh_connection_config_resolver(resolver)
+            .with_ssh_password(Some(password));
+
+        let started = std::time::Instant::now();
+        let error = chain
+            .connect(
+                "destination.invalid",
+                22,
+                "user",
+                AuthMethod::with_password("unused"),
+                None,
+                Some(StrictHostKeyChecking::No),
+                false,
+                true,
+            )
+            .await
+            .expect_err("a silent bastion must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("Failed to connect to first jump host: bastion"),
+            "{rendered}"
+        );
+        match error.downcast_ref::<crate::ssh::tokio_client::Error>() {
+            Some(crate::ssh::tokio_client::Error::ConnectionTimeout { seconds, stage, .. }) => {
+                assert_eq!(*seconds, 1);
+                assert_eq!(*stage, "banner exchange");
+            }
+            other => panic!("expected the hop's ConnectionTimeout, got {other:?}: {rendered}"),
+        }
+        holder.abort();
     }
 }

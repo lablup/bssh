@@ -207,6 +207,198 @@ Host target
 }
 
 #[test]
+fn connect_timeout_precedence_is_cli_then_ssh_config_then_default_per_host() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let resolver = |text: &str| {
+        SshConnectionConfigResolver::new()
+            .with_ssh_config(Some(SshConfig::parse(text).expect("valid ssh_config")))
+    };
+    let secs = |seconds| Some(Duration::from_secs(seconds));
+
+    let configured = resolver("Host a\n    ConnectTimeout 5\nHost *\n    ConnectTimeout 12\n");
+    let a = configured.resolve_for_host("a");
+    assert_eq!(a.connect_timeout, Some(5));
+    assert_eq!(a.effective_connect_timeout(None), secs(5));
+    assert_eq!(
+        configured
+            .resolve_for_host("b")
+            .effective_connect_timeout(None),
+        secs(12)
+    );
+    assert_eq!(a.effective_connect_timeout(Some(7)), secs(7));
+    assert_eq!(
+        a.clone()
+            .with_connect_timeout_override(Some(7))
+            .effective_connect_timeout(None),
+        secs(7)
+    );
+    assert_eq!(
+        a.with_connect_timeout_override(None)
+            .effective_connect_timeout(None),
+        secs(5),
+        "an absent CLI flag keeps the ssh_config value"
+    );
+
+    assert_eq!(
+        SshConnectionConfigResolver::new()
+            .resolve_for_host("a")
+            .effective_connect_timeout(None),
+        secs(30)
+    );
+    assert_eq!(
+        resolver("Host other\n    ConnectTimeout 5\n")
+            .resolve_for_host("a")
+            .effective_connect_timeout(None),
+        secs(30)
+    );
+
+    let disabled = resolver("Host a\n    ConnectTimeout 0\nHost *\n    ConnectTimeout 12\n");
+    assert_eq!(
+        disabled
+            .resolve_for_host("a")
+            .effective_connect_timeout(None),
+        None,
+        "ConnectTimeout 0 is a set value that disables the bound"
+    );
+
+    let none = resolver("Host a\n    ConnectTimeout none\nHost *\n    ConnectTimeout 12\n");
+    assert_eq!(
+        none.resolve_for_host("a").effective_connect_timeout(None),
+        secs(12),
+        "ConnectTimeout none must not occupy the option"
+    );
+
+    let fixed = SshConnectionConfigResolver::fixed(
+        SshConnectionConfig::new().with_connect_timeout(Some(4)),
+    );
+    assert_eq!(fixed.resolve_for_host("a").connect_timeout, Some(4));
+}
+
+/// Accepts TCP connections and never sends an SSH identification line.
+async fn silent_listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent listener");
+    let address = listener.local_addr().expect("listener address");
+    (listener, address)
+}
+
+fn hold_connections(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<usize> {
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+        held.len()
+    })
+}
+
+#[tokio::test]
+async fn ssh_config_connect_timeout_bounds_a_silent_server_without_cli_flag() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let (listener, address) = silent_listener().await;
+    let holder = hold_connections(listener);
+    let config = SshConnectionConfigResolver::new()
+        .with_ssh_config(Some(
+            SshConfig::parse("Host silent\n    ConnectTimeout 1\n").expect("valid ssh_config"),
+        ))
+        .resolve_for_host("silent");
+
+    let started = std::time::Instant::now();
+    let error = Client::connect_with_ssh_config(
+        address,
+        "user",
+        AuthMethod::with_password("unused"),
+        ServerCheckMethod::NoCheck,
+        &config,
+    )
+    .await
+    .expect_err("a server that never sends a banner must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    match error {
+        super::Error::ConnectionTimeout { seconds, stage, .. } => {
+            assert_eq!(seconds, 1);
+            assert_eq!(stage, "banner exchange");
+        }
+        other => panic!("expected ConnectionTimeout, got {other:?}"),
+    }
+    holder.abort();
+}
+
+/// A black-holed first address must not consume the budget of the next one:
+/// each address gets a fresh `ConnectTimeout`, as in OpenSSH's
+/// `ssh_connect_direct`. The second address is a silent listener, so reaching
+/// it shows up as a banner-exchange timeout rather than a TCP connect failure.
+#[tokio::test]
+async fn each_address_gets_a_fresh_connect_budget() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let (listener, second) = silent_listener().await;
+    let holder = hold_connections(listener);
+    let black_hole: std::net::SocketAddr = "10.255.255.1:22".parse().expect("valid address");
+    let addresses = [black_hole, second];
+    let config = SshConnectionConfig::new().with_connect_timeout(Some(1));
+
+    let started = std::time::Instant::now();
+    let error = Client::connect_with_ssh_config(
+        &addresses[..],
+        "user",
+        AuthMethod::with_password("unused"),
+        ServerCheckMethod::NoCheck,
+        &config,
+    )
+    .await
+    .expect_err("the silent second address never completes the handshake");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert!(
+        matches!(
+            error,
+            super::Error::ConnectionTimeout {
+                seconds: 1,
+                stage: "banner exchange",
+                ..
+            }
+        ),
+        "the second address must be reached: {error:?}"
+    );
+    holder.abort();
+}
+
+/// A black-holed address reports the TCP connect stage. Some sandboxes reject
+/// non-routable destinations at once; that is a TCP connect error, never a
+/// 30-second wait.
+#[tokio::test]
+async fn black_holed_address_reports_the_tcp_connect_stage() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let black_hole: std::net::SocketAddr = "10.255.255.1:22".parse().expect("valid address");
+    let config = SshConnectionConfig::new().with_connect_timeout(Some(1));
+
+    let started = std::time::Instant::now();
+    let error = Client::connect_with_ssh_config(
+        black_hole,
+        "user",
+        AuthMethod::with_password("unused"),
+        ServerCheckMethod::NoCheck,
+        &config,
+    )
+    .await
+    .expect_err("a black-holed address cannot connect");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    match error {
+        super::Error::ConnectionTimeout { seconds, stage, .. } => {
+            assert_eq!(seconds, 1);
+            assert_eq!(stage, "tcp connect");
+        }
+        super::Error::TcpConnect { .. } => {}
+        other => panic!("expected a TCP connect timeout or failure, got {other:?}"),
+    }
+}
+
+#[test]
 fn auth_banner_suppression_resolves_from_quiet_cli_or_log_level() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
     let ssh_config =

@@ -25,15 +25,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-// SSH connection timeout design:
-// - 30 seconds accommodates slow networks and SSH negotiation
-// - Industry standard for SSH client connections
-// - Balances user patience with reliability on poor networks
-const SSH_CONNECT_TIMEOUT_SECS: u64 = 30;
-
 fn build_client_jump_chain(
     jump_hosts: &[JumpHost],
-    connect_timeout: Duration,
+    connect_timeout: Option<u64>,
     target_config: Option<&SshConnectionConfig>,
     jump_host_resolver: Option<&SshConnectionConfigResolver>,
     pre_collected_password: Option<Arc<Password>>,
@@ -184,17 +178,15 @@ impl SshClient {
         // authentication timing, not the client.
         let addr = (self.host.as_str(), self.port);
 
-        let connect_timeout =
-            Duration::from_secs(connect_timeout_seconds.unwrap_or(SSH_CONNECT_TIMEOUT_SECS));
-
-        let default_conn_cfg;
-        let conn_cfg = match ssh_connection_config {
-            Some(c) => c,
-            None => {
-                default_conn_cfg = SshConnectionConfig::default();
-                &default_conn_cfg
-            }
-        };
+        // The command-line value overrides ssh_config ConnectTimeout; the
+        // tokio client applies the bound to the carrier connect and the SSH
+        // banner and key exchange only, never to authentication (OpenSSH's
+        // scope). A timeout surfaces as Error::ConnectionTimeout below.
+        let conn_cfg = ssh_connection_config
+            .cloned()
+            .unwrap_or_default()
+            .with_connect_timeout_override(connect_timeout_seconds);
+        let conn_cfg = &conn_cfg;
         let check_method = crate::ssh::known_hosts::get_check_method_for_target(
             strict_mode,
             conn_cfg,
@@ -203,20 +195,17 @@ impl SshClient {
             &self.username,
         );
 
-        match tokio::time::timeout(
-            connect_timeout,
-            Client::connect_with_ssh_config(
-                addr,
-                &self.username,
-                auth_method.clone(),
-                check_method,
-                conn_cfg,
-            ),
+        match Client::connect_with_ssh_config(
+            addr,
+            &self.username,
+            auth_method.clone(),
+            check_method,
+            conn_cfg,
         )
         .await
         {
-            Ok(Ok(client)) => Ok(client),
-            Ok(Err(e)) => {
+            Ok(client) => Ok(client),
+            Err(e) => {
                 // Specific error from the SSH connection attempt.
                 // The friendly message is the outer context and `e` is the
                 // cause, so `{:#}` renders "<friendly message>: <cause>"
@@ -228,14 +217,6 @@ impl SshClient {
                     None => Err(anyhow::Error::new(e)),
                 }
             }
-            Err(_) => Err(anyhow::Error::new(
-                crate::ssh::tokio_client::Error::ConnectionTimeout {
-                    host: self.host.clone(),
-                    port: self.port,
-                    seconds: connect_timeout.as_secs(),
-                    stage: "connection setup or authentication",
-                },
-            )),
         }
     }
 
@@ -255,12 +236,11 @@ impl SshClient {
         pre_collected_password: Option<Arc<Password>>,
         session_purpose: SessionPurpose,
     ) -> Result<Client> {
-        // Create jump host chain with user-specified or default connect timeout
-        let connect_timeout =
-            Duration::from_secs(connect_timeout_seconds.unwrap_or(SSH_CONNECT_TIMEOUT_SECS));
+        // The chain applies the command-line override on top of each hop's
+        // own ssh_config ConnectTimeout.
         let chain = build_client_jump_chain(
             jump_hosts,
-            connect_timeout,
+            connect_timeout_seconds,
             ssh_connection_config,
             ssh_connection_config_resolver,
             pre_collected_password,
@@ -419,7 +399,7 @@ Host effective-target
         let target_config = resolver.resolve_for_host("target-alias");
         let chain = build_client_jump_chain(
             &[JumpHost::new("bastion".to_string(), None, None)],
-            Duration::from_secs(30),
+            Some(30),
             Some(&target_config),
             Some(&resolver),
             None,
@@ -461,7 +441,7 @@ Host effective-target
             });
         let fixed_chain = build_client_jump_chain(
             &[JumpHost::new("fixed-bastion".to_string(), None, None)],
-            Duration::from_secs(30),
+            Some(30),
             Some(&fixed_config),
             None,
             None,

@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### New Features
+
+- The ssh_config `ConnectTimeout` option (including `-o ConnectTimeout=N`) now takes effect per host and per jump hop, and `bssh -G` no longer warns about it. `--connect-timeout` overrides it, and the default stays 30 seconds. `ConnectTimeout 0` disables the bound and `ConnectTimeout none` is accepted as unset (#378).
+
 ### Behavior Changes
 
 - `bssh-server gen-host-key` no longer replaces an existing host key silently. On a terminal it asks for confirmation; without a terminal it fails with a non-zero exit unless `-y`/`--yes` (alias `--force`) is given. Scripts that regenerate a key at the same path must now pass `-y`. A symlink or non-regular file at `-o` is refused even with `-y`, and no key is generated for a command that will refuse. The `-y` shown in `docs/container-deployment.md` is now accepted (#373).
+- As in OpenSSH, `--connect-timeout` and `ConnectTimeout` bound only the TCP connect (each address gets the full value) and the SSH banner and key exchange. Authentication is no longer bounded, so a stalled authentication waits for the server to give up. Timeout errors name the phase: `tcp connect`, `banner exchange`, or `key exchange` (#378).
 
 ## [3.3.0] - 2026-12-09
 

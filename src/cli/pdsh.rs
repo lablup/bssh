@@ -283,7 +283,7 @@ impl PdshCli {
             // Map -l user to -l/--login
             user: self.user.clone(),
             // Map -t to --connect-timeout
-            connect_timeout: self.connect_timeout.unwrap_or(30),
+            connect_timeout: self.connect_timeout,
             // Map -u to --timeout
             timeout: self.command_timeout,
             // Map -N to --no-prefix
@@ -547,7 +547,7 @@ mod tests {
         // User mapping
         assert_eq!(bssh_cli.user, Some("admin".to_string()));
         // Connect timeout
-        assert_eq!(bssh_cli.connect_timeout, 60);
+        assert_eq!(bssh_cli.connect_timeout, Some(60));
         // Command timeout
         assert_eq!(bssh_cli.timeout, Some(600));
         // No prefix flag
@@ -576,8 +576,8 @@ mod tests {
         let pdsh_cli = PdshCli::parse_from_args(args);
         let bssh_cli = pdsh_cli.to_bssh_cli();
 
-        // Default connect timeout (30s)
-        assert_eq!(bssh_cli.connect_timeout, 30);
+        // No -t: ssh_config ConnectTimeout, else 30s, applies at connect time
+        assert_eq!(bssh_cli.connect_timeout, None);
         // Default command timeout (None - will use config or 300s default)
         assert_eq!(bssh_cli.timeout, None);
         // Default parallel (32 from pdsh fanout)

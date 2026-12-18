@@ -47,6 +47,7 @@ async fn test_interactive_command_creation() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert!(!cmd.single_node);
@@ -79,6 +80,7 @@ async fn test_interactive_with_no_nodes() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     let result = cmd.execute().await;

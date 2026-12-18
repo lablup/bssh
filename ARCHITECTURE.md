@@ -976,7 +976,7 @@ See [LICENSE](./LICENSE) file for licensing information.
 ### Performance Tuning
 
 - **Parallelism**: Adjust `--parallel` flag (default: 10)
-- **Connection timeout**: Use `--connect-timeout` (default: 30s)
+- **Connection timeout**: Use `--connect-timeout` or ssh_config `ConnectTimeout` (default: 30s). It bounds the TCP connect (fresh per address) and the SSH banner and key exchange, never authentication, as in OpenSSH; `ConnectTimeout 0` disables it. See `src/ssh/tokio_client/connect_timeout.rs`.
 - **Command timeout**: Use `--timeout` (default: 5min)
 - **Keepalive**: Configurable via `--server-alive-interval` (default: 60s) and `--server-alive-count-max` (default: 3)
   - Interval of 0 disables keepalive

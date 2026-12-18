@@ -248,7 +248,7 @@ pdsh -w hosts -k --require-all-success "health-check.sh"
 
 **pdsh Compat**: `-t <seconds>`
 
-**Default**: 30 seconds (both pdsh and bssh)
+**Default**: the ssh_config `ConnectTimeout` of the host, else 30 seconds. The value bounds the TCP connect and the SSH handshake, not authentication.
 
 **Syntax**:
 ```bash

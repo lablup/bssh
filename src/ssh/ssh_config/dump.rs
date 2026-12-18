@@ -167,7 +167,12 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         "connectionattempts",
         config.connection_attempts.unwrap_or(1),
     )?;
-    output.line("connecttimeout", config.connect_timeout.unwrap_or(0))?;
+    // Unset prints `none`, as OpenSSH does; `0` is a set value that disables
+    // the bound.
+    match config.connect_timeout {
+        Some(seconds) => output.line("connecttimeout", seconds)?,
+        None => output.line("connecttimeout", "none")?,
+    }
     output.line(
         "forwardx11timeout",
         config.forward_x11_timeout.as_deref().unwrap_or("1200"),
@@ -407,7 +412,6 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
 const EMITTED_UNIMPLEMENTED: &[&str] = &[
     "addkeystoagent",
     "casignaturealgorithms",
-    "connecttimeout",
     "controlmaster",
     "controlpath",
     "controlpersist",

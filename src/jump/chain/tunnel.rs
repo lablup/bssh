@@ -17,16 +17,18 @@ use crate::jump::parser::JumpHost;
 use crate::jump::rate_limiter::ConnectionRateLimiter;
 use crate::security::Password;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::tokio_client::connect_timeout::{HandshakeLimit, bounded_handshake, bounded_step};
 use crate::ssh::tokio_client::connection::{
     KnownHostRuntimePolicy, apply_known_hosts_command_order,
 };
 use crate::ssh::tokio_client::{
-    AddressFamily, AuthMethod, Client, ClientHandler, Error as SshError, SshConnectionConfig,
+    AddressFamily, AuthMethod, Client, ClientHandler, SshConnectionConfig,
 };
 use anyhow::{Context, Result};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::debug;
 
 /// Resolve `host:port` to the `SocketAddr` handed to [`ClientHandler`].
@@ -79,7 +81,6 @@ pub(super) async fn connect_through_tunnel(
     use_password: bool,
     pre_collected_password: Option<Arc<Password>>,
     strict_mode: StrictHostKeyChecking,
-    connect_timeout: std::time::Duration,
     rate_limiter: &ConnectionRateLimiter,
     ssh_connection_config: &SshConnectionConfig,
 ) -> Result<Client> {
@@ -97,21 +98,23 @@ pub(super) async fn connect_through_tunnel(
         .with_context(|| format!("Rate limited for jump host {}", jump_host.host))?;
 
     // Create a direct-tcpip channel through the previous connection
-    let channel = tokio::time::timeout(
+    // This hop's own ConnectTimeout bounds its carrier (the direct-tcpip
+    // channel open) and, with what is left, its banner and key exchange; see
+    // `tokio_client::connect_timeout`. Authentication is not bounded.
+    let connect_timeout = ssh_connection_config.effective_connect_timeout(None);
+    let carrier_started = Instant::now();
+    let channel = bounded_step(
         connect_timeout,
+        &jump_host.host,
+        jump_host.effective_port(),
+        "jump-host channel open",
         previous_client.open_direct_tcpip_channel_with_family(
             (jump_host.host.as_str(), jump_host.effective_port()),
             None,
             ssh_connection_config.address_family,
         ),
     )
-    .await
-    .map_err(|_| SshError::ConnectionTimeout {
-        host: jump_host.host.clone(),
-        port: jump_host.effective_port(),
-        seconds: connect_timeout.as_secs(),
-        stage: "jump-host channel open",
-    })?
+    .await?
     .with_context(|| {
         format!(
             "Failed to open direct-tcpip channel to jump host {}:{}",
@@ -194,17 +197,15 @@ pub(super) async fn connect_through_tunnel(
     let connection_info = handler.connection_info_state();
 
     // Connect through the stream
-    let handle = tokio::time::timeout(
-        connect_timeout,
-        russh::client::connect_stream(config, stream, handler),
+    let handle = bounded_handshake(
+        config,
+        stream,
+        handler,
+        HandshakeLimit::after_carrier(connect_timeout, carrier_started.elapsed()),
+        &jump_host.host,
+        jump_host.effective_port(),
     )
-    .await
-    .map_err(|_| SshError::ConnectionTimeout {
-        host: jump_host.host.clone(),
-        port: jump_host.effective_port(),
-        seconds: connect_timeout.as_secs(),
-        stage: "jump-host protocol negotiation",
-    })?
+    .await?
     .with_context(|| {
         format!(
             "Failed to establish SSH connection over tunnel to {}:{}",
@@ -266,7 +267,6 @@ pub(super) async fn connect_to_destination(
     destination_user: &str,
     dest_auth_method: AuthMethod,
     strict_mode: StrictHostKeyChecking,
-    connect_timeout: std::time::Duration,
     rate_limiter: &ConnectionRateLimiter,
     ssh_connection_config: &SshConnectionConfig,
 ) -> Result<Client> {
@@ -282,21 +282,22 @@ pub(super) async fn connect_to_destination(
         .with_context(|| format!("Rate limited for destination {destination_host}"))?;
 
     // Create a direct-tcpip channel to the final destination
-    let channel = tokio::time::timeout(
+    // The destination's own ConnectTimeout bounds the channel open and the
+    // banner and key exchange; authentication is not bounded.
+    let connect_timeout = ssh_connection_config.effective_connect_timeout(None);
+    let carrier_started = Instant::now();
+    let channel = bounded_step(
         connect_timeout,
+        destination_host,
+        destination_port,
+        "destination channel open",
         jump_client.open_direct_tcpip_channel_with_family(
             (destination_host, destination_port),
             None,
             ssh_connection_config.address_family,
         ),
     )
-    .await
-    .map_err(|_| SshError::ConnectionTimeout {
-        host: destination_host.to_string(),
-        port: destination_port,
-        seconds: connect_timeout.as_secs(),
-        stage: "destination channel open",
-    })?
+    .await?
     .with_context(|| {
         format!(
             "Failed to open direct-tcpip channel to destination {destination_host}:{destination_port}"
@@ -358,17 +359,15 @@ pub(super) async fn connect_to_destination(
     let connection_info = handler.connection_info_state();
 
     // Connect through the stream
-    let handle = tokio::time::timeout(
-        connect_timeout,
-        russh::client::connect_stream(config, stream, handler),
+    let handle = bounded_handshake(
+        config,
+        stream,
+        handler,
+        HandshakeLimit::after_carrier(connect_timeout, carrier_started.elapsed()),
+        destination_host,
+        destination_port,
     )
-    .await
-    .map_err(|_| SshError::ConnectionTimeout {
-        host: destination_host.to_string(),
-        port: destination_port,
-        seconds: connect_timeout.as_secs(),
-        stage: "destination protocol negotiation",
-    })?
+    .await?
     .with_context(|| {
         format!(
             "Failed to establish SSH connection to destination {destination_host}:{destination_port}"

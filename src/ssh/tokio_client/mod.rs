@@ -19,6 +19,7 @@ pub(crate) mod algorithms;
 pub mod auth_policy;
 pub mod authentication;
 pub mod channel_manager;
+pub(crate) mod connect_timeout;
 pub mod connection;
 #[cfg(test)]
 mod connection_tests;
@@ -47,8 +48,9 @@ pub use authentication::{AuthKeyboardInteractive, AuthMethod, ServerCheckMethod}
 pub use channel_manager::{CommandExecutedResult, CommandOutput};
 pub(crate) use connection::AgentForwardingLease;
 pub use connection::{
-    Client, ClientHandler, ConnectionInfo, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
-    SshConnectionConfig, SshConnectionConfigResolver,
+    Client, ClientHandler, ConnectionInfo, DEFAULT_CONNECT_TIMEOUT_SECS,
+    DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, SshConnectionConfig,
+    SshConnectionConfigResolver,
 };
 pub use error::{Error, TransportIntegrityCause};
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};

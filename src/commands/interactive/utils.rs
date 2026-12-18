@@ -114,6 +114,7 @@ mod tests {
             }),
             ssh_connection_config: SshConnectionConfig::default(),
             ssh_connection_config_resolver: Default::default(),
+            connect_timeout: None,
         };
 
         assert!(cmd.should_use_raw_session().unwrap());
@@ -146,6 +147,7 @@ mod tests {
             session_policy: None,
             ssh_connection_config: SshConnectionConfig::default(),
             ssh_connection_config_resolver: Default::default(),
+            connect_timeout: None,
         };
 
         let path = PathBuf::from("~/test/file.txt");
@@ -184,6 +186,7 @@ mod tests {
             session_policy: None,
             ssh_connection_config: SshConnectionConfig::default(),
             ssh_connection_config_resolver: Default::default(),
+            connect_timeout: None,
         };
 
         let node = Node::new(String::from("example.com"), 22, String::from("alice"));
