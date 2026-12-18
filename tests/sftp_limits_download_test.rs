@@ -430,6 +430,89 @@ async fn client_clamps_advertised_write_limit_to_packet_payload() {
     );
 }
 
+#[tokio::test]
+async fn buffered_upload_splits_reader_slices_at_the_write_ceiling() {
+    let observed = ObservedChunks::default();
+    let data = payload((SMALL_CLIENT_PACKET_LEN as usize * 5) + 17);
+    let sftp = sftp_session_with_handler_and_configs(
+        HugeAdvertisedLimitsHandler::new(Vec::new(), observed.clone()),
+        ClientConfig {
+            max_packet_len: SMALL_CLIENT_PACKET_LEN,
+            ..ClientConfig::default()
+        },
+        sftp_loop::Config {
+            max_write_coalesce_len: 0,
+            ..sftp_loop::Config::default()
+        },
+    )
+    .await;
+
+    let mut remote = sftp
+        .create("ignored.bin")
+        .await
+        .expect("buffered upload file should open");
+
+    // A buffer four times the write ceiling hands out slices that must be split.
+    let mut reader =
+        tokio::io::BufReader::with_capacity(4 * SMALL_CLIENT_PACKET_LEN as usize, &data[..]);
+    let written = remote
+        .write_all_pipelined_buf(&mut reader, 2)
+        .await
+        .expect("buffered upload should complete");
+
+    let expected_max = (SMALL_CLIENT_PACKET_LEN - (WRITE_OVERHEAD_LEN + 4)) as usize;
+    let write_lengths = observed
+        .writes
+        .lock()
+        .expect("writes mutex poisoned")
+        .clone();
+    assert_eq!(written as usize, data.len());
+    assert_eq!(write_lengths.iter().sum::<usize>(), data.len());
+    assert!(
+        write_lengths
+            .iter()
+            .all(|&len| len > 0 && len <= expected_max),
+        "write requests must be non-empty and within the ceiling: {write_lengths:?}"
+    );
+    assert_eq!(write_lengths[0], expected_max);
+}
+
+#[tokio::test]
+async fn buffered_upload_round_trips_and_rejects_an_empty_window() {
+    let dir = tempfile::tempdir().expect("tempdir should be created");
+    let sftp = sftp_session_with_handler(bssh_handler(dir.path().to_path_buf())).await;
+    let expected = payload(1_300_007);
+
+    let mut remote = sftp
+        .create("buffered.bin")
+        .await
+        .expect("remote file should open for upload");
+    let mut empty_window = &expected[..];
+    assert!(
+        remote
+            .write_all_pipelined_buf(&mut empty_window, 0)
+            .await
+            .is_err(),
+        "a zero in-flight window must be rejected"
+    );
+
+    let mut reader = &expected[..];
+    let written = remote
+        .write_all_pipelined_buf(&mut reader, 3)
+        .await
+        .expect("buffered upload should complete");
+    assert_eq!(written as usize, expected.len());
+    remote
+        .close()
+        .await
+        .expect("remote upload handle should close");
+
+    assert_eq!(download_payload(&sftp, "buffered.bin").await, expected);
+    sftp.close()
+        .await
+        .expect("high-level SFTP session should shut down cleanly");
+}
+
 struct ShortReadHandler {
     data: Vec<u8>,
     max_chunk: usize,

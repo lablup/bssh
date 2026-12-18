@@ -20,17 +20,17 @@
 //! 32 KiB writes) that leaves WAN transfers latency-bound; these helpers keep
 //! a caller-chosen depth of full-size requests outstanding instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::Config;
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error;
-use russh_sftp::client::rawsession::{Limits, SftpResult};
+use russh_sftp::client::rawsession::{Limits, PendingWrite, SftpResult};
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// READ reply framing: packet_len(4) + type(1) + id(4) + data_len(4).
 const READ_OVERHEAD_LENGTH: u32 = 13;
@@ -278,9 +278,13 @@ impl RemoteFile {
     /// WRITEs in lockstep, mirroring how OpenSSH's `sftp` client behaves (~64
     /// outstanding requests by default).
     ///
+    /// `reader` is wrapped in a [`BufReader`] sized to one request, so each
+    /// chunk is framed straight from that buffer without a per-chunk
+    /// allocation. Callers that already hold an [`AsyncBufRead`] can use
+    /// [`Self::write_all_pipelined_buf`] to skip the extra buffer.
+    ///
     /// On success returns the number of bytes streamed and advances the file
-    /// position. Reading from `reader` and dispatching writes are interleaved,
-    /// so memory usage is bounded by `max_inflight * chunk_size`.
+    /// position. Memory usage is bounded by `max_inflight * chunk_size`.
     pub async fn write_all_pipelined<R>(
         &mut self,
         reader: &mut R,
@@ -288,6 +292,29 @@ impl RemoteFile {
     ) -> SftpResult<u64>
     where
         R: AsyncRead + Unpin,
+    {
+        let chunk_size = self.effective_write_len()?;
+        let mut reader = BufReader::with_capacity(chunk_size, reader);
+        self.write_all_pipelined_buf(&mut reader, max_inflight)
+            .await
+    }
+
+    /// Like [`Self::write_all_pipelined`], but dispatches each WRITE directly
+    /// from `reader`'s own buffer with russh-sftp's borrowed
+    /// [`RawSftpSession::write_nowait`], so the data is copied once, into the
+    /// outgoing frame. A slice longer than one request is split.
+    ///
+    /// At most `max_inflight` acknowledgements are outstanding. When the window
+    /// is full the oldest one is awaited before the reader is polled again,
+    /// so a slow server throttles the upload instead of letting requests pile
+    /// up. The first failed acknowledgement, in request order, is returned.
+    pub async fn write_all_pipelined_buf<R>(
+        &mut self,
+        reader: &mut R,
+        max_inflight: usize,
+    ) -> SftpResult<u64>
+    where
+        R: AsyncBufRead + Unpin,
     {
         if max_inflight == 0 {
             return Err(Error::UnexpectedBehavior(
@@ -299,37 +326,33 @@ impl RemoteFile {
 
         let mut total: u64 = 0;
         let mut offset = self.pos;
-        let mut in_flight = FuturesUnordered::new();
-        let mut eof = false;
+        let mut in_flight: VecDeque<PendingWrite> = VecDeque::new();
 
         loop {
-            while !eof && in_flight.len() < max_inflight {
-                let mut buf = vec![0u8; chunk_size];
-                let n = reader.read(&mut buf).await?;
-                if n == 0 {
-                    eof = true;
-                    break;
-                }
-                buf.truncate(n);
-
-                let session = Arc::clone(&self.session);
-                let handle = self.handle.clone();
-                let off = offset;
-
-                in_flight.push(async move {
-                    session.write(handle, off, buf).await?;
-                    SftpResult::Ok(n as u64)
-                });
-
-                offset += n as u64;
-                total += n as u64;
+            if in_flight.len() >= max_inflight
+                && let Some(oldest) = in_flight.pop_front()
+            {
+                oldest.await?;
+                continue;
             }
 
-            match in_flight.next().await {
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e),
-                None => break,
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                break;
             }
+            let n = buf.len().min(chunk_size);
+            let pending = self
+                .session
+                .write_nowait(self.handle.as_bytes(), offset, &buf[..n])?;
+            reader.consume(n);
+            in_flight.push_back(pending);
+
+            offset += n as u64;
+            total += n as u64;
+        }
+
+        while let Some(pending) = in_flight.pop_front() {
+            pending.await?;
         }
 
         self.pos = offset;
