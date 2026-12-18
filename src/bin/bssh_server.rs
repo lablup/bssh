@@ -96,6 +96,10 @@ enum Commands {
         /// RSA key bits (only for rsa type)
         #[arg(long, default_value = "4096", value_name = "BITS")]
         bits: u32,
+
+        /// Replace an existing host key without prompting
+        #[arg(short = 'y', long = "yes", alias = "force")]
+        yes: bool,
     },
 
     /// Show version and build information
@@ -137,11 +141,12 @@ async fn main() -> Result<()> {
             key_type,
             output,
             bits,
+            yes,
         }) => {
             // Only this subcommand stages key files; the server installs its
             // own shutdown handling in run_server.
             bssh::keygen::files::install_interrupt_cleanup()?;
-            gen_host_key(&key_type, &output, bits)
+            gen_host_key(&key_type, &output, bits, yes)
         }
         Some(Commands::Version) => show_version(),
     }
@@ -361,10 +366,63 @@ fn check_config(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// Decide whether `gen-host-key` may replace the file at `output`.
+///
+/// A host key is the server's identity, so an existing one is replaced only
+/// with `yes` or after an interactive confirmation. Without a terminal there
+/// is nobody to ask, so the command fails instead of treating a closed stdin
+/// as "no" and exiting 0 (a script would then believe a key was generated).
+fn confirm_host_key_overwrite(
+    output: &std::path::Path,
+    yes: bool,
+    interactive: bool,
+    input: &mut dyn io::BufRead,
+    prompt: &mut dyn Write,
+) -> Result<bool> {
+    // Refuses symlinks and non-regular files even with `yes`.
+    bssh::keygen::files::check_path(output, true)?;
+    if !output.exists() {
+        return Ok(false);
+    }
+    if yes {
+        return Ok(true);
+    }
+    if !interactive {
+        anyhow::bail!(
+            "Host key already exists: {}. Pass -y/--yes to replace it",
+            output.display()
+        );
+    }
+    write!(
+        prompt,
+        "Host key {} already exists. Replacing it changes the server identity and clients will report a host key mismatch. Overwrite? (y/n) ",
+        output.display()
+    )?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if matches!(answer.trim(), "y" | "Y") {
+        Ok(true)
+    } else {
+        anyhow::bail!("Aborted; host key unchanged: {}", output.display())
+    }
+}
+
 /// Generate SSH host keys
-fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32) -> Result<()> {
+fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32, yes: bool) -> Result<()> {
     use russh::keys::PrivateKey;
     use ssh_key::LineEnding;
+    use std::io::IsTerminal;
+
+    // Decide before generating anything, so RSA keys are not generated for a
+    // command that will refuse.
+    let overwrite = confirm_host_key_overwrite(
+        output,
+        yes,
+        io::stdin().is_terminal(),
+        &mut io::stdin().lock(),
+        &mut io::stderr(),
+    )?;
 
     let key_type = key_type.to_lowercase();
     let key = match key_type.as_str() {
@@ -395,7 +453,7 @@ fn gen_host_key(key_type: &str, output: &std::path::Path, bits: u32) -> Result<(
     // Stage in a new 0600 file and rename it over the output, so an existing
     // file's permissions never carry over and a symlink is never followed.
     let key_data = key.to_openssh(LineEnding::LF)?;
-    bssh::keygen::files::write_private(output, key_data.as_bytes(), true)
+    bssh::keygen::files::write_private(output, key_data.as_bytes(), overwrite)
         .context("Failed to write host key")?;
 
     println!("✓ Host key generated: {}", output.display());
@@ -623,11 +681,13 @@ mod tests {
             key_type,
             output,
             bits,
+            yes,
         }) = args.command
         {
             assert_eq!(key_type, "ed25519"); // default
             assert_eq!(output, PathBuf::from("/tmp/host_key"));
             assert_eq!(bits, 4096); // default
+            assert!(!yes);
         } else {
             panic!("Expected GenHostKey command");
         }
@@ -642,17 +702,20 @@ mod tests {
             "/tmp/host_key",
             "--bits",
             "2048",
+            "-y",
         ])
         .unwrap();
         if let Some(Commands::GenHostKey {
             key_type,
             output,
             bits,
+            yes,
         }) = args.command
         {
             assert_eq!(key_type, "rsa");
             assert_eq!(output, PathBuf::from("/tmp/host_key"));
             assert_eq!(bits, 2048);
+            assert!(yes);
         } else {
             panic!("Expected GenHostKey command");
         }
@@ -745,7 +808,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let key_path = temp_dir.path().join("host_key_ed25519");
 
-        let result = gen_host_key("ed25519", &key_path, 4096);
+        let result = gen_host_key("ed25519", &key_path, 4096, false);
         assert!(result.is_ok());
 
         // Verify file was created
@@ -758,11 +821,85 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_gen_host_key_force_alias() {
+        use clap::Parser;
+
+        for flag in ["-y", "--yes", "--force"] {
+            let args =
+                Cli::try_parse_from(["bssh-server", "gen-host-key", "-o", "/tmp/k", flag]).unwrap();
+            assert!(matches!(
+                args.command,
+                Some(Commands::GenHostKey { yes: true, .. })
+            ));
+        }
+    }
+
+    fn decide(
+        path: &std::path::Path,
+        yes: bool,
+        interactive: bool,
+        answer: &str,
+    ) -> (Result<bool>, String) {
+        let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+        let mut prompt = Vec::new();
+        let result = confirm_host_key_overwrite(path, yes, interactive, &mut input, &mut prompt);
+        (result, String::from_utf8(prompt).unwrap())
+    }
+
+    #[test]
+    fn test_gen_host_key_decision() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let existing = dir.path().join("existing");
+        fs::write(&existing, "old").unwrap();
+
+        // Missing file: no prompt, no overwrite.
+        let (result, prompt) = decide(&missing, false, false, "");
+        assert!(!result.unwrap());
+        assert!(prompt.is_empty());
+
+        // Existing file with -y: replaced without prompting.
+        let (result, prompt) = decide(&existing, true, false, "");
+        assert!(result.unwrap());
+        assert!(prompt.is_empty());
+
+        // Existing file, no terminal: refused without prompting.
+        let (result, prompt) = decide(&existing, false, false, "y\n");
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("-y/--yes"), "{message}");
+        assert!(message.contains(existing.to_str().unwrap()), "{message}");
+        assert!(prompt.is_empty());
+
+        // Terminal: y and Y replace, anything else (and EOF) aborts.
+        for answer in ["y\n", "Y\n"] {
+            let (result, prompt) = decide(&existing, false, true, answer);
+            assert!(result.unwrap());
+            assert!(prompt.contains("Overwrite? (y/n)"), "{prompt}");
+        }
+        for answer in ["n\n", "yes\n", "\n", ""] {
+            let (result, _) = decide(&existing, false, true, answer);
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("Aborted; host key unchanged"), "{message}");
+        }
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_gen_host_key_refuses_symlink_even_with_yes() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("target"), &link).unwrap();
+        let (result, _) = decide(&link, true, true, "y\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn test_gen_host_key_rsa() {
         let temp_dir = tempdir().unwrap();
         let key_path = temp_dir.path().join("host_key_rsa");
 
-        let result = gen_host_key("rsa", &key_path, 2048);
+        let result = gen_host_key("rsa", &key_path, 2048, false);
         assert!(result.is_ok());
 
         // Verify file was created
@@ -779,7 +916,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let key_path = temp_dir.path().join("host_key_invalid");
 
-        let result = gen_host_key("dsa", &key_path, 4096);
+        let result = gen_host_key("dsa", &key_path, 4096, false);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Unknown key type"));
     }
@@ -789,7 +926,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let key_path = temp_dir.path().join("host_key_rsa_small");
 
-        let result = gen_host_key("rsa", &key_path, 1024);
+        let result = gen_host_key("rsa", &key_path, 1024, false);
         assert!(result.is_err());
         assert!(
             result
@@ -807,7 +944,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let key_path = temp_dir.path().join("host_key_ed25519");
 
-        let result = gen_host_key("ed25519", &key_path, 4096);
+        let result = gen_host_key("ed25519", &key_path, 4096, false);
         assert!(result.is_ok());
 
         // Verify file permissions are 0600
@@ -822,17 +959,17 @@ mod tests {
 
         // Test uppercase
         let key_path = temp_dir.path().join("host_key_ED25519");
-        let result = gen_host_key("ED25519", &key_path, 4096);
+        let result = gen_host_key("ED25519", &key_path, 4096, false);
         assert!(result.is_ok());
 
         // Test mixed case
-        let key_path = temp_dir.path().join("host_key_Ed25519");
-        let result = gen_host_key("Ed25519", &key_path, 4096);
+        let key_path = temp_dir.path().join("host_key_mixed_case");
+        let result = gen_host_key("Ed25519", &key_path, 4096, false);
         assert!(result.is_ok());
 
         // Test RSA uppercase
-        let key_path = temp_dir.path().join("host_key_RSA");
-        let result = gen_host_key("RSA", &key_path, 2048);
+        let key_path = temp_dir.path().join("host_key_rsa_upper");
+        let result = gen_host_key("RSA", &key_path, 2048, false);
         assert!(result.is_ok());
     }
 

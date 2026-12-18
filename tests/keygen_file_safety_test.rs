@@ -93,10 +93,58 @@ fn gen_host_key_replaces_world_readable_key_with_owner_only_file() {
     let key = home.path().join("ssh_host_ed25519_key");
     world_readable_file(&key);
 
+    for flag in ["-y", "--force"] {
+        world_readable_file(&key);
+        let output = server(home.path(), &["gen-host-key", "-o", path_arg(&key), flag]);
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert_eq!(mode(&key), 0o600);
+        assert!(PrivateKey::read_openssh_file(&key).is_ok());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn gen_host_key_refuses_existing_key_without_yes() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("ssh_host_ed25519_key");
+    world_readable_file(&key);
+
+    let output = server(home.path(), &["gen-host-key", "-o", path_arg(&key)]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(path_arg(&key)), "{stderr}");
+    assert!(stderr.contains("-y"), "{stderr}");
+    assert_eq!(fs::read_to_string(&key).unwrap(), "old key");
+    assert_eq!(mode(&key), 0o644);
+}
+
+#[test]
+#[cfg(unix)]
+fn gen_host_key_creates_missing_key_without_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("ssh_host_ed25519_key");
+
     let output = server(home.path(), &["gen-host-key", "-o", path_arg(&key)]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(mode(&key), 0o600);
     assert!(PrivateKey::read_openssh_file(&key).is_ok());
+}
+
+#[test]
+#[cfg(unix)]
+fn gen_host_key_refuses_dangling_symlink_even_with_yes() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("ssh_host_ed25519_key");
+    let target = home.path().join("elsewhere");
+    std::os::unix::fs::symlink(&target, &key).unwrap();
+
+    for extra in [&["-y"][..], &[][..]] {
+        let mut args = vec!["gen-host-key", "-o", path_arg(&key)];
+        args.extend_from_slice(extra);
+        let output = server(home.path(), &args);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!target.exists(), "key written through the link");
+    }
 }
 
 #[test]

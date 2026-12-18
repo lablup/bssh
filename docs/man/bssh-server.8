@@ -120,6 +120,17 @@ SIGQUIT. SIGKILL, a crash, or a power loss can leave that file (mode 0600,
 holding the private key) behind.
 
 .TP
+.BR \-y ", " \-\-yes
+Replace an existing host key without prompting. Also accepted as \fB\-\-force\fR.
+Without it, an existing key at the output path is not replaced: on a terminal
+the command asks for confirmation (any answer other than \fBy\fR or \fBY\fR
+leaves the key unchanged and exits non-zero), and without a terminal it
+refuses and exits non-zero without prompting. Replacing a host key changes the
+server identity, so clients that have the old key in \fIknown_hosts\fR report a
+host key mismatch. A symlink or other non-regular file at the output path is
+refused even with \fB\-y\fR.
+
+.TP
 .BR \-\-bits " " \fIBITS\fR
 Key size in bits for RSA keys. Minimum: 2048, Maximum: 16384.
 Default: 4096
@@ -252,6 +263,9 @@ bssh-server gen-host-key -t rsa -o /etc/bssh/ssh_host_rsa_key --bits 4096
 
 # Generate a post-quantum ML-DSA-44/Ed25519 composite key
 bssh-server gen-host-key -t mldsa44-ed25519 -o /etc/bssh/ssh_host_mldsa44_ed25519_key
+
+# Replace an existing key without prompting (clients will see a host key mismatch)
+bssh-server gen-host-key -t ed25519 -o /etc/bssh/ssh_host_ed25519_key -y
 .fi
 
 .SS Hash Password for Configuration
