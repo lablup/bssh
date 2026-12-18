@@ -963,12 +963,12 @@ mod tests {
         assert!(result.is_ok());
 
         // Test mixed case
-        let key_path = temp_dir.path().join("host_key_Ed25519");
+        let key_path = temp_dir.path().join("host_key_mixed_case");
         let result = gen_host_key("Ed25519", &key_path, 4096, false);
         assert!(result.is_ok());
 
         // Test RSA uppercase
-        let key_path = temp_dir.path().join("host_key_RSA");
+        let key_path = temp_dir.path().join("host_key_rsa_upper");
         let result = gen_host_key("RSA", &key_path, 2048, false);
         assert!(result.is_ok());
     }
