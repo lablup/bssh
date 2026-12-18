@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### New Features
 
-- The ssh_config `ConnectTimeout` option (including `-o ConnectTimeout=N`) now takes effect per host and per jump hop, and `bssh -G` no longer warns about it. `--connect-timeout` overrides it, and the default stays 30 seconds. `ConnectTimeout 0` disables the bound and `ConnectTimeout none` is accepted as unset (#378).
+- The ssh_config `ConnectTimeout` option (including `-o ConnectTimeout=N`) now takes effect per host and per jump hop, and `bssh -G` no longer warns about it and prints `connecttimeout none` when it is unset, as OpenSSH does (it printed `0`). `--connect-timeout` overrides it, and the default stays 30 seconds. `ConnectTimeout 0` disables the bound and `ConnectTimeout none` is accepted as unset (#378).
 
 ### Behavior Changes
 

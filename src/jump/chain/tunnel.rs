@@ -122,6 +122,9 @@ pub(super) async fn connect_through_tunnel(
             jump_host.effective_port()
         )
     })?;
+    // Only the channel open counts against the handshake budget; the
+    // credential and host-key preparation below may wait on the user.
+    let carrier_elapsed = carrier_started.elapsed();
 
     // Convert the channel to a stream
     let stream = channel.into_stream();
@@ -201,7 +204,7 @@ pub(super) async fn connect_through_tunnel(
         config,
         stream,
         handler,
-        HandshakeLimit::after_carrier(connect_timeout, carrier_started.elapsed()),
+        HandshakeLimit::after_carrier(connect_timeout, carrier_elapsed),
         &jump_host.host,
         jump_host.effective_port(),
     )
@@ -303,6 +306,7 @@ pub(super) async fn connect_to_destination(
             "Failed to open direct-tcpip channel to destination {destination_host}:{destination_port}"
         )
     })?;
+    let carrier_elapsed = carrier_started.elapsed();
 
     // Convert the channel to a stream
     let stream = channel.into_stream();
@@ -363,7 +367,7 @@ pub(super) async fn connect_to_destination(
         config,
         stream,
         handler,
-        HandshakeLimit::after_carrier(connect_timeout, carrier_started.elapsed()),
+        HandshakeLimit::after_carrier(connect_timeout, carrier_elapsed),
         destination_host,
         destination_port,
     )

@@ -131,3 +131,34 @@ async fn cli_connect_timeout_does_not_bound_authentication() {
     );
     drop(connected);
 }
+
+/// Each address gets a fresh `ConnectTimeout`, as OpenSSH's
+/// `ssh_connect_direct` does: a black-holed first address costs at most one
+/// budget and the connection then succeeds through the second address.
+#[tokio::test]
+async fn black_holed_first_address_falls_through_to_the_working_one() {
+    let (address, server) = start_slow_auth_server().await;
+    let black_hole: SocketAddr = "10.255.255.1:22".parse().expect("valid address");
+    let addresses = [black_hole, address];
+
+    let started = Instant::now();
+    let result = Client::connect_with_ssh_config(
+        &addresses[..],
+        "test",
+        AuthMethod::with_password("test"),
+        ServerCheckMethod::NoCheck,
+        &SshConnectionConfig::new().with_connect_timeout(Some(1)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    server.abort();
+
+    let client = result.expect("the second address must be used after the first times out");
+    assert_eq!(client.get_connection_address(), &address);
+    // At most one second for the black hole, then the handshake and the
+    // three-second authentication; never the 30-second default.
+    assert!(
+        elapsed < AUTH_DELAY + Duration::from_secs(3),
+        "took {elapsed:?}"
+    );
+}
