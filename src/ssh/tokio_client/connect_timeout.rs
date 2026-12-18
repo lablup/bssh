@@ -192,7 +192,11 @@ struct HandshakeProgress {
     armed: AtomicBool,
     aborted: AtomicBool,
     banner_received: AtomicBool,
-    waker: AtomicWaker,
+    /// Wakers of the last pending read and write, kept apart so an abort
+    /// reaches a session task stalled on either direction (a peer that never
+    /// opens its window or stops reading must not pin the transport).
+    read_waker: AtomicWaker,
+    write_waker: AtomicWaker,
 }
 
 impl Default for HandshakeProgress {
@@ -201,7 +205,8 @@ impl Default for HandshakeProgress {
             armed: AtomicBool::new(true),
             aborted: AtomicBool::new(false),
             banner_received: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
+            read_waker: AtomicWaker::new(),
+            write_waker: AtomicWaker::new(),
         }
     }
 }
@@ -217,7 +222,8 @@ impl HandshakeProgress {
 
     fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
-        self.waker.wake();
+        self.read_waker.wake();
+        self.write_waker.wake();
     }
 
     fn check(&self) -> io::Result<()> {
@@ -274,6 +280,16 @@ impl<S> HandshakeStream<S> {
     fn armed(&self) -> bool {
         self.progress.armed.load(Ordering::Acquire)
     }
+
+    /// Register the writer's waker before checking for an abort, so an abort
+    /// that lands while a write is pending still wakes the writer.
+    fn check_write(&self, cx: &Context<'_>) -> io::Result<()> {
+        if !self.armed() {
+            return Ok(());
+        }
+        self.progress.write_waker.register(cx.waker());
+        self.progress.check()
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for HandshakeStream<S> {
@@ -286,13 +302,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for HandshakeStream<S> {
         if !this.armed() {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
-        this.progress.waker.register(cx.waker());
+        this.progress.read_waker.register(cx.waker());
         this.progress.check()?;
         let before = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(()))) && !this.progress.banner_received() {
-            let filled = buf.filled()[before..].to_vec();
-            this.observe(&filled);
+            this.observe(&buf.filled()[before..]);
         }
         result
     }
@@ -305,17 +320,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.armed() {
-            this.progress.check()?;
-        }
+        this.check_write(cx)?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.armed() {
-            this.progress.check()?;
-        }
+        this.check_write(cx)?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -329,9 +340,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.armed() {
-            this.progress.check()?;
-        }
+        this.check_write(cx)?;
         Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -472,6 +481,99 @@ mod tests {
             closed.is_ok(),
             "the transport is still held after the timeout"
         );
+    }
+
+    /// Test transport that reports when the session task drops it.
+    struct DropSignal<S> {
+        inner: S,
+        dropped: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl<S> Drop for DropSignal<S> {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.dropped.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for DropSignal<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for DropSignal<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A peer that sends its banner and then never reads leaves the session
+    /// task blocked on a write; the abort must still make it drop the
+    /// transport. The peer end is kept alive and never read, so nothing but
+    /// the abort can unblock the writer.
+    #[tokio::test]
+    async fn expired_handshake_releases_a_transport_stalled_on_write() {
+        use tokio::io::AsyncWriteExt;
+
+        // Room for the client identification line but not for its KEXINIT.
+        let (client, mut server) = tokio::io::duplex(64);
+        server
+            .write_all(b"SSH-2.0-OpenSSH_10.0\r\n")
+            .await
+            .expect("write to duplex");
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let client = DropSignal {
+            inner: client,
+            dropped: Some(dropped_tx),
+        };
+        let handler = super::super::ClientHandler::new(
+            "host".to_string(),
+            "127.0.0.1:22".parse().expect("valid address"),
+            super::super::ServerCheckMethod::NoCheck,
+        );
+        let error = bounded_handshake(
+            Arc::new(Config::default()),
+            client,
+            handler,
+            HandshakeLimit::full(Some(Duration::from_millis(300))),
+            "host",
+            22,
+        )
+        .await
+        .err()
+        .expect("a peer that stops reading must time out");
+        assert!(matches!(
+            error,
+            Error::ConnectionTimeout {
+                stage: STAGE_KEY_EXCHANGE,
+                ..
+            }
+        ));
+
+        let released = tokio::time::timeout(Duration::from_secs(5), dropped_rx).await;
+        assert!(
+            released.is_ok(),
+            "the transport is still held by a writer stalled after the timeout"
+        );
+        drop(server);
     }
 
     #[tokio::test]
