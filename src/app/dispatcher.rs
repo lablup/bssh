@@ -451,7 +451,7 @@ async fn handle_control_master(
         #[cfg(target_os = "macos")]
         use_keychain,
         timeout_seconds: cli.timeout,
-        connect_timeout_seconds: Some(cli.connect_timeout),
+        connect_timeout_seconds: cli.connect_timeout,
         jump_hosts_spec: control.jump_spec.as_deref(),
         ssh_connection_config: Some(&resolved_connection),
         ssh_connection_config_resolver: Some(&resolver),
@@ -550,7 +550,7 @@ async fn handle_direct_single_session(
         #[cfg(target_os = "macos")]
         use_keychain,
         timeout_seconds: cli.timeout,
-        connect_timeout_seconds: Some(cli.connect_timeout),
+        connect_timeout_seconds: cli.connect_timeout,
         jump_hosts_spec: resolved_session.jump_spec.as_deref(),
         ssh_connection_config: Some(&resolved_connection),
         ssh_connection_config_resolver: Some(&resolver),
@@ -886,7 +886,7 @@ pub async fn dispatch_command_with_background(
                 #[cfg(target_os = "macos")]
                 use_keychain,
                 cli.timeout,
-                Some(cli.connect_timeout),
+                cli.connect_timeout,
                 cli_jump_hosts,
                 ssh_password.clone(),
                 ssh_connection_config_resolver,
@@ -946,6 +946,7 @@ pub async fn dispatch_command_with_background(
                     ctx,
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
+                connect_timeout: cli.connect_timeout,
             };
             upload_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)
@@ -981,6 +982,7 @@ pub async fn dispatch_command_with_background(
                     ctx,
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
+                connect_timeout: cli.connect_timeout,
             };
             download_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)
@@ -1142,6 +1144,7 @@ async fn handle_interactive_command(
         session_policy: None,
         ssh_connection_config,
         ssh_connection_config_resolver: Some(ssh_connection_config_resolver),
+        connect_timeout: cli.connect_timeout,
     };
 
     let result = interactive_cmd.execute().await?;
@@ -1226,7 +1229,7 @@ async fn handle_exec_command(
             #[cfg(target_os = "macos")]
             use_keychain,
             timeout_seconds: None,
-            connect_timeout_seconds: Some(cli.connect_timeout),
+            connect_timeout_seconds: cli.connect_timeout,
             jump_hosts_spec: cli.jump_hosts.as_deref(),
             ssh_connection_config: Some(&resolved),
             ssh_connection_config_resolver: Some(&resolver),
@@ -1323,6 +1326,7 @@ async fn handle_exec_command(
             session_policy: Some(session_policy),
             ssh_connection_config,
             ssh_connection_config_resolver: Some(ssh_connection_config_resolver),
+            connect_timeout: cli.connect_timeout,
         };
 
         let result = interactive_cmd.execute().await?;
@@ -1410,7 +1414,7 @@ async fn handle_exec_command(
             no_prefix: cli.no_prefix,
             byte_transparent: cli.is_ssh_mode(),
             timeout,
-            connect_timeout: Some(cli.connect_timeout),
+            connect_timeout: cli.connect_timeout,
             jump_hosts: cli_jump_hosts.as_deref(),
             require_all_success: cli.require_all_success,
             check_all_nodes: cli.check_all_nodes,

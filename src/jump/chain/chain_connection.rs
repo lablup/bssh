@@ -15,7 +15,7 @@
 use super::types::{JumpConnection, JumpInfo};
 use crate::jump::rate_limiter::ConnectionRateLimiter;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::tokio_client::{AuthMethod, Client, Error as SshError, SshConnectionConfig};
+use crate::ssh::tokio_client::{AuthMethod, Client, SshConnectionConfig};
 use anyhow::{Context, Result};
 use tracing::{debug, info};
 
@@ -27,7 +27,6 @@ pub(super) async fn connect_direct(
     username: &str,
     auth_method: AuthMethod,
     strict_mode: Option<StrictHostKeyChecking>,
-    connect_timeout: std::time::Duration,
     rate_limiter: &ConnectionRateLimiter,
     ssh_connection_config: &SshConnectionConfig,
 ) -> Result<JumpConnection> {
@@ -47,23 +46,16 @@ pub(super) async fn connect_direct(
         username,
     );
 
-    let client = tokio::time::timeout(
-        connect_timeout,
-        Client::connect_with_ssh_config(
-            (host, port),
-            username,
-            auth_method,
-            check_method,
-            ssh_connection_config,
-        ),
+    // ConnectTimeout is enforced inside the client for the TCP connect and
+    // the banner and key exchange; authentication is not bounded.
+    let client = Client::connect_with_ssh_config(
+        (host, port),
+        username,
+        auth_method,
+        check_method,
+        ssh_connection_config,
     )
     .await
-    .map_err(|_| SshError::ConnectionTimeout {
-        host: host.to_string(),
-        port,
-        seconds: connect_timeout.as_secs(),
-        stage: "direct connection setup or authentication",
-    })?
     .with_context(|| format!("Failed to establish direct connection to {host}:{port}"))?;
 
     info!("Direct connection established to {}:{}", host, port);

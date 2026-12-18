@@ -52,6 +52,12 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: u64 = 30;
 /// they were missed.
 pub const DEFAULT_KEEPALIVE_MAX: usize = 3;
 
+/// Connect timeout in seconds used when neither `--connect-timeout` nor an
+/// ssh_config `ConnectTimeout` applies. It bounds the carrier connect and the
+/// SSH banner and key exchange, never authentication; see
+/// [`SshConnectionConfig::effective_connect_timeout`].
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
+
 /// SSH connection configuration for keepalive and timeout settings.
 ///
 /// This struct provides a centralized way to configure SSH connection
@@ -86,6 +92,13 @@ pub struct SshConnectionConfig {
     /// before considering the connection dead.
     /// Default: 3
     pub keepalive_max: usize,
+
+    /// `ConnectTimeout` in seconds for this destination, from ssh_config
+    /// (`-o ConnectTimeout=N` included) or a command-line override applied
+    /// with [`with_connect_timeout_override`](Self::with_connect_timeout_override).
+    /// `None` means unset (the 30-second default applies) and `Some(0)`
+    /// disables the bound, as in OpenSSH.
+    pub connect_timeout: Option<u64>,
 
     /// Whether the ssh_config `Compression` directive resolved to `yes`.
     ///
@@ -192,6 +205,7 @@ impl Default for SshConnectionConfig {
         Self {
             keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
+            connect_timeout: None,
             compression: false,
             address_family: AddressFamily::Any,
             connection_attempts: 1,
@@ -444,6 +458,10 @@ impl SshConnectionConfigResolver {
             .as_ref()
             .and_then(|config| config.connection_attempts)
             .unwrap_or(1) as usize;
+        let connect_timeout = host_config
+            .as_ref()
+            .and_then(|config| config.connect_timeout)
+            .map(u64::from);
         let tcp_keep_alive = host_config
             .as_ref()
             .and_then(|config| config.tcp_keep_alive)
@@ -668,6 +686,7 @@ impl SshConnectionConfigResolver {
                 Some(keepalive_interval)
             })
             .with_keepalive_max(keepalive_max)
+            .with_connect_timeout(connect_timeout)
             .with_compression(compression)
             .with_address_family(address_family)
             .with_connection_attempts(connection_attempts)
@@ -856,6 +875,37 @@ impl SshConnectionConfig {
     pub fn with_keepalive_max(mut self, max: usize) -> Self {
         self.keepalive_max = max;
         self
+    }
+
+    /// Set the resolved ssh_config `ConnectTimeout` (seconds, `0` = no bound).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, seconds: Option<u64>) -> Self {
+        self.connect_timeout = seconds;
+        self
+    }
+
+    /// Apply a command-line connect timeout (`--connect-timeout`, pdsh `-t`)
+    /// on top of the ssh_config value. `None` keeps the ssh_config value.
+    #[must_use]
+    pub fn with_connect_timeout_override(mut self, cli_override: Option<u64>) -> Self {
+        if cli_override.is_some() {
+            self.connect_timeout = cli_override;
+        }
+        self
+    }
+
+    /// The bound for the carrier connect and the SSH banner and key exchange.
+    ///
+    /// Precedence: `cli_override`, then [`connect_timeout`](Self::connect_timeout)
+    /// (ssh_config, including `-o ConnectTimeout=N`), then
+    /// [`DEFAULT_CONNECT_TIMEOUT_SECS`]. A value of `0` returns `None`, which
+    /// means no bssh-side timeout, matching OpenSSH's `ConnectTimeout 0`.
+    pub fn effective_connect_timeout(&self, cli_override: Option<u64>) -> Option<Duration> {
+        match cli_override.or(self.connect_timeout) {
+            Some(0) => None,
+            Some(seconds) => Some(Duration::from_secs(seconds)),
+            None => Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+        }
     }
 
     /// Set whether SSH transport compression should be advertised, mirroring
@@ -1832,6 +1882,8 @@ impl FatalTransportState {
 }
 
 struct DirectCarrierOptions<'a> {
+    /// Effective `ConnectTimeout`; `None` disables the bound.
+    connect_timeout: Option<Duration>,
     tcp_keepalive: Option<&'a socket2::TcpKeepalive>,
     address_family: AddressFamily,
     connection_attempts: usize,
@@ -1931,6 +1983,7 @@ impl Client {
                 .await?;
             }
             let config = Arc::new(config);
+            let connect_timeout = ssh_config.effective_connect_timeout(None);
             let attempts = ssh_config.connection_attempts.max(1);
             for round in 0..attempts {
                 let result = Self::connect_with_proxy_command(
@@ -1942,6 +1995,7 @@ impl Client {
                     Arc::clone(&config),
                     policy.clone(),
                     proxy,
+                    connect_timeout,
                     ssh_config.suppress_auth_banner,
                     ssh_config.emit_kex_diagnostics,
                 )
@@ -1998,6 +2052,7 @@ impl Client {
             config,
             policy,
             DirectCarrierOptions {
+                connect_timeout: ssh_config.effective_connect_timeout(None),
                 tcp_keepalive: tcp_keepalive.as_ref(),
                 address_family: ssh_config.address_family,
                 connection_attempts: ssh_config.connection_attempts,
@@ -2028,6 +2083,7 @@ impl Client {
         config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
         proxy: &ProxyCommandConfig,
+        connect_timeout: Option<Duration>,
         suppress_auth_banner: bool,
         emit_kex_diagnostics: bool,
     ) -> Result<Self, super::Error> {
@@ -2059,8 +2115,18 @@ impl Client {
         let remote_forward_registry = handler.remote_forward_registry();
         let agent_forwarding = handler.agent_forwarding_state();
         let connection_info = handler.connection_info_state();
-        let mut handle = match russh::client::connect_stream(config, proxy_session.stream, handler)
-            .await
+        // A ProxyCommand carrier has no connect step of its own, so the whole
+        // ConnectTimeout bounds the banner and key exchange, as in OpenSSH's
+        // ssh_login. See `connect_timeout` for the phase mapping.
+        let mut handle = match super::connect_timeout::bounded_handshake(
+            config,
+            proxy_session.stream,
+            handler,
+            super::connect_timeout::HandshakeLimit::full(connect_timeout),
+            host,
+            port,
+        )
+        .await?
         {
             Ok(handle) => handle,
             Err(error) => {
@@ -2124,6 +2190,7 @@ impl Client {
             config,
             policy,
             DirectCarrierOptions {
+                connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
                 tcp_keepalive: None,
                 address_family: AddressFamily::Any,
                 connection_attempts: 1,
@@ -2160,6 +2227,7 @@ impl Client {
         // stream exists, socket configuration, SSH KEX/host verification, and
         // authentication fail immediately and are never retried.
         let DirectCarrierOptions {
+            connect_timeout,
             tcp_keepalive,
             address_family,
             connection_attempts,
@@ -2172,7 +2240,7 @@ impl Client {
         let connection_attempts = connection_attempts.max(1);
         let target_host = addr.hostname();
         let (_, target_port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
-        let mut carrier_res: Result<(SocketAddr, tokio::net::TcpStream), super::Error> =
+        let mut carrier_res: Result<(SocketAddr, tokio::net::TcpStream, Duration), super::Error> =
             Err(super::Error::DnsResolution {
                 host: target_host.clone(),
                 source: io::Error::new(io::ErrorKind::NotFound, "Name or service not known"),
@@ -2211,18 +2279,30 @@ impl Client {
                         };
                     } else {
                         for socket_addr in socket_addrs {
-                            match connect_direct_socket(
-                                socket_addr,
+                            // OpenSSH's ssh_connect_direct gives every address
+                            // of every round a fresh ConnectTimeout before
+                            // timeout_connect; an expired address is just
+                            // that address's carrier error.
+                            let started = std::time::Instant::now();
+                            let attempt = super::connect_timeout::bounded_step(
+                                connect_timeout,
                                 &target_host,
                                 target_port,
-                                bind_address,
-                                bind_interface,
-                                ip_qos,
+                                super::connect_timeout::STAGE_TCP_CONNECT,
+                                connect_direct_socket(
+                                    socket_addr,
+                                    &target_host,
+                                    target_port,
+                                    bind_address,
+                                    bind_interface,
+                                    ip_qos,
+                                ),
                             )
                             .await
-                            {
+                            .and_then(|result| result);
+                            match attempt {
                                 Ok(stream) => {
-                                    carrier_res = Ok((socket_addr, stream));
+                                    carrier_res = Ok((socket_addr, stream, started.elapsed()));
                                     break 'rounds;
                                 }
                                 Err(error) => {
@@ -2251,7 +2331,7 @@ impl Client {
             }
         }
 
-        let (address, stream) = match carrier_res {
+        let (address, stream, connect_elapsed) = match carrier_res {
             Ok(carrier) => carrier,
             Err(source) if connection_attempts > 1 => {
                 return Err(super::Error::ConnectionAttemptsExhausted {
@@ -2276,11 +2356,21 @@ impl Client {
         let remote_forward_registry = handler.remote_forward_registry();
         let agent_forwarding = handler.agent_forwarding_state();
         let connection_info = handler.connection_info_state();
-        let mut handle = russh::client::connect_stream(Arc::new(config), stream, handler)
-            .await
-            .map_err(|error| {
-                super::Error::during_protocol_negotiation(target_host, target_port, error)
-            })?;
+        // The connect time is deducted from the banner and key exchange
+        // budget, as kex_exchange_identification does with the remainder
+        // ssh_connect_direct leaves behind. Authentication below is unbounded.
+        let mut handle = super::connect_timeout::bounded_handshake(
+            Arc::new(config),
+            stream,
+            handler,
+            super::connect_timeout::HandshakeLimit::after_carrier(connect_timeout, connect_elapsed),
+            &target_host,
+            target_port,
+        )
+        .await?
+        .map_err(|error| {
+            super::Error::during_protocol_negotiation(target_host, target_port, error)
+        })?;
         let username = username.to_string();
 
         if let Err(error) = super::authentication::authenticate(&mut handle, &username, auth).await

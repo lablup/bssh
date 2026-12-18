@@ -35,15 +35,50 @@ use crate::ssh::{
 
 use super::types::{InteractiveCommand, NodeSession};
 
+/// Total bound for an interactive jump connection when neither
+/// `--connect-timeout` nor any involved ssh_config `ConnectTimeout` is set:
+/// 30 seconds plus 15 per hop, capped at 10 minutes. This keeps the historical
+/// default; once a value is set anywhere, the per-hop bounds apply instead.
+fn default_interactive_jump_timeout(hop_count: usize) -> Duration {
+    // SECURITY: saturating arithmetic prevents overflow; the cap prevents an
+    // unbounded wait from a very long chain.
+    const MAX_TIMEOUT_SECS: u64 = 600;
+    const BASE_TIMEOUT: u64 = 30;
+    const PER_HOP_TIMEOUT: u64 = 15;
+    Duration::from_secs(
+        BASE_TIMEOUT
+            .saturating_add(PER_HOP_TIMEOUT.saturating_mul(hop_count as u64))
+            .min(MAX_TIMEOUT_SECS),
+    )
+}
+
+/// Whether any host of a jump connection has an explicit connect timeout
+/// (command line, the destination's ssh_config, or a hop's ssh_config).
+fn jump_connect_timeout_configured(
+    chain: &JumpHostChain,
+    jump_hosts: &[JumpHost],
+    target_config: &SshConnectionConfig,
+    cli_connect_timeout: Option<u64>,
+) -> bool {
+    cli_connect_timeout.is_some()
+        || target_config.connect_timeout.is_some()
+        || jump_hosts.iter().any(|hop| {
+            chain
+                .connection_config_for_jump_host(&hop.host)
+                .connect_timeout
+                .is_some()
+        })
+}
+
 fn build_interactive_jump_chain(
     jump_hosts: Vec<JumpHost>,
-    adjusted_timeout: Duration,
+    connect_timeout: Option<u64>,
     ssh_connection_config: &SshConnectionConfig,
     resolver: Option<&SshConnectionConfigResolver>,
     session_purpose: SessionPurpose,
 ) -> JumpHostChain {
     let mut chain = JumpHostChain::new(jump_hosts)
-        .with_connect_timeout(adjusted_timeout)
+        .with_connect_timeout(connect_timeout)
         .with_command_timeout(Duration::from_secs(300))
         .with_ssh_connection_config(ssh_connection_config.clone())
         .with_session_purpose(session_purpose);
@@ -83,8 +118,12 @@ impl InteractiveCommand {
     /// and retry with password authentication (matching OpenSSH behavior).
     ///
     /// The `ssh_config` parameter allows configuring SSH connection settings like keepalive intervals.
+    /// `connect_timeout` is the `--connect-timeout` override; the effective
+    /// value (override, else ssh_config `ConnectTimeout`, else 30 seconds)
+    /// bounds the TCP connect and the SSH banner and key exchange inside the
+    /// client. Authentication, including the password fallback, is not bounded.
     #[allow(clippy::too_many_arguments)]
-    async fn establish_connection(
+    pub(super) async fn establish_connection(
         addr: (&str, u16),
         username: &str,
         auth_method: AuthMethod,
@@ -94,32 +133,25 @@ impl InteractiveCommand {
         allow_password_fallback: bool,
         ssh_config: &SshConnectionConfig,
         session_purpose: SessionPurpose,
+        connect_timeout: Option<u64>,
     ) -> Result<Client> {
-        const SSH_CONNECT_TIMEOUT_SECS: u64 = 30;
-        let connect_timeout = Duration::from_secs(SSH_CONNECT_TIMEOUT_SECS);
-        let ssh_config = ssh_config.clone().with_session_purpose(session_purpose);
+        let ssh_config = ssh_config
+            .clone()
+            .with_session_purpose(session_purpose)
+            .with_connect_timeout_override(connect_timeout);
 
         // No pre-connect delay or minimum-duration padding: the server owns
         // authentication timing, and the padding this path used to add only
         // made every interactive connection about 0.6 s slower than OpenSSH.
         // Use connect_with_ssh_config to properly apply keepalive settings
-        let result = timeout(
-            connect_timeout,
-            Client::connect_with_ssh_config(
-                addr,
-                username,
-                auth_method,
-                check_method.clone(),
-                &ssh_config,
-            ),
+        let result = Client::connect_with_ssh_config(
+            addr,
+            username,
+            auth_method,
+            check_method.clone(),
+            &ssh_config,
         )
-        .await
-        .map_err(|_| SshError::ConnectionTimeout {
-            host: host.to_string(),
-            port,
-            seconds: SSH_CONNECT_TIMEOUT_SECS,
-            stage: "connection setup or authentication",
-        })?;
+        .await;
 
         // Check if authentication failed and password fallback is allowed
         // This matches SSH key failures as well as SSH agent authentication failures
@@ -147,23 +179,14 @@ impl InteractiveCommand {
                 tokio::time::sleep(Duration::from_millis(500)).await;
 
                 // Use connect_with_ssh_config for password retry as well
-                timeout(
-                    connect_timeout,
-                    Client::connect_with_ssh_config(
-                        addr,
-                        username,
-                        password_auth,
-                        check_method,
-                        &ssh_config,
-                    ),
+                Client::connect_with_ssh_config(
+                    addr,
+                    username,
+                    password_auth,
+                    check_method,
+                    &ssh_config,
                 )
                 .await
-                .map_err(|_| SshError::ConnectionTimeout {
-                    host: host.to_string(),
-                    port,
-                    seconds: SSH_CONNECT_TIMEOUT_SECS,
-                    stage: "password authentication retry",
-                })?
                 .with_context(|| format!("SSH connection failed to {host}:{port}"))
             }
             other => other.with_context(|| format!("SSH connection failed to {host}:{port}")),
@@ -177,17 +200,85 @@ impl InteractiveCommand {
     fn build_jump_chain(
         &self,
         jump_hosts: Vec<JumpHost>,
-        adjusted_timeout: Duration,
         target_config: &SshConnectionConfig,
     ) -> JumpHostChain {
         build_interactive_jump_chain(
             jump_hosts,
-            adjusted_timeout,
+            self.connect_timeout,
             target_config,
             self.ssh_connection_config_resolver.as_ref(),
             self.session_purpose(),
         )
         .with_ssh_password(self.ssh_password.clone())
+    }
+
+    /// Connect to `node` through `jump_hosts` for an interactive session.
+    ///
+    /// Every hop and the destination apply their own effective
+    /// `ConnectTimeout` to the carrier and the banner and key exchange. When
+    /// nothing sets a connect timeout for any host involved, the historical
+    /// `30 + 15 * hops` total (capped at 600 seconds) still bounds the whole
+    /// chain so the default behavior does not change.
+    async fn connect_through_jump_chain(
+        &self,
+        node: &Node,
+        jump_hosts: Vec<JumpHost>,
+        auth_method: AuthMethod,
+        target_config: &SshConnectionConfig,
+        label: &str,
+    ) -> Result<Client> {
+        tracing::info!(
+            "Connecting to {}:{} via {} jump host(s) for {label}",
+            node.host,
+            node.port,
+            jump_hosts.len()
+        );
+        let hop_count = jump_hosts.len();
+        // Pass SSH connection config to jump host chain for keepalive settings.
+        // Also pass the dispatcher's pre-collected password so jump-host
+        // authentication consumes it instead of re-prompting per call. See #200.
+        let chain = self.build_jump_chain(jump_hosts.clone(), target_config);
+        let configured = jump_connect_timeout_configured(
+            &chain,
+            &jump_hosts,
+            target_config,
+            self.connect_timeout,
+        );
+        let connect = chain.connect(
+            &node.host,
+            node.port,
+            &node.username,
+            auth_method,
+            self.key_path.as_deref(),
+            Some(self.strict_mode),
+            self.use_agent,
+            self.use_password,
+        );
+        let connection = if configured {
+            connect.await
+        } else {
+            let total = default_interactive_jump_timeout(hop_count);
+            timeout(total, connect)
+                .await
+                .map_err(|_| SshError::ConnectionTimeout {
+                    host: node.host.clone(),
+                    port: node.port,
+                    seconds: total.as_secs(),
+                    stage: "jump-host chain setup",
+                })?
+        }
+        .with_context(|| {
+            format!(
+                "Failed to establish jump host connection to {}:{}",
+                node.host, node.port
+            )
+        })?;
+
+        tracing::info!(
+            "Jump host connection established for {label}: {}",
+            connection.jump_info.path_description()
+        );
+        Ok(connection.client)
     }
 
     /// Prompt for password with secure handling
@@ -370,69 +461,18 @@ impl InteractiveCommand {
                     !self.use_password, // Allow fallback unless explicit password mode
                     &target_config,
                     self.session_purpose(),
+                    self.connect_timeout,
                 )
                 .await?
             } else {
-                tracing::info!(
-                    "Connecting to {}:{} via {} jump host(s) for interactive session",
-                    node.host,
-                    node.port,
-                    jump_hosts.len()
-                );
-
-                // Create jump host chain with dynamic timeout based on hop count
-                // SECURITY: Use saturating arithmetic to prevent integer overflow
-                // Cap maximum timeout at 10 minutes to prevent DoS
-                const MAX_TIMEOUT_SECS: u64 = 600; // 10 minutes max
-                const BASE_TIMEOUT: u64 = 30;
-                const PER_HOP_TIMEOUT: u64 = 15;
-
-                let hop_count = jump_hosts.len();
-                let adjusted_timeout = Duration::from_secs(
-                    BASE_TIMEOUT
-                        .saturating_add(PER_HOP_TIMEOUT.saturating_mul(hop_count as u64))
-                        .min(MAX_TIMEOUT_SECS),
-                );
-
-                // Pass SSH connection config to jump host chain for keepalive settings.
-                // Also pass the dispatcher's pre-collected password so jump-host
-                // authentication consumes it instead of re-prompting per call. See #200.
-                let chain = self.build_jump_chain(jump_hosts, adjusted_timeout, &target_config);
-
-                // Connect through the chain
-                let connection = timeout(
-                    adjusted_timeout,
-                    chain.connect(
-                        &node.host,
-                        node.port,
-                        &node.username,
-                        auth_method.clone(),
-                        self.key_path.as_deref(),
-                        Some(self.strict_mode),
-                        self.use_agent,
-                        self.use_password,
-                    ),
+                self.connect_through_jump_chain(
+                    &node,
+                    jump_hosts,
+                    auth_method.clone(),
+                    &target_config,
+                    "interactive session",
                 )
-                .await
-                .map_err(|_| SshError::ConnectionTimeout {
-                    host: node.host.clone(),
-                    port: node.port,
-                    seconds: adjusted_timeout.as_secs(),
-                    stage: "jump-host connection setup or authentication",
-                })?
-                .with_context(|| {
-                    format!(
-                        "Failed to establish jump host connection to {}:{}",
-                        node.host, node.port
-                    )
-                })?;
-
-                tracing::info!(
-                    "Jump host connection established for interactive session: {}",
-                    connection.jump_info.path_description()
-                );
-
-                connection.client
+                .await?
             }
         } else {
             // Direct connection
@@ -450,6 +490,7 @@ impl InteractiveCommand {
                 !self.use_password, // Allow fallback unless explicit password mode
                 &target_config,
                 self.session_purpose(),
+                self.connect_timeout,
             )
             .await?
         };
@@ -545,69 +586,18 @@ impl InteractiveCommand {
                     !self.use_password, // Allow fallback unless explicit password mode
                     &target_config,
                     self.session_purpose(),
+                    self.connect_timeout,
                 )
                 .await?
             } else {
-                tracing::info!(
-                    "Connecting to {}:{} via {} jump host(s) for PTY session",
-                    node.host,
-                    node.port,
-                    jump_hosts.len()
-                );
-
-                // Create jump host chain with dynamic timeout based on hop count
-                // SECURITY: Use saturating arithmetic to prevent integer overflow
-                // Cap maximum timeout at 10 minutes to prevent DoS
-                const MAX_TIMEOUT_SECS: u64 = 600; // 10 minutes max
-                const BASE_TIMEOUT: u64 = 30;
-                const PER_HOP_TIMEOUT: u64 = 15;
-
-                let hop_count = jump_hosts.len();
-                let adjusted_timeout = Duration::from_secs(
-                    BASE_TIMEOUT
-                        .saturating_add(PER_HOP_TIMEOUT.saturating_mul(hop_count as u64))
-                        .min(MAX_TIMEOUT_SECS),
-                );
-
-                // Pass SSH connection config to jump host chain for keepalive settings.
-                // Also pass the dispatcher's pre-collected password so jump-host
-                // authentication consumes it instead of re-prompting per call. See #200.
-                let chain = self.build_jump_chain(jump_hosts, adjusted_timeout, &target_config);
-
-                // Connect through the chain
-                let connection = timeout(
-                    adjusted_timeout,
-                    chain.connect(
-                        &node.host,
-                        node.port,
-                        &node.username,
-                        auth_method.clone(),
-                        self.key_path.as_deref(),
-                        Some(self.strict_mode),
-                        self.use_agent,
-                        self.use_password,
-                    ),
+                self.connect_through_jump_chain(
+                    &node,
+                    jump_hosts,
+                    auth_method.clone(),
+                    &target_config,
+                    "PTY session",
                 )
-                .await
-                .map_err(|_| SshError::ConnectionTimeout {
-                    host: node.host.clone(),
-                    port: node.port,
-                    seconds: adjusted_timeout.as_secs(),
-                    stage: "jump-host connection setup or authentication",
-                })?
-                .with_context(|| {
-                    format!(
-                        "Failed to establish jump host connection to {}:{}",
-                        node.host, node.port
-                    )
-                })?;
-
-                tracing::info!(
-                    "Jump host connection established for PTY session: {}",
-                    connection.jump_info.path_description()
-                );
-
-                connection.client
+                .await?
             }
         } else {
             // Direct connection
@@ -625,6 +615,7 @@ impl InteractiveCommand {
                 !self.use_password, // Allow fallback unless explicit password mode
                 &target_config,
                 self.session_purpose(),
+                self.connect_timeout,
             )
             .await?
         };
@@ -769,6 +760,7 @@ Host beta
             session_policy: None,
             ssh_connection_config: fixed_config,
             ssh_connection_config_resolver: Some(resolver),
+            connect_timeout: None,
         };
 
         (command, alpha, beta)
@@ -1006,7 +998,7 @@ Host effective-alpha
 
         let chain = build_interactive_jump_chain(
             vec![JumpHost::new("bastion".to_string(), None, None)],
-            Duration::from_secs(45),
+            Some(45),
             &alpha_config,
             Some(&resolver),
             SessionPurpose::Bulk,
@@ -1037,7 +1029,7 @@ Host effective-alpha
             });
         let fixed_chain = build_interactive_jump_chain(
             vec![JumpHost::new("manual-bastion".to_string(), None, None)],
-            Duration::from_secs(45),
+            Some(45),
             &manual_config,
             None,
             SessionPurpose::Bulk,
@@ -1216,5 +1208,108 @@ Host effective-alpha
             "SshError(NotAuthenticated) should NOT trigger password fallback - \
              this means auth hasn't been attempted yet"
         );
+    }
+    /// Interactive mode honors ssh_config `ConnectTimeout` through
+    /// `establish_connection`, the path shared by direct interactive and PTY
+    /// sessions.
+    #[tokio::test]
+    async fn establish_connection_honors_ssh_config_connect_timeout() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent server");
+        let port = listener.local_addr().expect("server address").port();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let target_config = SshConnectionConfigResolver::new()
+            .with_ssh_config(Some(
+                crate::ssh::SshConfig::parse("Host silent\n    ConnectTimeout 1\n")
+                    .expect("valid ssh_config"),
+            ))
+            .resolve_for_host("silent");
+
+        let started = std::time::Instant::now();
+        let error = InteractiveCommand::establish_connection(
+            ("127.0.0.1", port),
+            "user",
+            AuthMethod::with_password("unused"),
+            ServerCheckMethod::NoCheck,
+            "127.0.0.1",
+            port,
+            false,
+            &target_config,
+            SessionPurpose::Interactive,
+            None,
+        )
+        .await
+        .expect_err("a server that never sends a banner must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        match error.downcast_ref::<SshError>() {
+            Some(SshError::ConnectionTimeout { seconds, stage, .. }) => {
+                assert_eq!(*seconds, 1);
+                assert_eq!(*stage, "banner exchange");
+            }
+            other => panic!("expected ConnectionTimeout, got {other:?}: {error:#}"),
+        }
+        holder.abort();
+    }
+
+    #[test]
+    fn default_jump_total_is_kept_only_when_no_connect_timeout_is_set() {
+        assert_eq!(default_interactive_jump_timeout(1), Duration::from_secs(45));
+        assert_eq!(
+            default_interactive_jump_timeout(100),
+            Duration::from_secs(600)
+        );
+
+        let ssh_config = crate::ssh::SshConfig::parse("Host bastion\n    ConnectTimeout 5\n")
+            .expect("valid ssh_config");
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
+        let target = resolver.resolve_for_host("target");
+        let plain = vec![JumpHost::new("plain".to_string(), None, None)];
+        let bastion = vec![JumpHost::new("bastion".to_string(), None, None)];
+        let chain = |hops: &[JumpHost]| {
+            build_interactive_jump_chain(
+                hops.to_vec(),
+                None,
+                &target,
+                Some(&resolver),
+                SessionPurpose::Interactive,
+            )
+        };
+
+        assert!(!jump_connect_timeout_configured(
+            &chain(&plain),
+            &plain,
+            &target,
+            None
+        ));
+        assert!(jump_connect_timeout_configured(
+            &chain(&plain),
+            &plain,
+            &target,
+            Some(9)
+        ));
+        assert!(jump_connect_timeout_configured(
+            &chain(&bastion),
+            &bastion,
+            &target,
+            None
+        ));
+        let configured_target = target.clone().with_connect_timeout(Some(0));
+        assert!(jump_connect_timeout_configured(
+            &chain(&plain),
+            &plain,
+            &configured_target,
+            None
+        ));
     }
 }

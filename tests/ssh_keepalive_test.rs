@@ -699,6 +699,7 @@ fn test_interactive_mode_ssh_connection_config_default() {
         session_policy: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     // Verify default values are applied
@@ -749,6 +750,7 @@ fn test_interactive_mode_ssh_connection_config_custom() {
         session_policy: None,
         ssh_connection_config: custom_config,
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     // Verify custom values are applied
@@ -797,6 +799,7 @@ fn test_interactive_mode_ssh_connection_config_disabled_keepalive() {
         session_policy: None,
         ssh_connection_config: disabled_config,
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     // Verify keepalive is disabled
@@ -861,7 +864,7 @@ fn test_jump_host_chain_with_custom_keepalive_for_long_running_sessions() {
     )];
 
     let _chain = JumpHostChain::new(jump_hosts)
-        .with_connect_timeout(Duration::from_secs(60))
+        .with_connect_timeout(Some(60))
         .with_command_timeout(Duration::from_secs(600))
         .with_ssh_connection_config(long_session_config);
 

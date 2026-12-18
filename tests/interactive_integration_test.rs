@@ -57,6 +57,7 @@ fn test_interactive_command_builder() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert!(!cmd.single_node);
@@ -95,6 +96,7 @@ fn test_history_file_handling() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert_eq!(cmd.history_file, history_path);
@@ -196,6 +198,7 @@ async fn test_interactive_with_unreachable_nodes() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     // This should fail to connect
@@ -234,6 +237,7 @@ async fn test_interactive_with_no_nodes() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     let result = cmd.execute().await;
@@ -282,6 +286,7 @@ fn test_mode_configuration() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert!(single_cmd.single_node);
@@ -311,6 +316,7 @@ fn test_mode_configuration() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert!(!multi_cmd.single_node);
@@ -343,6 +349,7 @@ fn test_working_directory_config() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert_eq!(cmd_with_dir.work_dir, Some("/var/www".to_string()));
@@ -370,6 +377,7 @@ fn test_working_directory_config() {
         jump_hosts: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: Default::default(),
+        connect_timeout: None,
     };
 
     assert_eq!(cmd_without_dir.work_dir, None);
@@ -409,6 +417,7 @@ fn test_prompt_format() {
             jump_hosts: None,
             ssh_connection_config: SshConnectionConfig::default(),
             ssh_connection_config_resolver: Default::default(),
+            connect_timeout: None,
         };
 
         assert_eq!(cmd.prompt_format, format);

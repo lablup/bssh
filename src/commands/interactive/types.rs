@@ -76,6 +76,9 @@ pub struct InteractiveCommand {
     pub ssh_connection_config: SshConnectionConfig,
     /// Per-host policy resolver for each interactive target and jump alias.
     pub ssh_connection_config_resolver: Option<SshConnectionConfigResolver>,
+    /// `--connect-timeout` override in seconds. `None` uses each host's
+    /// ssh_config `ConnectTimeout`, else 30 seconds.
+    pub connect_timeout: Option<u64>,
 }
 
 /// Result of an interactive session

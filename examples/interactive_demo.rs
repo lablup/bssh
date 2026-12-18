@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
         session_policy: None,
         ssh_connection_config: SshConnectionConfig::default(),
         ssh_connection_config_resolver: None,
+        connect_timeout: None,
     };
 
     println!("Starting interactive session...");

@@ -173,11 +173,35 @@ fn test_connect_timeout_help_text_format() {
 
     let help_text = String::from_utf8_lossy(&output.stdout);
 
-    // Verify help text mentions the minimum value
+    // The flag has no fixed default: ssh_config ConnectTimeout applies when
+    // it is omitted, else 30 seconds.
     assert!(
-        help_text.contains("minimum: 1") || help_text.contains("minimum"),
-        "Help text should mention minimum value for connect-timeout"
+        help_text.contains("default: ssh_config ConnectTimeout, else 30"),
+        "Help text should describe the ssh_config fallback for connect-timeout"
     );
+}
+
+#[test]
+fn test_connect_timeout_is_none_when_omitted() {
+    use bssh::cli::PdshCli;
+    use clap::Parser;
+
+    let cli = bssh::Cli::parse_from(["bssh", "-H", "example.com", "true"]);
+    assert_eq!(cli.connect_timeout, None);
+    let cli = bssh::Cli::parse_from([
+        "bssh",
+        "--connect-timeout",
+        "7",
+        "-H",
+        "example.com",
+        "true",
+    ]);
+    assert_eq!(cli.connect_timeout, Some(7));
+
+    let pdsh = PdshCli::parse_from_args(["pdsh", "-w", "hosts", "-t", "12", "cmd"]).to_bssh_cli();
+    assert_eq!(pdsh.connect_timeout, Some(12));
+    let pdsh = PdshCli::parse_from_args(["pdsh", "-w", "hosts", "cmd"]).to_bssh_cli();
+    assert_eq!(pdsh.connect_timeout, None);
 }
 
 /// Test that connect_timeout is properly passed through executor

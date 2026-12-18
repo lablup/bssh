@@ -204,7 +204,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `HostName` - Remote hostname or IP address
 - `Port` - SSH port (default: 22)
 - `User` - Remote username
-- `ConnectTimeout` - Connection timeout in seconds
+- `ConnectTimeout` - Connection timeout in seconds for the TCP connect and the SSH banner and key exchange (not authentication); `0` disables it and `none` leaves it unset. `--connect-timeout` overrides it
 - `ServerAliveInterval` - Keepalive interval
 - `ServerAliveCountMax` - Keepalive retry count
 - `SecurityKeyProvider` - Library implementing OpenSSH's `sk-api.h` for `sk-*` identities, `internal` (the built-in USB HID provider and the default), `none`, or a `$VAR` reference. Stored verbatim in `security_key_provider`; `-G` prints the raw value and expansion happens in `src/ssh/tokio_client/security_key_signer.rs` when an `sk-*` identity is used.

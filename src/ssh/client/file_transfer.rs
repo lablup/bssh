@@ -47,12 +47,6 @@ const DIR_UPLOAD_TIMEOUT_SECS: u64 = 600;
 // - Prevents indefinite hang on large directory trees
 const DIR_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 
-// SSH connection timeout design:
-// - 30 seconds accommodates slow networks and SSH negotiation
-// - Industry standard for SSH client connections
-// - Balances user patience with reliability on poor networks
-const SSH_CONNECT_TIMEOUT_SECS: u64 = 30;
-
 impl SshClient {
     /// Upload a single file to the remote host
     #[allow(clippy::too_many_arguments)]
@@ -727,29 +721,26 @@ impl SshClient {
             crate::ssh::known_hosts::get_check_method(StrictHostKeyChecking::AcceptNew)
         };
 
-        // Connect and authenticate with timeout
-        let timeout_secs = connect_timeout_seconds.unwrap_or(SSH_CONNECT_TIMEOUT_SECS);
-        let connect_timeout = Duration::from_secs(timeout_secs);
-        match tokio::time::timeout(
-            connect_timeout,
-            Client::connect(addr, &self.username, auth_method, check_method),
+        // The tokio client bounds the carrier connect and the SSH banner and
+        // key exchange with the effective ConnectTimeout; authentication is
+        // not bounded, matching OpenSSH.
+        let conn_cfg =
+            SshConnectionConfig::default().with_connect_timeout_override(connect_timeout_seconds);
+        match Client::connect_with_ssh_config(
+            addr,
+            &self.username,
+            auth_method,
+            check_method,
+            &conn_cfg,
         )
         .await
         {
-            Ok(Ok(client)) => Ok(client),
-            Ok(Err(e)) => {
+            Ok(client) => Ok(client),
+            Err(e) => {
                 let context = format!("SSH connection to {}:{}", self.host, self.port);
                 let detailed = format_ssh_error(&context, &e);
                 Err(anyhow::Error::new(e).context(detailed))
             }
-            Err(_) => Err(anyhow::Error::new(
-                crate::ssh::tokio_client::Error::ConnectionTimeout {
-                    host: self.host.clone(),
-                    port: self.port,
-                    seconds: timeout_secs,
-                    stage: "connection setup or authentication",
-                },
-            )),
         }
     }
 

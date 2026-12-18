@@ -189,7 +189,7 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
         "serveralivecountmax",
         Runtime(Transport),
     ),
-    ("connecttimeout", "connecttimeout", Unimplemented),
+    ("connecttimeout", "connecttimeout", Runtime(Transport)),
     (
         "connectionattempts",
         "connectionattempts",
@@ -316,8 +316,8 @@ mod tests {
     use std::collections::HashSet;
 
     const ACCEPTED_SPELLING_COUNT: usize = 109;
-    const RUNTIME_SPELLING_COUNT: usize = 64;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 45;
+    const RUNTIME_SPELLING_COUNT: usize = 65;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 44;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -393,6 +393,7 @@ mod tests {
             ("clearallforwardings", Forwarding),
             ("serveraliveinterval", Transport),
             ("serveralivecountmax", Transport),
+            ("connecttimeout", Transport),
             ("connectionattempts", Transport),
             ("batchmode", Authentication),
             ("compression", Transport),
@@ -458,7 +459,6 @@ mod tests {
             "gatewayports",
             "forwardx11timeout",
             "forwardx11trusted",
-            "connecttimeout",
             "escapechar",
             "syslogfacility",
             "protocol",

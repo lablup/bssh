@@ -182,7 +182,7 @@ bssh supports pdsh compatibility mode, allowing it to act as a drop-in replaceme
 | `-x hosts` | `--exclude hosts` | Exclude hosts from target list |
 | `-f N` | `--parallel N` | Fanout (parallel connections) |
 | `-l user` | `-l user` | Remote username |
-| `-t N` | `--connect-timeout N` | Connection timeout (seconds) |
+| `-t N` | `--connect-timeout N` | Connection timeout (seconds); default is ssh_config ConnectTimeout, else 30 |
 | `-u N` | `--timeout N` | Command timeout (seconds) |
 | `-N` | `--no-prefix` | Disable hostname prefix in output |
 | `-b` | `--batch` | Batch mode (single Ctrl+C terminates) |

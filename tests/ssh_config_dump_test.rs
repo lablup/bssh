@@ -608,3 +608,44 @@ fn stdio_forward_clear_removes_rendered_explicit_forwards() {
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("localforward "));
 }
+
+#[test]
+fn connect_timeout_is_runtime_supported_in_dump() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("config");
+    fs::write(&config, "Host target\n  ConnectTimeout 15\n").expect("config should be written");
+
+    let output = run(&["-G", "-F", path(&config), "target"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Unsupported SSH config option 'connecttimeout'"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
+    assert!(stdout.contains("connecttimeout 15\n"), "{stdout}");
+
+    // As in OpenSSH, unset (or `none`) prints `none` and `0` stays `0`.
+    fs::write(
+        &config,
+        "Host unset\n  ConnectTimeout none\nHost zero\n  ConnectTimeout 0\n",
+    )
+    .expect("config should be written");
+    for (host, expected) in [
+        ("unset", "connecttimeout none\n"),
+        ("zero", "connecttimeout 0\n"),
+    ] {
+        let output = run(&["-G", "-F", path(&config), host]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
+        assert!(stdout.contains(expected), "{host}: {stdout}");
+    }
+}

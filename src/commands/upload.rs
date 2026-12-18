@@ -44,6 +44,9 @@ pub struct FileTransferParams<'a> {
     pub jump_hosts: Option<String>,
     /// Per-host SSH connection configuration resolver.
     pub ssh_connection_config_resolver: SshConnectionConfigResolver,
+    /// `--connect-timeout` override in seconds. `None` uses each host's
+    /// ssh_config `ConnectTimeout`, else 30 seconds.
+    pub connect_timeout: Option<u64>,
 }
 
 pub async fn upload_file(
@@ -100,7 +103,8 @@ pub async fn upload_file(
     )
     .with_jump_hosts(params.jump_hosts.clone())
     .with_ssh_password(params.ssh_password.clone())
-    .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver.clone());
+    .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver.clone())
+    .with_connect_timeout(params.connect_timeout);
     if let Some(ssh_config) = params.ssh_config {
         executor = executor.with_ssh_config(Some(ssh_config.clone()));
     }
