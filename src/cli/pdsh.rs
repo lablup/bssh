@@ -571,6 +571,15 @@ mod tests {
     }
 
     #[test]
+    fn test_to_bssh_cli_connect_timeout_zero_is_kept() {
+        // -t 0 reaches the connect path as Some(0), which means no bssh-side
+        // connect timeout (it used to fail immediately).
+        let args = vec!["pdsh", "-w", "hosts", "-t", "0", "cmd"];
+        let bssh_cli = PdshCli::parse_from_args(args).to_bssh_cli();
+        assert_eq!(bssh_cli.connect_timeout, Some(0));
+    }
+
+    #[test]
     fn test_to_bssh_cli_defaults() {
         let args = vec!["pdsh", "-w", "hosts", "cmd"];
         let pdsh_cli = PdshCli::parse_from_args(args);

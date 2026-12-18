@@ -250,6 +250,8 @@ pdsh -w hosts -k --require-all-success "health-check.sh"
 
 **Default**: the ssh_config `ConnectTimeout` of the host, else 30 seconds. The value bounds the TCP connect and the SSH handshake, not authentication.
 
+`-t 0` means no connect timeout from bssh (the operating system's TCP connect timeout still applies). Earlier versions failed immediately with `-t 0`.
+
 **Syntax**:
 ```bash
 # Short timeout for fast failure detection
