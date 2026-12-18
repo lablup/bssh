@@ -946,6 +946,7 @@ pub async fn dispatch_command_with_background(
                     ctx,
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
+                connect_timeout: cli.connect_timeout,
             };
             upload_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)
@@ -981,6 +982,7 @@ pub async fn dispatch_command_with_background(
                     ctx,
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
+                connect_timeout: cli.connect_timeout,
             };
             download_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)

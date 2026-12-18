@@ -432,6 +432,48 @@ mod tests {
         );
     }
 
+    /// An expired handshake must not leave russh's session task holding the
+    /// transport (and so the socket) open after the caller gives up.
+    #[tokio::test]
+    async fn expired_handshake_releases_the_transport() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let handler = super::super::ClientHandler::new(
+            "host".to_string(),
+            "127.0.0.1:22".parse().expect("valid address"),
+            super::super::ServerCheckMethod::NoCheck,
+        );
+        bounded_handshake(
+            Arc::new(Config::default()),
+            client,
+            handler,
+            HandshakeLimit::full(Some(Duration::from_millis(200))),
+            "host",
+            22,
+        )
+        .await
+        .err()
+        .expect("a silent peer must time out");
+
+        // Drain the client identification line, then expect EOF: the session
+        // task has dropped its end of the transport.
+        let mut buf = [0u8; 1024];
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the transport is still held after the timeout"
+        );
+    }
+
     #[tokio::test]
     async fn banner_stage_is_reported_until_an_identification_line_arrives() {
         use tokio::io::AsyncWriteExt;
