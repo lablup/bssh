@@ -5,6 +5,12 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Behavior Changes
+
+- `bssh-server gen-host-key` no longer replaces an existing host key silently. On a terminal it asks for confirmation; without a terminal it fails with a non-zero exit unless `-y`/`--yes` (alias `--force`) is given. Scripts that regenerate a key at the same path must now pass `-y`. A symlink or non-regular file at `-o` is refused even with `-y`, and no key is generated for a command that will refuse. The `-y` shown in `docs/container-deployment.md` is now accepted (#373).
+
 ## [3.3.0] - 2026-12-09
 
 ### New Features
