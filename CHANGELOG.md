@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - pdsh `-t 0` now means no connect timeout. It used to make every connection fail immediately (#378).
 - Library API: `JumpHostChain::with_connect_timeout` now takes `Option<u64>` (seconds, `None` defers to ssh_config and the 30 second default) instead of `Duration` (#378).
 
+### Dependencies
+
+- russh 0.66.1 to 0.66.2, and ssh-key 0.7.0-rc.13 to the stable 0.7.0 (#379).
+- ssh-key 0.7.0 to 0.7.1, which pulls p521 0.14.1 and ecdsa 0.17.1 and removes the P-521 prehash signing nonce-reuse issue (RUSTSEC-2026-0662) from the lockfile.
+
 ## [3.3.0] - 2026-12-09
 
 ### New Features
