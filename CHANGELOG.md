@@ -5,23 +5,52 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.3.1] - 2026-12-21
 
 ### New Features
 
 - The ssh_config `ConnectTimeout` option (including `-o ConnectTimeout=N`) now takes effect per host and per jump hop, and `bssh -G` no longer warns about it and prints `connecttimeout none` when it is unset, as OpenSSH does (it printed `0`). `--connect-timeout` overrides it, and the default stays 30 seconds. `ConnectTimeout 0` disables the bound and `ConnectTimeout none` is accepted as unset (#378).
+- `bssh-server gen-host-key` asks for confirmation before it replaces an existing host key, and takes `-y`/`--yes` (alias `--force`) to replace it without asking. A symlink or non-regular file at `-o` is refused even with `-y`, and no key is generated for a command that will refuse. The `-y` shown in `docs/container-deployment.md` is now accepted (#373).
 
-### Behavior Changes
+### Improvements
 
-- `bssh-server gen-host-key` no longer replaces an existing host key silently. On a terminal it asks for confirmation; without a terminal it fails with a non-zero exit unless `-y`/`--yes` (alias `--force`) is given. Scripts that regenerate a key at the same path must now pass `-y`. A symlink or non-regular file at `-o` is refused even with `-y`, and no key is generated for a command that will refuse. The `-y` shown in `docs/container-deployment.md` is now accepted (#373).
-- As in OpenSSH, `--connect-timeout` and `ConnectTimeout` bound only the TCP connect (each address gets the full value) and the SSH banner and key exchange. Authentication is no longer bounded, so a stalled authentication waits for the server to give up. Timeout errors name the phase: `tcp connect`, `banner exchange`, or `key exchange` (#378).
+- SFTP uploads frame each WRITE straight from the reader's buffer through russh-sftp's `write_nowait` instead of copying every chunk into a new allocation. Upload memory is now a fixed `max_inflight * chunk_size` plus one reader buffer; throughput matched the previous release within run-to-run noise in local measurements (#381).
+- Connect timeout errors name the phase that ran out: `tcp connect`, `banner exchange`, or `key exchange` (#378).
+
+### Bug Fixes
+
 - pdsh `-t 0` now means no connect timeout. It used to make every connection fail immediately (#378).
-- Library API: `JumpHostChain::with_connect_timeout` now takes `Option<u64>` (seconds, `None` defers to ssh_config and the 30 second default) instead of `Duration` (#378).
+
+### Security
+
+- Updated ssh-key to 0.7.1, which requires p521 0.14.1 and ecdsa 0.17.1. The lockfile previously resolved p521 0.14.0 with ecdsa 0.17.0, the combination covered by RUSTSEC-2026-0662 (deterministic P-521 signing of a prehash of 66 bytes or more reuses the RFC 6979 nonce). Per the advisory, ordinary P-521/SHA-512 signing uses a 64-byte digest and is not affected (#383).
+
+### CI/CD Improvements
+
+None
+
+### Technical Details
+
+- The connect timeout covers each TCP address with a fresh budget, then bounds the SSH banner and key exchange with the remaining time through a stream wrapper that aborts I/O when the budget runs out, so a timed-out handshake releases its socket (#378).
 
 ### Dependencies
 
 - russh 0.66.1 to 0.66.2, and ssh-key 0.7.0-rc.13 to the stable 0.7.0 (#379).
-- ssh-key 0.7.0 to 0.7.1, which pulls p521 0.14.1 and ecdsa 0.17.1 and removes the P-521 prehash signing nonce-reuse issue (RUSTSEC-2026-0662) from the lockfile.
+- ssh-key 0.7.0 to 0.7.1, p521 0.14.0 to 0.14.1, and ecdsa 0.17.0 to 0.17.1 (#383).
+
+### Breaking Changes
+
+- **`bssh-server gen-host-key` no longer replaces an existing host key silently** (#373). Without a terminal it fails with a non-zero exit unless `-y` is given, so scripts that regenerate a key at the same path must now pass `-y`.
+- **Authentication is no longer bounded by the connect timeout** (#378). As in OpenSSH, `--connect-timeout` and `ConnectTimeout` bound only the TCP connect (each address gets the full value) and the SSH banner and key exchange, so a stalled authentication waits for the server to give up.
+- **Library API:** `JumpHostChain::with_connect_timeout` now takes `Option<u64>` (seconds, `None` defers to ssh_config and the 30 second default) instead of `Duration` (#378).
+
+### Known Issues
+
+- Host keys presented during rekey were still not re-verified, pending upstream russh support (#336).
+- Multihop destination-constrained agent authentication remained blocked because russh cannot send `publickey-hostbound-v00@openssh.com` (#327).
+- `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` was not supported or advertised, because neither ssh-key 0.7.1 nor russh 0.66.2 verifies WebAuthn signatures (#345).
+- nix 0.31.4 remained in the tree through russh-cryptovec 0.66.2 and rustyline 19.0.0.
+- The Windows key-file publishing path (`MoveFileExW`) was compile-checked only; no Windows CI runner executes it.
 
 ## [3.3.0] - 2026-12-09
 
@@ -1386,6 +1415,7 @@ None
 - russh library for native SSH implementation
 - Cross-platform support (Linux and macOS)
 
+[3.3.1]: https://github.com/lablup/bssh/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/lablup/bssh/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/lablup/bssh/compare/v3.1.3...v3.2.0
 [3.1.3]: https://github.com/lablup/bssh/compare/v3.1.2...v3.1.3

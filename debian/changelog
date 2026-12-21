@@ -1,3 +1,14 @@
+bssh (3.3.1-1~jammy1) jammy; urgency=medium
+
+  * ssh_config ConnectTimeout now applies per host and jump hop.
+  * The connect timeout no longer bounds authentication, as in OpenSSH.
+  * pdsh -t 0 now means no connect timeout.
+  * bssh-server gen-host-key confirms before replacing a key; -y skips it.
+  * SFTP uploads no longer copy each write chunk.
+  * Updated ssh-key to 0.7.1 (p521 0.14.1, RUSTSEC-2026-0662).
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Mon, 21 Dec 2026 18:00:00 +0900
+
 bssh (3.3.0-1~jammy1) jammy; urgency=medium
 
   * Added sntrup761 and ML-KEM key exchange; OpenSSH 10 default KEX order.
