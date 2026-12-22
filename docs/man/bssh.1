@@ -1045,7 +1045,7 @@ The key is added after the server accepts it and before it signs, at most once p
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
-The key file is used when the agent is unreachable or does not list the key, and a problem with adding a key never fails the connection.
+The key file is used when the agent is unreachable, does not list the key, or closes the connection before it answers, and a problem with adding a key never fails the connection.
 When the agent holds the key but refuses to sign, for example because its
 .B confirm
 question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys when the option is
@@ -1068,9 +1068,13 @@ Possible values:
 .RS
 .IP \[bu] 2
 .B yes
+(or
+.BR true )
 - Add keys without asking
 .IP \[bu] 2
 .B no
+(or
+.BR false )
 - Do not add keys (default)
 .IP \[bu] 2
 .B ask

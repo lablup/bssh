@@ -1003,7 +1003,7 @@ These options provide essential authentication management, security enforcement,
 
 **Key Benefits:**
 - **IdentitiesOnly**: Solves multi-account authentication conflicts
-- **AddKeysToAgent**: Eliminates manual ssh-add commands. A key the agent already holds is used from the agent, so an encrypted key asks for its passphrase once. If the agent refuses to sign, for example because you declined a `confirm` question, bssh does not use the key file instead
+- **AddKeysToAgent**: Eliminates manual ssh-add commands. A key the agent already holds is used from the agent, so an encrypted key asks for its passphrase once. If the agent refuses to sign, for example because you declined a `confirm` question, or does not answer within 30 seconds, bssh does not use the key file instead
 - **UseKeychain**: Seamlessly integrates with macOS Keychain for passphrase management (Apple-specific OpenSSH extension)
 - **PubkeyAcceptedAlgorithms**: Enforces security policies
 

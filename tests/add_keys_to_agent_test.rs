@@ -628,6 +628,39 @@ async fn values_control_whether_and_how_the_key_is_added() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_line_value_overrides_the_configuration() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, _log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+    let path = work.write_key("id", &key);
+    let path = path.to_str().unwrap();
+    work.config(&[("a", port)], "    AddKeysToAgent no");
+    let option = ["-o", "AddKeysToAgent=confirm 1h"];
+
+    // `-G` takes ssh options only, so the harness's bssh flags cannot be used.
+    let output = Command::new(env!("CARGO_BIN_EXE_bssh"))
+        .env_clear()
+        .env("HOME", work.path())
+        .arg("-F")
+        .arg(work.path().join("ssh_config"))
+        .args(option)
+        .args(["-G", "a"])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|l| l == "addkeystoagent confirm 3600"),
+        "{stdout}"
+    );
+
+    let connect = [&option[..], &["-i", path, "a", "true"]].concat();
+    assert_success(&work.run(Some(&agent), &connect).await);
+    assert_eq!(agent.constraints(), [(true, vec![1, 0, 0, 0x0e, 0x10, 2])]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_key_the_server_accepts_is_added() {
     let work = Workspace::new();
     let (rejected, accepted) = (new_key(), new_key());
