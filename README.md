@@ -630,14 +630,46 @@ bssh supports multiple authentication methods:
 ### Password Authentication
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
-- Password is prompted securely without echo on the terminal, which is required. As in OpenSSH, the question has no time limit
+- Password is prompted securely without echo on the terminal, or by an [askpass program](#askpass-programs). As in OpenSSH, the question has no time limit
+- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set, but with `-o HostKeyAlias`, which means the destination, a jump host is asked for by its real name. Parallel hosts ask one at a time
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
 
 ### Keyboard-Interactive Authentication
 - Used for servers that ask their own questions, such as a one-time code or a PAM prompt, also after a public key when the server requires several methods
-- Each question is shown on the terminal after `(user@host)` and has to be answered within 30 seconds. Parallel hosts ask one at a time
+- Each question is shown on the terminal, or by an [askpass program](#askpass-programs), after `(user@host)` and has to be answered within 30 seconds. Parallel hosts ask one at a time
 - A password given with `--password` is never sent as an answer to these questions
-- Turn it off with `KbdInteractiveAuthentication no`. It is also skipped in `BatchMode` and without a terminal
+- Turn it off with `KbdInteractiveAuthentication no`. It is also skipped in `BatchMode` and when there is neither a terminal nor an askpass program
+
+### Askpass Programs
+bssh can ask with a program instead of the terminal, for example when it is started from a desktop or a script. This works as in OpenSSH and covers every question: passwords, server prompts, key passphrases, security key PINs, `AddKeysToAgent ask` and `ControlMaster ask`. The program also shows the notice that a security key waits for a touch.
+
+```bash
+SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force bssh host uptime < /dev/null
+```
+
+| `SSH_ASKPASS_REQUIRE` | With a terminal | Without a terminal |
+|---|---|---|
+| not set | terminal | program if `DISPLAY` or `WAYLAND_DISPLAY` is set |
+| `never` | terminal | nobody is asked |
+| `prefer` | program if `DISPLAY` or `WAYLAND_DISPLAY` is set, else terminal | program if one of them is set |
+| `force` | program | program |
+
+- Redirected standard input does not matter: a terminal is used if there is one
+- If nobody can be asked, a login goes on with the methods that need no question. If it fails, the error names the skipped methods and the reason. A login that succeeds prints nothing about it
+- The program gets the question as its only argument and prints the answer. `SSH_ASKPASS_PROMPT` is `confirm` for yes or no questions and `none` for notices
+- `BatchMode` asks no question. `--sudo-password` then needs `BSSH_SUDO_PASSWORD`. Only the touch notice is still shown
+
+Differences from OpenSSH:
+
+- A login question, and every confirmation, has a limit of 30 seconds, after which the program is ended. OpenSSH waits without a limit. The up-front questions (`--password`, `--sudo-password`, `bssh-keygen` PINs, `bssh-server hash-password`) have none either
+- The program runs in its own session with standard input from `/dev/null`, so it cannot use the terminal. Its process group is ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. When it succeeds, bssh waits until its first line is complete or its output is closed, and then ends the processes it has left behind
+- A program that fails gives no answer: the question is cancelled and that login fails, even if other keys or methods are left. OpenSSH continues with an empty answer. A key whose passphrase or PIN nobody can be asked for is only skipped
+- An answer longer than 1024 bytes, or one with a NUL byte or invalid UTF-8, is refused instead of cut. More than 64 KiB of output is refused too. Only the first line counts
+- Without `SSH_ASKPASS`, the first `ssh-askpass` found in a short list of usual places is used. OpenSSH has one path, set when it is built
+- A question of more than 40 lines or 4096 bytes is cut after that and ends with the number of bytes left out, so that a server cannot push the host name out of the window
+- `BSSH_PASSWORD` and `BSSH_SUDO_PASSWORD` are removed from the environment of the program, and so is an inherited `SSH_ASKPASS_PROMPT` for plain questions
+- The touch notice also respects `never`, ignores an empty `DISPLAY`, and accepts `force` in any case. It makes way while a question is asked and comes back afterwards, no question and no signature waits for it, and it ends after 120 seconds at the latest
+- The `ControlMaster ask` question names the host as it was given to bssh. With a terminal, the `AddKeysToAgent ask` and `ControlMaster ask` questions are asked there with `[y/N]`, and only `y` or `yes` means yes
 
 ### Examples
 ```bash
@@ -661,7 +693,7 @@ bssh -i ~/.ssh/prod_key -J "jump1,jump2" --cluster production "df -h"
 ### Sudo Password Support
 
 bssh supports automatic sudo password injection for commands that require elevated privileges. When enabled, bssh will:
-1. Securely prompt for the sudo password on the terminal before command execution, without a time limit
+1. Securely prompt for the sudo password on the terminal, or with an [askpass program](#askpass-programs), before command execution, without a time limit
 2. Detect sudo password prompts in command output
 3. Automatically inject the password when prompted
 4. Clear the password from memory after use
@@ -717,6 +749,7 @@ bssh supports configuration via environment variables:
 ### SSH Authentication Variables
 
 - **`SSH_AUTH_SOCK`**: SSH agent socket path (Unix-like systems)
+- **`SSH_ASKPASS`**, **`SSH_ASKPASS_REQUIRE`**: Program that answers questions, and when it is used. See [Askpass Programs](#askpass-programs)
 
 ### SSH Password Variable
 

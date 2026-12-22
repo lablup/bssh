@@ -90,6 +90,7 @@ pub(super) async fn authenticate_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::tokio_client::authentication::split_skipped;
     use crate::test_helpers::EnvGuard;
     use russh::keys::ssh_key::LineEnding;
     use tempfile::TempDir;
@@ -145,7 +146,7 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "Should succeed with key file fallback");
-        let auth_method = result.unwrap();
+        let auth_method = split_skipped(result.unwrap()).0;
 
         match auth_method {
             AuthMethod::Methods(methods) => {
@@ -196,7 +197,7 @@ mod tests {
             result.is_ok(),
             "Should find default key at ~/.ssh/id_ed25519"
         );
-        let auth_method = result.unwrap();
+        let auth_method = split_skipped(result.unwrap()).0;
 
         match auth_method {
             AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => {
@@ -286,7 +287,7 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "Should succeed with jump host's key");
-        let auth_method = result.unwrap();
+        let auth_method = split_skipped(result.unwrap()).0;
 
         // Default keys remain fallback candidates; the jump key must be first
         // and the overridden cluster key must not be included at all.
@@ -340,7 +341,7 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "Should succeed with cluster key");
-        let auth_method = result.unwrap();
+        let auth_method = split_skipped(result.unwrap()).0;
 
         let AuthMethod::Methods(methods) = auth_method else {
             panic!("Expected cluster and default identity plan, got {auth_method:?}");

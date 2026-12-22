@@ -18,7 +18,8 @@ mod runtime;
 mod socket;
 
 pub use config::{
-    ControlCommand, ControlConfigError, ControlMasterMode, ControlPersist, ControlPolicy,
+    AttachPermission, ControlCommand, ControlConfigError, ControlMasterMode, ControlPersist,
+    ControlPolicy,
 };
 pub use path::{
     ControlPathContext, ControlPathError, expand_control_path, unix_socket_path_capacity,

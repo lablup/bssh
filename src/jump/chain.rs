@@ -160,12 +160,18 @@ impl JumpHostChain {
     }
 
     pub(crate) fn connection_config_for_jump_host(&self, host: &str) -> SshConnectionConfig {
-        self.ssh_connection_config_resolver
-            .as_ref()
+        let resolver = self.ssh_connection_config_resolver.as_ref();
+        let mut config = resolver
             .map(|resolver| resolver.resolve_for_host(host))
             .unwrap_or_else(|| self.ssh_connection_config.clone())
             .with_session_purpose(self.session_purpose)
-            .with_connect_timeout_override(self.connect_timeout)
+            .with_connect_timeout_override(self.connect_timeout);
+        // Questions would name the destination, and its password would be typed
+        // for the jump host.
+        if !resolver.is_some_and(SshConnectionConfigResolver::has_alias_per_host) {
+            config.auth_policy.host_key_alias = None;
+        }
+        config
     }
 
     /// Materialize a ProxyJump alias without losing fields explicitly supplied

@@ -496,7 +496,10 @@ impl Workspace {
 
     /// Run a client without a controlling terminal.
     async fn run(&self, agent: Option<&Agent>, args: &[&str]) -> Output {
-        let mut command = self.command(agent, args);
+        self.run_command(self.command(agent, args)).await
+    }
+
+    async fn run_command(&self, mut command: Command) -> Output {
         // SAFETY: setsid is async-signal-safe and touches no parent state.
         unsafe {
             command.pre_exec(|| {
@@ -785,6 +788,49 @@ async fn ask_adds_only_after_an_affirmative_answer() {
             "{terminal}"
         );
         assert_eq!(agent.adds(), adds, "{answer:?}");
+    }
+}
+
+/// Without a terminal, the `SSH_ASKPASS` program is asked, in every kind of
+/// connection. Unlike on the terminal, an empty answer means yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_without_a_terminal_follows_the_askpass_program() {
+    for (args, body, adds) in [
+        (&["a", "true"][..], "exit 0", 1),
+        (&["a", "true"], "echo yes", 1),
+        (&["a", "true"], "echo no", 0),
+        (&["a", "true"], "exit 1", 0),
+        (&["a"], "exit 0", 1),
+        (&["-H", "a", "upload", "id", "/tmp/unused"], "exit 0", 1),
+        (&["-o", "BatchMode=yes", "a", "true"], "exit 0", 0),
+    ] {
+        let work = Workspace::new();
+        let key = new_key();
+        let (port, log) = start_server(&[&key]).await;
+        let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+        let path = work.write_key("id", &key);
+        work.config(
+            &[("a", port)],
+            "    AddKeysToAgent ask\n    IdentityFile ~/id",
+        );
+        let script =
+            format!("#!/bin/sh\necho \"$#|$SSH_ASKPASS_PROMPT|$1\" >> \"$HOME/calls\"\n{body}\n");
+        let program = work.write_private("askpass", &script);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut command = work.command(Some(&agent), args);
+        command.env("SSH_ASKPASS", program).env("DISPLAY", ":99");
+        let output = work.run_command(command).await;
+        // The connection continues in every case.
+        assert_eq!(log.requests.lock().unwrap().len(), 1, "{output:?}");
+        assert_eq!(agent.adds(), adds, "{args:?} {body}: {output:?}");
+        let calls = fs::read_to_string(work.path().join("calls")).unwrap_or_default();
+        if args.contains(&"BatchMode=yes") {
+            assert_eq!(calls, "");
+        } else {
+            let expected = format!("1|confirm|Add key {} to agent?\n", path.display());
+            assert_eq!(calls, expected, "{output:?}");
+        }
     }
 }
 

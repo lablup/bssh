@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Asking the user for a password or a keyboard-interactive answer.
+//! Asking the user for a password, a keyboard-interactive answer, or a consent.
+//!
+//! This module orders the questions of parallel connections. `crate::utils::ask`
+//! decides whether the terminal or the `SSH_ASKPASS` program is used.
 
-use std::io::{self, IsTerminal as _, Write as _};
+use std::ffi::OsString;
+use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -25,7 +29,7 @@ use zeroize::Zeroizing;
 /// How long one prompt waits for its answer.
 pub(super) const AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Held by whoever uses the terminal: a prompt, or the TUI while none is due.
+/// Held by whoever asks the user: a prompt or program, or the TUI while none is due.
 static TERMINAL_TURN: Mutex<()> = Mutex::const_new(());
 /// Prompts that are shown or waiting for their turn.
 static PROMPTS_DUE: AtomicUsize = AtomicUsize::new(0);
@@ -46,13 +50,13 @@ impl Drop for PromptDue {
 }
 
 /// The process-wide turn to ask the user something.
-pub(super) struct PromptTurn {
+pub(crate) struct PromptTurn {
     _due: PromptDue,
     _turn: MutexGuard<'static, ()>,
 }
 
 /// Wait for the turn to ask the user something. The TUI makes way for it.
-pub(super) async fn lock_auth_prompt() -> PromptTurn {
+pub(crate) async fn lock_auth_prompt() -> PromptTurn {
     let due = PromptDue::new();
     PromptTurn {
         _turn: TERMINAL_TURN.lock().await,
@@ -90,7 +94,7 @@ pub(crate) async fn timeout_except_prompts<T>(
     }
 }
 
-/// The terminal, as far as authentication uses it.
+/// The user, as far as authentication asks.
 ///
 /// `show` and `ask` block their thread and receive text that is safe to display.
 pub(super) trait LoginPrompter: Send + Sync {
@@ -113,13 +117,12 @@ pub(super) trait LoginPrompter: Send + Sync {
     ) -> io::Result<Zeroizing<String>>;
 }
 
-/// The controlling terminal of this process.
-pub(super) struct TerminalPrompter;
+/// The user of this process, on the terminal or through `SSH_ASKPASS`.
+pub(super) struct UserPrompter;
 
-impl LoginPrompter for TerminalPrompter {
+impl LoginPrompter for UserPrompter {
     fn is_available(&self) -> bool {
-        // Redirected input means that nobody is expected to answer.
-        io::stdin().is_terminal()
+        crate::utils::ask::availability().is_ok()
     }
 
     fn show(&self, text: &str) {
@@ -133,7 +136,7 @@ impl LoginPrompter for TerminalPrompter {
         timeout: Duration,
         cancelled: &AtomicBool,
     ) -> io::Result<Zeroizing<String>> {
-        crate::utils::tty::read_answer(prompt, echo, Some(timeout), cancelled)
+        crate::utils::ask::read_answer(prompt, echo, Some(timeout), cancelled)
     }
 }
 
@@ -146,7 +149,7 @@ pub(super) fn ensure_available(
         return Ok(());
     }
     Err(super::Error::AuthenticationPolicy(format!(
-        "{kind} prompting is unavailable without a terminal"
+        "{kind} prompting is unavailable without a terminal or an SSH_ASKPASS program"
     )))
 }
 
@@ -197,16 +200,17 @@ pub(super) async fn ask_user(
     .await
 }
 
-/// Ask for a password on the terminal, outside of an authentication plan.
+/// Ask for a password outside of an authentication plan.
 pub(crate) async fn ask_password(prompt: String) -> Result<Zeroizing<String>, super::Error> {
     let turn = Arc::new(lock_auth_prompt().await);
     ask_secret(&turn, "password", prompt).await
 }
 
-/// Ask for a secret on the terminal, without echo.
+/// Ask for a secret, without echo.
 ///
 /// The reading thread shares `turn`. A caller that is cancelled drops its own
-/// reference while the thread may still have to restore the terminal.
+/// reference while the thread may still have to restore the terminal or to end
+/// the program.
 pub(super) async fn ask_secret(
     turn: &Arc<PromptTurn>,
     kind: &'static str,
@@ -214,7 +218,7 @@ pub(super) async fn ask_secret(
 ) -> Result<Zeroizing<String>, super::Error> {
     ask_secret_with(turn, kind, move |cancelled| {
         let limit = Some(AUTH_PROMPT_TIMEOUT);
-        crate::utils::tty::read_answer(&prompt, false, limit, cancelled)
+        crate::utils::ask::read_answer(&prompt, false, limit, cancelled)
     })
     .await
 }
@@ -227,13 +231,86 @@ async fn ask_secret_with(
     run_prompt(Arc::clone(turn), kind, ask).await
 }
 
-/// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
-/// returned future is dropped.
+/// Ask a yes-or-no question for at most `limit`. See [`crate::utils::ask::confirm`].
+pub(crate) async fn confirm(
+    turn: PromptTurn,
+    question: String,
+    limit: Duration,
+) -> io::Result<bool> {
+    run_blocking(turn, move |cancelled| {
+        crate::utils::ask::confirm(&question, limit, cancelled)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// A notice shown by a program, which is ended when this is dropped.
+pub(super) struct Notice {
+    _cancel: CancelOnDrop,
+}
+
+/// Show `text` with `program` for at most `limit`.
+///
+/// A notice asks nothing, so nobody waits for it. It takes no turn, does not
+/// disturb the TUI, and makes way for every question: its program is ended and
+/// started again afterwards. Two programs therefore never run at once.
+pub(super) fn show_notice(program: OsString, text: String, limit: Duration) -> Notice {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let notice = Notice {
+        _cancel: CancelOnDrop(Arc::clone(&cancelled)),
+    };
+    let deadline = Instant::now() + limit;
+    // Not waited for: it ends by itself.
+    drop(tokio::task::spawn_blocking(move || {
+        let is_over = || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
+        while !is_over() {
+            if prompt_is_due() {
+                std::thread::sleep(crate::utils::tty::POLL_INTERVAL);
+                continue;
+            }
+            let must_end = || is_over() || prompt_is_due();
+            if crate::utils::ask::show_notice(&program, &text, &must_end) {
+                break;
+            }
+        }
+    }));
+    notice
+}
+
+/// [`run_blocking`] with the errors of a login.
 async fn run_prompt<G, T>(
     guard: G,
     kind: &'static str,
     ask: impl FnOnce(&AtomicBool) -> io::Result<T> + Send + 'static,
 ) -> Result<T, super::Error>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking(guard, ask)
+        .await
+        .map_err(super::Error::JoinError)?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                super::Error::AuthenticationPromptTimeout {
+                    prompt: kind,
+                    seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
+                }
+            } else {
+                super::Error::AuthenticationPromptFailed {
+                    prompt: kind,
+                    reason: error.to_string(),
+                }
+            }
+        })
+}
+
+/// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
+/// returned future is dropped.
+async fn run_blocking<G, T>(
+    guard: G,
+    ask: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError>
 where
     G: Send + 'static,
     T: Send + 'static,
@@ -245,17 +322,6 @@ where
         ask(&cancelled)
     })
     .await
-    .map_err(super::Error::JoinError)?
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::TimedOut {
-            super::Error::AuthenticationPromptTimeout {
-                prompt: kind,
-                seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
-            }
-        } else {
-            super::Error::IoError(error)
-        }
-    })
 }
 
 #[cfg(test)]

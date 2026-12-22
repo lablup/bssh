@@ -450,6 +450,22 @@ async fn an_attempt_refused_before_any_request_is_not_repeated() {
     assert!(user.asked().is_empty());
 }
 
+/// Parallel hosts ask in turn, so the question has to say which one asks.
+#[tokio::test]
+async fn the_password_question_names_the_host_escaped() {
+    let script = Script {
+        methods: &[Password],
+        password: Verdict::Accept,
+        ..Script::default()
+    };
+    let user = User::typing(&["secret"]);
+    let method = AuthMethod::with_password_prompt(1, "ali\x1bas");
+    let (result, _) = login(script, vec![method], &user).await;
+    result.unwrap();
+    let question = "user@ali\\u{1b}as's password: ".to_string();
+    assert_eq!(user.asked(), [(question, false)]);
+}
+
 #[tokio::test]
 async fn a_server_without_the_method_is_never_asked_for_it() {
     let script = Script {
@@ -458,17 +474,20 @@ async fn a_server_without_the_method_is_never_asked_for_it() {
         ..Script::default()
     };
     let user = User::typing(&["secret"]);
-    let plan = vec![asking(3), AuthMethod::with_password_prompt(3)];
+    let plan = vec![asking(3), AuthMethod::with_password_prompt(3, "host")];
     let (result, log) = login(script.clone(), plan, &user).await;
     result.unwrap();
     assert_eq!(log, ["none", "password secret"]);
-    assert_eq!(user.asked(), [("user's password: ".to_string(), false)]);
+    assert_eq!(
+        user.asked(),
+        [("user@host's password: ".to_string(), false)]
+    );
 
     // An earlier answer already listed the methods, so nothing is probed.
     let directory = tempfile::tempdir().unwrap();
     let (key, _) = write_key(directory.path(), "key");
     let user = User::typing(&["secret"]);
-    let plan = vec![key, asking(3), AuthMethod::with_password_prompt(3)];
+    let plan = vec![key, asking(3), AuthMethod::with_password_prompt(3, "host")];
     let (result, log) = login(script, plan, &user).await;
     result.unwrap();
     assert_eq!(log, ["key ?", "password secret"]);
@@ -522,7 +541,7 @@ async fn a_password_is_asked_for_only_while_the_server_offers_the_method() {
         ..Script::default()
     };
     let user = User::typing(&[]);
-    let plan = vec![key, AuthMethod::with_password_prompt(3)];
+    let plan = vec![key, AuthMethod::with_password_prompt(3, "host")];
     let (result, log) = login(script.clone(), plan, &user).await;
     match result {
         Err(Error::AuthenticationExhausted { methods, .. }) => assert_eq!(methods, "publickey"),
@@ -532,7 +551,12 @@ async fn a_password_is_asked_for_only_while_the_server_offers_the_method() {
     assert!(user.asked().is_empty());
 
     // Without an earlier answer the first attempt finds out.
-    let (result, log) = login(script, vec![AuthMethod::with_password_prompt(3)], &user).await;
+    let (result, log) = login(
+        script,
+        vec![AuthMethod::with_password_prompt(3, "host")],
+        &user,
+    )
+    .await;
     assert!(matches!(result, Err(Error::PasswordWrong)), "{result:?}");
     assert_eq!(log, ["password "]);
 }
@@ -579,6 +603,81 @@ async fn methods_the_server_does_not_list_are_skipped() {
     }
 }
 
+/// Whoever cannot be asked has to learn it from the error, unless an answer
+/// would not have helped.
+#[tokio::test]
+async fn a_failed_login_names_the_methods_that_nobody_could_be_asked_for() {
+    const REASON: &str = "no terminal; set SSH_ASKPASS";
+    let directory = tempfile::tempdir().unwrap();
+    let (key, public) = write_key(directory.path(), "key");
+    let skipped = AuthMethod::Skipped {
+        methods: vec!["keyboard-interactive", "password"],
+        reason: REASON,
+    };
+    let password = AuthMethod::with_password("wrong");
+    let all = &[Publickey, KeyboardInteractive, Password][..];
+    for (offered, verdict, others, expected) in [
+        (
+            all,
+            Verdict::Reject,
+            vec![],
+            Some("keyboard-interactive and password"),
+        ),
+        (
+            all,
+            Verdict::Reject,
+            vec![password],
+            // The server does not list a password it has just refused.
+            Some("keyboard-interactive"),
+        ),
+        (
+            all,
+            Verdict::HangUp,
+            vec![],
+            Some("keyboard-interactive and password"),
+        ),
+        (
+            all,
+            Verdict::Partial(&[KeyboardInteractive]),
+            vec![],
+            Some("keyboard-interactive"),
+        ),
+        (
+            &[Publickey, Password],
+            Verdict::Reject,
+            vec![],
+            Some("password"),
+        ),
+        (&[Publickey], Verdict::Reject, vec![], None),
+    ] {
+        let script = Script {
+            methods: offered,
+            keys: vec![(public.key_data().clone(), verdict)],
+            ..Script::default()
+        };
+        let mut plan = vec![key.clone(), skipped.clone()];
+        plan.extend(others);
+        let user = User::typing(&[]);
+        let (result, log) = login(script, plan, &user).await;
+        let error = result.unwrap_err();
+        assert!(error.is_ssh_client_failure());
+        let text = error.to_string();
+        match expected {
+            Some(methods) => {
+                let note =
+                    format!("\nbssh: Skipped {methods}, because nobody can be asked: {REASON}");
+                assert!(text.ends_with(&note), "{text}");
+            }
+            // The plan had one method, which reports its own error.
+            None => assert!(matches!(error, Error::KeyAuthFailed), "{error:?}"),
+        }
+        // Skipped methods send nothing.
+        assert_eq!(log[0], "key 0");
+        assert!(!log.iter().any(|event| event == "start"), "{log:?}");
+        assert!(user.asked().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn no_password_is_asked_for_when_the_server_hung_up_before_the_turn() {
     let script = Script {
@@ -590,7 +689,12 @@ async fn no_password_is_asked_for_when_the_server_hung_up_before_the_turn() {
     let waiting = {
         let user = Arc::clone(&user);
         tokio::spawn(async move {
-            login(script, vec![AuthMethod::with_password_prompt(3)], &user).await
+            login(
+                script,
+                vec![AuthMethod::with_password_prompt(3, "host")],
+                &user,
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -624,7 +728,7 @@ async fn nothing_is_sent_when_nobody_can_be_asked() {
             unreachable!()
         }
     }
-    for method in [asking(3), AuthMethod::with_password_prompt(3)] {
+    for method in [asking(3), AuthMethod::with_password_prompt(3, "host")] {
         let (mut handle, log) = connect(Script::default()).await;
         let error =
             authenticate_with_prompter(&mut handle, &"user".to_string(), method, Arc::new(Nobody))
@@ -740,7 +844,7 @@ async fn partial_success_of_prompts_leads_to_the_other_method() {
         ..Script::default()
     };
     let user = User::typing(&["1", "secret"]);
-    let plan = vec![asking(3), AuthMethod::with_password_prompt(3)];
+    let plan = vec![asking(3), AuthMethod::with_password_prompt(3, "host")];
     let (result, log) = login(script, plan, &user).await;
     result.unwrap();
     assert_eq!(
@@ -755,7 +859,7 @@ async fn partial_success_of_prompts_leads_to_the_other_method() {
     };
     for first in [
         AuthMethod::with_password("secret"),
-        AuthMethod::with_password_prompt(3),
+        AuthMethod::with_password_prompt(3, "host"),
     ] {
         let answers: &[_] = match first {
             AuthMethod::Password(_) => &["1"],
@@ -862,14 +966,17 @@ async fn a_connection_lost_after_a_prompt_is_reported_as_such() {
         ..Script::default()
     };
     for (plan, prompts) in [
-        (vec![asking(3), AuthMethod::with_password_prompt(3)], 1),
-        (vec![AuthMethod::with_password_prompt(3)], 1),
+        (
+            vec![asking(3), AuthMethod::with_password_prompt(3, "host")],
+            1,
+        ),
+        (vec![AuthMethod::with_password_prompt(3, "host")], 1),
         // Nobody was asked, so interactive mode may still fall back.
         (
             vec![
                 AuthMethod::with_password("pw"),
                 asking(3),
-                AuthMethod::with_password_prompt(3),
+                AuthMethod::with_password_prompt(3, "host"),
             ],
             0,
         ),

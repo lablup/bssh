@@ -22,7 +22,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
 use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, SetArg, Termios};
 
 // -------------------------------------------------------------- terminal mode
@@ -115,12 +115,20 @@ impl Drop for AnswerMode {
 // -------------------------------------------------------------------- signals
 
 /// Signals that end or stop the process while a prompt is shown.
-const WATCHED: [Signal; 5] = [
+pub(in crate::utils) const WATCHED: [Signal; 5] = [
     Signal::SIGHUP,
     Signal::SIGINT,
     Signal::SIGQUIT,
     Signal::SIGTERM,
     Signal::SIGTSTP,
+];
+
+/// The signals of [`WATCHED`] that end the process.
+pub(in crate::utils) const ENDING: [Signal; 4] = [
+    Signal::SIGHUP,
+    Signal::SIGINT,
+    Signal::SIGQUIT,
+    Signal::SIGTERM,
 ];
 
 static CAUGHT: [AtomicBool; WATCHED.len()] = [const { AtomicBool::new(false) }; WATCHED.len()];
@@ -138,25 +146,27 @@ fn is_noted(action: &SigAction) -> bool {
     matches!(action.handler(), SigHandler::Handler(handler) if handler as usize == note_signal as extern "C" fn(libc::c_int) as usize)
 }
 
-/// Holds signals back until the terminal is restored, like `readpassphrase`.
+/// Holds signals back until the terminal is restored, like `readpassphrase`, or
+/// until the program that asks has ended.
 ///
 /// [`Self::release`] puts the previous actions back before the caller raises the
 /// signals again, so a signal has the effect it would have without a prompt.
 /// Ignored signals stay ignored. Only one may exist at a time.
-pub(super) struct SignalWatch {
+pub(in crate::utils) struct SignalWatch {
     previous: [Option<SigAction>; WATCHED.len()],
 }
 
 /// A signal that arrived during a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Caught {
-    pub(super) signal: Signal,
+struct Caught {
+    signal: Signal,
     /// Its regular action has not run yet.
-    pub(super) raise: bool,
+    raise: bool,
 }
 
 impl SignalWatch {
-    pub(super) fn install() -> Self {
+    /// Watch `signals`, which are part of [`WATCHED`].
+    pub(in crate::utils) fn install(signals: &[Signal]) -> Self {
         let action = SigAction::new(
             SigHandler::Handler(note_signal),
             SaFlags::SA_RESTART,
@@ -166,6 +176,9 @@ impl SignalWatch {
             caught.store(false, Ordering::SeqCst);
         }
         let previous = WATCHED.map(|signal| {
+            if !signals.contains(&signal) {
+                return None;
+            }
             // SAFETY: the handler is async-signal-safe.
             let previous = unsafe { sigaction(signal, &action) }.ok()?;
             if matches!(previous.handler(), SigHandler::SigIgn) {
@@ -178,12 +191,23 @@ impl SignalWatch {
         Self { previous }
     }
 
-    pub(super) fn has_caught(&self) -> bool {
+    pub(in crate::utils) fn has_caught(&self) -> bool {
         CAUGHT.iter().any(|caught| caught.load(Ordering::SeqCst))
     }
 
+    /// Stop watching, let the signals that arrived take effect, and return them.
+    pub(in crate::utils) fn release_and_raise(self) -> io::Result<Vec<Signal>> {
+        let caught = self.release();
+        for caught in &caught {
+            if caught.raise {
+                raise(caught.signal)?;
+            }
+        }
+        Ok(caught.iter().map(|caught| caught.signal).collect())
+    }
+
     /// Stop watching and return the signals that arrived.
-    pub(super) fn release(mut self) -> Vec<Caught> {
+    fn release(mut self) -> Vec<Caught> {
         let restored = self.restore();
         WATCHED
             .iter()
@@ -228,7 +252,6 @@ impl Drop for SignalWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::signal::raise;
 
     /// Uses SIGHUP and SIGQUIT, which no other unit test sends or handles.
     #[test]
@@ -244,7 +267,7 @@ mod tests {
         let hangup = set(Signal::SIGHUP, &handler);
         let quit = set(Signal::SIGQUIT, &action(SigHandler::SigIgn));
 
-        let watch = SignalWatch::install();
+        let watch = SignalWatch::install(&WATCHED);
         assert!(!watch.has_caught());
         raise(Signal::SIGHUP).unwrap();
         raise(Signal::SIGQUIT).unwrap();
@@ -264,7 +287,7 @@ mod tests {
         ));
 
         // A handler installed during the prompt is not removed.
-        let watch = SignalWatch::install();
+        let watch = SignalWatch::install(&WATCHED);
         raise(Signal::SIGHUP).unwrap();
         set(Signal::SIGHUP, &handler);
         assert_eq!(watch.release(), hangup_caught(false));

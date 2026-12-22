@@ -21,7 +21,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,227 +29,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nix::sys::signal::Signal;
+use russh::keys::PrivateKey;
 use russh::keys::signature::Signer as _;
 use russh::keys::ssh_encoding::Encode as _;
 use russh::keys::ssh_key::Signature;
-use russh::keys::{Algorithm, PrivateKey};
-use russh::server::{self, Auth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 
+#[path = "common/login_server.rs"]
+mod login_server;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use login_server::{Mode, events, new_key, start_server};
 use terminal::{CLIENT_TIMEOUT, RUN_CLIENT, Reply, Workspace, echoes};
-
-// ---------------------------------------------------------------- SSH server
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    /// Accepts the right code.
-    Code,
-    /// Requires a public key first, then the right code.
-    KeyThenCode,
-    /// Closes the connection when it receives a code.
-    HangUpOnCode,
-    /// Closes the connection when it receives a key. Offers no codes.
-    HangUpOnKey,
-}
-
-#[derive(Clone)]
-struct TestServer {
-    mode: Mode,
-    /// Authentication and session events of all connections, in order.
-    log: Arc<Mutex<Vec<String>>>,
-}
-
-impl TestServer {
-    fn log(&self, event: impl Into<String>) {
-        self.log.lock().unwrap().push(event.into());
-    }
-
-    fn finish(&self, name: &str, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        self.log(name);
-        session.channel_success(id)?;
-        session.exit_status_request(id, 0)?;
-        session.eof(id)?;
-        session.close(id)?;
-        Ok(())
-    }
-}
-
-impl server::Server for TestServer {
-    type Handler = Self;
-
-    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
-        self.clone()
-    }
-}
-
-impl server::Handler for TestServer {
-    type Error = anyhow::Error;
-
-    async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
-        self.log(format!("password {password}"));
-        Ok(if password == "fallback" {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
-    }
-
-    async fn auth_publickey_offered(
-        &mut self,
-        _user: &str,
-        _offer: server::PublicKeyOffer<'_>,
-    ) -> anyhow::Result<Auth> {
-        Ok(Auth::Accept)
-    }
-
-    async fn auth_publickey(
-        &mut self,
-        _user: &str,
-        _key: server::VerifiedPublicKey<'_>,
-    ) -> anyhow::Result<Auth> {
-        self.log("key");
-        match self.mode {
-            Mode::KeyThenCode => Ok(Auth::Reject {
-                // Keys stay listed, so the client has to skip used ones.
-                proceed_with_methods: Some(MethodSet::from(
-                    &[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..],
-                )),
-                partial_success: true,
-            }),
-            Mode::HangUpOnKey => anyhow::bail!("hang up"),
-            _ => Ok(Auth::reject()),
-        }
-    }
-
-    async fn auth_keyboard_interactive<'a>(
-        &'a mut self,
-        _user: &str,
-        _submethods: &str,
-        response: Option<server::Response<'a>>,
-    ) -> anyhow::Result<Auth> {
-        let Some(mut answers) = response else {
-            self.log("start");
-            return Ok(Auth::Partial {
-                name: "Second factor".into(),
-                instructions: "".into(),
-                prompts: vec![("Code: ".into(), false)].into(),
-            });
-        };
-        let code = answers.next().unwrap_or_default();
-        self.log(format!("code {}", String::from_utf8_lossy(&code)));
-        if self.mode == Mode::HangUpOnCode {
-            anyhow::bail!("hang up");
-        }
-        Ok(if &code[..] == b"123456" {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
-    }
-
-    async fn channel_open_session(
-        &mut self,
-        _channel: Channel<Msg>,
-        reply: server::ChannelOpenHandle,
-        _session: &mut Session,
-    ) -> anyhow::Result<()> {
-        reply.accept().await;
-        Ok(())
-    }
-
-    async fn channel_open_direct_tcpip(
-        &mut self,
-        channel: Channel<Msg>,
-        host: &str,
-        port: u32,
-        _origin: &str,
-        _origin_port: u32,
-        reply: server::ChannelOpenHandle,
-        _session: &mut Session,
-    ) -> anyhow::Result<()> {
-        self.log("jump");
-        let mut tcp = tokio::net::TcpStream::connect((host, port as u16)).await?;
-        reply.accept().await;
-        tokio::spawn(async move {
-            let mut ssh = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh).await;
-        });
-        Ok(())
-    }
-
-    async fn pty_request(
-        &mut self,
-        id: ChannelId,
-        _term: &str,
-        _columns: u32,
-        _rows: u32,
-        _width: u32,
-        _height: u32,
-        _modes: &[(Pty, u32)],
-        session: &mut Session,
-    ) -> anyhow::Result<()> {
-        session.channel_success(id)?;
-        Ok(())
-    }
-
-    async fn exec_request(
-        &mut self,
-        id: ChannelId,
-        _command: &[u8],
-        session: &mut Session,
-    ) -> anyhow::Result<()> {
-        self.finish("exec", id, session)
-    }
-
-    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        self.finish("shell", id, session)
-    }
-
-    // Transfers are only followed up to the authenticated subsystem request.
-    async fn subsystem_request(
-        &mut self,
-        id: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> anyhow::Result<()> {
-        self.log(name);
-        session.channel_failure(id)?;
-        session.close(id)?;
-        Ok(())
-    }
-}
-
-async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let log = Arc::default();
-    let mut server = TestServer {
-        mode,
-        log: Arc::clone(&log),
-    };
-    let methods: &[MethodKind] = match mode {
-        Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
-        _ => &[
-            MethodKind::PublicKey,
-            MethodKind::KeyboardInteractive,
-            MethodKind::Password,
-        ],
-    };
-    let config = Arc::new(server::Config {
-        keys: vec![new_key()],
-        methods: MethodSet::from(methods),
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
-    tokio::spawn(async move { server.run_on_socket(config, &listener).await });
-    (port, log)
-}
 
 // ---------------------------------------------------------------- mock agent
 
@@ -311,15 +102,7 @@ fn start_agent(directory: &Path, key: &PrivateKey, signs: bool) -> (PathBuf, Arc
 
 // ------------------------------------------------------------------- client
 
-fn new_key() -> PrivateKey {
-    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
-}
-
 const PROMPT: &str = "(tester@127.0.0.1) Code: ";
-
-fn events(log: &Mutex<Vec<String>>) -> Vec<String> {
-    log.lock().unwrap().clone()
-}
 
 // -------------------------------------------------------------------- tests
 
@@ -622,7 +405,7 @@ async fn a_failed_code_does_not_lead_to_another_password_prompt() {
 async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
     let ctrl_c = || Reply::Type("\x03");
     let password = "    KbdInteractiveAuthentication no";
-    let password_prompt = "tester's password: ";
+    let password_prompt = "tester@127.0.0.1's password: ";
     for (args, config, prompt, reply, status) in [
         (&["a"][..], "", PROMPT, ctrl_c(), 128 + libc::SIGINT),
         (

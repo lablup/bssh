@@ -14,13 +14,26 @@
 
 use bssh::executor::ParallelExecutor;
 use bssh::node::Node;
+use bssh::ssh::tokio_client::{SshAuthenticationPolicy, SshConnectionConfig};
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+/// These tests may reach a real server on this machine. They neither ask whoever
+/// runs them for a password nor log in with their keys or agent.
+fn executor(nodes: Vec<Node>, max_parallel: usize, key_path: Option<String>) -> ParallelExecutor {
+    let policy = SshAuthenticationPolicy {
+        batch_mode: true,
+        pubkey_authentication: false,
+        ..Default::default()
+    };
+    ParallelExecutor::new(nodes, max_parallel, key_path)
+        .with_ssh_connection_config(SshConnectionConfig::default().with_auth_policy(policy))
+}
 
 #[tokio::test]
 async fn test_upload_nonexistent_file() {
     let nodes = vec![Node::new("localhost".to_string(), 22, "user".to_string())];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Try to upload a file that doesn't exist
     let nonexistent_file = PathBuf::from("/this/file/does/not/exist.txt");
@@ -38,7 +51,7 @@ async fn test_upload_nonexistent_file() {
 #[tokio::test]
 async fn test_download_to_invalid_directory() {
     let nodes = vec![Node::new("localhost".to_string(), 22, "user".to_string())];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Try to download to a directory that doesn't exist
     let invalid_dir = PathBuf::from("/this/directory/does/not/exist");
@@ -58,7 +71,7 @@ async fn test_connection_to_invalid_host() {
         22,
         "user".to_string(),
     )];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Try to execute command on invalid host
     let results = executor.execute("echo test").await;
@@ -74,7 +87,7 @@ async fn test_connection_to_invalid_port() {
     let nodes = vec![
         Node::new("localhost".to_string(), 59999, "user".to_string()), // Invalid port
     ];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Try to execute command on invalid port
     let results = executor.execute("echo test").await;
@@ -88,8 +101,7 @@ async fn test_connection_to_invalid_port() {
 #[tokio::test]
 async fn test_invalid_ssh_key_path() {
     let nodes = vec![Node::new("localhost".to_string(), 22, "user".to_string())];
-    let executor =
-        ParallelExecutor::new(nodes, 1, Some("/this/key/does/not/exist.pem".to_string()));
+    let executor = executor(nodes, 1, Some("/this/key/does/not/exist.pem".to_string()));
 
     let results = executor.execute("echo test").await;
 
@@ -111,7 +123,7 @@ async fn test_parallel_execution_with_mixed_results() {
         Node::new("another.invalid.host".to_string(), 22, "user".to_string()),
     ];
 
-    let executor = ParallelExecutor::new(nodes, 3, None);
+    let executor = executor(nodes, 3, None);
 
     let results = executor.execute("echo test").await;
 
@@ -131,7 +143,7 @@ async fn test_upload_with_permission_denied() {
         22,
         std::env::var("USER").unwrap_or_else(|_| "user".to_string()),
     )];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Create a test file
     let temp_dir = TempDir::new().unwrap();
@@ -157,7 +169,7 @@ async fn test_download_nonexistent_remote_file() {
         22,
         std::env::var("USER").unwrap_or_else(|_| "user".to_string()),
     )];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     let temp_dir = TempDir::new().unwrap();
 
@@ -184,7 +196,7 @@ async fn test_glob_pattern_with_no_matches() {
     std::fs::write(temp_dir.path().join("test.txt"), "content").unwrap();
 
     let nodes = vec![Node::new("localhost".to_string(), 22, "user".to_string())];
-    let executor = ParallelExecutor::new(nodes, 1, None);
+    let executor = executor(nodes, 1, None);
 
     // Try to upload files matching a pattern that has no matches
     let pattern = temp_dir.path().join("*.pdf"); // No PDF files exist

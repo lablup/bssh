@@ -149,10 +149,12 @@ fn read_until(output: &mpsc::Receiver<Vec<u8>>, marker: &str) -> String {
 /// runs after ten seconds, so that nothing is left behind.
 fn run_in_background(launch: &str) -> String {
     let script = format!(
-        r#"{launch}
+        r#"# A zombie has ended, too. Not every init process waits for them.
+runs() {{ kill -0 "$pid" 2>/dev/null && ! grep -qs ') [ZX] ' "/proc/$pid/stat"; }}
+{launch}
 pid=$(cat pid)
-for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid"; echo left-running; fi
+for _ in $(seq 100); do runs || break; sleep 0.1; done
+if runs; then kill -9 "$pid"; echo left-running; fi
 rm pid
 echo done."#
     );
