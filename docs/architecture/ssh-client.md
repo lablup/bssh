@@ -624,7 +624,7 @@ let auth_method = auth_ctx.determine_method?;
 
 **Security Features:**
 - Uses `zeroize` crate to clear passwords and passphrases from memory
-- Secure passphrase prompts via `rpassword` crate
+- Secrets are typed without echo on `/dev/tty` (`utils/tty.rs`), which restores the terminal mode also on signals. Login prompts have a 30 second limit; the `--password` and sudo prompts, asked before any connection, have none, as in OpenSSH
 - No credential caching or storage
 - Platform-specific handling (SSH agent not supported on Windows; native Windows client execution is not currently supported, as described in the README's [Platform Support](../../README.md#platform-support) section)
 

@@ -249,6 +249,13 @@ environment variable is set and non-empty, it is used instead of
 prompting interactively (not recommended; see
 .BR ENVIRONMENT ).
 This is useful for systems that don't have SSH keys configured.
+.IP
+The password is typed without echo on the controlling terminal, which is
+required. As in OpenSSH, there is no time limit. Signals such as Ctrl+C
+restore the terminal before they take effect, and after Ctrl+Z the question
+is repeated.
+.B SSH_ASKPASS
+is not supported.
 
 .TP
 .BR \-\-sudo\-password
@@ -266,6 +273,9 @@ Automatically inject the password when prompted
 Alternatively, set the
 .B BSSH_SUDO_PASSWORD
 environment variable (not recommended for security reasons).
+The password is otherwise typed on the controlling terminal, in the same way
+as for
+.BR \-\-password .
 .IP
 Security notes:
 .RS

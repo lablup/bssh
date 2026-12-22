@@ -498,7 +498,7 @@ echo "status=$?"; stty -a"#
                 {
                     seen += position + question.len();
                     let (_, reply) = replies.next().unwrap();
-                    // rpassword prompts before it turns off the echo.
+                    // Answer as a user would, a moment after the question appears.
                     std::thread::sleep(Duration::from_millis(300));
                     match reply {
                         Reply::Type(text) => terminal.write_all(text.as_bytes()).unwrap(),
@@ -1021,5 +1021,94 @@ async fn a_suspended_prompt_restores_the_terminal_and_is_shown_again() {
         assert!(echoes(&output), "{resume}: {output}");
         assert_eq!(events(&log), ["start", "code 123456", "exec"], "{output}");
         assert!(!output.contains("123456"), "{output}");
+    }
+}
+
+// ------------------------------------ passwords asked before any connection
+
+/// The flags that ask for a password up front, with their questions.
+const UPFRONT_PROMPTS: [(&str, &str); 2] = [
+    ("--password", "Enter SSH password (used for all hosts): "),
+    ("--sudo-password", "Enter sudo password: "),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_asked_up_front_is_accepted_and_not_shown() {
+    for (flag, prompt) in UPFRONT_PROMPTS {
+        let work = Workspace::new();
+        let (port, log) = start_server(Mode::Code).await;
+        work.config(&[("a", port)], "");
+        // The server takes this as the SSH password. After the sudo password,
+        // the login asks for a code.
+        let mut replies = vec![(prompt, "fallback\n")];
+        let expected: &[&str] = if flag == "--password" {
+            &["password fallback", "exec"]
+        } else {
+            replies.push((PROMPT, "123456\n"));
+            &["start", "code 123456", "exec"]
+        };
+        let (success, terminal) = work.run_on_tty(&[flag, "a", "true"], &replies).await;
+        assert!(success, "{flag}: {terminal}");
+        assert_eq!(events(&log), expected, "{flag}: {terminal}");
+        assert!(!terminal.contains("fallback"), "{flag}: {terminal}");
+        // As in OpenSSH, the question starts the line and the answer is typed
+        // behind it.
+        assert!(
+            terminal.contains(&format!("\r{prompt}\r\n")),
+            "{flag}: {terminal}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_at_a_password_asked_up_front_restores_the_terminal() {
+    for (flag, prompt) in UPFRONT_PROMPTS {
+        for (reply, status) in [
+            (Reply::Type("\x03"), 128 + libc::SIGINT),
+            (Reply::Type("\x1c"), 128 + libc::SIGQUIT),
+            (Reply::Signal(Signal::SIGTERM), 128 + libc::SIGTERM),
+            (Reply::Signal(Signal::SIGHUP), 128 + libc::SIGHUP),
+        ] {
+            let work = Workspace::new();
+            let (port, log) = start_server(Mode::Code).await;
+            work.config(&[("a", port)], "");
+            // A core file is not wanted for Ctrl+\.
+            let script = format!("ulimit -c 0\n{RUN_CLIENT}");
+            let args = [flag, "a", "true"];
+            let output = work
+                .run_in_shell(&script, &args, vec![(prompt, reply)])
+                .await;
+            assert!(
+                output.contains(&format!("status={status}\r\n")),
+                "{flag}: {output}"
+            );
+            assert!(echoes(&output), "{flag}: {output}");
+            assert!(events(&log).is_empty(), "{flag}: {output}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_password_asked_up_front_is_asked_again() {
+    for (flag, prompt) in UPFRONT_PROMPTS {
+        let work = Workspace::new();
+        let (port, _log) = start_server(Mode::Code).await;
+        work.config(&[("a", port)], "");
+        let script = "\"${client[@]}\"\necho \"status=$?\"; stty -a; fg";
+        let mut replies = vec![
+            (prompt, Reply::Type("fall\x1a")),
+            (prompt, Reply::Type("fallback\n")),
+        ];
+        if flag == "--sudo-password" {
+            replies.push((PROMPT, Reply::Type("123456\n")));
+        }
+        let output = work
+            .run_in_shell(script, &[flag, "a", "true"], replies)
+            .await;
+        let (suspended, _) = output.rsplit_once("status=").unwrap();
+        assert!(echoes(suspended), "{flag}: {output}");
+        assert!(output.contains("status=0\r\n"), "{flag}: {output}");
+        assert!(echoes(&output), "{flag}: {output}");
+        assert!(!output.contains("fallback"), "{flag}: {output}");
     }
 }

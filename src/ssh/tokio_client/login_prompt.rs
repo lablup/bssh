@@ -133,7 +133,7 @@ impl LoginPrompter for TerminalPrompter {
         timeout: Duration,
         cancelled: &AtomicBool,
     ) -> io::Result<Zeroizing<String>> {
-        crate::utils::tty::read_answer(prompt, echo, timeout, cancelled)
+        crate::utils::tty::read_answer(prompt, echo, Some(timeout), cancelled)
     }
 }
 
@@ -213,7 +213,8 @@ pub(super) async fn ask_secret(
     prompt: String,
 ) -> Result<Zeroizing<String>, super::Error> {
     ask_secret_with(turn, kind, move |cancelled| {
-        crate::utils::tty::read_answer(&prompt, false, AUTH_PROMPT_TIMEOUT, cancelled)
+        let limit = Some(AUTH_PROMPT_TIMEOUT);
+        crate::utils::tty::read_answer(&prompt, false, limit, cancelled)
     })
     .await
 }
