@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- Ctrl+C ends `--stream` and `bssh host command` also while nobody reads their output, for example while a pager waits, with `2>&1`, and when messages go to a pipe that is full, also one given with `-E` or after all hosts are done (#392).
+- Ctrl+C ends `--stream` and `bssh host command` also while nobody reads their output, for example while a pager waits, with `2>&1`, and when messages go to a pipe that is full, also one given with `-E` (#392).
 - When the reader of standard output is gone, as after `| head`, bssh disconnects from the hosts and exits without a message: with 255 for `bssh host command`, as OpenSSH does, and with 141 in all other modes, also for `bssh --output-dir DIR host command`. The remote commands used to run to their end, most modes then ended with a panic, and `--output-dir` left files out. It now writes all of them first (#392).
 - When writing to standard output fails for another reason, such as a full disk, bssh says so once, lets the hosts finish, and exits with 1 (#392).
 - `--stream` prints a line that arrives in parts as one line, also when a character is split. A part without a line break, such as a question, is printed after a pause of 200 ms, at the latest after one second or at 1 MiB (#392).
