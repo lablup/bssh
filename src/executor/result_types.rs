@@ -18,6 +18,7 @@ use crate::ui::Colorize;
 use anyhow::Result;
 use std::path::PathBuf;
 
+use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::ssh::client::CommandResult;
 use crate::ui::OutputFormatter;
@@ -100,7 +101,7 @@ impl UploadResult {
                     "Failed to upload file".red()
                 );
                 // Show full error chain
-                let error_chain = format!("{e:#}");
+                let error_chain = format_connection_error(e);
                 for line in error_chain.lines() {
                     println!("    {}", line.dimmed());
                 }
@@ -140,7 +141,7 @@ impl DownloadResult {
                     "Failed to download file".red()
                 );
                 // Show full error chain
-                let error_chain = format!("{e:#}");
+                let error_chain = format_connection_error(e);
                 for line in error_chain.lines() {
                     println!("    {}", line.dimmed());
                 }

@@ -105,6 +105,22 @@ fn completed_stream_result(
     })
 }
 
+/// The pause between two looks at the output, during which Ctrl+C is handled.
+/// It is as short as possible if the last look did not take all output.
+async fn wait_for_output(
+    manager: &super::stream_manager::MultiNodeStreamManager,
+    jobs: &Jobs,
+    ctrl_c: &mut CtrlC,
+) {
+    if manager.has_more() {
+        ctrl_c.wait_for(tokio::task::yield_now(), jobs).await;
+    } else {
+        ctrl_c
+            .wait_for(tokio::time::sleep(POLL_INTERVAL), jobs)
+            .await;
+    }
+}
+
 /// Why the task of a host ended without an exit status, if it did.
 ///
 /// Its stream only closes in that case, which looks like success.
@@ -1317,9 +1333,7 @@ impl ParallelExecutor {
             if pending_handles.is_empty() && manager.all_complete() {
                 break;
             }
-            ctrl_c
-                .wait_for(tokio::time::sleep(POLL_INTERVAL), &jobs)
-                .await;
+            wait_for_output(manager, &jobs, ctrl_c).await;
         }
 
         // After all handles complete, do final polls to ensure all Disconnected messages are processed
@@ -1529,9 +1543,7 @@ impl ParallelExecutor {
             if handles.iter().all(|handle| handle.is_finished()) && manager.all_complete() {
                 break;
             }
-            ctrl_c
-                .wait_for(tokio::time::sleep(POLL_INTERVAL), &jobs)
-                .await;
+            wait_for_output(manager, &jobs, ctrl_c).await;
         }
 
         // Final polls to ensure all Disconnected messages are processed

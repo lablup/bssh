@@ -510,10 +510,12 @@ Downloads the remote file(s) matching SOURCE pattern from all specified hosts to
 SOURCE can be a single file path or a glob pattern (e.g., /var/log/*.log, /etc/*.conf).
 Each downloaded file is saved with a name prefixed by the hostname.
 .PP
-A pattern may hold *, ? and [...], and is resolved on the first host; a backslash takes the next character literally.
+A pattern may hold *, ? and [...], and is resolved on the first host; a backslash takes the next character literally, and a leading ~/ is the home directory.
 Quote it to keep the local shell from expanding it.
-Matching directories are skipped. Use \fB-r\fR with the path of a directory to download it.
+Matching directories are skipped, and so are names with control characters, with a message. Use \fB-r\fR with the path of a directory to download it.
 If nothing but directories matches, or if two matching files would be saved under the same name, nothing is downloaded and the command fails.
+.PP
+If Ctrl+C terminates a transfer, incomplete files can remain.
 .PP
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE

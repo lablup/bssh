@@ -25,6 +25,8 @@
 //! understand *which* hop failed and why. This module centralizes the fix:
 //! render the full context chain instead of just the outer layer.
 
+use crate::ssh::ssh_config::diagnostic::escape_field;
+
 /// Render the full context chain of a connection-related [`anyhow::Error`].
 ///
 /// This uses anyhow's alternate `Display` form (`{:#}`), which walks the
@@ -32,14 +34,28 @@
 /// `"outer context: middle context: root cause"`. This mirrors the format
 /// already used by the parallel exec path (`src/executor/parallel.rs`), so
 /// interactive-mode and exec-mode terminal output stay visually consistent.
+///
+/// Parts of the text may come from the server, so control characters other than
+/// line breaks are escaped.
 pub fn format_connection_error(error: &anyhow::Error) -> String {
-    format!("{error:#}")
+    let chain = format!("{error:#}");
+    let lines: Vec<_> = chain.split('\n').map(escape_field).collect();
+    lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn text_of_the_server_cannot_control_the_terminal() {
+        let error = anyhow!("Failure: \u{1b}]0;title\u{7}\rfine").context("line\nbreak");
+        assert_eq!(
+            format_connection_error(&error),
+            "line\nbreak: Failure: \\u{1b}]0;title\\u{7}\\rfine"
+        );
+    }
 
     #[test]
     fn includes_all_context_layers() {

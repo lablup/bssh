@@ -116,7 +116,7 @@ impl server::Handler for TestServer {
         }
         let output = match command.split(' ').next() {
             Some("test") => "dir\n",
-            Some("ls") => "/first\n/second\n",
+            Some("sh") => "/unused1\n/unused2\n",
             _ => "",
         };
         session.data(id, output.as_bytes().to_vec())?;
@@ -258,7 +258,7 @@ static OPERATIONS: [Operation; 12] = [
     // The first host resolves the pattern for all.
     Operation {
         args: &["download", "/unused*", "output"],
-        busy_with: "ls",
+        busy_with: "sh -c 'ls",
         hosts: 1,
     },
     Operation {

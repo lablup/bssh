@@ -73,6 +73,30 @@ impl FileTransferParams<'_> {
     }
 }
 
+/// A command that creates the directory `path` and its parents.
+///
+/// `path` holds names of local directories, which may come from anywhere.
+/// Quotes, backslashes and exclamation marks stand outside of the quotes,
+/// because fish and csh treat them specially inside. A line break cannot be
+/// written in a way that every shell takes for text, see [`has_line_break`].
+fn create_directory_command(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len());
+    for character in path.chars() {
+        if matches!(character, '\'' | '\\' | '!') {
+            quoted.push_str("'\\");
+            quoted.push(character);
+            quoted.push('\'');
+        } else {
+            quoted.push(character);
+        }
+    }
+    format!("mkdir -p -- '{quoted}'")
+}
+
+fn has_line_break(path: &Path) -> bool {
+    path.to_string_lossy().contains('\n')
+}
+
 pub async fn upload_file(
     params: FileTransferParams<'_>,
     source: &Path,
@@ -131,6 +155,16 @@ pub async fn upload_file(
         None
     };
 
+    // Before the first upload, so that nothing is left half done.
+    if let Some(base) = base_dir
+        && let Some(directory) = files
+            .iter()
+            .filter_map(|file| file.strip_prefix(base).unwrap_or(file).parent())
+            .find(|directory| has_line_break(directory))
+    {
+        anyhow::bail!("Cannot upload {directory:?}: its name contains a line break");
+    }
+
     // Covers all files, so that a press between two of them is not lost.
     let mut ctrl_c = CtrlC::listen(params.batch)?;
 
@@ -154,7 +188,7 @@ pub async fn upload_file(
                             format!("{}/{}", validated_destination, parent.display())
                         };
                         // Create remote directory using SSH command
-                        let mkdir_cmd = format!("mkdir -p '{remote_dir}'");
+                        let mkdir_cmd = create_directory_command(&remote_dir);
                         let _ = executor
                             .execute_until_interrupted(&mkdir_cmd, &mut ctrl_c)
                             .await;
@@ -228,4 +262,49 @@ pub async fn upload_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory may come from an archive, and its name must not be run.
+    #[test]
+    fn directories_are_created_under_any_name_in_every_shell() {
+        for shell in ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"] {
+            let Some(shell) = ["/bin", "/usr/bin"]
+                .map(|directory| format!("{directory}/{shell}"))
+                .into_iter()
+                .find(|shell| Path::new(shell).exists())
+            else {
+                continue;
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            for name in [
+                "it's; touch run; '",
+                "\\'; touch run; '\\",
+                "$(touch run)`touch run`!!\"",
+                "-m",
+                "end\\",
+                "a b/c",
+            ] {
+                let output = std::process::Command::new(&shell)
+                    .args(["-c", &create_directory_command(name)])
+                    .current_dir(root)
+                    .env("HOME", root)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{shell} {name}: {output:?}");
+                assert!(root.join(name).is_dir(), "{shell} {name}");
+            }
+            assert!(!root.join("run").exists(), "{shell}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_are_noticed() {
+        assert!(has_line_break(Path::new("a\nid")));
+        assert!(!has_line_break(Path::new("a b\t")));
+    }
 }

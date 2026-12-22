@@ -20,20 +20,30 @@ use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
 use crate::executor::{self, CtrlC, Jobs};
+use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::ui::OutputFormatter;
 
 use super::upload::FileTransferParams;
 
+/// Characters that make a remote path a pattern, or belong to one.
+const WILDCARDS: [char; 4] = ['*', '?', '[', ']'];
+
+/// Longest path that Linux accepts, and more than any other system does.
+const MAX_PATH_BYTES: usize = 4096;
+
 /// A command that lists what `pattern` matches, one path per line and
 /// directories with a slash at the end. It succeeds without a match too.
 ///
-/// Only wildcards, a leading `~` and the backslash, which takes the next
-/// character literally, are special. The caller has refused all other syntax.
+/// Only wildcards and the backslash, which takes the next character literally,
+/// are special. The caller has refused all other syntax, quotes and line breaks
+/// in particular, so the login shell passes the quoted text on unchanged. It
+/// does not read the pattern itself, because shells differ: csh takes `2>` for
+/// an argument, fish has no `[...]`, and both may replace `ls`.
 fn list_command(pattern: &str) -> String {
     let mut word = String::with_capacity(pattern.len());
     let mut is_escaped = false;
     for character in pattern.chars() {
-        if character == ' ' && !is_escaped {
+        if matches!(character, ' ' | '~') && !is_escaped {
             word.push('\\');
         }
         word.push(character);
@@ -42,24 +52,159 @@ fn list_command(pattern: &str) -> String {
     if is_escaped {
         word.push('\\');
     }
-    format!("ls -1dp -- {word} 2>/dev/null || true")
+    format!("sh -c 'ls -1dp -- {word} 2>/dev/null || true'")
 }
 
-/// The files in the output of [`list_command`], and the number of directories.
-fn listed_files(output: &[u8]) -> (Vec<String>, usize) {
-    let (directories, files): (Vec<_>, Vec<_>) = String::from_utf8_lossy(output)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .partition(|line| line.ends_with('/'));
-    (files, directories.len())
+/// One element of a pattern.
+#[derive(PartialEq)]
+enum Token {
+    Character(char),
+    AnyCharacter,
+    AnyText,
+}
+
+/// The elements of one component of a pattern. What a bracket expression
+/// matches depends on the locale of the host, so it stands for any character.
+fn tokens(component: &str) -> Vec<Token> {
+    let characters: Vec<char> = component.chars().collect();
+    let mut tokens = Vec::with_capacity(characters.len());
+    let mut position = 0;
+    while let Some(&character) = characters.get(position) {
+        position += 1;
+        tokens.push(match character {
+            '*' => Token::AnyText,
+            '?' => Token::AnyCharacter,
+            '[' => match end_of_bracket(&characters, position) {
+                Some(end) => {
+                    position = end;
+                    Token::AnyCharacter
+                }
+                None => Token::Character('['),
+            },
+            '\\' => match characters.get(position) {
+                Some(&escaped) => {
+                    position += 1;
+                    Token::Character(escaped)
+                }
+                None => break,
+            },
+            _ => Token::Character(character),
+        });
+    }
+    tokens
+}
+
+/// The position after the bracket expression whose content starts at `start`.
+fn end_of_bracket(characters: &[char], start: usize) -> Option<usize> {
+    // The first character is content even if it is a closing bracket.
+    let mut position = start;
+    loop {
+        match characters.get(position)? {
+            ']' if position > start => return Some(position + 1),
+            '\\' => position += 2,
+            // A class such as `[:digit:]`.
+            '[' if characters.get(position + 1) == Some(&':') => {
+                let rest = &characters[position + 2..];
+                let class = rest.windows(2).position(|pair| pair == [':', ']']);
+                position += class.map_or(1, |length| length + 4);
+            }
+            _ => position += 1,
+        }
+    }
+}
+
+/// Whether a component of a listed path is one that `pattern` asks for.
+fn component_matches(pattern: &str, name: &str) -> bool {
+    let tokens = tokens(pattern);
+    // Wildcards do not match hidden names. Some shells let `.*` match `..`.
+    if name == ".." || name.starts_with('.') && tokens.first() != Some(&Token::Character('.')) {
+        return false;
+    }
+    if name == "." {
+        return tokens == [Token::Character('.')];
+    }
+    // Only the start of an absolute path has no name.
+    if name.is_empty() {
+        return tokens.is_empty();
+    }
+    let name: Vec<char> = name.chars().collect();
+    let (mut token, mut position) = (0, 0);
+    // Where to go on when the text of the last `*` has to be longer.
+    let mut retry = None;
+    while position < name.len() {
+        match tokens.get(token) {
+            Some(Token::AnyText) => {
+                token += 1;
+                retry = Some((token, position));
+                continue;
+            }
+            Some(Token::AnyCharacter) => {}
+            Some(Token::Character(character)) if *character == name[position] => {}
+            _ => {
+                let Some((after, start)) = retry else {
+                    return false;
+                };
+                retry = Some((after, start + 1));
+                (token, position) = (after, start + 1);
+                continue;
+            }
+        }
+        token += 1;
+        position += 1;
+    }
+    tokens[token..].iter().all(|token| *token == Token::AnyText)
+}
+
+/// What a host lists for a pattern.
+#[derive(Debug, Default, PartialEq)]
+struct Listing {
+    files: Vec<String>,
+    directories: usize,
+    /// Lines that are no usable answer.
+    ignored: Vec<String>,
+}
+
+/// Read the output of [`list_command`] for `pattern`.
+///
+/// All hosts are asked for the listed files, so a line counts only if the
+/// pattern matches it. Otherwise the first host, or somebody who may create
+/// names with line breaks there, could choose any file of the other hosts.
+/// Names with control characters are left out, as they could forge messages.
+fn read_listing(pattern: &str, output: &[u8]) -> Listing {
+    let components: Vec<&str> = pattern.split('/').collect();
+    let mut listing = Listing::default();
+    for line in String::from_utf8_lossy(output).split('\n') {
+        let path = line.strip_suffix('/').unwrap_or(line);
+        let is_match = path.len() <= MAX_PATH_BYTES
+            && !path.chars().any(char::is_control)
+            && path.split('/').count() == components.len()
+            && path
+                .split('/')
+                .zip(&components)
+                .all(|(name, component)| component_matches(component, name));
+        if is_match && path.len() < line.len() {
+            listing.directories += 1;
+        } else if is_match {
+            listing.files.push(path.to_string());
+        } else if !line.is_empty() && !path.split('/').any(|name| matches!(name, "." | "..")) {
+            listing.ignored.push(line.to_string());
+        }
+    }
+    listing
 }
 
 /// Two files that would be saved under the same name.
 fn same_name(files: &[String]) -> Option<(&str, &str)> {
     let mut seen = HashMap::new();
     files.iter().find_map(|file| {
-        let earlier = seen.insert(Path::new(file).file_name(), file.as_str())?;
+        let name = Path::new(file).file_name()?.to_string_lossy();
+        // The usual file systems of macOS do not tell the case of names apart.
+        let name = if cfg!(target_os = "macos") {
+            name.to_lowercase()
+        } else {
+            name.into_owned()
+        };
+        let earlier = seen.insert(name, file.as_str())?;
         Some((earlier, file.as_str()))
     })
 }
@@ -70,7 +215,7 @@ pub async fn download_file(
     destination: &Path,
 ) -> Result<()> {
     // Security: Validate the remote source path. Only here it may be a pattern.
-    crate::security::validate_remote_path(&source.replace(['*', '?', '[', ']'], "_"))
+    crate::security::validate_remote_path(&source.replace(WILDCARDS, "_"))
         .with_context(|| format!("Invalid source path: {source}"))?;
     let validated_source = source.to_string();
 
@@ -212,7 +357,11 @@ pub async fn download_file(
             .nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("No nodes available"))?;
-        let glob_command = list_command(&validated_source);
+        // Commands and SFTP both start in the home directory of the user.
+        let pattern = validated_source
+            .strip_prefix("~/")
+            .unwrap_or(&validated_source);
+        let glob_command = list_command(pattern);
 
         let mut glob_results = params
             .executor(vec![test_node.clone()])
@@ -223,8 +372,21 @@ pub async fn download_file(
             .ok_or_else(|| anyhow::anyhow!("No result from {test_node}"))?
             .result?;
 
-        let (remote_files, directories) = listed_files(&glob_result.output);
+        let Listing {
+            files: remote_files,
+            directories,
+            ignored,
+        } = read_listing(pattern, &glob_result.output);
 
+        if let Some(line) = ignored.first() {
+            let start: String = line.chars().take(100).collect();
+            println!(
+                "{} {} line(s) from {test_node} that are not usable names of matching files, such as \"{}\"",
+                "Ignoring".yellow(),
+                ignored.len(),
+                escape_field(&start)
+            );
+        }
         if directories > 0 {
             println!(
                 "{} {directories} matching directories. Use -r with the path of a directory to download it.",
@@ -339,15 +501,15 @@ mod tests {
     use crate::ssh::tokio_client::SshConnectionConfigResolver;
 
     /// What the shell of a host finds for `pattern` in `directory`.
-    fn list(directory: &Path, pattern: &str) -> (Vec<String>, usize) {
-        let output = std::process::Command::new("/bin/sh")
+    fn list(login_shell: &str, directory: &Path, pattern: &str) -> Listing {
+        let output = std::process::Command::new(login_shell)
             .args(["-c", &list_command(pattern)])
             .current_dir(directory)
             .env("HOME", directory)
             .output()
             .unwrap();
         assert!(output.status.success(), "{pattern}: {output:?}");
-        listed_files(&output.stdout)
+        read_listing(pattern, &output.stdout)
     }
 
     #[test]
@@ -368,7 +530,7 @@ mod tests {
         ] {
             std::fs::write(root.join(name), "").unwrap();
         }
-        for (pattern, files, directories) in [
+        let cases = [
             (
                 "my logs/*.log",
                 &["my logs/a.log", "my logs/b c.log"][..],
@@ -381,19 +543,90 @@ mod tests {
             ("my log*", &[], 1),
             ("missing*", &[], 0),
             ("missing*\\", &[], 0),
+            // Taken literally, as these are not at the start of a path.
+            ("~/my logs/a.*", &[], 0),
+            // Some shells find the parent directory with these.
+            (".*/my", &[], 0),
+            ("logs/.[.]/my logs/*", &[], 0),
+        ];
+        let shells = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"];
+        for shell in shells {
+            let Some(shell) = ["/bin", "/usr/bin"]
+                .map(|directory| format!("{directory}/{shell}"))
+                .into_iter()
+                .find(|shell| Path::new(shell).exists())
+            else {
+                continue;
+            };
+            for (pattern, files, directories) in &cases {
+                let expected = Listing {
+                    files: files.iter().map(|file| file.to_string()).collect(),
+                    directories: *directories,
+                    ignored: Vec::new(),
+                };
+                assert_eq!(list(&shell, root, pattern), expected, "{shell} {pattern}");
+            }
+        }
+    }
+
+    /// The other hosts are asked for these names too.
+    #[test]
+    fn names_that_the_pattern_does_not_match_are_ignored() {
+        for (pattern, name) in [
+            ("/logs/*.log", "/logs/.log"),
+            ("/logs/*.log", "/logs/a.txt"),
+            ("/logs/*.log", "/logs/sub/a.log"),
+            ("/logs/*.log", "/etc/a.log"),
+            ("/logs/*.log", "logs/a.log"),
+            ("/logs/*.log", "Welcome!"),
+            ("*", "/etc/passwd"),
+            ("*", ".profile"),
+            ("a?b", "ab"),
+            ("[a]", "ab"),
+            ("\\*", "a"),
+            ("/logs/*", "/logs/a\x1b[2Jb"),
+            ("/logs/*", "/logs/a\rb"),
         ] {
-            let found = list(root, pattern);
+            let listing = read_listing(pattern, format!("{name}\n").as_bytes());
+            assert_eq!(listing.ignored, [name], "{pattern}");
+            assert!(listing.files.is_empty(), "{pattern} {name}");
+        }
+        let long = "a".repeat(MAX_PATH_BYTES + 1);
+        assert_eq!(read_listing("*", long.as_bytes()).ignored, [long]);
+        // A directory whose name ends with a line break.
+        let listing = read_listing("/tmp/*/*/*", b"/tmp/a\n/etc/shadow\n");
+        assert!(listing.files.is_empty(), "{listing:?}");
+        // Not worth a message, because older shells find them for `.*`.
+        for name in ["/logs/./", "/logs/../", "/logs/../etc/passwd"] {
             assert_eq!(
-                found,
-                (
-                    files.iter().map(|file| file.to_string()).collect(),
-                    directories
-                ),
-                "{pattern}"
+                read_listing("/logs/.*", name.as_bytes()),
+                Listing::default()
+            );
+            assert_eq!(
+                read_listing("/logs/.*/*/*", name.as_bytes()),
+                Listing::default()
             );
         }
-        let in_home = list(root, "~/my logs/a.*").0;
-        assert_eq!(in_home, [root.join("my logs/a.log").to_str().unwrap()]);
+    }
+
+    #[test]
+    fn names_that_the_pattern_matches_are_kept() {
+        for (pattern, name) in [
+            ("/logs/*", "/logs/日本 語.log"),
+            ("/logs/*a*b*", "/logs/xaabab"),
+            ("/logs/**", "/logs/a"),
+            ("./.*c", "./.bashrc"),
+            ("[[:alpha:]]x", "bx"),
+            ("[]a]x", "]x"),
+            ("[[]x", "[x"),
+            ("[\\]]x", "]x"),
+            ("[a", "[a"),
+            ("a\\?", "a?"),
+            ("*", "a"),
+        ] {
+            let listing = read_listing(pattern, format!("{name}\n").as_bytes());
+            assert_eq!(listing.files, [name], "{pattern}");
+        }
     }
 
     #[test]
@@ -407,9 +640,14 @@ mod tests {
         let same = files(&["/a/app.log", "/a/other.log", "/b/app.log"]);
         assert_eq!(same_name(&same), Some(("/a/app.log", "/b/app.log")));
         assert_eq!(same_name(&files(&["/a/app.log", "/b/other.log"])), None);
+        let differs_in_case = files(&["/a/README", "/a/readme"]);
+        assert_eq!(
+            same_name(&differs_in_case).is_some(),
+            cfg!(target_os = "macos")
+        );
     }
 
-    /// Patterns reach the remote shell unquoted, so only wildcards may be new.
+    /// The `sh` of a host reads the pattern unquoted, so only wildcards may be new.
     #[tokio::test]
     async fn a_source_may_hold_wildcards_but_no_other_shell_syntax() {
         let directory = tempfile::tempdir().unwrap();
@@ -418,6 +656,8 @@ mod tests {
             ("/logs/[ab]?", "No nodes available"),
             ("/logs/*;id", "Invalid source path"),
             ("/logs/*$(id)", "Invalid source path"),
+            ("/logs/*'", "Invalid source path"),
+            ("/logs/*\nid", "Invalid source path"),
             ("/logs/../*", "Invalid source path"),
         ] {
             let params = FileTransferParams {

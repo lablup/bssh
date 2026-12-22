@@ -34,6 +34,10 @@ const TRIM_THRESHOLD: usize = MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 4;
 /// they are stored must not keep the caller from its other work, such as Ctrl+C.
 const MAX_CHUNKS_PER_POLL: usize = 1000;
 
+/// Bytes after which one poll ends. A caller that takes the output after every
+/// poll must get all of it, so this is less than what a buffer keeps.
+const MAX_BYTES_PER_POLL: usize = MAX_BUFFER_SIZE / 2;
+
 /// A rolling buffer that maintains a fixed maximum size
 /// When the buffer exceeds MAX_BUFFER_SIZE, old data is discarded
 #[derive(Debug)]
@@ -124,6 +128,8 @@ pub struct NodeStream {
     exit_code: Option<u32>,
     /// Whether this stream has been closed
     closed: bool,
+    /// Whether the last poll ended at its limit
+    has_more: bool,
 }
 
 impl NodeStream {
@@ -137,6 +143,7 @@ impl NodeStream {
             status: ExecutionStatus::Pending,
             exit_code: None,
             closed: false,
+            has_more: false,
         }
     }
 
@@ -145,6 +152,8 @@ impl NodeStream {
     /// Returns true if new data was received, false if no data was available
     pub fn poll(&mut self) -> bool {
         let mut received_data = false;
+        let mut bytes = 0;
+        self.has_more = false;
 
         // Update status to running if we receive any output
         if self.status == ExecutionStatus::Pending {
@@ -152,12 +161,17 @@ impl NodeStream {
         }
 
         // Non-blocking poll of the channel. What is left is taken next time.
-        for _ in 0..MAX_CHUNKS_PER_POLL {
+        for chunks in 0.. {
+            if chunks == MAX_CHUNKS_PER_POLL || bytes >= MAX_BYTES_PER_POLL {
+                self.has_more = true;
+                break;
+            }
             match self.receiver.try_recv() {
                 Ok(output) => {
                     received_data = true;
                     match output {
                         CommandOutput::StdOut(data) => {
+                            bytes += data.len();
                             if self.stdout_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stdout buffer overflow - old data discarded",
@@ -166,6 +180,7 @@ impl NodeStream {
                             }
                         }
                         CommandOutput::StdErr(data) => {
+                            bytes += data.len();
                             if self.stderr_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stderr buffer overflow - old data discarded",
@@ -298,6 +313,11 @@ impl MultiNodeStreamManager {
             }
         }
         any_received
+    }
+
+    /// Whether a stream had more output than the last poll took.
+    pub(crate) fn has_more(&self) -> bool {
+        self.streams.iter().any(|stream| stream.has_more)
     }
 
     /// Get all streams
@@ -506,5 +526,31 @@ mod tests {
         assert!(stream.poll());
         assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL + 1);
         assert!(stream.is_complete());
+    }
+
+    /// Streaming mode takes the output after each poll.
+    #[tokio::test]
+    async fn output_taken_after_every_poll_is_complete() {
+        let node = Node::new("localhost".to_string(), 22, "test".to_string());
+        let (sender, receiver) = mpsc::channel(MAX_CHUNKS_PER_POLL);
+        let mut manager = MultiNodeStreamManager::new();
+        manager.add_stream(node, receiver);
+        // More than a buffer keeps, waiting after a pause of the reader.
+        for index in 0..500 {
+            let chunk = Bytes::from(vec![index as u8; 32 * 1024]);
+            sender.try_send(CommandOutput::StdOut(chunk)).unwrap();
+        }
+        drop(sender);
+
+        let mut chunks = 0;
+        while !manager.all_complete() {
+            manager.poll_all();
+            assert_ne!(manager.has_more(), manager.all_complete());
+            for chunk in manager.streams_mut()[0].take_stdout().chunks(32 * 1024) {
+                assert!(chunk.iter().all(|byte| *byte == chunks as u8));
+                chunks += 1;
+            }
+        }
+        assert_eq!(chunks, 500);
     }
 }
