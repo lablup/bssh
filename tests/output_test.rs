@@ -18,6 +18,7 @@
 
 #![cfg(unix)]
 
+use std::io::Write as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -93,6 +94,37 @@ async fn ctrl_c_ends_a_run_whose_output_nobody_reads() {
         failed.extend(run.await.err().map(|error| error.to_string()));
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The task of the host then blocks the only thread of the runtime while it
+/// writes the note about the new key.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_that_cannot_write_to_a_full_stderr() {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    let (_reader, mut full) = std::io::pipe().unwrap();
+    fcntl(&full, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+    while full.write(&[b'x'; 512]).is_ok() {}
+    fcntl(&full, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let mut command = work.command(&["--batch", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    // SAFETY: the call is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&full), 2) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut client = Client::spawn(command, false);
+    wait_until(has_received(&logs, "connected", 1)).await;
+    pause(500).await;
+    client.interrupt();
+    assert_eq!(client.exit_code().await, Some(130));
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
 #[tokio::test(flavor = "multi_thread")]

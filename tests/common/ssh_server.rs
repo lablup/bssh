@@ -138,6 +138,7 @@ impl server::Server for TestServer {
     type Handler = Self;
 
     fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
+        self.log.lock().unwrap().push("connected".to_string());
         Self {
             _connection: Some(Arc::new(Connection(Arc::clone(&self.log)))),
             ..self.clone()
