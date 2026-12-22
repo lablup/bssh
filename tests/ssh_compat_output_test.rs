@@ -640,20 +640,42 @@ fn applying_options_are_reported_once_with_their_location() {
 }
 
 #[test]
+fn pdsh_mode_reports_applying_options() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let ssh = directory.path().join(".ssh");
+    fs::create_dir(&ssh).expect("ssh directory should be created");
+    fs::write(ssh.join("config"), CONDITIONAL_CONFIG).expect("ssh config should be written");
+    for (host, expected) in [("x.example", 0), ("both.example", 1)] {
+        let output = bssh()
+            .env("HOME", directory.path())
+            .args(["--pdsh-compat", "-w", host, "true"])
+            .output()
+            .expect("bssh should run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let count = stderr
+            .matches("Unsupported SSH config option 'kbdinteractiveauthentication'")
+            .count();
+        assert_eq!(count, expected, "{host}: {stderr}");
+    }
+}
+
+#[test]
 fn enabled_and_command_line_options_are_reported() {
     assert_eq!(
         unsupported_warnings(CONDITIONAL_CONFIG, &["both.example", "true"]),
         [warning("kbdinteractiveauthentication", "line 16")]
     );
     // User and port flags must not shift the option number; the helper
-    // itself passes the first two options.
-    assert_eq!(
-        unsupported_warnings(
-            CONDITIONAL_CONFIG,
-            &["-p", "1", "-o", "VisualHostKey=yes", "me@x.example", "true"]
-        ),
-        [warning("visualhostkey", "-o option #3")]
-    );
+    // itself passes the first two options. Several hosts use another loader.
+    for target in [&["me@x.example"][..], &["-H", "x.example,off.example"]] {
+        let flags = ["-p", "1", "-l", "me", "-o", "VisualHostKey=yes"];
+        let args = [&flags[..], target, &["true"]].concat();
+        assert_eq!(
+            unsupported_warnings(CONDITIONAL_CONFIG, &args),
+            [warning("visualhostkey", "-o option #3")],
+            "{target:?}"
+        );
+    }
     assert_eq!(
         unsupported_warnings(CONDITIONAL_CONFIG, &["-q", "both.example", "true"]),
         []

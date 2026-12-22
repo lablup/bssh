@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### New Features
 
-- `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts; agent problems never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error (#384).
-- With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run (#384).
+- `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts; problems with adding it never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error (#384).
+- With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run. The file is used only when the agent is unreachable or does not list the key (#384).
 
 ### Improvements
 
@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - `ControlMaster ask` works on macOS. It denied every request because `poll` does not support `/dev/tty` there (#384).
-- `-o option #N` in unsupported-option warnings counts the options as typed when `-p`, `-l`, or `user@host` is also given for a connection; `bssh -G` still counts those flags too (#384).
-- When the agent declines to sign with one of its keys, authentication continues with its other keys (#384).
+- `-o option #N` in option warnings counts the options as typed also with several hosts or `-F none` when flags such as `-p` or `-l` are given; `bssh -G` still counts those flags too (#384).
+- When the agent refuses to sign with a key, for example because a `confirm` question was declined, or does not answer in time, bssh no longer signs with the file of the same key. Authentication continues with the next identity or method, as in OpenSSH (#384).
+- An agent has 30 seconds instead of 5 to sign, so a `confirm` question or a touch can be answered (#384).
 
 ## [3.3.1] - 2026-12-21
 

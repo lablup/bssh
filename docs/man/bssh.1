@@ -1045,9 +1045,16 @@ The key is added after the server accepts it and before it signs, at most once p
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
-A missing or failing agent never fails the connection, and the key file is used when the agent does not sign, also when its
+The key file is used when the agent is unreachable or does not list the key, and a problem with adding a key never fails the connection.
+When the agent holds the key but refuses to sign, for example because its
 .B confirm
-question is declined. Use
+question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys when the option is
+.BR no .
+No key is added when
+.B IdentityAgent
+is
+.BR none .
+Use
 .B -vvv
 to see why a key was not added. FIDO security keys
 .RB ( sk-* )

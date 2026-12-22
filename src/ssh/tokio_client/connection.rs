@@ -36,7 +36,7 @@ use super::proxy_command::{
 };
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
-use crate::ssh::ssh_config::{IpQosPolicy, IpQosValue, RekeyLimit};
+use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
 use crate::ssh::{SessionPurpose, SshConfig};
 
 /// Default keepalive interval in seconds.
@@ -524,7 +524,8 @@ impl SshConnectionConfigResolver {
             .as_ref()
             .and_then(|config| config.update_host_keys.clone())
             .unwrap_or_else(|| "no".to_string());
-        let proxy_mode = self.resolve_proxy_mode(hostname, host_key_alias.clone());
+        let proxy_mode =
+            self.resolve_proxy_mode(hostname, host_config.as_ref(), host_key_alias.clone());
         let cipher_preferences = host_config
             .as_ref()
             .and_then(|config| config.resolved_ciphers.clone());
@@ -591,7 +592,17 @@ impl SshConnectionConfigResolver {
                         .clone()
                         .or_else(|| SshAuthenticationPolicy::default().pubkey_accepted_algorithms),
                     security_key_provider: config.security_key_provider.clone(),
-                    add_keys_to_agent: config.add_keys_to_agent.unwrap_or_default(),
+                    // `IdentityAgent` is not implemented, but a private key must
+                    // not go to an agent the configuration rules out.
+                    add_keys_to_agent: if config
+                        .identity_agent
+                        .as_deref()
+                        .is_some_and(|agent| agent.eq_ignore_ascii_case("none"))
+                    {
+                        AddKeysToAgent::default()
+                    } else {
+                        config.add_keys_to_agent.unwrap_or_default()
+                    },
                 }
             })
             .unwrap_or_default();
@@ -747,8 +758,11 @@ impl SshConnectionConfigResolver {
         }
         let mut jump_hosts = std::collections::BTreeSet::new();
         for host in hosts {
-            crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_host_config(host));
-            if let Some(ProxyMode::Jump(spec)) = self.resolve_proxy_mode(host, None) {
+            let host_config = ssh_config.find_host_config(host);
+            crate::ssh::ssh_config::warn_unsupported_options(&host_config);
+            if let Some(ProxyMode::Jump(spec)) =
+                self.resolve_proxy_mode(host, Some(&host_config), None)
+            {
                 // An invalid specification is reported by the connection itself.
                 let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
                 jump_hosts.extend(hops.into_iter().map(|hop| hop.host));
@@ -762,15 +776,15 @@ impl SshConnectionConfigResolver {
     fn resolve_proxy_mode(
         &self,
         hostname: &str,
+        host_config: Option<&SshHostConfig>,
         host_key_alias: Option<String>,
     ) -> Option<ProxyMode> {
         if let Some(jump) = self.cli_proxy_jump.as_deref() {
             return Some(proxy_jump_mode(jump));
         }
 
-        if let Some(ssh_config) = self.ssh_config.as_ref() {
-            let host_config = ssh_config.find_host_config(hostname);
-            if let Some(command) = host_config.proxy_command {
+        if let Some(host_config) = host_config {
+            if let Some(command) = host_config.proxy_command.as_deref() {
                 if command.eq_ignore_ascii_case("none") {
                     return Some(ProxyMode::Direct);
                 }
@@ -780,8 +794,8 @@ impl SshConnectionConfigResolver {
                         .with_fdpass(host_config.proxy_use_fdpass.unwrap_or(false)),
                 ));
             }
-            if let Some(jump) = host_config.proxy_jump {
-                return Some(proxy_jump_mode(&jump));
+            if let Some(jump) = host_config.proxy_jump.as_deref() {
+                return Some(proxy_jump_mode(jump));
             }
         }
 

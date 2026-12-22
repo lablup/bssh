@@ -610,10 +610,7 @@ impl AuthContext {
         #[cfg(not(target_os = "windows"))]
         {
             if agent_available && !self.policy.identities_only {
-                methods.push(
-                    AuthMethod::with_agent_policy(accepted.clone())
-                        .with_add_keys_to_agent(self.policy.add_keys_to_agent, None),
-                );
+                methods.push(AuthMethod::with_agent_policy(accepted.clone()));
             }
         }
 

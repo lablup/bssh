@@ -15,24 +15,26 @@
 //! `AddKeysToAgent`: adding a loaded private key to the user's agent, and
 //! using the agent's copy of a configured identity.
 //!
-//! Nothing here may fail authentication. The caller holds, or can load, a
-//! usable key, so every agent problem is logged at debug level and dropped.
+//! Adding a key never fails authentication, and an unreachable agent leaves
+//! the key file in use: these problems are logged at debug level and dropped.
+//! An agent that holds a key and does not approve its use is obeyed, though;
+//! `authentication` then uses neither the agent's copy nor the file.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::Instant;
 
 use russh::client::{Handle, Handler};
+use russh::keys::PrivateKey;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::agent::{AgentIdentity, Constraint};
+use russh::keys::agent::{AgentIdentity, AgentSessionBinding, Constraint};
 use russh::keys::ssh_key::public::KeyData;
-use russh::keys::{Algorithm, PrivateKey};
 use tokio::net::UnixStream;
 
 use super::authentication::{
-    AGENT_OPERATION_TIMEOUT, AUTH_PROMPT_TIMEOUT, bounded_agent_setup_operation,
-    connect_bound_agent, lock_auth_prompt,
+    AUTH_PROMPT_TIMEOUT, bind_agent_session, bounded_agent_setup_operation, connect_bound_agent,
+    lock_auth_prompt,
 };
 use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
@@ -50,22 +52,8 @@ fn claim_attempt(key: &KeyData) -> bool {
         .insert(key.clone())
 }
 
-pub(super) fn is_security_key(algorithm: &Algorithm) -> bool {
-    matches!(
-        algorithm,
-        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256
-    )
-}
-
-/// How long the agent may take to sign. An agent that asks its user first
-/// (`confirm`, or a touch for an `sk-*` key) needs as long as a prompt.
-pub(super) fn agent_sign_timeout(setting: AddKeysToAgent, algorithm: &Algorithm) -> Duration {
-    if setting.mode() == AddKeysMode::Confirm || is_security_key(algorithm) {
-        AUTH_PROMPT_TIMEOUT
-    } else {
-        AGENT_OPERATION_TIMEOUT
-    }
-}
+/// Configured keys the agent has listed to this process.
+static HELD: LazyLock<Mutex<HashSet<KeyData>>> = LazyLock::new(Mutex::default);
 
 /// A pending request to add one private key to the agent.
 #[derive(Debug)]
@@ -74,11 +62,14 @@ pub(super) struct AddToAgent {
     pub(super) path: PathBuf,
     /// `false` in `BatchMode`, where `ask` never adds.
     pub(super) interactive: bool,
+    /// Proof of the SSH session. Without it the agent takes the connection for
+    /// a local `ssh-add` and lets it replace a destination-constrained copy.
+    pub(super) binding: Option<AgentSessionBinding>,
 }
 
 impl AddToAgent {
     /// Add `key` as `AddKeysToAgent` asks. Never fails and is bounded: five
-    /// seconds each for connecting and adding, plus the `ask` prompt.
+    /// seconds each for connecting, binding and adding, plus the `ask` prompt.
     pub(super) async fn run(self, key: &PrivateKey) {
         let path = self.path.display();
         if !self.setting.is_enabled() {
@@ -106,6 +97,10 @@ impl AddToAgent {
                 return;
             }
         };
+        if let Err(error) = bind_agent_session(&mut agent, self.binding.as_ref(), false).await {
+            tracing::debug!("Not adding key '{path}' to the agent: {error}");
+            return;
+        }
         if self.setting.mode() == AddKeysMode::Ask {
             match self.ask().await {
                 Ok(true) => {}
@@ -162,53 +157,82 @@ pub(super) enum AgentCopy {
     NotHeld,
     /// The agent is missing or unresponsive, so adding a key is pointless.
     Unavailable,
+    /// The agent listed this key before and does not answer now.
+    Busy,
 }
 
 /// Look for `public_key` in the agent before its file is read.
+///
+/// `ssh-agent` serves nobody while it shows a `confirm` question, so during a
+/// question raised by one parallel connection the others get no list. Taking
+/// that for a missing agent would sign with the file and skip the question.
+/// A key the agent has listed before is therefore looked up for as long as a
+/// prompt may take, and is reported as `Busy` after that.
 pub(super) async fn find_agent_copy<H: Handler>(
     handle: &Handle<H>,
     public_key: &KeyData,
 ) -> AgentCopy {
-    let lookup = async {
-        let mut agent = connect_bound_agent(handle).await?;
-        let identities = bounded_agent_setup_operation("request identities", async {
-            agent
-                .request_identities()
-                .await
-                .map_err(|_| super::Error::AgentRequestIdentitiesFailed)
-        })
-        .await?;
-        Ok::<_, super::Error>((agent, identities))
-    };
-    match lookup.await {
-        Ok((agent, identities)) => identities
-            .into_iter()
-            .find(|identity| {
-                matches!(identity, AgentIdentity::PublicKey { key, .. } if key.key_data() == public_key)
-            })
-            .map_or(AgentCopy::NotHeld, |identity| {
-                AgentCopy::Held(agent, Box::new(identity))
-            }),
-        Err(error) => {
+    let started = Instant::now();
+    loop {
+        let error = match list_identities(handle).await {
+            Ok((agent, identities)) => {
+                let identity = identities.into_iter().find(|identity| {
+                    matches!(identity, AgentIdentity::PublicKey { key, .. } if key.key_data() == public_key)
+                });
+                let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+                return if let Some(identity) = identity {
+                    held.insert(public_key.clone());
+                    AgentCopy::Held(agent, Box::new(identity))
+                } else {
+                    held.remove(public_key);
+                    AgentCopy::NotHeld
+                };
+            }
+            Err(error) => error,
+        };
+        let busy = matches!(error, super::Error::AgentOperationTimeout { .. })
+            && HELD
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(public_key);
+        if !busy {
             tracing::debug!("Agent not usable for a configured identity: {error}");
-            AgentCopy::Unavailable
+            return AgentCopy::Unavailable;
+        }
+        if started.elapsed() >= AUTH_PROMPT_TIMEOUT {
+            tracing::debug!("The agent holds a configured identity but does not answer: {error}");
+            return AgentCopy::Busy;
         }
     }
 }
 
-/// Whether a failed agent signature leaves the transport usable, so the key
-/// file can still be tried. A rejection by the server is not such a failure.
-pub(super) fn is_agent_signing_failure(error: &super::Error) -> bool {
+async fn list_identities<H: Handler>(
+    handle: &Handle<H>,
+) -> Result<(AgentClient<UnixStream>, Vec<AgentIdentity>), super::Error> {
+    let mut agent = connect_bound_agent(handle).await?;
+    let identities = bounded_agent_setup_operation("request identities", async {
+        agent
+            .request_identities()
+            .await
+            .map_err(|_| super::Error::AgentRequestIdentitiesFailed)
+    })
+    .await?;
+    Ok((agent, identities))
+}
+
+/// Whether the agent connection was lost before the agent answered a signature
+/// request. Any answer without a usable signature counts as a refusal.
+pub(super) fn is_agent_transport_failure(error: &super::Error) -> bool {
     matches!(
         error,
-        super::Error::AgentSignerTimeout { .. }
-            | super::Error::AgentAuthError(russh::AgentAuthError::Key(_))
+        super::Error::AgentAuthError(russh::AgentAuthError::Key(russh::keys::Error::IO(_)))
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::keys::Algorithm;
 
     #[test]
     fn a_public_key_is_claimed_once_under_contention() {
@@ -226,19 +250,25 @@ mod tests {
         assert_eq!(claims, 1);
     }
 
+    /// Only a lost connection may be followed by a signature from the file.
     #[test]
-    fn agent_side_user_interaction_gets_the_prompt_timeout() {
-        let parse = |value: &str| {
-            AddKeysToAgent::parse(&value.split(' ').map(str::to_string).collect::<Vec<_>>())
-                .unwrap()
-        };
-        for (value, algorithm, expected) in [
-            ("yes", Algorithm::Ed25519, AGENT_OPERATION_TIMEOUT),
-            ("1h", Algorithm::Ed25519, AGENT_OPERATION_TIMEOUT),
-            ("yes", Algorithm::SkEd25519, AUTH_PROMPT_TIMEOUT),
-            ("confirm 1h", Algorithm::Ed25519, AUTH_PROMPT_TIMEOUT),
+    fn answers_and_timeouts_are_not_transport_failures() {
+        use russh::keys::Error as KeyError;
+
+        let signing =
+            |error| super::super::Error::AgentAuthError(russh::AgentAuthError::Key(error));
+        let lost = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(is_agent_transport_failure(&signing(KeyError::IO(lost))));
+        for error in [
+            signing(KeyError::AgentFailure),
+            signing(KeyError::AgentProtocolError),
+            super::super::Error::AgentSignerTimeout {
+                action: "sign public key",
+                seconds: 30,
+            },
+            super::super::Error::KeyAuthFailed,
         ] {
-            assert_eq!(agent_sign_timeout(parse(value), &algorithm), expected);
+            assert!(!is_agent_transport_failure(&error), "{error}");
         }
     }
 }

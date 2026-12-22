@@ -61,7 +61,11 @@ fn read_line_until(tty: &mut File, deadline: Instant) -> Result<Option<Vec<u8>>>
             Ok(0) => return Ok(Some(answer)),
             Ok(count) => {
                 answer.extend_from_slice(&buffer[..count]);
-                if answer.contains(&b'\n') || answer.len() > MAX_ANSWER_BYTES {
+                // Enter is a carriage return while a session holds the terminal
+                // in raw mode, as it may for `ControlMaster ask`.
+                if answer.iter().any(|byte| matches!(byte, b'\n' | b'\r'))
+                    || answer.len() > MAX_ANSWER_BYTES
+                {
                     return Ok(Some(answer));
                 }
             }
@@ -116,5 +120,13 @@ mod tests {
             read_line_until(&mut tty, deadline).unwrap().as_deref(),
             Some(&b"yes\n"[..])
         );
+
+        let mut raw = nix::sys::termios::tcgetattr(&tty).unwrap();
+        nix::sys::termios::cfmakeraw(&mut raw);
+        nix::sys::termios::tcsetattr(&tty, nix::sys::termios::SetArg::TCSANOW, &raw).unwrap();
+        terminal.write_all(b"y\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let answer = read_line_until(&mut tty, deadline).unwrap();
+        assert!(answer.is_some_and(|answer| is_affirmative(&answer)));
     }
 }

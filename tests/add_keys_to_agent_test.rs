@@ -217,6 +217,13 @@ enum Behavior {
     RefuseAdd,
     /// Lists its keys but refuses to sign.
     RefuseSign,
+    /// Lists its keys but never answers a signature request.
+    SilentSign,
+    /// Lists its keys but closes the connection instead of signing.
+    HangUpOnSign,
+    /// Refuses the first signature and answers nothing from then on, like an
+    /// agent that is blocked by a question.
+    SilentAfterSign,
     /// Lists its keys but never answers an add.
     SilentAdd,
     /// Accepts connections and never answers.
@@ -228,12 +235,16 @@ struct Added {
     public_key: KeyData,
     constrained: bool,
     constraints: Vec<u8>,
+    /// The connection was bound to an SSH session first.
+    bound: bool,
 }
 
 struct Agent {
     socket: PathBuf,
     added: Arc<Mutex<Vec<Added>>>,
     signatures: Arc<Mutex<usize>>,
+    /// Signature requests, answered or not.
+    asked: Arc<Mutex<usize>>,
     lists: Arc<Mutex<usize>>,
 }
 
@@ -257,20 +268,23 @@ impl Agent {
             socket,
             added: Arc::default(),
             signatures: Arc::default(),
+            asked: Arc::default(),
             lists: Arc::default(),
         };
         let keys = Arc::new(keys.iter().map(|key| (*key).clone()).collect::<Vec<_>>());
         let added = Arc::clone(&agent.added);
         let signatures = Arc::clone(&agent.signatures);
+        let asked = Arc::clone(&agent.asked);
         let lists = Arc::clone(&agent.lists);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let keys = Arc::clone(&keys);
                 let added = Arc::clone(&added);
                 let signatures = Arc::clone(&signatures);
+                let asked = Arc::clone(&asked);
                 let lists = Arc::clone(&lists);
                 std::thread::spawn(move || {
-                    serve_agent(stream, behavior, &keys, &added, &signatures, &lists)
+                    serve_agent(stream, behavior, &keys, &added, &signatures, &asked, &lists)
                 });
             }
         });
@@ -297,10 +311,12 @@ fn serve_agent(
     keys: &[PrivateKey],
     added: &Mutex<Vec<Added>>,
     signatures: &Mutex<usize>,
+    asked: &Mutex<usize>,
     lists: &Mutex<usize>,
 ) {
     const FAILURE: &[u8] = &[5];
     const SUCCESS: &[u8] = &[6];
+    let mut bound = false;
     loop {
         let mut length = [0; 4];
         if stream.read_exact(&mut length).is_err() {
@@ -310,8 +326,13 @@ fn serve_agent(
         if stream.read_exact(&mut frame).is_err() {
             return;
         }
-        if behavior == Behavior::Silent {
+        if behavior == Behavior::Silent
+            || (behavior == Behavior::SilentAfterSign && *asked.lock().unwrap() > 0)
+        {
             continue;
+        }
+        if frame[0] == 13 {
+            *asked.lock().unwrap() += 1;
         }
         let (kind, mut body) = (frame[0], &frame[1..]);
         let reply = match kind {
@@ -327,7 +348,11 @@ fn serve_agent(
                 reply
             }
             // SSH_AGENTC_SIGN_REQUEST
-            13 if behavior == Behavior::RefuseSign => FAILURE.to_vec(),
+            13 if behavior == Behavior::SilentSign => continue,
+            13 if behavior == Behavior::HangUpOnSign => return,
+            13 if matches!(behavior, Behavior::RefuseSign | Behavior::SilentAfterSign) => {
+                FAILURE.to_vec()
+            }
             13 => {
                 let blob = take_string(&mut body);
                 let data = take_string(&mut body);
@@ -357,6 +382,7 @@ fn serve_agent(
                     )),
                     constrained: kind == 25,
                     constraints: body.to_vec(),
+                    bound,
                 });
                 if behavior == Behavior::SilentAdd {
                     continue;
@@ -366,7 +392,11 @@ fn serve_agent(
                     SUCCESS.to_vec()
                 }
             }
-            // session-bind@openssh.com and anything else
+            // SSH_AGENTC_EXTENSION
+            27 if take_string(&mut body) == b"session-bind@openssh.com" => {
+                bound = true;
+                SUCCESS.to_vec()
+            }
             _ => FAILURE.to_vec(),
         };
         let mut framed = Vec::new();
@@ -576,10 +606,11 @@ async fn values_control_whether_and_how_the_key_is_added() {
         if value.is_none() || value == Some("no") {
             assert_eq!(*agent.lists.lock().unwrap(), 0, "the agent is not queried");
         } else {
-            assert_eq!(
-                agent.added.lock().unwrap()[0].public_key,
-                *key.public_key().key_data()
-            );
+            let added = agent.added.lock().unwrap();
+            assert_eq!(added[0].public_key, *key.public_key().key_data());
+            // An unbound connection may loosen the constraints of a copy that
+            // is restricted to other destinations.
+            assert!(added[0].bound, "{value:?}");
         }
     }
 }
@@ -757,27 +788,7 @@ async fn encrypted_key_is_added_after_its_passphrase_is_entered() {
     assert_eq!(agent.constraints(), [(true, vec![1, 0, 0, 0x0e, 0x10])]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn key_file_is_used_when_the_agent_refuses_to_sign() {
-    let work = Workspace::new();
-    let key = new_key();
-    let (port, log) = start_server(&[&key]).await;
-    let agent = Agent::start(work.path(), Behavior::RefuseSign, &[&key]);
-    let path = work.write_key("id", &key);
-    work.config(&[("a", port)], "    AddKeysToAgent yes");
-
-    let output = work
-        .run(Some(&agent), &["-i", path.to_str().unwrap(), "a", "true"])
-        .await;
-    assert_success(&output);
-    assert_eq!(log.signed.lock().unwrap().len(), 1);
-    assert_eq!(agent.adds(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn certificate_identities_add_and_reuse_the_plain_key() {
-    let key = new_key();
-    let authority = new_key();
+fn user_certificate(key: &PrivateKey) -> Certificate {
     let mut builder = Builder::new_with_random_nonce(
         &mut rand::rng(),
         key.public_key().key_data().clone(),
@@ -788,7 +799,169 @@ async fn certificate_identities_add_and_reuse_the_plain_key() {
     builder.cert_type(CertType::User).unwrap();
     builder.key_id("test").unwrap();
     builder.valid_principal("tester").unwrap();
-    let certificate = builder.sign(&authority).unwrap();
+    builder.sign(&new_key()).unwrap()
+}
+
+/// The agent's refusal, for example a declined `confirm` question, also covers
+/// the readable key file. Only the next identity is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_agent_refuses_is_not_signed_with_from_its_file() {
+    for (with_certificate, with_other_key) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let case = format!("certificate: {with_certificate}, other key: {with_other_key}");
+        let work = Workspace::new();
+        let (key, other) = (new_key(), new_key());
+        let (port, log) = start_server(&[&key, &other]).await;
+        let agent = Agent::start(work.path(), Behavior::RefuseSign, &[&key]);
+        let path = work.write_key("id", &key);
+        let mut extra = format!(
+            "    AddKeysToAgent confirm\n    IdentityFile {}\n",
+            path.display()
+        );
+        if with_certificate {
+            let content = user_certificate(&key).to_openssh().unwrap();
+            let certificate = work.write_private("explicit-cert.pub", &content);
+            extra.push_str(&format!("    CertificateFile {}\n", certificate.display()));
+        }
+        if with_other_key {
+            let other = work.write_key("other", &other);
+            extra.push_str(&format!("    IdentityFile {}\n", other.display()));
+        }
+        work.config(&[("a", port)], &extra);
+
+        let output = work.run(Some(&agent), &["a", "true"]).await;
+        assert_eq!(
+            output.status.success(),
+            with_other_key,
+            "{case}: {output:?}"
+        );
+        assert_eq!(*log.certificates.lock().unwrap(), 0, "{case}");
+        let signed = log.signed.lock().unwrap();
+        if with_other_key {
+            assert_eq!(*signed, [other.public_key().key_data().clone()], "{case}");
+        } else {
+            assert!(signed.is_empty(), "{case}");
+        }
+        assert_eq!(*agent.asked.lock().unwrap(), 1, "asked once; {case}");
+        assert_eq!(agent.adds(), usize::from(with_other_key), "{case}");
+    }
+}
+
+/// The agent method comes before the default key files, also when the setting
+/// is off. A PEM file does not reveal its public half before it is loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_key_the_agent_refuses_is_not_signed_with_from_its_file() {
+    for pem in [false, true] {
+        let work = Workspace::new();
+        let key = new_key();
+        let (port, log) = start_server(&[&key]).await;
+        fs::create_dir(work.path().join(".ssh")).unwrap();
+        if pem {
+            let mut content = Vec::new();
+            russh::keys::encode_pkcs8_pem(&key, &mut content).unwrap();
+            work.write_private(".ssh/id_ed25519", &String::from_utf8(content).unwrap());
+        } else {
+            work.write_key(".ssh/id_ed25519", &key);
+        }
+        work.write_private(
+            "ssh_config",
+            &format!("Host a\n    HostName 127.0.0.1\n    Port {port}\n    User tester\n"),
+        );
+
+        // The control case shows that the file is usable.
+        assert_success(&work.run(None, &["a", "true"]).await);
+        assert_eq!(log.signed.lock().unwrap().len(), 1, "pem: {pem}");
+
+        let agent = Agent::start(work.path(), Behavior::RefuseSign, &[&key]);
+        let output = work.run(Some(&agent), &["a", "true"]).await;
+        assert!(!output.status.success(), "pem: {pem}: {output:?}");
+        assert_eq!(*agent.asked.lock().unwrap(), 1, "pem: {pem}");
+        assert_eq!(log.signed.lock().unwrap().len(), 1, "pem: {pem}");
+    }
+}
+
+/// An unanswered question is not an approval either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_agent_does_not_answer_for_is_not_signed_with_from_its_file() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::SilentSign, &[&key]);
+    let path = work.write_key("id", &key);
+    work.config(&[("a", port)], "    AddKeysToAgent yes");
+
+    let output = work
+        .run(Some(&agent), &["-i", path.to_str().unwrap(), "a", "true"])
+        .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(log.signed.lock().unwrap().is_empty());
+    assert_eq!(*agent.asked.lock().unwrap(), 1);
+}
+
+/// `ssh-agent` answers nobody while it shows a question for one connection.
+/// Another host of the same run must not take that for a missing agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_agent_does_not_release_the_key_file_of_a_key_it_holds() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::SilentAfterSign, &[&key]);
+    let path = work.write_key("id", &key);
+    work.config(
+        &[("a", port), ("b", port)],
+        &format!(
+            "    AddKeysToAgent confirm\n    IdentityFile {}",
+            path.display()
+        ),
+    );
+
+    let args = ["-H", "a,b", "--parallel", "1", "true"];
+    let output = work.run(Some(&agent), &args).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(log.signed.lock().unwrap().is_empty(), "{output:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_file_is_used_when_the_agent_connection_is_lost() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::HangUpOnSign, &[&key]);
+    let path = work.write_key("id", &key);
+    work.config(&[("a", port)], "    AddKeysToAgent yes");
+
+    let output = work
+        .run(Some(&agent), &["-i", path.to_str().unwrap(), "a", "true"])
+        .await;
+    assert_success(&output);
+    assert_eq!(*agent.asked.lock().unwrap(), 1);
+    assert_eq!(log.signed.lock().unwrap().len(), 1);
+    assert_eq!(agent.adds(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_agent_none_keeps_keys_out_of_the_agent() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, _log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+    let path = work.write_key("id", &key);
+    work.config(
+        &[("a", port)],
+        "    AddKeysToAgent yes\n    IdentityAgent none",
+    );
+
+    let args = ["-i", path.to_str().unwrap(), "a", "true"];
+    assert_success(&work.run(Some(&agent), &args).await);
+    assert_eq!(agent.adds(), 0);
+    assert_eq!(*agent.lists.lock().unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_identities_add_and_reuse_the_plain_key() {
+    let key = new_key();
+    let certificate = user_certificate(&key);
 
     for held in [false, true] {
         let work = Workspace::new();
@@ -851,11 +1024,13 @@ async fn jump_host_and_destination_follow_their_own_settings() {
                 public_key: jump_key.public_key().key_data().clone(),
                 constrained: true,
                 constraints: vec![1, 0, 0, 0x0e, 0x10],
+                bound: true,
             },
             Added {
                 public_key: target_key.public_key().key_data().clone(),
                 constrained: true,
                 constraints: vec![2],
+                bound: true,
             },
         ]
     );
