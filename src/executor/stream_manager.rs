@@ -26,6 +26,18 @@ use tokio::sync::mpsc;
 /// This prevents memory exhaustion when nodes produce large amounts of output
 const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
+/// How far a buffer may exceed its limit before old data is moved out. Moving
+/// 10MB for every chunk would be slower than the network.
+const TRIM_THRESHOLD: usize = MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 4;
+
+/// Chunks that one poll takes from a channel. A host that sends faster than
+/// they are stored must not keep the caller from its other work, such as Ctrl+C.
+const MAX_CHUNKS_PER_POLL: usize = 1000;
+
+/// Bytes after which one poll ends. A caller that takes the output after every
+/// poll must get all of it, so this is less than what a buffer keeps.
+const MAX_BYTES_PER_POLL: usize = MAX_BUFFER_SIZE / 2;
+
 /// A rolling buffer that maintains a fixed maximum size
 /// When the buffer exceeds MAX_BUFFER_SIZE, old data is discarded
 #[derive(Debug)]
@@ -44,41 +56,38 @@ impl RollingBuffer {
         }
     }
 
-    /// Append data to the buffer, dropping old data if necessary
-    fn append(&mut self, new_data: &[u8]) {
+    /// Append data to the buffer, dropping old data if necessary.
+    ///
+    /// Returns whether the limit was crossed, which happens again only after
+    /// the old data was moved out.
+    fn append(&mut self, new_data: &[u8]) -> bool {
+        let was_within_limit = self.data.len() <= MAX_BUFFER_SIZE;
         self.total_bytes_received += new_data.len();
         self.data.extend_from_slice(new_data);
 
-        // If buffer exceeds maximum size, keep only the most recent data
-        if self.data.len() > MAX_BUFFER_SIZE {
-            let overflow = self.data.len() - MAX_BUFFER_SIZE;
-            self.bytes_dropped += overflow;
-
-            // Remove old data from the beginning
-            self.data.drain(0..overflow);
-
-            // Log warning about dropped data
-            tracing::warn!(
-                "Buffer overflow: dropped {} bytes (total dropped: {})",
-                overflow,
-                self.bytes_dropped
-            );
+        let is_crossed = was_within_limit && self.data.len() > MAX_BUFFER_SIZE;
+        if self.data.len() > TRIM_THRESHOLD {
+            self.trim();
         }
+        is_crossed
+    }
+
+    /// Keep only the most recent data.
+    fn trim(&mut self) {
+        let overflow = self.data.len().saturating_sub(MAX_BUFFER_SIZE);
+        self.bytes_dropped += overflow;
+        self.data.drain(0..overflow);
     }
 
     /// Get the current buffer contents
     fn as_slice(&self) -> &[u8] {
-        &self.data
+        &self.data[self.data.len().saturating_sub(MAX_BUFFER_SIZE)..]
     }
 
     /// Take the buffer contents and clear it
     fn take(&mut self) -> Vec<u8> {
+        self.trim();
         std::mem::take(&mut self.data)
-    }
-
-    /// Check if data has been dropped
-    fn has_overflow(&self) -> bool {
-        self.bytes_dropped > 0
     }
 }
 
@@ -119,6 +128,8 @@ pub struct NodeStream {
     exit_code: Option<u32>,
     /// Whether this stream has been closed
     closed: bool,
+    /// Whether the last poll ended at its limit
+    has_more: bool,
 }
 
 impl NodeStream {
@@ -132,6 +143,7 @@ impl NodeStream {
             status: ExecutionStatus::Pending,
             exit_code: None,
             closed: false,
+            has_more: false,
         }
     }
 
@@ -140,21 +152,27 @@ impl NodeStream {
     /// Returns true if new data was received, false if no data was available
     pub fn poll(&mut self) -> bool {
         let mut received_data = false;
+        let mut bytes = 0;
+        self.has_more = false;
 
         // Update status to running if we receive any output
         if self.status == ExecutionStatus::Pending {
             self.status = ExecutionStatus::Running;
         }
 
-        // Non-blocking poll of the channel
-        loop {
+        // Non-blocking poll of the channel. What is left is taken next time.
+        for chunks in 0.. {
+            if chunks == MAX_CHUNKS_PER_POLL || bytes >= MAX_BYTES_PER_POLL {
+                self.has_more = true;
+                break;
+            }
             match self.receiver.try_recv() {
                 Ok(output) => {
                     received_data = true;
                     match output {
                         CommandOutput::StdOut(data) => {
-                            self.stdout_buffer.append(&data);
-                            if self.stdout_buffer.has_overflow() {
+                            bytes += data.len();
+                            if self.stdout_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stdout buffer overflow - old data discarded",
                                     self.node.host
@@ -162,8 +180,8 @@ impl NodeStream {
                             }
                         }
                         CommandOutput::StdErr(data) => {
-                            self.stderr_buffer.append(&data);
-                            if self.stderr_buffer.has_overflow() {
+                            bytes += data.len();
+                            if self.stderr_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stderr buffer overflow - old data discarded",
                                     self.node.host
@@ -295,6 +313,11 @@ impl MultiNodeStreamManager {
             }
         }
         any_received
+    }
+
+    /// Whether a stream had more output than the last poll took.
+    pub(crate) fn has_more(&self) -> bool {
+        self.streams.iter().any(|stream| stream.has_more)
     }
 
     /// Get all streams
@@ -459,5 +482,75 @@ mod tests {
         manager.poll_all();
         assert!(manager.all_complete());
         assert_eq!(manager.completed_count(), 2);
+    }
+
+    #[test]
+    fn a_full_buffer_keeps_the_most_recent_data() {
+        let mut buffer = RollingBuffer::new();
+        let mut warnings = 0;
+        for index in 0..=TRIM_THRESHOLD / 1024 {
+            warnings += usize::from(buffer.append(&[index as u8; 1024]));
+        }
+        assert_eq!(warnings, 1);
+        assert_eq!(buffer.data.len(), MAX_BUFFER_SIZE);
+        assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
+
+        assert!(buffer.append(b"end"), "the next cycle warns again");
+        assert_ne!(buffer.data.len(), MAX_BUFFER_SIZE, "moves data each time");
+        assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
+        assert!(buffer.as_slice().ends_with(b"end"));
+        let expected = buffer.as_slice().to_vec();
+        assert!(buffer.take() == expected);
+        assert_eq!(
+            buffer.bytes_dropped + MAX_BUFFER_SIZE,
+            buffer.total_bytes_received
+        );
+        assert!(buffer.as_slice().is_empty());
+    }
+
+    /// The channel of a fast host is never empty.
+    #[tokio::test]
+    async fn a_poll_ends_while_a_host_keeps_sending() {
+        let node = Node::new("localhost".to_string(), 22, "test".to_string());
+        let (sender, receiver) = mpsc::channel(2 * MAX_CHUNKS_PER_POLL);
+        let mut stream = NodeStream::new(node, receiver);
+        for _ in 0..MAX_CHUNKS_PER_POLL + 1 {
+            let chunk = CommandOutput::StdOut(Bytes::from_static(b"x"));
+            sender.try_send(chunk).unwrap();
+        }
+        drop(sender);
+
+        assert!(stream.poll());
+        assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL);
+        assert!(!stream.is_complete());
+        assert!(stream.poll());
+        assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL + 1);
+        assert!(stream.is_complete());
+    }
+
+    /// Streaming mode takes the output after each poll.
+    #[tokio::test]
+    async fn output_taken_after_every_poll_is_complete() {
+        let node = Node::new("localhost".to_string(), 22, "test".to_string());
+        let (sender, receiver) = mpsc::channel(MAX_CHUNKS_PER_POLL);
+        let mut manager = MultiNodeStreamManager::new();
+        manager.add_stream(node, receiver);
+        // More than a buffer keeps, waiting after a pause of the reader.
+        for index in 0..500 {
+            let chunk = Bytes::from(vec![index as u8; 32 * 1024]);
+            sender.try_send(CommandOutput::StdOut(chunk)).unwrap();
+        }
+        drop(sender);
+
+        let mut chunks = 0;
+        while !manager.all_complete() {
+            manager.poll_all();
+            assert_ne!(manager.has_more(), manager.all_complete());
+            for chunk in manager.streams_mut()[0].take_stdout().chunks(32 * 1024) {
+                assert!(chunk.iter().all(|byte| *byte == chunks as u8));
+                chunks += 1;
+            }
+        }
+        assert_eq!(chunks, 500);
     }
 }

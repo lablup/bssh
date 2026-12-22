@@ -53,7 +53,8 @@ pub struct SftpClient {
     negotiated: Negotiated,
 }
 
-/// One entry returned by [`SftpClient::read_dir`], excluding `.` and `..`.
+/// One entry returned by [`SftpClient::read_dir`], excluding `.` and `..`. The
+/// name is a single path component.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     pub name: String,
@@ -172,6 +173,9 @@ impl SftpClient {
     }
 
     /// List a remote directory, excluding `.` and `..`.
+    ///
+    /// Fails if the server sends a name that is not a single path component. A
+    /// caller that joins it to a local directory would leave that directory.
     pub async fn read_dir(&self, path: impl Into<String>) -> SftpResult<Vec<DirEntry>> {
         let handle = self.session.opendir(path).await?.handle;
         let mut entries = Vec::new();
@@ -195,6 +199,12 @@ impl SftpClient {
         let closed = self.session.close(handle).await;
         let entries = listing?;
         closed?;
+        if let Some(entry) = entries.iter().find(|entry| !is_component(&entry.name)) {
+            return Err(Error::UnexpectedBehavior(format!(
+                "the server sent {:?} as the name of a file in a directory",
+                entry.name
+            )));
+        }
         Ok(entries)
     }
 
@@ -202,6 +212,10 @@ impl SftpClient {
     pub async fn close(&self) -> SftpResult<()> {
         self.session.close_session()
     }
+}
+
+fn is_component(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\0'])
 }
 
 /// An open remote file handle with pipelined transfer helpers.

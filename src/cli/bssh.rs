@@ -108,7 +108,7 @@ pub struct Cli {
 
     #[arg(
         long = "batch",
-        help = "Batch mode: single Ctrl+C immediately terminates all jobs\nDisables two-stage Ctrl+C handling (status display on first press)\nUseful for non-interactive scripts and CI/CD pipelines\nNote: TUI mode has its own quit handling (q or Ctrl+C) and ignores this flag"
+        help = "Batch mode: single Ctrl+C immediately terminates all jobs\nDisables two-stage Ctrl+C handling (status display on first press)\nAlso applies to upload, download and ping\nUseful for non-interactive scripts and CI/CD pipelines\nNote: TUI mode has its own quit handling (q or Ctrl+C) and ignores this flag"
     )]
     pub batch: bool,
 
@@ -535,7 +535,7 @@ pub enum Commands {
     )]
     Download {
         #[arg(
-            help = "Remote file path or glob pattern (e.g., /var/log/*.log)\nSupports wildcards for batch downloads"
+            help = "Remote file path or glob pattern (e.g., /var/log/*.log)\nPatterns are resolved on the first host and skip directories"
         )]
         source: String,
 

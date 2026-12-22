@@ -80,79 +80,18 @@ The executor supports two modes for handling Ctrl+C (SIGINT) signals during para
 - **Signal termination (Ctrl+C)**: Always exits with code 130 (standard SIGINT exit code)
 - This ensures scripts can detect user interruption vs. command failure
 
-### Implementation Coverage
+### Implementation
 
-Signal handling is implemented in both execution modes:
-- `execute` method (normal/progress bar mode) - lines 172-280
-- `handle_stream_mode` method (stream mode) - lines 714-838
-- TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag
+`CtrlC` in `executor/ctrl_c.rs` listens for SIGINT and handles each press in one place, for `execute`, `upload_file`, `download_file`, `download_files`, `handle_stream_mode` and `handle_file_mode`:
 
-Implementation is in `executor/parallel.rs` using `tokio::select!` to handle signals alongside normal execution:
+- The first tokio listener replaces the default action of SIGINT for the rest of the process, and a listener does not see earlier signals. One listener is therefore created before the first host is contacted and kept until the operation is over.
+- Work that may take long runs in `CtrlC::wait_for(work, &jobs)`, which polls one future to its end and handles presses meanwhile. Streaming and file mode pass the pause between two looks at the output.
+- `Jobs` holds the abort handles of the tasks. They count finished hosts for the status line (a failed host counts as completed) and abort the rest.
+- The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers `mkdir -p`, `test -d`, the resolution of a pattern, the time between two files, and recursive directory downloads.
+- Streaming and file mode take a limited amount of output per look (`NodeStream::poll`), so a host that never stops printing cannot keep them from `wait_for`. The limit is below the size of the buffers, so streaming mode, which empties them after each look, loses nothing. If output is left, the next look follows without the usual pause.
+- TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag. Fail-fast execution without streaming installs no listener, so Ctrl+C ends the process directly.
 
-```rust
-loop {
- tokio::select! {
- _ = signal::ctrl_c => {
- if self.batch {
- // Batch mode: terminate immediately
- eprintln!("\nReceived Ctrl+C (batch mode). Terminating all jobs...");
- for handle in pending_handles.drain(..) {
- handle.abort;
- }
- // Exit with SIGINT exit code (130)
- std::process::exit(130);
- } else {
- // Two-stage mode: first shows status, second terminates
- if !first_ctrl_c {
- first_ctrl_c = true;
- ctrl_c_time = Some(std::time::Instant::now);
- eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
- // Show status
- let running_count = pending_handles.len;
- let completed_count = self.nodes.len - running_count;
- eprintln!("Status: {} running, {} completed", running_count, completed_count);
- } else {
- // Second Ctrl+C: check time window
- if let Some(first_time) = ctrl_c_time {
- if first_time.elapsed <= Duration::from_secs(1) {
- // Within time window: terminate
- eprintln!("Received second Ctrl+C. Terminating all jobs...");
- for handle in pending_handles.drain(..) {
- handle.abort;
- }
- // Exit with SIGINT exit code (130)
- std::process::exit(130);
- } else {
- // Time window expired: reset and show status again
- first_ctrl_c = true;
- ctrl_c_time = Some(std::time::Instant::now);
- eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
- // Show current status
- let running_count = pending_handles.len;
- let completed_count = self.nodes.len - running_count;
- eprintln!("Status: {} running, {} completed", running_count, completed_count);
- }
- }
- }
- }
- }
- // Wait for all tasks to complete
- results = join_all(pending_handles.iter_mut) => {
- return self.collect_results(results);
- }
- }
-
- // Small sleep to avoid busy waiting
- tokio::time::sleep(Duration::from_millis(50)).await;
-}
-```
-
-The batch flag is passed through the executor chain:
-- CLI `--batch` flag → `ExecuteCommandParams.batch` → `ParallelExecutor.batch`
-- Applied in both normal mode (`execute`) and stream mode (`handle_stream_mode`)
-- TUI mode maintains its own quit handling and ignores this flag
+The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `FileTransferParams.batch` and `ping_nodes_with_batch_mode`.
 
 ## Fail-Fast Mode
 

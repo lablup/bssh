@@ -39,13 +39,19 @@
 
 use anyhow::{Context, Result};
 use bssh::keygen;
+use bssh::security::prompt_secret;
 use bssh::utils::logging;
 use clap::{ArgAction, Parser};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Default RSA key size in bits when `-b` is not given
 const DEFAULT_RSA_BITS: u32 = 4096;
+
+/// How long a signal may take to end the process after an interrupted prompt.
+const INTERRUPT_CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Broadcast SSH Key Generator - Generate SSH key pairs in OpenSSH format
 #[derive(Parser, Debug)]
@@ -270,12 +276,23 @@ fn confirm_output(path: &std::path::Path, yes: bool) -> Result<Option<bool>> {
     Ok(response.trim().eq_ignore_ascii_case("y").then_some(true))
 }
 
+/// Ask for the PIN of the authenticator on the terminal.
+fn prompt_pin() -> Result<Zeroizing<String>> {
+    let pin = prompt_secret("Enter PIN for authenticator: ");
+    if matches!(&pin, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
+        // The thread of `install_interrupt_cleanup` is about to end the process
+        // with the signal. Returning an error first would hide that. The limit
+        // only matters if the thread does not get that far.
+        std::thread::sleep(INTERRUPT_CLEANUP_LIMIT);
+    }
+    pin.context("Cannot read the PIN from the terminal")
+}
+
 fn run_security_key(cli: &Cli) -> Result<()> {
     use bssh::ssh::security_key::{
         SecurityKeyError, SkAlgorithm, open_provider, resolve_provider_from_env,
     };
     use keygen::security_key::{self as sk, EnrollmentOptions};
-    use zeroize::Zeroizing;
 
     let options = EnrollmentOptions::parse(&cli.sk_options)?;
     if cli.download_resident {
@@ -286,7 +303,7 @@ fn run_security_key(cli: &Cli) -> Result<()> {
             "-K only accepts the device security-key option"
         );
         let provider = open_provider(&resolve_provider_from_env(cli.provider.as_deref()))?;
-        let pin = Zeroizing::new(rpassword::prompt_password("Enter PIN for authenticator: ")?);
+        let pin = prompt_pin()?;
         if !cli.quiet {
             println!("You may need to touch your authenticator to authorize key download.");
         }
@@ -356,7 +373,7 @@ fn run_security_key(cli: &Cli) -> Result<()> {
                 Some(SecurityKeyError::PinRequired)
             ) =>
         {
-            let pin = Zeroizing::new(rpassword::prompt_password("Enter PIN for authenticator: ")?);
+            let pin = prompt_pin()?;
             sk::generate(
                 provider.as_ref(),
                 &request,

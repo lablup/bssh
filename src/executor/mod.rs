@@ -15,6 +15,7 @@
 //! Parallel execution framework for SSH operations.
 
 mod connection_manager;
+mod ctrl_c;
 mod execution_strategy;
 mod output_mode;
 mod output_sync;
@@ -27,6 +28,7 @@ pub mod rank_detector;
 
 // Re-export public types
 pub use connection_manager::download_dir_from_node;
+pub(crate) use ctrl_c::{CtrlC, Jobs};
 pub use exit_strategy::ExitCodeStrategy;
 pub use output_mode::{OutputMode, is_tty, should_use_colors};
 pub use parallel::ParallelExecutor;

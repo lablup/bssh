@@ -17,12 +17,12 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::executor::ParallelExecutor;
+use crate::executor::{CtrlC, ParallelExecutor};
 use crate::node::Node;
 use crate::security::Password;
-use crate::ssh::SshConfig;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::SshConnectionConfigResolver;
+use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
 use crate::utils::fs::{format_bytes, resolve_source_files};
 
@@ -47,6 +47,54 @@ pub struct FileTransferParams<'a> {
     /// `--connect-timeout` override in seconds. `None` uses each host's
     /// ssh_config `ConnectTimeout`, else 30 seconds.
     pub connect_timeout: Option<u64>,
+    /// `--batch`: the first Ctrl+C ends the transfer instead of reporting on it.
+    pub batch: bool,
+}
+
+impl FileTransferParams<'_> {
+    /// An executor for `nodes` with the connection settings of this transfer.
+    pub(crate) fn executor(&self, nodes: Vec<Node>) -> ParallelExecutor {
+        ParallelExecutor::new_with_all_options(
+            nodes,
+            self.max_parallel,
+            self.key_path.map(|path| path.to_string_lossy().to_string()),
+            self.strict_mode,
+            self.use_agent,
+            self.use_password,
+        )
+        .with_jump_hosts(self.jump_hosts.clone())
+        .with_ssh_password(self.ssh_password.clone())
+        .with_ssh_connection_config_resolver(self.ssh_connection_config_resolver.clone())
+        .with_connect_timeout(self.connect_timeout)
+        .with_ssh_config(self.ssh_config.cloned())
+        .with_batch_mode(self.batch)
+        // Its commands are read by bssh, and a terminal changes what they print.
+        .with_tty_mode(CliTtyMode::Disable)
+    }
+}
+
+/// A command that creates the directory `path` and its parents.
+///
+/// `path` holds names of local directories, which may come from anywhere.
+/// Quotes, backslashes and exclamation marks stand outside of the quotes,
+/// because fish and csh treat them specially inside. A line break cannot be
+/// written in a way that every shell takes for text, see [`has_line_break`].
+fn create_directory_command(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len());
+    for character in path.chars() {
+        if matches!(character, '\'' | '\\' | '!') {
+            quoted.push_str("'\\");
+            quoted.push(character);
+            quoted.push('\'');
+        } else {
+            quoted.push(character);
+        }
+    }
+    format!("mkdir -p -- '{quoted}'")
+}
+
+fn has_line_break(path: &Path) -> bool {
+    path.to_string_lossy().contains('\n')
 }
 
 pub async fn upload_file(
@@ -92,35 +140,34 @@ pub async fn upload_file(
         validated_destination.green()
     );
 
-    let key_path_str = params.key_path.map(|p| p.to_string_lossy().to_string());
-    let mut executor = ParallelExecutor::new_with_all_options(
-        params.nodes.clone(),
-        params.max_parallel,
-        key_path_str.clone(),
-        params.strict_mode,
-        params.use_agent,
-        params.use_password,
-    )
-    .with_jump_hosts(params.jump_hosts.clone())
-    .with_ssh_password(params.ssh_password.clone())
-    .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver.clone())
-    .with_connect_timeout(params.connect_timeout);
-    if let Some(ssh_config) = params.ssh_config {
-        executor = executor.with_ssh_config(Some(ssh_config.clone()));
-    }
+    let executor = params.executor(params.nodes.clone());
 
     let mut total_success = 0;
     let mut total_failed = 0;
 
     // For recursive uploads, determine the base directory to preserve structure
-    let base_dir = if params.recursive && source.is_dir() {
-        Some(source)
+    // The files carry the validated path, which is absolute without symlinks
+    let base_dir = if params.recursive && validated_source.is_dir() {
+        Some(validated_source.as_path())
     } else if params.recursive && !files.is_empty() {
         // For glob patterns with recursive, find common parent
         files.first().and_then(|f| f.parent())
     } else {
         None
     };
+
+    // Before the first upload, so that nothing is left half done.
+    if let Some(base) = base_dir
+        && let Some(directory) = files
+            .iter()
+            .filter_map(|file| file.strip_prefix(base).unwrap_or(file).parent())
+            .find(|directory| has_line_break(directory))
+    {
+        anyhow::bail!("Cannot upload {directory:?}: its name contains a line break");
+    }
+
+    // Covers all files, so that a press between two of them is not lost.
+    let mut ctrl_c = CtrlC::listen(params.batch)?;
 
     // Upload each file
     for file in &files {
@@ -142,8 +189,10 @@ pub async fn upload_file(
                             format!("{}/{}", validated_destination, parent.display())
                         };
                         // Create remote directory using SSH command
-                        let mkdir_cmd = format!("mkdir -p '{remote_dir}'");
-                        let _ = executor.execute(&mkdir_cmd).await;
+                        let mkdir_cmd = create_directory_command(&remote_dir);
+                        let _ = executor
+                            .execute_until_interrupted(&mkdir_cmd, &mut ctrl_c)
+                            .await;
                     }
 
                     if validated_destination.ends_with('/') {
@@ -188,7 +237,9 @@ pub async fn upload_file(
             "→".dimmed(),
             remote_path.green()
         );
-        let results = executor.upload_file(file, &remote_path).await?;
+        let results = executor
+            .upload_file_until_interrupted(file, &remote_path, &mut ctrl_c)
+            .await?;
 
         // Print results for this file
         for result in &results {
@@ -212,4 +263,49 @@ pub async fn upload_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory may come from an archive, and its name must not be run.
+    #[test]
+    fn directories_are_created_under_any_name_in_every_shell() {
+        for shell in ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"] {
+            let Some(shell) = ["/bin", "/usr/bin"]
+                .map(|directory| format!("{directory}/{shell}"))
+                .into_iter()
+                .find(|shell| Path::new(shell).exists())
+            else {
+                continue;
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            for name in [
+                "it's; touch run; '",
+                "\\'; touch run; '\\",
+                "$(touch run)`touch run`!!\"",
+                "-m",
+                "end\\",
+                "a b/c",
+            ] {
+                let output = std::process::Command::new(&shell)
+                    .args(["-c", &create_directory_command(name)])
+                    .current_dir(root)
+                    .env("HOME", root)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{shell} {name}: {output:?}");
+                assert!(root.join(name).is_dir(), "{shell} {name}");
+            }
+            assert!(!root.join("run").exists(), "{shell}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_are_noticed() {
+        assert!(has_line_break(Path::new("a\nid")));
+        assert!(!has_line_break(Path::new("a b\t")));
+    }
 }

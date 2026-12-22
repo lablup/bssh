@@ -20,29 +20,26 @@
 
 #![cfg(unix)]
 
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nix::sys::signal::Signal;
 use russh::keys::signature::Signer as _;
 use russh::keys::ssh_encoding::Encode as _;
-use russh::keys::ssh_key::{LineEnding, Signature};
+use russh::keys::ssh_key::Signature;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
-use tempfile::TempDir;
 
-/// Upper bound for one client run; every expected path is far shorter.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+#[path = "common/terminal.rs"]
+mod terminal;
+
+use terminal::{CLIENT_TIMEOUT, RUN_CLIENT, Reply, Workspace, echoes};
 
 // ---------------------------------------------------------------- SSH server
 
@@ -317,242 +314,6 @@ fn start_agent(directory: &Path, key: &PrivateKey, signs: bool) -> (PathBuf, Arc
 fn new_key() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
-
-struct Workspace {
-    _directory: TempDir,
-    root: PathBuf,
-    agent: Option<PathBuf>,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        // Unix socket paths are short, so avoid the long per-user default.
-        let directory = tempfile::Builder::new()
-            .prefix("bssh-kbd")
-            .tempdir_in("/tmp")
-            .unwrap();
-        Self {
-            root: directory.path().canonicalize().unwrap(),
-            _directory: directory,
-            agent: None,
-        }
-    }
-
-    fn write_private(&self, name: &str, content: &str) -> PathBuf {
-        let path = self.root.join(name);
-        fs::write(&path, content).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        path
-    }
-
-    fn write_key(&self, name: &str, key: &PrivateKey) -> PathBuf {
-        self.write_private(name, &key.to_openssh(LineEnding::LF).unwrap())
-    }
-
-    /// A configuration whose `extra` lines apply to every host.
-    fn config(&self, hosts: &[(&str, u16)], extra: &str) {
-        let mut content = String::new();
-        for (host, port) in hosts {
-            content.push_str(&format!(
-                "Host {host}\n    HostName 127.0.0.1\n    Port {port}\n"
-            ));
-        }
-        content.push_str(&format!("Host *\n    User tester\n{extra}\n"));
-        self.write_private("ssh_config", &content);
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bssh"));
-        command
-            .env_clear()
-            .env("HOME", &self.root)
-            .env("PATH", "/usr/bin:/bin")
-            .env("TERM", "xterm")
-            .current_dir(&self.root)
-            .arg("-F")
-            .arg(self.root.join("ssh_config"))
-            .arg("--strict-host-key-checking=no")
-            .args(args);
-        if let Some(agent) = &self.agent {
-            command.env("SSH_AUTH_SOCK", agent);
-        }
-        command
-    }
-
-    /// Run a client without a controlling terminal.
-    async fn run(&self, args: &[&str]) -> (bool, String) {
-        let mut command = self.command(args);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // SAFETY: setsid is async-signal-safe and touches no parent state.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()?;
-                Ok(())
-            });
-        }
-        let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true);
-        let output = tokio::time::timeout(CLIENT_TIMEOUT, command.output())
-            .await
-            .expect("bssh did not finish")
-            .unwrap();
-        (output.status.success(), format!("{output:?}"))
-    }
-
-    /// Run a client on a fresh pseudo-terminal. Each reply is typed after its
-    /// question appeared, in order. Returns the success flag and the output.
-    async fn run_on_tty(
-        &self,
-        args: &[&str],
-        replies: &[(&'static str, &'static str)],
-    ) -> (bool, String) {
-        let replies = replies
-            .iter()
-            .map(|(question, reply)| (*question, Reply::Type(reply)))
-            .collect();
-        self.run_command_on_tty(self.command(args), replies).await
-    }
-
-    /// Run a client from a shell, which reports how the client ended and in
-    /// which mode it left the terminal. `${client[@]}` in `script` stands for
-    /// the client, which prints its process ID first.
-    async fn run_in_shell(
-        &self,
-        script: &str,
-        args: &[&str],
-        replies: Vec<(&'static str, Reply)>,
-    ) -> String {
-        let client = self.command(args);
-        let mut shell = Command::new("/bin/bash");
-        shell
-            .env_clear()
-            .envs(
-                client
-                    .get_envs()
-                    .filter_map(|(key, value)| Some((key, value?))),
-            )
-            .current_dir(&self.root)
-            // Only an interactive bash notices stopped jobs.
-            .args(["--noprofile", "--norc", "-i", "-c"])
-            .arg(format!(
-                r#"trap : INT
-client=(/bin/bash -c 'echo "pid=$$."; exec "$@"' client "$@")
-{script}
-echo "status=$?"; stty -a"#
-            ))
-            .arg("shell")
-            .arg(client.get_program())
-            .args(client.get_args());
-        self.run_command_on_tty(shell, replies).await.1
-    }
-
-    async fn run_command_on_tty(
-        &self,
-        mut command: Command,
-        replies: Vec<(&'static str, Reply)>,
-    ) -> (bool, String) {
-        let size = nix::pty::Winsize {
-            ws_row: 24,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pty = nix::pty::openpty(&size, None).unwrap();
-        command
-            .stdin(pty.slave.try_clone().unwrap())
-            .stdout(pty.slave.try_clone().unwrap())
-            .stderr(pty.slave);
-        // SAFETY: these calls are async-signal-safe; stdin is the terminal.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()?;
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // A test runner started in the background may ignore these.
-                for signal in [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTSTP] {
-                    nix::sys::signal::signal(signal, nix::sys::signal::SigHandler::SigDfl)?;
-                }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().unwrap();
-        // The parent must not keep the slave open, or reads never end.
-        drop(command);
-
-        let transcript = Arc::new(Mutex::new(String::new()));
-        let output = Arc::clone(&transcript);
-        std::thread::spawn(move || {
-            let mut replies = replies.into_iter().peekable();
-            let mut terminal = fs::File::from(pty.master);
-            let mut buffer = [0; 1024];
-            let mut seen = 0;
-            while let Ok(count @ 1..) = terminal.read(&mut buffer) {
-                let mut output = output.lock().unwrap();
-                output.push_str(&String::from_utf8_lossy(&buffer[..count]));
-                while let Some((question, _)) = replies.peek()
-                    && let Some(position) = output[seen..].find(question)
-                {
-                    seen += position + question.len();
-                    let (_, reply) = replies.next().unwrap();
-                    // Answer as a user would, a moment after the question appears.
-                    std::thread::sleep(Duration::from_millis(300));
-                    match reply {
-                        Reply::Type(text) => terminal.write_all(text.as_bytes()).unwrap(),
-                        Reply::Signal(signal) => {
-                            let (_, pid) = output.rsplit_once("pid=").unwrap();
-                            let pid = pid.split('.').next().unwrap().parse().unwrap();
-                            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal)
-                                .unwrap();
-                        }
-                    }
-                }
-            }
-        });
-
-        let deadline = Instant::now() + CLIENT_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("bssh hung: {}", transcript.lock().unwrap());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let output = transcript.lock().unwrap().clone();
-        (status.success(), output)
-    }
-}
-
-/// What happens after a question appeared.
-enum Reply {
-    Type(&'static str),
-    /// Sent to the client that printed its process ID last.
-    Signal(Signal),
-}
-
-/// Whether the last `stty -a` in `output` shows a terminal in its usual mode.
-fn echoes(output: &str) -> bool {
-    let (_, modes) = output.rsplit_once("status=").unwrap();
-    let modes = modes
-        .split([' ', ';', '\r', '\n', '\t'])
-        .collect::<Vec<_>>();
-    ["echo", "icanon", "isig", "-echonl"]
-        .iter()
-        .all(|mode| modes.contains(mode))
-}
-
-/// Runs the client for [`Workspace::run_in_shell`]. An interactive bash repairs
-/// the terminal itself after a job that a signal ended, which would hide what
-/// the client left behind, so a subshell turns that into a normal exit.
-const RUN_CLIENT: &str = r#"(trap : INT; "${client[@]}"; exit $?)"#;
 
 const PROMPT: &str = "(tester@127.0.0.1) Code: ";
 

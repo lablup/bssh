@@ -267,12 +267,11 @@ fn gen_config(output: Option<PathBuf>) -> Result<()> {
 
 /// Hash a password for configuration
 async fn hash_password() -> Result<()> {
+    use bssh::security::prompt_secret;
     use bssh::server::auth::hash_password as generate_hash;
-    use rpassword::read_password;
 
-    print!("Enter password: ");
-    io::stdout().flush()?;
-    let password = read_password()?;
+    let ask = |prompt| prompt_secret(prompt).context("Cannot read the password from the terminal");
+    let password = ask("Enter password: ")?;
 
     if password.is_empty() {
         anyhow::bail!("Password cannot be empty");
@@ -285,9 +284,7 @@ async fn hash_password() -> Result<()> {
         println!("   Consider using a longer password for better security.\n");
     }
 
-    print!("Confirm password: ");
-    io::stdout().flush()?;
-    let confirm = read_password()?;
+    let confirm = ask("Confirm password: ")?;
 
     if password != confirm {
         anyhow::bail!("Passwords do not match");

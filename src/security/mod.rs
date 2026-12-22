@@ -35,7 +35,7 @@ pub use crate::shared::validation::{
 };
 
 // Re-export SSH password handling (collected once up-front by the dispatcher)
-pub use password::{Password, get_password, get_password_from_env, prompt_password};
+pub use password::{Password, get_password, get_password_from_env, prompt_password, prompt_secret};
 
 // Re-export sudo password handling
 pub use sudo::{
