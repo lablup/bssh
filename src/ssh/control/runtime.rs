@@ -666,8 +666,8 @@ mod unix {
     }
 
     async fn confirm_attach(lock: Arc<Mutex<()>>) -> Result<bool> {
-        let _guard = lock.lock().await;
-        tokio::task::spawn_blocking(|| {
+        let guard = lock.lock_owned().await;
+        crate::utils::tty::blocking_with_guard(guard, || {
             crate::utils::tty::confirm_on_tty(
                 "Allow shared SSH session? [y/N] ",
                 CONTROL_CONFIRM_TIMEOUT,

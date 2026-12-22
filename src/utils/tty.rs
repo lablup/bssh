@@ -24,6 +24,26 @@ use anyhow::{Context, Result};
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_ANSWER_BYTES: usize = 1024;
 
+/// Run `operation` on a blocking thread and hold `guard` until it returns.
+///
+/// Dropping the returned future does not stop the thread. If the caller held the
+/// guard instead, the next prompt could start while this one still reads the
+/// terminal, and each could receive the answer meant for the other.
+pub(crate) async fn blocking_with_guard<G, T>(
+    guard: G,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation()
+    })
+    .await
+}
+
 /// Print `prompt` on `/dev/tty` and wait up to `timeout` for a line.
 ///
 /// Only `y` or `yes` returns `true`; any other answer, end of file, and a
@@ -98,6 +118,26 @@ mod tests {
         for answer in ["", "\n", "n\n", "no\n", "yep\n", "y y\n", "yes\nno\n"] {
             assert!(!is_affirmative(answer.as_bytes()), "{answer:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_prompt_keeps_its_turn_until_it_ends() {
+        let turn = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let guard = std::sync::Arc::clone(&turn).lock_owned().await;
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let prompt = tokio::spawn(blocking_with_guard(guard, move || {
+            started.send(()).unwrap();
+            let _ = may_finish.recv();
+        }));
+        has_started.await.unwrap();
+        prompt.abort();
+        assert!(prompt.await.unwrap_err().is_cancelled());
+        assert!(turn.try_lock().is_err());
+
+        finish.send(()).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), turn.lock()).await;
+        assert!(next.is_ok());
     }
 
     #[test]

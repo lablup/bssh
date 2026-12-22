@@ -28,13 +28,16 @@ use std::time::Instant;
 use russh::client::{Handle, Handler};
 use russh::keys::PrivateKey;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::agent::{AgentIdentity, AgentSessionBinding, Constraint};
+use russh::keys::agent::{AgentIdentity, AgentSessionBinding};
+use russh::keys::ssh_encoding::Encode as _;
 use russh::keys::ssh_key::public::KeyData;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixStream;
+use zeroize::Zeroizing;
 
 use super::authentication::{
-    AUTH_PROMPT_TIMEOUT, bind_agent_session, bounded_agent_setup_operation, connect_bound_agent,
-    lock_auth_prompt,
+    AUTH_PROMPT_TIMEOUT, AgentHistory, bind_agent_session, bounded_agent_setup_operation,
+    connect_agent, connect_bound_agent, lock_auth_prompt,
 };
 use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
@@ -52,8 +55,33 @@ fn claim_attempt(key: &KeyData) -> bool {
         .insert(key.clone())
 }
 
-/// Configured keys the agent has listed to this process.
+/// Keys the agent has listed to this process. All listed keys count, not only
+/// the one looked up: a question about one key also blocks the lookup of the
+/// next one.
 static HELD: LazyLock<Mutex<HashSet<KeyData>>> = LazyLock::new(Mutex::default);
+
+/// Remember the plain keys of one agent listing.
+pub(super) fn remember_listed(identities: &[AgentIdentity]) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.extend(identities.iter().filter_map(|identity| match identity {
+        AgentIdentity::PublicKey { key, .. } => Some(key.key_data().clone()),
+        AgentIdentity::Certificate { .. } => None,
+    }));
+}
+
+/// Forget a key that the latest listing did not contain, for example because its
+/// lifetime ended, so that a silent agent does not withhold its file.
+fn forget_listed(key: &KeyData) {
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(key);
+}
+
+fn was_listed(key: &KeyData) -> bool {
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
+}
 
 /// A pending request to add one private key to the agent.
 #[derive(Debug)]
@@ -71,7 +99,7 @@ impl AddToAgent {
     /// Add `key` as `AddKeysToAgent` asks. Never fails and is bounded: five
     /// seconds each for connecting, binding and adding, plus the `ask` prompt.
     pub(super) async fn run(self, key: &PrivateKey) {
-        let path = self.path.display();
+        let path = escape_path(&self.path);
         if !self.setting.is_enabled() {
             return;
         }
@@ -84,13 +112,7 @@ impl AddToAgent {
             return;
         }
         // Connecting first avoids a question whose answer cannot matter.
-        let mut agent = match bounded_agent_setup_operation("connect", async {
-            AgentClient::connect_env()
-                .await
-                .map_err(|_| super::Error::AgentConnectionFailed)
-        })
-        .await
-        {
+        let mut agent = match connect_agent().await {
             Ok(agent) => agent,
             Err(error) => {
                 tracing::debug!("Not adding key '{path}' to the agent: {error}");
@@ -114,10 +136,9 @@ impl AddToAgent {
                 }
             }
         }
-        let constraints = constraints(self.setting);
+        let mut stream = agent.into_inner();
         let added = bounded_agent_setup_operation("add identity", async {
-            agent
-                .add_identity(key, &constraints)
+            add_identity(&mut stream, key, self.setting)
                 .await
                 .map_err(super::Error::KeyInvalid)
         })
@@ -132,22 +153,71 @@ impl AddToAgent {
         let prompt = format!("Add key {} to agent? [y/N] ", escape_path(&self.path));
         // The server is waiting for the signature, so queueing behind another
         // host's prompt is bounded as well.
-        let _prompt_guard = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, lock_auth_prompt())
+        let prompt_guard = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, lock_auth_prompt())
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))?;
-        tokio::task::spawn_blocking(move || {
+        crate::utils::tty::blocking_with_guard(prompt_guard, move || {
             crate::utils::tty::confirm_on_tty(&prompt, AUTH_PROMPT_TIMEOUT)
         })
         .await?
     }
 }
 
-fn constraints(setting: AddKeysToAgent) -> Vec<Constraint> {
-    let lifetime = setting.lifetime().map(|seconds| Constraint::KeyLifetime {
-        seconds: seconds.get(),
+/// Send `key` with the constraints of `setting` and wait for the agent's reply.
+///
+/// `AgentClient::add_identity` leaves a copy of the private key in a buffer
+/// that is freed without being wiped, so the request is encoded here instead.
+async fn add_identity<S>(
+    stream: &mut S,
+    key: &PrivateKey,
+    setting: AddKeysToAgent,
+) -> Result<(), russh::keys::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // draft-miller-ssh-agent, sections 3.2 and 5.
+    const SUCCESS: u8 = 6;
+    const ADD_IDENTITY: u8 = 17;
+    const ADD_ID_CONSTRAINED: u8 = 25;
+    const CONSTRAIN_LIFETIME: u8 = 1;
+    const CONSTRAIN_CONFIRM: u8 = 2;
+    /// Length, message type, empty comment, lifetime, and confirmation.
+    const OVERHEAD: usize = 4 + 1 + 4 + 5 + 1;
+
+    let confirm = setting.mode() == AddKeysMode::Confirm;
+    // Allocated in full, because growing would leave unwiped copies behind.
+    let capacity = key.key_data().encoded_len()? + OVERHEAD;
+    let mut frame = Zeroizing::new(Vec::with_capacity(capacity));
+    frame.extend_from_slice(&[0; 4]);
+    frame.push(if confirm || setting.lifetime().is_some() {
+        ADD_ID_CONSTRAINED
+    } else {
+        ADD_IDENTITY
     });
-    let confirm = (setting.mode() == AddKeysMode::Confirm).then_some(Constraint::Confirm);
-    lifetime.into_iter().chain(confirm).collect()
+    key.key_data().encode(&mut *frame)?;
+    "".encode(&mut *frame)?;
+    if let Some(seconds) = setting.lifetime() {
+        frame.push(CONSTRAIN_LIFETIME);
+        frame.extend_from_slice(&seconds.get().to_be_bytes());
+    }
+    if confirm {
+        frame.push(CONSTRAIN_CONFIRM);
+    }
+    debug_assert!(frame.len() <= capacity);
+    let length =
+        u32::try_from(frame.len() - 4).map_err(|_| russh::keys::Error::InvalidParameters)?;
+    frame[..4].copy_from_slice(&length.to_be_bytes());
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+
+    // Both replies are a single byte. The connection is not used again.
+    let mut reply = [0; 5];
+    stream.read_exact(&mut reply).await?;
+    match reply {
+        [0, 0, 0, 1, SUCCESS] => Ok(()),
+        [0, 0, 0, 1, _] => Err(russh::keys::Error::AgentFailure),
+        _ => Err(russh::keys::Error::AgentProtocolError),
+    }
 }
 
 /// Result of looking for a configured identity in the agent.
@@ -167,39 +237,42 @@ pub(super) enum AgentCopy {
 /// question raised by one parallel connection the others get no list. Taking
 /// that for a missing agent would sign with the file and skip the question.
 /// A key the agent has listed before is therefore looked up for as long as a
-/// prompt may take, and is reported as `Busy` after that.
+/// prompt may take, and is reported as `Busy` after that. That wait happens once
+/// per connection: `history` remembers an agent that did not answer, so several
+/// identities do not add up to the server's login grace time.
 pub(super) async fn find_agent_copy<H: Handler>(
     handle: &Handle<H>,
     public_key: &KeyData,
+    history: &mut AgentHistory,
 ) -> AgentCopy {
+    if history.unresponsive && !was_listed(public_key) {
+        return AgentCopy::Unavailable;
+    }
     let started = Instant::now();
     loop {
         let error = match list_identities(handle).await {
             Ok((agent, identities)) => {
+                history.unresponsive = false;
                 let identity = identities.into_iter().find(|identity| {
                     matches!(identity, AgentIdentity::PublicKey { key, .. } if key.key_data() == public_key)
                 });
-                let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
                 return if let Some(identity) = identity {
-                    held.insert(public_key.clone());
                     AgentCopy::Held(agent, Box::new(identity))
                 } else {
-                    held.remove(public_key);
+                    forget_listed(public_key);
                     AgentCopy::NotHeld
                 };
             }
             Err(error) => error,
         };
-        let busy = matches!(error, super::Error::AgentOperationTimeout { .. })
-            && HELD
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(public_key);
-        if !busy {
+        let timed_out = matches!(error, super::Error::AgentOperationTimeout { .. });
+        if !timed_out || !was_listed(public_key) {
             tracing::debug!("Agent not usable for a configured identity: {error}");
+            history.unresponsive |= timed_out;
             return AgentCopy::Unavailable;
         }
-        if started.elapsed() >= AUTH_PROMPT_TIMEOUT {
+        if history.unresponsive || started.elapsed() >= AUTH_PROMPT_TIMEOUT {
+            history.unresponsive = true;
             tracing::debug!("The agent holds a configured identity but does not answer: {error}");
             return AgentCopy::Busy;
         }
@@ -217,6 +290,7 @@ async fn list_identities<H: Handler>(
             .map_err(|_| super::Error::AgentRequestIdentitiesFailed)
     })
     .await?;
+    remember_listed(&identities);
     Ok((agent, identities))
 }
 
@@ -248,6 +322,88 @@ mod tests {
                 .count()
         });
         assert_eq!(claims, 1);
+    }
+
+    #[test]
+    fn every_listed_key_is_remembered_until_a_listing_lacks_it() {
+        let keys = [(); 2].map(|()| PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519));
+        let keys = keys.map(|key| key.unwrap().public_key().clone());
+        let listing = keys.clone().map(|key| AgentIdentity::PublicKey {
+            key,
+            comment: String::new(),
+        });
+        remember_listed(&listing);
+        assert!(keys.iter().all(|key| was_listed(key.key_data())));
+        forget_listed(keys[0].key_data());
+        assert!(!was_listed(keys[0].key_data()));
+        assert!(was_listed(keys[1].key_data()));
+    }
+
+    /// The request must stay byte-identical to russh's for every key type.
+    #[tokio::test]
+    async fn add_requests_match_the_russh_encoding() {
+        use russh::keys::agent::Constraint;
+
+        async fn read_request(agent: &mut tokio::io::DuplexStream, reply: &[u8]) -> Vec<u8> {
+            let length = agent.read_u32().await.unwrap();
+            let mut request = vec![0; length as usize];
+            agent.read_exact(&mut request).await.unwrap();
+            agent.write_all(reply).await.unwrap();
+            request
+        }
+
+        const ACCEPTED: &[u8] = &[0, 0, 0, 1, 6];
+        let lifetime = || Constraint::KeyLifetime { seconds: 3600 };
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::Rsa { hash: None },
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256,
+            },
+        ] {
+            let key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+            for (value, constraints) in [
+                (&["yes"][..], &[][..]),
+                (&["1h"], &[lifetime()]),
+                (&["confirm"], &[Constraint::Confirm]),
+                (&["confirm", "1h"], &[lifetime(), Constraint::Confirm]),
+            ] {
+                let arguments = value.iter().map(ToString::to_string).collect::<Vec<_>>();
+                let setting = AddKeysToAgent::parse(&arguments).unwrap();
+
+                let (mut client, mut agent) = tokio::io::duplex(64);
+                let (sent, request) = tokio::join!(
+                    add_identity(&mut client, &key, setting),
+                    read_request(&mut agent, ACCEPTED)
+                );
+                sent.unwrap();
+
+                let (client, mut agent) = tokio::io::duplex(64);
+                let mut client = AgentClient::connect(client);
+                let (sent, expected) = tokio::join!(
+                    client.add_identity(&key, constraints),
+                    read_request(&mut agent, ACCEPTED)
+                );
+                sent.unwrap();
+                assert!(request == expected, "{value:?}");
+            }
+        }
+
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        for reply in [
+            &[0, 0, 0, 1, 5][..],
+            &[0, 0, 0, 0, 6],
+            &[0, 0, 1, 0, 6],
+            &[0xff; 5],
+        ] {
+            let (mut client, mut agent) = tokio::io::duplex(1024);
+            let setting = AddKeysToAgent::parse(&["yes".to_string()]).unwrap();
+            let (sent, _) = tokio::join!(
+                add_identity(&mut client, &key, setting),
+                read_request(&mut agent, reply)
+            );
+            assert!(sent.is_err(), "{reply:?}");
+        }
     }
 
     /// Only a lost connection may be followed by a signature from the file.

@@ -219,6 +219,8 @@ enum Behavior {
     RefuseSign,
     /// Lists its keys but never answers a signature request.
     SilentSign,
+    /// Lists its keys but announces an oversized reply to a signature request.
+    OversizedSign,
     /// Lists its keys but closes the connection instead of signing.
     HangUpOnSign,
     /// Refuses the first signature and answers nothing from then on, like an
@@ -246,6 +248,7 @@ struct Agent {
     /// Signature requests, answered or not.
     asked: Arc<Mutex<usize>>,
     lists: Arc<Mutex<usize>>,
+    connections: Arc<Mutex<usize>>,
 }
 
 fn take_string<'a>(input: &mut &'a [u8]) -> &'a [u8] {
@@ -270,14 +273,17 @@ impl Agent {
             signatures: Arc::default(),
             asked: Arc::default(),
             lists: Arc::default(),
+            connections: Arc::default(),
         };
         let keys = Arc::new(keys.iter().map(|key| (*key).clone()).collect::<Vec<_>>());
         let added = Arc::clone(&agent.added);
         let signatures = Arc::clone(&agent.signatures);
         let asked = Arc::clone(&agent.asked);
         let lists = Arc::clone(&agent.lists);
+        let connections = Arc::clone(&agent.connections);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                *connections.lock().unwrap() += 1;
                 let keys = Arc::clone(&keys);
                 let added = Arc::clone(&added);
                 let signatures = Arc::clone(&signatures);
@@ -350,6 +356,12 @@ fn serve_agent(
             // SSH_AGENTC_SIGN_REQUEST
             13 if behavior == Behavior::SilentSign => continue,
             13 if behavior == Behavior::HangUpOnSign => return,
+            13 if behavior == Behavior::OversizedSign => {
+                if stream.write_all(&[0x7f; 64]).is_err() {
+                    return;
+                }
+                continue;
+            }
             13 if matches!(behavior, Behavior::RefuseSign | Behavior::SilentAfterSign) => {
                 FAILURE.to_vec()
             }
@@ -920,6 +932,95 @@ async fn a_busy_agent_does_not_release_the_key_file_of_a_key_it_holds() {
     let output = work.run(Some(&agent), &args).await;
     assert!(!output.status.success(), "{output:?}");
     assert!(log.signed.lock().unwrap().is_empty(), "{output:?}");
+}
+
+/// The listing for one identity shows that the agent holds the next one too, so
+/// an agent that then blocks must not release the file of either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_agent_does_not_release_the_file_of_another_listed_key() {
+    let work = Workspace::new();
+    let (first, second) = (new_key(), new_key());
+    let (port, log) = start_server(&[&first, &second]).await;
+    let agent = Agent::start(work.path(), Behavior::SilentAfterSign, &[&first, &second]);
+    let first = work.write_key("first", &first);
+    let second = work.write_key("second", &second);
+    work.config(
+        &[("a", port)],
+        &format!(
+            "    AddKeysToAgent confirm\n    IdentityFile {}\n    IdentityFile {}",
+            first.display(),
+            second.display()
+        ),
+    );
+
+    let output = work.run(Some(&agent), &["a", "true"]).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(log.signed.lock().unwrap().is_empty(), "{output:?}");
+}
+
+/// The wait for a silent agent must not repeat for every identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_agent_is_waited_for_once_per_connection() {
+    let work = Workspace::new();
+    let keys = [new_key(), new_key(), new_key()];
+    let (port, log) = start_server(&[&keys[2]]).await;
+    let agent = Agent::start(work.path(), Behavior::Silent, &[]);
+    let mut extra = "    AddKeysToAgent yes".to_string();
+    for (index, key) in keys.iter().enumerate() {
+        let path = work.write_key(&format!("id{index}"), key);
+        extra.push_str(&format!("\n    IdentityFile {}", path.display()));
+    }
+    work.config(&[("a", port)], &extra);
+
+    assert_success(&work.run(Some(&agent), &["a", "true"]).await);
+    assert_eq!(log.signed.lock().unwrap().len(), 1);
+    assert_eq!(*agent.connections.lock().unwrap(), 1);
+}
+
+/// The body of an oversized reply is never read, so the stream is out of step
+/// and must not carry a request for the next key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_connection_is_dropped_after_a_malformed_reply() {
+    let work = Workspace::new();
+    let (first, second) = (new_key(), new_key());
+    let (port, log) = start_server(&[&first, &second]).await;
+    let agent = Agent::start(work.path(), Behavior::OversizedSign, &[&first, &second]);
+    work.write_private(
+        "ssh_config",
+        &format!("Host a\n    HostName 127.0.0.1\n    Port {port}\n    User tester\n"),
+    );
+
+    let output = work.run(Some(&agent), &["a", "true"]).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(*agent.asked.lock().unwrap(), 1);
+    assert!(log.signed.lock().unwrap().is_empty());
+}
+
+/// Terminal control characters in a configured path must not reach the prompts.
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_escape_control_characters_in_the_key_path() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, _log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+    let encrypted = key.encrypt(&mut rand::rng(), "secret").unwrap();
+    let path = work.write_key("id\u{1b}[2J", &encrypted);
+    work.config(&[("a", port)], "    AddKeysToAgent ask");
+
+    let (success, terminal) = work
+        .run_on_tty(
+            &agent,
+            &["-i", path.to_str().unwrap(), "a", "true"],
+            "Enter passphrase",
+            "secret\n",
+        )
+        .await;
+    assert!(success, "{terminal:?}");
+    for prompt in ["Enter passphrase for key ", "Add key "] {
+        let (_, shown) = terminal.split_once(prompt).expect(prompt);
+        assert!(shown.contains("id\\u{1b}[2J"), "{terminal:?}");
+    }
+    assert!(!terminal.contains("\u{1b}[2J"), "{terminal:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -16,6 +16,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
+use super::diagnostic::escape_field;
 use crate::utils::convtime::{ConvtimeError, parse_convtime};
 
 /// Whether a key read from a file is added to the agent.
@@ -53,7 +54,12 @@ impl AddKeysToAgent {
             [value] => (value, None),
             [value, interval] => (value, Some(interval)),
             [] => return Err("missing value".to_string()),
-            [_, _, extra, ..] => return Err(format!("unexpected extra argument '{extra}'")),
+            [_, _, extra, ..] => {
+                return Err(format!(
+                    "unexpected extra argument '{}'",
+                    escape_field(extra)
+                ));
+            }
         };
         let mode = match value.to_ascii_lowercase().as_str() {
             "no" | "false" => Some(AddKeysMode::No),
@@ -100,11 +106,14 @@ impl AddKeysToAgent {
 fn parse_lifetime(value: &str) -> Result<Option<NonZeroU32>, String> {
     parse_convtime(value)
         .map(NonZeroU32::new)
-        .map_err(|error| match error {
-            ConvtimeError::Invalid => format!(
-                "invalid value '{value}'; expected yes, no, ask, confirm, or a time interval such as 1h"
-            ),
-            ConvtimeError::TooLarge => format!("time interval '{value}' is too large"),
+        .map_err(|error| {
+            let value = escape_field(value);
+            match error {
+                ConvtimeError::Invalid => format!(
+                    "invalid value '{value}'; expected yes, no, ask, confirm, or a time interval such as 1h"
+                ),
+                ConvtimeError::TooLarge => format!("time interval '{value}' is too large"),
+            }
         })
 }
 
@@ -202,6 +211,19 @@ mod tests {
                 format!("{error:#}").contains("AddKeysToAgent"),
                 "{value}: {error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn rejected_values_are_escaped_in_the_error() {
+        let bad = "1h\u{1b}[2J\nFORGED".to_string();
+        for arguments in [
+            vec![bad.clone()],
+            vec!["confirm".to_string(), bad.clone()],
+            vec!["confirm".to_string(), "1h".to_string(), bad],
+        ] {
+            let error = AddKeysToAgent::parse(&arguments).unwrap_err();
+            assert!(!error.chars().any(char::is_control), "{error:?}");
         }
     }
 
