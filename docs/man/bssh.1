@@ -957,12 +957,34 @@ Example:
 .SS Additional Authentication Options
 .TP
 .B NumberOfPasswordPrompts
-Specifies the number of password prompts before giving up when using password authentication.
+Specifies the number of attempts before giving up, counted separately for password and
+keyboard-interactive authentication.
 Valid range is 1-10. Default is 3 in OpenSSH.
 Setting this to 1 is useful for automated scripts to fail quickly.
 .br
 Example:
 .I NumberOfPasswordPrompts 1
+
+.TP
+.B KbdInteractiveAuthentication
+Specifies whether to answer prompts worded by the server, such as requests for a one-time code.
+Each prompt is shown on the terminal after
+.RI ( user @ host ),
+where host is the
+.B HostKeyAlias
+if one is set, and has to be answered within 30 seconds.
+Prompts of parallel connections are shown one at a time.
+The method is not used in
+.BR BatchMode ,
+without a terminal, or when the server does not offer it.
+A password given with
+.B \-\-password
+is tried before these prompts, after public keys, and is never sent as an answer to one.
+.B ChallengeResponseAuthentication
+is an alias. Default is yes.
+.br
+Example:
+.I KbdInteractiveAuthentication no
 
 .TP
 .B EnableSSHKeysign

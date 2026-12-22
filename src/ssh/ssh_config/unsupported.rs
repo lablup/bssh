@@ -60,13 +60,7 @@ fn new_warnings(resolved: &SshHostConfig, reported: &mut HashSet<String>) -> Vec
 /// never retained as unimplemented, so a later block's `yes` would otherwise
 /// look like the effective value.
 fn matches_builtin_behavior(resolved: &SshHostConfig, keyword: &str) -> bool {
-    match keyword {
-        "kbdinteractiveauthentication" => {
-            resolved.keyboard_interactive_authentication == Some(false)
-        }
-        "gssapidelegatecredentials" => resolved.gssapi_delegate_credentials == Some(false),
-        _ => false,
-    }
+    keyword == "gssapidelegatecredentials" && resolved.gssapi_delegate_credentials == Some(false)
 }
 
 #[cfg(test)]
@@ -136,26 +130,23 @@ Match host other.example
     }
 
     #[test]
-    fn values_matching_builtin_behavior_are_silent_and_keep_the_slot_free() {
+    fn keyboard_interactive_options_are_never_reported() {
         for keyword in [
             "KbdInteractiveAuthentication",
             "ChallengeResponseAuthentication",
         ] {
-            let config = SshConfig::parse(&format!(
-                "Host off\n    {keyword} no\nHost *\n    {keyword} yes\n"
-            ))
-            .unwrap();
-            let mut reported = HashSet::new();
-            assert!(warnings(&config, "off", &mut reported).is_empty());
-            assert_eq!(
-                warnings(&config, "on", &mut reported),
-                ["'kbdinteractiveauthentication' at line 4"]
-            );
+            for value in ["yes", "no"] {
+                let config = SshConfig::parse(&format!("Host *\n    {keyword} {value}\n")).unwrap();
+                assert!(
+                    warnings(&config, "a", &mut HashSet::new()).is_empty(),
+                    "{keyword} {value}"
+                );
+            }
         }
     }
 
     #[test]
-    fn earlier_gssapi_delegation_disable_wins_over_a_later_yes() {
+    fn a_value_matching_builtin_behavior_is_silent_and_keeps_the_slot_free() {
         let config = SshConfig::parse(
             "Host off\n    GSSAPIDelegateCredentials no\nHost *\n    GSSAPIDelegateCredentials yes\n",
         )

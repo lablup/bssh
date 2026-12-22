@@ -964,7 +964,8 @@ These options provide fine-grained control over authentication behavior:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **NumberOfPasswordPrompts** | Password retry attempts (1-10, default: 3) | `NumberOfPasswordPrompts 1` |
+| **NumberOfPasswordPrompts** | Attempts for password and for keyboard-interactive authentication, counted separately (1-10, default: 3) | `NumberOfPasswordPrompts 1` |
+| **KbdInteractiveAuthentication** | Answer the server's own prompts, such as one-time codes, on the terminal (yes/no, default: yes; `ChallengeResponseAuthentication` is an alias) | `KbdInteractiveAuthentication no` |
 | **EnableSSHKeysign** | Enable ssh-keysign for host-based auth (yes/no, default: no) | `EnableSSHKeysign yes` |
 
 ### Network & Connection Options

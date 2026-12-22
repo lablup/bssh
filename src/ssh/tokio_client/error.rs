@@ -41,6 +41,18 @@ pub enum Error {
     KeyboardInteractiveAuthFailed,
     #[error("No keyboard-interactive response for prompt: {0}")]
     KeyboardInteractiveNoResponseForPrompt(String),
+    #[error("The server does not offer keyboard-interactive authentication")]
+    KeyboardInteractiveNotOffered,
+    #[error("The server sent more than {limit} keyboard-interactive {what}")]
+    KeyboardInteractiveLimit { what: &'static str, limit: usize },
+    /// The connection was lost after the user had answered, or was asked for, a
+    /// password or keyboard-interactive answer. Unlike the bare transport error
+    /// it must not lead to another password prompt.
+    #[error("The server closed the connection during authentication: {source}")]
+    DisconnectedAfterPrompt {
+        #[source]
+        source: russh::Error,
+    },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
     #[error("Unable to load key, bad format or passphrase: {0}")]
@@ -299,6 +311,9 @@ impl Error {
             self,
             Self::KeyboardInteractiveAuthFailed
                 | Self::KeyboardInteractiveNoResponseForPrompt(_)
+                | Self::KeyboardInteractiveNotOffered
+                | Self::KeyboardInteractiveLimit { .. }
+                | Self::DisconnectedAfterPrompt { .. }
                 | Self::KeyAuthFailed
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)

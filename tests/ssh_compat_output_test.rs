@@ -209,10 +209,10 @@ fn canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file(
         1,
         "distinct unknown diagnostic must remain independent: {diagnostics:?}"
     );
-    // Disabling a method bssh does not implement needs no warning.
+    // Keyboard-interactive authentication has a runtime consumer.
     assert!(
         !diagnostics.contains("kbdinteractiveauthentication"),
-        "a disabled keyboard-interactive method must not be reported: {diagnostics:?}"
+        "keyboard-interactive options must not be reported: {diagnostics:?}"
     );
     // SecurityKeyProvider has a runtime consumer, so it must not be reported.
     assert!(
@@ -588,6 +588,8 @@ Host legacy.example
     ChallengeResponseAuthentication no
 Host both.example
     KbdInteractiveAuthentication yes
+    ChallengeResponseAuthentication yes
+    VisualHostKey yes
 Host *
     HostName 127.0.0.1
     Port 1
@@ -653,9 +655,10 @@ fn pdsh_mode_reports_applying_options() {
             .expect("bssh should run");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let count = stderr
-            .matches("Unsupported SSH config option 'kbdinteractiveauthentication'")
+            .matches("Unsupported SSH config option 'visualhostkey'")
             .count();
         assert_eq!(count, expected, "{host}: {stderr}");
+        assert!(!stderr.contains("interactiveauth"), "{host}: {stderr}");
     }
 }
 
@@ -663,7 +666,7 @@ fn pdsh_mode_reports_applying_options() {
 fn enabled_and_command_line_options_are_reported() {
     assert_eq!(
         unsupported_warnings(CONDITIONAL_CONFIG, &["both.example", "true"]),
-        [warning("kbdinteractiveauthentication", "line 16")]
+        [warning("visualhostkey", "line 18")]
     );
     // User and port flags must not shift the option number; the helper
     // itself passes the first two options. Several hosts use another loader.

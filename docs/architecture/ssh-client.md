@@ -18,6 +18,9 @@
 - `tokio_client/authentication.rs` and `tokio_client/connection.rs` - agent session binding: every agent connection is bound with `session-bind@openssh.com` before use, with the forwarding flag clear for direct authentication and set for relayed forwarded-agent connections; an agent's refusal is not fatal, and a timeout abandons that connection
 - `tokio_client/security_key_signer.rs` - russh `Signer` for FIDO `sk-*` identities: resolves `SecurityKeyProvider`, checks the provider before decrypting an `sk-*` key file, calls the provider on a blocking thread (serialized process-wide), prints the touch notice, prompts once for a PIN, and returns signing failures to russh, which abandons the request so authentication continues with the next identity
 - `tokio_client/agent_keys.rs` - `AddKeysToAgent`: `LocalSigner` runs the add when russh asks for the signature, which is only after the server accepted the key. A process-wide set of attempted public keys makes parallel connections add a shared key once; its lock covers only the insertion. The connection used for the add is session-bound, because an unbound one may replace a destination-constrained copy. Before an identity file is read, the agent is asked for its copy; when the agent is unreachable, the file is used and the add is skipped. When the agent refuses to sign or does not answer in time, `authentication.rs` records the key pair as declined for that connection, and no later certificate, agent or key file entry uses it. An agent that listed a key earlier in the process, in any listing, and stops answering is taken to be busy with a question, not missing. A silent agent is waited for once per connection. The add request is encoded here instead of by russh, so that the buffer holding the private key is wiped
+- `tokio_client/auth_session.rs` - `AttemptOutcome` (success, partial success with the remaining methods, or rejection) is what every authentication path returns, so partial success cannot be mistaken for either of the others. `AuthSession` holds what outlives a restart of the plan: keys the agent declined, keys already accepted, the methods the server listed last, and the prompt counters. The restart in `authentication.rs` ends because each one uses up a plan entry or a key
+- `tokio_client/keyboard_interactive.rs` - keyboard-interactive authentication with prompts. It sends `none` only when no list of methods is known yet, escapes and limits the server's text, and bounds the rounds and prompts. An error inside a round ends the login, because russh sends nothing else while an information request is open
+- `tokio_client/login_prompt.rs` - the terminal turn shared by all authentication prompts and the TUI, and the `LoginPrompter` trait that tests replace. The turn is taken for one round of questions and is not held while waiting for the server; it belongs to the reading thread, which stops when the connection is cancelled. `utils/tty.rs` does the reading with a deadline and restores the terminal mode
 - `ssh/security_key/` - provider interface (`SecurityKeyProvider` trait, `$VAR` resolution, `internal`/`none` handling), the `sk-api.h` `dlopen` binding (`external.rs`), the `sk-*` signature blob encoder (`signature.rs`), and the built-in provider (`internal/`: `ctaphid.rs` framing and channels over a `HidDevice` trait, `cbor.rs`, `ctap2.rs`, `u2f.rs`, `pin_protocol.rs` for PIN protocols 1 and 2, `device.rs` for one authenticator's `getAssertion`, `select.rs` for `sk_probe`-style device selection, `hidapi_backend.rs` as the only OS-facing file, and `mock.rs` as the scripted test authenticator). The built-in provider exists on Linux and macOS only; elsewhere `internal` fails with a "not available on this platform" error
 - `tokio_client/host_key_type.rs` - refuses a server host key or certificate whose type differs from the negotiated host-key algorithm (OpenSSH `kex_verify_host_key`), including `sk-*` types and ECDSA curves
 - `tokio_client/channel_manager.rs` - Channel operations (230 lines)
@@ -599,11 +602,10 @@ pub struct AuthContext {
 
 impl AuthContext {
  pub fn determine_method(&self) -> Result<AuthMethod> {
- // Priority 1: Password authentication (if explicitly requested)
- // Priority 2: SSH agent (if explicitly requested and available)
- // Priority 3: Specified key file (if provided)
- // Priority 4: SSH agent auto-detection (if use_agent is true)
- // Priority 5: Default key locations (~/.ssh/id_ed25519, ~/.ssh/id_rsa, etc.)
+ // In the order of PreferredAuthentications, by default:
+ // 1. Public keys (certificates, key files, agent, default key locations)
+ // 2. Keyboard-interactive prompts, after the password if --password is given
+ // 3. Password
  }
 }
 ```

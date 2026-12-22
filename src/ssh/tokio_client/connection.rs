@@ -585,6 +585,9 @@ impl SshConnectionConfigResolver {
                     preferred_authentications,
                     pubkey_authentication: config.pubkey_authentication.unwrap_or(true),
                     password_authentication: config.password_authentication.unwrap_or(true),
+                    kbd_interactive_authentication: config
+                        .keyboard_interactive_authentication
+                        .unwrap_or(true),
                     number_of_password_prompts: config.number_of_password_prompts.unwrap_or(3),
                     batch_mode: config.batch_mode.unwrap_or(false),
                     pubkey_accepted_algorithms: config
@@ -603,9 +606,11 @@ impl SshConnectionConfigResolver {
                     } else {
                         AddKeysToAgent::default()
                     },
+                    host_key_alias: None,
                 }
             })
             .unwrap_or_default();
+        auth_policy.host_key_alias.clone_from(&host_key_alias);
         auth_policy
             .cli_identity_files
             .clone_from(&self.cli_identity_files);

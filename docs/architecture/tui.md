@@ -136,6 +136,10 @@ TerminalGuard
 - Direct stderr writes as last resort
 - Force terminal reset on panic: `\x1b[0m\x1b[?25h`
 
+#### Login prompts
+
+A connection may ask for a password, passphrase, PIN, or keyboard-interactive answer while the TUI runs. Both would read the same keys, so the event loop holds the terminal turn of `ssh/tokio_client/login_prompt.rs` while it draws and reads. When a prompt is due, it restores the normal screen, releases the turn, and keeps polling the node streams until no prompt is left.
+
 #### 5. In-TUI Log Panel
 
 **Problem Solved:**

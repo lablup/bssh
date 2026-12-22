@@ -33,6 +33,10 @@ pub struct SshAuthenticationPolicy {
     pub preferred_authentications: Vec<String>,
     pub pubkey_authentication: bool,
     pub password_authentication: bool,
+    /// `KbdInteractiveAuthentication`, also set by its former name
+    /// `ChallengeResponseAuthentication`.
+    pub kbd_interactive_authentication: bool,
+    /// Limits password and keyboard-interactive attempts, each on its own.
     pub number_of_password_prompts: u32,
     pub batch_mode: bool,
     pub pubkey_accepted_algorithms: Option<Vec<String>>,
@@ -41,6 +45,8 @@ pub struct SshAuthenticationPolicy {
     pub security_key_provider: Option<String>,
     /// `AddKeysToAgent`: whether keys read from files go to the agent.
     pub add_keys_to_agent: AddKeysToAgent,
+    /// `HostKeyAlias`, which keyboard-interactive prompts show as the host.
+    pub host_key_alias: Option<String>,
 }
 
 impl Default for SshAuthenticationPolicy {
@@ -58,11 +64,13 @@ impl Default for SshAuthenticationPolicy {
             ],
             pubkey_authentication: true,
             password_authentication: true,
+            kbd_interactive_authentication: true,
             number_of_password_prompts: DEFAULT_PASSWORD_PROMPTS,
             batch_mode: false,
             pubkey_accepted_algorithms: Some(super::algorithms::default_pubkey_algorithms()),
             security_key_provider: None,
             add_keys_to_agent: AddKeysToAgent::default(),
+            host_key_alias: None,
         }
     }
 }
@@ -78,6 +86,7 @@ impl SshAuthenticationPolicy {
             && match method {
                 "publickey" => self.pubkey_authentication,
                 "password" => self.password_authentication,
+                "keyboard-interactive" => self.kbd_interactive_authentication,
                 _ => false,
             }
     }
@@ -92,7 +101,8 @@ mod tests {
         let policy = SshAuthenticationPolicy::default();
         assert!(policy.method_enabled("publickey"));
         assert!(policy.method_enabled("password"));
-        assert!(!policy.method_enabled("keyboard-interactive"));
+        assert!(policy.method_enabled("keyboard-interactive"));
+        assert!(!policy.method_enabled("hostbased"));
         assert_eq!(policy.number_of_password_prompts, 3);
     }
 
@@ -107,5 +117,14 @@ mod tests {
 
         policy.password_authentication = false;
         assert!(!policy.method_enabled("password"));
+
+        let mut policy = SshAuthenticationPolicy {
+            kbd_interactive_authentication: false,
+            ..SshAuthenticationPolicy::default()
+        };
+        assert!(!policy.method_enabled("keyboard-interactive"));
+        policy.kbd_interactive_authentication = true;
+        policy.preferred_authentications = vec!["password".to_string()];
+        assert!(!policy.method_enabled("keyboard-interactive"));
     }
 }
