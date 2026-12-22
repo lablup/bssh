@@ -164,19 +164,19 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Show `notice` and ask `questions` in one uninterrupted turn.
+/// Show `notice` and ask `questions` without giving up the `turn` in between.
 ///
 /// Prompts of parallel connections wait for each other. The turn belongs to the
 /// reading thread, so a cancelled connection cannot leave a reader behind that
 /// takes the answer meant for the next prompt. Each question has
 /// [`AUTH_PROMPT_TIMEOUT`] to be answered; waiting for the turn is not limited.
 pub(super) async fn ask_user(
+    turn: PromptTurn,
     prompter: &Arc<dyn LoginPrompter>,
     kind: &'static str,
     notice: String,
     questions: Vec<Question>,
 ) -> Result<Vec<Zeroizing<String>>, super::Error> {
-    let turn = lock_auth_prompt().await;
     let prompter = Arc::clone(prompter);
     run_prompt(turn, kind, move |cancelled| {
         if !notice.is_empty() {
@@ -197,16 +197,33 @@ pub(super) async fn ask_user(
     .await
 }
 
-/// Ask for the secret of a key on the terminal, without echo. The caller holds
-/// the turn.
-pub(super) async fn ask_key_secret(
+/// Ask for a password on the terminal, outside of an authentication plan.
+pub(crate) async fn ask_password(prompt: String) -> Result<Zeroizing<String>, super::Error> {
+    let turn = Arc::new(lock_auth_prompt().await);
+    ask_secret(&turn, "password", prompt).await
+}
+
+/// Ask for a secret on the terminal, without echo.
+///
+/// The reading thread shares `turn`. A caller that is cancelled drops its own
+/// reference while the thread may still have to restore the terminal.
+pub(super) async fn ask_secret(
+    turn: &Arc<PromptTurn>,
     kind: &'static str,
     prompt: String,
 ) -> Result<Zeroizing<String>, super::Error> {
-    run_prompt((), kind, move |cancelled| {
+    ask_secret_with(turn, kind, move |cancelled| {
         crate::utils::tty::read_answer(&prompt, false, AUTH_PROMPT_TIMEOUT, cancelled)
     })
     .await
+}
+
+async fn ask_secret_with(
+    turn: &Arc<PromptTurn>,
+    kind: &'static str,
+    ask: impl FnOnce(&AtomicBool) -> io::Result<Zeroizing<String>> + Send + 'static,
+) -> Result<Zeroizing<String>, super::Error> {
+    run_prompt(Arc::clone(turn), kind, ask).await
 }
 
 /// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
@@ -238,4 +255,36 @@ where
             super::Error::IoError(error)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TUI would otherwise take the terminal while the prompt has yet to
+    /// restore its mode, and later leave the shell without echo.
+    #[tokio::test]
+    async fn a_cancelled_secret_prompt_shares_the_turn_until_it_ends() {
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let prompt = tokio::spawn(async move {
+            let turn = Arc::new(lock_auth_prompt().await);
+            let shared = Arc::downgrade(&turn);
+            ask_secret_with(&turn, "secret", move |cancelled| {
+                started.send(shared).unwrap();
+                let _ = may_finish.recv();
+                assert!(cancelled.load(Ordering::Relaxed));
+                Ok(Zeroizing::default())
+            })
+            .await
+        });
+        let turn = has_started.await.unwrap();
+        prompt.abort();
+        assert!(prompt.await.unwrap_err().is_cancelled());
+        assert!(turn.upgrade().is_some());
+
+        finish.send(()).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(20), lock_auth_prompt()).await;
+        assert!(next.is_ok() && turn.upgrade().is_none());
+    }
 }

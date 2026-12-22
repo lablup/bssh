@@ -549,6 +549,11 @@ fn echoes(output: &str) -> bool {
         .all(|mode| modes.contains(mode))
 }
 
+/// Runs the client for [`Workspace::run_in_shell`]. An interactive bash repairs
+/// the terminal itself after a job that a signal ended, which would hide what
+/// the client left behind, so a subshell turns that into a normal exit.
+const RUN_CLIENT: &str = r#"(trap : INT; "${client[@]}"; exit $?)"#;
+
 const PROMPT: &str = "(tester@127.0.0.1) Code: ";
 
 fn events(log: &Mutex<Vec<String>>) -> Vec<String> {
@@ -888,12 +893,54 @@ async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
         let (port, _log) = start_server(Mode::Code).await;
         work.config(&[("a", port)], config);
         let output = work
-            .run_in_shell(r#""${client[@]}""#, args, vec![(prompt, reply)])
+            .run_in_shell(RUN_CLIENT, args, vec![(prompt, reply)])
             .await;
         assert!(output.contains(&format!("status={status}\r\n")), "{output}");
         assert!(!output.contains("timed out"), "{output}");
         assert!(echoes(&output), "{output}");
     }
+}
+
+/// The password prompt after a failed key login is outside of the login itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_at_the_fallback_prompt_restores_the_terminal() {
+    for (reply, status) in [
+        (Reply::Type("\x03"), 128 + libc::SIGINT),
+        (Reply::Signal(Signal::SIGTERM), 128 + libc::SIGTERM),
+    ] {
+        let work = Workspace::new();
+        let (port, _log) = start_server(Mode::HangUpOnKey).await;
+        work.write_key("id", &new_key());
+        work.config(
+            &[("a", port)],
+            "    IdentityFile ~/id\n    IdentitiesOnly yes",
+        );
+        let replies = vec![("tester@127.0.0.1's password: ", reply)];
+        let output = work.run_in_shell(RUN_CLIENT, &["a"], replies).await;
+        assert!(output.contains(&format!("status={status}\r\n")), "{output}");
+        assert!(echoes(&output), "{output}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_bars_make_way_for_the_question_about_the_agent() {
+    let mut work = Workspace::new();
+    let (port, _log) = start_server(Mode::Code).await;
+    let (socket, _asked) = start_agent(&work.root, &new_key(), true);
+    work.agent = Some(socket);
+    work.write_key("id", &new_key());
+    work.config(
+        &[("a", port)],
+        "    AddKeysToAgent ask\n    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
+    let local = work.write_private("payload", "data");
+    let args = ["-H", "a", "upload", local.to_str().unwrap(), "/unused"];
+    let question = "to agent? [y/N] ";
+    let (_, terminal) = work
+        .run_on_tty(&args, &[(question, "n\n"), (PROMPT, "123456\n")])
+        .await;
+    let (_, after) = terminal.split_once(question).expect(&terminal);
+    assert!(after.starts_with("n\r\n"), "{terminal}");
 }
 
 /// Ctrl+C keeps its meaning for several hosts: the first one ends only the
@@ -915,7 +962,7 @@ async fn the_existing_handling_of_ctrl_c_follows_the_prompt() {
             (PROMPT, Reply::Type("\x03")),
             (PROMPT, Reply::Type(second_reply)),
         ];
-        let output = work.run_in_shell(r#""${client[@]}""#, &args, replies).await;
+        let output = work.run_in_shell(RUN_CLIENT, &args, replies).await;
         assert!(output.contains("Press Ctrl+C again"), "{output}");
         assert!(output.contains(expected), "{output}");
         assert!(echoes(&output), "{output}");
@@ -948,9 +995,7 @@ async fn an_exit_during_a_prompt_restores_the_terminal() {
         drop(connection);
     });
     let args = ["-H", "a,b", "--stream", "--fail-fast", "true"];
-    let output = work
-        .run_in_shell(r#""${client[@]}""#, &args, Vec::new())
-        .await;
+    let output = work.run_in_shell(RUN_CLIENT, &args, Vec::new()).await;
     assert!(output.contains(PROMPT), "{output}");
     assert!(output.contains("status=1\r\n"), "{output}");
     assert!(echoes(&output), "{output}");

@@ -275,8 +275,8 @@ impl SecurityKeySigner {
             self.identity.algorithm.ssh_name(),
             crate::ssh::ssh_config::diagnostic::escape_path(&self.identity.path)
         );
-        let _turn = super::login_prompt::lock_auth_prompt().await;
-        super::login_prompt::ask_key_secret("security key PIN", prompt).await
+        let turn = Arc::new(super::login_prompt::lock_auth_prompt().await);
+        super::login_prompt::ask_secret(&turn, "security key PIN", prompt).await
     }
 }
 

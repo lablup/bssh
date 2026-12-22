@@ -67,6 +67,8 @@ struct Script {
     password: Verdict,
     /// Verdicts for keys; every other key is rejected.
     keys: Vec<(KeyData, Verdict)>,
+    /// Hang up after this long without a message.
+    patience: Option<Duration>,
 }
 
 impl Default for Script {
@@ -77,6 +79,7 @@ impl Default for Script {
             attempts: vec![(vec![CODE], Verdict::Accept)],
             password: Verdict::Reject,
             keys: Vec::new(),
+            patience: None,
         }
     }
 }
@@ -202,6 +205,7 @@ async fn connect(script: Script) -> (Handle<ClientHandler>, Log) {
         methods: MethodSet::from(script.methods),
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
+        inactivity_timeout: script.patience,
         ..Default::default()
     });
     let server = Server {
@@ -533,6 +537,73 @@ async fn a_password_is_asked_for_only_while_the_server_offers_the_method() {
     assert_eq!(log, ["password "]);
 }
 
+/// Neither a collected password is sent nor a key used, whose passphrase the
+/// user might have to type.
+#[tokio::test]
+async fn methods_the_server_does_not_list_are_skipped() {
+    let directory = tempfile::tempdir().unwrap();
+    let (key, _) = write_key(directory.path(), "key");
+    let password = AuthMethod::with_password("collected");
+    for (methods, plan, tried, expected) in [
+        (
+            &[Publickey][..],
+            vec![key.clone(), password.clone()],
+            "publickey",
+            &["key ?"][..],
+        ),
+        (
+            &[KeyboardInteractive],
+            vec![asking(1), key, password.clone()],
+            "keyboard-interactive",
+            &["none", "start", r#"answers [""]"#],
+        ),
+        // Nothing was tried, so the error names what the server would take.
+        (
+            &[Publickey],
+            vec![asking(1), password],
+            "publickey",
+            &["none"],
+        ),
+    ] {
+        let script = Script {
+            methods,
+            attempts: vec![(vec![CODE], Verdict::Reject)],
+            ..Script::default()
+        };
+        let (result, log) = login(script, plan, &User::typing(&[])).await;
+        match result {
+            Err(Error::AuthenticationExhausted { methods, .. }) => assert_eq!(methods, tried),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(log, expected);
+    }
+}
+
+#[tokio::test]
+async fn no_password_is_asked_for_when_the_server_hung_up_before_the_turn() {
+    let script = Script {
+        patience: Some(Duration::from_millis(200)),
+        ..Script::default()
+    };
+    let other_prompt = lock_auth_prompt().await;
+    let user = User::typing(&[]);
+    let waiting = {
+        let user = Arc::clone(&user);
+        tokio::spawn(async move {
+            login(script, vec![AuthMethod::with_password_prompt(3)], &user).await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(other_prompt);
+    let (result, log) = waiting.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::SshError(russh::Error::Disconnect))),
+        "{result:?}"
+    );
+    assert!(log.is_empty());
+    assert!(user.asked().is_empty());
+}
+
 #[tokio::test]
 async fn nothing_is_sent_when_nobody_can_be_asked() {
     struct Nobody;
@@ -595,10 +666,10 @@ async fn partial_success_with_a_key_file_continues_with_the_prompt() {
             &["key 0", "start", r#"answers ["1"]"#][..],
         ),
         // The prompt comes first but is only offered after the key. The key is
-        // not used again, nor is the password, which the server does not list.
+        // not used again, and the password, which is never listed, not at all.
         (
             vec![asking(3), AuthMethod::with_password("pw"), key.clone(), key],
-            &["none", "password pw", "key 0", "start", r#"answers ["1"]"#],
+            &["none", "key 0", "start", r#"answers ["1"]"#],
         ),
     ] {
         let user = User::typing(&["1"]);
@@ -778,6 +849,9 @@ async fn a_scripted_response_that_is_missing_ends_the_plan() {
         "{error:?}"
     );
     assert!(!is_retryable_rejection(&error));
+
+    let hostile = Error::KeyboardInteractiveNoResponseForPrompt("\x1b]0;title\x07".into());
+    assert!(!hostile.to_string().chars().any(char::is_control));
 }
 
 #[tokio::test]

@@ -39,7 +39,7 @@ use super::agent_keys::{
 use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
 use super::login_prompt::{
-    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_key_secret, ask_user,
+    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_secret, ask_user,
     ensure_available, lock_auth_prompt,
 };
 use crate::ssh::ssh_config::AddKeysToAgent;
@@ -840,7 +840,7 @@ async fn load_policy_private_key(
     }
     // Only actual user-interaction paths are serialized. Key parsing, agent
     // authentication, and use of pre-collected credentials remain concurrent.
-    let _prompt_guard = lock_auth_prompt().await;
+    let prompt_turn = Arc::new(lock_auth_prompt().await);
 
     #[cfg(target_os = "macos")]
     let cached_passphrase = if use_keychain {
@@ -879,7 +879,8 @@ async fn load_policy_private_key(
             #[cfg(test)]
             record_key_user_interaction();
             let display_path = escape_path(key_file_path).into_owned();
-            ask_key_secret(
+            ask_secret(
+                &prompt_turn,
                 "private-key passphrase",
                 format!("Enter passphrase for key {display_path}: "),
             )
@@ -1375,8 +1376,7 @@ async fn authenticate_password_prompt<H: Handler>(
     ensure_available(&session.prompter, "password")?;
     let mut outcome = Err(super::Error::PasswordWrong);
     while session.password_attempts < attempts {
-        // A password typed now could not be sent anymore.
-        if handle.is_closed() || session.is_disconnected() {
+        if session.is_disconnected() {
             return Err(russh::Error::Disconnect.into());
         }
         // The server would refuse it without checking it.
@@ -1387,13 +1387,25 @@ async fn authenticate_password_prompt<H: Handler>(
                 rejected => rejected,
             };
         }
+        let turn = lock_auth_prompt().await;
+        // A password typed now could not be sent anymore. The server may have
+        // hung up while other connections had their turn.
+        if handle.is_closed() {
+            return Err(russh::Error::Disconnect.into());
+        }
         let question = Question {
             prompt: format!("{}'s password: ", escape_field(username)),
             echo: false,
         };
         session.prompted = true;
-        let answers =
-            ask_user(&session.prompter, "password", String::new(), vec![question]).await?;
+        let answers = ask_user(
+            turn,
+            &session.prompter,
+            "password",
+            String::new(),
+            vec![question],
+        )
+        .await?;
         let password = answers.into_iter().next().unwrap_or_default();
         let result = handle.authenticate_password(username, &*password).await?;
         let answer = session.record(result, super::Error::PasswordWrong);
@@ -1721,6 +1733,12 @@ async fn run_plan<H: Handler>(
         for index in 0..plan.len() {
             let method = plan[index].clone();
             let label = method.label();
+            // Like OpenSSH, do not send a password, or ask for the passphrase
+            // of a key, that the server has already said it does not take.
+            if session.excludes(label) {
+                tracing::debug!("Skipping {label}, which the server does not offer");
+                continue;
+            }
             if let Some(identity) = method.identity_description()
                 && !attempted_identities.contains(&identity)
             {
@@ -1772,7 +1790,12 @@ async fn run_plan<H: Handler>(
         ));
     }
     Err(super::Error::AuthenticationExhausted {
-        methods: attempted.join(","),
+        methods: if attempted.is_empty() {
+            // Like OpenSSH, name what the server would have taken.
+            session.offered_names()
+        } else {
+            attempted.join(",")
+        },
         identity_status,
         agent_status: "attempted only identities allowed by ssh_config".to_string(),
         password_status: "disabled, unavailable, or all configured attempts were rejected",

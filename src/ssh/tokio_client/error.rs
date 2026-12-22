@@ -39,7 +39,10 @@ impl std::fmt::Display for TransportIntegrityCause {
 pub enum Error {
     #[error("Permission denied (keyboard-interactive).")]
     KeyboardInteractiveAuthFailed,
-    #[error("No keyboard-interactive response for prompt: {0}")]
+    #[error(
+        "No keyboard-interactive response for prompt: {}",
+        super::keyboard_interactive::escape_lines(.0)
+    )]
     KeyboardInteractiveNoResponseForPrompt(String),
     #[error("The server does not offer keyboard-interactive authentication")]
     KeyboardInteractiveNotOffered,

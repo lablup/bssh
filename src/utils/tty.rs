@@ -31,7 +31,8 @@ use mode::{AnswerMode, SignalWatch};
 mod mode;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_ANSWER_BYTES: usize = 1024;
+/// Shorter in tests, because macOS does not accept longer lines from a terminal.
+const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
 
 /// Run `operation` on a blocking thread and hold `guard` until it returns.
 ///
@@ -163,17 +164,19 @@ fn ask_once(
         let _ = tty.write_all(b"\n");
         return Err(io::ErrorKind::TimedOut.into());
     };
-    mode.answered = true;
     let end = line
         .iter()
         .position(|byte| matches!(byte, b'\n' | b'\r'))
         .unwrap_or(line.len());
     if end > MAX_ANSWER_BYTES {
+        // The unread rest is part of a secret. As the prompt does not count as
+        // answered, it is discarded and cannot reach the shell.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the typed answer is too long",
         ));
     }
+    mode.answered = true;
     let answer = std::str::from_utf8(&line[..end]).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -318,6 +321,7 @@ mod tests {
 
     /// A terminal whose user types `input` once the prompt is visible. Returns
     /// the result, what the terminal showed, and whether its mode was restored.
+    /// A refused or accepted answer must leave nothing to read.
     fn answer(
         input: &'static [u8],
         echo: bool,
@@ -361,6 +365,11 @@ mod tests {
             cancelled,
         );
         let (_terminal, shown) = user.join().unwrap();
+        // After a timeout the user may still have been typing.
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
+            let unread = (&slave).read(&mut [0; 16]);
+            assert_eq!(unread.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
         let after = termios::tcgetattr(&slave).unwrap();
         // The kernel sets PENDIN itself when it returns to line input.
         let restored = (after.local_flags - LocalFlags::PENDIN)
@@ -397,6 +406,20 @@ mod tests {
             assert!(restored);
             assert!(started.elapsed() < Duration::from_secs(10));
         }
+    }
+
+    /// [`answer`] checks that the rest of the line does not reach the shell.
+    #[test]
+    fn an_answer_that_is_too_long_is_refused() {
+        static LINE: [u8; 2 * MAX_ANSWER_BYTES + 1] = {
+            let mut line = [b'x'; 2 * MAX_ANSWER_BYTES + 1];
+            line[2 * MAX_ANSWER_BYTES] = b'\n';
+            line
+        };
+        let waiting = AtomicBool::new(false);
+        let (result, _, restored) = answer(&LINE, false, Duration::from_secs(10), &waiting);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(restored);
     }
 
     #[test]

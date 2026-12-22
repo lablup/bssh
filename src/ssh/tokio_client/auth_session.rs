@@ -127,6 +127,20 @@ impl AuthSession {
             .is_some_and(|offered| offered.contains(&method))
     }
 
+    /// Whether the server's latest answer rules out the method named `method`.
+    /// A lost connection rules out nothing; the next attempt reports it.
+    pub(super) fn excludes(&self, method: &str) -> bool {
+        self.offered.as_ref().is_some_and(|offered| {
+            !offered.is_empty() && !offered.iter().any(|kind| <&str>::from(kind) == method)
+        })
+    }
+
+    /// The methods in the server's latest answer, separated by commas.
+    pub(super) fn offered_names(&self) -> String {
+        let offered = self.offered.iter().flat_map(|offered| offered.iter());
+        offered.map(<&str>::from).collect::<Vec<_>>().join(",")
+    }
+
     /// Tell a connection lost after a login prompt from one lost before it.
     ///
     /// Interactive mode asks for a password and reconnects when a server hangs

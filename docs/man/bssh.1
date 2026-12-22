@@ -981,6 +981,7 @@ without a terminal, or when the server does not offer it.
 A password given with
 .B \-\-password
 is tried before these prompts, after public keys, and is never sent as an answer to one.
+It is not sent at all once the server has said that it does not take passwords.
 .B ChallengeResponseAuthentication
 is an alias. Default is yes.
 .br

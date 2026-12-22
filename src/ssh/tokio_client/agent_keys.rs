@@ -158,6 +158,7 @@ impl AddToAgent {
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))?;
         crate::utils::tty::blocking_with_guard(prompt_guard, move || {
+            let _progress = crate::utils::progress::hide_progress();
             crate::utils::tty::confirm_on_tty(&prompt, AUTH_PROMPT_TIMEOUT)
         })
         .await?

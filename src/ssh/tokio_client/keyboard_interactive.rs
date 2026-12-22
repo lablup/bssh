@@ -24,7 +24,7 @@ use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse
 use russh::{MethodKind, MethodSet};
 
 use super::auth_session::{AttemptOutcome, AuthSession};
-use super::login_prompt::{Question, ask_user, ensure_available};
+use super::login_prompt::{Question, ask_user, ensure_available, lock_auth_prompt};
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Information requests accepted within one attempt. PAM needs a handful.
@@ -150,12 +150,20 @@ async fn attempt<H: Handler>(
         let answers = if notice.is_empty() && prompts.is_empty() {
             Vec::new()
         } else {
+            let turn = lock_auth_prompt().await;
             session.prompted |= !prompts.is_empty();
             let questions = prompts
                 .iter()
                 .map(|prompt| question(username, host, prompt))
                 .collect();
-            ask_user(&session.prompter, "keyboard-interactive", notice, questions).await?
+            ask_user(
+                turn,
+                &session.prompter,
+                "keyboard-interactive",
+                notice,
+                questions,
+            )
+            .await?
         };
         // russh takes plain strings, so the copies made here are freed without
         // being wiped, as are those in its message queue and packet buffer.
@@ -210,7 +218,7 @@ fn is_deceptive(character: char) -> bool {
 }
 
 /// Escape every control and deceptive character except line breaks.
-fn escape_lines(text: &str) -> String {
+pub(super) fn escape_lines(text: &str) -> String {
     let shown = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
     let mut escaped = String::with_capacity(shown.len());
     for (index, line) in shown.split('\n').enumerate() {

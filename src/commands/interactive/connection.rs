@@ -27,9 +27,11 @@ use crate::node::Node;
 use crate::ssh::{
     SessionPolicy, SessionPurpose, SessionRequest,
     known_hosts::get_check_method_for_target,
+    ssh_config::diagnostic::escape_field,
     tokio_client::{
         AgentForwardingLease, AuthMethod, Client, Error as SshError, ServerCheckMethod,
-        SshConnectionConfig, SshConnectionConfigResolver, login_prompt::timeout_except_prompts,
+        SshConnectionConfig, SshConnectionConfigResolver,
+        login_prompt::{ask_password, timeout_except_prompts},
         select_proxy_jump,
     },
 };
@@ -285,18 +287,14 @@ impl InteractiveCommand {
 
     /// Prompt for password with secure handling
     async fn prompt_password(username: &str, host: &str) -> Result<Zeroizing<String>> {
-        let username = username.to_string();
-        let host = host.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            let password = Zeroizing::new(
-                rpassword::prompt_password(format!("{username}@{host}'s password: "))
-                    .with_context(|| "Failed to read password")?,
-            );
-            Ok(password)
-        })
-        .await
-        .with_context(|| "Password prompt task failed")?
+        let prompt = format!(
+            "{}@{}'s password: ",
+            escape_field(username),
+            escape_field(host)
+        );
+        ask_password(prompt)
+            .await
+            .context("Failed to read password")
     }
 
     fn auth_context(
