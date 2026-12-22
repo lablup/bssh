@@ -387,9 +387,14 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         config.permit_remote_open.clone()
     };
     output.args("permitremoteopen", &permit_remote_open)?;
-    output.line(
+    // Written as separate arguments: `confirm 3600` must not be quoted.
+    let add_keys_to_agent = config.add_keys_to_agent.unwrap_or_default().to_string();
+    output.args(
         "addkeystoagent",
-        config.add_keys_to_agent.as_deref().unwrap_or("no"),
+        &add_keys_to_agent
+            .split(' ')
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
     )?;
     output.line(
         "controlpersist",
@@ -410,7 +415,6 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
 }
 
 const EMITTED_UNIMPLEMENTED: &[&str] = &[
-    "addkeystoagent",
     "casignaturealgorithms",
     "controlmaster",
     "controlpath",

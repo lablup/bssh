@@ -24,6 +24,7 @@ use std::{
 };
 
 // Internal modules
+mod add_keys_to_agent;
 pub(crate) mod diagnostic;
 mod dump;
 #[cfg(test)]
@@ -45,6 +46,7 @@ mod security;
 #[cfg(test)]
 mod security_fix_tests;
 mod types;
+mod unsupported;
 mod value;
 
 pub(crate) use value::encode as encode_config_value;
@@ -113,12 +115,14 @@ pub(crate) fn validate_trusted_shell_remote_user(user: &str) -> Result<()> {
 }
 
 // Re-export public types
+pub use add_keys_to_agent::{AddKeysMode, AddKeysToAgent};
 pub use dump::render_resolved_config;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };
 pub use types::SshHostConfig;
+pub use unsupported::warn_unsupported_options;
 
 /// SSH configuration parser and resolver
 #[derive(Debug, Clone, Default)]
@@ -202,6 +206,40 @@ impl SshConfig {
             self.hosts.insert(0, overlay);
         }
         Ok(())
+    }
+
+    /// Like [`Self::apply_cli_options`], but number diagnostics by
+    /// `diagnostic_options`, the `-o` arguments as the user typed them.
+    /// `options` also contains entries built from dedicated flags.
+    #[doc(hidden)]
+    pub fn apply_cli_options_with_sources(
+        &mut self,
+        options: &[String],
+        diagnostic_options: &[String],
+    ) -> Result<()> {
+        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+            self.hosts.insert(0, overlay);
+        }
+        self.report_cli_options(diagnostic_options)
+    }
+
+    /// Report unknown `-o` options and record the user's option numbers on the
+    /// already inserted command-line overlay. No dedicated flag produces an
+    /// unimplemented option, so both lists agree on which entry supplies one.
+    fn report_cli_options(&mut self, diagnostic_options: &[String]) -> Result<()> {
+        let reported =
+            parser::parse_cli_options(diagnostic_options, &mut self.reported_diagnostics)?;
+        if let (Some(reported), Some(overlay)) = (reported, self.hosts.first_mut()) {
+            overlay.unimplemented_option_sources = reported.unimplemented_option_sources;
+        }
+        Ok(())
+    }
+
+    /// Whether any block, applicable or not, sets an unimplemented option.
+    pub(crate) fn has_unimplemented_options(&self) -> bool {
+        self.hosts
+            .iter()
+            .any(|host| !host.unimplemented_option_sources.is_empty())
     }
 
     /// Parse SSH configuration from a file with Include support
@@ -315,7 +353,7 @@ impl SshConfig {
         config
             .append_file_for_host(original_path, hostname, &initial, anchor, false)
             .await?;
-        let _ = parser::parse_cli_options(diagnostic_options, &mut config.reported_diagnostics)?;
+        config.report_cli_options(diagnostic_options)?;
         Ok(config)
     }
 
@@ -402,7 +440,7 @@ impl SshConfig {
                     .await?;
             }
         }
-        let _ = parser::parse_cli_options(diagnostic_options, &mut config.reported_diagnostics)?;
+        config.report_cli_options(diagnostic_options)?;
         Ok(config)
     }
 

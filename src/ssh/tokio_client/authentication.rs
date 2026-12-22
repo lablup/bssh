@@ -24,9 +24,18 @@
 //! It also provides server verification methods via `ServerCheckMethod`.
 
 use russh::client::{Handle, Handler};
+use russh::keys::ssh_key::public::KeyData;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
+#[cfg(not(target_os = "windows"))]
+use super::agent_keys::{
+    AddToAgent, AgentCopy, find_agent_copy, is_agent_transport_failure, remember_listed,
+};
+use crate::ssh::ssh_config::AddKeysToAgent;
+use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
 /// An authentification token.
 ///
@@ -54,6 +63,11 @@ pub enum AuthMethod {
         /// `SecurityKeyProvider` for `sk-*` identities; `None` is the
         /// OpenSSH default (`internal`).
         security_key_provider: Option<String>,
+        /// Whether the key is added to the agent once the server accepts it,
+        /// and the agent's copy is preferred over the file.
+        add_keys_to_agent: AddKeysToAgent,
+        /// The public half, when known without decrypting the file.
+        public_key: Option<KeyData>,
     },
     OpenSshCertificateFile {
         key_file_path: PathBuf,
@@ -65,6 +79,9 @@ pub enum AuthMethod {
         /// `SecurityKeyProvider` for `sk-*` identities; `None` is the
         /// OpenSSH default (`internal`).
         security_key_provider: Option<String>,
+        /// Whether the plain key is added to the agent once the server accepts
+        /// the certificate, and the agent's copy is preferred over the file.
+        add_keys_to_agent: AddKeysToAgent,
     },
     PasswordPrompt {
         attempts: u32,
@@ -143,6 +160,8 @@ impl AuthMethod {
             allow_passphrase_prompt: false,
             use_keychain: false,
             security_key_provider: None,
+            add_keys_to_agent: AddKeysToAgent::default(),
+            public_key: None,
         }
     }
 
@@ -160,6 +179,7 @@ impl AuthMethod {
             allow_passphrase_prompt: false,
             use_keychain: false,
             security_key_provider: None,
+            add_keys_to_agent: AddKeysToAgent::default(),
         }
     }
 
@@ -177,6 +197,8 @@ impl AuthMethod {
             allow_passphrase_prompt,
             use_keychain,
             security_key_provider,
+            add_keys_to_agent: AddKeysToAgent::default(),
+            public_key: None,
         }
     }
 
@@ -199,7 +221,32 @@ impl AuthMethod {
             allow_passphrase_prompt,
             use_keychain,
             security_key_provider,
+            add_keys_to_agent: AddKeysToAgent::default(),
         }
+    }
+
+    /// Attach the resolved `AddKeysToAgent` setting. Methods that do not read a
+    /// private key from a configured identity ignore it.
+    pub(crate) fn with_add_keys_to_agent(
+        mut self,
+        setting: AddKeysToAgent,
+        known_public_key: Option<KeyData>,
+    ) -> Self {
+        match &mut self {
+            Self::PrivateKeyFileWithPolicy {
+                add_keys_to_agent,
+                public_key,
+                ..
+            } => {
+                *add_keys_to_agent = setting;
+                *public_key = known_public_key;
+            }
+            Self::OpenSshCertificateFile {
+                add_keys_to_agent, ..
+            } => *add_keys_to_agent = setting,
+            _ => {}
+        }
+        self
     }
 
     pub fn with_password_prompt(attempts: u32) -> Self {
@@ -286,12 +333,12 @@ impl AuthMethod {
         match self {
             Self::PrivateKeyFile { key_file_path, .. }
             | Self::PrivateKeyFileWithPolicy { key_file_path, .. } => {
-                Some(key_file_path.display().to_string())
+                Some(escape_path(key_file_path).into_owned())
             }
             #[cfg(not(target_os = "windows"))]
             Self::PublicKeyFile { key_file_path }
             | Self::AgentPublicKeyFile { key_file_path, .. } => {
-                Some(key_file_path.display().to_string())
+                Some(escape_path(key_file_path).into_owned())
             }
             Self::OpenSshCertificateFile {
                 key_file_path,
@@ -299,14 +346,14 @@ impl AuthMethod {
                 ..
             } => Some(format!(
                 "{} (key {})",
-                certificate_file_path.display(),
-                key_file_path.display()
+                escape_path(certificate_file_path),
+                escape_path(key_file_path)
             )),
             Self::AgentCertificateFile {
                 #[cfg(not(target_os = "windows"))]
                 certificate_file_path,
                 ..
-            } => Some(certificate_file_path.display().to_string()),
+            } => Some(escape_path(certificate_file_path).into_owned()),
             _ => None,
         }
     }
@@ -562,10 +609,10 @@ fn certificate_policy_hashes(
 }
 
 #[cfg(not(target_os = "windows"))]
-const AGENT_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const AGENT_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(not(target_os = "windows"))]
-async fn bounded_agent_setup_operation<T, F>(
+pub(super) async fn bounded_agent_setup_operation<T, F>(
     action: &'static str,
     operation: F,
 ) -> Result<T, super::Error>
@@ -609,18 +656,47 @@ where
     .await
 }
 
+/// Connect to the agent at `SSH_AUTH_SOCK`.
+#[cfg(not(target_os = "windows"))]
+pub(super) async fn connect_agent()
+-> Result<russh::keys::agent::client::AgentClient<tokio::net::UnixStream>, super::Error> {
+    bounded_agent_setup_operation(
+        "connect",
+        connect_when_accepting(russh::keys::agent::client::AgentClient::connect_env),
+    )
+    .await
+}
+
+/// Repeat `connect` while the agent's queue of pending connections is full.
+///
+/// Linux reports that at once as `WouldBlock`. It means the agent is busy, for
+/// example with a `confirm` question, and must not be taken for a missing agent,
+/// which would release the key file. The caller bounds the wait.
+#[cfg(not(target_os = "windows"))]
+async fn connect_when_accepting<T, F, Fut>(mut connect: F) -> Result<T, super::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, russh::keys::Error>>,
+{
+    loop {
+        match connect().await {
+            Err(russh::keys::Error::IO(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            result => return result.map_err(|_| super::Error::AgentConnectionFailed),
+        }
+    }
+}
+
 /// Connect to the agent and bind it for direct authentication, which the agent
 /// requires before it lists or uses destination-constrained keys.
 #[cfg(not(target_os = "windows"))]
-async fn connect_bound_agent<H: Handler>(
+pub(super) async fn connect_bound_agent<H: Handler>(
     handle: &Handle<H>,
 ) -> Result<russh::keys::agent::client::AgentClient<tokio::net::UnixStream>, super::Error> {
-    let mut agent = bounded_agent_setup_operation("connect", async {
-        russh::keys::agent::client::AgentClient::connect_env()
-            .await
-            .map_err(|_| super::Error::AgentConnectionFailed)
-    })
-    .await?;
+    let mut agent = connect_agent().await?;
     bind_agent_session(&mut agent, handle.agent_session_binding(), false).await?;
     Ok(agent)
 }
@@ -633,11 +709,13 @@ async fn bounded_agent_signer_operation<T, F>(
 where
     F: std::future::Future<Output = Result<T, super::Error>>,
 {
-    tokio::time::timeout(AGENT_OPERATION_TIMEOUT, operation)
+    // The agent may be asking its user (a `confirm` key, a touch, a biometric
+    // check) and cannot say so, so a signature gets as long as a prompt.
+    tokio::time::timeout(AUTH_PROMPT_TIMEOUT, operation)
         .await
         .map_err(|_| super::Error::AgentSignerTimeout {
             action,
-            seconds: AGENT_OPERATION_TIMEOUT.as_secs(),
+            seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
         })?
 }
 
@@ -676,7 +754,7 @@ where
     }
 }
 
-const AUTH_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const AUTH_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 static AUTH_PROMPT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
@@ -686,6 +764,11 @@ static KEY_USER_INTERACTION_COUNT: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 fn record_key_user_interaction() {
     KEY_USER_INTERACTION_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Take the process-wide turn to ask the user something.
+pub(super) async fn lock_auth_prompt() -> tokio::sync::MutexGuard<'static, ()> {
+    AUTH_PROMPT_MUTEX.lock().await
 }
 
 pub(super) async fn bounded_auth_prompt<T, F>(
@@ -759,7 +842,7 @@ async fn load_policy_private_key(
             Err(error) => {
                 tracing::warn!(
                     "Failed to retrieve passphrase for '{}' from Keychain: {error}",
-                    key_file_path.display()
+                    escape_path(key_file_path)
                 );
                 None
             }
@@ -779,7 +862,7 @@ async fn load_policy_private_key(
         || async {
             #[cfg(test)]
             record_key_user_interaction();
-            let display_path = key_file_path.display().to_string();
+            let display_path = escape_path(key_file_path).into_owned();
             let prompt_task = tokio::task::spawn_blocking(move || {
                 rpassword::prompt_password(format!("Enter passphrase for key {display_path}: "))
                     .map(Zeroizing::new)
@@ -826,7 +909,7 @@ where
             Ok(key) => return Ok(key),
             Err(error) => tracing::warn!(
                 "Stored Keychain passphrase could not decrypt '{}': {error}; prompting for a replacement",
-                key_file_path.display()
+                escape_path(key_file_path)
             ),
         }
     }
@@ -837,7 +920,7 @@ where
     if let Err(error) = store(passphrase).await {
         tracing::warn!(
             "Failed to store passphrase for '{}' in Keychain: {error}",
-            key_file_path.display()
+            escape_path(key_file_path)
         );
     }
     Ok(key)
@@ -860,6 +943,7 @@ async fn default_hashes<H: Handler>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authenticate_private_key_with_policy<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
@@ -868,6 +952,7 @@ async fn authenticate_private_key_with_policy<H: Handler>(
     accepted: &[String],
     security_key: SecurityKeySource<'_>,
     interactive: bool,
+    add_keys_to_agent: AddKeysToAgent,
 ) -> Result<(), super::Error> {
     let hashes = if accepted.is_empty() {
         default_hashes(handle, &key.algorithm()).await?
@@ -882,32 +967,137 @@ async fn authenticate_private_key_with_policy<H: Handler>(
     }
 
     let public_key = key.public_key().clone();
-    let signer =
-        LocalSigner::for_private_key(key, key_file_path, security_key, interactive).await?;
-    match signer {
-        LocalSigner::Software(key) => {
-            for hash in hashes {
-                let result = handle
-                    .authenticate_publickey(
-                        username,
-                        russh::keys::PrivateKeyWithHashAlg::new(Arc::clone(&key), hash),
-                    )
-                    .await?;
-                if result.success() {
-                    return Ok(());
-                }
-            }
-        }
-        LocalSigner::SecurityKey(mut signer) => {
-            let result = handle
-                .authenticate_publickey_with(username, public_key, None, &mut signer)
-                .await?;
-            if result.success() {
-                return Ok(());
-            }
+    let mut signer = LocalSigner::for_private_key(
+        key,
+        key_file_path,
+        security_key,
+        interactive,
+        add_keys_to_agent,
+        handle.agent_session_binding(),
+    )
+    .await?;
+    for hash in hashes {
+        let result = handle
+            .authenticate_publickey_with(username, public_key.clone(), hash, &mut signer)
+            .await?;
+        if result.success() {
+            return Ok(());
         }
     }
     Err(super::Error::KeyAuthFailed)
+}
+
+/// What the agent did during the authentication of one connection.
+#[derive(Debug, Default)]
+pub(super) struct AgentHistory {
+    /// Key pairs the agent held but did not approve for use.
+    ///
+    /// Neither the agent nor a key file is asked for them again: a declined
+    /// `confirm` question must not be followed by a signature from the same key.
+    declined: HashSet<KeyData>,
+    /// The agent let a request time out and has not answered since.
+    #[cfg(not(target_os = "windows"))]
+    pub(super) unresponsive: bool,
+}
+
+fn ensure_not_declined(history: &AgentHistory, key: &KeyData) -> Result<(), super::Error> {
+    if history.declined.contains(key) {
+        tracing::debug!("Skipping an identity whose key the agent declined to use");
+        return Err(super::Error::KeyAuthFailed);
+    }
+    Ok(())
+}
+
+/// Record `key` when a failed agent signature was the agent's decision, or the
+/// lack of one in time, and not a lost agent connection.
+#[cfg(not(target_os = "windows"))]
+fn note_declined(history: &mut AgentHistory, key: &KeyData, error: &super::Error) {
+    let not_approved = matches!(
+        error,
+        super::Error::AgentSignerTimeout { .. }
+            | super::Error::AgentAuthError(russh::AgentAuthError::Key(_))
+    ) && !is_agent_transport_failure(error);
+    if not_approved {
+        tracing::debug!("The agent did not approve the use of a key: {error}");
+        history.unresponsive |= matches!(error, super::Error::AgentSignerTimeout { .. });
+        history.declined.insert(key.clone());
+    }
+}
+
+/// Authenticate with the agent's copy of a configured identity, if it has one.
+///
+/// Returns `None` when the identity's file has to be used: the setting is off,
+/// the agent does not hold the key, or the agent is unreachable. There is no
+/// point in adding the key to an unreachable agent, so `setting` is then
+/// switched off for this attempt. An agent that holds the key and does not
+/// approve its use decides for the file as well, as in OpenSSH.
+#[cfg(not(target_os = "windows"))]
+async fn authenticate_with_agent_copy<H: Handler>(
+    handle: &mut Handle<H>,
+    username: &String,
+    public_key: &KeyData,
+    certificate: Option<&russh::keys::ssh_key::Certificate>,
+    accepted: &[String],
+    setting: &mut AddKeysToAgent,
+    history: &mut AgentHistory,
+) -> Option<Result<(), super::Error>> {
+    use russh::keys::agent::AgentIdentity;
+
+    if !setting.is_enabled() {
+        return None;
+    }
+    let (mut agent, identity) = match find_agent_copy(handle, public_key, history).await {
+        AgentCopy::Held(agent, identity) => (agent, *identity),
+        AgentCopy::NotHeld => return None,
+        AgentCopy::Unavailable => {
+            *setting = AddKeysToAgent::default();
+            return None;
+        }
+        AgentCopy::Busy => {
+            history.declined.insert(public_key.clone());
+            return Some(Err(super::Error::KeyAuthFailed));
+        }
+    };
+    let result = match (certificate, identity) {
+        (Some(certificate), identity) => {
+            let mut signer = AgentIdentitySigner { agent, identity };
+            authenticate_agent_certificate(
+                handle,
+                username,
+                certificate,
+                accepted,
+                &mut signer,
+                history,
+            )
+            .await
+        }
+        (None, AgentIdentity::PublicKey { key, .. }) => {
+            authenticate_agent_public_key(handle, username, &key, accepted, &mut agent, history)
+                .await
+        }
+        (None, AgentIdentity::Certificate { .. }) => return None,
+    };
+    match result {
+        Err(error) if is_agent_transport_failure(&error) => {
+            tracing::debug!("Lost the agent while signing with a configured identity: {error}");
+            *setting = AddKeysToAgent::default();
+            None
+        }
+        result => Some(result),
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn authenticate_with_agent_copy<H: Handler>(
+    _handle: &mut Handle<H>,
+    _username: &String,
+    _public_key: &KeyData,
+    _certificate: Option<&russh::keys::ssh_key::Certificate>,
+    _accepted: &[String],
+    _setting: &mut AddKeysToAgent,
+    _history: &mut AgentHistory,
+) -> Option<Result<(), super::Error>> {
+    None
 }
 
 /// How an `sk-*` identity reaches its provider: the raw `SecurityKeyProvider`
@@ -922,7 +1112,13 @@ struct SecurityKeySource<'a> {
 /// through the configured security-key provider.
 #[derive(Debug)]
 enum LocalSigner {
-    Software(Arc<russh::keys::PrivateKey>),
+    Software {
+        key: Arc<russh::keys::PrivateKey>,
+        /// Taken by the first signature, which is only requested after the
+        /// server accepted the key.
+        #[cfg(not(target_os = "windows"))]
+        add_to_agent: Option<AddToAgent>,
+    },
     SecurityKey(super::security_key_signer::SecurityKeySigner),
 }
 
@@ -936,9 +1132,19 @@ impl LocalSigner {
         path: &std::path::Path,
         security_key: SecurityKeySource<'_>,
         interactive: bool,
+        add_keys_to_agent: AddKeysToAgent,
+        agent_binding: Option<&russh::keys::agent::AgentSessionBinding>,
     ) -> Result<Self, super::Error> {
+        #[cfg(target_os = "windows")]
+        let _ = agent_binding;
         match super::security_key_signer::SecurityKeyIdentity::from_private_key(&key, path) {
             Some(identity) => {
+                if add_keys_to_agent.is_enabled() {
+                    tracing::debug!(
+                        "Not adding security key '{}' to the agent: its provider cannot be passed on",
+                        escape_path(path)
+                    );
+                }
                 let provider = match security_key.preopened {
                     Some(provider) => provider,
                     None => {
@@ -957,7 +1163,16 @@ impl LocalSigner {
                     ),
                 ))
             }
-            None => Ok(Self::Software(Arc::new(key))),
+            None => Ok(Self::Software {
+                key: Arc::new(key),
+                #[cfg(not(target_os = "windows"))]
+                add_to_agent: add_keys_to_agent.is_enabled().then(|| AddToAgent {
+                    setting: add_keys_to_agent,
+                    path: path.to_path_buf(),
+                    interactive,
+                    binding: agent_binding.cloned(),
+                }),
+            }),
         }
     }
 }
@@ -972,7 +1187,15 @@ impl russh::Signer for LocalSigner {
         to_sign: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
         match self {
-            Self::Software(private_key) => {
+            Self::Software {
+                key: private_key,
+                #[cfg(not(target_os = "windows"))]
+                add_to_agent,
+            } => {
+                #[cfg(not(target_os = "windows"))]
+                if let Some(request) = add_to_agent.take() {
+                    request.run(private_key).await;
+                }
                 let signature = sign_local_private_key(Arc::clone(private_key), hash_alg, &to_sign);
                 complete_local_signature(to_sign, signature)
             }
@@ -1030,7 +1253,29 @@ async fn authenticate_certificate_file<H: Handler>(
     allow_passphrase_prompt: bool,
     use_keychain: bool,
     security_key_provider: Option<String>,
+    mut add_keys_to_agent: AddKeysToAgent,
+    history: &mut AgentHistory,
 ) -> Result<(), super::Error> {
+    // Problems with the certificate are reported below, after the key.
+    let certificate = russh::keys::load_openssh_certificate(&certificate_file_path);
+    if let Ok(certificate) = &certificate
+        && certificate.cert_type() == russh::keys::ssh_key::certificate::CertType::User
+    {
+        ensure_not_declined(history, certificate.public_key())?;
+        if let Some(result) = authenticate_with_agent_copy(
+            handle,
+            username,
+            certificate.public_key(),
+            Some(certificate),
+            &accepted,
+            &mut add_keys_to_agent,
+            history,
+        )
+        .await
+        {
+            return result;
+        }
+    }
     let preopened_provider = super::security_key_signer::preflight_security_key_file(
         security_key_provider.as_deref(),
         &key_file_path,
@@ -1043,24 +1288,23 @@ async fn authenticate_certificate_file<H: Handler>(
         use_keychain,
     )
     .await?;
-    let certificate =
-        russh::keys::load_openssh_certificate(&certificate_file_path).map_err(|error| {
-            super::Error::AuthenticationPolicy(format!(
-                "unable to load certificate '{}': {error}",
-                certificate_file_path.display()
-            ))
-        })?;
+    let certificate = certificate.map_err(|error| {
+        super::Error::AuthenticationPolicy(format!(
+            "unable to load certificate '{}': {error}",
+            escape_path(&certificate_file_path)
+        ))
+    })?;
     if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
         return Err(super::Error::AuthenticationPolicy(format!(
             "certificate '{}' is not a user certificate",
-            certificate_file_path.display()
+            escape_path(&certificate_file_path)
         )));
     }
     if certificate.public_key() != key.public_key().key_data() {
         return Err(super::Error::AuthenticationPolicy(format!(
             "certificate '{}' does not match private key '{}'",
-            certificate_file_path.display(),
-            key_file_path.display()
+            escape_path(&certificate_file_path),
+            escape_path(&key_file_path)
         )));
     }
     let hashes = if accepted.is_empty() {
@@ -1083,6 +1327,8 @@ async fn authenticate_certificate_file<H: Handler>(
             preopened: preopened_provider,
         },
         allow_passphrase_prompt,
+        add_keys_to_agent,
+        handle.agent_session_binding(),
     )
     .await?;
     for hash in hashes {
@@ -1110,7 +1356,7 @@ async fn authenticate_password_prompt<H: Handler>(
     }
 
     for _ in 0..attempts {
-        let prompt_username = username.to_owned();
+        let prompt_username = escape_field(username).into_owned();
         let password = serialized_bounded_auth_prompt("password", move || async move {
             let prompt_task = tokio::task::spawn_blocking(move || {
                 rpassword::prompt_password(format!("{prompt_username}'s password: "))
@@ -1139,6 +1385,7 @@ async fn authenticate_agent_public_key_file<H: Handler>(
     username: &String,
     key_file_path: PathBuf,
     accepted: &[String],
+    history: &mut AgentHistory,
 ) -> Result<(), super::Error> {
     use russh::keys::agent::AgentIdentity;
 
@@ -1167,19 +1414,83 @@ async fn authenticate_agent_public_key_file<H: Handler>(
     let Some(matching_key) = matching_key else {
         return Err(super::Error::KeyAuthFailed);
     };
+    authenticate_agent_public_key(
+        handle,
+        username,
+        &matching_key,
+        accepted,
+        &mut agent,
+        history,
+    )
+    .await
+}
+
+/// Offer one plain key held by the agent, unless it was declined before.
+#[cfg(not(target_os = "windows"))]
+async fn authenticate_agent_public_key<H, S>(
+    handle: &mut Handle<H>,
+    username: &String,
+    key: &russh::keys::PublicKey,
+    accepted: &[String],
+    signer: &mut S,
+    history: &mut AgentHistory,
+) -> Result<(), super::Error>
+where
+    H: Handler,
+    S: russh::Signer<Error = russh::AgentAuthError> + Send,
+{
+    ensure_not_declined(history, key.key_data())?;
     let hashes = if accepted.is_empty() {
-        default_hashes(handle, &matching_key.algorithm()).await?
+        default_hashes(handle, &key.algorithm()).await?
     } else {
-        policy_hashes(&matching_key.algorithm(), accepted)
+        policy_hashes(&key.algorithm(), accepted)
     };
     for hash in hashes {
         let mut signer = BoundedAgentSigner {
-            signer: &mut agent,
+            signer: &mut *signer,
             action: "sign public key",
         };
         let result = handle
-            .authenticate_publickey_with(username, matching_key.clone(), hash, &mut signer)
-            .await?;
+            .authenticate_publickey_with(username, key.clone(), hash, &mut signer)
+            .await
+            .inspect_err(|error| note_declined(history, key.key_data(), error))?;
+        if result.success() {
+            return Ok(());
+        }
+    }
+    Err(super::Error::KeyAuthFailed)
+}
+
+/// Offer `certificate`, signing with a key held by the agent, unless that key
+/// was declined before.
+#[cfg(not(target_os = "windows"))]
+async fn authenticate_agent_certificate<H, S>(
+    handle: &mut Handle<H>,
+    username: &String,
+    certificate: &russh::keys::ssh_key::Certificate,
+    accepted: &[String],
+    signer: &mut S,
+    history: &mut AgentHistory,
+) -> Result<(), super::Error>
+where
+    H: Handler,
+    S: russh::Signer<Error = russh::AgentAuthError> + Send,
+{
+    ensure_not_declined(history, certificate.public_key())?;
+    let hashes = if accepted.is_empty() {
+        default_hashes(handle, &certificate.algorithm()).await?
+    } else {
+        certificate_policy_hashes(&certificate.algorithm(), accepted)
+    };
+    for hash in hashes {
+        let mut signer = BoundedAgentSigner {
+            signer: &mut *signer,
+            action: "sign certificate",
+        };
+        let result = handle
+            .authenticate_certificate_with(username, certificate.clone(), hash, &mut signer)
+            .await
+            .inspect_err(|error| note_declined(history, certificate.public_key(), error))?;
         if result.success() {
             return Ok(());
         }
@@ -1192,6 +1503,7 @@ async fn authenticate_agent_with_policy<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
     accepted: &[String],
+    history: &mut AgentHistory,
 ) -> Result<(), super::Error> {
     use russh::keys::agent::AgentIdentity;
 
@@ -1206,55 +1518,36 @@ async fn authenticate_agent_with_policy<H: Handler>(
     if identities.is_empty() {
         return Err(super::Error::AgentNoIdentities);
     }
+    remember_listed(&identities);
 
     for identity in identities {
-        match identity {
+        let result = match &identity {
             AgentIdentity::PublicKey { key, .. } => {
-                let hashes = if accepted.is_empty() {
-                    default_hashes(handle, &key.algorithm()).await?
-                } else {
-                    policy_hashes(&key.algorithm(), accepted)
-                };
-                for hash in hashes {
-                    let mut signer = BoundedAgentSigner {
-                        signer: &mut agent,
-                        action: "sign public key",
-                    };
-                    let result = handle
-                        .authenticate_publickey_with(username, key.clone(), hash, &mut signer)
-                        .await?;
-                    if result.success() {
-                        return Ok(());
-                    }
-                }
+                authenticate_agent_public_key(handle, username, key, accepted, &mut agent, history)
+                    .await
             }
-            AgentIdentity::Certificate { certificate, .. }
-                if certificate_allowed(&certificate, accepted) =>
-            {
-                let hashes = if accepted.is_empty() {
-                    default_hashes(handle, &certificate.algorithm()).await?
-                } else {
-                    certificate_policy_hashes(&certificate.algorithm(), accepted)
-                };
-                for hash in hashes {
-                    let mut signer = BoundedAgentSigner {
-                        signer: &mut agent,
-                        action: "sign certificate",
-                    };
-                    let result = handle
-                        .authenticate_certificate_with(
-                            username,
-                            certificate.clone(),
-                            hash,
-                            &mut signer,
-                        )
-                        .await?;
-                    if result.success() {
-                        return Ok(());
-                    }
-                }
+            AgentIdentity::Certificate { certificate, .. } => {
+                authenticate_agent_certificate(
+                    handle,
+                    username,
+                    certificate,
+                    accepted,
+                    &mut agent,
+                    history,
+                )
+                .await
             }
-            AgentIdentity::Certificate { .. } => {}
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(super::Error::KeyAuthFailed) => {}
+            // The agent refused this key; its other identities may still work.
+            // Any other failure ends the method: after a lost connection, a
+            // timeout, or a malformed reply the stream is no longer in step.
+            Err(super::Error::AgentAuthError(russh::AgentAuthError::Key(
+                russh::keys::Error::AgentFailure,
+            ))) => {}
+            Err(error) => return Err(error),
         }
     }
 
@@ -1290,18 +1583,19 @@ async fn authenticate_agent_certificate_file<H: Handler>(
     username: &String,
     certificate_file_path: PathBuf,
     accepted: &[String],
+    history: &mut AgentHistory,
 ) -> Result<(), super::Error> {
     let certificate =
         russh::keys::load_openssh_certificate(&certificate_file_path).map_err(|error| {
             super::Error::AuthenticationPolicy(format!(
                 "unable to load certificate '{}': {error}",
-                certificate_file_path.display()
+                escape_path(&certificate_file_path)
             ))
         })?;
     if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
         return Err(super::Error::AuthenticationPolicy(format!(
             "certificate '{}' is not a user certificate",
-            certificate_file_path.display()
+            escape_path(&certificate_file_path)
         )));
     }
     if !certificate_allowed(&certificate, accepted) {
@@ -1326,25 +1620,15 @@ async fn authenticate_agent_certificate_file<H: Handler>(
         return Err(super::Error::KeyAuthFailed);
     };
     let mut signer = AgentIdentitySigner { agent, identity };
-
-    let hashes = if accepted.is_empty() {
-        default_hashes(handle, &certificate.algorithm()).await?
-    } else {
-        certificate_policy_hashes(&certificate.algorithm(), accepted)
-    };
-    for hash in hashes {
-        let mut bounded_signer = BoundedAgentSigner {
-            signer: &mut signer,
-            action: "sign certificate",
-        };
-        let result = handle
-            .authenticate_certificate_with(username, certificate.clone(), hash, &mut bounded_signer)
-            .await?;
-        if result.success() {
-            return Ok(());
-        }
-    }
-    Err(super::Error::KeyAuthFailed)
+    authenticate_agent_certificate(
+        handle,
+        username,
+        &certificate,
+        accepted,
+        &mut signer,
+        history,
+    )
+    .await
 }
 
 /// Try an ordered authentication plan on one established SSH transport.
@@ -1354,7 +1638,7 @@ pub(crate) async fn authenticate<H: Handler>(
     auth: AuthMethod,
 ) -> Result<(), super::Error> {
     let AuthMethod::Methods(methods) = auth else {
-        return authenticate_single(handle, username, auth).await;
+        return authenticate_single(handle, username, auth, &mut AgentHistory::default()).await;
     };
 
     if methods.is_empty() {
@@ -1365,6 +1649,7 @@ pub(crate) async fn authenticate<H: Handler>(
 
     let mut attempted = Vec::new();
     let mut attempted_identities = Vec::new();
+    let mut history = AgentHistory::default();
     for method in methods {
         let label = method.label();
         if !attempted.contains(&label) {
@@ -1375,7 +1660,7 @@ pub(crate) async fn authenticate<H: Handler>(
         {
             attempted_identities.push(identity);
         }
-        match authenticate_single(handle, username, method).await {
+        match authenticate_single(handle, username, method, &mut history).await {
             Ok(()) => return Ok(()),
             Err(error) if is_retryable_rejection(&error) => {}
             Err(error) => return Err(error),
@@ -1425,6 +1710,7 @@ async fn authenticate_single<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
     auth: AuthMethod,
+    history: &mut AgentHistory,
 ) -> Result<(), super::Error> {
     use russh::client::KeyboardInteractiveAuthResponse;
 
@@ -1479,7 +1765,25 @@ async fn authenticate_single<H: Handler>(
             allow_passphrase_prompt,
             use_keychain,
             security_key_provider,
+            mut add_keys_to_agent,
+            public_key,
         } => {
+            if let Some(public_key) = &public_key {
+                ensure_not_declined(history, public_key)?;
+                if let Some(result) = authenticate_with_agent_copy(
+                    handle,
+                    username,
+                    public_key,
+                    None,
+                    &accepted_algorithms,
+                    &mut add_keys_to_agent,
+                    history,
+                )
+                .await
+                {
+                    return result;
+                }
+            }
             let preopened_provider = super::security_key_signer::preflight_security_key_file(
                 security_key_provider.as_deref(),
                 &key_file_path,
@@ -1492,6 +1796,9 @@ async fn authenticate_single<H: Handler>(
                 use_keychain,
             )
             .await?;
+            // The public half may only be known now, for example for an
+            // encrypted PEM key without a `.pub` file.
+            ensure_not_declined(history, key.public_key().key_data())?;
             authenticate_private_key_with_policy(
                 handle,
                 username,
@@ -1503,6 +1810,7 @@ async fn authenticate_single<H: Handler>(
                     preopened: preopened_provider,
                 },
                 allow_passphrase_prompt,
+                add_keys_to_agent,
             )
             .await?;
         }
@@ -1514,6 +1822,7 @@ async fn authenticate_single<H: Handler>(
             allow_passphrase_prompt,
             use_keychain,
             security_key_provider,
+            add_keys_to_agent,
         } => {
             authenticate_certificate_file(
                 handle,
@@ -1525,6 +1834,8 @@ async fn authenticate_single<H: Handler>(
                 allow_passphrase_prompt,
                 use_keychain,
                 security_key_provider,
+                add_keys_to_agent,
+                history,
             )
             .await?;
         }
@@ -1615,6 +1926,7 @@ async fn authenticate_single<H: Handler>(
                 username,
                 key_file_path,
                 &accepted_algorithms,
+                history,
             )
             .await?;
         }
@@ -1622,7 +1934,7 @@ async fn authenticate_single<H: Handler>(
         AuthMethod::AgentWithPolicy {
             accepted_algorithms,
         } => {
-            authenticate_agent_with_policy(handle, username, &accepted_algorithms).await?;
+            authenticate_agent_with_policy(handle, username, &accepted_algorithms, history).await?;
         }
         #[cfg(not(target_os = "windows"))]
         AuthMethod::AgentCertificateFile {
@@ -1634,6 +1946,7 @@ async fn authenticate_single<H: Handler>(
                 username,
                 certificate_file_path,
                 &accepted_algorithms,
+                history,
             )
             .await?;
         }
@@ -2115,9 +2428,14 @@ mod policy_execution_tests {
             false,
             Some("none".to_string()),
         );
-        let error = authenticate_single(&mut handle, &"user".to_string(), method)
-            .await
-            .unwrap_err();
+        let error = authenticate_single(
+            &mut handle,
+            &"user".to_string(),
+            method,
+            &mut AgentHistory::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, super::super::Error::SecurityKeyUnavailable { .. }),
             "{error:?}"
@@ -2387,6 +2705,52 @@ mod policy_execution_tests {
         ));
     }
 
+    #[test]
+    fn identity_descriptions_escape_control_characters() {
+        let path = "id\u{1b}[2J\n";
+        for method in [
+            AuthMethod::with_key_file(path, None),
+            AuthMethod::with_certificate_file(path, path, None, Vec::new()),
+            AuthMethod::with_agent_certificate_file(path, Vec::new()),
+        ] {
+            let description = method.identity_description().unwrap();
+            assert!(!description.chars().any(char::is_control), "{method:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_full_agent_queue_is_waited_for_and_is_not_a_missing_agent() {
+        use std::io::ErrorKind;
+
+        let failure = |kind: ErrorKind| russh::keys::Error::IO(kind.into());
+        let mut attempts = 0;
+        let connected = connect_when_accepting(|| {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(failure(ErrorKind::WouldBlock))
+            } else {
+                Ok(())
+            })
+        });
+        assert!(connected.await.is_ok());
+
+        let full = || std::future::ready(Err::<(), _>(failure(ErrorKind::WouldBlock)));
+        let error = bounded_agent_setup_operation("connect", connect_when_accepting(full))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            super::super::Error::AgentOperationTimeout { .. }
+        ));
+
+        let refused = || std::future::ready(Err::<(), _>(failure(ErrorKind::ConnectionRefused)));
+        assert!(matches!(
+            connect_when_accepting(refused).await,
+            Err(super::super::Error::AgentConnectionFailed)
+        ));
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[tokio::test(start_paused = true)]
     async fn agent_setup_operations_have_a_retryable_typed_timeout_bound() {
@@ -2420,7 +2784,7 @@ mod policy_execution_tests {
             &error,
             super::super::Error::AgentSignerTimeout {
                 action: "sign certificate",
-                seconds: 5,
+                seconds: 30,
             }
         ));
         assert!(is_retryable_rejection(&error));

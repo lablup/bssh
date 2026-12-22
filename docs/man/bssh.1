@@ -1039,21 +1039,64 @@ Example:
 
 .TP
 .B AddKeysToAgent
-Specifies whether keys should be automatically added to the SSH agent after successful authentication.
+Specifies whether a private key read from a file is added to the agent at
+.BR SSH_AUTH_SOCK .
+The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting (with a single destination,
+.B Match
+blocks are evaluated for the destination only, and its jump hosts reuse the results); when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
+With any value other than
+.BR no ,
+a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
+The key file is used when the agent is unreachable, does not list the key, or closes the connection before it answers, and a problem with adding a key never fails the connection.
+When the agent holds the key but refuses to sign, for example because its
+.B confirm
+question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys when the option is
+.BR no .
+The option has no effect when
+.B IdentityAgent
+is
+.B none
+or names another socket than
+.BR SSH_AUTH_SOCK ,
+because bssh cannot use that agent yet.
+Use
+.B -vvv
+to see why a key was not added. FIDO security keys
+.RB ( sk-* )
+are not added. Added keys have an empty comment, so
+.B ssh-add -l
+shows no file name for them.
 Possible values:
 .RS
 .IP \[bu] 2
 .B yes
-- Automatically add keys to agent
+(or
+.BR true )
+- Add keys without asking
 .IP \[bu] 2
 .B no
+(or
+.BR false )
 - Do not add keys (default)
 .IP \[bu] 2
 .B ask
-- Ask user before adding
+- Ask on the terminal before adding. Without a terminal, with BatchMode, or without an answer within 30 seconds the key is not added and the connection continues
 .IP \[bu] 2
 .B confirm
-- Require confirmation for each use after adding
+- Add keys so that the agent asks for confirmation before each use
+.IP \[bu] 2
+.I time
+- Same as
+.BR yes ,
+and the agent removes the key after this time (for example
+.B 1h
+or
+.BR 1h30m ;
+0 means no limit)
+.IP \[bu] 2
+.B confirm
+.I time
+- Confirmation for each use and a time limit
 .RE
 .IP
 Example:
@@ -1072,7 +1115,7 @@ prints the value as
 .IP
 Example:
 .nf
-.I IgnoreUnknown UseKeychain,AddKeysToAgent
+.I IgnoreUnknown UseKeychain,GSSAPITrustDns
 .fi
 
 .TP
@@ -1109,7 +1152,11 @@ Example:
 
 .TP
 .B IdentityAgent
-Specifies the path to the SSH agent socket to use for authentication.
+Specifies the path to the SSH agent socket to use for authentication. bssh parses this option and shows it with
+.B -G
+but does not apply it yet; set
+.B SSH_AUTH_SOCK
+instead.
 Allows integration with custom agent implementations like 1Password, gpg-agent, etc.
 Special values:
 .RS
@@ -1142,7 +1189,9 @@ Example:
 
 .TP
 .B RequiredRSASize
-Specifies the minimum RSA key size in bits that will be accepted.
+Specifies the minimum RSA key size in bits that will be accepted. bssh parses this option and shows it with
+.B -G
+but does not enforce it yet.
 Valid range is 1024-16384 bits.
 OpenSSH 9.0+ default is 2048 bits. Using values below 2048 will generate a warning.
 Added in OpenSSH 8.7 (2021).
@@ -1152,7 +1201,9 @@ Example:
 
 .TP
 .B FingerprintHash
-Specifies the hash algorithm to use when displaying SSH key fingerprints.
+Specifies the hash algorithm to use when displaying SSH key fingerprints. bssh parses this option and shows it with
+.B -G
+but does not apply it yet.
 Possible values:
 .RS
 .IP \[bu] 2

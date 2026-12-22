@@ -553,14 +553,17 @@ impl AuthContext {
                     ));
                     continue;
                 }
-                explicit_certificates.push(AuthMethod::with_configured_certificate_file(
-                    &identity.path,
-                    certificate_path,
-                    accepted.clone(),
-                    !self.policy.batch_mode,
-                    use_keychain,
-                    self.policy.security_key_provider.clone(),
-                ));
+                explicit_certificates.push(
+                    AuthMethod::with_configured_certificate_file(
+                        &identity.path,
+                        certificate_path,
+                        accepted.clone(),
+                        !self.policy.batch_mode,
+                        use_keychain,
+                        self.policy.security_key_provider.clone(),
+                    )
+                    .with_add_keys_to_agent(self.policy.add_keys_to_agent, None),
+                );
             }
         }
 
@@ -663,14 +666,17 @@ impl AuthContext {
             }
 
             for certificate_path in certificate_paths {
-                methods.push(AuthMethod::with_configured_certificate_file(
-                    &identity.path,
-                    certificate_path,
-                    accepted.clone(),
-                    allow_passphrase_prompt,
-                    use_keychain,
-                    self.policy.security_key_provider.clone(),
-                ));
+                methods.push(
+                    AuthMethod::with_configured_certificate_file(
+                        &identity.path,
+                        certificate_path,
+                        accepted.clone(),
+                        allow_passphrase_prompt,
+                        use_keychain,
+                        self.policy.security_key_provider.clone(),
+                    )
+                    .with_add_keys_to_agent(self.policy.add_keys_to_agent, None),
+                );
             }
             if let Some(name) = identity
                 .algorithm
@@ -686,13 +692,19 @@ impl AuthContext {
             if identity.algorithm.as_ref().is_none_or(|algorithm| {
                 crate::ssh::tokio_client::authentication::public_key_allowed(algorithm, &accepted)
             }) {
-                methods.push(AuthMethod::with_configured_key_file(
-                    &identity.path,
-                    accepted.clone(),
-                    allow_passphrase_prompt,
-                    use_keychain,
-                    self.policy.security_key_provider.clone(),
-                ));
+                methods.push(
+                    AuthMethod::with_configured_key_file(
+                        &identity.path,
+                        accepted.clone(),
+                        allow_passphrase_prompt,
+                        use_keychain,
+                        self.policy.security_key_provider.clone(),
+                    )
+                    .with_add_keys_to_agent(
+                        self.policy.add_keys_to_agent,
+                        identity.public_key.clone(),
+                    ),
+                );
             }
         }
     }

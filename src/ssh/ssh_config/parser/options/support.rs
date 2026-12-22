@@ -37,7 +37,7 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
     ("port", "port", Runtime(NodeResolution)),
     ("identityfile", "identityfile", Runtime(Authentication)),
     ("identitiesonly", "identitiesonly", Runtime(Authentication)),
-    ("addkeystoagent", "addkeystoagent", Unimplemented),
+    ("addkeystoagent", "addkeystoagent", Runtime(Authentication)),
     ("identityagent", "identityagent", Unimplemented),
     (
         "pubkeyacceptedalgorithms",
@@ -316,8 +316,8 @@ mod tests {
     use std::collections::HashSet;
 
     const ACCEPTED_SPELLING_COUNT: usize = 109;
-    const RUNTIME_SPELLING_COUNT: usize = 65;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 44;
+    const RUNTIME_SPELLING_COUNT: usize = 66;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 43;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -364,6 +364,7 @@ mod tests {
             ("port", NodeResolution),
             ("identityfile", Authentication),
             ("identitiesonly", Authentication),
+            ("addkeystoagent", Authentication),
             ("pubkeyacceptedalgorithms", Authentication),
             ("certificatefile", Authentication),
             ("pubkeyauthentication", Authentication),
@@ -443,7 +444,6 @@ mod tests {
     #[test]
     fn unimplemented_keywords_are_exactly_the_audited_named_set() {
         let expected = [
-            "addkeystoagent",
             "identityagent",
             "kbdinteractiveauthentication",
             "gssapiauthentication",

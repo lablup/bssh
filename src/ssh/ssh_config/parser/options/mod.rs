@@ -77,12 +77,11 @@ pub fn parse_option(
                 .entry(keyword.to_string())
                 .or_insert_with(|| args.to_vec());
         }
-        if reported_diagnostics.insert(format!("unsupported:{keyword}")) && emit_diagnostics {
-            let location = source.location();
-            crate::warningln!(
-                "Unsupported SSH config option '{keyword}' at {location}; bssh parses this value for inspection but does not implement its runtime behavior"
-            );
-        }
+        // Whether this applies to a destination is unknown while parsing, so
+        // `unsupported::warn_unsupported_options` reports it after resolution.
+        host.unimplemented_option_sources
+            .entry(keyword.to_string())
+            .or_insert_with(|| source.location());
     }
 
     match keyword {

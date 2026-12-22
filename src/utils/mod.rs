@@ -13,11 +13,14 @@
 // limitations under the License.
 
 pub mod buffer_pool;
+pub(crate) mod convtime;
 pub mod diagnostics;
 pub mod fs;
 pub mod logging;
 pub mod output;
 pub mod sanitize;
+#[cfg(unix)]
+pub(crate) mod tty;
 pub mod yaml_scalar;
 
 pub use buffer_pool::{BufferPool, PooledBuffer, global_buffer_pool};

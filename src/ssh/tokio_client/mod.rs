@@ -15,6 +15,8 @@
 
 // Module declarations
 pub mod address_family;
+#[cfg(not(target_os = "windows"))]
+mod agent_keys;
 pub(crate) mod algorithms;
 pub mod auth_policy;
 pub mod authentication;

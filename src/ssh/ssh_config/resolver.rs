@@ -233,6 +233,16 @@ fn scopes_match(
 
 /// Merge a matching block using OpenSSH's first-obtained-value rule.
 pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfig) {
+    // The location must stay the one that supplies the retained value, so a
+    // valued directive also replaces the location of an earlier valueless one.
+    for (keyword, location) in &overlay.unimplemented_option_sources {
+        let supplies_value = overlay.unimplemented_options.contains_key(keyword)
+            && !base.unimplemented_options.contains_key(keyword);
+        if supplies_value || !base.unimplemented_option_sources.contains_key(keyword) {
+            base.unimplemented_option_sources
+                .insert(keyword.clone(), location.clone());
+        }
+    }
     for (keyword, value) in &overlay.unimplemented_options {
         base.unimplemented_options
             .entry(keyword.clone())
@@ -561,7 +571,7 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
         base.identities_only = overlay.identities_only;
     }
     if base.add_keys_to_agent.is_none() && overlay.add_keys_to_agent.is_some() {
-        base.add_keys_to_agent = overlay.add_keys_to_agent.clone();
+        base.add_keys_to_agent = overlay.add_keys_to_agent;
     }
     if base.identity_agent.is_none() && overlay.identity_agent.is_some() {
         base.identity_agent = overlay.identity_agent.clone();

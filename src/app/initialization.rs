@@ -239,7 +239,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     };
     if !overrides_preprocessed {
         ssh_config
-            .apply_cli_options(&ssh_config_overrides)
+            .apply_cli_options_with_sources(&ssh_config_overrides, &cli.ssh_options)
             .context("Failed to apply command-line SSH options")?;
     }
 

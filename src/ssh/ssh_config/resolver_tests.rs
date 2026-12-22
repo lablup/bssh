@@ -483,7 +483,10 @@ Host example.com
         let config = find_host_config(&hosts, "example.com");
 
         // Should inherit UseKeychain from global block
-        assert_eq!(config.add_keys_to_agent, Some("yes".to_string()));
+        assert_eq!(
+            config.add_keys_to_agent.map(|value| value.to_string()),
+            Some("true".to_string())
+        );
         assert_eq!(config.use_keychain, Some(true));
     }
 
