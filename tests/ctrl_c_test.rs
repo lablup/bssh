@@ -372,3 +372,22 @@ async fn hosts_go_on_after_one_press_when_another_is_done() {
         }
     }
 }
+
+/// Not about Ctrl+C, but it needs the same servers. The files used to end up
+/// under the absolute local path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_given_by_a_relative_path_keeps_its_structure() {
+    let (port, log) = start_server("nothing", None).await;
+    let work = workspace(port, port);
+    std::fs::create_dir_all(work.root.join("tree/top")).unwrap();
+    std::fs::write(work.root.join("tree/top/file"), "").unwrap();
+    // The upload fails, because the server has no SFTP.
+    let (_, output) = work
+        .run(&["-H", "a", "upload", "-r", "tree", "/unused/"])
+        .await;
+    let log = log.lock().unwrap().clone();
+    assert!(
+        log.contains(&"mkdir -p -- '/unused/top'".to_string()),
+        "{log:?} {output}"
+    );
+}

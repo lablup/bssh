@@ -146,8 +146,9 @@ pub async fn upload_file(
     let mut total_failed = 0;
 
     // For recursive uploads, determine the base directory to preserve structure
-    let base_dir = if params.recursive && source.is_dir() {
-        Some(source)
+    // The files carry the validated path, which is absolute without symlinks
+    let base_dir = if params.recursive && validated_source.is_dir() {
+        Some(validated_source.as_path())
     } else if params.recursive && !files.is_empty() {
         // For glob patterns with recursive, find common parent
         files.first().and_then(|f| f.parent())
