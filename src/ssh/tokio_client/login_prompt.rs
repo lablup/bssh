@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -249,18 +249,30 @@ pub(super) struct Notice {
     _cancel: CancelOnDrop,
 }
 
-/// Show `text` with `program`. The notice counts as a question, so it waits for
-/// its turn, and the next question waits until the program has ended.
-pub(super) async fn show_notice(program: OsString, text: String, limit: Duration) -> Notice {
-    let turn = lock_auth_prompt().await;
+/// Show `text` with `program` for at most `limit`.
+///
+/// A notice asks nothing, so nobody waits for it. It takes no turn, does not
+/// disturb the TUI, and makes way for every question: its program is ended and
+/// started again afterwards. Two programs therefore never run at once.
+pub(super) fn show_notice(program: OsString, text: String, limit: Duration) -> Notice {
     let cancelled = Arc::new(AtomicBool::new(false));
     let notice = Notice {
         _cancel: CancelOnDrop(Arc::clone(&cancelled)),
     };
+    let deadline = Instant::now() + limit;
     // Not waited for: it ends by itself.
     drop(tokio::task::spawn_blocking(move || {
-        let _turn = turn;
-        crate::utils::ask::show_notice(&program, &text, limit, &cancelled);
+        let is_over = || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
+        while !is_over() {
+            if prompt_is_due() {
+                std::thread::sleep(crate::utils::tty::POLL_INTERVAL);
+                continue;
+            }
+            let must_end = || is_over() || prompt_is_due();
+            if crate::utils::ask::show_notice(&program, &text, &must_end) {
+                break;
+            }
+        }
     }));
     notice
 }
@@ -285,7 +297,10 @@ where
                     seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
                 }
             } else {
-                super::Error::IoError(error)
+                super::Error::AuthenticationPromptFailed {
+                    prompt: kind,
+                    reason: error.to_string(),
+                }
             }
         })
 }

@@ -13,13 +13,32 @@
 // limitations under the License.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 
 /// Generous for a loaded machine. Every script ends by itself within a minute.
 const LIMIT: Duration = Duration::from_secs(20);
+
+fn never() -> bool {
+    false
+}
+
+/// Whether `pid` runs. A process that has ended may stay as a zombie for as long
+/// as its parent does not wait for it, as the init process of some containers.
+fn is_running(pid: i32) -> bool {
+    if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the name, which may contain anything.
+        let state = stat.rsplit_once(") ").map(|(_, rest)| rest);
+        return !state.is_some_and(|state| state.starts_with(['Z', 'X']));
+    }
+    true
+}
 
 struct Script {
     directory: TempDir,
@@ -32,14 +51,25 @@ impl Script {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("ask me");
         let content = format!("#!/bin/sh\ndir=${{0%/*}}\n{body}\n");
-        std::fs::write(&path, content).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Written by another process. Programs that parallel tests start would
+        // inherit a descriptor of this one for a moment, and Linux does not run
+        // a file that is open for writing.
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; printf %s \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(content)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(written.success());
         Self { directory, path }
     }
 
     fn answer(&self, timeout: Option<Duration>) -> io::Result<String> {
-        let cancelled = AtomicBool::new(false);
-        read_answer(self.path.as_os_str(), "Code: ", timeout, &cancelled)
+        read_answer(self.path.as_os_str(), "Code: ", timeout, &never)
             .map(|answer| answer.to_string())
     }
 
@@ -69,8 +99,7 @@ impl Script {
         assert_eq!(pids.len(), count, "{pids:?}");
         let deadline = Instant::now() + LIMIT;
         for pid in pids {
-            let pid = nix::unistd::Pid::from_raw(pid);
-            while nix::sys::signal::kill(pid, None).is_ok() {
+            while is_running(pid) {
                 assert!(Instant::now() < deadline, "{pid} is left");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -111,9 +140,8 @@ fn a_program_without_an_answer_is_an_error_that_hides_its_output() {
         assert!(text.contains("ask me'"), "{body}: {text}");
         assert!(!text.contains("s3cret"), "{body}: {text}");
     }
-    let cancelled = AtomicBool::new(false);
     let missing = OsStr::new("/nonexistent/ask\x1b[31m");
-    let error = read_answer(missing, "Code: ", Some(LIMIT), &cancelled).unwrap_err();
+    let error = read_answer(missing, "Code: ", Some(LIMIT), &never).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     let text = error.to_string();
     assert!(text.contains("'/nonexistent/ask\\u{1b}[31m'"), "{text}");
@@ -150,15 +178,14 @@ fn a_confirmation_needs_success_and_no_other_answer_than_yes() {
         ("kill $$", false),
     ] {
         let script = Script::new(&format!("echo $SSH_ASKPASS_PROMPT > \"$dir/hint\"; {body}"));
-        let cancelled = AtomicBool::new(false);
         let program = script.path.as_os_str();
-        let confirmed = confirm(program, "Go on?", LIMIT, &cancelled).unwrap();
+        let confirmed = confirm(program, "Go on?", LIMIT, &never).unwrap();
         assert_eq!(confirmed, expected, "{body}");
         assert_eq!(script.file("hint"), "confirm\n");
     }
     let script = Script::new("exec sleep 60");
-    let (limit, cancelled) = (Duration::from_millis(100), AtomicBool::new(false));
-    assert!(!confirm(script.path.as_os_str(), "Go on?", limit, &cancelled).unwrap());
+    let limit = Duration::from_millis(100);
+    assert!(!confirm(script.path.as_os_str(), "Go on?", limit, &never).unwrap());
 }
 
 /// Programs that end on request, that do not, and whose own children stay behind.
@@ -176,11 +203,20 @@ const STUBBORN: [(&str, usize); 4] = [
 #[test]
 fn a_program_that_hangs_is_ended_at_the_limit_with_everything_it_started() {
     for (body, processes) in STUBBORN {
-        let script = Script::new(body);
-        let started = Instant::now();
-        let error = script.answer(Some(Duration::from_secs(2))).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{body}");
-        assert!(started.elapsed() < LIMIT, "{body}");
+        // On a slow machine the script may not get anywhere at first.
+        let script = [1, 4, 16]
+            .into_iter()
+            .map(|seconds| {
+                let script = Script::new(body);
+                let limit = Duration::from_secs(seconds);
+                let started = Instant::now();
+                let error = script.answer(Some(limit)).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{body}");
+                assert!(started.elapsed() < limit + LIMIT, "{body}");
+                script
+            })
+            .find(|script| script.pids().len() == processes)
+            .expect("the program did not start");
         script.assert_all_gone(processes);
     }
 }
@@ -193,7 +229,9 @@ fn a_program_without_a_limit_is_ended_when_it_is_cancelled() {
         let (cancel, program) = (Arc::clone(&cancelled), script.path.clone());
         let (send, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = read_answer(program.as_os_str(), "Code: ", None, &cancel);
+            let result = read_answer(program.as_os_str(), "Code: ", None, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
             let _ = send.send(result.map(|_| ()));
         });
         script.wait_for_pids(processes);
@@ -229,8 +267,7 @@ fn the_question_is_one_argument_and_nothing_else_is_passed() {
          echo ok"
     ));
     let question = "-e $(touch owned) `touch owned`; 'a' \"b\" \\x1b\nsecond line: ";
-    let cancelled = AtomicBool::new(false);
-    let answer = read_answer(script.path.as_os_str(), question, Some(LIMIT), &cancelled);
+    let answer = read_answer(script.path.as_os_str(), question, Some(LIMIT), &never);
     assert_eq!(answer.unwrap().as_str(), "ok");
     assert_eq!(script.file("arguments"), format!("1|{question}|"));
     for file in ["descriptor", "terminal", "input", "owned"] {
@@ -238,7 +275,7 @@ fn the_question_is_one_argument_and_nothing_else_is_passed() {
     }
     assert!(!script.file("environment").contains("SSH_ASKPASS_PROMPT"));
 
-    let error = read_answer(script.path.as_os_str(), "a\0b", Some(LIMIT), &cancelled).unwrap_err();
+    let error = read_answer(script.path.as_os_str(), "a\0b", Some(LIMIT), &never).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -250,12 +287,56 @@ fn a_notice_is_shown_until_it_is_cancelled() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let (cancel, program) = (Arc::clone(&cancelled), script.path.clone());
     let notice = std::thread::spawn(move || {
-        crate::utils::ask::show_notice(&program.into(), "Touch it", LIMIT, &cancel);
+        crate::utils::ask::show_notice(&program.into(), "Touch it", &|| {
+            cancel.load(Ordering::Relaxed)
+        })
     });
     script.wait_for_pids(1);
     assert!(!notice.is_finished());
     cancelled.store(true, Ordering::Relaxed);
-    notice.join().unwrap();
+    assert!(!notice.join().unwrap(), "it did not end by itself");
     assert_eq!(script.file("notice"), "none Touch it\n");
     script.assert_all_gone(1);
+}
+
+#[test]
+fn a_notice_that_the_user_closes_or_that_cannot_be_shown_is_over() {
+    for program in [&Script::new("exit 1").path, &PathBuf::from("/nonexistent")] {
+        let program = program.clone().into();
+        assert!(crate::utils::ask::show_notice(&program, "Touch it", &never));
+    }
+}
+
+/// A login that was cancelled while it waited for its turn.
+#[test]
+fn a_cancelled_question_starts_no_program() {
+    let script = Script::new("echo $$ > \"$dir/pids\"");
+    let error = read_answer(script.path.as_os_str(), "Code: ", None, &|| true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(script.pids().is_empty());
+}
+
+/// As the init process of a container, this process inherits what a program
+/// leaves behind and has to wait for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_init_process_keeps_no_zombies() {
+    let set_subreaper = |value: libc::c_ulong| {
+        // SAFETY: this only changes who inherits orphaned descendants.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, value, 0, 0, 0) },
+            0
+        );
+    };
+    let script = Script::new("sleep 60 & sleep 60 & jobs -p > \"$dir/pids\"; echo s3cret");
+    set_subreaper(1);
+    let answer = script.answer(Some(LIMIT));
+    set_subreaper(0);
+    assert_eq!(answer.unwrap(), "s3cret");
+    let pids = script.pids();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        let pid = nix::unistd::Pid::from_raw(pid);
+        assert!(nix::sys::signal::kill(pid, None).is_err(), "{pid} is left");
+    }
 }

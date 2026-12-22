@@ -30,7 +30,7 @@ pub(super) use mode::{ENDING, SignalWatch, WATCHED};
 
 mod mode;
 
-pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Shorter in tests, because macOS does not accept longer lines from a terminal.
 pub(super) const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
 
@@ -137,10 +137,9 @@ fn wait_for_foreground(
         // Has no effect if the process ignores it or no shell is left to resume
         // the process.
         raise(Signal::SIGTTOU)?;
-        // Without a deadline that would be waited for without end. Reading
-        // fails in those cases, which ends the wait as it does in OpenSSH.
-        if deadline.is_none()
-            && in_background()
+        // Nothing would then end the wait but the deadline, if there is one.
+        // Reading fails in those cases, which ends it as it does in OpenSSH.
+        if in_background()
             && let Err(error) = (&*tty).read(&mut [0])
             && !matches!(
                 error.kind(),

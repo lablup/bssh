@@ -23,7 +23,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IsTerminal as _};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
@@ -229,7 +229,10 @@ fn ask(
             let prompt = format!("{before_on_terminal}{prompt}");
             tty::read_answer(terminal, &prompt, echo, timeout, cancelled)
         }
-        Answerer::Program => askpass::read_answer(&settings.program()?, prompt, timeout, cancelled),
+        Answerer::Program => {
+            let is_cancelled = || cancelled.load(Ordering::Relaxed);
+            askpass::read_answer(&settings.program()?, prompt, timeout, &is_cancelled)
+        }
     }
 }
 
@@ -249,7 +252,10 @@ pub(crate) fn confirm(
         Answerer::Terminal(terminal) => {
             tty::confirm(terminal, &format!("{question} [y/N] "), timeout, cancelled)
         }
-        Answerer::Program => askpass::confirm(&settings.program()?, question, timeout, cancelled),
+        Answerer::Program => {
+            let is_cancelled = || cancelled.load(Ordering::Relaxed);
+            askpass::confirm(&settings.program()?, question, timeout, &is_cancelled)
+        }
     }
 }
 
@@ -268,19 +274,17 @@ pub(crate) fn touch_notice(batch: bool) -> TouchNotice {
     Settings::from_env().touch_notice(batch, io::stderr().is_terminal())
 }
 
-/// Show `text` with `program` until `timeout`, until `cancelled` is set, or until
-/// the program ends by itself. See [`read_answer`] for signals.
-pub(crate) fn show_notice(
-    program: &OsString,
-    text: &str,
-    timeout: Duration,
-    cancelled: &AtomicBool,
-) {
-    match askpass::run(program, text, Hint::Notice, Some(timeout), cancelled) {
-        Err(error) if error.kind() != io::ErrorKind::TimedOut => {
+/// Show `text` with `program` until `must_end` holds, and return `false` then.
+/// If the program ends by itself, cannot be started, or a signal ends it, return
+/// `true`. See [`read_answer`] for signals.
+pub(crate) fn show_notice(program: &OsString, text: &str, must_end: &impl Fn() -> bool) -> bool {
+    match askpass::run(program, text, Hint::Notice, None, must_end) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => false,
+        Err(error) => {
             tracing::debug!("Could not show a notice: {error}");
+            true
         }
-        _ => {}
+        Ok(_) => true,
     }
 }
 

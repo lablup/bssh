@@ -631,6 +631,7 @@ bssh supports multiple authentication methods:
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
 - Password is prompted securely without echo on the terminal, or by an [askpass program](#askpass-programs). As in OpenSSH, the question has no time limit
+- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set. Parallel hosts ask one at a time
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
 
 ### Keyboard-Interactive Authentication
@@ -654,6 +655,7 @@ SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force bssh host uptime < /d
 | `force` | program | program |
 
 - Redirected standard input does not matter: a terminal is used if there is one
+- If nobody can be asked, a login goes on with the methods that need no question. `-v` shows why passwords and codes were skipped
 - The program gets the question as its only argument and prints the answer. `SSH_ASKPASS_PROMPT` is `confirm` for yes or no questions and `none` for notices
 - `BatchMode` asks no question. `--sudo-password` then needs `BSSH_SUDO_PASSWORD`. Only the touch notice is still shown
 
@@ -661,12 +663,11 @@ Differences from OpenSSH:
 
 - A login question, and every confirmation, has a limit of 30 seconds, after which the program is ended. OpenSSH waits without a limit. The up-front questions (`--password`, `--sudo-password`, `bssh-keygen` PINs, `bssh-server hash-password`) have none either
 - The program runs in its own session with standard input from `/dev/null`, so it cannot use the terminal. It and everything it has started are ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. Processes it leaves behind are ended when it exits
-- A program that fails gives no answer: the question is cancelled and that login fails. OpenSSH sends an empty answer
+- A program that fails gives no answer: the question is cancelled and that login fails, even if other keys or methods are left. OpenSSH continues with an empty answer. A key whose passphrase or PIN nobody can be asked for is only skipped
 - An answer longer than 1024 bytes, or one with a NUL byte or invalid UTF-8, is refused instead of cut. More than 64 KiB of output is refused too. Only the first line counts
 - Without `SSH_ASKPASS`, the first `ssh-askpass` found in a short list of usual places is used. OpenSSH has one path, set when it is built
 - `BSSH_PASSWORD` and `BSSH_SUDO_PASSWORD` are removed from the environment of the program, and so is an inherited `SSH_ASKPASS_PROMPT` for plain questions
-- The touch notice also respects `never`, ignores an empty `DISPLAY`, and accepts `force` in any case. It takes its turn with questions of other hosts, and ends after 120 seconds at the latest
-- The question for a login password names only the user (`user's password:`), not the host. OpenSSH asks `user@host's password:`
+- The touch notice also respects `never`, ignores an empty `DISPLAY`, and accepts `force` in any case. It makes way while a question is asked and comes back afterwards, no question and no signature waits for it, and it ends after 120 seconds at the latest
 - With a terminal, the `AddKeysToAgent ask` and `ControlMaster ask` questions are asked there with `[y/N]`, and only `y` or `yes` means yes
 
 ### Examples

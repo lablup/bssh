@@ -297,6 +297,13 @@ impl AuthContext {
             }
         }
 
+        let may_ask = !self.policy.batch_mode
+            && (self.policy.method_enabled("password")
+                || self.policy.method_enabled("keyboard-interactive"));
+        if may_ask && let Err(reason) = self.prompt_availability() {
+            tracing::info!("Asking for passwords and codes is {reason}");
+        }
+
         if methods.is_empty() {
             let password_status = if self.policy.batch_mode {
                 "disabled by BatchMode"
@@ -333,10 +340,12 @@ impl AuthContext {
             && !self.policy.batch_mode
             && attempts > 0
             && self.prompt_available();
-        usable.then(|| {
-            let host = self.policy.host_key_alias.as_ref().unwrap_or(&self.host);
-            AuthMethod::with_keyboard_interactive_prompt(attempts, host)
-        })
+        usable.then(|| AuthMethod::with_keyboard_interactive_prompt(attempts, self.shown_host()))
+    }
+
+    /// The host that questions name, as in OpenSSH.
+    fn shown_host(&self) -> &str {
+        self.policy.host_key_alias.as_deref().unwrap_or(&self.host)
     }
 
     async fn password_method(&self) -> Result<Option<AuthMethod>> {
@@ -352,6 +361,7 @@ impl AuthContext {
             }
             return Ok(Some(AuthMethod::with_password_prompt(
                 self.policy.number_of_password_prompts,
+                self.shown_host(),
             )));
         }
         if !self.prompt_available() {
@@ -359,6 +369,7 @@ impl AuthContext {
         }
         Ok(Some(AuthMethod::with_password_prompt(
             self.policy.number_of_password_prompts,
+            self.shown_host(),
         )))
     }
 
@@ -1016,7 +1027,9 @@ mod tests {
             .into_iter()
             .map(|method| match method {
                 AuthMethod::Password(_) => "password".to_string(),
-                AuthMethod::PasswordPrompt { attempts } => format!("password-prompt:{attempts}"),
+                AuthMethod::PasswordPrompt { attempts, host } => {
+                    format!("password-prompt:{attempts}:{host}")
+                }
                 AuthMethod::KeyboardInteractivePrompt { attempts, host } => {
                     format!("keyboard-interactive:{attempts}:{host}")
                 }
@@ -1266,7 +1279,7 @@ mod tests {
                 "key:first-key",
                 "key:encrypted-key",
                 "key:malformed-key",
-                "password-prompt:3",
+                "password-prompt:3:host",
             ]
         );
     }
@@ -1286,7 +1299,7 @@ mod tests {
             .determine_method()
             .await
             .unwrap();
-        assert_eq!(method_names(auth), ["password-prompt:2"]);
+        assert_eq!(method_names(auth), ["password-prompt:2:host"]);
     }
 
     #[tokio::test]
@@ -1722,12 +1735,13 @@ mod tests {
     async fn keyboard_interactive_follows_the_preferred_order() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let asking = "keyboard-interactive:3:host.example";
+        let typing = "password-prompt:3:host.example";
         for (config, password, expected) in [
-            ("", None, vec![asking, "password-prompt:3"]),
+            ("", None, vec![asking, typing]),
             (
                 "    PreferredAuthentications password,keyboard-interactive",
                 None,
-                vec!["password-prompt:3", asking],
+                vec![typing, asking],
             ),
             (
                 "    PreferredAuthentications Keyboard-Interactive,keyboard-interactive",
@@ -1737,7 +1751,7 @@ mod tests {
             (
                 "    NumberOfPasswordPrompts 2\n    HostKeyAlias alias",
                 None,
-                vec!["keyboard-interactive:2:alias", "password-prompt:2"],
+                vec!["keyboard-interactive:2:alias", "password-prompt:2:alias"],
             ),
             // The collected password goes first, and prompting stays possible.
             ("", Some("secret"), vec!["password", asking]),

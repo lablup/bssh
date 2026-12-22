@@ -24,7 +24,6 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write as _};
 use std::os::fd::AsFd;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
@@ -75,9 +74,9 @@ pub(super) fn read_answer(
     program: &OsStr,
     prompt: &str,
     timeout: Option<Duration>,
-    cancelled: &AtomicBool,
+    is_cancelled: &impl Fn() -> bool,
 ) -> io::Result<Zeroizing<String>> {
-    let outcome = run(program, prompt, Hint::Question, timeout, cancelled)?;
+    let outcome = run(program, prompt, Hint::Question, timeout, is_cancelled)?;
     if !outcome.status.success() {
         return Err(io::Error::other(format!(
             "the askpass program '{}' gave no answer ({})",
@@ -98,14 +97,14 @@ pub(super) fn confirm(
     program: &OsStr,
     question: &str,
     timeout: Duration,
-    cancelled: &AtomicBool,
+    is_cancelled: &impl Fn() -> bool,
 ) -> io::Result<bool> {
     match run(
         program,
         question,
         Hint::Confirmation,
         Some(timeout),
-        cancelled,
+        is_cancelled,
     ) {
         Ok(Outcome { status, line }) => {
             Ok(status.success() && (line.is_empty() || line.eq_ignore_ascii_case(b"yes")))
@@ -126,7 +125,7 @@ fn invalid(program: &OsStr, problem: &str) -> io::Error {
 }
 
 /// Run `program` with `text` as its only argument until it exits. Fails with
-/// [`io::ErrorKind::TimedOut`] after `timeout` and once `cancelled` is set.
+/// [`io::ErrorKind::TimedOut`] after `timeout` and once `is_cancelled` holds.
 ///
 /// The program has ended when this returns. A signal that would end the process
 /// takes effect only then.
@@ -135,14 +134,18 @@ pub(super) fn run(
     text: &str,
     hint: Hint,
     timeout: Option<Duration>,
-    cancelled: &AtomicBool,
+    is_cancelled: &impl Fn() -> bool,
 ) -> io::Result<Outcome> {
     let _turn = prompt_turn();
+    // Do not let a window flash up for nobody.
+    if is_cancelled() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let deadline = timeout.map(|limit| Instant::now() + limit);
     // Ctrl+Z stops only this process. The program waits meanwhile.
     let watch = SignalWatch::install(&ENDING);
     let outcome = run_until(program, text, hint, &|| {
-        watch.has_caught() || cancelled.load(Ordering::Relaxed) || is_past(deadline)
+        watch.has_caught() || is_cancelled() || is_past(deadline)
     });
     if !watch.release_and_raise()?.is_empty() {
         return Err(interrupted());

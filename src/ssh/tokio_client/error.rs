@@ -169,6 +169,17 @@ pub enum Error {
     },
     #[error("BatchMode prohibits passphrase or keychain prompting for key '{path}'")]
     KeyPassphrasePromptDisabled { path: std::path::PathBuf },
+    #[error("the passphrase of key '{}' is {reason}", crate::ssh::ssh_config::diagnostic::escape_path(.path))]
+    KeyPassphraseUnavailable {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+    /// Nobody answered, for example because the askpass program failed.
+    #[error("Cannot ask for the {prompt}: {reason}")]
+    AuthenticationPromptFailed {
+        prompt: &'static str,
+        reason: String,
+    },
     #[error("Authentication {prompt} prompt timed out after {seconds} seconds")]
     AuthenticationPromptTimeout { prompt: &'static str, seconds: u64 },
     #[error("ProxyCommand '{command}' contains unsupported token '{token}'")]
@@ -323,6 +334,8 @@ impl Error {
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
+                | Self::KeyPassphraseUnavailable { .. }
+                | Self::AuthenticationPromptFailed { .. }
                 | Self::AuthenticationPromptTimeout { .. }
                 | Self::PasswordWrong
                 | Self::PasswordNotOffered

@@ -18,11 +18,12 @@ use bssh::ssh::tokio_client::{SshAuthenticationPolicy, SshConnectionConfig};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-/// These tests may reach a real server on this machine. `BatchMode` keeps them
-/// from asking whoever runs them for a password.
+/// These tests may reach a real server on this machine. They neither ask whoever
+/// runs them for a password nor log in with their keys or agent.
 fn executor(nodes: Vec<Node>, max_parallel: usize, key_path: Option<String>) -> ParallelExecutor {
     let policy = SshAuthenticationPolicy {
         batch_mode: true,
+        pubkey_authentication: false,
         ..Default::default()
     };
     ParallelExecutor::new(nodes, max_parallel, key_path)

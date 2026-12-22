@@ -405,7 +405,7 @@ async fn a_failed_code_does_not_lead_to_another_password_prompt() {
 async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
     let ctrl_c = || Reply::Type("\x03");
     let password = "    KbdInteractiveAuthentication no";
-    let password_prompt = "tester's password: ";
+    let password_prompt = "tester@127.0.0.1's password: ";
     for (args, config, prompt, reply, status) in [
         (&["a"][..], "", PROMPT, ctrl_c(), 128 + libc::SIGINT),
         (

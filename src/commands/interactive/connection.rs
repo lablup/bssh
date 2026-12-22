@@ -27,10 +27,10 @@ use crate::node::Node;
 use crate::ssh::{
     SessionPolicy, SessionPurpose, SessionRequest,
     known_hosts::get_check_method_for_target,
-    ssh_config::diagnostic::escape_field,
     tokio_client::{
         AgentForwardingLease, AuthMethod, Client, Error as SshError, ServerCheckMethod,
         SshConnectionConfig, SshConnectionConfigResolver,
+        authentication::password_question,
         login_prompt::{ask_password, timeout_except_prompts},
         select_proxy_jump,
     },
@@ -173,7 +173,8 @@ impl InteractiveCommand {
                 );
 
                 // Prompt for password (matching OpenSSH behavior)
-                let password = Self::prompt_password(username, host).await?;
+                let shown_host = ssh_config.auth_policy.host_key_alias.as_deref();
+                let password = Self::prompt_password(username, shown_host.unwrap_or(host)).await?;
 
                 // Retry with password authentication
                 let password_auth = AuthMethod::with_password(&password);
@@ -287,12 +288,7 @@ impl InteractiveCommand {
 
     /// Prompt for password with secure handling
     async fn prompt_password(username: &str, host: &str) -> Result<Zeroizing<String>> {
-        let prompt = format!(
-            "{}@{}'s password: ",
-            escape_field(username),
-            escape_field(host)
-        );
-        ask_password(prompt)
+        ask_password(password_question(username, host))
             .await
             .context("Failed to read password")
     }

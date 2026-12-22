@@ -32,6 +32,8 @@ pub enum Mode {
     Code,
     /// The same with another prompt.
     CodeFor(&'static str),
+    /// Accepts the right code, and logs the input of a command until its end.
+    CodeThenInput,
     /// Accepts any key.
     AcceptKey,
     /// Requires a public key first, then the right code.
@@ -193,7 +195,30 @@ impl server::Handler for TestServer {
         _command: &[u8],
         session: &mut Session,
     ) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            session.channel_success(id)?;
+            return Ok(());
+        }
         self.finish("exec", id, session)
+    }
+
+    async fn data(
+        &mut self,
+        _id: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            self.log(format!("input {}", String::from_utf8_lossy(data)));
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            return self.finish("exec", id, session);
+        }
+        Ok(())
     }
 
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {

@@ -2298,7 +2298,9 @@ or
 .B WAYLAND_DISPLAY
 is set and not empty.
 .B SSH_ASKPASS_REQUIRE
-changes this.
+changes this. If nobody can be asked, a login goes on with the methods that need no question, and
+.B \-v
+shows why passwords and codes were skipped.
 .IP
 .B SSH_ASKPASS_PROMPT
 tells the program what is asked: it is not set for a question with an answer,
@@ -2316,7 +2318,7 @@ A login question, and every confirmation, has a limit of 30 seconds, after which
 .IP \[bu] 2
 The program runs in its own session with standard input from /dev/null, so it cannot use the terminal. It and everything it has started are ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. Processes it leaves behind are ended when it exits
 .IP \[bu] 2
-A program that fails gives no answer: the question is cancelled and that login fails. OpenSSH sends an empty answer
+A program that fails gives no answer: the question is cancelled and that login fails, even if other keys or methods are left. OpenSSH continues with an empty answer. A key whose passphrase or PIN nobody can be asked for is only skipped
 .IP \[bu] 2
 An answer longer than 1024 bytes, or one with a NUL byte or invalid UTF-8, is refused instead of cut. More than 64 KiB of output is refused too. Only the first line counts
 .IP \[bu] 2
@@ -2324,9 +2326,7 @@ Without SSH_ASKPASS, the first ssh-askpass found in a short list of usual places
 .IP \[bu] 2
 BSSH_PASSWORD and BSSH_SUDO_PASSWORD are removed from the environment of the program, and so is an inherited SSH_ASKPASS_PROMPT for plain questions
 .IP \[bu] 2
-The touch notice also respects never, ignores an empty DISPLAY, and accepts force in any case. It takes its turn with questions of other hosts, and ends after 120 seconds at the latest
-.IP \[bu] 2
-The question for a login password names only the user (user's password:), not the host. OpenSSH asks user@host's password:
+The touch notice also respects never, ignores an empty DISPLAY, and accepts force in any case. It makes way while a question is asked and comes back afterwards, no question and no signature waits for it, and it ends after 120 seconds at the latest
 .IP \[bu] 2
 With a terminal, the AddKeysToAgent ask and ControlMaster ask questions are asked there with [y/N], and only y or yes means yes
 .RE

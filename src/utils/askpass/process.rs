@@ -135,7 +135,10 @@ impl Running {
 
     /// End what an exited program has left behind, and return its status.
     pub(super) fn finish(self) -> io::Result<ExitStatus> {
-        self.take(kill)
+        let status = self.take(kill);
+        // The ID is free now, and dropping `self` must not end its next owner.
+        std::mem::forget(self);
+        status
     }
 
     /// Let `end` end and wait for the program, unless `exit` does so already.
@@ -151,7 +154,6 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // Has no effect after `finish`.
         let _ = self.take(end);
     }
 }
@@ -180,7 +182,26 @@ fn kill(leader: libc::pid_t) -> io::Result<ExitStatus> {
                 error if error.kind() == io::ErrorKind::Interrupted => {}
                 error => return Err(error),
             },
-            _ => return Ok(ExitStatus::from_raw(status)),
+            _ => {
+                reap_orphans(leader, deadline);
+                return Ok(ExitStatus::from_raw(status));
+            }
+        }
+    }
+}
+
+/// Wait for the killed processes that `leader` has left behind. They only become
+/// children of this process if it is the init process of a container or a
+/// subreaper, and would then stay as zombies.
+fn reap_orphans(leader: libc::pid_t, deadline: Instant) {
+    loop {
+        // SAFETY: a null status is allowed. The group keeps its ID while it has
+        // members, and only the holder of the registry starts another one.
+        match unsafe { libc::waitpid(-leader, std::ptr::null_mut(), libc::WNOHANG) } {
+            0 if Instant::now() < deadline => std::thread::sleep(STEP),
+            0 => return,
+            -1 if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted => return,
+            _ => {}
         }
     }
 }

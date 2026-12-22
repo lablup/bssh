@@ -105,7 +105,7 @@ async fn commands_sessions_and_transfers_ask_the_program() {
         ),
         (
             "KbdInteractiveAuthentication=no",
-            "tester's password: ",
+            "tester@127.0.0.1's password: ",
             &["password fallback"],
         ),
     ] {
@@ -236,11 +236,36 @@ async fn key_passphrases_and_the_password_after_a_key_come_from_the_program() {
     askpass(&work, ANSWER);
     work.write_key("id", &key);
     let (port, log) = start_server(Mode::HangUpOnKey).await;
-    work.config(&[("a", port)], config);
+    work.config(&[("a", port)], &format!("{config}\n    HostKeyAlias alias"));
     let (_, output) = run(&work, &["a"]).await;
     let expected = ["key", "password fallback", "shell"];
     assert_eq!(events(&log), expected, "{output}");
-    assert_eq!(calls(&work), ["1||tester@127.0.0.1's password: "]);
+    assert_eq!(calls(&work), ["1||tester@alias's password: "]);
+}
+
+/// Nobody can be asked for the passphrase, but the next key needs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encrypted_key_is_skipped_when_nobody_can_be_asked() {
+    let encrypted = new_key().encrypt(&mut rand::rng(), "key-secret").unwrap();
+    for (others, expected) in [
+        ("    IdentityFile ~/plain", &["key", "exec"][..]),
+        ("", &[]),
+    ] {
+        let work = Workspace::new();
+        work.write_key("id", &encrypted);
+        work.write_key("plain", &new_key());
+        let (port, log) = start_server(Mode::AcceptKey).await;
+        let config = format!("    IdentityFile ~/id\n    IdentitiesOnly yes\n{others}");
+        work.config(&[("a", port)], &config);
+        let (success, output) = work.run(&["a", "true"]).await;
+        assert_eq!(success, !others.is_empty(), "{output}");
+        assert_eq!(events(&log), expected, "{output}");
+        assert_eq!(
+            output.contains("the passphrase of key"),
+            !success,
+            "{output}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -398,7 +423,7 @@ async fn nobody_is_asked_without_a_terminal_unless_a_program_is_allowed() {
         askpass(&work, ANSWER);
         let (port, log) = start_server(Mode::Code).await;
         work.config(&[("a", port)], "");
-        let args: Vec<_> = flag.into_iter().chain(["a", "true"]).collect();
+        let args: Vec<_> = flag.into_iter().chain(["-v", "a", "true"]).collect();
         let mut variables = vec![("SSH_ASKPASS_REQUIRE", require)];
         // `never` applies in spite of a display, the others need one.
         variables.extend((require == "never").then_some(DISPLAY));
@@ -408,6 +433,8 @@ async fn nobody_is_asked_without_a_terminal_unless_a_program_is_allowed() {
         assert!(!success, "{output}");
         assert!(calls(&work).is_empty() && events(&log).is_empty());
         assert!(started.elapsed() < Duration::from_secs(20), "{output}");
+        let reason = "Asking for passwords and codes is not available";
+        assert_eq!(output.contains(reason), flag.is_none(), "{output}");
     }
 }
 
@@ -440,6 +467,20 @@ async fn a_terminal_is_used_with_redirected_input_unless_a_program_is_preferred(
         }
     }
 
+    // The input still belongs to the command.
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::CodeThenInput).await;
+    work.config(&[("a", port)], "");
+    work.write_private("payload", "data");
+    let script = redirected.replace("/dev/null", "payload");
+    let replies = vec![(PROMPT, Reply::Type("123456\n"))];
+    let output = work
+        .run_program_in_shell(&script, work.command(&["a", "true"]), replies)
+        .await;
+    assert!(output.contains("status=0\r\n"), "{output}");
+    let expected = ["start", "code 123456", "input data", "exec"];
+    assert_eq!(events(&log), expected, "{output}");
+
     // BatchMode asks nobody there either.
     let work = Workspace::new();
     let (port, log) = start_server(Mode::Code).await;
@@ -449,6 +490,47 @@ async fn a_terminal_is_used_with_redirected_input_unless_a_program_is_preferred(
         .await;
     assert!(output.contains("status=255\r\n"), "{output}");
     assert!(events(&log).is_empty(), "{output}");
+}
+
+/// No shell is left that could bring the client to the foreground, for example
+/// after a logout. Each host would otherwise wait for the limit of a login.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphaned_background_client_does_not_wait_for_the_terminal() {
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::Code).await;
+    work.config(&[("a", port)], "");
+    // The inner shell puts the job in a process group of its own and exits.
+    let script = r#"/bin/bash -c 'set -m; (sleep 0.5; "$@" < /dev/null; echo "ended=$?" > ended) &' inner "${client[@]}"
+SECONDS=0; until [ -s ended ] || [ $SECONDS -gt 50 ]; do sleep 0.1; done; cat ended
+[ $SECONDS -lt 25 ]"#;
+    let client = work.command(&["a", "true"]);
+    let output = work.run_program_in_shell(script, client, Vec::new()).await;
+    assert!(output.contains("ended=255\r\n"), "{output}");
+    assert!(output.contains("status=0\r\n"), "{output}");
+    assert!(output.contains("Cannot ask for"), "{output}");
+    assert_eq!(events(&log), ["start"]);
+}
+
+/// The questions come one after the other, so each has to name its host.
+#[tokio::test(flavor = "multi_thread")]
+async fn password_questions_of_parallel_hosts_tell_them_apart() {
+    let work = Workspace::new();
+    askpass(&work, ANSWER);
+    let mut config = String::new();
+    for name in ["a", "b"] {
+        let (port, _) = start_server(Mode::Code).await;
+        config += &format!(
+            "Host {name}\n    HostName 127.0.0.1\n    Port {port}\n    HostKeyAlias {name}.example\n"
+        );
+    }
+    config += "Host *\n    User tester\n    KbdInteractiveAuthentication no\n";
+    work.write_private("ssh_config", &config);
+    let (success, output) = run(&work, &["-H", "a,b", "true"]).await;
+    assert!(success, "{output}");
+    let mut calls = calls(&work);
+    calls.sort();
+    let question = |name| format!("1||tester@{name}.example's password: ");
+    assert_eq!(calls, [question("a"), question("b")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -523,6 +605,21 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
+/// Whether `pid` runs. A process that has ended may stay as a zombie for as long
+/// as its parent does not wait for it, as the init process of some containers.
+fn is_running(pid: Pid) -> bool {
+    if kill(pid, None).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the name, which may contain anything.
+        let state = stat.rsplit_once(") ").map(|(_, rest)| rest);
+        return !state.is_some_and(|state| state.starts_with(['Z', 'X']));
+    }
+    true
+}
+
 /// The processes that [`HANG`] started. Dropping it kills what is left of them.
 struct Hanging<'a>(&'a Workspace);
 
@@ -541,7 +638,7 @@ impl Hanging<'_> {
     fn assert_gone(&self) {
         assert!(!self.pids().is_empty());
         wait_until("the end of the program", || {
-            self.pids().iter().all(|pid| kill(*pid, None).is_err())
+            !self.pids().iter().any(|pid| is_running(*pid))
         });
     }
 }
@@ -627,6 +724,7 @@ async fn a_signal_ends_a_hanging_program_and_then_the_client() {
 async fn ctrl_c_on_the_terminal_ends_a_hanging_program() {
     for (flag, status) in [
         (Some("--password"), "status=130\r\n"),
+        (Some("--sudo-password"), "status=130\r\n"),
         (None, "status=255\r\n"),
     ] {
         let work = Workspace::new();

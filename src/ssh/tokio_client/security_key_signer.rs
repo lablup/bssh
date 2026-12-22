@@ -247,7 +247,7 @@ impl SecurityKeySigner {
                     None
                 }
                 TouchNotice::Program(program) => {
-                    Some(show_notice(program.clone(), text, SIGN_TIMEOUT).await)
+                    Some(show_notice(program.clone(), text, SIGN_TIMEOUT))
                 }
                 TouchNotice::Silent => None,
             };
@@ -277,6 +277,9 @@ impl SecurityKeySigner {
                     if !retried && pin.is_none() && self.interactive =>
                 {
                     retried = true;
+                    // The next identity may need no PIN.
+                    crate::utils::ask::availability()
+                        .map_err(|reason| failed(format!("the required PIN is {reason}")))?;
                     pin = Some(self.prompt_pin().await?);
                 }
                 Err(error) => return Err(failed(error.to_string())),
@@ -830,9 +833,9 @@ mod tests {
         // A notice stays until it is ended, which takes a moment.
         let script = r#"#!/bin/sh
 mkdir running 2>/dev/null || echo overlap >> calls
+trap 'sleep 0.1; echo ended >> calls; rmdir running; exit' TERM
 echo "$SSH_ASKPASS_PROMPT|$1" >> calls
 [ -z "$SSH_ASKPASS_PROMPT" ] && { echo 1234; rmdir running; exit; }
-trap 'sleep 0.3; echo ended >> calls; rmdir running; exit' TERM
 echo $$ > pid
 for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
 "#;
@@ -876,27 +879,46 @@ for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
         hangs: bool,
         interactive: bool,
     ) -> Result<Vec<u8>, crate::ssh::tokio_client::Error> {
-        let key = sk_ed25519_key(0x01);
-        let identity = SecurityKeyIdentity::from_private_key(&key, Path::new("/k")).unwrap();
         let provider = Arc::new(TouchProvider {
             calls: Mutex::default(),
             hangs,
         });
+        sign_with(provider, interactive).await
+    }
+
+    async fn sign_with(
+        provider: Arc<TouchProvider>,
+        interactive: bool,
+    ) -> Result<Vec<u8>, crate::ssh::tokio_client::Error> {
+        let key = sk_ed25519_key(0x01);
+        let identity = SecurityKeyIdentity::from_private_key(&key, Path::new("/k")).unwrap();
         SecurityKeySigner::new(provider, identity, interactive)
             .sign_blob(vec![1])
             .await
+    }
+
+    /// A file that the askpass program writes in the current directory.
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(name).unwrap_or_default()
+    }
+
+    async fn wait_until(condition: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !condition() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(40));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
     async fn a_program_shows_the_touch_notice_and_makes_way_for_the_pin() {
         if std::env::var_os("BSSH_TEST_ASKPASS").is_some() {
             sign_by_touch(false, true).await.unwrap();
-            // The next question comes after the end of the notice.
-            drop(super::super::login_prompt::lock_auth_prompt().await);
+            wait_until(|| read("calls").matches("ended").count() == 2).await;
             // BatchMode shows the notice but does not ask for the PIN.
             std::fs::rename("calls", "interactive").unwrap();
             sign_by_touch(false, false).await.unwrap_err();
-            drop(super::super::login_prompt::lock_auth_prompt().await);
+            wait_until(|| read("calls").contains("ended")).await;
             return;
         }
         let directory = tempfile::TempDir::new().unwrap();
@@ -914,6 +936,66 @@ for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
         assert_eq!(read("calls"), notice);
     }
 
+    /// Hosts ask one after the other, and a touch may take two minutes.
+    #[tokio::test]
+    async fn questions_of_other_hosts_do_not_wait_for_a_touch_nor_a_touch_for_them() {
+        use super::super::login_prompt::{ask_password, lock_auth_prompt};
+
+        let shown = || read("calls").matches("none|Confirm").count();
+        if std::env::var_os("BSSH_TEST_ASKPASS").is_some() {
+            // The authenticator is reached while another host has its turn.
+            let turn = lock_auth_prompt().await;
+            let provider = Arc::new(TouchProvider {
+                calls: Mutex::default(),
+                hangs: true,
+            });
+            let signing = tokio::spawn(sign_with(Arc::clone(&provider), true));
+            wait_until(|| *provider.calls.lock().unwrap() == 1).await;
+            assert_eq!(shown(), 0);
+            drop(turn);
+
+            // Then the notice comes, makes way for a question, and comes back.
+            wait_until(|| shown() == 1).await;
+            let answer = ask_password("Other host: ".into()).await.unwrap();
+            assert_eq!(answer.as_str(), "1234");
+            wait_until(|| shown() == 2).await;
+            signing.abort();
+            wait_until(|| read("calls").matches("ended").count() == 2).await;
+            // The provider still waits for the touch.
+            std::process::exit(0);
+        }
+        let directory = tempfile::TempDir::new().unwrap();
+        let name = "questions_of_other_hosts_do_not_wait_for_a_touch_nor_a_touch_for_them";
+        let status = wait_for(&mut with_askpass(name, directory.path()));
+        assert!(status.success(), "{status}");
+        let calls = std::fs::read_to_string(directory.path().join("calls")).unwrap();
+        let kinds: Vec<_> = calls
+            .lines()
+            .map(|line| line.split(" user presence").next().unwrap())
+            .collect();
+        let notice = "none|Confirm";
+        assert_eq!(kinds, [notice, "ended", "|Other host: ", notice, "ended"]);
+    }
+
+    /// Like an encrypted key: the next identity may need no PIN.
+    #[tokio::test]
+    async fn a_pin_that_nobody_can_enter_only_skips_the_key() {
+        let key = sk_ed25519_key(0x01);
+        let identity = SecurityKeyIdentity::from_private_key(&key, Path::new("/k")).unwrap();
+        let provider = Arc::new(RecordingProvider {
+            fail_until_pin: true,
+            ..Default::default()
+        });
+        let signer = SecurityKeySigner::new(provider.clone(), identity, true);
+        let error = signer.sign_blob(vec![1]).await.unwrap_err();
+        assert!(
+            error.to_string().contains("PIN is not available"),
+            "{error}"
+        );
+        assert!(super::super::authentication::is_retryable_rejection(&error));
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    }
+
     /// The notice is not a prompt that waits for an answer, but a signal and a
     /// cancelled login must not leave it behind either.
     #[tokio::test]
@@ -928,7 +1010,7 @@ for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             signing.abort();
-            drop(super::super::login_prompt::lock_auth_prompt().await);
+            wait_until(|| read("calls").contains("ended")).await;
             std::fs::write("cancelled", "").unwrap();
             // The provider still waits for the touch.
             std::process::exit(0);

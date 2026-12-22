@@ -19,6 +19,16 @@
 
 use std::process::Command;
 
+/// A client without the keys, configuration and agent of whoever runs the tests,
+/// which may reach a real server on this machine.
+fn bssh() -> Command {
+    let mut command = Command::new(bssh_binary());
+    command
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env_remove("SSH_AUTH_SOCK");
+    command
+}
+
 /// Helper to get bssh binary path
 fn bssh_binary() -> String {
     // Prefer debug binary since `cargo test` builds debug binaries
@@ -38,7 +48,7 @@ fn bssh_binary() -> String {
 #[test]
 fn test_connect_timeout_default_value() {
     // The default connect timeout should be 30 seconds
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args(["--help"])
         .output()
         .expect("Failed to execute bssh");
@@ -61,7 +71,7 @@ fn test_connect_timeout_default_value() {
 #[test]
 fn test_connect_timeout_rejects_zero() {
     // Connect timeout of 0 should be rejected (minimum is 1)
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "0",
@@ -92,7 +102,7 @@ fn test_connect_timeout_accepts_valid_values() {
     // Valid connect timeout values should be accepted
     // We test with --help to verify parsing without actually connecting
     for value in &["1", "10", "30", "60", "300"] {
-        let output = Command::new(bssh_binary())
+        let output = bssh()
             .args(["--connect-timeout", value, "--help"])
             .output()
             .expect("Failed to execute bssh");
@@ -108,7 +118,7 @@ fn test_connect_timeout_accepts_valid_values() {
 #[test]
 fn test_connect_timeout_rejects_negative() {
     // Negative values should be rejected by clap (u64 type)
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "-1",
@@ -130,7 +140,7 @@ fn test_connect_timeout_rejects_negative() {
 #[test]
 fn test_connect_timeout_independent_of_command_timeout() {
     // Verify both --connect-timeout and --timeout can be used together
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args(["--connect-timeout", "10", "--timeout", "300", "--help"])
         .output()
         .expect("Failed to execute bssh");
@@ -144,7 +154,7 @@ fn test_connect_timeout_independent_of_command_timeout() {
 #[test]
 fn test_connect_timeout_with_cluster() {
     // Verify --connect-timeout works with cluster operations
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "5",
@@ -166,7 +176,7 @@ fn test_connect_timeout_with_cluster() {
 
 #[test]
 fn test_connect_timeout_help_text_format() {
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args(["--help"])
         .output()
         .expect("Failed to execute bssh");
@@ -229,7 +239,7 @@ fn test_execution_config_connect_timeout_field() {
 #[test]
 fn test_connect_timeout_with_upload_command() {
     // Test that connect_timeout is accepted with upload subcommand
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "15",
@@ -254,7 +264,7 @@ fn test_connect_timeout_with_upload_command() {
 #[test]
 fn test_connect_timeout_with_download_command() {
     // Test that connect_timeout is accepted with download subcommand
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "15",
@@ -282,7 +292,7 @@ fn test_connect_timeout_with_download_command() {
 #[test]
 fn test_connect_timeout_with_ping_command() {
     // Test that connect_timeout is accepted with ping subcommand
-    let output = Command::new(bssh_binary())
+    let output = bssh()
         .args([
             "--connect-timeout",
             "2",
