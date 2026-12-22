@@ -189,6 +189,71 @@ fn a_confirmation_needs_success_and_no_other_answer_than_yes() {
 }
 
 /// Programs that end on request, that do not, and whose own children stay behind.
+/// Otherwise the missing answer would be an empty one, which confirms.
+#[test]
+fn an_answer_may_come_from_a_process_that_outlives_the_program() {
+    let later = |answer| Script::new(&format!("(sleep 0.5; echo {answer}) &"));
+    assert_eq!(later("s3cret").answer(Some(LIMIT)).unwrap(), "s3cret");
+    for (answer, expected) in [("no", false), ("yes", true)] {
+        let script = later(answer);
+        let confirmed = confirm(script.path.as_os_str(), "Go on?", LIMIT, &never);
+        assert_eq!(confirmed.unwrap(), expected, "{answer}");
+    }
+    // Half of an answer is none either.
+    for body in ["", "printf s3;"] {
+        let script = Script::new(&format!("{body} sleep 60 & echo $! > \"$dir/pids\""));
+        let limit = Duration::from_secs(2);
+        let error = script.answer(Some(limit)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{body}");
+        assert!(!confirm(script.path.as_os_str(), "Go on?", limit, &never).unwrap());
+        script.assert_all_gone(1);
+    }
+}
+
+#[test]
+fn a_text_that_no_screen_holds_is_cut_and_keeps_its_start() {
+    let menu = format!(
+        "(user@host) {}Code: ",
+        "a line\n".repeat(MAX_DIALOG_LINES - 1)
+    );
+    assert_eq!(fit_dialog(&menu), menu);
+    let pushed = format!("(user@host) {}Local question: ", "\n".repeat(500));
+    let shown = fit_dialog(&pushed);
+    assert_eq!(shown.lines().count(), MAX_DIALOG_LINES + 1);
+    assert!(shown.starts_with("(user@host) \n") && shown.ends_with("\n[476 more bytes]"));
+    let long = format!("(user@host) {}", "é".repeat(MAX_DIALOG_BYTES));
+    let shown = fit_dialog(&long);
+    assert!(shown.starts_with("(user@host) é") && shown.ends_with("é[4108 more bytes]"));
+    assert!(shown.len() < MAX_DIALOG_BYTES + 30);
+
+    let script = Script::new("printf '%s' \"$1\" > \"$dir/question\"");
+    read_answer(script.path.as_os_str(), &pushed, Some(LIMIT), &never).unwrap();
+    assert_eq!(script.file("question"), fit_dialog(&pushed));
+}
+
+/// An application that waits for any child may take the program, and its ID then
+/// belongs to somebody else.
+#[test]
+fn a_process_that_is_no_child_is_neither_ended_nor_waited_for() {
+    let output = std::process::Command::new("/bin/bash")
+        .args(["-c", "set -m; sleep 60 > /dev/null 2>&1 & echo $!"])
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let error = process::end_for_test(pid).unwrap_err();
+    let was_running = is_running(pid);
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    assert!(was_running);
+}
+
 const STUBBORN: [(&str, usize); 4] = [
     ("echo $$ > \"$dir/pids\"; exec sleep 60", 1),
     ("trap '' TERM; echo $$ > \"$dir/pids\"; exec sleep 60", 1),

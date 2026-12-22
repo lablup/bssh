@@ -278,8 +278,12 @@ impl SecurityKeySigner {
                 {
                     retried = true;
                     // The next identity may need no PIN.
-                    crate::utils::ask::availability()
-                        .map_err(|reason| failed(format!("the required PIN is {reason}")))?;
+                    crate::utils::ask::availability().map_err(|reason| {
+                        super::Error::SecurityKeyPinUnavailable {
+                            path: self.identity.path.clone(),
+                            reason,
+                        }
+                    })?;
                     pin = Some(self.prompt_pin().await?);
                 }
                 Err(error) => return Err(failed(error.to_string())),
@@ -327,6 +331,8 @@ impl russh::Signer for SecurityKeySigner {
                 // ..." and moves on to the next identity.
                 match &error {
                     super::Error::SecurityKeySignFailed { .. } => crate::warningln!("{error}"),
+                    // Told at the end, and only if no other method succeeds.
+                    super::Error::SecurityKeyPinUnavailable { .. } => tracing::info!("{error}"),
                     other => crate::warningln!(
                         "security key signing failed for {}: {other}",
                         self.identity.path.display()
@@ -989,9 +995,10 @@ for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
         let signer = SecurityKeySigner::new(provider.clone(), identity, true);
         let error = signer.sign_blob(vec![1]).await.unwrap_err();
         assert!(
-            error.to_string().contains("PIN is not available"),
+            matches!(error, super::super::Error::SecurityKeyPinUnavailable { .. }),
             "{error}"
         );
+        assert!(error.to_string().contains("SSH_ASKPASS"), "{error}");
         assert!(super::super::authentication::is_retryable_rejection(&error));
         assert_eq!(provider.calls.lock().unwrap().len(), 1);
     }

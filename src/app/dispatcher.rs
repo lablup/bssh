@@ -481,10 +481,10 @@ async fn handle_control_master(
     let master = match start_control_master_with_bootstrap_session_and_forwarding_policy(
         &control.path,
         client.clone(),
-        control
-            .policy
-            .master
-            .attach_permission(resolved_connection.auth_policy.batch_mode),
+        control.policy.master.attach_permission(
+            resolved_connection.auth_policy.batch_mode,
+            node.config_host(),
+        ),
         bootstrap_session,
         control.permit_remote_open.clone(),
     ) {
@@ -1418,7 +1418,7 @@ async fn handle_exec_command(
             let hosts: Vec<_> = ctx.nodes.iter().map(|node| node.config_host()).collect();
             anyhow::ensure!(
                 std::env::var("BSSH_SUDO_PASSWORD").is_ok()
-                    || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &hosts,),
+                    || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &hosts),
                 "BatchMode does not allow to ask for the sudo password; set BSSH_SUDO_PASSWORD"
             );
             Some(Arc::new(get_sudo_password(true)?))

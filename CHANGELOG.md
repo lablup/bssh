@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
-- The question for a login password names the host, as in OpenSSH: `user@host's password:`, with the `HostKeyAlias` if one is set. It used to name only the user, so with several hosts nobody could tell which one asked. The password question of interactive mode after a refused key also uses the alias now (#389).
+- The question for a login password names the host, as in OpenSSH: `user@host's password:`, with the `HostKeyAlias` if one is set. It used to name only the user, so with several hosts nobody could tell which one asked. A jump host does not ask in the name of `-o HostKeyAlias`, which means the destination. The password question of interactive mode after a refused key also uses the alias now (#389).
 - Questions are asked on the terminal even if standard input is redirected, as in OpenSSH. `bssh host command < file` used to skip passwords, prompts and passphrases. Scripts that must not ask should use `BatchMode yes` (#389).
 - In `BatchMode`, `ControlMaster ask` refuses to share the connection without asking, and `--sudo-password` fails unless `BSSH_SUDO_PASSWORD` is set (#389).
 - Library: `AuthMethod::with_password_prompt` and `AuthMethod::PasswordPrompt` take the host that the question names. A login question without an answer is `Error::AuthenticationPromptFailed` instead of `Error::IoError`, and an encrypted key whose passphrase nobody can be asked for is `Error::KeyPassphraseUnavailable` (#389).
+- Library: `AuthMethod::Skipped` stands in a plan for the methods nobody can be asked for. If the login fails, the error is `Error::MethodsSkipped`, and `Error::login_failure` returns the error it adds to. A security key whose PIN nobody can be asked for is `Error::SecurityKeyPinUnavailable` (#389).
 - Library: `ssh::control::AttachPermission` says whether a control master shares its connection. Functions that took a `bool` for this accept both (#389).
 - Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a new public field `batch`, which code that builds the struct has to set, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
@@ -29,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - An encrypted key no longer ends the login when there is neither a terminal nor an askpass program to ask for its passphrase. It is skipped, and the next key or method is tried, as in OpenSSH. The same applies to a security key that needs a PIN (#389).
+- A login that fails after passwords or keyboard-interactive prompts were skipped, because nobody could be asked, says so and names `SSH_ASKPASS`, without `-v` (#389).
+- A terminal that is closed during a question cancels it. On macOS, an empty answer used to be sent (#389).
 - A client in the background that no shell can bring to the foreground, for example after a logout, no longer waits 30 seconds for each question of a login (#389).
 - Ctrl+C is no longer lost while hosts are processed. With `--stream` and `--output-dir` most presses had no effect, and recursive directory downloads ignored them until the end. Transfers handle it as one operation, including the moments between two files (#388).
 - A first Ctrl+C no longer makes bssh panic when another host has already finished, and the status line counts finished hosts, including failed ones, as completed (#388).

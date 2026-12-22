@@ -797,7 +797,7 @@ impl SshClient {
 
 /// Format detailed SSH error messages
 fn format_ssh_error(context: &str, e: &crate::ssh::tokio_client::Error) -> String {
-    match e {
+    match e.login_failure() {
         crate::ssh::tokio_client::Error::KeyAuthFailed => {
             format!("{context} failed: Authentication rejected with provided SSH key")
         }

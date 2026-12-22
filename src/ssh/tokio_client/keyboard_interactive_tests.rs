@@ -603,6 +603,81 @@ async fn methods_the_server_does_not_list_are_skipped() {
     }
 }
 
+/// Whoever cannot be asked has to learn it from the error, unless an answer
+/// would not have helped.
+#[tokio::test]
+async fn a_failed_login_names_the_methods_that_nobody_could_be_asked_for() {
+    const REASON: &str = "no terminal; set SSH_ASKPASS";
+    let directory = tempfile::tempdir().unwrap();
+    let (key, public) = write_key(directory.path(), "key");
+    let skipped = AuthMethod::Skipped {
+        methods: vec!["keyboard-interactive", "password"],
+        reason: REASON,
+    };
+    let password = AuthMethod::with_password("wrong");
+    let all = &[Publickey, KeyboardInteractive, Password][..];
+    for (offered, verdict, others, expected) in [
+        (
+            all,
+            Verdict::Reject,
+            vec![],
+            Some("keyboard-interactive and password"),
+        ),
+        (
+            all,
+            Verdict::Reject,
+            vec![password],
+            // The server does not list a password it has just refused.
+            Some("keyboard-interactive"),
+        ),
+        (
+            all,
+            Verdict::HangUp,
+            vec![],
+            Some("keyboard-interactive and password"),
+        ),
+        (
+            all,
+            Verdict::Partial(&[KeyboardInteractive]),
+            vec![],
+            Some("keyboard-interactive"),
+        ),
+        (
+            &[Publickey, Password],
+            Verdict::Reject,
+            vec![],
+            Some("password"),
+        ),
+        (&[Publickey], Verdict::Reject, vec![], None),
+    ] {
+        let script = Script {
+            methods: offered,
+            keys: vec![(public.key_data().clone(), verdict)],
+            ..Script::default()
+        };
+        let mut plan = vec![key.clone(), skipped.clone()];
+        plan.extend(others);
+        let user = User::typing(&[]);
+        let (result, log) = login(script, plan, &user).await;
+        let error = result.unwrap_err();
+        assert!(error.is_ssh_client_failure());
+        let text = error.to_string();
+        match expected {
+            Some(methods) => {
+                let note =
+                    format!("\nbssh: Skipped {methods}, because nobody can be asked: {REASON}");
+                assert!(text.ends_with(&note), "{text}");
+            }
+            // The plan had one method, which reports its own error.
+            None => assert!(matches!(error, Error::KeyAuthFailed), "{error:?}"),
+        }
+        // Skipped methods send nothing.
+        assert_eq!(log[0], "key 0");
+        assert!(!log.iter().any(|event| event == "start"), "{log:?}");
+        assert!(user.asked().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn no_password_is_asked_for_when_the_server_hung_up_before_the_turn() {
     let script = Script {

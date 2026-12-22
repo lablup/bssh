@@ -21,6 +21,7 @@ mod unix {
     use tokio::task::{JoinHandle, JoinSet};
 
     use crate::forwarding::{ForwardingDirective, ForwardingPlan};
+    use crate::ssh::ssh_config::diagnostic::escape_field;
     use crate::ssh::tokio_client::login_prompt::{confirm, lock_auth_prompt};
     use crate::ssh::tokio_client::{AddressFamily, Client, CommandOutput};
     use crate::ssh::{SessionPolicy, SessionRequest};
@@ -471,12 +472,13 @@ mod unix {
                     let handler_next_session = Arc::clone(&next_session);
                     let handler_bootstrap_session = Arc::clone(&bootstrap_session);
                     let handler_permit_remote_open = permit_remote_open.clone();
+                    let handler_permission = permission.clone();
                     handlers.spawn(async move {
                         let _handler_slot = handler_slot;
                         if let Err(error) = handle_control_connection(
                             stream,
                             handler_client,
-                            permission,
+                            handler_permission,
                             handler_bootstrap_session,
                             handler_permit_remote_open,
                             handler_signal,
@@ -560,7 +562,7 @@ mod unix {
                 if !is_bootstrap {
                     let approved = match permission {
                         AttachPermission::Granted => true,
-                        AttachPermission::Ask => confirm_attach().await?,
+                        AttachPermission::Ask { host } => confirm_attach(host.as_deref()).await?,
                         AttachPermission::Denied => false,
                     };
                     if !approved {
@@ -668,9 +670,13 @@ mod unix {
     }
 
     /// Takes the same turn as the questions of a login.
-    async fn confirm_attach() -> Result<bool> {
+    async fn confirm_attach(host: Option<&str>) -> Result<bool> {
         let turn = lock_auth_prompt().await;
-        let question = "Allow shared SSH session?".to_string();
+        // A dialog shows nothing else that tells one master from another.
+        let question = match host {
+            Some(host) => format!("Allow shared SSH session to {}?", escape_field(host)),
+            None => "Allow shared SSH session?".to_string(),
+        };
         confirm(turn, question, CONTROL_CONFIRM_TIMEOUT)
             .await
             .context("ControlMaster ask mode could not ask for confirmation")

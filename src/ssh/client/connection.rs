@@ -65,7 +65,7 @@ fn client_jump_spec<'a>(
 /// messages it does return add remediation guidance without echoing the
 /// cause and carry no trailing period (which would render as `".: "`).
 fn connect_error_message(e: &crate::ssh::tokio_client::Error) -> Option<String> {
-    match e {
+    match e.login_failure() {
         crate::ssh::tokio_client::Error::KeyAuthFailed => {
             Some("The private key was rejected by the server".to_string())
         }
@@ -361,6 +361,7 @@ mod tests {
     use crate::ssh::SshConfig;
     use crate::ssh::ssh_config::{IpQosPolicy, IpQosValue};
     use crate::ssh::tokio_client::ProxyMode;
+    use crate::ssh::tokio_client::authentication::split_skipped;
     use crate::test_helpers::EnvGuard;
     use serial_test::serial;
     use tempfile::TempDir;
@@ -484,6 +485,7 @@ Host effective-target
             )
             .await
             .unwrap();
+        let auth = split_skipped(auth).0;
 
         match auth {
             AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => {
@@ -530,6 +532,7 @@ Host effective-target
             )
             .await
             .unwrap();
+        let auth = split_skipped(auth).0;
 
         let AuthMethod::Methods(methods) = auth else {
             panic!("expected ordered agent and default-key methods");
@@ -573,6 +576,7 @@ Host effective-target
             .determine_auth_method(None, true, false, None, None)
             .await
             .unwrap();
+        let auth = split_skipped(auth).0;
 
         let AuthMethod::Methods(methods) = auth else {
             panic!("expected ordered agent and default-key methods");
@@ -624,6 +628,7 @@ Host effective-target
             )
             .await
             .unwrap();
+        let auth = split_skipped(auth).0;
 
         match auth {
             AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => {

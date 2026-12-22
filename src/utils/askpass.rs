@@ -20,6 +20,7 @@
 //! everything it has started. It therefore runs in a session of its own, and
 //! cannot use the terminal.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write as _};
 use std::os::fd::AsFd;
@@ -39,6 +40,9 @@ mod process;
 
 /// What a program may print in total. Only its first line is the answer.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// What a dialog shows. Menus and QR codes of login servers fit.
+const MAX_DIALOG_LINES: usize = 40;
+const MAX_DIALOG_BYTES: usize = 4096;
 
 /// What the program is run for, passed to it as `SSH_ASKPASS_PROMPT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,8 +128,9 @@ fn invalid(program: &OsStr, problem: &str) -> io::Error {
     )
 }
 
-/// Run `program` with `text` as its only argument until it exits. Fails with
-/// [`io::ErrorKind::TimedOut`] after `timeout` and once `is_cancelled` holds.
+/// Run `program` with `text` as its only argument until it exits and its answer
+/// is complete. Fails with [`io::ErrorKind::TimedOut`] after `timeout` and once
+/// `is_cancelled` holds.
 ///
 /// The program has ended when this returns. A signal that would end the process
 /// takes effect only then.
@@ -144,13 +149,28 @@ pub(super) fn run(
     let deadline = timeout.map(|limit| Instant::now() + limit);
     // Ctrl+Z stops only this process. The program waits meanwhile.
     let watch = SignalWatch::install(&ENDING);
-    let outcome = run_until(program, text, hint, &|| {
+    let outcome = run_until(program, &fit_dialog(text), hint, &|| {
         watch.has_caught() || is_cancelled() || is_past(deadline)
     });
     if !watch.release_and_raise()?.is_empty() {
         return Err(interrupted());
     }
     outcome
+}
+
+/// Keep the start of a text that is too long for a dialog.
+///
+/// A window that is higher than the screen may show only its end, and a server
+/// could hide there which login asks and what the rest is made to look like.
+fn fit_dialog(text: &str) -> Cow<'_, str> {
+    let lines = text.split_inclusive('\n').take(MAX_DIALOG_LINES);
+    let end = lines.map(str::len).sum::<usize>();
+    let end = text.floor_char_boundary(end.min(MAX_DIALOG_BYTES));
+    if end == text.len() {
+        return Cow::Borrowed(text);
+    }
+    let left_out = text.len() - end;
+    Cow::Owned(format!("{}[{left_out} more bytes]", &text[..end]))
 }
 
 fn run_until(
@@ -173,9 +193,10 @@ fn run_until(
         fcntl(output, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     }
     let mut answer = Answer::new();
+    // A notice has no output to wait for.
+    answer.is_complete = output.is_none();
     loop {
-        // Checked first, so that everything printed before the exit is read. A
-        // process left behind may hold the pipe open, so its end proves nothing.
+        // Checked first, so that everything printed before the exit is read.
         let has_exited = running.has_exited()?;
         if let Some(output) = &mut output {
             answer
@@ -185,7 +206,9 @@ fn run_until(
                     Problem::Unreadable(error) => error,
                 })?;
         }
-        if has_exited {
+        // A process left behind may still print the answer. Without this, it
+        // would count as empty, which confirms. A full line needs no more.
+        if has_exited && answer.is_complete {
             return Ok(Outcome {
                 status: running.finish()?,
                 line: answer.line,
@@ -208,6 +231,7 @@ enum Problem {
 /// that cannot print it would fail.
 struct Answer {
     line: Zeroizing<Vec<u8>>,
+    /// The line or the output has ended.
     is_complete: bool,
     received: usize,
 }
@@ -227,7 +251,10 @@ impl Answer {
         let mut buffer = Zeroizing::new([0u8; 256]);
         loop {
             match output.read(&mut buffer[..]) {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    self.is_complete = true;
+                    return Ok(());
+                }
                 Ok(count) => self.push(&buffer[..count])?,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

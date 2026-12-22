@@ -98,6 +98,12 @@ pub enum AuthMethod {
         host: String,
     },
     Methods(Vec<AuthMethod>),
+    /// Never tried. Stands in a plan for the methods left out because nobody can
+    /// be asked, so that a login that fails can say so.
+    Skipped {
+        methods: Vec<&'static str>,
+        reason: &'static str,
+    },
     #[cfg(not(target_os = "windows"))]
     PublicKeyFile {
         key_file_path: PathBuf,
@@ -358,6 +364,7 @@ impl AuthMethod {
                 "keyboard-interactive"
             }
             Self::Methods(_) => "multiple",
+            Self::Skipped { .. } => "none",
             _ => "publickey",
         }
     }
@@ -1726,9 +1733,37 @@ pub(super) async fn authenticate_with_prompter<H: Handler>(
     prompter: Arc<dyn LoginPrompter>,
 ) -> Result<(), super::Error> {
     let mut session = AuthSession::new(prompter);
+    let (auth, skipped) = split_skipped(auth);
     run_plan(handle, username, auth, &mut session)
         .await
-        .map_err(|error| session.final_error(error))
+        .map_err(|error| {
+            let error = session.final_error(error);
+            let Some((mut methods, reason)) = skipped else {
+                return error;
+            };
+            // Asking would not have helped with what the server does not take.
+            methods.retain(|method| !session.excludes(method));
+            super::Error::with_skipped(error, &methods, reason)
+        })
+}
+
+/// Take the methods that were left out of the plan from it. A plan of one method
+/// is then one again.
+pub(crate) fn split_skipped(
+    auth: AuthMethod,
+) -> (AuthMethod, Option<(Vec<&'static str>, &'static str)>) {
+    let AuthMethod::Methods(plan) = auth else {
+        return (auth, None);
+    };
+    let mut skipped = None;
+    let mut methods = Vec::with_capacity(plan.len());
+    for method in plan {
+        match method {
+            AuthMethod::Skipped { methods, reason } => skipped = Some((methods, reason)),
+            method => methods.push(method),
+        }
+    }
+    (AuthMethod::with_methods(methods), skipped)
 }
 
 async fn run_plan<H: Handler>(
@@ -1801,7 +1836,11 @@ async fn run_plan<H: Handler>(
             if !is_retryable_rejection(&error) || (is_single && still_required.is_none()) {
                 return Err(error);
             }
-            if matches!(error, super::Error::KeyPassphraseUnavailable { .. }) {
+            if matches!(
+                error,
+                super::Error::KeyPassphraseUnavailable { .. }
+                    | super::Error::SecurityKeyPinUnavailable { .. }
+            ) {
                 unasked.push(error.to_string());
             }
         }
@@ -1850,6 +1889,7 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
             | super::Error::KeyInvalid(_)
             | super::Error::KeyPassphrasePromptDisabled { .. }
             | super::Error::KeyPassphraseUnavailable { .. }
+            | super::Error::SecurityKeyPinUnavailable { .. }
             | super::Error::IdentityAlgorithmExcluded(_)
             | super::Error::SecurityKeyUnavailable { .. }
             | super::Error::SecurityKeySignFailed { .. }
@@ -2008,6 +2048,9 @@ async fn authenticate_single<H: Handler>(
         AuthMethod::Methods(_) => Err(super::Error::AuthenticationPolicy(
             "nested authentication plans are not supported".to_string(),
         )),
+        AuthMethod::Skipped { reason, .. } => {
+            Err(super::Error::AuthenticationPolicy(reason.to_string()))
+        }
         #[cfg(not(target_os = "windows"))]
         AuthMethod::PublicKeyFile { key_file_path } => {
             let cpubk =

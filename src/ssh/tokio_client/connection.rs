@@ -361,6 +361,12 @@ impl SshConnectionConfigResolver {
         self
     }
 
+    /// Whether a resolved `HostKeyAlias` comes from the configuration of that
+    /// host, and not from the command line, which means the destination.
+    pub(crate) fn has_alias_per_host(&self) -> bool {
+        self.fixed_config.is_none() && self.cli_host_key_alias.is_none()
+    }
+
     #[must_use]
     pub fn with_cli_proxy_jump(mut self, jump: Option<String>) -> Self {
         if let Some(config) = self.fixed_config.as_mut() {

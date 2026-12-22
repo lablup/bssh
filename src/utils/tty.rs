@@ -234,7 +234,15 @@ fn read_line_until(
     let mut answer = Zeroizing::new(Vec::with_capacity(MAX_ANSWER_BYTES + buffer.len()));
     loop {
         match tty.read(&mut buffer[..]) {
-            Ok(0) => return Ok(Some(answer)),
+            Ok(0) => {
+                // Ctrl+D ends one read. A lost terminal ends all of them, and
+                // that is no answer.
+                return match tty.read(&mut buffer[..]) {
+                    Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(error) if error.kind() != io::ErrorKind::WouldBlock => Err(error),
+                    _ => Ok(Some(answer)),
+                };
+            }
             Ok(count) => {
                 answer.extend_from_slice(&buffer[..count]);
                 // Enter is a carriage return while a session holds the terminal
@@ -438,6 +446,42 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= Duration::from_millis(500));
         assert!(restored);
+    }
+
+    /// A lost terminal must not send an empty password.
+    #[test]
+    fn a_hangup_is_not_an_empty_answer_as_ctrl_d_is() {
+        let hangup = answer_or_hang_up(None).unwrap_err();
+        assert_ne!(hangup.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(answer_or_hang_up(Some(b"\x04")).unwrap().as_str(), "");
+    }
+
+    /// Type `input` once the prompt is visible, or close the terminal.
+    fn answer_or_hang_up(input: Option<&'static [u8]>) -> io::Result<Zeroizing<String>> {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        nix::fcntl::fcntl(
+            &pty.slave,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        let slave = File::from(pty.slave);
+        let mut terminal = File::from(pty.master);
+        let user = std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            let mut byte = [0; 1];
+            while !shown.ends_with(b"Code: ") {
+                terminal.read_exact(&mut byte).unwrap();
+                shown.push(byte[0]);
+            }
+            input.map(|input| {
+                terminal.write_all(input).unwrap();
+                terminal
+            })
+        });
+        let limit = Some(Duration::from_secs(10));
+        let result = read_answer(slave, "Code: ", false, limit, &AtomicBool::new(false));
+        user.join().unwrap();
+        result
     }
 
     /// [`answer`] checks that the rest of the line does not reach the shell.

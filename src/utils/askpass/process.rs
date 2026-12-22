@@ -96,6 +96,13 @@ impl Running {
             Some(value) => command.env("SSH_ASKPASS_PROMPT", value),
             None => command.env_remove("SSH_ASKPASS_PROMPT"),
         };
+
+        let mut registry = registry();
+        if registry.is_exiting {
+            return Err(super::interrupted());
+        }
+        keep_exit_statuses();
+        // As late as possible, because other threads open descriptors, too.
         let descriptors = open_descriptors();
         // SAFETY: both calls are async-signal-safe, and nothing is allocated.
         unsafe {
@@ -111,12 +118,6 @@ impl Running {
                 Ok(())
             });
         }
-
-        let mut registry = registry();
-        if registry.is_exiting {
-            return Err(super::interrupted());
-        }
-        keep_exit_statuses();
         let mut child = command.spawn()?;
         let leader = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
         registry.running.push(leader);
@@ -160,6 +161,9 @@ impl Drop for Running {
 
 /// End the group of `leader`, by force if it takes too long.
 fn end(leader: libc::pid_t) -> io::Result<ExitStatus> {
+    // Fails if other code of the process, such as a `wait` for any child, has
+    // taken the program. Its ID may then belong to somebody else.
+    has_exited(leader)?;
     signal_group(leader, libc::SIGTERM);
     let deadline = Instant::now() + TERM_LIMIT;
     while !has_exited(leader)? && Instant::now() < deadline {
@@ -168,8 +172,14 @@ fn end(leader: libc::pid_t) -> io::Result<ExitStatus> {
     kill(leader)
 }
 
+#[cfg(test)]
+pub(super) fn end_for_test(leader: libc::pid_t) -> io::Result<ExitStatus> {
+    end(leader)
+}
+
 /// Kill the group of `leader` and wait for the leader.
 fn kill(leader: libc::pid_t) -> io::Result<ExitStatus> {
+    has_exited(leader)?;
     signal_group(leader, libc::SIGKILL);
     let deadline = Instant::now() + KILL_LIMIT;
     loop {

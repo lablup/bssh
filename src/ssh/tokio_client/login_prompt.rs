@@ -149,7 +149,7 @@ pub(super) fn ensure_available(
         return Ok(());
     }
     Err(super::Error::AuthenticationPolicy(format!(
-        "{kind} prompting is unavailable without a terminal or an askpass program"
+        "{kind} prompting is unavailable without a terminal or an SSH_ASKPASS program"
     )))
 }
 

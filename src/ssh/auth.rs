@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-use super::tokio_client::{AuthMethod, SshAuthenticationPolicy};
+use super::tokio_client::{AuthMethod, Error as SshError, SshAuthenticationPolicy};
 use crate::security::Password;
 
 /// Maximum username length to prevent DoS attacks
@@ -201,15 +201,16 @@ impl AuthContext {
     /// 2. Keyboard-interactive prompts
     /// 3. Password
     ///
-    /// Prompting requires an interactive terminal (stdin is a TTY) and is
-    /// disabled by `BatchMode`. With `--password`, the password is tried before
+    /// Prompting requires a terminal or an `SSH_ASKPASS` program and is disabled
+    /// by `BatchMode`. If there is neither, the plan ends with
+    /// [`AuthMethod::Skipped`]. With `--password`, the password is tried before
     /// keyboard-interactive regardless of the preferred order.
     ///
     /// # Security
     /// - All file operations use canonical paths
     /// - Authentication timing is normalized to prevent timing attacks
     /// - Credentials are securely zeroized after use
-    /// - Password prompts only appear in interactive terminals
+    /// - Passwords are only asked for on a terminal or by an `SSH_ASKPASS` program
     ///
     /// # Errors
     ///
@@ -233,7 +234,7 @@ impl AuthContext {
         result
     }
 
-    fn authentication_exhausted_error(&self, password_status: &'static str) -> anyhow::Error {
+    fn authentication_exhausted_error(&self, password_status: &'static str) -> SshError {
         let agent_status = if cfg!(target_os = "windows") {
             "not supported on Windows".to_string()
         } else {
@@ -246,12 +247,12 @@ impl AuthContext {
             }
         };
 
-        anyhow::Error::new(crate::ssh::tokio_client::Error::AuthenticationExhausted {
+        SshError::AuthenticationExhausted {
             methods: "publickey".to_string(),
             identity_status: "none selected by the resolved policy".to_string(),
             agent_status,
             password_status,
-        })
+        }
     }
 
     async fn determine_method_internal(&self) -> Result<AuthMethod> {
@@ -297,11 +298,12 @@ impl AuthContext {
             }
         }
 
-        let may_ask = !self.policy.batch_mode
-            && (self.policy.method_enabled("password")
-                || self.policy.method_enabled("keyboard-interactive"));
-        if may_ask && let Err(reason) = self.prompt_availability() {
-            tracing::info!("Asking for passwords and codes is {reason}");
+        let skipped = self.skipped_methods(password_method.is_some());
+        if let Some((methods, reason)) = &skipped {
+            tracing::info!(
+                "Skipping {}, because nobody can be asked: {reason}",
+                methods.join(" and ")
+            );
         }
 
         if methods.is_empty() {
@@ -310,14 +312,37 @@ impl AuthContext {
             } else if !self.policy.password_authentication {
                 "disabled by PasswordAuthentication"
             } else {
-                self.prompt_availability()
-                    .err()
-                    .unwrap_or("not available in non-interactive mode")
+                "not available, because nobody can be asked"
             };
-            return Err(self.authentication_exhausted_error(password_status));
+            let error = self.authentication_exhausted_error(password_status);
+            return Err(anyhow::Error::new(match skipped {
+                Some((methods, reason)) => SshError::with_skipped(error, &methods, reason),
+                None => error,
+            }));
+        }
+        if let Some((names, reason)) = skipped {
+            methods.push(AuthMethod::Skipped {
+                methods: names,
+                reason,
+            });
         }
 
         Ok(AuthMethod::with_methods(methods))
+    }
+
+    /// The enabled methods that need an answer nobody can give, and why.
+    fn skipped_methods(&self, has_password: bool) -> Option<(Vec<&'static str>, &'static str)> {
+        if self.policy.batch_mode || self.policy.number_of_password_prompts == 0 {
+            return None;
+        }
+        let mut methods = vec!["keyboard-interactive", "password"];
+        methods.retain(|method| {
+            self.policy.method_enabled(method) && !(has_password && *method == "password")
+        });
+        if methods.is_empty() {
+            return None;
+        }
+        Some((methods, self.prompt_availability().err()?))
     }
 
     fn prompt_available(&self) -> bool {
@@ -329,7 +354,7 @@ impl AuthContext {
         match self.prompt_available {
             None => crate::utils::ask::availability(),
             Some(true) => Ok(()),
-            Some(false) => Err("not available in non-interactive mode"),
+            Some(false) => Err("there is no terminal; see SSH_ASKPASS"),
         }
     }
 
@@ -779,6 +804,7 @@ impl AuthContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::tokio_client::authentication::split_skipped;
     use crate::test_helpers::EnvGuard;
     use russh::keys::ssh_key::LineEnding;
     use serial_test::serial;
@@ -1018,8 +1044,9 @@ mod tests {
         std::fs::write(path, builder.sign(ca).unwrap().to_openssh().unwrap()).unwrap();
     }
 
+    /// The methods of a plan that may be tried.
     fn method_names(auth: AuthMethod) -> Vec<String> {
-        let methods = match auth {
+        let methods = match split_skipped(auth).0 {
             AuthMethod::Methods(methods) => methods,
             method => vec![method],
         };
@@ -1819,13 +1846,30 @@ mod tests {
             let plan = prompt_plan(config, prompt_available, Some("secret"))
                 .await
                 .unwrap();
+            let skipped = split_skipped(plan.clone()).1.map(|(methods, _)| methods);
+            let expected = (!prompt_available).then(|| vec!["keyboard-interactive"]);
+            assert_eq!(skipped, expected, "{config:?}");
             assert_eq!(method_names(plan), ["password"], "{config:?}");
+        }
+        // Without any other method the error says it.
+        for (config, skipped) in [
+            ("", "keyboard-interactive and password"),
+            ("    KbdInteractiveAuthentication no", "password"),
+            ("    PasswordAuthentication no", "keyboard-interactive"),
+        ] {
+            let error = prompt_plan(config, false, None).await.unwrap_err();
+            let note = format!("bssh: Skipped {skipped}, because nobody can be asked: ");
+            assert!(error.to_string().contains(&note), "{config:?}: {error}");
         }
         for config in [
             "    BatchMode yes",
             "    PasswordAuthentication no\n    BatchMode yes",
         ] {
-            assert!(prompt_plan(config, true, None).await.is_err(), "{config:?}");
+            for prompt_available in [true, false] {
+                let error = prompt_plan(config, prompt_available, None).await;
+                let error = error.unwrap_err().to_string();
+                assert!(!error.contains("Skipped"), "{config:?}: {error}");
+            }
         }
 
         let policy = SshAuthenticationPolicy {

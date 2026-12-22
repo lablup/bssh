@@ -357,7 +357,7 @@ async fn sharing_a_control_master_is_confirmed_by_the_program() {
         if batch == "BatchMode=yes" {
             assert!(calls(&work).is_empty(), "{output}");
         } else {
-            assert_eq!(calls(&work), ["confirm|Allow shared SSH session?"]);
+            assert_eq!(calls(&work), ["confirm|Allow shared SSH session to a?"]);
         }
         // A refused client does not get a connection of its own instead.
         let logins = events(&log).iter().filter(|event| *event == "key").count();
@@ -423,7 +423,7 @@ async fn nobody_is_asked_without_a_terminal_unless_a_program_is_allowed() {
         askpass(&work, ANSWER);
         let (port, log) = start_server(Mode::Code).await;
         work.config(&[("a", port)], "");
-        let args: Vec<_> = flag.into_iter().chain(["-v", "a", "true"]).collect();
+        let args: Vec<_> = flag.into_iter().chain(["a", "true"]).collect();
         let mut variables = vec![("SSH_ASKPASS_REQUIRE", require)];
         // `never` applies in spite of a display, the others need one.
         variables.extend((require == "never").then_some(DISPLAY));
@@ -433,8 +433,93 @@ async fn nobody_is_asked_without_a_terminal_unless_a_program_is_allowed() {
         assert!(!success, "{output}");
         assert!(calls(&work).is_empty() && events(&log).is_empty());
         assert!(started.elapsed() < Duration::from_secs(20), "{output}");
-        let reason = "Asking for passwords and codes is not available";
-        assert_eq!(output.contains(reason), flag.is_none(), "{output}");
+        assert!(output.contains("there is no terminal"), "{output}");
+        assert!(output.contains("SSH_ASKPASS"), "{output}");
+        assert_eq!(output.contains(SKIPPED), flag.is_none(), "{output}");
+    }
+}
+
+const SKIPPED: &str = "Skipped keyboard-interactive and password, because nobody can be asked: ";
+
+/// The reason has to be visible without `-v`, but only when it matters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_login_says_that_nobody_could_be_asked() {
+    let transfer = &["-H", "target", "upload", "payload", "/unused"][..];
+    for (args, jump, mode, extra, expected) in [
+        (&["target", "true"][..], false, Mode::Code, "", true),
+        (&["target"], false, Mode::Code, "", true),
+        (transfer, false, Mode::Code, "", true),
+        (&["target", "true"], false, Mode::HangUpOnKey, "", true),
+        (&["target", "true"], true, Mode::Code, "", true),
+        (&["target"], true, Mode::Code, "", true),
+        (
+            &["target", "true"],
+            false,
+            Mode::Code,
+            "    BatchMode yes\n",
+            false,
+        ),
+        (
+            &["target", "true"],
+            false,
+            Mode::Code,
+            "    PreferredAuthentications publickey\n",
+            false,
+        ),
+        // These succeed.
+        (&["target", "true"], false, Mode::AcceptKey, "", false),
+        (&["target", "true"], true, Mode::AcceptKey, "", false),
+    ] {
+        let work = Workspace::new();
+        work.write_private("payload", "data");
+        work.write_key("plain", &new_key());
+        let encrypted = new_key().encrypt(&mut rand::rng(), "key-secret").unwrap();
+        work.write_key("locked", &encrypted);
+        // The jump host is the one that refuses.
+        let (port, _) = start_server(if jump { Mode::AcceptKey } else { mode }).await;
+        let (jump_port, _) = start_server(mode).await;
+        let proxy = if jump { "    ProxyJump bastion\n" } else { "" };
+        work.write_private(
+            "ssh_config",
+            &format!(
+                "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\nHost target\n    HostName 127.0.0.1\n    Port {port}\n{proxy}Host *\n    User tester\n    IdentityFile ~/locked\n    IdentityFile ~/plain\n    IdentitiesOnly yes\n{extra}"
+            ),
+        );
+        let (success, output) = work.run(args).await;
+        assert_eq!(success, mode == Mode::AcceptKey, "{args:?}: {output}");
+        let skipped = match mode {
+            Mode::HangUpOnKey => "because nobody can be asked: ",
+            _ => SKIPPED,
+        };
+        assert_eq!(output.contains(skipped), expected, "{args:?}: {output}");
+        if success || extra.contains("BatchMode") {
+            assert!(!output.contains("SSH_ASKPASS"), "{args:?}: {output}");
+        } else {
+            assert!(output.contains("SSH_ASKPASS"), "{args:?}: {output}");
+        }
+    }
+}
+
+/// `-o HostKeyAlias` means the destination. A question of the jump host with that
+/// name would get the password of the destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_does_not_ask_in_the_name_of_the_destination() {
+    for command in [Some("true"), None] {
+        for (option, question) in [("yes", "({}) Code: "), ("no", "{}'s password: ")] {
+            let work = Workspace::new();
+            askpass(&work, ANSWER);
+            let (jump_port, _) = start_server(Mode::Code).await;
+            let (port, _) = start_server(Mode::Code).await;
+            work.config(&[("bastion", jump_port), ("target", port)], "");
+            let method = format!("KbdInteractiveAuthentication={option}");
+            let alias = "HostKeyAlias=destination";
+            let mut args = vec!["-J", "bastion", "-o", alias, "-o", &method, "target"];
+            args.extend(command);
+            let (_, output) = run(&work, &args).await;
+            let asked = |host| format!("1||{}", question.replace("{}", host));
+            let expected = [asked("tester@127.0.0.1"), asked("tester@destination")];
+            assert_eq!(calls(&work), expected, "{output}");
+        }
     }
 }
 

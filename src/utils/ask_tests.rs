@@ -106,6 +106,14 @@ fn a_missing_program_counts_only_when_it_was_asked_for() {
     let reason = unset.availability(open(false)).unwrap_err();
     assert!(reason.contains("set SSH_ASKPASS"), "{reason}");
     assert!(unset.availability(open(true)).is_ok());
+    // Every reason ends up in the error of a failed login.
+    for (require, hint) in [("", "DISPLAY"), ("never", "SSH_ASKPASS_REQUIRE=never")] {
+        let nobody = settings(&[("SSH_ASKPASS_REQUIRE", require)], &["/bin/sh"]);
+        let reason = nobody.availability(open(false)).unwrap_err();
+        assert!(reason.contains("SSH_ASKPASS") && reason.contains(hint));
+        let error = nobody.choose(open(false)).unwrap_err();
+        assert_eq!(error.to_string(), reason);
+    }
     for require in ["prefer", "force"] {
         let insisting = settings(&[display, ("SSH_ASKPASS_REQUIRE", require)], &[]);
         assert!(insisting.availability(open(true)).is_ok());

@@ -110,8 +110,8 @@ impl Settings {
         self.allows_program() && self.require != Require::Unset
     }
 
-    /// Choose who is asked, or fail as opening the terminal did if nobody can be.
-    /// The terminal is not opened if it does not matter.
+    /// Choose who is asked, or fail if nobody can be. The terminal is not opened
+    /// if it does not matter.
     fn choose<T>(&self, open_tty: impl FnOnce() -> io::Result<T>) -> io::Result<Answerer<T>> {
         if self.insists_on_program() {
             return Ok(Answerer::Program);
@@ -119,7 +119,16 @@ impl Settings {
         match open_tty() {
             Ok(tty) => Ok(Answerer::Terminal(tty)),
             Err(_) if self.allows_program() => Ok(Answerer::Program),
-            Err(error) => Err(error),
+            Err(error) => Err(io::Error::new(error.kind(), self.refusal())),
+        }
+    }
+
+    /// Why nobody can be asked if there is no terminal and no program is allowed.
+    fn refusal(&self) -> &'static str {
+        if self.require == Require::Never {
+            "there is no terminal, and SSH_ASKPASS_REQUIRE=never rules out an SSH_ASKPASS program"
+        } else {
+            "there is no terminal, and an SSH_ASKPASS program needs DISPLAY, WAYLAND_DISPLAY or SSH_ASKPASS_REQUIRE=force"
         }
     }
 
@@ -150,9 +159,9 @@ impl Settings {
             // which leaves the methods that need none.
             Ok(Answerer::Program) if self.insists_on_program() || self.program().is_ok() => Ok(()),
             Ok(Answerer::Program) => {
-                Err("not available: no terminal and no ssh-askpass program; set SSH_ASKPASS")
+                Err("there is no terminal and no ssh-askpass program; set SSH_ASKPASS")
             }
-            Err(_) => Err("not available in non-interactive mode"),
+            Err(_) => Err(self.refusal()),
         }
     }
 
@@ -184,7 +193,7 @@ fn tests_may_ask() -> bool {
     std::env::var_os("BSSH_TEST_ASKPASS").is_some()
 }
 
-/// Whether somebody can be asked, or why not.
+/// Whether somebody can be asked, or why not. The reason names `SSH_ASKPASS`.
 pub(crate) fn availability() -> Result<(), &'static str> {
     Settings::from_env().availability(open_tty)
 }
