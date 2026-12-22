@@ -17,6 +17,7 @@
 //! Handles authentication-related configuration options including
 //! identity files, authentication methods, and algorithm preferences.
 
+use crate::ssh::ssh_config::AddKeysToAgent;
 use crate::ssh::ssh_config::parser::helpers::parse_yes_no;
 use crate::ssh::ssh_config::security::secure_validate_path;
 use crate::ssh::ssh_config::types::SshHostConfig;
@@ -46,17 +47,9 @@ pub(super) fn parse_authentication_option(
             host.identities_only = Some(parse_yes_no(&args[0], line_number)?);
         }
         "addkeystoagent" => {
-            if args.is_empty() {
-                anyhow::bail!("AddKeysToAgent requires a value at line {line_number}");
-            }
-            let value = args[0].to_lowercase();
-            if !["yes", "no", "ask", "confirm"].contains(&value.as_str()) {
-                anyhow::bail!(
-                    "Invalid AddKeysToAgent value '{}' at line {} (must be yes/no/ask/confirm)",
-                    args[0],
-                    line_number
-                );
-            }
+            let value = AddKeysToAgent::parse(args).map_err(|error| {
+                anyhow::anyhow!("Invalid AddKeysToAgent at line {line_number}: {error}")
+            })?;
             host.add_keys_to_agent = Some(value);
         }
         "securitykeyprovider" => {

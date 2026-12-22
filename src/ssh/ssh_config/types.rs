@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use crate::forwarding::ForwardingDirective;
 
-use super::{IpQosPolicy, RekeyLimit};
+use super::{AddKeysToAgent, IpQosPolicy, RekeyLimit};
 
 /// Configuration block type
 #[derive(Debug, Clone, PartialEq)]
@@ -184,8 +184,8 @@ pub struct SshHostConfig {
     // Authentication and security management options
     // Authentication & agent management
     pub identities_only: Option<bool>,
-    pub add_keys_to_agent: Option<String>, // yes/no/ask/confirm
-    pub identity_agent: Option<String>,    // socket path or "none"
+    pub add_keys_to_agent: Option<AddKeysToAgent>,
+    pub identity_agent: Option<String>, // socket path or "none"
     /// `SecurityKeyProvider`: sk-api library path, `internal`, `none`, or a
     /// `$VAR` reference expanded at authentication time.
     pub security_key_provider: Option<String>,
@@ -202,6 +202,12 @@ pub struct SshHostConfig {
     /// Canonical values for accepted keywords whose runtime behavior is not
     /// implemented. Retaining them makes `-G` an honest inspection surface.
     pub unimplemented_options: BTreeMap<String, Vec<String>>,
+    /// Where each unimplemented keyword was obtained (`file:line` or
+    /// `-o option #N`), for the warning issued once the host is resolved.
+    ///
+    /// A keyword given without arguments has a location but no entry in
+    /// `unimplemented_options`.
+    pub(crate) unimplemented_option_sources: BTreeMap<String, String>,
     /// Raw `IgnoreUnknown` pattern list; unknown keywords matching it are
     /// dropped while parsing instead of being warned about or retained.
     pub ignore_unknown: Option<String>,

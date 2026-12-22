@@ -89,6 +89,21 @@ fn build_ssh_connection_config_resolver(
         .with_stdio_forward(cli.stdio_forward.is_some())
 }
 
+/// Warn once about ssh_config options that apply to a target or one of its
+/// jump hosts but have no runtime behavior.
+///
+/// This runs before any connection so the warnings never interleave with remote
+/// output or the TUI. The caller skips it in a re-executed background worker,
+/// whose parent has already reported.
+pub fn warn_unsupported_ssh_options(cli: &Cli, ctx: &AppContext) {
+    build_ssh_connection_config_resolver(
+        cli,
+        ctx,
+        ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
+    )
+    .warn_unsupported_options(ctx.nodes.iter().map(|node| node.config_host()));
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedControlInvocation {
     policy: ControlPolicy,

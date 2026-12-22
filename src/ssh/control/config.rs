@@ -13,6 +13,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::utils::convtime::{ConvtimeError, parse_convtime};
+
 /// OpenSSH `ControlMaster` connection-selection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -117,7 +119,7 @@ impl FromStr for ControlPersist {
             "no" | "false" => Ok(Self::Disabled),
             "yes" | "true" => Ok(Self::Forever),
             _ => {
-                let seconds = parse_compound_duration(value)?;
+                let seconds = parse_persist_seconds(value)?;
                 if seconds == 0 {
                     Ok(Self::Forever)
                 } else {
@@ -242,64 +244,15 @@ pub enum ControlConfigError {
     InvalidControlCommand(String),
 }
 
-// OpenSSH's convtime() returns an int and rejects anything larger than
-// INT_MAX. Keeping the same ceiling avoids platform-dependent timer behavior.
-const MAX_CONTROL_PERSIST_SECONDS: u64 = i32::MAX as u64;
-
-fn parse_compound_duration(value: &str) -> Result<u64, ControlConfigError> {
-    if value.is_empty() {
-        return Err(ControlConfigError::InvalidControlPersist(value.to_string()));
-    }
-
-    let bytes = value.as_bytes();
-    let mut index = 0usize;
-    let mut total = 0u64;
-
-    while index < bytes.len() {
-        let mut integer = 0u64;
-        let mut integer_digits = 0usize;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            integer = integer
-                .checked_mul(10)
-                .and_then(|number| number.checked_add(u64::from(bytes[index] - b'0')))
-                .ok_or_else(|| ControlConfigError::ControlPersistOverflow(value.to_string()))?;
-            integer_digits += 1;
-            index += 1;
-        }
-        if integer_digits == 0 {
-            return Err(ControlConfigError::InvalidControlPersist(value.to_string()));
-        }
-
-        let multiplier = if index == bytes.len() {
-            1u64
-        } else {
-            let unit = bytes[index];
-            index += 1;
-            match unit {
-                b's' | b'S' => 1,
-                b'm' | b'M' => 60,
-                b'h' | b'H' => 3_600,
-                b'd' | b'D' => 86_400,
-                b'w' | b'W' => 604_800,
-                _ => {
-                    return Err(ControlConfigError::InvalidControlPersist(value.to_string()));
-                }
+fn parse_persist_seconds(value: &str) -> Result<u64, ControlConfigError> {
+    parse_convtime(value)
+        .map(u64::from)
+        .map_err(|error| match error {
+            ConvtimeError::Invalid => ControlConfigError::InvalidControlPersist(value.to_string()),
+            ConvtimeError::TooLarge => {
+                ControlConfigError::ControlPersistOverflow(value.to_string())
             }
-        };
-        let seconds = integer
-            .checked_mul(multiplier)
-            .ok_or_else(|| ControlConfigError::ControlPersistOverflow(value.to_string()))?;
-        total = total
-            .checked_add(seconds)
-            .ok_or_else(|| ControlConfigError::ControlPersistOverflow(value.to_string()))?;
-        if total > MAX_CONTROL_PERSIST_SECONDS {
-            return Err(ControlConfigError::ControlPersistOverflow(
-                value.to_string(),
-            ));
-        }
-    }
-
-    Ok(total)
+        })
 }
 
 #[cfg(test)]

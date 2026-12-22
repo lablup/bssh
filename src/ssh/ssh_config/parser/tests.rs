@@ -1095,7 +1095,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("yes".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("true".to_string())
+    );
 }
 
 #[test]
@@ -1106,7 +1109,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("no".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("false".to_string())
+    );
 }
 
 #[test]
@@ -1117,7 +1123,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("ask".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("ask".to_string())
+    );
 }
 
 #[test]
@@ -1128,7 +1137,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("confirm".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("confirm".to_string())
+    );
 }
 
 #[test]
@@ -1139,7 +1151,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("yes".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("true".to_string())
+    );
 }
 
 #[test]
@@ -1163,7 +1178,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("confirm".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("confirm".to_string())
+    );
 }
 
 #[test]
@@ -1477,7 +1495,10 @@ Host example.com
 "#;
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].add_keys_to_agent, Some("yes".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("true".to_string())
+    );
     assert_eq!(hosts[0].use_keychain, Some(true));
 }
 
@@ -1579,7 +1600,10 @@ Host secure-server
     let hosts = parse(content).unwrap();
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].identities_only, Some(true));
-    assert_eq!(hosts[0].add_keys_to_agent, Some("confirm".to_string()));
+    assert_eq!(
+        hosts[0].add_keys_to_agent.map(|value| value.to_string()),
+        Some("confirm".to_string())
+    );
     assert_eq!(
         hosts[0].identity_agent,
         Some("~/.1password/agent.sock".to_string())

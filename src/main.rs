@@ -34,7 +34,7 @@ use app::{
     background::BackgroundWorker,
     cache::handle_cache_stats,
     config_dump::handle_config_dump,
-    dispatcher::dispatch_command_with_background,
+    dispatcher::{dispatch_command_with_background, warn_unsupported_ssh_options},
     initialization::{AppContext, initialize_app},
     query::{handle_query, is_supported_query},
     utils::show_usage,
@@ -203,6 +203,7 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
 
     // Initialize and run
     let ctx = initialize_app(&mut cli, args).await?;
+    warn_unsupported_ssh_options(&cli, &ctx);
     dispatch_and_exit(&cli, &ctx, None).await
 }
 
@@ -389,6 +390,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         Ok(ctx) => ctx,
         Err(e) => return Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),
     };
+
+    if background_worker.is_none() {
+        warn_unsupported_ssh_options(&cli, &ctx);
+    }
 
     // Re-execute only invocations that may actually detach. This decision is
     // made after effective ssh_config resolution so config-only

@@ -16,6 +16,8 @@
 
 use std::path::PathBuf;
 
+use crate::ssh::ssh_config::AddKeysToAgent;
+
 /// OpenSSH's default number of interactive password prompts.
 pub const DEFAULT_PASSWORD_PROMPTS: u32 = 3;
 
@@ -37,6 +39,8 @@ pub struct SshAuthenticationPolicy {
     /// Raw `SecurityKeyProvider` value (`$VAR` unexpanded); `None` is the
     /// OpenSSH default (`internal`).
     pub security_key_provider: Option<String>,
+    /// `AddKeysToAgent`: whether keys read from files go to the agent.
+    pub add_keys_to_agent: AddKeysToAgent,
 }
 
 impl Default for SshAuthenticationPolicy {
@@ -58,6 +62,7 @@ impl Default for SshAuthenticationPolicy {
             batch_mode: false,
             pubkey_accepted_algorithms: Some(super::algorithms::default_pubkey_algorithms()),
             security_key_provider: None,
+            add_keys_to_agent: AddKeysToAgent::default(),
         }
     }
 }

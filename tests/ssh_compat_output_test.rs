@@ -128,7 +128,7 @@ fn canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file(
     let log = directory.path().join("bssh.log");
     fs::write(
         &included,
-        "# Source: /spoofed/config:9000\nChallengeResponseAuthentication no\nKbdInteractiveAuthentication yes\nVisualHostKey yes\nDefinitelyUnknownOption yes\nSecurityKeyProvider /usr/lib/ssh/ssh-sk-helper\n",
+        "# Source: /spoofed/config:9000\nHostbasedKeyTypes ssh-ed25519\nHostbasedAcceptedAlgorithms ssh-ed25519\nVisualHostKey yes\nDefinitelyUnknownOption yes\nSecurityKeyProvider /usr/lib/ssh/ssh-sk-helper\n",
     )
     .expect("included ssh config should be written");
     #[cfg(unix)]
@@ -175,7 +175,7 @@ fn canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file(
     let diagnostics = fs::read_to_string(log).expect("diagnostic log should exist");
     let included = included.to_string_lossy();
     let alias = format!(
-        "Unsupported SSH config option 'kbdinteractiveauthentication' at {included}:2; bssh parses this value for inspection but does not implement its runtime behavior"
+        "Unsupported SSH config option 'hostbasedacceptedalgorithms' at {included}:2; bssh parses this value for inspection but does not implement its runtime behavior"
     );
     let unimplemented = format!(
         "Unsupported SSH config option 'visualhostkey' at {included}:4; bssh parses this value for inspection but does not implement its runtime behavior"
@@ -208,6 +208,11 @@ fn canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file(
             .count(),
         1,
         "distinct unknown diagnostic must remain independent: {diagnostics:?}"
+    );
+    // Disabling a method bssh does not implement needs no warning.
+    assert!(
+        !diagnostics.contains("kbdinteractiveauthentication"),
+        "a disabled keyboard-interactive method must not be reported: {diagnostics:?}"
     );
     // SecurityKeyProvider has a runtime consumer, so it must not be reported.
     assert!(
@@ -522,4 +527,135 @@ fn local_config_error_keeps_generic_exit_status() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to load SSH config"));
+}
+
+/// Run bssh against closed local ports and return the `-E` log's unsupported
+/// option warnings as `(keyword, location)`.
+fn unsupported_warnings(config: &str, args: &[&str]) -> Vec<(String, String)> {
+    let directory = tempdir().expect("temporary directory should be created");
+    // bssh reports canonical paths, and macOS temporary paths are symlinks.
+    let root = directory.path().canonicalize().expect("canonical path");
+    let path = root.join("ssh_config");
+    let log = directory.path().join("bssh.log");
+    fs::write(&path, config).expect("ssh config should be written");
+    let output = bssh()
+        .env("HOME", directory.path())
+        .arg("-E")
+        .arg(&log)
+        .arg("-F")
+        .arg(&path)
+        .args(["-o", "ConnectTimeout=1", "-o", "BatchMode=yes"])
+        .args(args)
+        .output()
+        .expect("bssh should run");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Unsupported SSH config option"),
+        "-E must capture the warnings"
+    );
+    let source = format!("{}:", path.display());
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("Unsupported SSH config option '"))
+        .map(|line| {
+            let (keyword, rest) = line.split_once("' at ").expect("warning location");
+            let (location, _) = rest.split_once("; ").expect("warning explanation");
+            (
+                keyword.to_string(),
+                location.replace(&source, "line ").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn warning(keyword: &str, location: &str) -> (String, String) {
+    (keyword.to_string(), location.to_string())
+}
+
+const CONDITIONAL_CONFIG: &str = "Host other.example
+    HostName 127.0.0.1
+    Port 1
+    ForwardX11 yes
+Match host other.example
+    VisualHostKey yes
+Match originalhost other.example
+    FingerprintHash md5
+Host via.example
+    ProxyJump other.example
+Host off.example
+    KbdInteractiveAuthentication no
+Host legacy.example
+    ChallengeResponseAuthentication no
+Host both.example
+    KbdInteractiveAuthentication yes
+Host *
+    HostName 127.0.0.1
+    Port 1
+    AddKeysToAgent yes
+";
+
+#[test]
+fn options_of_blocks_that_do_not_apply_are_not_reported() {
+    for host in ["x.example", "off.example", "legacy.example"] {
+        assert_eq!(
+            unsupported_warnings(CONDITIONAL_CONFIG, &[host, "true"]),
+            [],
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn applying_options_are_reported_once_with_their_location() {
+    let expected = |visual: bool| {
+        let mut expected = vec![
+            warning("fingerprinthash", "line 8"),
+            warning("forwardx11", "line 4"),
+        ];
+        if visual {
+            expected.push(warning("visualhostkey", "line 6"));
+        }
+        expected
+    };
+    // `Match host` compares the resolved HostName, so its block stays out here.
+    let direct = unsupported_warnings(CONDITIONAL_CONFIG, &["other.example", "true"]);
+    assert_eq!(direct, expected(false));
+
+    let plain = CONDITIONAL_CONFIG.replacen("    HostName 127.0.0.1\n    Port 1\n", "\n\n", 1);
+    let plain = plain.replace("Host *\n    HostName 127.0.0.1\n    Port 1\n", "Host *\n");
+    let resolved = unsupported_warnings(&plain, &["-G", "other.example"]);
+    assert_eq!(resolved, expected(true));
+
+    // Several targets, one of which the block applies to.
+    let several = unsupported_warnings(
+        CONDITIONAL_CONFIG,
+        &["-H", "x.example,other.example,off.example", "true"],
+    );
+    assert_eq!(several, expected(false));
+
+    // The Host block of a jump host applies to the connection through it. Match
+    // blocks are evaluated for the destination only when one host is loaded.
+    let jump = unsupported_warnings(CONDITIONAL_CONFIG, &["via.example", "true"]);
+    assert_eq!(jump, [warning("forwardx11", "line 4")]);
+}
+
+#[test]
+fn enabled_and_command_line_options_are_reported() {
+    assert_eq!(
+        unsupported_warnings(CONDITIONAL_CONFIG, &["both.example", "true"]),
+        [warning("kbdinteractiveauthentication", "line 16")]
+    );
+    // User and port flags must not shift the option number; the helper
+    // itself passes the first two options.
+    assert_eq!(
+        unsupported_warnings(
+            CONDITIONAL_CONFIG,
+            &["-p", "1", "-o", "VisualHostKey=yes", "me@x.example", "true"]
+        ),
+        [warning("visualhostkey", "-o option #3")]
+    );
+    assert_eq!(
+        unsupported_warnings(CONDITIONAL_CONFIG, &["-q", "both.example", "true"]),
+        []
+    );
 }

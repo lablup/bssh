@@ -8,8 +8,7 @@
 #[cfg(unix)]
 mod unix {
     use std::collections::BTreeMap;
-    use std::io::{self, BufRead as _, Write as _};
-    use std::os::fd::AsRawFd as _;
+    use std::io;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -36,7 +35,7 @@ mod unix {
     const OPERATION_REQUEST_ID: u64 = 1;
     const SESSION_PIPE_CAPACITY: usize = 256 * 1024;
     const CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
-    const CONTROL_CONFIRM_TIMEOUT_MILLIS: libc::c_int = 30_000;
+    const CONTROL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_CONTROL_CLIENTS: usize = 128;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,44 +667,15 @@ mod unix {
 
     async fn confirm_attach(lock: Arc<Mutex<()>>) -> Result<bool> {
         let _guard = lock.lock().await;
-        tokio::task::spawn_blocking(|| -> Result<bool> {
-            let tty = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .context("ControlMaster ask mode requires /dev/tty")?;
-            let mut writer = tty.try_clone().context("Could not clone /dev/tty")?;
-            writer.write_all(b"Allow shared SSH session? [y/N] ")?;
-            writer.flush()?;
-            let mut descriptor = libc::pollfd {
-                fd: tty.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `descriptor` points to one initialized pollfd whose file
-            // descriptor remains owned by `tty` for the duration of this call.
-            let ready = unsafe {
-                libc::poll(
-                    std::ptr::from_mut(&mut descriptor),
-                    1,
-                    CONTROL_CONFIRM_TIMEOUT_MILLIS,
-                )
-            };
-            if ready < 0 {
-                return Err(io::Error::last_os_error()).context("Could not poll /dev/tty");
-            }
-            if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
-                return Ok(false);
-            }
-            let mut answer = String::new();
-            io::BufReader::new(tty).read_line(&mut answer)?;
-            Ok(matches!(
-                answer.trim().to_ascii_lowercase().as_str(),
-                "y" | "yes"
-            ))
+        tokio::task::spawn_blocking(|| {
+            crate::utils::tty::confirm_on_tty(
+                "Allow shared SSH session? [y/N] ",
+                CONTROL_CONFIRM_TIMEOUT,
+            )
         })
         .await
         .context("Control-master confirmation task failed")?
+        .context("ControlMaster ask mode could not ask for confirmation")
     }
 
     struct ActiveSessionGuard {

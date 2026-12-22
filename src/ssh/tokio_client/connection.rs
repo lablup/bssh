@@ -591,6 +591,7 @@ impl SshConnectionConfigResolver {
                         .clone()
                         .or_else(|| SshAuthenticationPolicy::default().pubkey_accepted_algorithms),
                     security_key_provider: config.security_key_provider.clone(),
+                    add_keys_to_agent: config.add_keys_to_agent.unwrap_or_default(),
                 }
             })
             .unwrap_or_default();
@@ -732,6 +733,26 @@ impl SshConnectionConfigResolver {
         alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
         self.ssh_config.as_ref()?.resolve_jump_host(alias)
+    }
+
+    /// Warn about unimplemented ssh_config options in effect for `hosts` and
+    /// for every jump host on their paths, each looked up by its alias.
+    pub fn warn_unsupported_options<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) {
+        let Some(ssh_config) = self.ssh_config.as_ref() else {
+            return;
+        };
+        let mut jump_hosts = std::collections::BTreeSet::new();
+        for host in hosts {
+            crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_host_config(host));
+            if let Some(ProxyMode::Jump(spec)) = self.resolve_proxy_mode(host, None) {
+                // An invalid specification is reported by the connection itself.
+                let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
+                jump_hosts.extend(hops.into_iter().map(|hop| hop.host));
+            }
+        }
+        for host in jump_hosts {
+            crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_host_config(&host));
+        }
     }
 
     fn resolve_proxy_mode(
