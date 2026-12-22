@@ -631,7 +631,7 @@ bssh supports multiple authentication methods:
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
 - Password is prompted securely without echo on the terminal, or by an [askpass program](#askpass-programs). As in OpenSSH, the question has no time limit
-- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set, but a jump host never uses the one of `-o HostKeyAlias`, which means the destination. Parallel hosts ask one at a time
+- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set, but with `-o HostKeyAlias`, which means the destination, a jump host is asked for by its real name. Parallel hosts ask one at a time
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
 
 ### Keyboard-Interactive Authentication
@@ -662,7 +662,7 @@ SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force bssh host uptime < /d
 Differences from OpenSSH:
 
 - A login question, and every confirmation, has a limit of 30 seconds, after which the program is ended. OpenSSH waits without a limit. The up-front questions (`--password`, `--sudo-password`, `bssh-keygen` PINs, `bssh-server hash-password`) have none either
-- The program runs in its own session with standard input from `/dev/null`, so it cannot use the terminal. Its process group is ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. When it exits, bssh waits until its first line is complete or its output is closed, and then ends the processes it has left behind
+- The program runs in its own session with standard input from `/dev/null`, so it cannot use the terminal. Its process group is ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. When it succeeds, bssh waits until its first line is complete or its output is closed, and then ends the processes it has left behind
 - A program that fails gives no answer: the question is cancelled and that login fails, even if other keys or methods are left. OpenSSH continues with an empty answer. A key whose passphrase or PIN nobody can be asked for is only skipped
 - An answer longer than 1024 bytes, or one with a NUL byte or invalid UTF-8, is refused instead of cut. More than 64 KiB of output is refused too. Only the first line counts
 - Without `SSH_ASKPASS`, the first `ssh-askpass` found in a short list of usual places is used. OpenSSH has one path, set when it is built

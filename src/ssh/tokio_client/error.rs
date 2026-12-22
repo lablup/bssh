@@ -338,7 +338,7 @@ impl Error {
     #[must_use]
     pub fn is_ssh_client_failure(&self) -> bool {
         matches!(
-            self,
+            self.login_failure(),
             Self::KeyboardInteractiveAuthFailed
                 | Self::KeyboardInteractiveNoResponseForPrompt(_)
                 | Self::KeyboardInteractiveNotOffered
@@ -350,7 +350,6 @@ impl Error {
                 | Self::KeyPassphrasePromptDisabled { .. }
                 | Self::KeyPassphraseUnavailable { .. }
                 | Self::SecurityKeyPinUnavailable { .. }
-                | Self::MethodsSkipped { .. }
                 | Self::AuthenticationPromptFailed { .. }
                 | Self::AuthenticationPromptTimeout { .. }
                 | Self::PasswordWrong

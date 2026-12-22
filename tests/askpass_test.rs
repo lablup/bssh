@@ -445,7 +445,7 @@ const SKIPPED: &str = "Skipped keyboard-interactive and password, because nobody
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_login_says_that_nobody_could_be_asked() {
     let transfer = &["-H", "target", "upload", "payload", "/unused"][..];
-    for (args, jump, mode, extra, expected) in [
+    for ((args, jump, mode, extra, expected), locked) in [
         (&["target", "true"][..], false, Mode::Code, "", true),
         (&["target"], false, Mode::Code, "", true),
         (transfer, false, Mode::Code, "", true),
@@ -469,7 +469,11 @@ async fn a_failed_login_says_that_nobody_could_be_asked() {
         // These succeed.
         (&["target", "true"], false, Mode::AcceptKey, "", false),
         (&["target", "true"], true, Mode::AcceptKey, "", false),
-    ] {
+    ]
+    .into_iter()
+    // One key and several end in different errors.
+    .flat_map(|case| [(case, false), (case, true)])
+    {
         let work = Workspace::new();
         work.write_private("payload", "data");
         work.write_key("plain", &new_key());
@@ -479,10 +483,15 @@ async fn a_failed_login_says_that_nobody_could_be_asked() {
         let (port, _) = start_server(if jump { Mode::AcceptKey } else { mode }).await;
         let (jump_port, _) = start_server(mode).await;
         let proxy = if jump { "    ProxyJump bastion\n" } else { "" };
+        let first = if locked {
+            "    IdentityFile ~/locked\n"
+        } else {
+            ""
+        };
         work.write_private(
             "ssh_config",
             &format!(
-                "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\nHost target\n    HostName 127.0.0.1\n    Port {port}\n{proxy}Host *\n    User tester\n    IdentityFile ~/locked\n    IdentityFile ~/plain\n    IdentitiesOnly yes\n{extra}"
+                "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\nHost target\n    HostName 127.0.0.1\n    Port {port}\n{proxy}Host *\n    User tester\n{first}    IdentityFile ~/plain\n    IdentitiesOnly yes\n{extra}"
             ),
         );
         let (success, output) = work.run(args).await;
@@ -492,11 +501,12 @@ async fn a_failed_login_says_that_nobody_could_be_asked() {
             _ => SKIPPED,
         };
         assert_eq!(output.contains(skipped), expected, "{args:?}: {output}");
-        if success || extra.contains("BatchMode") {
-            assert!(!output.contains("SSH_ASKPASS"), "{args:?}: {output}");
-        } else {
-            assert!(output.contains("SSH_ASKPASS"), "{args:?}: {output}");
-        }
+        let says_why = expected || (locked && !success && !extra.contains("BatchMode"));
+        assert_eq!(
+            output.contains("SSH_ASKPASS"),
+            says_why,
+            "{args:?}: {output}"
+        );
     }
 }
 

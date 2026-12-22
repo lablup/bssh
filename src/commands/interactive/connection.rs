@@ -655,7 +655,7 @@ impl InteractiveCommand {
 /// Without handling this case, password fallback would never be triggered when
 /// key authentication fails on servers that disconnect after auth failure.
 pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
-    match error {
+    match error.login_failure() {
         // Explicit authentication failures
         SshError::KeyAuthFailed
         | SshError::AgentAuthenticationFailed
@@ -1045,6 +1045,11 @@ Host effective-alpha
             is_auth_error_for_password_fallback(&error),
             "KeyAuthFailed should trigger password fallback"
         );
+        // Somebody may be there to ask by now.
+        for (failure, expected) in [(error, true), (SshError::PasswordWrong, false)] {
+            let error = SshError::with_skipped(failure, &["password"], "no terminal");
+            assert_eq!(is_auth_error_for_password_fallback(&error), expected);
+        }
     }
 
     #[test]

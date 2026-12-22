@@ -210,6 +210,19 @@ fn an_answer_may_come_from_a_process_that_outlives_the_program() {
     }
 }
 
+/// The question may have no time limit.
+#[test]
+fn a_failure_does_not_wait_for_a_process_left_behind() {
+    for end in ["exit 3", "kill -KILL $$"] {
+        let script = Script::new(&format!("sleep 60 & echo $! > \"$dir/pids\"; {end}"));
+        let started = Instant::now();
+        assert!(script.answer(None).is_err(), "{end}");
+        assert!(!confirm(script.path.as_os_str(), "Go on?", LIMIT, &never).unwrap());
+        assert!(started.elapsed() < LIMIT, "{end}");
+        script.assert_all_gone(1);
+    }
+}
+
 #[test]
 fn a_text_that_no_screen_holds_is_cut_and_keeps_its_start() {
     let menu = format!(

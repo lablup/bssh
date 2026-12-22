@@ -124,11 +124,11 @@ impl Running {
         Ok((Self(leader), child.stdout.take()))
     }
 
-    /// Whether the program itself has exited. It is not waited for yet, so its
-    /// process group keeps its ID.
-    pub(super) fn has_exited(&self) -> io::Result<bool> {
+    /// Whether the program succeeded, once it has exited. It is not waited for
+    /// yet, so its process group keeps its ID.
+    pub(super) fn success(&self) -> io::Result<Option<bool>> {
         if registry().running.contains(&self.0) {
-            has_exited(self.0)
+            success(self.0)
         } else {
             Err(super::interrupted())
         }
@@ -225,6 +225,11 @@ fn signal_group(leader: libc::pid_t, signal: libc::c_int) {
 }
 
 fn has_exited(leader: libc::pid_t) -> io::Result<bool> {
+    Ok(success(leader)?.is_some())
+}
+
+/// Whether `leader` exited with 0, or `None` while it runs.
+fn success(leader: libc::pid_t) -> io::Result<Option<bool>> {
     loop {
         // SAFETY: all-zero is a valid siginfo_t, which waitid may fill in.
         let (result, info) = unsafe {
@@ -235,10 +240,12 @@ fn has_exited(leader: libc::pid_t) -> io::Result<bool> {
         };
         if result == 0 {
             // Stays zero while the program runs. macOS also reports a stop.
-            return Ok(matches!(
-                info.si_code,
-                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
-            ));
+            return Ok(match info.si_code {
+                // SAFETY: waitid has filled in the status of a child.
+                libc::CLD_EXITED => Some(unsafe { info.si_status() } == 0),
+                libc::CLD_KILLED | libc::CLD_DUMPED => Some(false),
+                _ => None,
+            });
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

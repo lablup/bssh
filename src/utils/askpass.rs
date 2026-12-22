@@ -128,8 +128,8 @@ fn invalid(program: &OsStr, problem: &str) -> io::Error {
     )
 }
 
-/// Run `program` with `text` as its only argument until it exits and its answer
-/// is complete. Fails with [`io::ErrorKind::TimedOut`] after `timeout` and once
+/// Run `program` with `text` as its only argument until it fails, or exits and
+/// its answer is complete. Fails with [`io::ErrorKind::TimedOut`] after `timeout` and once
 /// `is_cancelled` holds.
 ///
 /// The program has ended when this returns. A signal that would end the process
@@ -197,7 +197,7 @@ fn run_until(
     answer.is_complete = output.is_none();
     loop {
         // Checked first, so that everything printed before the exit is read.
-        let has_exited = running.has_exited()?;
+        let success = running.success()?;
         if let Some(output) = &mut output {
             answer
                 .read_available(output)
@@ -207,8 +207,9 @@ fn run_until(
                 })?;
         }
         // A process left behind may still print the answer. Without this, it
-        // would count as empty, which confirms. A full line needs no more.
-        if has_exited && answer.is_complete {
+        // would count as empty, which confirms. A full line needs no more, and
+        // after a failure no answer counts.
+        if success == Some(false) || (success == Some(true) && answer.is_complete) {
             return Ok(Outcome {
                 status: running.finish()?,
                 line: answer.line,
