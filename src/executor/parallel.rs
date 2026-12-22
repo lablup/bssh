@@ -19,9 +19,9 @@ use futures::future::join_all;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::commands::error_format::format_connection_error;
 use crate::diagnosticln as eprintln;
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
@@ -33,16 +33,16 @@ use crate::ssh::{CliTtyMode, SessionPolicy, SshConfig};
 use crate::utils::progress::new_multi_progress;
 
 use super::connection_manager::{ExecutionConfig, download_from_node};
-use super::ctrl_c::{CtrlC, Jobs};
+use super::ctrl_c::{self, CtrlC, Jobs};
 use super::execution_strategy::{
     create_progress_style, download_file_task, execute_command_task, setup_download_progress_bar,
-    setup_progress_bar, upload_file_task,
+    setup_progress_bar, short_error, upload_file_task,
 };
+use super::output_handlers::{AbortOnDrop, prepare_output_dir};
+use super::output_mode::OutputMode;
+use super::output_writer::{OutputWriter, WhenClosed};
 use super::rank_detector::RankDetector;
 use super::result_types::{DownloadResult, ExecutionResult, UploadResult};
-
-/// How often streaming and file mode look for new output.
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Parallel executor for running commands across multiple nodes.
 pub struct ParallelExecutor {
@@ -78,58 +78,6 @@ async fn report_stream_exit_status(
 ) {
     if let Ok(exit_status) = result {
         let _ = sender.send(CommandOutput::ExitCode(*exit_status)).await;
-    }
-}
-
-fn completed_stream_result(
-    stream: &super::stream_manager::NodeStream,
-) -> Result<crate::ssh::client::CommandResult> {
-    if let Some(exit_status) = stream.exit_code() {
-        return Ok(crate::ssh::client::CommandResult {
-            host: stream.node.host.clone(),
-            output: Vec::new(),
-            stderr: Vec::new(),
-            exit_status,
-        });
-    }
-
-    if let super::stream_manager::ExecutionStatus::Failed(error) = stream.status() {
-        return Err(anyhow::anyhow!("{error}"));
-    }
-
-    Ok(crate::ssh::client::CommandResult {
-        host: stream.node.host.clone(),
-        output: Vec::new(),
-        stderr: Vec::new(),
-        exit_status: 1,
-    })
-}
-
-/// The pause between two looks at the output, during which Ctrl+C is handled.
-/// It is as short as possible if the last look did not take all output.
-async fn wait_for_output(
-    manager: &super::stream_manager::MultiNodeStreamManager,
-    jobs: &Jobs,
-    ctrl_c: &mut CtrlC,
-) {
-    if manager.has_more() {
-        ctrl_c.wait_for(tokio::task::yield_now(), jobs).await;
-    } else {
-        ctrl_c
-            .wait_for(tokio::time::sleep(POLL_INTERVAL), jobs)
-            .await;
-    }
-}
-
-/// Why the task of a host ended without an exit status, if it did.
-///
-/// Its stream only closes in that case, which looks like success.
-fn task_failure(
-    task: Result<(Node, Result<u32>), tokio::task::JoinError>,
-) -> Option<anyhow::Error> {
-    match task {
-        Ok((_, result)) => result.err(),
-        Err(error) => Some(anyhow::anyhow!("Task execution failed: {error}")),
     }
 }
 
@@ -453,7 +401,6 @@ impl ParallelExecutor {
 
         // Cancellation token: false = continue, true = cancelled
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let cancel_tx = Arc::new(cancel_tx);
 
         // Track all spawned task handles
         let mut handles: Vec<tokio::task::JoinHandle<ExecutionResult>> =
@@ -576,21 +523,7 @@ impl ParallelExecutor {
                             ));
                         }
                     }
-                    Err(e) => {
-                        let error_msg = format!("{e:#}");
-                        let first_line = error_msg.lines().next().unwrap_or("Unknown error");
-                        let short_error = if first_line.len() > 50 {
-                            // Find a valid char boundary at or before position 47
-                            let mut end = 47.min(first_line.len());
-                            while end > 0 && !first_line.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            format!("{}...", &first_line[..end])
-                        } else {
-                            first_line.to_string()
-                        };
-                        pb.finish_with_message(format!("● {short_error}"));
-                    }
+                    Err(e) => pb.finish_with_message(format!("● {}", short_error(e))),
                 }
 
                 ExecutionResult {
@@ -603,93 +536,48 @@ impl ParallelExecutor {
             handles.push(handle);
         }
 
-        // Collect results, checking for failures as they complete
-        let mut results: Vec<ExecutionResult> = Vec::with_capacity(handles.len());
-        let mut first_failure: Option<(Node, String)> = None;
+        self.collect_until_failure(handles, &cancel_tx).await
+    }
 
-        // Process tasks as they complete
-        while !handles.is_empty() {
-            // Wait for any task to complete
-            let (completed_result, index, remaining) = futures::future::select_all(handles).await;
-            handles = remaining;
+    /// Collect the results of fail-fast tasks, which are in the order of the
+    /// nodes. The first failure is reported and cancels the hosts that wait.
+    async fn collect_until_failure(
+        &self,
+        tasks: Vec<tokio::task::JoinHandle<ExecutionResult>>,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<Vec<ExecutionResult>> {
+        use futures::stream::{FuturesUnordered, StreamExt as _};
 
-            match completed_result {
-                Ok(exec_result) => {
-                    // Check if this is a failure
-                    let is_failure = !exec_result.is_success();
-                    let node_info = exec_result.node.clone();
-
-                    // Store failure info if this is the first failure
-                    if is_failure && first_failure.is_none() {
-                        let error_msg = match &exec_result.result {
-                            Ok(cmd_result) => format!("exit code {}", cmd_result.exit_status),
-                            Err(e) => format!("{e}"),
-                        };
-                        first_failure = Some((node_info.clone(), error_msg));
-
-                        // Signal cancellation to remaining tasks
-                        let _ = cancel_tx.send(true);
-
-                        // Report failure
-                        eprintln!(
-                            "\n[fail-fast] Execution stopped: {} failed ({})",
-                            node_info,
-                            first_failure
-                                .as_ref()
-                                .map(|(_, e)| e.as_str())
-                                .unwrap_or("unknown error")
-                        );
-                    }
-
-                    results.push(exec_result);
-                }
-                Err(e) => {
-                    // Task panicked
-                    tracing::error!("Task panicked at index {}: {}", index, e);
-                    if let Some(node) = self.nodes.get(index) {
-                        let error_msg = format!("Task panicked: {e}");
-                        if first_failure.is_none() {
-                            first_failure = Some((node.clone(), error_msg.clone()));
-                            let _ = cancel_tx.send(true);
-                            eprintln!("\n[fail-fast] Execution stopped: {} panicked", node);
-                        }
-                        results.push(ExecutionResult {
-                            node: node.clone(),
-                            result: Err(anyhow::anyhow!("{}", error_msg)),
-                            is_main_rank: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Reorder results to match original node order
-        let mut ordered_results: Vec<Option<ExecutionResult>> =
-            (0..self.nodes.len()).map(|_| None).collect();
-        for result in results {
-            if let Some(idx) = self
-                .nodes
-                .iter()
-                .position(|n| n.host == result.node.host && n.port == result.node.port)
-            {
-                ordered_results[idx] = Some(result);
-            }
-        }
-
-        // Convert to final result vector, filling in missing results for cancelled tasks
-        let final_results: Vec<ExecutionResult> = ordered_results
+        let mut results: Vec<Option<ExecutionResult>> = tasks.iter().map(|_| None).collect();
+        let mut has_failed = false;
+        // Hosts finish in any order, so each task keeps the index of its node.
+        let mut running: FuturesUnordered<_> = tasks
             .into_iter()
             .enumerate()
-            .map(|(idx, opt_result)| {
-                opt_result.unwrap_or_else(|| ExecutionResult {
-                    node: self.nodes[idx].clone(),
-                    result: Err(anyhow::anyhow!("Task did not complete (cancelled)")),
-                    is_main_rank: false,
-                })
-            })
+            .map(|(index, task)| async move { (index, task.await) })
             .collect();
+        while let Some((index, result)) = running.next().await {
+            let result = result.unwrap_or_else(|error| ExecutionResult {
+                node: self.nodes[index].clone(),
+                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+                is_main_rank: false,
+            });
+            if !has_failed && !result.is_success() {
+                has_failed = true;
+                let _ = cancel.send(true);
+                let reason = match &result.result {
+                    Ok(command) => format!("exit code {}", command.exit_status),
+                    Err(error) => format_connection_error(error),
+                };
+                eprintln!(
+                    "\n[fail-fast] Execution stopped: {} failed ({reason})",
+                    result.node
+                );
+            }
+            results[index] = Some(result);
+        }
 
-        self.collect_results(final_results.into_iter().map(Ok).collect())
+        self.collect_results(results.into_iter().flatten().map(Ok).collect())
     }
 
     /// Upload a file to all nodes in parallel.
@@ -932,7 +820,7 @@ impl ParallelExecutor {
                                 pb.finish_with_message(format!("✓ Downloaded {}", path.display()));
                             }
                             Err(e) => {
-                                pb.finish_with_message(format!("✗ Failed: {e}"));
+                                pb.finish_with_message(format!("✗ Failed: {}", short_error(e)));
                             }
                         }
 
@@ -953,7 +841,7 @@ impl ParallelExecutor {
     }
 
     /// Collect execution results, handling any task panics.
-    fn collect_results(
+    pub(super) fn collect_results(
         &self,
         results: Vec<Result<ExecutionResult, tokio::task::JoinError>>,
     ) -> Result<Vec<ExecutionResult>> {
@@ -1037,21 +925,52 @@ impl ParallelExecutor {
     ///
     /// # Returns
     /// Vector of execution results, one per node
+    ///
+    /// # Errors
+    /// [`super::StdoutClosed`] when nobody reads the standard output of this
+    /// process anymore. Hosts that still run are stopped then, except in File
+    /// mode, which first writes all files.
     pub async fn execute_with_streaming(
         &self,
         command: &str,
-        output_mode: super::output_mode::OutputMode,
+        output_mode: OutputMode,
     ) -> Result<Vec<ExecutionResult>> {
-        // For Normal mode, use existing execute() method for backward compatibility
+        let output = OutputWriter::new(WhenClosed::of(&output_mode))?;
+        let mut ctrl_c = None;
+        let results = self
+            .execute_with_output(command, &output_mode, &output, &mut ctrl_c)
+            .await?;
+        let jobs = Jobs::in_sequence("jobs", 0, results.len());
+        ctrl_c::wait_for(&mut ctrl_c, output.finish(), &jobs).await?;
+        Ok(results)
+    }
+
+    /// Execute a command and print through `output`, which may still have to
+    /// write when this returns. `ctrl_c` receives the listener, unless the mode
+    /// leaves Ctrl+C alone.
+    pub(crate) async fn execute_with_output(
+        &self,
+        command: &str,
+        output_mode: &OutputMode,
+        output: &OutputWriter,
+        ctrl_c: &mut Option<CtrlC>,
+    ) -> Result<Vec<ExecutionResult>> {
         if output_mode.is_normal() {
-            return self.execute(command).await;
+            if self.fail_fast {
+                return self.execute_with_fail_fast(command).await;
+            }
+            let ctrl_c = ctrl_c.insert(CtrlC::listen(self.batch)?);
+            return self.execute_until_interrupted(command, ctrl_c).await;
         }
         // Without a stream, the modes below would wait for the end of one forever.
         if self.nodes.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(output_dir) = output_mode.output_dir() {
+            prepare_output_dir(output_dir).await?;
+        }
 
-        use super::stream_manager::MultiNodeStreamManager;
+        use super::stream_manager::{CHANNEL, MultiNodeStreamManager, TUI_CHANNEL};
         use crate::ssh::SshClient;
         use crate::ssh::client::ConnectionConfig;
         use tokio::sync::mpsc;
@@ -1065,18 +984,18 @@ impl ParallelExecutor {
         let mut manager = MultiNodeStreamManager::new();
         let mut handles = Vec::new();
         // The TUI reads Ctrl+C as a key and leaves the signal alone.
-        let mut ctrl_c = if output_mode.is_tui() {
-            None
-        } else {
-            Some(CtrlC::listen(self.batch)?)
-        };
+        let is_tui = output_mode.is_tui();
+        if !is_tui {
+            *ctrl_c = Some(CtrlC::listen(self.batch)?);
+        }
         let stdin_is_terminal = std::io::stdin().is_terminal();
         let tty_mode = self.tty_mode;
         let ssh_config_for_tasks = self.ssh_config.clone();
 
         // Spawn tasks for each node with streaming
+        let capacity = if is_tui { TUI_CHANNEL } else { CHANNEL };
         for node in &self.nodes {
-            let (tx, rx) = mpsc::channel(1000);
+            let (tx, rx) = mpsc::channel(capacity);
             manager.add_stream(node.clone(), rx);
 
             let node_clone = node.clone();
@@ -1181,9 +1100,7 @@ impl ParallelExecutor {
                             (node_clone, Ok(exit_status))
                         }
                         Err(e) => {
-                            if raw_stream {
-                                crate::diagnosticln!("{e:#}");
-                            } else {
+                            if is_tui {
                                 tracing::error!(
                                     "Sudo command failed for {}: {}",
                                     node_clone.host,
@@ -1221,9 +1138,10 @@ impl ParallelExecutor {
                             (node_clone, Ok(exit_status))
                         }
                         Err(e) => {
-                            if raw_stream {
-                                crate::diagnosticln!("{e:#}");
-                            } else {
+                            // The TUI shows its log. The other modes report the
+                            // error themselves, since a task that writes it could
+                            // block a thread of the runtime.
+                            if is_tui {
                                 tracing::error!("Command failed for {}: {}", node_clone.host, e);
                             }
                             (node_clone, Err(e))
@@ -1240,415 +1158,20 @@ impl ParallelExecutor {
             handles.push(handle);
         }
 
-        // Execute based on mode and ensure cleanup
-        let no_prefix = output_mode.is_no_prefix();
-
-        let Some(ctrl_c) = &mut ctrl_c else {
-            // TUI mode: interactive terminal UI
-            return self.handle_tui_mode(&mut manager, handles, command).await;
+        let _abort = AbortOnDrop::new(&handles);
+        let Some(ctrl_c) = ctrl_c.as_mut() else {
+            return self
+                .handle_tui_mode(&mut manager, handles, command, output, ctrl_c)
+                .await;
         };
-        if output_mode.is_stream() {
-            // Stream mode: output in real-time with optional [node] prefixes
-            self.handle_stream_mode(&mut manager, handles, no_prefix, raw_stream, ctrl_c)
-                .await
-        } else if let Some(output_dir) = output_mode.output_dir() {
-            // File mode: save to per-node files
-            self.handle_file_mode(&mut manager, handles, output_dir, no_prefix, ctrl_c)
+        if let Some(output_dir) = output_mode.output_dir() {
+            self.handle_file_mode(&mut manager, handles, output_dir, command, output, ctrl_c)
                 .await
         } else {
-            // Fallback to normal mode
-            self.execute(command).await
+            let no_prefix = output_mode.is_no_prefix();
+            self.handle_stream_mode(&mut manager, handles, no_prefix, raw_stream, output, ctrl_c)
+                .await
         }
-    }
-
-    /// Handle stream mode output with optional [node] prefixes
-    async fn handle_stream_mode(
-        &self,
-        manager: &mut super::stream_manager::MultiNodeStreamManager,
-        handles: Vec<tokio::task::JoinHandle<(Node, Result<u32>)>>,
-        no_prefix: bool,
-        raw_stream: bool,
-        ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<ExecutionResult>> {
-        use super::output_sync::NodeOutputWriter;
-
-        let jobs = Jobs::new("jobs", &handles);
-        let mut pending_handles = handles;
-        let mut task_results: Vec<(Node, Result<u32>)> = Vec::new();
-
-        // Poll until all tasks complete
-        loop {
-            // Poll all streams for new output
-            manager.poll_all();
-
-            // Output any new data with optional [node] prefixes using synchronized writes
-            for stream in manager.streams_mut() {
-                let stdout = stream.take_stdout();
-                let stderr = stream.take_stderr();
-
-                if !stdout.is_empty() {
-                    let writer = NodeOutputWriter::new_with_no_prefix(&stream.node.host, no_prefix);
-                    let result = if raw_stream {
-                        writer.write_stdout_bytes(&stdout)
-                    } else {
-                        let text = String::from_utf8_lossy(&stdout);
-                        writer.write_stdout_lines(&text)
-                    };
-                    if let Err(e) = result {
-                        tracing::error!("Failed to write stdout for {}: {}", stream.node.host, e);
-                    }
-                }
-
-                if !stderr.is_empty() {
-                    let writer = NodeOutputWriter::new_with_no_prefix(&stream.node.host, no_prefix);
-                    let result = if raw_stream {
-                        writer.write_stderr_bytes(&stderr)
-                    } else {
-                        let text = String::from_utf8_lossy(&stderr);
-                        writer.write_stderr_lines(&text)
-                    };
-                    if let Err(e) = result {
-                        tracing::error!("Failed to write stderr for {}: {}", stream.node.host, e);
-                    }
-                }
-            }
-
-            // Check for completed tasks and handle panics
-            let mut i = 0;
-            while i < pending_handles.len() {
-                if pending_handles[i].is_finished() {
-                    let handle = pending_handles.remove(i);
-                    // Preserve each typed task result until final stream collection.
-                    // Reconstructing it from ExecutionStatus would collapse a
-                    // connection failure into a synthetic remote exit status 1.
-                    match handle.await {
-                        Ok(result) => task_results.push(result),
-                        Err(e) => tracing::error!("Task panicked: {}", e),
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-
-            if pending_handles.is_empty() && manager.all_complete() {
-                break;
-            }
-            wait_for_output(manager, &jobs, ctrl_c).await;
-        }
-
-        // After all handles complete, do final polls to ensure all Disconnected messages are processed
-        // This handles race condition where task completes but rx hasn't detected channel closure yet
-        for _ in 0..5 {
-            manager.poll_all();
-            if manager.all_complete() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Drain chunks that arrived with the final channel-close notification.
-        manager.poll_all();
-        for stream in manager.streams_mut() {
-            let stdout = stream.take_stdout();
-            let stderr = stream.take_stderr();
-            let writer = NodeOutputWriter::new_with_no_prefix(&stream.node.host, no_prefix);
-            if !stdout.is_empty() {
-                let result = if raw_stream {
-                    writer.write_stdout_bytes(&stdout)
-                } else {
-                    writer.write_stdout_lines(&String::from_utf8_lossy(&stdout))
-                };
-                result?;
-            }
-            if !stderr.is_empty() {
-                let result = if raw_stream {
-                    writer.write_stderr_bytes(&stderr)
-                } else {
-                    writer.write_stderr_lines(&String::from_utf8_lossy(&stderr))
-                };
-                result?;
-            }
-        }
-        // Collect final results from all streams. Prefer the task result so
-        // typed connection/authentication errors survive into exit-code mapping.
-        let mut results = Vec::with_capacity(manager.streams().len());
-        for stream in manager.streams() {
-            let result = if let Some(index) = task_results
-                .iter()
-                .position(|(node, _)| node == &stream.node)
-            {
-                let (_, task_result) = task_results.swap_remove(index);
-                task_result.map(|exit_status| crate::ssh::client::CommandResult {
-                    host: stream.node.host.clone(),
-                    output: Vec::new(),
-                    stderr: Vec::new(),
-                    exit_status,
-                })
-            } else {
-                completed_stream_result(stream)
-            };
-
-            results.push(ExecutionResult {
-                node: stream.node.clone(),
-                result,
-                is_main_rank: false, // Will be set by collect_results
-            });
-        }
-
-        self.collect_results(results.into_iter().map(Ok).collect())
-    }
-
-    /// Handle TUI mode output with interactive terminal UI
-    async fn handle_tui_mode(
-        &self,
-        manager: &mut super::stream_manager::MultiNodeStreamManager,
-        handles: Vec<tokio::task::JoinHandle<(Node, Result<u32>)>>,
-        command: &str,
-    ) -> Result<Vec<ExecutionResult>> {
-        use crate::ui::tui;
-        use std::time::Duration;
-
-        // Determine cluster name (use first node's host or "cluster" as default)
-        let cluster_name = self
-            .nodes
-            .first()
-            .map(|n| n.host.as_str())
-            .unwrap_or("cluster");
-
-        let mut pending_handles = handles;
-
-        // Run TUI event loop - this will block until user quits or all complete
-        // The TUI itself will handle polling the manager
-        let user_quit = match tui::run_tui(manager, cluster_name, command, self.batch).await {
-            Ok(tui::TuiExitReason::UserQuit) => true,
-            Ok(tui::TuiExitReason::AllTasksCompleted) => false,
-            Err(e) => {
-                tracing::error!("TUI error: {}", e);
-                false
-            }
-        };
-
-        // Clean up any remaining handles
-        // If user explicitly quit, abort the running handles instead of waiting
-        let mut failures = Vec::new();
-        for handle in pending_handles.drain(..) {
-            if user_quit && !handle.is_finished() {
-                handle.abort();
-                failures.push(None);
-            } else {
-                failures.push(task_failure(handle.await));
-            }
-        }
-
-        // Final polls to ensure all Disconnected messages are processed
-        for _ in 0..5 {
-            manager.poll_all();
-            if manager.all_complete() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Collect final results from all streams, which are in the order of the tasks
-        let mut results = Vec::new();
-        for (stream, failure) in manager.streams().iter().zip(failures) {
-            use crate::ssh::client::CommandResult;
-
-            let result = if let Some(error) = failure {
-                Err(error)
-            } else if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
-                Err(anyhow::anyhow!("{err}"))
-            } else {
-                let output = stream.stdout().to_vec();
-                let stderr = stream.stderr().to_vec();
-                let exit_status = stream.exit_code().unwrap_or(0);
-                let host = stream.node.host.clone();
-
-                Ok(CommandResult {
-                    host,
-                    output,
-                    stderr,
-                    exit_status,
-                })
-            };
-
-            results.push(ExecutionResult {
-                node: stream.node.clone(),
-                result,
-                is_main_rank: false, // Will be set by collect_results
-            });
-        }
-
-        self.collect_results(results.into_iter().map(Ok).collect())
-    }
-
-    /// Handle file mode output - save to per-node files
-    async fn handle_file_mode(
-        &self,
-        manager: &mut super::stream_manager::MultiNodeStreamManager,
-        handles: Vec<tokio::task::JoinHandle<(Node, Result<u32>)>>,
-        output_dir: &Path,
-        no_prefix: bool,
-        ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<ExecutionResult>> {
-        use tokio::fs;
-
-        // Validate output directory
-        if output_dir.exists() && !output_dir.is_dir() {
-            return Err(anyhow::anyhow!(
-                "Output path exists but is not a directory: {}",
-                output_dir.display()
-            ));
-        }
-
-        // Create output directory if it doesn't exist with proper error handling
-        if let Err(e) = fs::create_dir_all(output_dir).await {
-            return Err(anyhow::anyhow!(
-                "Failed to create output directory '{}': {} - Check permissions",
-                output_dir.display(),
-                e
-            ));
-        }
-
-        // Check if we can write to the directory
-        let test_file = output_dir.join(".bssh_test_write");
-        match fs::File::create(&test_file).await {
-            Ok(_) => {
-                // Clean up test file
-                let _ = fs::remove_file(&test_file).await;
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "Output directory '{}' is not writable: {}",
-                    output_dir.display(),
-                    e
-                ));
-            }
-        }
-
-        // Log output directory for user reference
-        tracing::info!(
-            "Writing node outputs to directory: {}",
-            output_dir.display()
-        );
-
-        let timestamp = jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S");
-
-        let jobs = Jobs::new("jobs", &handles);
-
-        // Poll until all tasks complete with signal handling
-        loop {
-            manager.poll_all();
-
-            if handles.iter().all(|handle| handle.is_finished()) && manager.all_complete() {
-                break;
-            }
-            wait_for_output(manager, &jobs, ctrl_c).await;
-        }
-
-        // Final polls to ensure all Disconnected messages are processed
-        for _ in 0..5 {
-            manager.poll_all();
-            if manager.all_complete() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Write output files for each node. The streams are in the order of the tasks.
-        let tasks = join_all(handles).await;
-        let mut results = Vec::new();
-
-        for (stream, task) in manager.streams().iter().zip(tasks) {
-            use crate::ssh::client::CommandResult;
-
-            let hostname = stream.node.host.replace([':', '/'], "_");
-            let stdout_path = output_dir.join(format!("{hostname}_{timestamp}.stdout"));
-            let stderr_path = output_dir.join(format!("{hostname}_{timestamp}.stderr"));
-
-            // Write stdout with error handling
-            if !stream.stdout().is_empty() {
-                match fs::write(&stdout_path, stream.stdout()).await {
-                    Ok(_) => {
-                        // Use synchronized output to prevent interleaving
-                        let writer = super::output_sync::NodeOutputWriter::new_with_no_prefix(
-                            &stream.node.host,
-                            no_prefix,
-                        );
-                        if let Err(e) = writer
-                            .write_stdout(&format!("Output saved to {}", stdout_path.display()))
-                        {
-                            tracing::error!(
-                                "Failed to write status for {}: {}",
-                                stream.node.host,
-                                e
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to write stdout for {} to {}: {}",
-                            stream.node.host,
-                            stdout_path.display(),
-                            e
-                        );
-                        // Continue processing other nodes despite error
-                    }
-                }
-            }
-
-            // Write stderr with error handling
-            if !stream.stderr().is_empty() {
-                match fs::write(&stderr_path, stream.stderr()).await {
-                    Ok(_) => {
-                        // Use synchronized output to prevent interleaving
-                        let writer = super::output_sync::NodeOutputWriter::new_with_no_prefix(
-                            &stream.node.host,
-                            no_prefix,
-                        );
-                        if let Err(e) = writer
-                            .write_stdout(&format!("Errors saved to {}", stderr_path.display()))
-                        {
-                            tracing::error!(
-                                "Failed to write status for {}: {}",
-                                stream.node.host,
-                                e
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to write stderr for {} to {}: {}",
-                            stream.node.host,
-                            stderr_path.display(),
-                            e
-                        );
-                        // Continue processing other nodes despite error
-                    }
-                }
-            }
-
-            let result = if let Some(error) = task_failure(task) {
-                Err(error)
-            } else if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
-                Err(anyhow::anyhow!("{err}"))
-            } else {
-                Ok(CommandResult {
-                    host: stream.node.host.clone(),
-                    output: stream.stdout().to_vec(),
-                    stderr: stream.stderr().to_vec(),
-                    exit_status: stream.exit_code().unwrap_or(0),
-                })
-            };
-
-            results.push(ExecutionResult {
-                node: stream.node.clone(),
-                result,
-                is_main_rank: false,
-            });
-        }
-
-        self.collect_results(results.into_iter().map(Ok).collect())
     }
 }
 
@@ -1657,52 +1180,9 @@ mod tests {
     use super::*;
     use crate::ssh::SshConfig;
 
-    /// Neither mode waits for its hosts all the time, so a press may come while
-    /// they process output or sleep.
-    #[tokio::test]
-    async fn ctrl_c_is_heard_in_stream_and_file_mode_at_any_time() {
-        use super::super::ctrl_c::tests::{ends_the_process, injected};
-        use super::super::stream_manager::MultiNodeStreamManager;
-
-        for (is_file_mode, delay) in [(false, 0), (false, 120), (true, 0), (true, 120)] {
-            let directory = tempfile::tempdir().unwrap();
-            let output_dir = directory.path().to_path_buf();
-            let operation = async move {
-                let node = Node::new("host".to_string(), 22, "user".to_string());
-                let (sender, receiver) = tokio::sync::mpsc::channel(1);
-                let mut manager = MultiNodeStreamManager::new();
-                manager.add_stream(node.clone(), receiver);
-                // Runs until it is aborted, which Ctrl+C has to do.
-                let handles = vec![tokio::spawn(async move {
-                    let _sender = sender;
-                    std::future::pending::<(Node, Result<u32>)>().await
-                })];
-                let (mut ctrl_c, key) = injected(true);
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    let _ = key.send(());
-                    std::future::pending::<()>().await;
-                });
-                let executor = ParallelExecutor::new(vec![node], 1, None);
-                let _ = if is_file_mode {
-                    executor
-                        .handle_file_mode(&mut manager, handles, &output_dir, false, &mut ctrl_c)
-                        .await
-                } else {
-                    executor
-                        .handle_stream_mode(&mut manager, handles, false, false, &mut ctrl_c)
-                        .await
-                };
-            };
-            assert!(ends_the_process(operation).await, "{is_file_mode} {delay}");
-        }
-    }
-
     /// There is no stream that could end the wait.
     #[tokio::test]
     async fn an_empty_host_list_is_not_waited_for() {
-        use super::super::output_mode::OutputMode;
-
         let directory = tempfile::tempdir().unwrap();
         for mode in [
             OutputMode::Stream { no_prefix: false },
@@ -1713,7 +1193,7 @@ mod tests {
         ] {
             let executor = ParallelExecutor::new(Vec::new(), 1, None);
             let results = tokio::time::timeout(
-                Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
                 executor.execute_with_streaming("true", mode),
             )
             .await
@@ -1734,35 +1214,52 @@ mod tests {
         std::panic::resume_unwind(Box::new("a defect"))
     }
 
-    /// Neither sends an exit status, and the stream only closes.
+    /// Nodes that finish earlier must not shift the others, and a node that is
+    /// listed twice has two results.
     #[tokio::test]
-    async fn file_mode_reports_hosts_that_failed_or_panicked() {
-        use super::super::ctrl_c::tests::injected;
-        use super::super::stream_manager::MultiNodeStreamManager;
-
-        let directory = tempfile::tempdir().unwrap();
-        let nodes = two_nodes();
-        let mut manager = MultiNodeStreamManager::new();
-        for node in &nodes {
-            let (_, receiver) = tokio::sync::mpsc::channel(1);
-            manager.add_stream(node.clone(), receiver);
-        }
-        let first = nodes[0].clone();
-        let handles = vec![
-            tokio::spawn(async move { (first, Err(anyhow::anyhow!("unreachable"))) }),
-            tokio::spawn(async { panics() }),
-        ];
-        let (mut ctrl_c, _key) = injected(false);
-        let results = ParallelExecutor::new(nodes, 2, None)
-            .handle_file_mode(&mut manager, handles, directory.path(), false, &mut ctrl_c)
+    async fn fail_fast_assigns_every_result_to_its_node() {
+        let mut nodes = two_nodes();
+        nodes.push(Node::new("third".to_string(), 22, "user".to_string()));
+        nodes.push(nodes[0].clone());
+        let tasks = nodes.iter().enumerate().map(|(index, node)| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                // The last but one ends last.
+                let delay = [0, 50, 100, 0][index];
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if index == 2 {
+                    panics()
+                }
+                ExecutionResult {
+                    result: Ok(crate::ssh::client::CommandResult {
+                        host: node.host.clone(),
+                        output: index.to_string().into_bytes(),
+                        stderr: Vec::new(),
+                        exit_status: 0,
+                    }),
+                    node,
+                    is_main_rank: false,
+                }
+            })
+        });
+        let tasks = tasks.collect();
+        let (cancel, is_cancelled) = tokio::sync::watch::channel(false);
+        let results = ParallelExecutor::new(nodes.clone(), 4, None)
+            .collect_until_failure(tasks, &cancel)
             .await
             .unwrap();
-        let errors: Vec<_> = results
-            .into_iter()
-            .map(|result| result.result.unwrap_err().to_string())
-            .collect();
-        assert_eq!(errors[0], "unreachable");
-        assert!(errors[1].starts_with("Task execution failed"), "{errors:?}");
+        assert!(*is_cancelled.borrow());
+        assert_eq!(results.len(), nodes.len());
+        for (index, (result, node)) in results.iter().zip(&nodes).enumerate() {
+            assert_eq!(&result.node, node);
+            match &result.result {
+                Ok(command) => assert_eq!(command.output, index.to_string().into_bytes()),
+                Err(error) => {
+                    assert_eq!(index, 2);
+                    assert!(error.to_string().starts_with("Task execution failed"));
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1845,23 +1342,6 @@ mod tests {
     #[tokio::test]
     async fn nonzero_stream_exit_follows_stdout_and_stderr() {
         assert_stream_exit_follows_output(23).await;
-    }
-
-    #[tokio::test]
-    async fn nonzero_stream_completion_preserves_remote_status() {
-        let node = Node::new("target".to_string(), 22, "user".to_string());
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        let mut stream = super::super::stream_manager::NodeStream::new(node, receiver);
-        sender
-            .send(CommandOutput::ExitCode(23))
-            .await
-            .expect("exit receiver open");
-        drop(sender);
-        stream.poll();
-
-        let result = completed_stream_result(&stream).expect("remote command result");
-
-        assert_eq!(result.exit_status, 23);
     }
 
     #[test]

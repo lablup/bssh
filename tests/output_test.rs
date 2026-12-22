@@ -1,0 +1,369 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end tests of what the output modes print: the real binary against
+//! in-process SSH servers, with pipes that are read slowly, not at all, or
+//! closed.
+
+#![cfg(unix)]
+
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::unistd::Pid;
+
+#[path = "common/client.rs"]
+mod client;
+#[path = "common/ssh_server.rs"]
+mod ssh_server;
+#[path = "common/terminal.rs"]
+mod terminal;
+
+use client::{Client, kinds, pause, saved_files, two_hosts, wait_until};
+use ssh_server::{TestServer, closed_port, has_received, numbered_lines, workspace};
+
+// ------------------------------------------------------------- blocked output
+
+const STREAM: &[&str] = &["-H", "a,b", "--stream"];
+const SSH: &[&str] = &["a"];
+/// Prints only after the hosts are done.
+const NORMAL: &[&str] = &["-H", "a,b"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_whose_output_nobody_reads() {
+    let mut runs = Vec::new();
+    for mode in [STREAM, SSH, NORMAL] {
+        for command in ["flood", "lines 100000"] {
+            if mode == NORMAL && command == "flood" {
+                continue;
+            }
+            for merged in [false, true] {
+                for batch in [false, true] {
+                    runs.push(tokio::spawn(async move {
+                        let (work, logs) = two_hosts(TestServer::default()).await;
+                        let options: &[&str] = if batch { &["--batch"] } else { &[] };
+                        let args = [options, mode, &[command]].concat();
+                        let mut command_line = work.command(&args);
+                        // A task that waits for the pipe must not stop the others.
+                        command_line.env("TOKIO_WORKER_THREADS", "1");
+                        let mut client = Client::spawn(command_line, merged);
+                        // The note about the key of the second host may already
+                        // wait for the reader.
+                        let hosts = if mode == SSH || merged { 1 } else { 2 };
+                        // Either prints without end, or only output is left.
+                        let event = if command == "flood" {
+                            "flood"
+                        } else {
+                            "disconnected"
+                        };
+                        wait_until(has_received(&logs, event, hosts)).await;
+                        pause(500).await;
+                        assert!(client.child.try_wait().unwrap().is_none(), "{args:?}");
+                        // Once more until two are close enough together.
+                        let mut presses = 0;
+                        let status = client
+                            .wait_and(|client| {
+                                if !batch || presses == 0 {
+                                    client.interrupt();
+                                }
+                                presses += 1;
+                            })
+                            .await;
+                        assert_eq!(status.code(), Some(130), "{args:?} {merged}");
+                    }));
+                }
+            }
+        }
+    }
+    let mut failed = Vec::new();
+    for run in runs {
+        failed.extend(run.await.err().map(|error| error.to_string()));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Fill the pipe behind `writer`, which nobody reads.
+fn fill(mut writer: impl std::io::Write + std::os::fd::AsFd) {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+    while writer.write(&[b'x'; 512]).is_ok() {}
+    fcntl(&writer, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+}
+
+/// The same for the file of `-E`, which may be a pipe as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_that_cannot_write_to_its_log() {
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let path = work.root.join("log");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    // Opening both ends at once does not wait for the other.
+    let pipe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    fill(&pipe);
+    let mut command = work.command(&["-E", "log", "--batch", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    let mut client = Client::spawn(command, false);
+    wait_until(has_received(&logs, "connected", 1)).await;
+    pause(500).await;
+    client.interrupt();
+    assert_eq!(client.exit_code().await, Some(130));
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
+}
+
+/// A named pipe on macOS counts as ready although a write to it then waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_whose_log_is_a_pipe_that_fills_up() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let path = work.root.join("log");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let _pipe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut command = work.command(&["-vvv", "-E", "log", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    let mut client = Client::spawn(command, false);
+    pause(1500).await;
+    assert!(client.child.try_wait().unwrap().is_none());
+    let status = client.wait_and(Client::interrupt).await;
+    // Before the first host is contacted, the signal itself ends the program.
+    assert!(status.code() == Some(130) || status.signal() == Some(libc::SIGINT));
+}
+
+/// The task of the host then blocks the only thread of the runtime while it
+/// writes the note about the new key.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_that_cannot_write_to_a_full_stderr() {
+    let (_reader, full) = std::io::pipe().unwrap();
+    fill(&full);
+
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let mut command = work.command(&["--batch", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    // SAFETY: the call is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&full), 2) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut client = Client::spawn(command, false);
+    wait_until(has_received(&logs, "connected", 1)).await;
+    pause(500).await;
+    client.interrupt();
+    assert_eq!(client.exit_code().await, Some(130));
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_a_run_whose_output_nobody_reads() {
+    for mode in [STREAM, SSH] {
+        let (work, logs) = two_hosts(TestServer::default()).await;
+        let mut client = Client::start(&work, &[mode, &["flood"]].concat());
+        wait_until(has_received(&logs, "flood", 1)).await;
+        pause(500).await;
+        let pid = Pid::from_raw(client.child.id().try_into().unwrap());
+        kill(pid, Signal::SIGTERM).unwrap();
+        let status = client.wait_and(|_| ()).await;
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_pauses_gets_everything_in_order() {
+    // 25 MB, more than all buffers hold.
+    const LINES: usize = 2_500_000;
+    let expected = numbered_lines(LINES);
+    let command = format!("lines {LINES}");
+    for (mode, prefix) in [(&["-H", "a", "--stream"][..], "[127.0.0.1] "), (SSH, "")] {
+        let (work, _) = two_hosts(TestServer::default()).await;
+        let client = Client::start(&work, &[mode, &[&command]].concat());
+        pause(2000).await;
+        let (code, stdout, stderr) = client.finish().await;
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        let text = String::from_utf8(stdout).unwrap();
+        let mut rest = text.as_str();
+        if !prefix.is_empty() {
+            let start = rest.find(prefix).unwrap();
+            rest = &rest[start..];
+        }
+        for line in expected.lines() {
+            rest = rest
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(line))
+                .and_then(|rest| rest.strip_prefix('\n'))
+                .unwrap_or_else(|| panic!("{prefix}{line} is missing"));
+        }
+        assert_eq!(rest.is_empty(), prefix.is_empty(), "{rest}");
+    }
+}
+
+// -------------------------------------------------------------- closed output
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_ends_the_hosts_without_a_message() {
+    for (mode, hosts, expected) in [(STREAM, 2, 141), (SSH, 1, 255)] {
+        let (work, logs) = two_hosts(TestServer::default()).await;
+        let mut client = Client::start(&work, &[mode, &["flood"]].concat());
+        client.read_until("x").await;
+        drop(client.stdout.take());
+        let end = client.exit_code_and_errors().await;
+        assert_eq!(end, (Some(expected), String::new()), "{mode:?}");
+        wait_until(has_received(&logs, "disconnected", hosts)).await;
+    }
+}
+
+/// Before the command starts, and while the hosts run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_causes_no_panic_in_the_other_modes() {
+    let modes: [&[&str]; 3] = [&[], &["--fail-fast"], &["--output-dir", "output"]];
+    for mode in modes {
+        for is_early in [true, false] {
+            let server = TestServer {
+                busy_with: "both",
+                limit: Some(Duration::from_millis(500)),
+                ..Default::default()
+            };
+            let (work, _) = two_hosts(server).await;
+            let args = [&["-H", "a,b"], mode, &["both"]].concat();
+            let mut client = Client::start(&work, &args);
+            if !is_early {
+                client.read_until("both").await;
+            }
+            drop(client.stdout.take());
+            let end = client.exit_code_and_errors().await;
+            assert_eq!(end, (Some(141), String::new()), "{args:?} {is_early}");
+            if mode.contains(&"--output-dir") {
+                let files = saved_files(&work.root.join("output"));
+                let expected = ["stderr", "stderr", "stdout", "stdout", "txt"];
+                assert_eq!(kinds(&files), expected);
+            }
+        }
+    }
+}
+
+/// The exit code of `bssh host command` is only for output that is passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_leaves_the_files_of_a_single_host() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let mut client = Client::start(&work, &["--output-dir", "output", "a", "both"]);
+    drop(client.stdout.take());
+    let end = client.exit_code_and_errors().await;
+    assert_eq!(end, (Some(141), String::new()));
+    let files = saved_files(&work.root.join("output"));
+    assert_eq!(kinds(&files), ["stderr", "stdout", "txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_stderr_ends_nothing() {
+    for (mode, expected) in [
+        (&["-H", "a", "--stream"][..], "[127.0.0.1] out\n"),
+        (SSH, "out\n"),
+    ] {
+        let server = TestServer {
+            status: 42,
+            ..Default::default()
+        };
+        let (work, _) = two_hosts(server).await;
+        let mut client = Client::start(&work, &[mode, &["both"]].concat());
+        drop(client.stderr.take());
+        let stdout = Client::read_to_end(client.stdout.take().unwrap());
+        assert_eq!(client.exit_code().await, Some(42), "{mode:?}");
+        let stdout = String::from_utf8(stdout.await.unwrap()).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_write_error_is_reported_once_and_the_hosts_go_on() {
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let mut command = work.command(&["-H", "a,b", "--stream", "lines 100000"]);
+    let file = std::fs::File::create(work.root.join("full")).unwrap();
+    // SAFETY: all calls are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            // Writes beyond the limit then fail, as on a full disk.
+            signal(Signal::SIGXFSZ, SigHandler::SigIgn)?;
+            let limit = libc::rlimit {
+                rlim_cur: 100_000,
+                rlim_max: 100_000,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                || libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), 1) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("Could not write to standard output"));
+    wait_until(has_received(&logs, "disconnected", 2)).await;
+}
+
+// ------------------------------------------------------------ lines in parts
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_arrives_in_parts_is_printed_once() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let (code, stdout, _) = Client::start(&work, &["a", "parts"]).finish().await;
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"par\xe2\x82\xactial\n\0\xff");
+
+    for (options, prefix) in [
+        (&["-H", "a"][..], "[127.0.0.1] "),
+        (&["-H", "a,b"], "[127.0.0.1] "),
+        (&["-H", "a,b", "--no-prefix"], ""),
+    ] {
+        let args = [options, &["--stream", "parts"]].concat();
+        let line = format!("\n{prefix}par\u{20ac}tial\n");
+        // On a very busy machine the parts may arrive too far apart.
+        let mut stdout = String::new();
+        for _ in 0..5 {
+            let output = Client::start(&work, &args).finish().await;
+            stdout = String::from_utf8(output.1).unwrap();
+            if stdout.contains(&line) {
+                break;
+            }
+        }
+        assert!(stdout.contains(&line), "{args:?}: {stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_appears_while_the_command_waits() {
+    let server = TestServer::default();
+    let work = workspace(server.start().await, closed_port());
+    let mut client = Client::start(&work, &["-H", "a", "--stream", "ask"]);
+    let mut shown = client.read_until("[127.0.0.1] name: \n").await;
+    server.answer.store(true, Ordering::SeqCst);
+    let (code, stdout, _) = client.finish().await;
+    assert_eq!(code, Some(0));
+    shown.push_str(&String::from_utf8(stdout).unwrap());
+    assert!(
+        shown.contains("[127.0.0.1] name: \n[127.0.0.1] hello\n"),
+        "{shown}"
+    );
+}

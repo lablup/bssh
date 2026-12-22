@@ -323,6 +323,7 @@ pdsh -w hosts -t 10 -u 600 "deploy-application.sh"
 **Behavior**:
 - **Without `-N`**: `[hostname] output line`
 - **With `-N`**: `output line` (no prefix)
+- No effect with `--output-dir`, whose files have no prefixes
 
 **Syntax**:
 ```bash
@@ -389,7 +390,7 @@ pdsh -w servers --stream "systemctl status nginx" | grep "active (running)"
 
 **Behavior**:
 - Saves each host's output to separate files
-- Creates timestamped filenames
+- Creates timestamped filenames (local time), with headers and a summary, and never replaces existing files
 
 **Syntax**:
 ```bash

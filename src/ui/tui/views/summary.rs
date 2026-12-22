@@ -15,6 +15,7 @@
 //! Summary view showing all nodes with status and progress
 
 use crate::executor::{ExecutionStatus, MultiNodeStreamManager};
+use crate::ui::truncate;
 use crate::ui::tui::progress::{extract_status_message, parse_progress_from_output};
 use ratatui::{
     Frame,
@@ -158,11 +159,7 @@ fn render_node_list(f: &mut Frame, area: Rect, manager: &MultiNodeStreamManager)
 
             // Try to add status message
             if let Some(status_msg) = extract_status_message(stream.stdout()) {
-                let truncated = if status_msg.len() > 40 {
-                    format!("{}...", &status_msg[..37])
-                } else {
-                    status_msg
-                };
+                let truncated = truncate(&status_msg, 40);
                 line_spans.push(Span::raw(" "));
                 line_spans.push(Span::styled(truncated, Style::default().fg(Color::Gray)));
             }
@@ -182,11 +179,7 @@ fn render_node_list(f: &mut Frame, area: Rect, manager: &MultiNodeStreamManager)
                 ExecutionStatus::Failed(_) => unreachable!(),
             };
 
-            let truncated = if status_text.len() > 60 {
-                format!("{}...", &status_text[..57])
-            } else {
-                status_text
-            };
+            let truncated = truncate(&status_text, 60);
             line_spans.push(Span::styled(truncated, Style::default().fg(Color::Gray)));
         }
 

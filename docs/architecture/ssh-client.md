@@ -227,6 +227,8 @@ The Phase 2 implementation consists of four key components:
 [host2] Complete
 ```
 
+Lines are assembled per host and stream before they are printed, and one thread writes them. See [Output](./executor.md#output).
+
 **File Mode Output:**
 ```
 Output directory: ./results/
@@ -234,7 +236,10 @@ Output directory: ./results/
  host1_20251029_143022.stderr
  host2_20251029_143022.stdout
  host2_20251029_143022.stderr
+ summary_20251029_143022.txt
 ```
+
+The time is local time. Each file starts with a header that contains the exit status. Hosts without an exit status have an `.error` file, in addition to the output that arrived.
 
 **Backward Compatibility:**
 
@@ -246,14 +251,14 @@ Phase 2 maintains full backward compatibility:
 
 **Performance Characteristics:**
 - **Stream Mode:**
- - 50ms polling interval for smooth output
- - Minimal memory: only buffered lines in flight
- - Real-time latency: <100ms from node to display
+ - Takes output as it arrives, and looks for ended hosts every 50ms
+ - Bounded memory: a slow reader slows the hosts down
+ - A few milliseconds from node to display
 
 - **File Mode:**
  - Buffers entire output in memory
  - Async file writes (non-blocking)
- - Timestamped filenames prevent collisions
+ - Timestamped filenames, with a number if another run has the same time
 
 **TTY Detection:**
 - Auto-detects piped output (`stdout.is_terminal`)
@@ -278,6 +283,9 @@ Phase 2 maintains full backward compatibility:
 ```
 src/executor/
 ├── stream_manager.rs # NodeStream, MultiNodeStreamManager (252 lines)
+├── output_handlers.rs # Stream, file and TUI mode
+├── output_writer.rs # Thread that writes to stdout and stderr
+├── line_buffer.rs # Lines that arrive in parts
 ├── output_mode.rs # OutputMode enum, TTY detection (171 lines)
 ├── parallel.rs # Updated with streaming methods (+264 lines)
 └── mod.rs # Exports for new types

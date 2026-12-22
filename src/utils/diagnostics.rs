@@ -15,7 +15,7 @@
 //! Routing for bssh-owned diagnostics.
 //!
 //! This deliberately does not replace file descriptor 2. Remote command
-//! stderr is written through `executor::output_sync` and must remain visible
+//! stderr is written through `executor::output_writer` and must remain visible
 //! to the caller even when `ssh -E` compatibility logging is enabled.
 
 use std::fmt;
@@ -32,6 +32,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
+static MAY_LEAVE_WORKER: AtomicBool = AtomicBool::new(false);
 
 /// Select whether non-error diagnostics should be suppressed.
 ///
@@ -40,6 +41,16 @@ static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
 /// any configuration warnings are produced.
 pub fn set_quiet_warnings(quiet: bool) {
     QUIET_WARNINGS.store(quiet, Ordering::Relaxed);
+}
+
+/// Let a diagnostic that waits for its reader hand the other tasks of its
+/// runtime thread to another thread.
+///
+/// Only for programs that run bssh on a multi-threaded runtime and never in a
+/// `LocalSet`, where handing tasks over panics. Nothing tells the two apart
+/// beforehand, so this is off unless the program asks for it.
+pub fn allow_leaving_workers() {
+    MAY_LEAVE_WORKER.store(true, Ordering::Relaxed);
 }
 
 /// Open `path` as the destination for subsequent bssh diagnostics.
@@ -72,7 +83,65 @@ pub fn has_log_file() -> bool {
         .unwrap_or(false)
 }
 
+/// Nobody may read standard error, and then this never returns. The caller waits,
+/// but with [`allow_leaving_workers`] no other task of the runtime does, such as
+/// the one that hears Ctrl+C.
 fn write(bytes: &[u8]) -> io::Result<()> {
+    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) && may_block() {
+        leaving_the_worker(|| write_now(bytes))
+    } else {
+        write_now(bytes)
+    }
+}
+
+fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    let is_worker = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if is_worker {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+/// Whether a write may have to wait for a reader or another writer.
+///
+/// That is so for everything but a file on disk. Asking a pipe whether it is
+/// ready does not help: other tasks may fill it before the write, and a named
+/// pipe on macOS says yes although the write then waits.
+fn may_block() -> bool {
+    let Ok(destination) = LOG_FILE.try_lock() else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+
+        let is_on_disk = match destination.as_ref() {
+            Some(file) => is_regular_file(file.as_fd()),
+            None => is_regular_file(io::stderr().as_fd()),
+        };
+        !is_on_disk
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = destination;
+        true
+    }
+}
+
+#[cfg(unix)]
+fn is_regular_file(descriptor: std::os::fd::BorrowedFd<'_>) -> bool {
+    use nix::sys::stat::{SFlag, fstat};
+
+    fstat(descriptor).is_ok_and(|status| {
+        SFlag::from_bits_truncate(status.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+    })
+}
+
+fn write_now(bytes: &[u8]) -> io::Result<()> {
     let mut destination = LOG_FILE
         .lock()
         .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?;
@@ -156,4 +225,40 @@ macro_rules! warningln {
     ($($argument:tt)*) => {
         $crate::utils::diagnostics::write_warning_line(format_args!($($argument)*))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program that uses the library may do this, and must not panic.
+    #[test]
+    fn a_message_can_be_written_in_a_local_set() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            write_line(format_args!(" "));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_on_disk_never_block() {
+        use std::os::fd::AsFd as _;
+
+        assert!(is_regular_file(tempfile::tempfile().unwrap().as_fd()));
+        let (_reader, writer) = io::pipe().unwrap();
+        assert!(!is_regular_file(writer.as_fd()));
+        assert!(!is_regular_file(File::open("/dev/null").unwrap().as_fd()));
+    }
+
+    #[test]
+    fn a_worker_is_left_only_where_that_is_possible() {
+        assert_eq!(leaving_the_worker(|| 1), 1);
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(single.block_on(async { leaving_the_worker(|| 2) }), 2);
+        let multi = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        assert_eq!(multi.block_on(async { leaving_the_worker(|| 3) }), 3);
+    }
 }

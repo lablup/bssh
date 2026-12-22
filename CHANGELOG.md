@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
+- `--stream` and `bssh host command` take output as soon as it arrives instead of every 50 ms. Output in many small pieces is printed about twice as fast, and hosts whose output waits for a slow reader need about a quarter of the memory (#392).
 - The question for a login password names the host, as in OpenSSH: `user@host's password:`, with the `HostKeyAlias` if one is set. It used to name only the user, so with several hosts nobody could tell which one asked. A jump host does not ask in the name of `-o HostKeyAlias`, which means the destination. The password question of interactive mode after a refused key also uses the alias now (#389).
 - Questions are asked on the terminal even if standard input is redirected, as in OpenSSH. `bssh host command < file` used to skip passwords, prompts and passphrases. Scripts that must not ask should use `BatchMode yes` (#389).
 - In `BatchMode`, `ControlMaster ask` refuses to share the connection without asking, and `--sudo-password` fails unless `BSSH_SUDO_PASSWORD` is set (#389).
@@ -29,6 +30,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- Ctrl+C ends `--stream` and `bssh host command` also while nobody reads their output, for example while a pager waits, with `2>&1`, and when messages go to a pipe that is full, also one given with `-E` (#392).
+- When the reader of standard output is gone, as after `| head`, bssh disconnects from the hosts and exits without a message: with 255 for `bssh host command`, as OpenSSH does, and with 141 in all other modes, also for `bssh --output-dir DIR host command`. The remote commands used to run to their end, most modes then ended with a panic, and `--output-dir` left files out. It now writes all of them first (#392).
+- When writing to standard output fails for another reason, such as a full disk, bssh says so once, lets the hosts finish, and exits with 1 (#392).
+- `--stream` prints a line that arrives in parts as one line, also when a character is split. A part without a line break, such as a question, is printed after a pause of 200 ms, at the latest after one second or at 1 MiB (#392).
+- `--output-dir` and the TUI return the exit status of the remote command as the other modes do. They reported every status other than 0 as 1 (#392).
+- `--output-dir` writes one set of files per run, named by local time and with the metadata headers. It also wrote each output without headers under a name with the time in UTC. A command that failed gets `.stdout`, `.stderr` or `.empty` files with its exit status, and `.error` is only for hosts without one, in addition to what they printed until then. With `--stream` in addition, the files used to lack headers and summary (#392).
+- Hosts with the same name and different ports no longer replace each other's files in `--output-dir`. Their file names contain the port. The same applies to names that differ only in case (#392).
+- `--output-dir` never replaces a file or writes through a symbolic link that somebody else put into the directory. Runs that end within the same second each have their own files, with a number after the time. A very long host name is cut in the file names (#392).
+- A file in `--output-dir` that cannot be written no longer keeps the others from being written, and the directory is checked before the command runs (#392).
+- Hosts that still run when the TUI is left count as failed, not as successful (#392).
+- When the TUI cannot run or fails, bssh says so and continues as with `--stream`. It used to wait without end for a host that prints a lot, without showing anything (#392).
+- The TUI no longer ends with a panic when it shortens a status line within a character that is not ASCII, and normal mode no longer loops without end on a terminal narrower than six columns. A host whose name or error is not ASCII no longer fails because its progress line is shortened (#392).
+- `--no-prefix` has no effect on `--output-dir` anymore. It only changed the lines that named the files without headers, which are gone, and the lines that name the files now never had a prefix (#392).
+- `--fail-fast` names the right host when an internal error ends its task, and a host that is listed twice has two results. One of them was reported as cancelled (#392).
+- With `--stream` and `--output-dir`, the reason why a host failed is shown also when standard output is a terminal, in the plain form `Command failed for HOST: ...` instead of a log line. Normal mode and the `.error` files now give the complete reason. Control characters in it, which may come from the server, are escaped in all modes and files (#392).
+- An exit status that is a multiple of 256, which some Windows programs return, no longer turns into exit code 0. bssh exits with 1 then, except for `bssh host command`, which does what OpenSSH does (#392).
+- The warning that `--output-dir` or the TUI dropped old output appears once per host and stream, not for every 2.5 MB (#392).
+- Library: `execute_with_streaming` and `save_outputs_to_files` fail with the new `StdoutClosed` when standard output is closed. In File mode, `execute_with_streaming` also writes the headers and the summary. When it is dropped or fails, the tasks of its hosts are aborted. `ExecutionResult::print_output` ignores write errors instead of panicking. The new `utils::diagnostics::allow_leaving_workers` keeps a multi-threaded runtime responsive while standard error is blocked (#392).
 - An encrypted key no longer ends the login when there is neither a terminal nor an askpass program to ask for its passphrase. It is skipped, and the next key or method is tried, as in OpenSSH. The same applies to a security key that needs a PIN (#389).
 - A login that fails after passwords or keyboard-interactive prompts were skipped, because nobody could be asked, says so and names `SSH_ASKPASS`, without `-v` (#389).
 - A terminal that is closed during a question cancels it. On macOS, an empty answer used to be sent (#389).

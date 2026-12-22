@@ -318,7 +318,7 @@ bssh --cluster production "apt-get update"
 # - Diff view: Compare output from two nodes side-by-side
 # - Auto-scroll: Automatic following of new output
 # - Progress detection: Percentage, fraction, apt/dpkg indicators
-# - Real-time updates: Output streams in real-time (50ms polling)
+# - Real-time updates: Output streams in real-time
 # - Memory protection: 10MB buffer per node with graceful overflow
 ```
 
@@ -404,6 +404,8 @@ bssh --cluster production --stream --no-prefix "uname -a"
 # Linux node2 5.15.0-generic
 ```
 
+A line that arrives in parts is printed once it is complete. A part without a line break, such as a question or a progress display, is printed after a pause of 200 ms, at the latest after one second, and what follows starts a new line.
+
 #### File Mode (Save to Per-Node Files)
 ```bash
 # Save each node's output to timestamped files
@@ -413,6 +415,7 @@ bssh --cluster production --output-dir ./logs "ps aux"
 # ./logs/node1_20251030_101523.stdout
 # ./logs/node2_20251030_101523.stdout
 # ./logs/node1_20251030_101523.stderr (if there are errors)
+# ./logs/summary_20251030_101523.txt
 ```
 
 #### Normal Mode (Traditional Output)
@@ -437,7 +440,7 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 - Single Ctrl+C: Immediately terminates all jobs
 - Useful for non-interactive scripts and CI/CD pipelines
 
-Both modes apply to commands, `upload`, `download` and `ping`, and the exit code is 130 when Ctrl+C terminates them. A transfer is handled as a whole, so the second Ctrl+C also counts when bssh has moved on to the next file. The TUI has its own keys.
+Both modes apply to commands, `upload`, `download` and `ping`, and the exit code is 130 when Ctrl+C terminates them, also while nobody reads the output. A transfer is handled as a whole, so the second Ctrl+C also counts when bssh has moved on to the next file. The TUI has its own keys.
 
 ```bash
 # Default behavior (two-stage Ctrl+C)
@@ -608,6 +611,19 @@ bssh -H "node[1-8]" "mpirun ./simulation"
 # Fail the health check if any node fails.
 bssh --require-all-success -H "node[1-8]" "health-check"
 ```
+
+The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1.
+
+These exit codes do not depend on the strategy:
+
+| Exit code | Meaning |
+|-----------|---------|
+| 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
+| 130 | Ctrl+C terminated the run |
+| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first |
+| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
+
+A closed pipe is noticed when the next output is written.
 
 See [examples/mpi_exit_code.sh](examples/mpi_exit_code.sh) and [examples/health_check.sh](examples/health_check.sh) for detailed examples.
 
@@ -1499,9 +1515,11 @@ output-dir/
 ```
 
 ### File Types
-- **`.stdout`**: Contains standard output from successful commands
+The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows. Each file holds the last 10 MB of an output.
+
+- **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
-- **`.error`**: Contains error messages for failed connections or executions
+- **`.error`**: Contains the reason why a host has no exit status, such as a failed connection
 - **`.empty`**: Marker file when command produces no output
 - **`summary_*.txt`**: Overall execution summary with success/failure counts
 
@@ -1516,6 +1534,8 @@ Each output file includes metadata headers:
 
 [actual command output follows]
 ```
+
+The files of a host without an exit status do not contain that line.
 
 ### Example Usage
 ```bash

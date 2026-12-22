@@ -17,7 +17,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::executor::{
-    ExecutionResult, ExitCodeStrategy, OutputMode, ParallelExecutor, RankDetector,
+    ExecutionResult, ExitCodeStrategy, Jobs, OutputMode, OutputWriter, ParallelExecutor,
+    RankDetector, StdoutClosed, WhenClosed, wait_for,
 };
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
@@ -25,7 +26,6 @@ use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::{Error as SshError, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
-use crate::utils::output::save_outputs_to_files;
 
 pub struct ExecuteCommandParams<'a> {
     pub nodes: Vec<Node>,
@@ -64,6 +64,9 @@ pub struct ExecuteCommandParams<'a> {
 
 const SSH_CLIENT_FAILURE_EXIT_CODE: i32 = 255;
 
+/// What a shell reports for a local command that SIGPIPE ended.
+const STDOUT_CLOSED_EXIT_CODE: i32 = 128 + libc::SIGPIPE;
+
 pub(crate) fn is_ssh_client_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -92,19 +95,71 @@ fn calculate_execution_exit_code(
     strategy.calculate(results, main_idx)
 }
 
+/// Execute a command on all nodes and print or save the output.
+///
+/// Ends the process unless the exit code is 0, also when nobody reads standard
+/// output anymore.
 pub async fn execute_command(params: ExecuteCommandParams<'_>) -> Result<()> {
-    if !params.byte_transparent {
-        println!(
-            "{}",
-            OutputFormatter::format_command_header(params.command, params.nodes.len())
-        );
-    }
+    let output_mode = if params.byte_transparent && params.output_dir.is_none() {
+        OutputMode::raw_stream()
+    } else {
+        OutputMode::from_args_with_no_prefix(
+            params.stream,
+            params.output_dir.map(|p| p.to_path_buf()),
+            params.no_prefix,
+        )
+    };
 
-    execute_command_without_forwarding(params).await
+    match execute_in_mode(params, &output_mode).await {
+        Ok(0) => Ok(()),
+        Ok(exit_code) => std::process::exit(process_exit_code(exit_code, &output_mode)),
+        // Without a message, as programs that SIGPIPE ends. It wins over the
+        // exit code strategies, since results may be missing.
+        Err(error) if error.is::<StdoutClosed>() => {
+            std::process::exit(stdout_closed_exit_code(&output_mode))
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Execute command without port forwarding (original implementation)
-async fn execute_command_without_forwarding(params: ExecuteCommandParams<'_>) -> Result<()> {
+/// The system keeps only the lowest 8 bits, and hosts may send larger numbers.
+/// A failure must not become a success that way, except where OpenSSH does the
+/// same.
+fn process_exit_code(exit_code: i32, output_mode: &OutputMode) -> i32 {
+    let looks_like_success = exit_code != 0 && exit_code & 0xff == 0;
+    if looks_like_success && !output_mode.is_raw_stream() {
+        1
+    } else {
+        exit_code
+    }
+}
+
+/// `bssh host command` ends as OpenSSH does.
+fn stdout_closed_exit_code(output_mode: &OutputMode) -> i32 {
+    if output_mode.is_raw_stream() {
+        SSH_CLIENT_FAILURE_EXIT_CODE
+    } else {
+        STDOUT_CLOSED_EXIT_CODE
+    }
+}
+
+/// Returns the exit code, or [`StdoutClosed`] as an error.
+async fn execute_in_mode(
+    params: ExecuteCommandParams<'_>,
+    output_mode: &OutputMode,
+) -> Result<i32> {
+    let output = OutputWriter::new(WhenClosed::of(output_mode))?;
+    if !params.byte_transparent {
+        let header = OutputFormatter::format_command_header(params.command, params.nodes.len());
+        output.stdout(format!("{header}\n")).await?;
+        // Ctrl+C still has its default action here.
+        match output.finish().await {
+            // The files are still wanted.
+            Err(error) if output_mode.is_file() && error.is::<StdoutClosed>() => {}
+            result => result?,
+        }
+    }
+
     // Save nodes for later use (before moving into executor)
     let nodes_for_rank_detection = params.nodes.clone();
 
@@ -132,51 +187,33 @@ async fn execute_command_without_forwarding(params: ExecuteCommandParams<'_>) ->
     #[cfg(target_os = "macos")]
     let executor = executor.with_keychain(params.use_keychain);
 
-    let output_mode = if params.byte_transparent && params.output_dir.is_none() {
-        OutputMode::raw_stream()
-    } else {
-        OutputMode::from_args_with_no_prefix(
-            params.stream,
-            params.output_dir.map(|p| p.to_path_buf()),
-            params.no_prefix,
-        )
-    };
+    let mut ctrl_c = None;
+    let results = executor
+        .execute_with_output(params.command, output_mode, &output, &mut ctrl_c)
+        .await?;
 
-    // Execute with appropriate mode
-    let results = if output_mode.is_normal() {
-        // Use traditional execution for backward compatibility
-        executor.execute(params.command).await?
-    } else {
-        // Use streaming execution for --stream or --output-dir
-        executor
-            .execute_with_streaming(params.command, output_mode.clone())
-            .await?
-    };
-
-    // Save outputs to files if output_dir is specified and not already handled by file mode
-    // (File mode already saves outputs, so only save for normal mode with output_dir)
-    if let Some(dir) = params.output_dir
-        && !params.stream
-    {
-        // Only save if not in stream mode (file mode saves automatically)
-        save_outputs_to_files(&results, dir, params.command).await?;
-    }
-
-    // Print results (skip if already printed in stream mode)
-    if output_mode.is_normal() {
-        for result in &results {
-            result.print_output(params.verbose);
+    let jobs = Jobs::in_sequence("jobs", 0, results.len());
+    let print = async {
+        // The other modes have printed or saved the output.
+        if output_mode.is_normal() {
+            for result in &results {
+                let text = OutputFormatter::format_node_output(result, params.verbose);
+                output.stdout(text).await?;
+            }
         }
-    }
-
-    let success_count = results.iter().filter(|r| r.is_success()).count();
-    let failed_count = results.len() - success_count;
-
-    if !params.byte_transparent {
-        println!(
-            "{}",
-            OutputFormatter::format_summary(results.len(), success_count, failed_count)
-        );
+        if !params.byte_transparent {
+            let success_count = results.iter().filter(|r| r.is_success()).count();
+            let failed_count = results.len() - success_count;
+            let summary =
+                OutputFormatter::format_summary(results.len(), success_count, failed_count);
+            output.stdout(format!("{summary}\n")).await?;
+        }
+        output.finish().await
+    };
+    wait_for(&mut ctrl_c, print, &jobs).await?;
+    if output.has_failed() {
+        // Already reported. The output is incomplete, whatever the hosts say.
+        return Ok(1);
     }
 
     // Determine exit code strategy from CLI flags
@@ -194,19 +231,12 @@ async fn execute_command_without_forwarding(params: ExecuteCommandParams<'_>) ->
     // OpenSSH reserves 255 for client-side failures. Apply that contract only
     // to the byte-transparent, single-destination SSH mode; multi-host bssh
     // aggregation keeps its existing ExitCodeStrategy behavior.
-    let exit_code = calculate_execution_exit_code(
+    Ok(calculate_execution_exit_code(
         &results,
         main_idx,
         strategy,
         params.byte_transparent && nodes_for_rank_detection.len() == 1,
-    );
-
-    // Exit with the calculated exit code
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-
-    Ok(())
+    ))
 }
 
 #[cfg(test)]
@@ -257,6 +287,29 @@ mod tests {
             calculate_execution_exit_code(&timeout, Some(0), ExitCodeStrategy::MainRank, true,),
             255
         );
+    }
+
+    #[test]
+    fn a_closed_stdout_ends_only_the_ssh_mode_as_openssh_does() {
+        let file = OutputMode::File {
+            path: "output".into(),
+            no_prefix: false,
+        };
+        let stream = OutputMode::Stream { no_prefix: false };
+        for mode in [OutputMode::Normal, stream, file] {
+            assert_eq!(stdout_closed_exit_code(&mode), 141, "{mode:?}");
+        }
+        assert_eq!(stdout_closed_exit_code(&OutputMode::RawStream), 255);
+    }
+
+    #[test]
+    fn a_large_exit_status_does_not_become_a_success() {
+        let stream = OutputMode::Stream { no_prefix: false };
+        for (code, expected) in [(0, 0), (42, 42), (255, 255), (256, 1), (257, 257)] {
+            assert_eq!(process_exit_code(code, &OutputMode::Normal), expected);
+            assert_eq!(process_exit_code(code, &stream), expected);
+            assert_eq!(process_exit_code(code, &OutputMode::RawStream), code);
+        }
     }
 
     #[test]

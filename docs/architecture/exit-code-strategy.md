@@ -348,7 +348,7 @@ bssh --require-all-success exec "health-check"
 
 ### Security Considerations
 
-- **Exit Code Range**: Limited to 0-255 (POSIX standard)
+- **Exit Code Range**: Limited to 0-255 (POSIX standard). Of a larger remote status the system keeps the lowest 8 bits. If they are 0, as for 256, `execute_command` exits with 1 so that a failure does not look like success, except for `bssh host command`, where OpenSSH exits with 0 as well
 - **No Injection**: Exit codes are integers, not strings
 - **Deterministic**: Same inputs → same output (no randomness)
 

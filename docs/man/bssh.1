@@ -393,8 +393,8 @@ interactive TUI mode.
 .BR \-\-no\-prefix
 Disable hostname prefix in output lines. When
 specified, output lines are displayed without the [hostname] prefix,
-which is useful for programmatic parsing or cleaner display. Works
-with both stream mode (--stream) and file mode (--output-dir).
+which is useful for programmatic parsing or cleaner display. Applies
+to stream mode (--stream).
 Example: bssh -H host1,host2 --stream --no-prefix "uname -a"
 
 .TP
@@ -2136,6 +2136,34 @@ Main rank succeeded but other nodes failed
 .B 2-255
 Main rank failed with this exit code
 
+.SS Exit Codes of All Strategies
+The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1. These exit codes do not depend on the strategy:
+
+.TP
+.B 1
+Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for
+.B bssh host command
+
+.TP
+.B 130
+Ctrl+C terminated the run
+
+.TP
+.B 141
+Standard output was closed, as by a pipe to
+.BR head .
+This is noticed when the next output is written. The hosts are then disconnected. With
+.BR --output-dir ,
+also for a single host, all files are written first.
+
+.TP
+.B 255
+Only for
+.BR "bssh host command" ,
+as in OpenSSH: the connection failed, also with
+.BR --output-dir ,
+or standard output was closed
+
 .SS ping Subcommand
 The
 .B ping
@@ -2191,7 +2219,7 @@ option, bssh creates the following files:
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.stdout
-Standard output from successful command execution
+Standard output of the command, whatever its exit status, or what arrived until the connection broke or the timeout ended the command
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.stderr
@@ -2199,7 +2227,7 @@ Standard error output (created only if stderr is not empty)
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.error
-Error messages for failed connections or command execution
+Why the host has no exit status, such as a failed connection
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.empty
@@ -2209,7 +2237,9 @@ Marker file when command produces no output
 .I summary_YYYYMMDD_HHMMSS.txt
 Overall execution summary with success/failure counts for all nodes
 
-Each output file includes metadata headers with command, host, user, exit status, and timestamp information.
+Each output file includes metadata headers with command, host, user, exit status, and timestamp information. The time is local time. If several hosts have the same name, their file names also contain the port, as in
+.IR hostname_PORT_YYYYMMDD_HHMMSS.stdout .
+Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time. New files have the permissions that the umask allows. Each file holds the last 10 MB of an output.
 
 .SH FILES
 .TP

@@ -16,6 +16,7 @@
 
 use crate::ui::Colorize;
 use anyhow::Result;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use crate::commands::error_format::format_connection_error;
@@ -66,8 +67,11 @@ impl ExecutionResult {
         }
     }
 
+    /// Print the output of the host. A closed or failing standard output is
+    /// ignored, because this has no result to report it with.
     pub fn print_output(&self, verbose: bool) {
-        print!("{}", OutputFormatter::format_node_output(self, verbose));
+        let output = OutputFormatter::format_node_output(self, verbose);
+        let _ = std::io::stdout().write_all(output.as_bytes());
     }
 }
 

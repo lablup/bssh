@@ -35,6 +35,28 @@ use russh::keys::PrivateKey;
 use russh::keys::ssh_key::LineEnding;
 use tempfile::TempDir;
 
+/// Remove what earlier test runs left behind that were killed. Runs that still
+/// go on are far younger.
+fn remove_old_workspaces() {
+    const MAX_AGE: Duration = Duration::from_secs(3600);
+
+    for entry in fs::read_dir("/tmp").into_iter().flatten().flatten() {
+        let is_old = || {
+            let metadata = entry.metadata().ok()?;
+            let age = metadata.modified().ok()?.elapsed().ok()?;
+            Some(metadata.is_dir() && age > MAX_AGE)
+        };
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) && is_old() == Some(true) {
+            // Fails for directories of other users.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The start of the names of all workspaces.
+const PREFIX: &str = "bssh-tty";
+
 /// Upper bound for one client run; every expected path is far shorter.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -46,9 +68,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new() -> Self {
+        static CLEANUP: std::sync::Once = std::sync::Once::new();
+        CLEANUP.call_once(remove_old_workspaces);
         // Unix socket paths are short, so avoid the long per-user default.
         let directory = tempfile::Builder::new()
-            .prefix("bssh-tty")
+            .prefix(PREFIX)
             .tempdir_in("/tmp")
             .unwrap();
         Self {
