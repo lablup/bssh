@@ -144,7 +144,13 @@ impl OutputWriter {
     pub(crate) async fn finish(&self) -> Result<()> {
         let (done, is_done) = oneshot::channel();
         self.send(Piece::Finish(done)).await?;
-        is_done.await.map_err(|_| self.end_reason())?;
+        tokio::select! {
+            biased;
+            answer = is_done => answer.map_err(|_| self.end_reason())?,
+            // A piece that is queued just as the thread ends stays in the queue,
+            // so its answer never comes and is not dropped either.
+            () = self.queue.closed() => return Err(self.end_reason()),
+        }
         if self.state.stdout_closed.load(Ordering::Acquire) {
             return Err(StdoutClosed.into());
         }

@@ -218,3 +218,20 @@ fn a_full_non_blocking_pipe_loses_nothing() {
     write.join().unwrap();
     assert!(received == expected);
 }
+
+/// The thread may end between the moment `finish` gets its place in the queue
+/// and the moment it uses it. Nothing answers or drops that piece.
+#[tokio::test(flavor = "multi_thread")]
+async fn finish_returns_when_the_thread_ends_at_the_same_time() {
+    let rounds = async {
+        for _ in 0..20_000 {
+            let writer = OutputWriter::with_sinks(WhenClosed::End, closed(), std::io::sink());
+            let writer = writer.unwrap();
+            let _ = writer.stdout("text").await;
+            assert!(writer.finish().await.unwrap_err().is::<StdoutClosed>());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), rounds)
+        .await
+        .expect("finish did not return");
+}

@@ -18,11 +18,12 @@
 
 #![cfg(unix)]
 
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use nix::sys::signal::{SigHandler, Signal, signal};
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::unistd::Pid;
 
 #[path = "common/client.rs"]
 mod client;
@@ -38,12 +39,17 @@ use ssh_server::{TestServer, closed_port, has_received, numbered_lines, workspac
 
 const STREAM: &[&str] = &["-H", "a,b", "--stream"];
 const SSH: &[&str] = &["a"];
+/// Prints only after the hosts are done.
+const NORMAL: &[&str] = &["-H", "a,b"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_ends_a_run_whose_output_nobody_reads() {
     let mut runs = Vec::new();
-    for mode in [STREAM, SSH] {
+    for mode in [STREAM, SSH, NORMAL] {
         for command in ["flood", "lines 100000"] {
+            if mode == NORMAL && command == "flood" {
+                continue;
+            }
             for merged in [false, true] {
                 for batch in [false, true] {
                     runs.push(tokio::spawn(async move {
@@ -87,6 +93,20 @@ async fn ctrl_c_ends_a_run_whose_output_nobody_reads() {
         failed.extend(run.await.err().map(|error| error.to_string()));
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_ends_a_run_whose_output_nobody_reads() {
+    for mode in [STREAM, SSH] {
+        let (work, logs) = two_hosts(TestServer::default()).await;
+        let mut client = Client::start(&work, &[mode, &["flood"]].concat());
+        wait_until(has_received(&logs, "flood", 1)).await;
+        pause(500).await;
+        let pid = Pid::from_raw(client.child.id().try_into().unwrap());
+        kill(pid, Signal::SIGTERM).unwrap();
+        let status = client.wait_and(|_| ()).await;
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

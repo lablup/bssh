@@ -34,6 +34,7 @@ pub const LIMIT: Duration = Duration::from_secs(30);
 
 /// A client without a terminal, which is killed when this is dropped.
 pub struct Client {
+    description: String,
     pub child: Child,
     pub stdout: Option<PipeReader>,
     pub stderr: Option<PipeReader>,
@@ -71,8 +72,10 @@ impl Client {
             });
         }
         // The command also holds the writing ends, and is dropped with them.
+        let description = format!("{command:?}");
         let child = command.spawn().unwrap();
         Self {
+            description,
             child,
             stdout: Some(stdout),
             stderr: Some(stderr),
@@ -92,7 +95,11 @@ impl Client {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
-            assert!(start.elapsed() < LIMIT, "the client did not end");
+            assert!(
+                start.elapsed() < LIMIT,
+                "the client did not end: {}",
+                self.description
+            );
             if start.elapsed() >= Duration::from_millis(300) * calls {
                 meanwhile(self);
                 calls += 1;
