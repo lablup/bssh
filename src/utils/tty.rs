@@ -422,6 +422,34 @@ mod tests {
         assert!(restored);
     }
 
+    /// Ctrl+S stops the output. Waiting for it would also hold back the signals
+    /// that should end the process.
+    #[test]
+    fn a_prompt_ends_while_the_output_is_stopped() {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        nix::fcntl::fcntl(
+            &pty.slave,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        let slave = File::from(pty.slave);
+        termios::tcflow(&slave, termios::FlowArg::TCOOFF).unwrap();
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cancelled = AtomicBool::new(false);
+            let timeout = Duration::from_millis(100);
+            let result = read_answer_from(slave, "Code: ", false, timeout, &cancelled);
+            let _ = ended.send(result.map(|_| ()));
+        });
+        let result = has_ended.recv_timeout(Duration::from_secs(10));
+        // Lets a prompt that did hang go on, for the sake of the other tests.
+        drop(pty.master);
+        assert_eq!(
+            result.expect("the prompt hung").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn invalid_utf8_is_refused_without_repeating_it() {
         let waiting = AtomicBool::new(false);

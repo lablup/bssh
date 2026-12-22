@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-use nix::sys::termios::{self, InputFlags, LocalFlags, SetArg, Termios};
+use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, SetArg, Termios};
 
 // -------------------------------------------------------------- terminal mode
 
@@ -41,10 +41,23 @@ fn terminal() -> MutexGuard<'static, Terminal> {
     TERMINAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Set `mode` and drop the input that was not read yet.
+///
+/// `TCSAFLUSH` would first wait for the output, without end on macOS after
+/// Ctrl+S, while signals are held back and `exit` waits for [`TERMINAL`].
+fn set_and_flush(file: &File, mode: &Termios) -> io::Result<()> {
+    // Before the change, so that nothing typed without echo is shown, and
+    // after it for what was typed in between.
+    let _ = termios::tcflush(file, FlushArg::TCIFLUSH);
+    termios::tcsetattr(file, SetArg::TCSANOW, mode)?;
+    let _ = termios::tcflush(file, FlushArg::TCIFLUSH);
+    Ok(())
+}
+
 extern "C" fn restore_at_exit() {
     let mut terminal = terminal();
     if let Terminal::Prompting(file, previous) = &*terminal {
-        let _ = termios::tcsetattr(file, SetArg::TCSAFLUSH, previous);
+        let _ = set_and_flush(file, previous);
     }
     *terminal = Terminal::Exiting;
 }
@@ -78,7 +91,7 @@ impl AnswerMode {
         mode.local_flags.set(LocalFlags::ECHONL, !echo);
         let kept = file.try_clone()?;
         // The flush drops input typed before the question was shown.
-        termios::tcsetattr(file, SetArg::TCSAFLUSH, &mode)?;
+        set_and_flush(file, &mode)?;
         *terminal = Terminal::Prompting(kept, previous);
         Ok(Self { answered: false })
     }
@@ -89,12 +102,11 @@ impl Drop for AnswerMode {
         let mut terminal = terminal();
         if let Terminal::Prompting(file, previous) = &*terminal {
             // An unfinished answer must not reach the next reader or be echoed.
-            let when = if self.answered {
-                SetArg::TCSANOW
+            let _ = if self.answered {
+                termios::tcsetattr(file, SetArg::TCSANOW, previous).map_err(io::Error::from)
             } else {
-                SetArg::TCSAFLUSH
+                set_and_flush(file, previous)
             };
-            let _ = termios::tcsetattr(file, when, previous);
             *terminal = Terminal::Idle;
         }
     }

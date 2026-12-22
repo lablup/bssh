@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The TUI leaves the screen while a connection asks for a password, passphrase, PIN, or code. It read keys from the same terminal, so part of an answer could be taken as TUI commands (#385).
 - A password, passphrase, or security key PIN prompt that times out or is cancelled no longer leaves a reader behind that takes the next answer (#385).
-- A login prompt restores the terminal mode when the process is terminated, hung up, suspended with Ctrl+Z, or exits because of another host, so the shell is not left without echo (#385).
+- A login prompt restores the terminal mode when the process is terminated, hung up, suspended with Ctrl+Z, or exits because of another host, so the shell is not left without echo. This also works while the output is stopped with Ctrl+S (#385).
 - Progress bars no longer draw over login prompts or the `AddKeysToAgent ask` question, for example during `upload` and `download` (#385).
 - Once the server has listed the methods it takes, bssh skips all others. It no longer sends a `--password` password, asks for a password, or asks for a key's passphrase in vain (#385).
 - A password is not asked for after the server has closed the connection while other hosts were prompting (#385).
