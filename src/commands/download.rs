@@ -14,6 +14,7 @@
 
 use crate::ui::Colorize;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::fs;
 
@@ -22,6 +23,46 @@ use crate::executor::{self, CtrlC, Jobs};
 use crate::ui::OutputFormatter;
 
 use super::upload::FileTransferParams;
+
+/// A command that lists what `pattern` matches, one path per line and
+/// directories with a slash at the end. It succeeds without a match too.
+///
+/// Only wildcards, a leading `~` and the backslash, which takes the next
+/// character literally, are special. The caller has refused all other syntax.
+fn list_command(pattern: &str) -> String {
+    let mut word = String::with_capacity(pattern.len());
+    let mut is_escaped = false;
+    for character in pattern.chars() {
+        if character == ' ' && !is_escaped {
+            word.push('\\');
+        }
+        word.push(character);
+        is_escaped = character == '\\' && !is_escaped;
+    }
+    if is_escaped {
+        word.push('\\');
+    }
+    format!("ls -1dp -- {word} 2>/dev/null || true")
+}
+
+/// The files in the output of [`list_command`], and the number of directories.
+fn listed_files(output: &[u8]) -> (Vec<String>, usize) {
+    let (directories, files): (Vec<_>, Vec<_>) = String::from_utf8_lossy(output)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .partition(|line| line.ends_with('/'));
+    (files, directories.len())
+}
+
+/// Two files that would be saved under the same name.
+fn same_name(files: &[String]) -> Option<(&str, &str)> {
+    let mut seen = HashMap::new();
+    files.iter().find_map(|file| {
+        let earlier = seen.insert(Path::new(file).file_name(), file.as_str())?;
+        Some((earlier, file.as_str()))
+    })
+}
 
 pub async fn download_file(
     params: FileTransferParams<'_>,
@@ -161,17 +202,17 @@ pub async fn download_file(
         }
     } else if has_glob {
         println!(
-            "Resolving glob pattern '{}' on {} nodes...",
+            "Resolving glob pattern '{}' for {} nodes...",
             source,
             params.nodes.len()
         );
 
-        // First, execute ls command with glob to find matching files on first node
+        // The first node decides which files all of them are asked for
         let test_node = params
             .nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("No nodes available"))?;
-        let glob_command = format!("ls -1d {validated_source} 2>/dev/null || true");
+        let glob_command = list_command(&validated_source);
 
         let mut glob_results = params
             .executor(vec![test_node.clone()])
@@ -182,14 +223,21 @@ pub async fn download_file(
             .ok_or_else(|| anyhow::anyhow!("No result from {test_node}"))?
             .result?;
 
-        let remote_files: Vec<String> = String::from_utf8_lossy(&glob_result.output)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(std::string::ToString::to_string)
-            .collect();
+        let (remote_files, directories) = listed_files(&glob_result.output);
 
+        if directories > 0 {
+            println!(
+                "{} {directories} matching directories. Use -r with the path of a directory to download it.",
+                "Skipping".yellow()
+            );
+        }
         if remote_files.is_empty() {
             anyhow::bail!("No files found matching pattern: {validated_source}");
+        }
+        if let Some((first, second)) = same_name(&remote_files) {
+            anyhow::bail!(
+                "{first} and {second} would be saved under the same name. Use a pattern that matches only one of them"
+            );
         }
 
         println!(
@@ -286,8 +334,80 @@ pub async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::CliTtyMode;
     use crate::ssh::known_hosts::StrictHostKeyChecking;
     use crate::ssh::tokio_client::SshConnectionConfigResolver;
+
+    /// What the shell of a host finds for `pattern` in `directory`.
+    fn list(directory: &Path, pattern: &str) -> (Vec<String>, usize) {
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &list_command(pattern)])
+            .current_dir(directory)
+            .env("HOME", directory)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{pattern}: {output:?}");
+        listed_files(&output.stdout)
+    }
+
+    #[test]
+    fn a_pattern_finds_files_with_any_name_and_no_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for name in ["my logs", "my logs/old.log", "logs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        // The last two are what an unquoted space would find.
+        for name in [
+            "my logs/a.log",
+            "my logs/b c.log",
+            "my logs/*",
+            "-l.txt",
+            "my",
+            "logs/x.log",
+        ] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        for (pattern, files, directories) in [
+            (
+                "my logs/*.log",
+                &["my logs/a.log", "my logs/b c.log"][..],
+                1,
+            ),
+            ("my\\ logs/?.log", &["my logs/a.log"], 0),
+            ("my logs/[a-b]*c.log", &["my logs/b c.log"], 0),
+            ("my logs/\\*", &["my logs/*"], 0),
+            ("-*.txt", &["-l.txt"], 0),
+            ("my log*", &[], 1),
+            ("missing*", &[], 0),
+            ("missing*\\", &[], 0),
+        ] {
+            let found = list(root, pattern);
+            assert_eq!(
+                found,
+                (
+                    files.iter().map(|file| file.to_string()).collect(),
+                    directories
+                ),
+                "{pattern}"
+            );
+        }
+        let in_home = list(root, "~/my logs/a.*").0;
+        assert_eq!(in_home, [root.join("my logs/a.log").to_str().unwrap()]);
+    }
+
+    #[test]
+    fn files_that_would_overwrite_each_other_are_noticed() {
+        let files = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let same = files(&["/a/app.log", "/a/other.log", "/b/app.log"]);
+        assert_eq!(same_name(&same), Some(("/a/app.log", "/b/app.log")));
+        assert_eq!(same_name(&files(&["/a/app.log", "/b/other.log"])), None);
+    }
 
     /// Patterns reach the remote shell unquoted, so only wildcards may be new.
     #[tokio::test]
@@ -315,6 +435,8 @@ mod tests {
                 connect_timeout: None,
                 batch: false,
             };
+            // Listed names would be quoted and changed for a terminal.
+            assert_eq!(params.executor(Vec::new()).tty_mode, CliTtyMode::Disable);
             let error = download_file(params, source, directory.path())
                 .await
                 .unwrap_err();

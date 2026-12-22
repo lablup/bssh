@@ -105,6 +105,18 @@ fn completed_stream_result(
     })
 }
 
+/// Why the task of a host ended without an exit status, if it did.
+///
+/// Its stream only closes in that case, which looks like success.
+fn task_failure(
+    task: Result<(Node, Result<u32>), tokio::task::JoinError>,
+) -> Option<anyhow::Error> {
+    match task {
+        Ok((_, result)) => result.err(),
+        Err(error) => Some(anyhow::anyhow!("Task execution failed: {error}")),
+    }
+}
+
 impl ParallelExecutor {
     /// Create a new parallel executor with default strict mode.
     pub fn new(nodes: Vec<Node>, max_parallel: usize, key_path: Option<String>) -> Self {
@@ -917,14 +929,8 @@ impl ParallelExecutor {
                 .collect();
 
             let jobs = Jobs::new("downloads", &tasks);
-            for result in ctrl_c.wait_for(join_all(tasks), &jobs).await {
-                match result {
-                    Ok(download_result) => all_results.push(download_result),
-                    Err(e) => {
-                        tracing::error!("Task failed: {}", e);
-                    }
-                }
-            }
+            let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
+            all_results.extend(self.collect_download_results(results)?);
         }
 
         Ok(all_results)
@@ -978,16 +984,13 @@ impl ParallelExecutor {
         &self,
         results: Vec<Result<UploadResult, tokio::task::JoinError>>,
     ) -> Result<Vec<UploadResult>> {
-        let mut upload_results = Vec::new();
-        for result in results {
-            match result {
-                Ok(upload_result) => upload_results.push(upload_result),
-                Err(e) => {
-                    tracing::error!("Task failed: {}", e);
-                }
-            }
-        }
-        Ok(upload_results)
+        let results = self.nodes.iter().zip(results).map(|(node, result)| {
+            result.unwrap_or_else(|error| UploadResult {
+                node: node.clone(),
+                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+            })
+        });
+        Ok(results.collect())
     }
 
     /// Collect download results, handling any task panics.
@@ -995,16 +998,13 @@ impl ParallelExecutor {
         &self,
         results: Vec<Result<DownloadResult, tokio::task::JoinError>>,
     ) -> Result<Vec<DownloadResult>> {
-        let mut download_results = Vec::new();
-        for result in results {
-            match result {
-                Ok(download_result) => download_results.push(download_result),
-                Err(e) => {
-                    tracing::error!("Task failed: {}", e);
-                }
-            }
-        }
-        Ok(download_results)
+        let results = self.nodes.iter().zip(results).map(|(node, result)| {
+            result.unwrap_or_else(|error| DownloadResult {
+                node: node.clone(),
+                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+            })
+        });
+        Ok(results.collect())
     }
 
     /// Execute a command with streaming output support
@@ -1029,6 +1029,10 @@ impl ParallelExecutor {
         // For Normal mode, use existing execute() method for backward compatibility
         if output_mode.is_normal() {
             return self.execute(command).await;
+        }
+        // Without a stream, the modes below would wait for the end of one forever.
+        if self.nodes.is_empty() {
+            return Ok(Vec::new());
         }
 
         use super::stream_manager::MultiNodeStreamManager;
@@ -1411,12 +1415,14 @@ impl ParallelExecutor {
         };
 
         // Clean up any remaining handles
-        // If user explicitly quit, abort the handles instead of waiting
+        // If user explicitly quit, abort the running handles instead of waiting
+        let mut failures = Vec::new();
         for handle in pending_handles.drain(..) {
-            if user_quit {
+            if user_quit && !handle.is_finished() {
                 handle.abort();
-            } else if let Err(e) = handle.await {
-                tracing::error!("Task error: {}", e);
+                failures.push(None);
+            } else {
+                failures.push(task_failure(handle.await));
             }
         }
 
@@ -1429,27 +1435,28 @@ impl ParallelExecutor {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Collect final results from all streams
+        // Collect final results from all streams, which are in the order of the tasks
         let mut results = Vec::new();
-        for stream in manager.streams() {
+        for (stream, failure) in manager.streams().iter().zip(failures) {
             use crate::ssh::client::CommandResult;
 
-            let result =
-                if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
-                    Err(anyhow::anyhow!("{err}"))
-                } else {
-                    let output = stream.stdout().to_vec();
-                    let stderr = stream.stderr().to_vec();
-                    let exit_status = stream.exit_code().unwrap_or(0);
-                    let host = stream.node.host.clone();
+            let result = if let Some(error) = failure {
+                Err(error)
+            } else if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
+                Err(anyhow::anyhow!("{err}"))
+            } else {
+                let output = stream.stdout().to_vec();
+                let stderr = stream.stderr().to_vec();
+                let exit_status = stream.exit_code().unwrap_or(0);
+                let host = stream.node.host.clone();
 
-                    Ok(CommandResult {
-                        host,
-                        output,
-                        stderr,
-                        exit_status,
-                    })
-                };
+                Ok(CommandResult {
+                    host,
+                    output,
+                    stderr,
+                    exit_status,
+                })
+            };
 
             results.push(ExecutionResult {
                 node: stream.node.clone(),
@@ -1514,16 +1521,12 @@ impl ParallelExecutor {
         let timestamp = jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S");
 
         let jobs = Jobs::new("jobs", &handles);
-        let mut pending_handles = handles;
 
         // Poll until all tasks complete with signal handling
         loop {
             manager.poll_all();
 
-            // Check for completed tasks
-            pending_handles.retain_mut(|handle| !handle.is_finished());
-
-            if pending_handles.is_empty() && manager.all_complete() {
+            if handles.iter().all(|handle| handle.is_finished()) && manager.all_complete() {
                 break;
             }
             ctrl_c
@@ -1540,10 +1543,11 @@ impl ParallelExecutor {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Write output files for each node
+        // Write output files for each node. The streams are in the order of the tasks.
+        let tasks = join_all(handles).await;
         let mut results = Vec::new();
 
-        for stream in manager.streams() {
+        for (stream, task) in manager.streams().iter().zip(tasks) {
             use crate::ssh::client::CommandResult;
 
             let hostname = stream.node.host.replace([':', '/'], "_");
@@ -1612,17 +1616,18 @@ impl ParallelExecutor {
                 }
             }
 
-            let result =
-                if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
-                    Err(anyhow::anyhow!("{err}"))
-                } else {
-                    Ok(CommandResult {
-                        host: stream.node.host.clone(),
-                        output: stream.stdout().to_vec(),
-                        stderr: stream.stderr().to_vec(),
-                        exit_status: stream.exit_code().unwrap_or(0),
-                    })
-                };
+            let result = if let Some(error) = task_failure(task) {
+                Err(error)
+            } else if let super::stream_manager::ExecutionStatus::Failed(err) = stream.status() {
+                Err(anyhow::anyhow!("{err}"))
+            } else {
+                Ok(CommandResult {
+                    host: stream.node.host.clone(),
+                    output: stream.stdout().to_vec(),
+                    stderr: stream.stderr().to_vec(),
+                    exit_status: stream.exit_code().unwrap_or(0),
+                })
+            };
 
             results.push(ExecutionResult {
                 node: stream.node.clone(),
@@ -1679,6 +1684,115 @@ mod tests {
             };
             assert!(ends_the_process(operation).await, "{is_file_mode} {delay}");
         }
+    }
+
+    /// There is no stream that could end the wait.
+    #[tokio::test]
+    async fn an_empty_host_list_is_not_waited_for() {
+        use super::super::output_mode::OutputMode;
+
+        let directory = tempfile::tempdir().unwrap();
+        for mode in [
+            OutputMode::Stream { no_prefix: false },
+            OutputMode::File {
+                path: directory.path().to_path_buf(),
+                no_prefix: false,
+            },
+        ] {
+            let executor = ParallelExecutor::new(Vec::new(), 1, None);
+            let results = tokio::time::timeout(
+                Duration::from_secs(10),
+                executor.execute_with_streaming("true", mode),
+            )
+            .await
+            .expect("waits without end")
+            .unwrap();
+            assert!(results.is_empty());
+        }
+    }
+
+    fn two_nodes() -> Vec<Node> {
+        ["first", "second"]
+            .map(|host| Node::new(host.to_string(), 22, "user".to_string()))
+            .to_vec()
+    }
+
+    /// Panics without the hook, which would write to the terminal.
+    fn panics<T>() -> T {
+        std::panic::resume_unwind(Box::new("a defect"))
+    }
+
+    /// Neither sends an exit status, and the stream only closes.
+    #[tokio::test]
+    async fn file_mode_reports_hosts_that_failed_or_panicked() {
+        use super::super::ctrl_c::tests::injected;
+        use super::super::stream_manager::MultiNodeStreamManager;
+
+        let directory = tempfile::tempdir().unwrap();
+        let nodes = two_nodes();
+        let mut manager = MultiNodeStreamManager::new();
+        for node in &nodes {
+            let (_, receiver) = tokio::sync::mpsc::channel(1);
+            manager.add_stream(node.clone(), receiver);
+        }
+        let first = nodes[0].clone();
+        let handles = vec![
+            tokio::spawn(async move { (first, Err(anyhow::anyhow!("unreachable"))) }),
+            tokio::spawn(async { panics() }),
+        ];
+        let (mut ctrl_c, _key) = injected(false);
+        let results = ParallelExecutor::new(nodes, 2, None)
+            .handle_file_mode(&mut manager, handles, directory.path(), false, &mut ctrl_c)
+            .await
+            .unwrap();
+        let errors: Vec<_> = results
+            .into_iter()
+            .map(|result| result.result.unwrap_err().to_string())
+            .collect();
+        assert_eq!(errors[0], "unreachable");
+        assert!(errors[1].starts_with("Task execution failed"), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_panicked_is_reported_as_failed() {
+        let nodes = two_nodes();
+        let executor = ParallelExecutor::new(nodes.clone(), 2, None);
+        let (first, second) = (nodes[0].clone(), nodes[0].clone());
+        let uploads = vec![
+            tokio::spawn(async move {
+                UploadResult {
+                    node: first,
+                    result: Ok(()),
+                }
+            }),
+            tokio::spawn(async { panics() }),
+        ];
+        let uploads = executor
+            .collect_upload_results(join_all(uploads).await)
+            .unwrap();
+        let uploads: Vec<_> = uploads
+            .iter()
+            .map(|upload| (&upload.node, upload.is_success()))
+            .collect();
+        assert_eq!(uploads, [(&nodes[0], true), (&nodes[1], false)]);
+
+        let downloads = vec![
+            tokio::spawn(async move {
+                DownloadResult {
+                    node: second,
+                    result: Ok("file".into()),
+                }
+            }),
+            tokio::spawn(async { panics() }),
+        ];
+        let downloads = executor
+            .collect_download_results(join_all(downloads).await)
+            .unwrap();
+        let downloads: Vec<_> = downloads
+            .iter()
+            .map(|download| (&download.node, download.is_success()))
+            .collect();
+        assert_eq!(downloads, [(&nodes[0], true), (&nodes[1], false)]);
     }
 
     async fn assert_stream_exit_follows_output(exit_status: u32) {

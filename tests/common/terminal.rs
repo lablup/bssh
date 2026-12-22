@@ -202,7 +202,14 @@ echo "status=$?"; stty -a"#
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let pty = nix::pty::openpty(&size, None).unwrap();
+        let pty = {
+            // On macOS, parallel calls fail now and then.
+            static OPENING: Mutex<()> = Mutex::new(());
+            let _turn = OPENING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            nix::pty::openpty(&size, None).unwrap()
+        };
         command
             .stdin(pty.slave.try_clone().unwrap())
             .stdout(pty.slave.try_clone().unwrap())

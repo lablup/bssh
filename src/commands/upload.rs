@@ -20,9 +20,9 @@ use std::sync::Arc;
 use crate::executor::{CtrlC, ParallelExecutor};
 use crate::node::Node;
 use crate::security::Password;
-use crate::ssh::SshConfig;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::SshConnectionConfigResolver;
+use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
 use crate::utils::fs::{format_bytes, resolve_source_files};
 
@@ -68,6 +68,8 @@ impl FileTransferParams<'_> {
         .with_connect_timeout(self.connect_timeout)
         .with_ssh_config(self.ssh_config.cloned())
         .with_batch_mode(self.batch)
+        // Its commands are read by bssh, and a terminal changes what they print.
+        .with_tty_mode(CliTtyMode::Disable)
     }
 }
 

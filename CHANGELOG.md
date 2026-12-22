@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
-- Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a `batch` field, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
+- Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a new public field `batch`, which code that builds the struct has to set, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).
 
@@ -26,7 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A first Ctrl+C no longer makes bssh panic when another host has already finished, and the status line counts finished hosts, including failed ones, as completed (#388).
 - `--batch` takes effect for `upload`, `download` and `ping`: the first Ctrl+C ends them with exit code 130 (#388).
 - The PIN prompts of `bssh-keygen` and the prompts of `bssh-server hash-password` no longer leave the shell without echo when the program is terminated or hung up. They can be suspended with Ctrl+Z, ask again after `fg`, and fail with a clear error without a terminal (#388).
-- `download` accepts wildcards (`*`, `?`, `[...]`) in the remote path again, as documented. They were refused as invalid characters. The pattern is resolved with the same connection settings as the transfer, such as jump hosts and `--connect-timeout`, and matching directories are not listed (#388).
+- `download` accepts wildcards (`*`, `?`, `[...]`) in the remote path again, as documented. They were refused as invalid characters. The pattern is resolved with the same connection settings as the transfer, such as jump hosts and `--connect-timeout`. The first host decides which files match, spaces in the pattern are taken literally, matching directories are skipped, and files that would be saved under the same name are refused before anything is downloaded (#388).
+- Ctrl+C and all other work no longer wait without end while a host prints faster than bssh stores it. With `--output-dir` this began once a host had printed 10 MB (#388).
+- With `--output-dir` and in the TUI, a host that could not be reached or logged in to is reported as failed. It counted as successful, so the exit code could be 0. A transfer that ends because of an internal error is reported as failed too (#388).
+- Commands that `upload` and `download` run on the hosts do not request a terminal, even with `RequestTTY force` in ssh_config. With one, `ls` puts names with spaces in quotes, and those files were not found (#388).
+- Library: `execute_with_streaming` returns at once for an empty host list instead of never, and one `NodeStream::poll` takes at most 1000 chunks, so call it until `is_complete` (#388).
 - The `--password` and `--sudo-password` questions no longer leave the shell without echo when bssh is terminated or hung up at them. As in OpenSSH they have no time limit, restore the terminal on signals, ask again after Ctrl+Z and `fg`, and fail instead of waiting when a background process cannot get the terminal. The sudo question is now written to the terminal, with the answer typed on the same line, and an answer longer than 1024 bytes is refused (#385).
 - The password question that interactive mode shows after a rejected key takes its turn with other prompts and, like them, has 30 seconds to be answered (#385).
 - A library user's scripted keyboard-interactive login that lacks a response now ends the login instead of hanging the next method (#385).

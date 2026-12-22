@@ -535,7 +535,7 @@ pub enum Commands {
     )]
     Download {
         #[arg(
-            help = "Remote file path or glob pattern (e.g., /var/log/*.log)\nSupports wildcards for batch downloads"
+            help = "Remote file path or glob pattern (e.g., /var/log/*.log)\nPatterns are resolved on the first host and skip directories"
         )]
         source: String,
 

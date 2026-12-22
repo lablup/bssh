@@ -569,6 +569,9 @@ bssh -H "host1,host2" interactive
 # File transfer operations
 bssh --cluster production upload local.txt /tmp/
 bssh -H "host1,host2" download /etc/hosts ./backups/
+
+# Download all matching files. The first host resolves the pattern, and directories are skipped
+bssh -H "host1,host2" download "/var/log/*.log" ./logs/
 ```
 
 #### Direct ICMP network ping

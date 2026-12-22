@@ -26,6 +26,14 @@ use tokio::sync::mpsc;
 /// This prevents memory exhaustion when nodes produce large amounts of output
 const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
+/// How far a buffer may exceed its limit before old data is moved out. Moving
+/// 10MB for every chunk would be slower than the network.
+const TRIM_THRESHOLD: usize = MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 4;
+
+/// Chunks that one poll takes from a channel. A host that sends faster than
+/// they are stored must not keep the caller from its other work, such as Ctrl+C.
+const MAX_CHUNKS_PER_POLL: usize = 1000;
+
 /// A rolling buffer that maintains a fixed maximum size
 /// When the buffer exceeds MAX_BUFFER_SIZE, old data is discarded
 #[derive(Debug)]
@@ -44,41 +52,38 @@ impl RollingBuffer {
         }
     }
 
-    /// Append data to the buffer, dropping old data if necessary
-    fn append(&mut self, new_data: &[u8]) {
+    /// Append data to the buffer, dropping old data if necessary.
+    ///
+    /// Returns whether the limit was crossed, which happens again only after
+    /// the old data was moved out.
+    fn append(&mut self, new_data: &[u8]) -> bool {
+        let was_within_limit = self.data.len() <= MAX_BUFFER_SIZE;
         self.total_bytes_received += new_data.len();
         self.data.extend_from_slice(new_data);
 
-        // If buffer exceeds maximum size, keep only the most recent data
-        if self.data.len() > MAX_BUFFER_SIZE {
-            let overflow = self.data.len() - MAX_BUFFER_SIZE;
-            self.bytes_dropped += overflow;
-
-            // Remove old data from the beginning
-            self.data.drain(0..overflow);
-
-            // Log warning about dropped data
-            tracing::warn!(
-                "Buffer overflow: dropped {} bytes (total dropped: {})",
-                overflow,
-                self.bytes_dropped
-            );
+        let is_crossed = was_within_limit && self.data.len() > MAX_BUFFER_SIZE;
+        if self.data.len() > TRIM_THRESHOLD {
+            self.trim();
         }
+        is_crossed
+    }
+
+    /// Keep only the most recent data.
+    fn trim(&mut self) {
+        let overflow = self.data.len().saturating_sub(MAX_BUFFER_SIZE);
+        self.bytes_dropped += overflow;
+        self.data.drain(0..overflow);
     }
 
     /// Get the current buffer contents
     fn as_slice(&self) -> &[u8] {
-        &self.data
+        &self.data[self.data.len().saturating_sub(MAX_BUFFER_SIZE)..]
     }
 
     /// Take the buffer contents and clear it
     fn take(&mut self) -> Vec<u8> {
+        self.trim();
         std::mem::take(&mut self.data)
-    }
-
-    /// Check if data has been dropped
-    fn has_overflow(&self) -> bool {
-        self.bytes_dropped > 0
     }
 }
 
@@ -146,15 +151,14 @@ impl NodeStream {
             self.status = ExecutionStatus::Running;
         }
 
-        // Non-blocking poll of the channel
-        loop {
+        // Non-blocking poll of the channel. What is left is taken next time.
+        for _ in 0..MAX_CHUNKS_PER_POLL {
             match self.receiver.try_recv() {
                 Ok(output) => {
                     received_data = true;
                     match output {
                         CommandOutput::StdOut(data) => {
-                            self.stdout_buffer.append(&data);
-                            if self.stdout_buffer.has_overflow() {
+                            if self.stdout_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stdout buffer overflow - old data discarded",
                                     self.node.host
@@ -162,8 +166,7 @@ impl NodeStream {
                             }
                         }
                         CommandOutput::StdErr(data) => {
-                            self.stderr_buffer.append(&data);
-                            if self.stderr_buffer.has_overflow() {
+                            if self.stderr_buffer.append(&data) {
                                 tracing::warn!(
                                     "Node {} stderr buffer overflow - old data discarded",
                                     self.node.host
@@ -459,5 +462,49 @@ mod tests {
         manager.poll_all();
         assert!(manager.all_complete());
         assert_eq!(manager.completed_count(), 2);
+    }
+
+    #[test]
+    fn a_full_buffer_keeps_the_most_recent_data() {
+        let mut buffer = RollingBuffer::new();
+        let mut warnings = 0;
+        for index in 0..=TRIM_THRESHOLD / 1024 {
+            warnings += usize::from(buffer.append(&[index as u8; 1024]));
+        }
+        assert_eq!(warnings, 1);
+        assert_eq!(buffer.data.len(), MAX_BUFFER_SIZE);
+        assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
+
+        assert!(buffer.append(b"end"), "the next cycle warns again");
+        assert_ne!(buffer.data.len(), MAX_BUFFER_SIZE, "moves data each time");
+        assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
+        assert!(buffer.as_slice().ends_with(b"end"));
+        let expected = buffer.as_slice().to_vec();
+        assert!(buffer.take() == expected);
+        assert_eq!(
+            buffer.bytes_dropped + MAX_BUFFER_SIZE,
+            buffer.total_bytes_received
+        );
+        assert!(buffer.as_slice().is_empty());
+    }
+
+    /// The channel of a fast host is never empty.
+    #[tokio::test]
+    async fn a_poll_ends_while_a_host_keeps_sending() {
+        let node = Node::new("localhost".to_string(), 22, "test".to_string());
+        let (sender, receiver) = mpsc::channel(2 * MAX_CHUNKS_PER_POLL);
+        let mut stream = NodeStream::new(node, receiver);
+        for _ in 0..MAX_CHUNKS_PER_POLL + 1 {
+            let chunk = CommandOutput::StdOut(Bytes::from_static(b"x"));
+            sender.try_send(chunk).unwrap();
+        }
+        drop(sender);
+
+        assert!(stream.poll());
+        assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL);
+        assert!(!stream.is_complete());
+        assert!(stream.poll());
+        assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL + 1);
+        assert!(stream.is_complete());
     }
 }

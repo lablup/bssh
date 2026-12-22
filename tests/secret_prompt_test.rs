@@ -86,6 +86,8 @@ async fn a_signal_at_a_secret_prompt_ends_the_program_and_restores_the_terminal(
             if !output.contains(&status) || !echoes(&output) || output.contains("Error") {
                 failed.push(format!("{signal} at {prompt:?}: {output}"));
             }
+            let left: Vec<_> = std::fs::read_dir(&work.root).unwrap().collect();
+            assert!(left.is_empty(), "{signal} at {prompt:?} left {left:?}");
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));

@@ -38,6 +38,15 @@ const ASKS_AGAIN: &str = "Press Ctrl+C again within 1 second to terminate.";
 /// Commands and requests that a server received, in order.
 type Log = Arc<Mutex<Vec<String>>>;
 
+/// Belongs to a connection and logs its end.
+struct Connection(Log);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("disconnected".to_string());
+    }
+}
+
 #[derive(Clone)]
 struct TestServer {
     /// The command or subsystem that does not end by itself, by its start.
@@ -45,13 +54,17 @@ struct TestServer {
     /// Ends the busy command after this time.
     limit: Option<Duration>,
     log: Log,
+    _connection: Option<Arc<Connection>>,
 }
 
 impl server::Server for TestServer {
     type Handler = Self;
 
     fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
-        self.clone()
+        Self {
+            _connection: Some(Arc::new(Connection(Arc::clone(&self.log)))),
+            ..self.clone()
+        }
     }
 }
 
@@ -94,6 +107,10 @@ impl server::Handler for TestServer {
         session.channel_success(id)?;
         self.log.lock().unwrap().push(command.clone());
         let busy = command.starts_with(self.busy_with);
+        if command == "flood" {
+            let handle = session.handle();
+            tokio::spawn(async move { while handle.data(id, vec![b'x'; 8000]).await.is_ok() {} });
+        }
         if busy && self.limit.is_none() {
             return Ok(());
         }
@@ -146,6 +163,7 @@ async fn start_server(busy_with: &'static str, limit: Option<Duration>) -> (u16,
         busy_with,
         limit,
         log: Arc::clone(&log),
+        _connection: None,
     };
     let config = Arc::new(server::Config {
         keys: vec![new_key()],
@@ -190,7 +208,17 @@ struct Operation {
     hosts: usize,
 }
 
-static OPERATIONS: [Operation; 10] = [
+static OPERATIONS: [Operation; 12] = [
+    Operation {
+        args: &["--stream", "flood"],
+        busy_with: "flood",
+        hosts: 2,
+    },
+    Operation {
+        args: &["--output-dir", "output", "flood"],
+        busy_with: "flood",
+        hosts: 2,
+    },
     Operation {
         args: &["--stream", "run"],
         busy_with: "run",
@@ -303,7 +331,7 @@ async fn check_operations(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_press_ends_every_operation() {
     // More than one, in case a busy machine takes longer than a second.
-    check_operations(false, &[ASKS_AGAIN; 3], |output| {
+    check_operations(false, &[ASKS_AGAIN; 10], |output| {
         output.contains("status=130\r\n")
             && output.contains("Received second Ctrl+C. Terminating all ")
             && output.contains(" running, 0 completed\r\n")
@@ -326,11 +354,13 @@ async fn one_press_ends_every_operation_in_batch_mode() {
 async fn hosts_go_on_after_one_press_when_another_is_done() {
     for (args, result) in [(&["ping"][..], "Connected"), (&["--stream", "true"], "")] {
         let (first, first_log) = start_server("nothing", None).await;
-        let (second, second_log) = start_server("true", Some(Duration::from_secs(3))).await;
+        let (second, second_log) = start_server("true", Some(Duration::from_secs(5))).await;
         let work = workspace(first, second);
-        let both_asked = has_received(&[first_log, second_log], "true", 2);
+        let first_is_done = has_received(&[first_log], "disconnected", 1);
+        let second_is_busy = has_received(&[second_log], "true", 1);
+        let is_ready = Box::new(move || first_is_done() && second_is_busy());
         let args = [&["-H", "a,b"], args].concat();
-        let replies = vec![("pid=", Reply::When(both_asked, CTRL_C))];
+        let replies = vec![("pid=", Reply::When(is_ready, CTRL_C))];
         let output = work.run_in_shell(RUN_CLIENT, &args, replies).await;
         assert!(
             output.contains("Status: 1 running, 1 completed\r\n"),
