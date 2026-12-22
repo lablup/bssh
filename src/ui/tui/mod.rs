@@ -27,6 +27,7 @@ pub mod terminal_guard;
 pub mod views;
 
 use crate::executor::MultiNodeStreamManager;
+use crate::ssh::tokio_client::login_prompt::{prompt_is_due, try_lock_terminal};
 use crate::utils::get_log_buffer;
 use anyhow::Result;
 use app::{TuiApp, ViewMode};
@@ -77,26 +78,31 @@ pub async fn run_tui_with_log_buffer(
     _batch_mode: bool,
     log_buffer: Arc<Mutex<LogBuffer>>,
 ) -> Result<TuiExitReason> {
-    // Setup terminal with automatic cleanup guard
-    let _terminal_guard = TerminalGuard::new()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-
-    // Hide cursor during TUI operation
-    terminal.hide_cursor()?;
-
     let mut app = TuiApp::with_log_buffer(log_buffer);
 
-    // Main event loop
-    let exit_reason =
-        run_event_loop(&mut terminal, &mut app, manager, cluster_name, command).await?;
+    // The event loop owns the terminal and restores it when it returns.
+    run_event_loop(&mut app, manager, cluster_name, command).await
+}
 
-    // Show cursor before exit (guard will handle the rest)
-    terminal.show_cursor()?;
+/// The terminal while the TUI uses it. Dropping it restores the terminal and
+/// then, because fields are dropped in order, passes the turn on.
+struct Screen {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    _guard: TerminalGuard,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
 
-    // The terminal guard will automatically clean up when dropped
-
-    Ok(exit_reason)
+impl Screen {
+    fn enter(turn: tokio::sync::MutexGuard<'static, ()>) -> Result<Self> {
+        let guard = TerminalGuard::new()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        terminal.hide_cursor()?;
+        Ok(Self {
+            terminal,
+            _guard: guard,
+            _turn: turn,
+        })
+    }
 }
 
 /// Minimum terminal dimensions for TUI
@@ -105,7 +111,6 @@ const MIN_TERMINAL_HEIGHT: u16 = 10;
 
 /// Main event loop
 async fn run_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
     manager: &mut MultiNodeStreamManager,
     cluster_name: &str,
@@ -113,6 +118,7 @@ async fn run_event_loop(
 ) -> Result<TuiExitReason> {
     // Force initial render
     app.mark_needs_redraw();
+    let mut screen: Option<Screen> = None;
 
     loop {
         // Poll all node streams for new output
@@ -124,6 +130,22 @@ async fn run_event_loop(
 
         // Check if there are new log entries
         let log_changed = app.check_log_updates();
+
+        // Connections may still have to ask for a password or a code. The TUI
+        // would take the keys typed in reply, so it leaves the screen until
+        // every prompt is answered.
+        if prompt_is_due() {
+            screen = None;
+        } else if screen.is_none()
+            && let Some(turn) = try_lock_terminal()
+        {
+            screen = Some(Screen::enter(turn)?);
+            app.mark_needs_redraw();
+        }
+        let Some(Screen { terminal, .. }) = &mut screen else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
 
         // Check terminal size before rendering
         let size = terminal.size()?;

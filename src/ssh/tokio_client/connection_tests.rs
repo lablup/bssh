@@ -1010,7 +1010,7 @@ fn connection_attempts_rejects_zero() {
 fn resolved_authentication_directives_reach_runtime_policy() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
     let ssh_config = SshConfig::parse(
-        "Host target\n    IdentityFile ~/.ssh/config-key\n    CertificateFile ~/.ssh/config-key-cert.pub\n    IdentitiesOnly yes\n    PreferredAuthentications password,publickey\n    PubkeyAuthentication no\n    PasswordAuthentication yes\n    NumberOfPasswordPrompts 2\n    BatchMode yes\n    PubkeyAcceptedAlgorithms ssh-ed25519\n",
+        "Host target\n    IdentityFile ~/.ssh/config-key\n    CertificateFile ~/.ssh/config-key-cert.pub\n    IdentitiesOnly yes\n    PreferredAuthentications password,publickey\n    PubkeyAuthentication no\n    PasswordAuthentication yes\n    ChallengeResponseAuthentication no\n    HostKeyAlias alias\n    NumberOfPasswordPrompts 2\n    BatchMode yes\n    PubkeyAcceptedAlgorithms ssh-ed25519\n",
     )
     .unwrap();
     let config = SshConnectionConfigResolver::new()
@@ -1024,6 +1024,8 @@ fn resolved_authentication_directives_reach_runtime_policy() {
     assert_eq!(policy.preferred_authentications, ["password", "publickey"]);
     assert!(!policy.pubkey_authentication);
     assert!(policy.password_authentication);
+    assert!(!policy.kbd_interactive_authentication);
+    assert_eq!(policy.host_key_alias.as_deref(), Some("alias"));
     assert_eq!(policy.number_of_password_prompts, 2);
     assert!(policy.batch_mode);
     assert_eq!(policy.pubkey_accepted_algorithms.unwrap(), ["ssh-ed25519"]);
@@ -1058,6 +1060,7 @@ fn authentication_yes_no_defaults_and_overrides_are_preserved() {
     assert!(!defaults.identities_only);
     assert!(defaults.pubkey_authentication);
     assert!(defaults.password_authentication);
+    assert!(defaults.kbd_interactive_authentication);
     assert!(!defaults.batch_mode);
 
     let ssh_config = SshConfig::parse(

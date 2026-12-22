@@ -39,8 +39,23 @@ impl std::fmt::Display for TransportIntegrityCause {
 pub enum Error {
     #[error("Permission denied (keyboard-interactive).")]
     KeyboardInteractiveAuthFailed,
-    #[error("No keyboard-interactive response for prompt: {0}")]
+    #[error(
+        "No keyboard-interactive response for prompt: {}",
+        super::keyboard_interactive::escape_lines(.0)
+    )]
     KeyboardInteractiveNoResponseForPrompt(String),
+    #[error("The server does not offer keyboard-interactive authentication")]
+    KeyboardInteractiveNotOffered,
+    #[error("The server sent more than {limit} keyboard-interactive {what}")]
+    KeyboardInteractiveLimit { what: &'static str, limit: usize },
+    /// The connection was lost after the user had answered, or was asked for, a
+    /// password or keyboard-interactive answer. Unlike the bare transport error
+    /// it must not lead to another password prompt.
+    #[error("The server closed the connection during authentication: {source}")]
+    DisconnectedAfterPrompt {
+        #[source]
+        source: russh::Error,
+    },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
     #[error("Unable to load key, bad format or passphrase: {0}")]
@@ -67,6 +82,8 @@ pub enum Error {
     },
     #[error("Permission denied (password).")]
     PasswordWrong,
+    #[error("The server does not offer password authentication")]
+    PasswordNotOffered,
     #[error(
         "Permission denied ({methods}).\nbssh: SSH identities: {identity_status}\nbssh: SSH agent: {agent_status}\nbssh: Default SSH keys: not found or not authorized\nbssh: Password authentication: {password_status}\nbssh: use -i/--identity, --password, or ssh-add to configure an authentication method"
     )]
@@ -299,12 +316,16 @@ impl Error {
             self,
             Self::KeyboardInteractiveAuthFailed
                 | Self::KeyboardInteractiveNoResponseForPrompt(_)
+                | Self::KeyboardInteractiveNotOffered
+                | Self::KeyboardInteractiveLimit { .. }
+                | Self::DisconnectedAfterPrompt { .. }
                 | Self::KeyAuthFailed
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
                 | Self::AuthenticationPromptTimeout { .. }
                 | Self::PasswordWrong
+                | Self::PasswordNotOffered
                 | Self::AuthenticationExhausted { .. }
                 | Self::AddressInvalid(_)
                 | Self::DnsResolution { .. }

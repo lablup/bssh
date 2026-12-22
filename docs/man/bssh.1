@@ -249,6 +249,13 @@ environment variable is set and non-empty, it is used instead of
 prompting interactively (not recommended; see
 .BR ENVIRONMENT ).
 This is useful for systems that don't have SSH keys configured.
+.IP
+The password is typed without echo on the controlling terminal, which is
+required. As in OpenSSH, there is no time limit. Signals such as Ctrl+C
+restore the terminal before they take effect, and after Ctrl+Z the question
+is repeated.
+.B SSH_ASKPASS
+is not supported.
 
 .TP
 .BR \-\-sudo\-password
@@ -266,6 +273,9 @@ Automatically inject the password when prompted
 Alternatively, set the
 .B BSSH_SUDO_PASSWORD
 environment variable (not recommended for security reasons).
+The password is otherwise typed on the controlling terminal, in the same way
+as for
+.BR \-\-password .
 .IP
 Security notes:
 .RS
@@ -957,12 +967,36 @@ Example:
 .SS Additional Authentication Options
 .TP
 .B NumberOfPasswordPrompts
-Specifies the number of password prompts before giving up when using password authentication.
+Specifies the number of attempts before giving up, counted separately for password and
+keyboard-interactive authentication.
 Valid range is 1-10. Default is 3 in OpenSSH.
 Setting this to 1 is useful for automated scripts to fail quickly.
 .br
 Example:
 .I NumberOfPasswordPrompts 1
+
+.TP
+.B KbdInteractiveAuthentication
+Specifies whether to answer prompts worded by the server, such as requests for a one-time code.
+Each prompt is shown on the terminal after
+.RI ( user @ host ),
+where host is the
+.B HostKeyAlias
+if one is set, and has to be answered within 30 seconds.
+Prompts of parallel connections are shown one at a time.
+Ctrl+C ends the prompt and the login it belongs to.
+The method is not used in
+.BR BatchMode ,
+without a terminal, or when the server does not offer it.
+A password given with
+.B \-\-password
+is tried before these prompts, after public keys, and is never sent as an answer to one.
+It is not sent at all once the server has said that it does not take passwords.
+.B ChallengeResponseAuthentication
+is an alias. Default is yes.
+.br
+Example:
+.I KbdInteractiveAuthentication no
 
 .TP
 .B EnableSSHKeysign

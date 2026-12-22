@@ -432,7 +432,6 @@ const EMITTED_UNIMPLEMENTED: &[&str] = &[
     "hostbasedacceptedalgorithms",
     "hostbasedauthentication",
     "identityagent",
-    "kbdinteractiveauthentication",
     "loglevel",
     "nohostauthenticationforlocalhost",
     "permitremoteopen",

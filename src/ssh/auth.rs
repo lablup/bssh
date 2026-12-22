@@ -196,17 +196,15 @@ impl AuthContext {
 
     /// Determine the appropriate authentication method based on the context.
     ///
-    /// This method implements the standard authentication priority with security hardening:
-    /// 1. Password authentication (if explicitly requested via --password flag)
-    /// 2. SSH agent (if explicitly requested and available)
-    /// 3. Specified key file (if provided and valid)
-    /// 4. SSH agent auto-detection (if use_agent is true)
-    /// 5. Default key locations (~/.ssh/id_ed25519, ~/.ssh/id_rsa, etc.)
-    /// 6. Password authentication fallback (interactive terminal only, matches OpenSSH behavior)
+    /// The plan follows `PreferredAuthentications`, by default:
+    /// 1. Public keys: certificates, the specified and configured key files, the
+    ///    SSH agent, then default key locations (~/.ssh/id_ed25519, etc.)
+    /// 2. Keyboard-interactive prompts
+    /// 3. Password
     ///
-    /// The password fallback (step 6) matches standard OpenSSH behavior where password
-    /// authentication is attempted as a last resort when all key-based methods fail.
-    /// This only occurs in interactive terminals (when stdin is a TTY).
+    /// Prompting requires an interactive terminal (stdin is a TTY) and is
+    /// disabled by `BatchMode`. With `--password`, the password is tried before
+    /// keyboard-interactive regardless of the preferred order.
     ///
     /// # Security
     /// - All file operations use canonical paths
@@ -269,14 +267,28 @@ impl AuthContext {
             None
         };
 
+        let keyboard_interactive_method = self.keyboard_interactive_method();
+
         let mut methods = Vec::new();
         let mut publickey_added = false;
+        let mut keyboard_interactive_added = false;
         let mut password_added = false;
         for preferred in &self.policy.preferred_authentications {
             match preferred.to_ascii_lowercase().as_str() {
                 "publickey" if !publickey_added => {
                     methods.extend(publickey_methods.iter().cloned());
                     publickey_added = true;
+                }
+                "keyboard-interactive" if !keyboard_interactive_added => {
+                    // The server words these prompts, so a password given with
+                    // `--password` is never sent as an answer. It is tried
+                    // first instead, before the user is asked for anything.
+                    if self.use_password && !password_added {
+                        methods.extend(password_method.iter().cloned());
+                        password_added = true;
+                    }
+                    methods.extend(keyboard_interactive_method.iter().cloned());
+                    keyboard_interactive_added = true;
                 }
                 "password" if !password_added => {
                     methods.extend(password_method.iter().cloned());
@@ -303,6 +315,19 @@ impl AuthContext {
     fn prompt_available(&self) -> bool {
         self.prompt_available
             .unwrap_or_else(|| std::io::stdin().is_terminal())
+    }
+
+    /// Prompt for whatever the server asks, if prompting is possible at all.
+    fn keyboard_interactive_method(&self) -> Option<AuthMethod> {
+        let attempts = self.policy.number_of_password_prompts;
+        let usable = self.policy.method_enabled("keyboard-interactive")
+            && !self.policy.batch_mode
+            && attempts > 0
+            && self.prompt_available();
+        usable.then(|| {
+            let host = self.policy.host_key_alias.as_ref().unwrap_or(&self.host);
+            AuthMethod::with_keyboard_interactive_prompt(attempts, host)
+        })
     }
 
     async fn password_method(&self) -> Result<Option<AuthMethod>> {
@@ -983,6 +1008,9 @@ mod tests {
             .map(|method| match method {
                 AuthMethod::Password(_) => "password".to_string(),
                 AuthMethod::PasswordPrompt { attempts } => format!("password-prompt:{attempts}"),
+                AuthMethod::KeyboardInteractivePrompt { attempts, host } => {
+                    format!("keyboard-interactive:{attempts}:{host}")
+                }
                 AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => format!(
                     "key:{}",
                     key_file_path.file_name().unwrap().to_string_lossy()
@@ -1658,5 +1686,133 @@ mod tests {
             .unwrap();
 
         assert_eq!(method_names(auth), ["agent", "password"]);
+    }
+
+    /// Plan for a host without keys, as resolved from `config`.
+    async fn prompt_plan(
+        config: &str,
+        prompt_available: bool,
+        password: Option<&str>,
+    ) -> Result<AuthMethod> {
+        let config = format!("Host target\n    PubkeyAuthentication no\n{config}\n");
+        let resolved = crate::ssh::tokio_client::SshConnectionConfigResolver::new()
+            .with_ssh_config(Some(crate::ssh::SshConfig::parse(&config).unwrap()))
+            .resolve_for_host("target");
+        let password = password.map(|value| Arc::new(Password::new(value.to_string()).unwrap()));
+        AuthContext::new("user".into(), "host.example".into())
+            .unwrap()
+            .with_password(password.is_some())
+            .with_pre_collected_password(password)
+            .with_prompt_available(prompt_available)
+            .with_policy(resolved.auth_policy)
+            .determine_method()
+            .await
+    }
+
+    #[tokio::test]
+    async fn keyboard_interactive_follows_the_preferred_order() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let asking = "keyboard-interactive:3:host.example";
+        for (config, password, expected) in [
+            ("", None, vec![asking, "password-prompt:3"]),
+            (
+                "    PreferredAuthentications password,keyboard-interactive",
+                None,
+                vec!["password-prompt:3", asking],
+            ),
+            (
+                "    PreferredAuthentications Keyboard-Interactive,keyboard-interactive",
+                None,
+                vec![asking],
+            ),
+            (
+                "    NumberOfPasswordPrompts 2\n    HostKeyAlias alias",
+                None,
+                vec!["keyboard-interactive:2:alias", "password-prompt:2"],
+            ),
+            // The collected password goes first, and prompting stays possible.
+            ("", Some("secret"), vec!["password", asking]),
+            (
+                "    PasswordAuthentication no",
+                Some("secret"),
+                vec![asking],
+            ),
+            (
+                "    PreferredAuthentications keyboard-interactive",
+                Some("secret"),
+                vec![asking],
+            ),
+        ] {
+            let plan = prompt_plan(config, true, password).await.unwrap();
+            assert_eq!(method_names(plan), expected, "{config:?} {password:?}");
+        }
+    }
+
+    /// `--password` moves the password before the prompts, not before the keys.
+    #[tokio::test]
+    async fn a_collected_password_follows_keys_and_precedes_prompts() {
+        use russh::keys::ssh_key::{Algorithm, LineEnding};
+
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("id");
+        let key = russh::keys::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &key_path,
+            key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let policy = SshAuthenticationPolicy {
+            identities_only: true,
+            ..SshAuthenticationPolicy::default()
+        };
+        let password = Password::new("secret".to_string()).unwrap();
+        let plan = AuthContext::new("user".into(), "host".into())
+            .unwrap()
+            .with_key_path(Some(key_path))
+            .unwrap()
+            .with_password(true)
+            .with_pre_collected_password(Some(Arc::new(password)))
+            .with_prompt_available(true)
+            .with_policy(policy)
+            .determine_method()
+            .await
+            .unwrap();
+        assert_eq!(
+            method_names(plan),
+            ["key:id", "password", "keyboard-interactive:3:host"]
+        );
+    }
+
+    #[tokio::test]
+    async fn keyboard_interactive_is_planned_only_when_it_can_prompt() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (config, prompt_available) in [
+            ("    KbdInteractiveAuthentication no", true),
+            ("    ChallengeResponseAuthentication no", true),
+            ("    PreferredAuthentications password", true),
+            ("", false),
+        ] {
+            // The collected password keeps the plan from being empty.
+            let plan = prompt_plan(config, prompt_available, Some("secret"))
+                .await
+                .unwrap();
+            assert_eq!(method_names(plan), ["password"], "{config:?}");
+        }
+        for config in [
+            "    BatchMode yes",
+            "    PasswordAuthentication no\n    BatchMode yes",
+        ] {
+            assert!(prompt_plan(config, true, None).await.is_err(), "{config:?}");
+        }
+
+        let policy = SshAuthenticationPolicy {
+            number_of_password_prompts: 0,
+            ..SshAuthenticationPolicy::default()
+        };
+        let context = AuthContext::new("user".into(), "host".into())
+            .unwrap()
+            .with_prompt_available(true)
+            .with_policy(policy);
+        assert!(context.keyboard_interactive_method().is_none());
     }
 }

@@ -38,6 +38,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
 
 use crate::diagnosticln as eprintln;
+use crate::utils::tty::read_password;
 
 /// A secure wrapper for SSH authentication passwords.
 ///
@@ -105,7 +106,9 @@ impl fmt::Debug for Password {
 
 /// Prompt the user for an SSH password securely.
 ///
-/// Uses `rpassword` to read the password without echoing it to the terminal.
+/// Asks on the controlling terminal without echo and, like OpenSSH, waits as
+/// long as the user takes. A signal that ends or stops the process does so once
+/// the terminal is restored. Without a terminal this is an error.
 /// The prompt is intentionally non-host-specific because the same password is
 /// reused for every node in the cluster.
 ///
@@ -118,14 +121,15 @@ impl fmt::Debug for Password {
 /// Prompting after `MultiProgress` is rendered will interleave the prompt
 /// with progress bar output and corrupt the terminal state.
 pub fn prompt_password() -> Result<Password> {
-    let password = rpassword::prompt_password("Enter SSH password (used for all hosts): ")
+    let mut password = read_password("Enter SSH password (used for all hosts): ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
     if password.is_empty() {
         anyhow::bail!("Empty password not allowed. Please enter a valid SSH password.");
     }
 
-    Password::new(password)
+    // Moved, not copied; the allocation is exact and stays that way.
+    Password::new(std::mem::take(&mut *password))
 }
 
 /// Get SSH password from environment variable (if set).

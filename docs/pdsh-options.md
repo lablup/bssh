@@ -502,7 +502,7 @@ bssh --use-agent --sudo-password -H servers "sudo apt update"
 ```bash
 # Password authentication
 bssh --password -H hosts "command"
-# Prompts: "Enter SSH password:"
+# Prompts: "Enter SSH password (used for all hosts):"
 ```
 
 ### `--sudo-password` [bssh Native Extension]

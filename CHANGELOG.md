@@ -9,16 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### New Features
 
+- Keyboard-interactive authentication, which servers use for one-time codes and PAM, works in direct, jump-host, interactive, and file-transfer connections. bssh shows the server's prompts on the terminal, prefixed with `(user@host)`, in at most `NumberOfPasswordPrompts` attempts. `KbdInteractiveAuthentication` and `ChallengeResponseAuthentication` now take effect, and `PreferredAuthentications` sets its place. It is skipped in `BatchMode`, without a terminal, and when the server does not offer it. A password given with `--password` is tried before these prompts and is never sent as an answer to one (#385).
+- Servers that require several methods, such as a public key followed by a code or a password, are supported. After a method succeeds partially, bssh continues with the methods the server still requires (#385).
 - `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts, so for a shared key the first host that tries to add it decides the lifetime and confirmation; problems with adding it never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error. It has no effect for a host whose `IdentityAgent` is `none` or a socket other than `SSH_AUTH_SOCK` (#384).
 - With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run. The file is used only when the agent is unreachable, does not list the key, or closes the connection before it answers (#384).
 
 ### Improvements
 
-- "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks, `KbdInteractiveAuthentication no`, and `ChallengeResponseAuthentication no` no longer warn (#384).
+- "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).
 
 ### Bug Fixes
 
+- The `--password` and `--sudo-password` questions no longer leave the shell without echo when bssh is terminated or hung up at them. As in OpenSSH they have no time limit, restore the terminal on signals, ask again after Ctrl+Z and `fg`, and fail instead of waiting when a background process cannot get the terminal. The sudo question is now written to the terminal, with the answer typed on the same line, and an answer longer than 1024 bytes is refused (#385).
+- The password question that interactive mode shows after a rejected key takes its turn with other prompts and, like them, has 30 seconds to be answered (#385).
+- A library user's scripted keyboard-interactive login that lacks a response now ends the login instead of hanging the next method (#385).
+- The TUI leaves the screen while a connection asks for a password, passphrase, PIN, or code. It read keys from the same terminal, so part of an answer could be taken as TUI commands (#385).
+- A password, passphrase, or security key PIN prompt that times out or is cancelled no longer leaves a reader behind that takes the next answer (#385).
+- A login prompt restores the terminal mode when the process is terminated, hung up, suspended with Ctrl+Z, or exits because of another host, so the shell is not left without echo. This also works while the output is stopped with Ctrl+S (#385).
+- Progress bars no longer draw over login prompts or the `AddKeysToAgent ask` question, for example during `upload` and `download` (#385).
+- Once the server has listed the methods it takes, bssh skips all others. It no longer sends a `--password` password, asks for a password, or asks for a key's passphrase in vain (#385).
+- A password is not asked for after the server has closed the connection while other hosts were prompting (#385).
+- When a typed password or code is too long, the rest of the line is discarded instead of being passed on to the shell (#385).
+- The default time limit for interactive sessions through jump hosts does not run while a login prompt waits for its answer (#385).
+- Interactive mode does not ask for a password once more when the server closes the connection after the user already answered a password or keyboard-interactive prompt (#385).
 - `ControlMaster ask` works on macOS. It denied every request because `poll` does not support `/dev/tty` there (#384).
 - `-o option #N` in option warnings counts the options as typed also with several hosts or `-F none` when flags such as `-p` or `-l` are given; `bssh -G` still counts those flags too (#384).
 - When the agent refuses to sign with a key, for example because a `confirm` question was declined, or does not answer in time, bssh no longer signs with the file of the same key. Authentication continues with the next identity or method, as in OpenSSH (#384).

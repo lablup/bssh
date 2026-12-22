@@ -217,6 +217,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `HostbasedAcceptedAlgorithms` - Host-based auth algorithms (max 50)
 - `PubkeyAuthentication` - Enable public key auth
 - `PasswordAuthentication` - Enable password auth
+- `KbdInteractiveAuthentication` / `ChallengeResponseAuthentication` - Enable keyboard-interactive auth
 - `PreferredAuthentications` - Authentication method priority
 
 **Security Options:**

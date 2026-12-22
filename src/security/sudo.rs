@@ -163,8 +163,9 @@ pub fn contains_sudo_failure(output: &str) -> bool {
 
 /// Prompt the user for a sudo password securely.
 ///
-/// This function uses `rpassword` to securely read the password without
-/// echoing it to the terminal.
+/// Asks on the controlling terminal without echo and, like OpenSSH, waits as
+/// long as the user takes. A signal that ends or stops the process does so once
+/// the terminal is restored. Without a terminal this is an error.
 ///
 /// # Returns
 /// A `SudoPassword` containing the entered password, or an error if
@@ -175,15 +176,15 @@ pub fn contains_sudo_failure(output: &str) -> bool {
 /// - The password is stored in a zeroizing container
 /// - Empty passwords are rejected with a clear error message
 pub fn prompt_sudo_password() -> Result<SudoPassword> {
-    eprintln!("Enter sudo password: ");
-    let password = rpassword::read_password()
+    let mut password = crate::utils::tty::read_password("Enter sudo password: ")
         .map_err(|e| anyhow::anyhow!("Failed to read sudo password: {}", e))?;
 
     if password.is_empty() {
         anyhow::bail!("Empty password not allowed. Please enter a valid sudo password.");
     }
 
-    SudoPassword::new(password)
+    // Moved, not copied; the allocation is exact and stays that way.
+    SudoPassword::new(std::mem::take(&mut *password))
 }
 
 /// Get sudo password from environment variable (if set).

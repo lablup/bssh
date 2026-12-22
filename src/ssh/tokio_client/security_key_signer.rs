@@ -273,18 +273,10 @@ impl SecurityKeySigner {
         let prompt = format!(
             "Enter PIN for {} key {}: ",
             self.identity.algorithm.ssh_name(),
-            self.identity.path.display()
+            crate::ssh::ssh_config::diagnostic::escape_path(&self.identity.path)
         );
-        super::authentication::serialized_bounded_auth_prompt("security key PIN", || async {
-            let prompt_task = tokio::task::spawn_blocking(move || {
-                rpassword::prompt_password(prompt).map(Zeroizing::new)
-            });
-            prompt_task
-                .await
-                .map_err(super::Error::JoinError)?
-                .map_err(super::Error::IoError)
-        })
-        .await
+        let turn = Arc::new(super::login_prompt::lock_auth_prompt().await);
+        super::login_prompt::ask_secret(&turn, "security key PIN", prompt).await
     }
 }
 

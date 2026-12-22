@@ -36,9 +36,10 @@ use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
 use super::authentication::{
-    AUTH_PROMPT_TIMEOUT, AgentHistory, bind_agent_session, bounded_agent_setup_operation,
-    connect_agent, connect_bound_agent, lock_auth_prompt,
+    AgentHistory, bind_agent_session, bounded_agent_setup_operation, connect_agent,
+    connect_bound_agent,
 };
+use super::login_prompt::{AUTH_PROMPT_TIMEOUT, lock_auth_prompt};
 use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
 
@@ -157,6 +158,7 @@ impl AddToAgent {
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))?;
         crate::utils::tty::blocking_with_guard(prompt_guard, move || {
+            let _progress = crate::utils::progress::hide_progress();
             crate::utils::tty::confirm_on_tty(&prompt, AUTH_PROMPT_TIMEOUT)
         })
         .await?

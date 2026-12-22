@@ -48,7 +48,7 @@ _See [CHANGELOG.md](./CHANGELOG.md) for the complete version history._
 - **Interactive Terminal UI (TUI)**: Real-time monitoring with 4 view modes (Summary/Detail/Split/Diff) for multi-node operations
 - **Cluster Management**: Define and manage node clusters via configuration files
 - **Progress Tracking**: Real-time progress indicators with smart detection (percentages, fractions, apt/dpkg)
-- **Flexible Authentication**: Support for SSH keys, SSH agent, password authentication, and encrypted key passphrases
+- **Flexible Authentication**: Support for SSH keys, SSH agent, password and keyboard-interactive (one-time code, PAM) authentication, and encrypted key passphrases
 - **Host Key Verification**: Secure host key checking with known_hosts support
 - **Cross-Platform**: Works on Linux and macOS (see [Platform Support](#platform-support) for Windows status)
 - **Output Management**: Multiple output modes (TUI, stream, file, normal) with auto-detection
@@ -624,8 +624,14 @@ bssh supports multiple authentication methods:
 ### Password Authentication
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
-- Password is prompted securely without echo
+- Password is prompted securely without echo on the terminal, which is required. As in OpenSSH, the question has no time limit
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
+
+### Keyboard-Interactive Authentication
+- Used for servers that ask their own questions, such as a one-time code or a PAM prompt, also after a public key when the server requires several methods
+- Each question is shown on the terminal after `(user@host)` and has to be answered within 30 seconds. Parallel hosts ask one at a time
+- A password given with `--password` is never sent as an answer to these questions
+- Turn it off with `KbdInteractiveAuthentication no`. It is also skipped in `BatchMode` and without a terminal
 
 ### Examples
 ```bash
@@ -649,7 +655,7 @@ bssh -i ~/.ssh/prod_key -J "jump1,jump2" --cluster production "df -h"
 ### Sudo Password Support
 
 bssh supports automatic sudo password injection for commands that require elevated privileges. When enabled, bssh will:
-1. Securely prompt for the sudo password before command execution
+1. Securely prompt for the sudo password on the terminal before command execution, without a time limit
 2. Detect sudo password prompts in command output
 3. Automatically inject the password when prompted
 4. Clear the password from memory after use
@@ -964,7 +970,8 @@ These options provide fine-grained control over authentication behavior:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **NumberOfPasswordPrompts** | Password retry attempts (1-10, default: 3) | `NumberOfPasswordPrompts 1` |
+| **NumberOfPasswordPrompts** | Attempts for password and for keyboard-interactive authentication, counted separately (1-10, default: 3) | `NumberOfPasswordPrompts 1` |
+| **KbdInteractiveAuthentication** | Answer the server's own prompts, such as one-time codes, on the terminal (yes/no, default: yes; `ChallengeResponseAuthentication` is an alias) | `KbdInteractiveAuthentication no` |
 | **EnableSSHKeysign** | Enable ssh-keysign for host-based auth (yes/no, default: no) | `EnableSSHKeysign yes` |
 
 ### Network & Connection Options

@@ -12,17 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Yes/no confirmation on the controlling terminal.
+//! Questions on the controlling terminal.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use nix::sys::signal::{Signal, raise};
+use nix::sys::termios;
+use zeroize::Zeroizing;
+
+use mode::{AnswerMode, SignalWatch};
+
+mod mode;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_ANSWER_BYTES: usize = 1024;
+/// Shorter in tests, because macOS does not accept longer lines from a terminal.
+const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
 
 /// Run `operation` on a blocking thread and hold `guard` until it returns.
 ///
@@ -50,20 +60,16 @@ where
 /// timeout return `false`. Without a controlling terminal this is an error.
 /// The call blocks its thread.
 pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
-    // poll(2) reports POLLNVAL for /dev/tty on macOS, so the wait uses
-    // nonblocking reads. O_NONBLOCK stays private to this open.
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open("/dev/tty")
-        .context("confirmation requires /dev/tty")?;
+    let mut tty = open_tty().context("confirmation requires /dev/tty")?;
     // Input typed before the question was shown must not answer it.
-    let _ = nix::sys::termios::tcflush(&tty, nix::sys::termios::FlushArg::TCIFLUSH);
+    let _ = termios::tcflush(&tty, termios::FlushArg::TCIFLUSH);
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
 
-    match read_line_until(&mut tty, Instant::now() + timeout)? {
+    let deadline = Instant::now() + timeout;
+    match read_line_until(&mut tty, &|| Instant::now() >= deadline)
+        .context("could not read /dev/tty")?
+    {
         Some(answer) => Ok(is_affirmative(&answer)),
         None => {
             let _ = tty.write_all(b"\n");
@@ -72,12 +78,185 @@ pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
     }
 }
 
-/// Read one line, or `None` when the deadline passes first.
-fn read_line_until(tty: &mut File, deadline: Instant) -> Result<Option<Vec<u8>>> {
-    let mut answer = Vec::new();
-    let mut buffer = [0u8; 256];
+/// Print `prompt` on `/dev/tty` and read the line typed in reply, without its
+/// line ending. The reply is only visible while it is typed if `echo` is set.
+///
+/// Fails with [`io::ErrorKind::TimedOut`] after `timeout`, if there is one, and
+/// within [`POLL_INTERVAL`] after `cancelled` is set. End of file is an empty reply,
+/// as for OpenSSH. The call blocks its thread.
+///
+/// A signal that would end the process does so once the terminal is restored.
+/// If the process handles the signal instead, the prompt fails with
+/// [`io::ErrorKind::Interrupted`]. After a suspension the question is repeated.
+pub(crate) fn read_answer(
+    prompt: &str,
+    echo: bool,
+    timeout: Option<Duration>,
+    cancelled: &AtomicBool,
+) -> io::Result<Zeroizing<String>> {
+    read_answer_from(open_tty()?, prompt, echo, timeout, cancelled)
+}
+
+/// Ask for a password before any connection exists, as `read_passphrase` of
+/// OpenSSH does: without echo and for as long as the user takes, with the
+/// question at the start of its line. See [`read_answer`] for signals.
+pub(crate) fn read_password(prompt: &str) -> io::Result<Zeroizing<String>> {
+    // The carriage return covers what may have been typed with echo still on.
+    let prompt = format!("\r{prompt}");
+    read_answer(&prompt, false, None, &AtomicBool::new(false))
+}
+
+/// The terminal mode and the signal actions belong to the whole process.
+fn prompt_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_answer_from(
+    mut tty: File,
+    prompt: &str,
+    echo: bool,
+    timeout: Option<Duration>,
+    cancelled: &AtomicBool,
+) -> io::Result<Zeroizing<String>> {
+    let _turn = prompt_turn();
     loop {
-        match tty.read(&mut buffer) {
+        wait_for_foreground(&tty, timeout, cancelled)?;
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let watch = SignalWatch::install();
+        let answer = ask_once(&mut tty, prompt, echo, &|| {
+            watch.has_caught() || cancelled.load(Ordering::Relaxed) || is_past(deadline)
+        });
+        let caught = watch.release();
+        if caught.is_empty() {
+            return answer;
+        }
+        for caught in &caught {
+            if caught.raise {
+                raise(caught.signal)?;
+            }
+        }
+        if caught.iter().any(|caught| caught.signal != Signal::SIGTSTP) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the prompt was interrupted",
+            ));
+        }
+    }
+}
+
+/// Stop the process while it runs in the background, as reading the terminal
+/// would. Its mode then belongs to the shell and must not be saved or changed.
+fn wait_for_foreground(
+    tty: &File,
+    timeout: Option<Duration>,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    // Without a foreground group this is not the controlling terminal.
+    let in_background =
+        || nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group != nix::unistd::getpgrp());
+    while in_background() {
+        if cancelled.load(Ordering::Relaxed) || is_past(deadline) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Has no effect if the process ignores it or no shell is left to resume
+        // the process.
+        raise(Signal::SIGTTOU)?;
+        // Without a deadline that would be waited for without end. Reading
+        // fails in those cases, which ends the wait as it does in OpenSSH.
+        if deadline.is_none()
+            && in_background()
+            && let Err(error) = (&*tty).read(&mut [0])
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        {
+            return Err(error);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(())
+}
+
+fn is_past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn ask_once(
+    tty: &mut File,
+    prompt: &str,
+    echo: bool,
+    is_over: &impl Fn() -> bool,
+) -> io::Result<Zeroizing<String>> {
+    let mut mode = AnswerMode::enter(tty, echo)?;
+    write_until(tty, prompt.as_bytes(), is_over)?;
+    let Some(line) = read_line_until(tty, is_over)? else {
+        let _ = tty.write_all(b"\n");
+        return Err(io::ErrorKind::TimedOut.into());
+    };
+    let end = line
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .unwrap_or(line.len());
+    if end > MAX_ANSWER_BYTES {
+        // The unread rest is part of a secret. As the prompt does not count as
+        // answered, it is discarded and cannot reach the shell.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the typed answer is too long",
+        ));
+    }
+    mode.answered = true;
+    let answer = std::str::from_utf8(&line[..end]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the typed answer is not valid UTF-8",
+        )
+    })?;
+    Ok(Zeroizing::new(answer.to_owned()))
+}
+
+/// poll(2) reports POLLNVAL for /dev/tty on macOS, so waits use nonblocking
+/// reads. O_NONBLOCK stays private to this open.
+fn open_tty() -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open("/dev/tty")
+}
+
+/// Write all of `text` to a nonblocking terminal, which may be full.
+fn write_until(tty: &mut File, mut text: &[u8], is_over: &impl Fn() -> bool) -> io::Result<()> {
+    while !text.is_empty() {
+        match tty.write(text) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => text = &text[count..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if is_over() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Read one line, or `None` when `is_over` holds first.
+fn read_line_until(
+    tty: &mut File,
+    is_over: &impl Fn() -> bool,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut buffer = Zeroizing::new([0u8; 256]);
+    // Allocated in full, because growing would leave unwiped copies behind.
+    let mut answer = Zeroizing::new(Vec::with_capacity(MAX_ANSWER_BYTES + buffer.len()));
+    loop {
+        match tty.read(&mut buffer[..]) {
             Ok(0) => return Ok(Some(answer)),
             Ok(count) => {
                 answer.extend_from_slice(&buffer[..count]);
@@ -90,13 +269,13 @@ fn read_line_until(tty: &mut File, deadline: Instant) -> Result<Option<Vec<u8>>>
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if is_over() {
                     return Ok(None);
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("could not read /dev/tty"),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -109,6 +288,8 @@ fn is_affirmative(answer: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::termios::{LocalFlags, SetArg};
+    use std::sync::Arc;
 
     #[test]
     fn only_y_and_yes_are_affirmative() {
@@ -150,23 +331,200 @@ mod tests {
         .unwrap();
         let mut terminal = File::from(pty.master);
         let mut tty = File::from(pty.slave);
-
         let deadline = Instant::now() + Duration::from_millis(100);
-        assert_eq!(read_line_until(&mut tty, deadline).unwrap(), None);
+        assert!(
+            read_line_until(&mut tty, &|| Instant::now() >= deadline)
+                .unwrap()
+                .is_none()
+        );
 
         terminal.write_all(b"yes\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert_eq!(
-            read_line_until(&mut tty, deadline).unwrap().as_deref(),
-            Some(&b"yes\n"[..])
-        );
+        let answer = read_line_until(&mut tty, &|| Instant::now() >= deadline).unwrap();
+        assert_eq!(answer.unwrap().as_slice(), b"yes\n");
 
         let mut raw = nix::sys::termios::tcgetattr(&tty).unwrap();
         nix::sys::termios::cfmakeraw(&mut raw);
         nix::sys::termios::tcsetattr(&tty, nix::sys::termios::SetArg::TCSANOW, &raw).unwrap();
         terminal.write_all(b"y\r").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let answer = read_line_until(&mut tty, deadline).unwrap();
+        let answer = read_line_until(&mut tty, &|| Instant::now() >= deadline).unwrap();
         assert!(answer.is_some_and(|answer| is_affirmative(&answer)));
+    }
+
+    /// A terminal whose user types `input` once the prompt is visible. Returns
+    /// the result, what the terminal showed, and whether its mode was restored.
+    /// A refused or accepted answer must leave nothing to read.
+    fn answer(
+        input: &'static [u8],
+        echo: bool,
+        timeout: Option<Duration>,
+        cancelled: &AtomicBool,
+    ) -> (io::Result<Zeroizing<String>>, String, bool) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        nix::fcntl::fcntl(
+            &pty.slave,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        let slave = File::from(pty.slave);
+        // Prompts also have to work while the terminal is in raw mode.
+        let mut raw = termios::tcgetattr(&slave).unwrap();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(&slave, SetArg::TCSANOW, &raw).unwrap();
+        let before = termios::tcgetattr(&slave).unwrap();
+
+        let mut terminal = File::from(pty.master);
+        let user = std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            let mut byte = [0; 1];
+            while !shown.ends_with(b"Code: ") {
+                terminal.read_exact(&mut byte).unwrap();
+                shown.push(byte[0]);
+            }
+            terminal.write_all(input).unwrap();
+            // The end of the answer is echoed as a line break in every case.
+            while !shown.ends_with(b"\n") {
+                terminal.read_exact(&mut byte).unwrap();
+                shown.push(byte[0]);
+            }
+            (terminal, String::from_utf8(shown).unwrap())
+        });
+        let result = read_answer_from(
+            slave.try_clone().unwrap(),
+            "Code: ",
+            echo,
+            timeout,
+            cancelled,
+        );
+        let (_terminal, shown) = user.join().unwrap();
+        // After a timeout the user may still have been typing.
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
+            let unread = (&slave).read(&mut [0; 16]);
+            assert_eq!(unread.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        let after = termios::tcgetattr(&slave).unwrap();
+        // The kernel sets PENDIN itself when it returns to line input.
+        let restored = (after.local_flags - LocalFlags::PENDIN)
+            == (before.local_flags - LocalFlags::PENDIN)
+            && after.input_flags == before.input_flags;
+        (result, shown, restored)
+    }
+
+    #[test]
+    fn answers_are_echoed_only_on_request_and_the_mode_is_restored() {
+        let waiting = AtomicBool::new(false);
+        for (echo, input, expected) in [
+            (false, &b"s3cret\r"[..], "s3cret"),
+            (true, b"123 456\n", "123 456"),
+            (false, b"\n", ""),
+        ] {
+            let timeout = Some(Duration::from_secs(10));
+            let (result, shown, restored) = answer(input, echo, timeout, &waiting);
+            assert_eq!(result.unwrap().as_str(), expected, "{input:?}");
+            let visible = !expected.is_empty() && shown.contains(expected);
+            assert_eq!(visible, echo, "{shown:?}");
+            assert!(restored, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unanswered_and_cancelled_prompts_end_and_restore_the_mode() {
+        for (timeout, cancel) in [(100, false), (60_000, true)] {
+            let started = Instant::now();
+            let cancelled = AtomicBool::new(cancel);
+            let timeout = Some(Duration::from_millis(timeout));
+            let (result, shown, restored) = answer(b"half", false, timeout, &cancelled);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(!shown.contains("half"), "{shown:?}");
+            assert!(restored);
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn a_prompt_without_a_limit_waits_until_it_is_answered_or_cancelled() {
+        let waiting = AtomicBool::new(false);
+        let (result, _, restored) = answer(b"s3cret\n", false, None, &waiting);
+        assert_eq!(result.unwrap().as_str(), "s3cret");
+        assert!(restored);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let (result, _, restored) = answer(b"half", false, None, &cancelled);
+        canceller.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(restored);
+    }
+
+    /// [`answer`] checks that the rest of the line does not reach the shell.
+    #[test]
+    fn an_answer_that_is_too_long_is_refused() {
+        static LINE: [u8; 2 * MAX_ANSWER_BYTES + 1] = {
+            let mut line = [b'x'; 2 * MAX_ANSWER_BYTES + 1];
+            line[2 * MAX_ANSWER_BYTES] = b'\n';
+            line
+        };
+        let waiting = AtomicBool::new(false);
+        let timeout = Some(Duration::from_secs(10));
+        let (result, _, restored) = answer(&LINE, false, timeout, &waiting);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(restored);
+    }
+
+    /// Ctrl+S stops the output. Waiting for it would also hold back the signals
+    /// that should end the process.
+    #[test]
+    fn a_prompt_ends_while_the_output_is_stopped() {
+        // With a limit it ends by itself; without one, when it is cancelled.
+        for limit in [Some(Duration::from_millis(100)), None] {
+            ends_while_the_output_is_stopped(limit);
+        }
+    }
+
+    fn ends_while_the_output_is_stopped(limit: Option<Duration>) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        nix::fcntl::fcntl(
+            &pty.slave,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        let slave = File::from(pty.slave);
+        termios::tcflow(&slave, termios::FlowArg::TCOOFF).unwrap();
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let result = read_answer_from(slave, "Code: ", false, limit, &cancel);
+            let _ = ended.send(result.map(|_| ()));
+        });
+        if limit.is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        let result = has_ended.recv_timeout(Duration::from_secs(10));
+        // Lets a prompt that did hang go on, for the sake of the other tests.
+        drop(pty.master);
+        assert_eq!(
+            result.expect("the prompt hung").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_refused_without_repeating_it() {
+        let waiting = AtomicBool::new(false);
+        let timeout = Some(Duration::from_secs(10));
+        let (result, _, restored) = answer(b"pw\xff\n", false, timeout, &waiting);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("pw"));
+        assert!(restored);
     }
 }

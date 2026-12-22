@@ -1,0 +1,291 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Asking the user for a password or a keyboard-interactive answer.
+
+use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{Mutex, MutexGuard};
+use zeroize::Zeroizing;
+
+/// How long one prompt waits for its answer.
+pub(super) const AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Held by whoever uses the terminal: a prompt, or the TUI while none is due.
+static TERMINAL_TURN: Mutex<()> = Mutex::const_new(());
+/// Prompts that are shown or waiting for their turn.
+static PROMPTS_DUE: AtomicUsize = AtomicUsize::new(0);
+
+struct PromptDue;
+
+impl PromptDue {
+    fn new() -> Self {
+        PROMPTS_DUE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PromptDue {
+    fn drop(&mut self) {
+        PROMPTS_DUE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The process-wide turn to ask the user something.
+pub(super) struct PromptTurn {
+    _due: PromptDue,
+    _turn: MutexGuard<'static, ()>,
+}
+
+/// Wait for the turn to ask the user something. The TUI makes way for it.
+pub(super) async fn lock_auth_prompt() -> PromptTurn {
+    let due = PromptDue::new();
+    PromptTurn {
+        _turn: TERMINAL_TURN.lock().await,
+        _due: due,
+    }
+}
+
+/// Whether a prompt needs the terminal. The TUI then has to give it up,
+/// because both would read the same keys.
+pub(crate) fn prompt_is_due() -> bool {
+    PROMPTS_DUE.load(Ordering::SeqCst) > 0
+}
+
+/// Take the terminal for the TUI unless a prompt has it.
+pub(crate) fn try_lock_terminal() -> Option<MutexGuard<'static, ()>> {
+    TERMINAL_TURN.try_lock().ok()
+}
+
+/// [`tokio::time::timeout`] that does not count the time during which the user
+/// is asked something, because each prompt has its own limit.
+pub(crate) async fn timeout_except_prompts<T>(
+    limit: Duration,
+    operation: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    const STEP: Duration = Duration::from_millis(250);
+    let mut operation = std::pin::pin!(operation);
+    let mut left = limit;
+    loop {
+        let step = left.min(STEP);
+        match tokio::time::timeout(step, &mut operation).await {
+            Err(_) if prompt_is_due() => {}
+            Err(_) if step < left => left -= step,
+            result => return result,
+        }
+    }
+}
+
+/// The terminal, as far as authentication uses it.
+///
+/// `show` and `ask` block their thread and receive text that is safe to display.
+pub(super) trait LoginPrompter: Send + Sync {
+    /// Whether somebody can be asked at all.
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    /// Show `text`, which ends in a newline.
+    fn show(&self, text: &str);
+
+    /// Show `prompt` and read one line. Fails with [`io::ErrorKind::TimedOut`]
+    /// after `timeout`, and soon after `cancelled` is set.
+    fn ask(
+        &self,
+        prompt: &str,
+        echo: bool,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Zeroizing<String>>;
+}
+
+/// The controlling terminal of this process.
+pub(super) struct TerminalPrompter;
+
+impl LoginPrompter for TerminalPrompter {
+    fn is_available(&self) -> bool {
+        // Redirected input means that nobody is expected to answer.
+        io::stdin().is_terminal()
+    }
+
+    fn show(&self, text: &str) {
+        let _ = io::stderr().write_all(text.as_bytes());
+    }
+
+    fn ask(
+        &self,
+        prompt: &str,
+        echo: bool,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Zeroizing<String>> {
+        crate::utils::tty::read_answer(prompt, echo, Some(timeout), cancelled)
+    }
+}
+
+/// Refuse to start with `kind` when nobody can be asked.
+pub(super) fn ensure_available(
+    prompter: &Arc<dyn LoginPrompter>,
+    kind: &'static str,
+) -> Result<(), super::Error> {
+    if prompter.is_available() {
+        return Ok(());
+    }
+    Err(super::Error::AuthenticationPolicy(format!(
+        "{kind} prompting is unavailable without a terminal"
+    )))
+}
+
+pub(super) struct Question {
+    pub(super) prompt: String,
+    pub(super) echo: bool,
+}
+
+/// Stops the reading thread when the caller no longer waits for it.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Show `notice` and ask `questions` without giving up the `turn` in between.
+///
+/// Prompts of parallel connections wait for each other. The turn belongs to the
+/// reading thread, so a cancelled connection cannot leave a reader behind that
+/// takes the answer meant for the next prompt. Each question has
+/// [`AUTH_PROMPT_TIMEOUT`] to be answered; waiting for the turn is not limited.
+pub(super) async fn ask_user(
+    turn: PromptTurn,
+    prompter: &Arc<dyn LoginPrompter>,
+    kind: &'static str,
+    notice: String,
+    questions: Vec<Question>,
+) -> Result<Vec<Zeroizing<String>>, super::Error> {
+    let prompter = Arc::clone(prompter);
+    run_prompt(turn, kind, move |cancelled| {
+        if !notice.is_empty() {
+            prompter.show(&notice);
+        }
+        questions
+            .iter()
+            .map(|question| {
+                prompter.ask(
+                    &question.prompt,
+                    question.echo,
+                    AUTH_PROMPT_TIMEOUT,
+                    cancelled,
+                )
+            })
+            .collect::<io::Result<Vec<_>>>()
+    })
+    .await
+}
+
+/// Ask for a password on the terminal, outside of an authentication plan.
+pub(crate) async fn ask_password(prompt: String) -> Result<Zeroizing<String>, super::Error> {
+    let turn = Arc::new(lock_auth_prompt().await);
+    ask_secret(&turn, "password", prompt).await
+}
+
+/// Ask for a secret on the terminal, without echo.
+///
+/// The reading thread shares `turn`. A caller that is cancelled drops its own
+/// reference while the thread may still have to restore the terminal.
+pub(super) async fn ask_secret(
+    turn: &Arc<PromptTurn>,
+    kind: &'static str,
+    prompt: String,
+) -> Result<Zeroizing<String>, super::Error> {
+    ask_secret_with(turn, kind, move |cancelled| {
+        let limit = Some(AUTH_PROMPT_TIMEOUT);
+        crate::utils::tty::read_answer(&prompt, false, limit, cancelled)
+    })
+    .await
+}
+
+async fn ask_secret_with(
+    turn: &Arc<PromptTurn>,
+    kind: &'static str,
+    ask: impl FnOnce(&AtomicBool) -> io::Result<Zeroizing<String>> + Send + 'static,
+) -> Result<Zeroizing<String>, super::Error> {
+    run_prompt(Arc::clone(turn), kind, ask).await
+}
+
+/// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
+/// returned future is dropped.
+async fn run_prompt<G, T>(
+    guard: G,
+    kind: &'static str,
+    ask: impl FnOnce(&AtomicBool) -> io::Result<T> + Send + 'static,
+) -> Result<T, super::Error>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+    crate::utils::tty::blocking_with_guard(guard, move || {
+        let _progress = crate::utils::progress::hide_progress();
+        ask(&cancelled)
+    })
+    .await
+    .map_err(super::Error::JoinError)?
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            super::Error::AuthenticationPromptTimeout {
+                prompt: kind,
+                seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
+            }
+        } else {
+            super::Error::IoError(error)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TUI would otherwise take the terminal while the prompt has yet to
+    /// restore its mode, and later leave the shell without echo.
+    #[tokio::test]
+    async fn a_cancelled_secret_prompt_shares_the_turn_until_it_ends() {
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let prompt = tokio::spawn(async move {
+            let turn = Arc::new(lock_auth_prompt().await);
+            let shared = Arc::downgrade(&turn);
+            ask_secret_with(&turn, "secret", move |cancelled| {
+                started.send(shared).unwrap();
+                let _ = may_finish.recv();
+                assert!(cancelled.load(Ordering::Relaxed));
+                Ok(Zeroizing::default())
+            })
+            .await
+        });
+        let turn = has_started.await.unwrap();
+        prompt.abort();
+        assert!(prompt.await.unwrap_err().is_cancelled());
+        assert!(turn.upgrade().is_some());
+
+        finish.send(()).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(20), lock_auth_prompt()).await;
+        assert!(next.is_ok() && turn.upgrade().is_none());
+    }
+}
