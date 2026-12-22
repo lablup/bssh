@@ -880,7 +880,7 @@ If jump host authentication fails due to username mismatch, specify the username
 
 ## SSH Configuration Support
 
-bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit explicit warnings. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
+bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
 
 ### Certificate Authentication Options
 
@@ -993,22 +993,19 @@ These options provide essential authentication management, security enforcement,
 | Option | Description | Example |
 |--------|-------------|---------|
 | **IdentitiesOnly** | Only use identity files specified in config, ignore SSH agent (yes/no) | `IdentitiesOnly yes` |
-| **AddKeysToAgent** | Auto-add keys to SSH agent (yes/no/ask/confirm) | `AddKeysToAgent yes` |
+| **AddKeysToAgent** | Add a key read from a file to the SSH agent once the server accepts it (yes/no/ask/confirm, a lifetime such as `1h`, or `confirm 1h`; default: no) | `AddKeysToAgent yes` |
 | **UseKeychain** | **[macOS only]** Use macOS Keychain for SSH key passphrases (yes/no) | `UseKeychain yes` |
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
-| **IdentityAgent** | Custom SSH agent socket path or "none" | `IdentityAgent ~/.1password/agent.sock` |
+| **IdentityAgent** | Custom SSH agent socket path or "none" (parsed and shown by `-G`, not applied yet) | `IdentityAgent ~/.1password/agent.sock` |
 | **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 50) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
-| **RequiredRSASize** | Minimum RSA key size in bits (1024-16384, warns <2048) | `RequiredRSASize 2048` |
-| **FingerprintHash** | Fingerprint hash algorithm (md5/sha256) | `FingerprintHash sha256` |
+| **RequiredRSASize** | Minimum RSA key size in bits (1024-16384, warns <2048; parsed and shown by `-G`, not enforced yet) | `RequiredRSASize 2048` |
+| **FingerprintHash** | Fingerprint hash algorithm (md5/sha256; parsed and shown by `-G`, not applied yet) | `FingerprintHash sha256` |
 
 **Key Benefits:**
 - **IdentitiesOnly**: Solves multi-account authentication conflicts
-- **AddKeysToAgent**: Eliminates manual ssh-add commands
+- **AddKeysToAgent**: Eliminates manual ssh-add commands. A key the agent already holds is used from the agent, so an encrypted key asks for its passphrase once
 - **UseKeychain**: Seamlessly integrates with macOS Keychain for passphrase management (Apple-specific OpenSSH extension)
-- **IdentityAgent**: Enables modern agent tools (1Password, gpg-agent, etc.)
 - **PubkeyAcceptedAlgorithms**: Enforces security policies
-- **RequiredRSASize**: Prevents weak RSA keys
-- **FingerprintHash**: Flexibility for legacy systems
 
 **Platform Notes:**
 - **UseKeychain** is an Apple-specific patch to OpenSSH and only available on macOS
@@ -1146,7 +1143,8 @@ Host *
     IgnoreUnknown UseKeychain
     UseKeychain yes
 
-# Custom SSH agent integration (1Password, gpg-agent)
+# Custom SSH agent (1Password, gpg-agent); bssh does not apply IdentityAgent yet,
+# so set SSH_AUTH_SOCK for bssh
 Host secure-*
     IdentityAgent ~/.1password/agent.sock
 

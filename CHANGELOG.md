@@ -5,6 +5,24 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### New Features
+
+- `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts; agent problems never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error (#384).
+- With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run (#384).
+
+### Improvements
+
+- "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks, `KbdInteractiveAuthentication no`, and `ChallengeResponseAuthentication no` no longer warn (#384).
+- The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).
+
+### Bug Fixes
+
+- `ControlMaster ask` works on macOS. It denied every request because `poll` does not support `/dev/tty` there (#384).
+- `-o option #N` in unsupported-option warnings counts the options as typed when `-p`, `-l`, or `user@host` is also given (#384).
+- When the agent declines to sign with one of its keys, authentication continues with its other keys (#384).
+
 ## [3.3.1] - 2026-12-21
 
 ### New Features
