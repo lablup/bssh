@@ -53,6 +53,43 @@ impl ControlMasterMode {
     }
 }
 
+/// What a control master does with a client that wants to share its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachPermission {
+    Granted,
+    /// Ask the user each time.
+    Ask {
+        /// The host that the question names, if it is known.
+        host: Option<String>,
+    },
+    /// The user would have to be asked, but `BatchMode` rules that out.
+    Denied,
+}
+
+impl From<bool> for AttachPermission {
+    fn from(requires_confirmation: bool) -> Self {
+        if requires_confirmation {
+            Self::Ask { host: None }
+        } else {
+            Self::Granted
+        }
+    }
+}
+
+impl ControlMasterMode {
+    /// The permission of further clients, given the `BatchMode` of `host`.
+    #[must_use]
+    pub fn attach_permission(self, batch_mode: bool, host: &str) -> AttachPermission {
+        match (self.requires_confirmation(), batch_mode) {
+            (false, _) => AttachPermission::Granted,
+            (true, false) => AttachPermission::Ask {
+                host: Some(host.to_owned()),
+            },
+            (true, true) => AttachPermission::Denied,
+        }
+    }
+}
+
 impl FromStr for ControlMasterMode {
     type Err = ControlConfigError;
 
@@ -276,6 +313,19 @@ mod tests {
             assert_eq!(parsed.tries_existing(), tries);
             assert_eq!(parsed.creates_master(), creates);
             assert_eq!(parsed.requires_confirmation(), asks);
+            let attended = if asks {
+                let host = Some("host".to_owned());
+                AttachPermission::Ask { host }
+            } else {
+                AttachPermission::Granted
+            };
+            assert_eq!(parsed.attach_permission(false, "host"), attended);
+            let unattended = if asks {
+                AttachPermission::Denied
+            } else {
+                AttachPermission::Granted
+            };
+            assert_eq!(parsed.attach_permission(true, "host"), unattended);
         }
         assert!("invalid".parse::<ControlMasterMode>().is_err());
     }

@@ -11,8 +11,19 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
+/// A client that can ask nobody, whoever runs the tests.
 fn bssh() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_bssh"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bssh"));
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "SSH_ASKPASS_REQUIRE"] {
+        command.env_remove(name);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: setsid is async-signal-safe and touches no parent state.
+        unsafe { command.pre_exec(|| Ok(nix::unistd::setsid().map(|_| ())?)) };
+    }
+    command
 }
 
 fn pre_auth_test_key(directory: &std::path::Path) -> std::path::PathBuf {

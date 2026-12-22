@@ -1,0 +1,277 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An in-process SSH server that takes the password `fallback` and the code
+//! `123456`, and logs what happens.
+
+// Each test binary uses its own part of this module.
+#![allow(dead_code)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{self, Auth, Msg, Server as _, Session};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Accepts the right code.
+    Code,
+    /// The same with another prompt.
+    CodeFor(&'static str),
+    /// Accepts the right code, and logs the input of a command until its end.
+    CodeThenInput,
+    /// Accepts any key.
+    AcceptKey,
+    /// Requires a public key first, then the right code.
+    KeyThenCode,
+    /// Closes the connection when it receives a code.
+    HangUpOnCode,
+    /// Closes the connection when it receives a key. Offers no codes.
+    HangUpOnKey,
+}
+
+#[derive(Clone)]
+struct TestServer {
+    mode: Mode,
+    /// Authentication and session events of all connections, in order.
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestServer {
+    fn log(&self, event: impl Into<String>) {
+        self.log.lock().unwrap().push(event.into());
+    }
+
+    fn finish(&self, name: &str, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        self.log(name);
+        session.channel_success(id)?;
+        session.exit_status_request(id, 0)?;
+        session.eof(id)?;
+        session.close(id)?;
+        Ok(())
+    }
+}
+
+impl server::Server for TestServer {
+    type Handler = Self;
+
+    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+impl server::Handler for TestServer {
+    type Error = anyhow::Error;
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
+        self.log(format!("password {password}"));
+        Ok(if password == "fallback" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        _offer: server::PublicKeyOffer<'_>,
+    ) -> anyhow::Result<Auth> {
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: server::VerifiedPublicKey<'_>,
+    ) -> anyhow::Result<Auth> {
+        self.log("key");
+        match self.mode {
+            Mode::KeyThenCode => Ok(Auth::Reject {
+                // Keys stay listed, so the client has to skip used ones.
+                proceed_with_methods: Some(MethodSet::from(
+                    &[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            }),
+            Mode::AcceptKey => Ok(Auth::Accept),
+            Mode::HangUpOnKey => anyhow::bail!("hang up"),
+            _ => Ok(Auth::reject()),
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> anyhow::Result<Auth> {
+        let Some(mut answers) = response else {
+            self.log("start");
+            let prompt = match self.mode {
+                Mode::CodeFor(prompt) => prompt,
+                _ => "Code: ",
+            };
+            return Ok(Auth::Partial {
+                name: "Second factor".into(),
+                instructions: "".into(),
+                prompts: vec![(prompt.into(), false)].into(),
+            });
+        };
+        let code = answers.next().unwrap_or_default();
+        self.log(format!("code {}", String::from_utf8_lossy(&code)));
+        if self.mode == Mode::HangUpOnCode {
+            anyhow::bail!("hang up");
+        }
+        Ok(if &code[..] == b"123456" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        self.log("jump");
+        let mut tcp = tokio::net::TcpStream::connect((host, port as u16)).await?;
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut ssh = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh).await;
+        });
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _term: &str,
+        _columns: u32,
+        _rows: u32,
+        _width: u32,
+        _height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> anyhow::Result<()> {
+        session.channel_success(id)?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        _command: &[u8],
+        session: &mut Session,
+    ) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            session.channel_success(id)?;
+            return Ok(());
+        }
+        self.finish("exec", id, session)
+    }
+
+    async fn data(
+        &mut self,
+        _id: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            self.log(format!("input {}", String::from_utf8_lossy(data)));
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        if self.mode == Mode::CodeThenInput {
+            return self.finish("exec", id, session);
+        }
+        Ok(())
+    }
+
+    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        self.finish("shell", id, session)
+    }
+
+    // Transfers are only followed up to the authenticated subsystem request.
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> anyhow::Result<()> {
+        self.log(name);
+        session.channel_failure(id)?;
+        session.close(id)?;
+        Ok(())
+    }
+}
+
+pub async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::default();
+    let mut server = TestServer {
+        mode,
+        log: Arc::clone(&log),
+    };
+    let methods: &[MethodKind] = match mode {
+        Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
+        _ => &[
+            MethodKind::PublicKey,
+            MethodKind::KeyboardInteractive,
+            MethodKind::Password,
+        ],
+    };
+    let config = Arc::new(server::Config {
+        keys: vec![new_key()],
+        methods: MethodSet::from(methods),
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    tokio::spawn(async move { server.run_on_socket(config, &listener).await });
+    (port, log)
+}
+
+pub fn new_key() -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+}
+
+pub fn events(log: &Mutex<Vec<String>>) -> Vec<String> {
+    log.lock().unwrap().clone()
+}

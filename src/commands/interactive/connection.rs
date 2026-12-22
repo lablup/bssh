@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use crossterm::terminal;
 use russh::Channel;
 use russh::client::Msg;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use tokio::time::Duration;
 use zeroize::Zeroizing;
 
@@ -27,10 +27,10 @@ use crate::node::Node;
 use crate::ssh::{
     SessionPolicy, SessionPurpose, SessionRequest,
     known_hosts::get_check_method_for_target,
-    ssh_config::diagnostic::escape_field,
     tokio_client::{
         AgentForwardingLease, AuthMethod, Client, Error as SshError, ServerCheckMethod,
         SshConnectionConfig, SshConnectionConfigResolver,
+        authentication::password_question,
         login_prompt::{ask_password, timeout_except_prompts},
         select_proxy_jump,
     },
@@ -165,7 +165,7 @@ impl InteractiveCommand {
                 if allow_password_fallback
                     && !ssh_config.auth_policy.batch_mode
                     && ssh_config.auth_policy.method_enabled("password")
-                    && io::stdin().is_terminal()
+                    && crate::utils::ask::availability().is_ok()
                     && is_auth_error_for_password_fallback(err) =>
             {
                 tracing::debug!(
@@ -173,7 +173,8 @@ impl InteractiveCommand {
                 );
 
                 // Prompt for password (matching OpenSSH behavior)
-                let password = Self::prompt_password(username, host).await?;
+                let shown_host = ssh_config.auth_policy.host_key_alias.as_deref();
+                let password = Self::prompt_password(username, shown_host.unwrap_or(host)).await?;
 
                 // Retry with password authentication
                 let password_auth = AuthMethod::with_password(&password);
@@ -287,12 +288,7 @@ impl InteractiveCommand {
 
     /// Prompt for password with secure handling
     async fn prompt_password(username: &str, host: &str) -> Result<Zeroizing<String>> {
-        let prompt = format!(
-            "{}@{}'s password: ",
-            escape_field(username),
-            escape_field(host)
-        );
-        ask_password(prompt)
+        ask_password(password_question(username, host))
             .await
             .context("Failed to read password")
     }
@@ -659,7 +655,7 @@ impl InteractiveCommand {
 /// Without handling this case, password fallback would never be triggered when
 /// key authentication fails on servers that disconnect after auth failure.
 pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
-    match error {
+    match error.login_failure() {
         // Explicit authentication failures
         SshError::KeyAuthFailed
         | SshError::AgentAuthenticationFailed
@@ -1049,6 +1045,11 @@ Host effective-alpha
             is_auth_error_for_password_fallback(&error),
             "KeyAuthFailed should trigger password fallback"
         );
+        // Somebody may be there to ask by now.
+        for (failure, expected) in [(error, true), (SshError::PasswordWrong, false)] {
+            let error = SshError::with_skipped(failure, &["password"], "no terminal");
+            assert_eq!(is_auth_error_for_password_fallback(&error), expected);
+        }
     }
 
     #[test]

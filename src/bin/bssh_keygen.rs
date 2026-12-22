@@ -276,7 +276,7 @@ fn confirm_output(path: &std::path::Path, yes: bool) -> Result<Option<bool>> {
     Ok(response.trim().eq_ignore_ascii_case("y").then_some(true))
 }
 
-/// Ask for the PIN of the authenticator on the terminal.
+/// Ask for the PIN of the authenticator.
 fn prompt_pin() -> Result<Zeroizing<String>> {
     let pin = prompt_secret("Enter PIN for authenticator: ");
     if matches!(&pin, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
@@ -285,7 +285,7 @@ fn prompt_pin() -> Result<Zeroizing<String>> {
         // only matters if the thread does not get that far.
         std::thread::sleep(INTERRUPT_CLEANUP_LIMIT);
     }
-    pin.context("Cannot read the PIN from the terminal")
+    pin.context("Cannot read the PIN from the terminal or the askpass program")
 }
 
 fn run_security_key(cli: &Cli) -> Result<()> {

@@ -39,7 +39,7 @@ use super::agent_keys::{
 use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
 use super::login_prompt::{
-    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_secret, ask_user,
+    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, UserPrompter, ask_secret, ask_user,
     ensure_available, lock_auth_prompt,
 };
 use crate::ssh::ssh_config::AddKeysToAgent;
@@ -91,10 +91,19 @@ pub enum AuthMethod {
         /// the certificate, and the agent's copy is preferred over the file.
         add_keys_to_agent: AddKeysToAgent,
     },
+    /// Asks the user for the password.
     PasswordPrompt {
         attempts: u32,
+        /// Name shown in the question; not used to connect.
+        host: String,
     },
     Methods(Vec<AuthMethod>),
+    /// Never tried. Stands in a plan for the methods left out because nobody can
+    /// be asked, so that a login that fails can say so.
+    Skipped {
+        methods: Vec<&'static str>,
+        reason: &'static str,
+    },
     #[cfg(not(target_os = "windows"))]
     PublicKeyFile {
         key_file_path: PathBuf,
@@ -265,8 +274,12 @@ impl AuthMethod {
         self
     }
 
-    pub fn with_password_prompt(attempts: u32) -> Self {
-        Self::PasswordPrompt { attempts }
+    /// Ask for the password of `user@host` at most `attempts` times.
+    pub fn with_password_prompt(attempts: u32, host: impl Into<String>) -> Self {
+        Self::PasswordPrompt {
+            attempts,
+            host: host.into(),
+        }
     }
 
     pub fn with_methods(methods: Vec<Self>) -> Self {
@@ -351,6 +364,7 @@ impl AuthMethod {
                 "keyboard-interactive"
             }
             Self::Methods(_) => "multiple",
+            Self::Skipped { .. } => "none",
             _ => "publickey",
         }
     }
@@ -878,6 +892,13 @@ async fn load_policy_private_key(
         || async {
             #[cfg(test)]
             record_key_user_interaction();
+            // Not an answer that was refused: the next identity may need none.
+            if let Err(reason) = crate::utils::ask::availability() {
+                return Err(super::Error::KeyPassphraseUnavailable {
+                    path: key_file_path.to_path_buf(),
+                    reason,
+                });
+            }
             let display_path = escape_path(key_file_path).into_owned();
             ask_secret(
                 &prompt_turn,
@@ -1367,9 +1388,20 @@ async fn authenticate_certificate_file<H: Handler>(
     outcome
 }
 
+/// The question of `userauth_passwd` in OpenSSH. `host` is the `HostKeyAlias`, if
+/// there is one.
+pub(crate) fn password_question(username: &str, host: &str) -> String {
+    format!(
+        "{}@{}'s password: ",
+        escape_field(username),
+        escape_field(host)
+    )
+}
+
 async fn authenticate_password_prompt<H: Handler>(
     handle: &mut Handle<H>,
     username: &str,
+    host: &str,
     attempts: u32,
     session: &mut AuthSession,
 ) -> Result<AttemptOutcome, super::Error> {
@@ -1394,7 +1426,7 @@ async fn authenticate_password_prompt<H: Handler>(
             return Err(russh::Error::Disconnect.into());
         }
         let question = Question {
-            prompt: format!("{}'s password: ", escape_field(username)),
+            prompt: password_question(username, host),
             echo: false,
         };
         session.prompted = true;
@@ -1690,10 +1722,10 @@ pub(crate) async fn authenticate<H: Handler>(
     username: &String,
     auth: AuthMethod,
 ) -> Result<(), super::Error> {
-    authenticate_with_prompter(handle, username, auth, Arc::new(TerminalPrompter)).await
+    authenticate_with_prompter(handle, username, auth, Arc::new(UserPrompter)).await
 }
 
-/// [`authenticate`] with the terminal replaced by `prompter`.
+/// [`authenticate`] with the user replaced by `prompter`.
 pub(super) async fn authenticate_with_prompter<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
@@ -1701,9 +1733,37 @@ pub(super) async fn authenticate_with_prompter<H: Handler>(
     prompter: Arc<dyn LoginPrompter>,
 ) -> Result<(), super::Error> {
     let mut session = AuthSession::new(prompter);
+    let (auth, skipped) = split_skipped(auth);
     run_plan(handle, username, auth, &mut session)
         .await
-        .map_err(|error| session.final_error(error))
+        .map_err(|error| {
+            let error = session.final_error(error);
+            let Some((mut methods, reason)) = skipped else {
+                return error;
+            };
+            // Asking would not have helped with what the server does not take.
+            methods.retain(|method| !session.excludes(method));
+            super::Error::with_skipped(error, &methods, reason)
+        })
+}
+
+/// Take the methods that were left out of the plan from it. A plan of one method
+/// is then one again.
+pub(crate) fn split_skipped(
+    auth: AuthMethod,
+) -> (AuthMethod, Option<(Vec<&'static str>, &'static str)>) {
+    let AuthMethod::Methods(plan) = auth else {
+        return (auth, None);
+    };
+    let mut skipped = None;
+    let mut methods = Vec::with_capacity(plan.len());
+    for method in plan {
+        match method {
+            AuthMethod::Skipped { methods, reason } => skipped = Some((methods, reason)),
+            method => methods.push(method),
+        }
+    }
+    (AuthMethod::with_methods(methods), skipped)
 }
 
 async fn run_plan<H: Handler>(
@@ -1726,6 +1786,7 @@ async fn run_plan<H: Handler>(
     let mut attempted = Vec::new();
     let mut attempted_identities = Vec::new();
     let mut still_required = None;
+    let mut unasked = Vec::new();
     // Partial success restarts the plan without the attempt that succeeded.
     // This ends because every restart uses up either an entry of the plan or,
     // for an entry that covers all agent keys, one more key.
@@ -1775,6 +1836,13 @@ async fn run_plan<H: Handler>(
             if !is_retryable_rejection(&error) || (is_single && still_required.is_none()) {
                 return Err(error);
             }
+            if matches!(
+                error,
+                super::Error::KeyPassphraseUnavailable { .. }
+                    | super::Error::SecurityKeyPinUnavailable { .. }
+            ) {
+                unasked.push(error.to_string());
+            }
         }
         break;
     }
@@ -1784,6 +1852,11 @@ async fn run_plan<H: Handler>(
     } else {
         format!("attempted {}", attempted_identities.join(", "))
     };
+    unasked.sort();
+    unasked.dedup();
+    for problem in unasked {
+        identity_status.push_str(&format!("; {problem}"));
+    }
     if let Some(methods) = still_required {
         identity_status.push_str(&format!(
             "; the server accepted one method and also requires {methods}"
@@ -1815,6 +1888,8 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
             | super::Error::KeyAuthFailed
             | super::Error::KeyInvalid(_)
             | super::Error::KeyPassphrasePromptDisabled { .. }
+            | super::Error::KeyPassphraseUnavailable { .. }
+            | super::Error::SecurityKeyPinUnavailable { .. }
             | super::Error::IdentityAlgorithmExcluded(_)
             | super::Error::SecurityKeyUnavailable { .. }
             | super::Error::SecurityKeySignFailed { .. }
@@ -1964,8 +2039,8 @@ async fn authenticate_single<H: Handler>(
             )
             .await
         }
-        AuthMethod::PasswordPrompt { attempts } => {
-            authenticate_password_prompt(handle, username, attempts, session).await
+        AuthMethod::PasswordPrompt { attempts, host } => {
+            authenticate_password_prompt(handle, username, &host, attempts, session).await
         }
         AuthMethod::KeyboardInteractivePrompt { attempts, host } => {
             authenticate_by_asking(handle, username, &host, attempts, session).await
@@ -1973,6 +2048,9 @@ async fn authenticate_single<H: Handler>(
         AuthMethod::Methods(_) => Err(super::Error::AuthenticationPolicy(
             "nested authentication plans are not supported".to_string(),
         )),
+        AuthMethod::Skipped { reason, .. } => {
+            Err(super::Error::AuthenticationPolicy(reason.to_string()))
+        }
         #[cfg(not(target_os = "windows"))]
         AuthMethod::PublicKeyFile { key_file_path } => {
             let cpubk =
@@ -2570,7 +2648,7 @@ mod policy_execution_tests {
             &mut handle,
             &"user".to_string(),
             method,
-            &mut AuthSession::new(Arc::new(TerminalPrompter)),
+            &mut AuthSession::new(Arc::new(UserPrompter)),
         )
         .await
         .unwrap_err();

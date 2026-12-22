@@ -39,7 +39,7 @@ use super::authentication::{
     AgentHistory, bind_agent_session, bounded_agent_setup_operation, connect_agent,
     connect_bound_agent,
 };
-use super::login_prompt::{AUTH_PROMPT_TIMEOUT, lock_auth_prompt};
+use super::login_prompt::{AUTH_PROMPT_TIMEOUT, confirm, lock_auth_prompt};
 use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
 
@@ -151,17 +151,13 @@ impl AddToAgent {
     }
 
     async fn ask(&self) -> anyhow::Result<bool> {
-        let prompt = format!("Add key {} to agent? [y/N] ", escape_path(&self.path));
+        let question = format!("Add key {} to agent?", escape_path(&self.path));
         // The server is waiting for the signature, so queueing behind another
         // host's prompt is bounded as well.
-        let prompt_guard = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, lock_auth_prompt())
+        let turn = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, lock_auth_prompt())
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))?;
-        crate::utils::tty::blocking_with_guard(prompt_guard, move || {
-            let _progress = crate::utils::progress::hide_progress();
-            crate::utils::tty::confirm_on_tty(&prompt, AUTH_PROMPT_TIMEOUT)
-        })
-        .await?
+        Ok(confirm(turn, question, AUTH_PROMPT_TIMEOUT).await?)
     }
 }
 

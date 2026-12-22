@@ -169,6 +169,31 @@ pub enum Error {
     },
     #[error("BatchMode prohibits passphrase or keychain prompting for key '{path}'")]
     KeyPassphrasePromptDisabled { path: std::path::PathBuf },
+    #[error("nobody can be asked for the passphrase of key '{}': {reason}", crate::ssh::ssh_config::diagnostic::escape_path(.path))]
+    KeyPassphraseUnavailable {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+    #[error("nobody can be asked for the PIN of key '{}': {reason}", crate::ssh::ssh_config::diagnostic::escape_path(.path))]
+    SecurityKeyPinUnavailable {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+    /// The login ended with `failure`, and `methods` were left out because
+    /// nobody can be asked. See [`Error::login_failure`].
+    #[error("{failure}\nbssh: Skipped {methods}, because nobody can be asked: {reason}")]
+    MethodsSkipped {
+        // Not named `source`: its text would be shown twice.
+        failure: Box<Error>,
+        methods: String,
+        reason: &'static str,
+    },
+    /// Nobody answered, for example because the askpass program failed.
+    #[error("Cannot ask for the {prompt}: {reason}")]
+    AuthenticationPromptFailed {
+        prompt: &'static str,
+        reason: String,
+    },
     #[error("Authentication {prompt} prompt timed out after {seconds} seconds")]
     AuthenticationPromptTimeout { prompt: &'static str, seconds: u64 },
     #[error("ProxyCommand '{command}' contains unsupported token '{token}'")]
@@ -313,7 +338,7 @@ impl Error {
     #[must_use]
     pub fn is_ssh_client_failure(&self) -> bool {
         matches!(
-            self,
+            self.login_failure(),
             Self::KeyboardInteractiveAuthFailed
                 | Self::KeyboardInteractiveNoResponseForPrompt(_)
                 | Self::KeyboardInteractiveNotOffered
@@ -323,6 +348,9 @@ impl Error {
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
+                | Self::KeyPassphraseUnavailable { .. }
+                | Self::SecurityKeyPinUnavailable { .. }
+                | Self::AuthenticationPromptFailed { .. }
                 | Self::AuthenticationPromptTimeout { .. }
                 | Self::PasswordWrong
                 | Self::PasswordNotOffered
@@ -373,6 +401,27 @@ impl Error {
                 | Self::PortForwardingNotSupported
                 | Self::GlobalRequestFailed(_)
         )
+    }
+
+    /// Add to the error of a failed login which `methods` nobody could be asked for.
+    pub(crate) fn with_skipped(failure: Self, methods: &[&str], reason: &'static str) -> Self {
+        if methods.is_empty() {
+            return failure;
+        }
+        Self::MethodsSkipped {
+            failure: Box::new(failure),
+            methods: methods.join(" and "),
+            reason,
+        }
+    }
+
+    /// The error itself, or the one that [`Error::MethodsSkipped`] adds to.
+    #[must_use]
+    pub fn login_failure(&self) -> &Self {
+        match self {
+            Self::MethodsSkipped { failure, .. } => failure,
+            error => error,
+        }
     }
 
     /// Add connection-target context only to transport-level handshake errors.

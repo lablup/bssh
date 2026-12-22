@@ -163,9 +163,7 @@ pub fn contains_sudo_failure(output: &str) -> bool {
 
 /// Prompt the user for a sudo password securely.
 ///
-/// Asks on the controlling terminal without echo and, like OpenSSH, waits as
-/// long as the user takes. A signal that ends or stops the process does so once
-/// the terminal is restored. Without a terminal this is an error.
+/// Asks like [`super::prompt_secret`].
 ///
 /// # Returns
 /// A `SudoPassword` containing the entered password, or an error if
@@ -176,7 +174,7 @@ pub fn contains_sudo_failure(output: &str) -> bool {
 /// - The password is stored in a zeroizing container
 /// - Empty passwords are rejected with a clear error message
 pub fn prompt_sudo_password() -> Result<SudoPassword> {
-    let mut password = crate::utils::tty::read_password("Enter sudo password: ")
+    let mut password = crate::utils::ask::read_password("Enter sudo password: ")
         .map_err(|e| anyhow::anyhow!("Failed to read sudo password: {}", e))?;
 
     if password.is_empty() {

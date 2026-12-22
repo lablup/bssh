@@ -270,7 +270,10 @@ async fn hash_password() -> Result<()> {
     use bssh::security::prompt_secret;
     use bssh::server::auth::hash_password as generate_hash;
 
-    let ask = |prompt| prompt_secret(prompt).context("Cannot read the password from the terminal");
+    let ask = |prompt| {
+        prompt_secret(prompt)
+            .context("Cannot read the password from the terminal or the askpass program")
+    };
     let password = ask("Enter password: ")?;
 
     if password.is_empty() {
