@@ -92,16 +92,10 @@ impl PingOutcome {
     }
 }
 
-/// Test connectivity to every node.
+/// Test connectivity to every node, where the first Ctrl+C reports on the hosts
+/// and a second one within a second ends the process.
 ///
-/// `ssh_connection_config_resolver` carries the keepalive, compression, and
-/// address family sources so every ping target resolves settings against its
-/// own ssh_config Host block.
-///
-/// Returns the per-host tally as a [`PingOutcome`]; the caller turns it into the
-/// process exit status. An `Err` means bssh failed before it could evaluate any
-/// host, which the caller maps to [`PING_SSH_LEVEL_FAILURE`] rather than to the
-/// exit code 1 that means "some hosts answered and some did not".
+/// See [`ping_nodes_with_batch_mode`] for the other parameters and the result.
 #[allow(clippy::too_many_arguments)]
 pub async fn ping_nodes(
     nodes: Vec<Node>,
@@ -116,6 +110,52 @@ pub async fn ping_nodes(
     jump_hosts: Option<String>,
     ssh_password: Option<Arc<Password>>,
     ssh_connection_config_resolver: SshConnectionConfigResolver,
+) -> Result<PingOutcome> {
+    ping_nodes_with_batch_mode(
+        nodes,
+        max_parallel,
+        key_path,
+        strict_mode,
+        use_agent,
+        use_password,
+        #[cfg(target_os = "macos")]
+        use_keychain,
+        timeout,
+        connect_timeout,
+        jump_hosts,
+        ssh_password,
+        ssh_connection_config_resolver,
+        false,
+    )
+    .await
+}
+
+/// Test connectivity to every node. With `batch`, the first Ctrl+C ends the
+/// process.
+///
+/// `ssh_connection_config_resolver` carries the keepalive, compression, and
+/// address family sources so every ping target resolves settings against its
+/// own ssh_config Host block.
+///
+/// Returns the per-host tally as a [`PingOutcome`]; the caller turns it into the
+/// process exit status. An `Err` means bssh failed before it could evaluate any
+/// host, which the caller maps to [`PING_SSH_LEVEL_FAILURE`] rather than to the
+/// exit code 1 that means "some hosts answered and some did not".
+#[allow(clippy::too_many_arguments)]
+pub async fn ping_nodes_with_batch_mode(
+    nodes: Vec<Node>,
+    max_parallel: usize,
+    key_path: Option<&Path>,
+    strict_mode: StrictHostKeyChecking,
+    use_agent: bool,
+    use_password: bool,
+    #[cfg(target_os = "macos")] use_keychain: bool,
+    timeout: Option<u64>,
+    connect_timeout: Option<u64>,
+    jump_hosts: Option<String>,
+    ssh_password: Option<Arc<Password>>,
+    ssh_connection_config_resolver: SshConnectionConfigResolver,
+    batch: bool,
 ) -> Result<PingOutcome> {
     println!(
         "{}",
@@ -140,7 +180,8 @@ pub async fn ping_nodes(
     .with_connect_timeout(connect_timeout)
     .with_jump_hosts(jump_hosts)
     .with_ssh_password(ssh_password)
-    .with_ssh_connection_config_resolver(ssh_connection_config_resolver);
+    .with_ssh_connection_config_resolver(ssh_connection_config_resolver)
+    .with_batch_mode(batch);
 
     #[cfg(target_os = "macos")]
     let executor = executor.with_keychain(use_keychain);

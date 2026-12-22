@@ -36,6 +36,7 @@
 use anyhow::Result;
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
+use zeroize::Zeroizing;
 
 use crate::diagnosticln as eprintln;
 use crate::utils::tty::read_password;
@@ -102,6 +103,20 @@ impl fmt::Debug for Password {
             .field("password", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Ask for a secret, such as a PIN, on the controlling terminal.
+///
+/// The answer is not shown, may be empty, and may take as long as the user
+/// needs. Standard input is never read, so without a controlling terminal this
+/// is an error.
+///
+/// Signals that end or stop the process take effect once the terminal is
+/// restored, and after a suspension the question is repeated. If the process
+/// handles such a signal itself, this fails with
+/// [`std::io::ErrorKind::Interrupted`].
+pub fn prompt_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
+    read_password(prompt)
 }
 
 /// Prompt the user for an SSH password securely.

@@ -19,6 +19,7 @@ use futures::future::join_all;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use crate::diagnosticln as eprintln;
@@ -32,12 +33,16 @@ use crate::ssh::{CliTtyMode, SessionPolicy, SshConfig};
 use crate::utils::progress::new_multi_progress;
 
 use super::connection_manager::{ExecutionConfig, download_from_node};
+use super::ctrl_c::{CtrlC, Jobs};
 use super::execution_strategy::{
     create_progress_style, download_file_task, execute_command_task, setup_download_progress_bar,
     setup_progress_bar, upload_file_task,
 };
 use super::rank_detector::RankDetector;
 use super::result_types::{DownloadResult, ExecutionResult, UploadResult};
+
+/// How often streaming and file mode look for new output.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Parallel executor for running commands across multiple nodes.
 pub struct ParallelExecutor {
@@ -334,15 +339,21 @@ impl ParallelExecutor {
 
     /// Execute a command on all nodes in parallel.
     pub async fn execute(&self, command: &str) -> Result<Vec<ExecutionResult>> {
-        let tty_mode = self.tty_mode;
-        use std::time::Duration;
-        use tokio::signal;
-
-        // Use fail-fast execution if enabled
+        // Use fail-fast execution if enabled. It leaves Ctrl+C alone.
         if self.fail_fast {
             return self.execute_with_fail_fast(command).await;
         }
+        self.execute_until_interrupted(command, &mut CtrlC::listen(self.batch)?)
+            .await
+    }
 
+    /// [`Self::execute`] as one of several steps that share a listener.
+    pub(crate) async fn execute_until_interrupted(
+        &self,
+        command: &str,
+        ctrl_c: &mut CtrlC,
+    ) -> Result<Vec<ExecutionResult>> {
+        let tty_mode = self.tty_mode;
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
@@ -395,69 +406,9 @@ impl ParallelExecutor {
             })
             .collect();
 
-        // Handle signal interruption with batch mode support
-        let mut first_ctrl_c = false;
-        let mut ctrl_c_time: Option<std::time::Instant> = None;
-        let mut pending_handles = tasks;
-
-        loop {
-            tokio::select! {
-                // Handle Ctrl+C signal
-                _ = signal::ctrl_c() => {
-                    if self.batch {
-                        // Batch mode: immediately terminate on first Ctrl+C
-                        eprintln!("\nReceived Ctrl+C (batch mode). Terminating all jobs...");
-                        for handle in pending_handles.drain(..) {
-                            handle.abort();
-                        }
-                        // Exit with SIGINT exit code (130)
-                        std::process::exit(130);
-                    } else {
-                        // Non-batch mode: two-stage Ctrl+C
-                        if !first_ctrl_c {
-                            // First Ctrl+C: show status
-                            first_ctrl_c = true;
-                            ctrl_c_time = Some(std::time::Instant::now());
-                            eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                            // Count pending handles as running
-                            let running_count = pending_handles.len();
-                            let completed_count = self.nodes.len() - running_count;
-                            eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                        } else {
-                            // Second Ctrl+C: terminate
-                            if let Some(first_time) = ctrl_c_time {
-                                if first_time.elapsed() <= Duration::from_secs(1) {
-                                    eprintln!("Received second Ctrl+C. Terminating all jobs...");
-                                    for handle in pending_handles.drain(..) {
-                                        handle.abort();
-                                    }
-                                    // Exit with SIGINT exit code (130)
-                                    std::process::exit(130);
-                                } else {
-                                    // Too much time passed, reset
-                                    first_ctrl_c = true;
-                                    ctrl_c_time = Some(std::time::Instant::now());
-                                    eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                    // Show current status (matching behavior of first Ctrl+C)
-                                    let running_count = pending_handles.len();
-                                    let completed_count = self.nodes.len() - running_count;
-                                    eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Wait for all tasks to complete
-                results = join_all(pending_handles.iter_mut()) => {
-                    return self.collect_results(results);
-                }
-            }
-
-            // Small sleep to avoid busy waiting
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let jobs = Jobs::new("jobs", &tasks);
+        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
+        self.collect_results(results)
     }
 
     /// Execute a command with fail-fast mode enabled.
@@ -719,9 +670,17 @@ impl ParallelExecutor {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<Vec<UploadResult>> {
-        use std::time::Duration;
-        use tokio::signal;
+        self.upload_file_until_interrupted(local_path, remote_path, &mut CtrlC::listen(self.batch)?)
+            .await
+    }
 
+    /// [`Self::upload_file`] as one of several steps that share a listener.
+    pub(crate) async fn upload_file_until_interrupted(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        ctrl_c: &mut CtrlC,
+    ) -> Result<Vec<UploadResult>> {
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
@@ -767,69 +726,9 @@ impl ParallelExecutor {
             })
             .collect();
 
-        // Handle signal interruption with batch mode support
-        let mut first_ctrl_c = false;
-        let mut ctrl_c_time: Option<std::time::Instant> = None;
-        let mut pending_handles = tasks;
-
-        loop {
-            tokio::select! {
-                // Handle Ctrl+C signal
-                _ = signal::ctrl_c() => {
-                    if self.batch {
-                        // Batch mode: immediately terminate on first Ctrl+C
-                        eprintln!("\nReceived Ctrl+C (batch mode). Terminating all uploads...");
-                        for handle in pending_handles.drain(..) {
-                            handle.abort();
-                        }
-                        // Exit with SIGINT exit code (130)
-                        std::process::exit(130);
-                    } else {
-                        // Non-batch mode: two-stage Ctrl+C
-                        if !first_ctrl_c {
-                            // First Ctrl+C: show status
-                            first_ctrl_c = true;
-                            ctrl_c_time = Some(std::time::Instant::now());
-                            eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                            // Count pending handles as running
-                            let running_count = pending_handles.len();
-                            let completed_count = self.nodes.len() - running_count;
-                            eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                        } else {
-                            // Second Ctrl+C: terminate
-                            if let Some(first_time) = ctrl_c_time {
-                                if first_time.elapsed() <= Duration::from_secs(1) {
-                                    eprintln!("Received second Ctrl+C. Terminating all uploads...");
-                                    for handle in pending_handles.drain(..) {
-                                        handle.abort();
-                                    }
-                                    // Exit with SIGINT exit code (130)
-                                    std::process::exit(130);
-                                } else {
-                                    // Too much time passed, reset
-                                    first_ctrl_c = true;
-                                    ctrl_c_time = Some(std::time::Instant::now());
-                                    eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                    // Show current status (matching behavior of first Ctrl+C)
-                                    let running_count = pending_handles.len();
-                                    let completed_count = self.nodes.len() - running_count;
-                                    eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Wait for all tasks to complete
-                results = join_all(pending_handles.iter_mut()) => {
-                    return self.collect_upload_results(results);
-                }
-            }
-
-            // Small sleep to avoid busy waiting
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let jobs = Jobs::new("uploads", &tasks);
+        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
+        self.collect_upload_results(results)
     }
 
     /// Download a file from all nodes in parallel.
@@ -838,9 +737,21 @@ impl ParallelExecutor {
         remote_path: &str,
         local_dir: &Path,
     ) -> Result<Vec<DownloadResult>> {
-        use std::time::Duration;
-        use tokio::signal;
+        self.download_file_until_interrupted(
+            remote_path,
+            local_dir,
+            &mut CtrlC::listen(self.batch)?,
+        )
+        .await
+    }
 
+    /// [`Self::download_file`] as one of several steps that share a listener.
+    pub(crate) async fn download_file_until_interrupted(
+        &self,
+        remote_path: &str,
+        local_dir: &Path,
+        ctrl_c: &mut CtrlC,
+    ) -> Result<Vec<DownloadResult>> {
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
@@ -885,69 +796,9 @@ impl ParallelExecutor {
             })
             .collect();
 
-        // Handle signal interruption with batch mode support
-        let mut first_ctrl_c = false;
-        let mut ctrl_c_time: Option<std::time::Instant> = None;
-        let mut pending_handles = tasks;
-
-        loop {
-            tokio::select! {
-                // Handle Ctrl+C signal
-                _ = signal::ctrl_c() => {
-                    if self.batch {
-                        // Batch mode: immediately terminate on first Ctrl+C
-                        eprintln!("\nReceived Ctrl+C (batch mode). Terminating all downloads...");
-                        for handle in pending_handles.drain(..) {
-                            handle.abort();
-                        }
-                        // Exit with SIGINT exit code (130)
-                        std::process::exit(130);
-                    } else {
-                        // Non-batch mode: two-stage Ctrl+C
-                        if !first_ctrl_c {
-                            // First Ctrl+C: show status
-                            first_ctrl_c = true;
-                            ctrl_c_time = Some(std::time::Instant::now());
-                            eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                            // Count pending handles as running
-                            let running_count = pending_handles.len();
-                            let completed_count = self.nodes.len() - running_count;
-                            eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                        } else {
-                            // Second Ctrl+C: terminate
-                            if let Some(first_time) = ctrl_c_time {
-                                if first_time.elapsed() <= Duration::from_secs(1) {
-                                    eprintln!("Received second Ctrl+C. Terminating all downloads...");
-                                    for handle in pending_handles.drain(..) {
-                                        handle.abort();
-                                    }
-                                    // Exit with SIGINT exit code (130)
-                                    std::process::exit(130);
-                                } else {
-                                    // Too much time passed, reset
-                                    first_ctrl_c = true;
-                                    ctrl_c_time = Some(std::time::Instant::now());
-                                    eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                    // Show current status (matching behavior of first Ctrl+C)
-                                    let running_count = pending_handles.len();
-                                    let completed_count = self.nodes.len() - running_count;
-                                    eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Wait for all tasks to complete
-                results = join_all(pending_handles.iter_mut()) => {
-                    return self.collect_download_results(results);
-                }
-            }
-
-            // Small sleep to avoid busy waiting
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let jobs = Jobs::new("downloads", &tasks);
+        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
+        self.collect_download_results(results)
     }
 
     /// Download multiple files from all nodes.
@@ -956,9 +807,21 @@ impl ParallelExecutor {
         remote_paths: Vec<String>,
         local_dir: &Path,
     ) -> Result<Vec<DownloadResult>> {
-        use std::time::Duration;
-        use tokio::signal;
+        self.download_files_until_interrupted(
+            remote_paths,
+            local_dir,
+            &mut CtrlC::listen(self.batch)?,
+        )
+        .await
+    }
 
+    /// [`Self::download_files`] as one of several steps that share a listener.
+    pub(crate) async fn download_files_until_interrupted(
+        &self,
+        remote_paths: Vec<String>,
+        local_dir: &Path,
+        ctrl_c: &mut CtrlC,
+    ) -> Result<Vec<DownloadResult>> {
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
@@ -1053,77 +916,14 @@ impl ParallelExecutor {
                 })
                 .collect();
 
-            // Handle signal interruption with batch mode support
-            let mut first_ctrl_c = false;
-            let mut ctrl_c_time: Option<std::time::Instant> = None;
-            let mut pending_handles = tasks;
-
-            loop {
-                tokio::select! {
-                    // Handle Ctrl+C signal
-                    _ = signal::ctrl_c() => {
-                        if self.batch {
-                            // Batch mode: immediately terminate on first Ctrl+C
-                            eprintln!("\nReceived Ctrl+C (batch mode). Terminating all downloads...");
-                            for handle in pending_handles.drain(..) {
-                                handle.abort();
-                            }
-                            // Exit with SIGINT exit code (130)
-                            std::process::exit(130);
-                        } else {
-                            // Non-batch mode: two-stage Ctrl+C
-                            if !first_ctrl_c {
-                                // First Ctrl+C: show status
-                                first_ctrl_c = true;
-                                ctrl_c_time = Some(std::time::Instant::now());
-                                eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                // Count pending handles as running
-                                let running_count = pending_handles.len();
-                                let completed_count = self.nodes.len() - running_count;
-                                eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                            } else {
-                                // Second Ctrl+C: terminate
-                                if let Some(first_time) = ctrl_c_time {
-                                    if first_time.elapsed() <= Duration::from_secs(1) {
-                                        eprintln!("Received second Ctrl+C. Terminating all downloads...");
-                                        for handle in pending_handles.drain(..) {
-                                            handle.abort();
-                                        }
-                                        // Exit with SIGINT exit code (130)
-                                        std::process::exit(130);
-                                    } else {
-                                        // Too much time passed, reset
-                                        first_ctrl_c = true;
-                                        ctrl_c_time = Some(std::time::Instant::now());
-                                        eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                        // Show current status (matching behavior of first Ctrl+C)
-                                        let running_count = pending_handles.len();
-                                        let completed_count = self.nodes.len() - running_count;
-                                        eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Wait for all tasks to complete
-                    results = join_all(pending_handles.iter_mut()) => {
-                        // Collect results for this file
-                        for result in results {
-                            match result {
-                                Ok(download_result) => all_results.push(download_result),
-                                Err(e) => {
-                                    tracing::error!("Task failed: {}", e);
-                                }
-                            }
-                        }
-                        break;
+            let jobs = Jobs::new("downloads", &tasks);
+            for result in ctrl_c.wait_for(join_all(tasks), &jobs).await {
+                match result {
+                    Ok(download_result) => all_results.push(download_result),
+                    Err(e) => {
+                        tracing::error!("Task failed: {}", e);
                     }
                 }
-
-                // Small sleep to avoid busy waiting
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
 
@@ -1244,6 +1044,12 @@ impl ParallelExecutor {
         let forward_stdin = raw_stream && self.nodes.len() == 1 && !std::io::stdin().is_terminal();
         let mut manager = MultiNodeStreamManager::new();
         let mut handles = Vec::new();
+        // The TUI reads Ctrl+C as a key and leaves the signal alone.
+        let mut ctrl_c = if output_mode.is_tui() {
+            None
+        } else {
+            Some(CtrlC::listen(self.batch)?)
+        };
         let stdin_is_terminal = std::io::stdin().is_terminal();
         let tty_mode = self.tty_mode;
         let ssh_config_for_tasks = self.ssh_config.clone();
@@ -1417,16 +1223,17 @@ impl ParallelExecutor {
         // Execute based on mode and ensure cleanup
         let no_prefix = output_mode.is_no_prefix();
 
-        if output_mode.is_tui() {
+        let Some(ctrl_c) = &mut ctrl_c else {
             // TUI mode: interactive terminal UI
-            self.handle_tui_mode(&mut manager, handles, command).await
-        } else if output_mode.is_stream() {
+            return self.handle_tui_mode(&mut manager, handles, command).await;
+        };
+        if output_mode.is_stream() {
             // Stream mode: output in real-time with optional [node] prefixes
-            self.handle_stream_mode(&mut manager, handles, no_prefix, raw_stream)
+            self.handle_stream_mode(&mut manager, handles, no_prefix, raw_stream, ctrl_c)
                 .await
         } else if let Some(output_dir) = output_mode.output_dir() {
             // File mode: save to per-node files
-            self.handle_file_mode(&mut manager, handles, output_dir, no_prefix)
+            self.handle_file_mode(&mut manager, handles, output_dir, no_prefix, ctrl_c)
                 .await
         } else {
             // Fallback to normal mode
@@ -1441,85 +1248,16 @@ impl ParallelExecutor {
         handles: Vec<tokio::task::JoinHandle<(Node, Result<u32>)>>,
         no_prefix: bool,
         raw_stream: bool,
+        ctrl_c: &mut CtrlC,
     ) -> Result<Vec<ExecutionResult>> {
         use super::output_sync::NodeOutputWriter;
-        use std::time::Duration;
-        use tokio::signal;
 
+        let jobs = Jobs::new("jobs", &handles);
         let mut pending_handles = handles;
         let mut task_results: Vec<(Node, Result<u32>)> = Vec::new();
-        let mut first_ctrl_c = false;
-        let mut ctrl_c_time: Option<std::time::Instant> = None;
 
         // Poll until all tasks complete
         loop {
-            tokio::select! {
-                // Handle Ctrl+C signal
-                _ = signal::ctrl_c() => {
-                    if self.batch {
-                        // Batch mode: immediately terminate on first Ctrl+C
-                        eprintln!("\nReceived Ctrl+C (batch mode). Terminating all jobs...");
-                        for handle in pending_handles.drain(..) {
-                            handle.abort();
-                        }
-                        // Exit with SIGINT exit code (130)
-                        std::process::exit(130);
-                    } else {
-                        // Non-batch mode: two-stage Ctrl+C
-                        if !first_ctrl_c {
-                            // First Ctrl+C: show status
-                            first_ctrl_c = true;
-                            ctrl_c_time = Some(std::time::Instant::now());
-                            eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                            // Show current status
-                            let running_count = pending_handles.len();
-                            let completed_count = manager.streams().iter()
-                                .filter(|s| matches!(s.status(), super::stream_manager::ExecutionStatus::Completed))
-                                .count();
-                            eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                        } else {
-                            // Second Ctrl+C: terminate
-                            if let Some(first_time) = ctrl_c_time {
-                                if first_time.elapsed() <= Duration::from_secs(1) {
-                                    eprintln!("Received second Ctrl+C. Terminating all jobs...");
-                                    for handle in pending_handles.drain(..) {
-                                        handle.abort();
-                                    }
-                                    // Exit with SIGINT exit code (130)
-                                    std::process::exit(130);
-                                } else {
-                                    // Too much time passed, reset
-                                    first_ctrl_c = true;
-                                    ctrl_c_time = Some(std::time::Instant::now());
-                                    eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                    // Show current status (matching behavior of first Ctrl+C)
-                                    let running_count = pending_handles.len();
-                                    let completed_count = manager.streams().iter()
-                                        .filter(|s| matches!(s.status(), super::stream_manager::ExecutionStatus::Completed))
-                                        .count();
-                                    eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ = async {
-                    if pending_handles.is_empty() && manager.all_complete() {
-                        return;
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                } => {
-                    // Check if all tasks are done
-                    if pending_handles.is_empty() && manager.all_complete() {
-                        break;
-                    }
-                }
-            }
-
-            // Continue with regular processing
             // Poll all streams for new output
             manager.poll_all();
 
@@ -1572,8 +1310,12 @@ impl ParallelExecutor {
                 }
             }
 
-            // Small sleep to avoid busy waiting
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if pending_handles.is_empty() && manager.all_complete() {
+                break;
+            }
+            ctrl_c
+                .wait_for(tokio::time::sleep(POLL_INTERVAL), &jobs)
+                .await;
         }
 
         // After all handles complete, do final polls to ensure all Disconnected messages are processed
@@ -1726,8 +1468,8 @@ impl ParallelExecutor {
         handles: Vec<tokio::task::JoinHandle<(Node, Result<u32>)>>,
         output_dir: &Path,
         no_prefix: bool,
+        ctrl_c: &mut CtrlC,
     ) -> Result<Vec<ExecutionResult>> {
-        use std::time::Duration;
         use tokio::fs;
 
         // Validate output directory
@@ -1771,86 +1513,22 @@ impl ParallelExecutor {
 
         let timestamp = jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S");
 
+        let jobs = Jobs::new("jobs", &handles);
         let mut pending_handles = handles;
-        let mut first_ctrl_c = false;
-        let mut ctrl_c_time: Option<std::time::Instant> = None;
 
         // Poll until all tasks complete with signal handling
         loop {
-            tokio::select! {
-                // Handle Ctrl+C signal
-                _ = tokio::signal::ctrl_c() => {
-                    if self.batch {
-                        // Batch mode: immediately terminate on first Ctrl+C
-                        eprintln!("\nReceived Ctrl+C (batch mode). Terminating all jobs...");
-                        for handle in pending_handles.drain(..) {
-                            handle.abort();
-                        }
-                        // Exit with SIGINT exit code (130)
-                        std::process::exit(130);
-                    } else {
-                        // Non-batch mode: two-stage Ctrl+C
-                        if !first_ctrl_c {
-                            // First Ctrl+C: show status
-                            first_ctrl_c = true;
-                            ctrl_c_time = Some(std::time::Instant::now());
-                            eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                            // Show current status
-                            let running_count = pending_handles.len();
-                            let completed_count = manager.streams().iter()
-                                .filter(|s| matches!(s.status(), super::stream_manager::ExecutionStatus::Completed))
-                                .count();
-                            eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                        } else {
-                            // Second Ctrl+C: terminate
-                            if let Some(first_time) = ctrl_c_time {
-                                if first_time.elapsed() <= Duration::from_secs(1) {
-                                    eprintln!("Received second Ctrl+C. Terminating all jobs...");
-                                    for handle in pending_handles.drain(..) {
-                                        handle.abort();
-                                    }
-                                    // Exit with SIGINT exit code (130)
-                                    std::process::exit(130);
-                                } else {
-                                    // Too much time passed, reset
-                                    first_ctrl_c = true;
-                                    ctrl_c_time = Some(std::time::Instant::now());
-                                    eprintln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-
-                                    // Show current status (matching behavior of first Ctrl+C)
-                                    let running_count = pending_handles.len();
-                                    let completed_count = manager.streams().iter()
-                                        .filter(|s| matches!(s.status(), super::stream_manager::ExecutionStatus::Completed))
-                                        .count();
-                                    eprintln!("Status: {} running, {} completed", running_count, completed_count);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ = async {
-                    if pending_handles.is_empty() && manager.all_complete() {
-                        return;
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                } => {
-                    // Check if all tasks are done
-                    if pending_handles.is_empty() && manager.all_complete() {
-                        break;
-                    }
-                }
-            }
-
-            // Continue with regular processing
             manager.poll_all();
 
             // Check for completed tasks
             pending_handles.retain_mut(|handle| !handle.is_finished());
 
-            // Small sleep to avoid busy waiting
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if pending_handles.is_empty() && manager.all_complete() {
+                break;
+            }
+            ctrl_c
+                .wait_for(tokio::time::sleep(POLL_INTERVAL), &jobs)
+                .await;
         }
 
         // Final polls to ensure all Disconnected messages are processed
@@ -1961,6 +1639,47 @@ impl ParallelExecutor {
 mod tests {
     use super::*;
     use crate::ssh::SshConfig;
+
+    /// Neither mode waits for its hosts all the time, so a press may come while
+    /// they process output or sleep.
+    #[tokio::test]
+    async fn ctrl_c_is_heard_in_stream_and_file_mode_at_any_time() {
+        use super::super::ctrl_c::tests::{ends_the_process, injected};
+        use super::super::stream_manager::MultiNodeStreamManager;
+
+        for (is_file_mode, delay) in [(false, 0), (false, 120), (true, 0), (true, 120)] {
+            let directory = tempfile::tempdir().unwrap();
+            let output_dir = directory.path().to_path_buf();
+            let operation = async move {
+                let node = Node::new("host".to_string(), 22, "user".to_string());
+                let (sender, receiver) = tokio::sync::mpsc::channel(1);
+                let mut manager = MultiNodeStreamManager::new();
+                manager.add_stream(node.clone(), receiver);
+                // Runs until it is aborted, which Ctrl+C has to do.
+                let handles = vec![tokio::spawn(async move {
+                    let _sender = sender;
+                    std::future::pending::<(Node, Result<u32>)>().await
+                })];
+                let (mut ctrl_c, key) = injected(true);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = key.send(());
+                    std::future::pending::<()>().await;
+                });
+                let executor = ParallelExecutor::new(vec![node], 1, None);
+                let _ = if is_file_mode {
+                    executor
+                        .handle_file_mode(&mut manager, handles, &output_dir, false, &mut ctrl_c)
+                        .await
+                } else {
+                    executor
+                        .handle_stream_mode(&mut manager, handles, false, false, &mut ctrl_c)
+                        .await
+                };
+            };
+            assert!(ends_the_process(operation).await, "{is_file_mode} {delay}");
+        }
+    }
 
     async fn assert_stream_exit_follows_output(exit_status: u32) {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(3);

@@ -18,8 +18,7 @@ use std::path::Path;
 use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
-use crate::executor::{self, ParallelExecutor};
-use crate::ssh::SshClient;
+use crate::executor::{self, CtrlC, Jobs};
 use crate::ui::OutputFormatter;
 
 use super::upload::FileTransferParams;
@@ -29,9 +28,10 @@ pub async fn download_file(
     source: &str,
     destination: &Path,
 ) -> Result<()> {
-    // Security: Validate the remote source path
-    let validated_source = crate::security::validate_remote_path(source)
+    // Security: Validate the remote source path. Only here it may be a pattern.
+    crate::security::validate_remote_path(&source.replace(['*', '?', '[', ']'], "_"))
         .with_context(|| format!("Invalid source path: {source}"))?;
+    let validated_source = source.to_string();
 
     // Security: Validate the local destination path
     let validated_destination = crate::security::validate_local_path(destination)
@@ -50,21 +50,9 @@ pub async fn download_file(
     }
 
     let key_path_str = params.key_path.map(|p| p.to_string_lossy().to_string());
-    let mut executor = ParallelExecutor::new_with_all_options(
-        params.nodes.clone(),
-        params.max_parallel,
-        key_path_str.clone(),
-        params.strict_mode,
-        params.use_agent,
-        params.use_password,
-    )
-    .with_jump_hosts(params.jump_hosts.clone())
-    .with_ssh_password(params.ssh_password.clone())
-    .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver.clone())
-    .with_connect_timeout(params.connect_timeout);
-    if let Some(ssh_config) = params.ssh_config {
-        executor = executor.with_ssh_config(Some(ssh_config.clone()));
-    }
+    let executor = params.executor(params.nodes.clone());
+    // Covers all steps, so that a press between two of them is not lost.
+    let mut ctrl_c = CtrlC::listen(params.batch)?;
 
     // Check if source contains glob pattern
     let has_glob = validated_source.contains('*')
@@ -75,7 +63,9 @@ pub async fn download_file(
     let is_directory = if params.recursive && !has_glob {
         // Use a test command to check if source is a directory
         let test_cmd = format!("test -d '{validated_source}' && echo 'dir' || echo 'file'");
-        let test_results = executor.execute(&test_cmd).await?;
+        let test_results = executor
+            .execute_until_interrupted(&test_cmd, &mut ctrl_c)
+            .await?;
         test_results.iter().any(|r| {
             r.result
                 .as_ref()
@@ -101,7 +91,7 @@ pub async fn download_file(
         let mut total_failed = 0;
 
         // Download the entire directory from each node
-        for node in &params.nodes {
+        for (completed, node) in params.nodes.iter().enumerate() {
             let node_dir = validated_destination.join(node.to_string());
             let ssh_connection_config = params
                 .ssh_connection_config_resolver
@@ -117,7 +107,7 @@ pub async fn download_file(
             );
 
             // Use the download_dir_from_node function directly
-            let result = executor::download_dir_from_node(
+            let download = executor::download_dir_from_node(
                 node.clone(),
                 &validated_source,
                 &node_dir,
@@ -131,8 +121,10 @@ pub async fn download_file(
                 params.ssh_password.clone(),
                 &ssh_connection_config,
                 &params.ssh_connection_config_resolver,
-            )
-            .await;
+            );
+            let running = params.nodes.len() - completed;
+            let jobs = Jobs::in_sequence("downloads", running, completed);
+            let result = ctrl_c.wait_for(download, &jobs).await;
 
             match result {
                 Ok(_) => {
@@ -179,28 +171,16 @@ pub async fn download_file(
             .nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("No nodes available"))?;
-        let glob_command = format!("ls -1 {validated_source} 2>/dev/null || true");
+        let glob_command = format!("ls -1d {validated_source} 2>/dev/null || true");
 
-        let mut test_client = SshClient::new(
-            test_node.host.clone(),
-            test_node.port,
-            test_node.username.clone(),
-        );
-
-        let glob_result = test_client
-            .connect_and_execute_with_host_check(
-                &glob_command,
-                params.key_path,
-                Some(params.strict_mode),
-                params.use_agent,
-                params.use_password,
-                None, // Use default timeout for ls command
-                // Issue #200 (C2): forward the dispatcher's pre-collected
-                // password so this glob-resolution step does NOT re-prompt
-                // after the dispatcher already asked once.
-                params.ssh_password.clone(),
-            )
+        let mut glob_results = params
+            .executor(vec![test_node.clone()])
+            .execute_until_interrupted(&glob_command, &mut ctrl_c)
             .await?;
+        let glob_result = glob_results
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("No result from {test_node}"))?
+            .result?;
 
         let remote_files: Vec<String> = String::from_utf8_lossy(&glob_result.output)
             .lines()
@@ -229,7 +209,11 @@ pub async fn download_file(
 
         // Download each file
         let results = executor
-            .download_files(remote_files.clone(), &validated_destination)
+            .download_files_until_interrupted(
+                remote_files.clone(),
+                &validated_destination,
+                &mut ctrl_c,
+            )
             .await?;
 
         // Print results
@@ -270,7 +254,7 @@ pub async fn download_file(
         );
 
         let results = executor
-            .download_file(&validated_source, &validated_destination)
+            .download_file_until_interrupted(&validated_source, &validated_destination, &mut ctrl_c)
             .await?;
 
         // Print results
@@ -297,4 +281,44 @@ pub async fn download_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::known_hosts::StrictHostKeyChecking;
+    use crate::ssh::tokio_client::SshConnectionConfigResolver;
+
+    /// Patterns reach the remote shell unquoted, so only wildcards may be new.
+    #[tokio::test]
+    async fn a_source_may_hold_wildcards_but_no_other_shell_syntax() {
+        let directory = tempfile::tempdir().unwrap();
+        for (source, expected) in [
+            ("/logs/*.log", "No nodes available"),
+            ("/logs/[ab]?", "No nodes available"),
+            ("/logs/*;id", "Invalid source path"),
+            ("/logs/*$(id)", "Invalid source path"),
+            ("/logs/../*", "Invalid source path"),
+        ] {
+            let params = FileTransferParams {
+                nodes: Vec::new(),
+                max_parallel: 1,
+                key_path: None,
+                strict_mode: StrictHostKeyChecking::Yes,
+                use_agent: false,
+                use_password: false,
+                ssh_password: None,
+                recursive: false,
+                ssh_config: None,
+                jump_hosts: None,
+                ssh_connection_config_resolver: SshConnectionConfigResolver::default(),
+                connect_timeout: None,
+                batch: false,
+            };
+            let error = download_file(params, source, directory.path())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{source}: {error}");
+        }
+    }
 }

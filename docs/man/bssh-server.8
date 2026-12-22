@@ -30,6 +30,7 @@ Generate a configuration file template. Use \fB-o\fR to write to a file instead 
 .TP
 .B hash-password
 Interactively hash a password using Argon2id algorithm for use in configuration files.
+The password is asked for twice on the terminal, never on standard input, without echo or time limit. Signals such as Ctrl+C restore the terminal, and after Ctrl+Z and \fBfg\fR the question is repeated.
 
 .TP
 .B check-config

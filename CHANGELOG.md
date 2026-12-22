@@ -16,11 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
+- Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a `batch` field, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).
 
 ### Bug Fixes
 
+- Ctrl+C is no longer lost while hosts are processed. With `--stream` and `--output-dir` most presses had no effect, and recursive directory downloads ignored them until the end. Transfers handle it as one operation, including the moments between two files (#388).
+- A first Ctrl+C no longer makes bssh panic when another host has already finished, and the status line counts finished hosts, including failed ones, as completed (#388).
+- `--batch` takes effect for `upload`, `download` and `ping`: the first Ctrl+C ends them with exit code 130 (#388).
+- The PIN prompts of `bssh-keygen` and the prompts of `bssh-server hash-password` no longer leave the shell without echo when the program is terminated or hung up. They can be suspended with Ctrl+Z, ask again after `fg`, and fail with a clear error without a terminal (#388).
+- `download` accepts wildcards (`*`, `?`, `[...]`) in the remote path again, as documented. They were refused as invalid characters. The pattern is resolved with the same connection settings as the transfer, such as jump hosts and `--connect-timeout`, and matching directories are not listed (#388).
 - The `--password` and `--sudo-password` questions no longer leave the shell without echo when bssh is terminated or hung up at them. As in OpenSSH they have no time limit, restore the terminal on signals, ask again after Ctrl+Z and `fg`, and fail instead of waiting when a background process cannot get the terminal. The sudo question is now written to the terminal, with the answer typed on the same line, and an answer longer than 1024 bytes is refused (#385).
 - The password question that interactive mode shows after a rejected key takes its turn with other prompts and, like them, has 30 seconds to be answered (#385).
 - A library user's scripted keyboard-interactive login that lacks a response now ends the login instead of hanging the next method (#385).

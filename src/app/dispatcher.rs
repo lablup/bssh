@@ -23,7 +23,7 @@ use bssh::{
         interactive::InteractiveCommand,
         list::list_clusters,
         network_ping::network_ping_nodes,
-        ping::ping_nodes,
+        ping::ping_nodes_with_batch_mode,
         upload::{FileTransferParams, upload_file},
     },
     config::InteractiveMode,
@@ -604,9 +604,11 @@ async fn handle_direct_single_session(
 }
 
 async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client) -> Result<u32> {
+    // One listener for the whole wait, because a new one misses earlier signals.
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
-            signal = tokio::signal::ctrl_c() => {
+            signal = &mut ctrl_c => {
                 signal.context("Could not listen for Ctrl-C while keeping the SSH transport open")?;
                 return Ok(0);
             }
@@ -891,7 +893,7 @@ pub async fn dispatch_command_with_background(
 
             // Connectivity subcommands return an outcome so the dispatcher can
             // preserve their 0/1/255 aggregate contract.
-            let outcome = ping_nodes(
+            let outcome = ping_nodes_with_batch_mode(
                 ctx.nodes.clone(),
                 ctx.max_parallel,
                 key_path.as_deref(),
@@ -905,6 +907,7 @@ pub async fn dispatch_command_with_background(
                 cli_jump_hosts,
                 ssh_password.clone(),
                 ssh_connection_config_resolver,
+                cli.batch,
             )
             .await?;
 
@@ -962,6 +965,7 @@ pub async fn dispatch_command_with_background(
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
                 connect_timeout: cli.connect_timeout,
+                batch: cli.batch,
             };
             upload_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)
@@ -998,6 +1002,7 @@ pub async fn dispatch_command_with_background(
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
                 connect_timeout: cli.connect_timeout,
+                batch: cli.batch,
             };
             download_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)

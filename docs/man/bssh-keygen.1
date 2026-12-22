@@ -178,7 +178,9 @@ The private file stores an opaque handle rather than the authenticator's private
 signing key. Keep the file private; the attached authenticator is still required
 to authenticate. Defaults are ~/.ssh/id_ed25519_sk and ~/.ssh/id_ecdsa_sk.
 Enrollment may prompt for a PIN and require a touch. Resident download always
-prompts for a PIN. Device and provider support determines available algorithms
+prompts for a PIN. The PIN is read from the terminal, never from standard
+input, without echo or time limit. Signals such as Ctrl+C restore the terminal,
+and after Ctrl+Z and fg the question is repeated. Device and provider support determines available algorithms
 and resident-key operations. Built-in resident enrollment requires a PIN and
 CTAP2 credential management (credMgmt or credentialMgmtPreview), used to check
 for an existing application/user credential before enrollment. Both resident

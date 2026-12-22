@@ -166,10 +166,9 @@ impl SshClient {
     /// Execute a command with host key checking configuration.
     ///
     /// The `ssh_password` argument carries the dispatcher's single up-front
-    /// password (when `--password` is used). Callers in the `download`
-    /// glob-resolution path MUST forward `FileTransferParams::ssh_password`
-    /// here — otherwise the user is prompted twice (once by the dispatcher,
-    /// once by this connection).
+    /// password (when `--password` is used). Callers MUST forward it, otherwise
+    /// the user is prompted twice (once by the dispatcher, once by this
+    /// connection).
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_and_execute_with_host_check(
         &mut self,

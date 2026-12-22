@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::executor::ParallelExecutor;
+use crate::executor::{CtrlC, ParallelExecutor};
 use crate::node::Node;
 use crate::security::Password;
 use crate::ssh::SshConfig;
@@ -47,6 +47,28 @@ pub struct FileTransferParams<'a> {
     /// `--connect-timeout` override in seconds. `None` uses each host's
     /// ssh_config `ConnectTimeout`, else 30 seconds.
     pub connect_timeout: Option<u64>,
+    /// `--batch`: the first Ctrl+C ends the transfer instead of reporting on it.
+    pub batch: bool,
+}
+
+impl FileTransferParams<'_> {
+    /// An executor for `nodes` with the connection settings of this transfer.
+    pub(crate) fn executor(&self, nodes: Vec<Node>) -> ParallelExecutor {
+        ParallelExecutor::new_with_all_options(
+            nodes,
+            self.max_parallel,
+            self.key_path.map(|path| path.to_string_lossy().to_string()),
+            self.strict_mode,
+            self.use_agent,
+            self.use_password,
+        )
+        .with_jump_hosts(self.jump_hosts.clone())
+        .with_ssh_password(self.ssh_password.clone())
+        .with_ssh_connection_config_resolver(self.ssh_connection_config_resolver.clone())
+        .with_connect_timeout(self.connect_timeout)
+        .with_ssh_config(self.ssh_config.cloned())
+        .with_batch_mode(self.batch)
+    }
 }
 
 pub async fn upload_file(
@@ -92,22 +114,7 @@ pub async fn upload_file(
         validated_destination.green()
     );
 
-    let key_path_str = params.key_path.map(|p| p.to_string_lossy().to_string());
-    let mut executor = ParallelExecutor::new_with_all_options(
-        params.nodes.clone(),
-        params.max_parallel,
-        key_path_str.clone(),
-        params.strict_mode,
-        params.use_agent,
-        params.use_password,
-    )
-    .with_jump_hosts(params.jump_hosts.clone())
-    .with_ssh_password(params.ssh_password.clone())
-    .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver.clone())
-    .with_connect_timeout(params.connect_timeout);
-    if let Some(ssh_config) = params.ssh_config {
-        executor = executor.with_ssh_config(Some(ssh_config.clone()));
-    }
+    let executor = params.executor(params.nodes.clone());
 
     let mut total_success = 0;
     let mut total_failed = 0;
@@ -121,6 +128,9 @@ pub async fn upload_file(
     } else {
         None
     };
+
+    // Covers all files, so that a press between two of them is not lost.
+    let mut ctrl_c = CtrlC::listen(params.batch)?;
 
     // Upload each file
     for file in &files {
@@ -143,7 +153,9 @@ pub async fn upload_file(
                         };
                         // Create remote directory using SSH command
                         let mkdir_cmd = format!("mkdir -p '{remote_dir}'");
-                        let _ = executor.execute(&mkdir_cmd).await;
+                        let _ = executor
+                            .execute_until_interrupted(&mkdir_cmd, &mut ctrl_c)
+                            .await;
                     }
 
                     if validated_destination.ends_with('/') {
@@ -188,7 +200,9 @@ pub async fn upload_file(
             "→".dimmed(),
             remote_path.green()
         );
-        let results = executor.upload_file(file, &remote_path).await?;
+        let results = executor
+            .upload_file_until_interrupted(file, &remote_path, &mut ctrl_c)
+            .await?;
 
         // Print results for this file
         for result in &results {

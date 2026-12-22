@@ -437,6 +437,8 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 - Single Ctrl+C: Immediately terminates all jobs
 - Useful for non-interactive scripts and CI/CD pipelines
 
+Both modes apply to commands, `upload`, `download` and `ping`, and the exit code is 130 when Ctrl+C terminates them. A transfer is handled as a whole, so the second Ctrl+C also counts when bssh has moved on to the next file. The TUI has its own keys.
+
 ```bash
 # Default behavior (two-stage Ctrl+C)
 bssh --cluster production "long-running-command"
@@ -449,6 +451,7 @@ bssh --cluster production --batch "long-running-command"
 
 # Useful for automation
 bssh -H nodes --batch --stream "deployment-script.sh"
+bssh -H nodes --batch upload release.tar.gz /srv/
 ```
 
 ### pdsh Compatibility Mode

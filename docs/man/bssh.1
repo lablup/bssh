@@ -397,7 +397,12 @@ Example: bssh -H host1,host2 --stream --no-prefix "uname -a"
 .BR \-\-batch
 Use single-stage interrupt handling: the first Ctrl+C terminates all jobs.
 The default multi-server behavior reports status on the first Ctrl+C and
-terminates on a second Ctrl+C.
+terminates on a second Ctrl+C within one second. This covers commands,
+.BR upload ,
+.B download
+and
+.BR ping ,
+which exit with 130 when Ctrl+C terminates them. The TUI has its own keys.
 
 .TP
 .BR \-\-fail\-fast
