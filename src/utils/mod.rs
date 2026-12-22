@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(unix)]
+pub(crate) mod ask;
+#[cfg(unix)]
+mod askpass;
 pub mod buffer_pool;
 pub(crate) mod convtime;
 pub mod diagnostics;

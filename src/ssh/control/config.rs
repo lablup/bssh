@@ -53,6 +53,38 @@ impl ControlMasterMode {
     }
 }
 
+/// What a control master does with a client that wants to share its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachPermission {
+    Granted,
+    /// Ask the user each time.
+    Ask,
+    /// The user would have to be asked, but `BatchMode` rules that out.
+    Denied,
+}
+
+impl From<bool> for AttachPermission {
+    fn from(requires_confirmation: bool) -> Self {
+        if requires_confirmation {
+            Self::Ask
+        } else {
+            Self::Granted
+        }
+    }
+}
+
+impl ControlMasterMode {
+    /// The permission of further clients, given the `BatchMode` of the host.
+    #[must_use]
+    pub const fn attach_permission(self, batch_mode: bool) -> AttachPermission {
+        match (self.requires_confirmation(), batch_mode) {
+            (false, _) => AttachPermission::Granted,
+            (true, false) => AttachPermission::Ask,
+            (true, true) => AttachPermission::Denied,
+        }
+    }
+}
+
 impl FromStr for ControlMasterMode {
     type Err = ControlConfigError;
 
@@ -276,6 +308,13 @@ mod tests {
             assert_eq!(parsed.tries_existing(), tries);
             assert_eq!(parsed.creates_master(), creates);
             assert_eq!(parsed.requires_confirmation(), asks);
+            assert_eq!(parsed.attach_permission(false), asks.into());
+            let unattended = if asks {
+                AttachPermission::Denied
+            } else {
+                AttachPermission::Granted
+            };
+            assert_eq!(parsed.attach_permission(true), unattended);
         }
         assert!("invalid".parse::<ControlMasterMode>().is_err());
     }

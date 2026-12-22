@@ -254,8 +254,10 @@ The password is typed without echo on the controlling terminal, which is
 required. As in OpenSSH, there is no time limit. Signals such as Ctrl+C
 restore the terminal before they take effect, and after Ctrl+Z the question
 is repeated.
+A program can answer instead, see
 .B SSH_ASKPASS
-is not supported.
+in
+.BR ENVIRONMENT .
 
 .TP
 .BR \-\-sudo\-password
@@ -273,9 +275,11 @@ Automatically inject the password when prompted
 Alternatively, set the
 .B BSSH_SUDO_PASSWORD
 environment variable (not recommended for security reasons).
-The password is otherwise typed on the controlling terminal, in the same way
-as for
+The password is otherwise asked for in the same way as for
 .BR \-\-password .
+If all hosts use
+.B BatchMode
+and the variable is not set, bssh fails instead of asking.
 .IP
 Security notes:
 .RS
@@ -991,7 +995,9 @@ Example:
 .TP
 .B KbdInteractiveAuthentication
 Specifies whether to answer prompts worded by the server, such as requests for a one-time code.
-Each prompt is shown on the terminal after
+Each prompt is shown on the terminal, or by the
+.B SSH_ASKPASS
+program, after
 .RI ( user @ host ),
 where host is the
 .B HostKeyAlias
@@ -1000,7 +1006,9 @@ Prompts of parallel connections are shown one at a time.
 Ctrl+C ends the prompt and the login it belongs to.
 The method is not used in
 .BR BatchMode ,
-without a terminal, or when the server does not offer it.
+without a terminal or
+.B SSH_ASKPASS
+program, or when the server does not offer it.
 A password given with
 .B \-\-password
 is tried before these prompts, after public keys, and is never sent as an answer to one.
@@ -1127,7 +1135,7 @@ Possible values:
 - Do not add keys (default)
 .IP \[bu] 2
 .B ask
-- Ask on the terminal before adding. Without a terminal, with BatchMode, or without an answer within 30 seconds the key is not added and the connection continues
+- Ask on the terminal, or with the SSH_ASKPASS program, before adding. If neither is available, with BatchMode, or without an answer within 30 seconds the key is not added and the connection continues
 .IP \[bu] 2
 .B confirm
 - Add keys so that the agent asks for confirmation before each use
@@ -1220,7 +1228,7 @@ Example:
 
 .TP
 .B SecurityKeyProvider
-Specifies how FIDO authenticator-hosted keys (sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com identity files, as enrolled by ssh-keygen -t ed25519-sk or ecdsa-sk) are accessed. The default, internal, is bssh's built-in USB HID provider, which talks CTAP2 (with CTAP1/U2F fallback) to attached authenticators on Linux and macOS without any middleware library; when several authenticators are attached, the one holding the key is used, or, when a PIN is involved, the one that is touched. Otherwise the value is a path to a shared library implementing OpenSSH's sk-api (for example libsk-libfido2.so), or a name starting with $ that selects an environment variable holding that path; an unset variable, or the value none, skips sk-* identities. A library is loaded with dlopen(3); statically linked musl builds cannot load one and say so, but their built-in provider works. When a key requires user presence and standard error is a terminal, bssh prints a confirmation notice while waiting for the touch; when the provider asks for a PIN and BatchMode is off, bssh prompts for it once. At most eight attached authenticators are considered. U2F-only keys work for ecdsa-sk keys but not ed25519-sk keys, and cannot take a PIN. Enrolling keys, loading resident keys, and authenticators that verify the user only through a built-in sensor are not supported. On Linux the provider uses /dev/hidraw devices, which normally need a udev rule granting your user access (for example the FIDO rules from the libfido2 udev package on Debian and Ubuntu); without one, signing fails with a message that FIDO devices were found but none could be opened. On macOS devices are opened non-exclusively. On other platforms the built-in provider reports that it is not available, and an sk-api library must be used. Unlike OpenSSH, the built-in provider gives up on a signature after 120 seconds (for example when the key is never touched), because provider calls are serialized across all hosts. If signing fails (no device, PIN required in BatchMode, timeout, provider error), bssh reports it and continues with the next identity. Keys held by an agent keep signing through the agent.
+Specifies how FIDO authenticator-hosted keys (sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com identity files, as enrolled by ssh-keygen -t ed25519-sk or ecdsa-sk) are accessed. The default, internal, is bssh's built-in USB HID provider, which talks CTAP2 (with CTAP1/U2F fallback) to attached authenticators on Linux and macOS without any middleware library; when several authenticators are attached, the one holding the key is used, or, when a PIN is involved, the one that is touched. Otherwise the value is a path to a shared library implementing OpenSSH's sk-api (for example libsk-libfido2.so), or a name starting with $ that selects an environment variable holding that path; an unset variable, or the value none, skips sk-* identities. A library is loaded with dlopen(3); statically linked musl builds cannot load one and say so, but their built-in provider works. When a key requires user presence and standard error is a terminal, bssh prints a confirmation notice while waiting for the touch, and otherwise the SSH_ASKPASS program shows it if the environment allows one, also in BatchMode; when the provider asks for a PIN and BatchMode is off, bssh prompts for it once. At most eight attached authenticators are considered. U2F-only keys work for ecdsa-sk keys but not ed25519-sk keys, and cannot take a PIN. Enrolling keys, loading resident keys, and authenticators that verify the user only through a built-in sensor are not supported. On Linux the provider uses /dev/hidraw devices, which normally need a udev rule granting your user access (for example the FIDO rules from the libfido2 udev package on Debian and Ubuntu); without one, signing fails with a message that FIDO devices were found but none could be opened. On macOS devices are opened non-exclusively. On other platforms the built-in provider reports that it is not available, and an sk-api library must be used. Unlike OpenSSH, the built-in provider gives up on a signature after 120 seconds (for example when the key is never touched), because provider calls are serialized across all hosts. If signing fails (no device, PIN required in BatchMode, timeout, provider error), bssh reports it and continues with the next identity. Keys held by an agent keep signing through the agent.
 .br
 Example:
 .I SecurityKeyProvider /usr/lib/libsk-libfido2.so
@@ -2261,6 +2269,82 @@ use as they may be visible in process listings, shell history, or logs.
 Prefer the interactive prompt for security-sensitive operations.
 .br
 Example: BSSH_SUDO_PASSWORD=mypassword bssh --sudo-password --cluster cluster "sudo apt update"
+
+.TP
+.B SSH_ASKPASS
+Program that asks a question when the terminal is not used. It is run without a shell, gets the question as its only argument, and prints the answer. If the variable is empty or not set, the first
+.I ssh-askpass
+in the usual places is used (/usr/bin, /usr/libexec/openssh, /usr/lib/ssh, /usr/libexec, /usr/X11R6/bin, /usr/local/bin, /usr/local/libexec, /opt/homebrew/bin).
+.IP
+It answers every question of bssh: the
+.B \-\-password
+and
+.B \-\-sudo\-password
+questions, login passwords and keyboard-interactive prompts, key passphrases and security key PINs, and the confirmations of
+.B AddKeysToAgent ask
+and
+.BR "ControlMaster ask" .
+It also shows the notice that a security key waits for a touch.
+.BR bssh-keygen (1)
+and
+.B bssh-server hash-password
+use it for PINs and passwords. Questions are asked one at a time.
+.B BatchMode
+asks no question.
+.IP
+The terminal is used if there is one, even if standard input is redirected. Without one, the program is used if
+.B DISPLAY
+or
+.B WAYLAND_DISPLAY
+is set and not empty.
+.B SSH_ASKPASS_REQUIRE
+changes this.
+.IP
+.B SSH_ASKPASS_PROMPT
+tells the program what is asked: it is not set for a question with an answer,
+.B confirm
+for a yes or no question, where exit status 0 with no output or the output
+.B yes
+means yes, and
+.B none
+for a notice, which is ended when it is no longer needed.
+.IP
+Differences from OpenSSH:
+.RS
+.IP \[bu] 2
+A login question, and every confirmation, has a limit of 30 seconds, after which the program is ended. OpenSSH waits without a limit. The up-front questions (\-\-password, \-\-sudo-password, bssh-keygen PINs, bssh-server hash-password) have none either
+.IP \[bu] 2
+The program runs in its own session with standard input from /dev/null, so it cannot use the terminal. It and everything it has started are ended with SIGTERM, and with SIGKILL one second later, on the time limit, a cancelled login, Ctrl+C, SIGTERM, SIGHUP and exit. Processes it leaves behind are ended when it exits
+.IP \[bu] 2
+A program that fails gives no answer: the question is cancelled and that login fails. OpenSSH sends an empty answer
+.IP \[bu] 2
+An answer longer than 1024 bytes, or one with a NUL byte or invalid UTF-8, is refused instead of cut. More than 64 KiB of output is refused too. Only the first line counts
+.IP \[bu] 2
+Without SSH_ASKPASS, the first ssh-askpass found in a short list of usual places is used. OpenSSH has one path, set when it is built
+.IP \[bu] 2
+BSSH_PASSWORD and BSSH_SUDO_PASSWORD are removed from the environment of the program, and so is an inherited SSH_ASKPASS_PROMPT for plain questions
+.IP \[bu] 2
+The touch notice also respects never, ignores an empty DISPLAY, and accepts force in any case. It takes its turn with questions of other hosts, and ends after 120 seconds at the latest
+.IP \[bu] 2
+With a terminal, the AddKeysToAgent ask and ControlMaster ask questions are asked there with [y/N], and only y or yes means yes
+.RE
+.br
+Example: SSH_ASKPASS=/usr/local/bin/my-askpass SSH_ASKPASS_REQUIRE=force bssh host uptime < /dev/null
+
+.TP
+.B SSH_ASKPASS_REQUIRE
+.B never
+never uses the
+.B SSH_ASKPASS
+program.
+.B prefer
+uses it instead of the terminal if
+.B DISPLAY
+or
+.B WAYLAND_DISPLAY
+is set.
+.B force
+always uses it. Case is ignored, and any other value has no effect.
 
 .TP
 .B BSSH_TUI_LOG_MAX_ENTRIES

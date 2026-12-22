@@ -39,7 +39,7 @@ use super::agent_keys::{
 use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
 use super::login_prompt::{
-    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_secret, ask_user,
+    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, UserPrompter, ask_secret, ask_user,
     ensure_available, lock_auth_prompt,
 };
 use crate::ssh::ssh_config::AddKeysToAgent;
@@ -1690,10 +1690,10 @@ pub(crate) async fn authenticate<H: Handler>(
     username: &String,
     auth: AuthMethod,
 ) -> Result<(), super::Error> {
-    authenticate_with_prompter(handle, username, auth, Arc::new(TerminalPrompter)).await
+    authenticate_with_prompter(handle, username, auth, Arc::new(UserPrompter)).await
 }
 
-/// [`authenticate`] with the terminal replaced by `prompter`.
+/// [`authenticate`] with the user replaced by `prompter`.
 pub(super) async fn authenticate_with_prompter<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
@@ -2570,7 +2570,7 @@ mod policy_execution_tests {
             &mut handle,
             &"user".to_string(),
             method,
-            &mut AuthSession::new(Arc::new(TerminalPrompter)),
+            &mut AuthSession::new(Arc::new(UserPrompter)),
         )
         .await
         .unwrap_err();

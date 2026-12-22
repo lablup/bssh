@@ -21,18 +21,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
 use nix::sys::signal::{Signal, raise};
 use nix::sys::termios;
 use zeroize::Zeroizing;
 
-use mode::{AnswerMode, SignalWatch};
+use mode::AnswerMode;
+pub(super) use mode::{ENDING, SignalWatch, WATCHED};
 
 mod mode;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Shorter in tests, because macOS does not accept longer lines from a terminal.
-const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
+pub(super) const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
 
 /// Run `operation` on a blocking thread and hold `guard` until it returns.
 ///
@@ -54,32 +54,38 @@ where
     .await
 }
 
-/// Print `prompt` on `/dev/tty` and wait up to `timeout` for a line.
+/// Print `prompt` on `tty` and wait up to `timeout` for a line.
 ///
 /// Only `y` or `yes` returns `true`; any other answer, end of file, and a
-/// timeout return `false`. Without a controlling terminal this is an error.
-/// The call blocks its thread.
-pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
-    let mut tty = open_tty().context("confirmation requires /dev/tty")?;
+/// timeout return `false`, as does `cancelled`. The call blocks its thread.
+pub(super) fn confirm(
+    mut tty: File,
+    prompt: &str,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> io::Result<bool> {
     // Input typed before the question was shown must not answer it.
     let _ = termios::tcflush(&tty, termios::FlushArg::TCIFLUSH);
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
 
-    let deadline = Instant::now() + timeout;
-    match read_line_until(&mut tty, &|| Instant::now() >= deadline)
-        .context("could not read /dev/tty")?
-    {
-        Some(answer) => Ok(is_affirmative(&answer)),
-        None => {
-            let _ = tty.write_all(b"\n");
-            Ok(false)
-        }
+    let deadline = Some(Instant::now() + timeout);
+    let is_over = || cancelled.load(Ordering::Relaxed) || is_past(deadline);
+    if let Some(answer) = read_line_until(&mut tty, &is_over)? {
+        return Ok(is_affirmative(&answer));
     }
+    let _ = tty.write_all(b"\n");
+    Ok(false)
 }
 
-/// Print `prompt` on `/dev/tty` and read the line typed in reply, without its
-/// line ending. The reply is only visible while it is typed if `echo` is set.
+/// The terminal mode and the signal actions belong to the whole process.
+pub(super) fn prompt_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Print `prompt` on `tty` and read the line typed in reply, without its line
+/// ending. The reply is only visible while it is typed if `echo` is set.
 ///
 /// Fails with [`io::ErrorKind::TimedOut`] after `timeout`, if there is one, and
 /// within [`POLL_INTERVAL`] after `cancelled` is set. End of file is an empty reply,
@@ -88,31 +94,7 @@ pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
 /// A signal that would end the process does so once the terminal is restored.
 /// If the process handles the signal instead, the prompt fails with
 /// [`io::ErrorKind::Interrupted`]. After a suspension the question is repeated.
-pub(crate) fn read_answer(
-    prompt: &str,
-    echo: bool,
-    timeout: Option<Duration>,
-    cancelled: &AtomicBool,
-) -> io::Result<Zeroizing<String>> {
-    read_answer_from(open_tty()?, prompt, echo, timeout, cancelled)
-}
-
-/// Ask for a password before any connection exists, as `read_passphrase` of
-/// OpenSSH does: without echo and for as long as the user takes, with the
-/// question at the start of its line. See [`read_answer`] for signals.
-pub(crate) fn read_password(prompt: &str) -> io::Result<Zeroizing<String>> {
-    // The carriage return covers what may have been typed with echo still on.
-    let prompt = format!("\r{prompt}");
-    read_answer(&prompt, false, None, &AtomicBool::new(false))
-}
-
-/// The terminal mode and the signal actions belong to the whole process.
-fn prompt_turn() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    TURN.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn read_answer_from(
+pub(super) fn read_answer(
     mut tty: File,
     prompt: &str,
     echo: bool,
@@ -123,24 +105,16 @@ fn read_answer_from(
     loop {
         wait_for_foreground(&tty, timeout, cancelled)?;
         let deadline = timeout.map(|limit| Instant::now() + limit);
-        let watch = SignalWatch::install();
+        let watch = SignalWatch::install(&WATCHED);
         let answer = ask_once(&mut tty, prompt, echo, &|| {
             watch.has_caught() || cancelled.load(Ordering::Relaxed) || is_past(deadline)
         });
-        let caught = watch.release();
+        let caught = watch.release_and_raise()?;
         if caught.is_empty() {
             return answer;
         }
-        for caught in &caught {
-            if caught.raise {
-                raise(caught.signal)?;
-            }
-        }
-        if caught.iter().any(|caught| caught.signal != Signal::SIGTSTP) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the prompt was interrupted",
-            ));
+        if caught.iter().any(|signal| *signal != Signal::SIGTSTP) {
+            return Err(interrupted());
         }
     }
 }
@@ -180,7 +154,11 @@ fn wait_for_foreground(
     Ok(())
 }
 
-fn is_past(deadline: Option<Instant>) -> bool {
+pub(super) fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "the prompt was interrupted")
+}
+
+pub(super) fn is_past(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
@@ -220,7 +198,7 @@ fn ask_once(
 
 /// poll(2) reports POLLNVAL for /dev/tty on macOS, so waits use nonblocking
 /// reads. O_NONBLOCK stays private to this open.
-fn open_tty() -> io::Result<File> {
+pub(super) fn open_tty() -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -390,7 +368,7 @@ mod tests {
             }
             (terminal, String::from_utf8(shown).unwrap())
         });
-        let result = read_answer_from(
+        let result = read_answer(
             slave.try_clone().unwrap(),
             "Code: ",
             echo,
@@ -501,7 +479,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&cancelled);
         std::thread::spawn(move || {
-            let result = read_answer_from(slave, "Code: ", false, limit, &cancel);
+            let result = read_answer(slave, "Code: ", false, limit, &cancel);
             let _ = ended.send(result.map(|_| ()));
         });
         if limit.is_none() {

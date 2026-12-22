@@ -25,7 +25,6 @@
 //! - Error messages do not leak sensitive information
 
 use anyhow::Result;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,7 +81,7 @@ pub struct AuthContext {
     pub password: Option<Arc<Password>>,
     /// Resolved ssh_config authentication policy for this destination.
     pub policy: SshAuthenticationPolicy,
-    /// Test seam for terminal availability; production leaves this unset.
+    /// Test seam for whether the user can be asked; production leaves this unset.
     prompt_available: Option<bool>,
 }
 
@@ -304,7 +303,9 @@ impl AuthContext {
             } else if !self.policy.password_authentication {
                 "disabled by PasswordAuthentication"
             } else {
-                "not available in non-interactive mode"
+                self.prompt_availability()
+                    .err()
+                    .unwrap_or("not available in non-interactive mode")
             };
             return Err(self.authentication_exhausted_error(password_status));
         }
@@ -313,8 +314,16 @@ impl AuthContext {
     }
 
     fn prompt_available(&self) -> bool {
-        self.prompt_available
-            .unwrap_or_else(|| std::io::stdin().is_terminal())
+        self.prompt_availability().is_ok()
+    }
+
+    /// Whether the user can be asked for a password or a code, or why not.
+    fn prompt_availability(&self) -> Result<(), &'static str> {
+        match self.prompt_available {
+            None => crate::utils::ask::availability(),
+            Some(true) => Ok(()),
+            Some(false) => Err("not available in non-interactive mode"),
+        }
     }
 
     /// Prompt for whatever the server asks, if prompting is possible at all.

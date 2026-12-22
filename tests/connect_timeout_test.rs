@@ -258,6 +258,9 @@ fn test_connect_timeout_with_download_command() {
         .args([
             "--connect-timeout",
             "15",
+            // A real server may answer and must not make this ask for a password.
+            "-o",
+            "BatchMode=yes",
             "-H",
             "test@localhost",
             "download",

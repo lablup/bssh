@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### New Features
 
+- `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` are supported for every question: `--password`, `--sudo-password`, login passwords, keyboard-interactive prompts, key passphrases, security key PINs, `AddKeysToAgent ask`, `ControlMaster ask`, `bssh-keygen` and `bssh-server hash-password`. The program also shows the security key touch notice when standard error is not a terminal or `BatchMode` is on. It is ended on the time limit, Ctrl+C, SIGTERM, SIGHUP and exit. The README and man page list the differences from OpenSSH (#389).
 - Keyboard-interactive authentication, which servers use for one-time codes and PAM, works in direct, jump-host, interactive, and file-transfer connections. bssh shows the server's prompts on the terminal, prefixed with `(user@host)`, in at most `NumberOfPasswordPrompts` attempts. `KbdInteractiveAuthentication` and `ChallengeResponseAuthentication` now take effect, and `PreferredAuthentications` sets its place. It is skipped in `BatchMode`, without a terminal, and when the server does not offer it. A password given with `--password` is tried before these prompts and is never sent as an answer to one (#385).
 - Servers that require several methods, such as a public key followed by a code or a password, are supported. After a method succeeds partially, bssh continues with the methods the server still requires (#385).
 - `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts, so for a shared key the first host that tries to add it decides the lifetime and confirmation; problems with adding it never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error. It has no effect for a host whose `IdentityAgent` is `none` or a socket other than `SSH_AUTH_SOCK` (#384).
@@ -16,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
+- Questions are asked on the terminal even if standard input is redirected, as in OpenSSH. `bssh host command < file` used to skip passwords, prompts and passphrases. Scripts that must not ask should use `BatchMode yes` (#389).
+- In `BatchMode`, `ControlMaster ask` refuses to share the connection without asking, and `--sudo-password` fails unless `BSSH_SUDO_PASSWORD` is set (#389).
+- Library: `ssh::control::AttachPermission` says whether a control master shares its connection. Functions that took a `bool` for this accept both (#389).
 - Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a new public field `batch`, which code that builds the struct has to set, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).

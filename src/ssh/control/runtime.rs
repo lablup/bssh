@@ -17,18 +17,19 @@ mod unix {
     use anyhow::{Context, Result};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{UnixListener, UnixStream};
-    use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+    use tokio::sync::{Semaphore, mpsc, watch};
     use tokio::task::{JoinHandle, JoinSet};
 
     use crate::forwarding::{ForwardingDirective, ForwardingPlan};
+    use crate::ssh::tokio_client::login_prompt::{confirm, lock_auth_prompt};
     use crate::ssh::tokio_client::{AddressFamily, Client, CommandOutput};
     use crate::ssh::{SessionPolicy, SessionRequest};
 
     use super::super::{
-        CONTROL_PROTOCOL_VERSION, ControlCommand, ControlData, ControlDataStream, ControlMessage,
-        ControlOperation, ControlPersist, ControlRequest, ControlResponse, ControlResponseKind,
-        MAX_CONTROL_DATA_BYTES, SessionOpenRequest, bind_control_socket, connect_control_socket,
-        read_control_message, verify_same_user, write_control_message,
+        AttachPermission, CONTROL_PROTOCOL_VERSION, ControlCommand, ControlData, ControlDataStream,
+        ControlMessage, ControlOperation, ControlPersist, ControlRequest, ControlResponse,
+        ControlResponseKind, MAX_CONTROL_DATA_BYTES, SessionOpenRequest, bind_control_socket,
+        connect_control_socket, read_control_message, verify_same_user, write_control_message,
     };
 
     const HELLO_REQUEST_ID: u64 = 0;
@@ -146,10 +147,11 @@ mod unix {
     pub fn start_control_master_with_bootstrap_session_and_forwarding_policy(
         path: &Path,
         client: Client,
-        require_confirmation: bool,
+        permission: impl Into<AttachPermission>,
         allow_bootstrap_session: bool,
         permit_remote_open: Vec<String>,
     ) -> Result<RunningControlMaster> {
+        let permission = permission.into();
         let (listener, guard) = bind_control_socket(path)?;
         let (signal_tx, signal_rx) = mpsc::channel(8);
         let (active_tx, active_rx) = watch::channel(0usize);
@@ -159,7 +161,7 @@ mod unix {
                 listener,
                 guard,
                 client,
-                require_confirmation,
+                permission,
                 allow_bootstrap_session,
                 permit_remote_open,
                 signal_rx,
@@ -432,7 +434,7 @@ mod unix {
         listener: UnixListener,
         guard: super::super::ControlSocketGuard,
         client: Client,
-        require_confirmation: bool,
+        permission: AttachPermission,
         allow_bootstrap_session: bool,
         permit_remote_open: Vec<String>,
         mut signal_rx: mpsc::Receiver<MasterSignal>,
@@ -442,7 +444,6 @@ mod unix {
         let next_session = Arc::new(AtomicU64::new(1));
         let active = Arc::new(AtomicUsize::new(0));
         let active_sessions = Arc::new(StdMutex::new(BTreeMap::new()));
-        let confirmation = Arc::new(Mutex::new(()));
         let bootstrap_session = Arc::new(AtomicBool::new(allow_bootstrap_session));
         let handler_slots = Arc::new(Semaphore::new(MAX_CONTROL_CLIENTS));
         let mut handlers = JoinSet::new();
@@ -468,7 +469,6 @@ mod unix {
                     let handler_active_tx = active_tx.clone();
                     let handler_active_sessions = Arc::clone(&active_sessions);
                     let handler_next_session = Arc::clone(&next_session);
-                    let handler_confirmation = Arc::clone(&confirmation);
                     let handler_bootstrap_session = Arc::clone(&bootstrap_session);
                     let handler_permit_remote_open = permit_remote_open.clone();
                     handlers.spawn(async move {
@@ -476,10 +476,9 @@ mod unix {
                         if let Err(error) = handle_control_connection(
                             stream,
                             handler_client,
-                            require_confirmation,
+                            permission,
                             handler_bootstrap_session,
                             handler_permit_remote_open,
-                            handler_confirmation,
                             handler_signal,
                             handler_active,
                             handler_active_tx,
@@ -524,10 +523,9 @@ mod unix {
     async fn handle_control_connection(
         mut stream: UnixStream,
         client: Client,
-        require_confirmation: bool,
+        permission: AttachPermission,
         bootstrap_session: Arc<AtomicBool>,
         permit_remote_open: Vec<String>,
-        confirmation: Arc<Mutex<()>>,
         signal: mpsc::Sender<MasterSignal>,
         active: Arc<AtomicUsize>,
         active_tx: watch::Sender<usize>,
@@ -559,8 +557,12 @@ mod unix {
             }
             ControlOperation::OpenSession(session) => {
                 let is_bootstrap = bootstrap_session.swap(false, Ordering::AcqRel);
-                if require_confirmation && !is_bootstrap {
-                    let approved = confirm_attach(Arc::clone(&confirmation)).await?;
+                if !is_bootstrap {
+                    let approved = match permission {
+                        AttachPermission::Granted => true,
+                        AttachPermission::Ask => confirm_attach().await?,
+                        AttachPermission::Denied => false,
+                    };
                     if !approved {
                         return send_error(
                             &mut stream,
@@ -665,17 +667,13 @@ mod unix {
             .map_err(anyhow::Error::from)
     }
 
-    async fn confirm_attach(lock: Arc<Mutex<()>>) -> Result<bool> {
-        let guard = lock.lock_owned().await;
-        crate::utils::tty::blocking_with_guard(guard, || {
-            crate::utils::tty::confirm_on_tty(
-                "Allow shared SSH session? [y/N] ",
-                CONTROL_CONFIRM_TIMEOUT,
-            )
-        })
-        .await
-        .context("Control-master confirmation task failed")?
-        .context("ControlMaster ask mode could not ask for confirmation")
+    /// Takes the same turn as the questions of a login.
+    async fn confirm_attach() -> Result<bool> {
+        let turn = lock_auth_prompt().await;
+        let question = "Allow shared SSH session?".to_string();
+        confirm(turn, question, CONTROL_CONFIRM_TIMEOUT)
+            .await
+            .context("ControlMaster ask mode could not ask for confirmation")
     }
 
     struct ActiveSessionGuard {
@@ -1135,7 +1133,7 @@ mod unsupported {
     pub fn start_control_master_with_bootstrap_session_and_forwarding_policy(
         _path: &Path,
         _client: Client,
-        _require_confirmation: bool,
+        _permission: impl Into<AttachPermission>,
         _allow_bootstrap_session: bool,
         _permit_remote_open: Vec<String>,
     ) -> Result<RunningControlMaster> {

@@ -23,7 +23,6 @@
 //! OpenSSH: the signer returns an error, russh abandons that request without
 //! sending anything, and the transport stays usable for the next identity.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -32,10 +31,13 @@ use russh::keys::ssh_key::HashAlg;
 use russh::keys::ssh_key::private::KeypairData;
 use zeroize::Zeroizing;
 
+use super::login_prompt::show_notice;
+use crate::ssh::security_key::internal::SIGN_TIMEOUT;
 use crate::ssh::security_key::{
     ProviderSource, SK_FLAG_USER_PRESENCE_REQUIRED, SecurityKeyError, SecurityKeyProvider,
     SkAlgorithm, SkSignRequest, encode_signature, open_provider, resolve_provider_from_env,
 };
+use crate::utils::ask::{TouchNotice, touch_notice};
 
 /// Everything the provider needs from an `sk-*` private key file.
 #[derive(Clone)]
@@ -182,7 +184,8 @@ pub(super) async fn preflight_security_key_file(
 pub(super) struct SecurityKeySigner {
     provider: Arc<dyn SecurityKeyProvider>,
     identity: Arc<SecurityKeyIdentity>,
-    /// `BatchMode no`: a touch notice may be printed and a PIN prompted.
+    /// `BatchMode no`: a touch notice may be printed and a PIN prompted. A
+    /// program may show the notice in either case.
     interactive: bool,
 }
 
@@ -216,8 +219,11 @@ impl SecurityKeySigner {
         }
         .validate()
         .map_err(|error| failed(error.to_string()))?;
-        let notify = self.interactive && self.identity.wants_user_presence();
-        let notify = notify && std::io::stderr().is_terminal();
+        let notice = if self.identity.wants_user_presence() {
+            touch_notice(!self.interactive)
+        } else {
+            TouchNotice::Silent
+        };
         let data = Arc::new(data);
         let mut pin: Option<Zeroizing<String>> = None;
         let mut retried = false;
@@ -230,13 +236,21 @@ impl SecurityKeySigner {
             // Announced only once this identity holds the provider, so the
             // notice matches the authenticator that is actually waiting
             // (`identity_sign` notifies again on the PIN retry as well).
-            if notify {
-                crate::diagnosticln!(
-                    "Confirm user presence for key {} {}",
-                    self.identity.algorithm.ssh_name(),
-                    self.identity.fingerprint
-                );
-            }
+            let text = format!(
+                "Confirm user presence for key {} {}",
+                self.identity.algorithm.ssh_name(),
+                self.identity.fingerprint
+            );
+            let shown = match &notice {
+                TouchNotice::Stderr => {
+                    crate::diagnosticln!("{text}");
+                    None
+                }
+                TouchNotice::Program(program) => {
+                    Some(show_notice(program.clone(), text, SIGN_TIMEOUT).await)
+                }
+                TouchNotice::Silent => None,
+            };
             let result = tokio::task::spawn_blocking(move || {
                 let _serialized = serialized;
                 let request = SkSignRequest {
@@ -250,9 +264,10 @@ impl SecurityKeySigner {
             })
             .await
             .map_err(super::Error::JoinError)?;
+            drop(shown);
             match result {
                 Ok(response) => {
-                    if notify {
+                    if notice == TouchNotice::Stderr {
                         crate::diagnosticln!("User presence confirmed");
                     }
                     return encode_signature(self.identity.algorithm, &response)
@@ -762,5 +777,195 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("dlopen failed"), "{error}");
         assert!(super::super::authentication::is_retryable_rejection(&error));
+    }
+
+    /// Waits for a touch: until the notice with the number of this call is
+    /// shown, or without end if `hangs`. The first call asks for a PIN.
+    #[derive(Debug)]
+    struct TouchProvider {
+        calls: Mutex<usize>,
+        hangs: bool,
+    }
+
+    impl SecurityKeyProvider for TouchProvider {
+        fn sign(
+            &self,
+            request: &SkSignRequest<'_>,
+            pin: Option<&str>,
+        ) -> Result<SkSignResponse, SecurityKeyError> {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            let started = std::time::Instant::now();
+            loop {
+                let shown = std::fs::read_to_string("calls").unwrap_or_default();
+                if shown.matches("none|Confirm").count() >= call && !self.hangs {
+                    break;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(60));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            match pin {
+                None => Err(SecurityKeyError::PinRequired),
+                Some(pin) => {
+                    assert_eq!(pin, "1234");
+                    RecordingProvider::default().sign(request, None)
+                }
+            }
+        }
+
+        fn describe(&self) -> String {
+            "touch".to_string()
+        }
+    }
+
+    /// Run the test `name` again in `directory` with an askpass program that
+    /// logs its calls. The program is chosen by the environment.
+    fn with_askpass(name: &str, directory: &Path) -> std::process::Child {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let program = directory.join("askpass");
+        // A notice stays until it is ended, which takes a moment.
+        let script = r#"#!/bin/sh
+mkdir running 2>/dev/null || echo overlap >> calls
+echo "$SSH_ASKPASS_PROMPT|$1" >> calls
+[ -z "$SSH_ASKPASS_PROMPT" ] && { echo 1234; rmdir running; exit; }
+trap 'sleep 0.3; echo ended >> calls; rmdir running; exit' TERM
+echo $$ > pid
+for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", directory)
+            .env("SSH_ASKPASS", program)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("BSSH_TEST_ASKPASS", "1")
+            .current_dir(directory)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            // Not a terminal, where the notice would be printed instead.
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Wait for the end of `child`, or kill it after a time limit.
+    fn wait_for(child: &mut std::process::Child) -> std::process::ExitStatus {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the test hung");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    async fn sign_by_touch(
+        hangs: bool,
+        interactive: bool,
+    ) -> Result<Vec<u8>, crate::ssh::tokio_client::Error> {
+        let key = sk_ed25519_key(0x01);
+        let identity = SecurityKeyIdentity::from_private_key(&key, Path::new("/k")).unwrap();
+        let provider = Arc::new(TouchProvider {
+            calls: Mutex::default(),
+            hangs,
+        });
+        SecurityKeySigner::new(provider, identity, interactive)
+            .sign_blob(vec![1])
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_program_shows_the_touch_notice_and_makes_way_for_the_pin() {
+        if std::env::var_os("BSSH_TEST_ASKPASS").is_some() {
+            sign_by_touch(false, true).await.unwrap();
+            // The next question comes after the end of the notice.
+            drop(super::super::login_prompt::lock_auth_prompt().await);
+            // BatchMode shows the notice but does not ask for the PIN.
+            std::fs::rename("calls", "interactive").unwrap();
+            sign_by_touch(false, false).await.unwrap_err();
+            drop(super::super::login_prompt::lock_auth_prompt().await);
+            return;
+        }
+        let directory = tempfile::TempDir::new().unwrap();
+        let name = "a_program_shows_the_touch_notice_and_makes_way_for_the_pin";
+        let status = wait_for(&mut with_askpass(name, directory.path()));
+        let read = |file| std::fs::read_to_string(directory.path().join(file)).unwrap();
+        assert!(status.success(), "{status}");
+        let identity = SecurityKeyIdentity::from_private_key(&sk_ed25519_key(1), Path::new("/k"));
+        let notice = format!(
+            "none|Confirm user presence for key sk-ssh-ed25519@openssh.com {}\nended\n",
+            identity.unwrap().fingerprint
+        );
+        let pin = "|Enter PIN for sk-ssh-ed25519@openssh.com key /k: \n";
+        assert_eq!(read("interactive"), format!("{notice}{pin}{notice}"));
+        assert_eq!(read("calls"), notice);
+    }
+
+    /// The notice is not a prompt that waits for an answer, but a signal and a
+    /// cancelled login must not leave it behind either.
+    #[tokio::test]
+    async fn a_signal_or_a_cancelled_login_ends_the_touch_notice() {
+        const CANCEL: &str = "cancel";
+        if std::env::var_os("BSSH_TEST_ASKPASS").is_some() {
+            let signing = tokio::spawn(sign_by_touch(true, true));
+            while !Path::new("pid").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            while !Path::new(CANCEL).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            signing.abort();
+            drop(super::super::login_prompt::lock_auth_prompt().await);
+            std::fs::write("cancelled", "").unwrap();
+            // The provider still waits for the touch.
+            std::process::exit(0);
+        }
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let name = "a_signal_or_a_cancelled_login_ends_the_touch_notice";
+        for signal in [Some(Signal::SIGTERM), Some(Signal::SIGINT), None] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let mut child = with_askpass(name, directory.path());
+            let started = std::time::Instant::now();
+            let path = directory.path().join("pid");
+            let program = loop {
+                let pid = std::fs::read_to_string(&path).unwrap_or_default();
+                if let Ok(pid) = pid.trim().parse() {
+                    break Pid::from_raw(pid);
+                }
+                if started.elapsed() > std::time::Duration::from_secs(60) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("no notice was shown");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            match signal {
+                Some(signal) => kill(Pid::from_raw(child.id() as i32), signal).unwrap(),
+                None => std::fs::write(directory.path().join(CANCEL), "").unwrap(),
+            }
+            let status = wait_for(&mut child);
+            assert_eq!(status.signal(), signal.map(|signal| signal as i32));
+            assert_eq!(
+                directory.path().join("cancelled").exists(),
+                signal.is_none()
+            );
+            assert!(kill(program, None).is_err(), "the program is left");
+        }
     }
 }

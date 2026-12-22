@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use crossterm::terminal;
 use russh::Channel;
 use russh::client::Msg;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use tokio::time::Duration;
 use zeroize::Zeroizing;
 
@@ -165,7 +165,7 @@ impl InteractiveCommand {
                 if allow_password_fallback
                     && !ssh_config.auth_policy.batch_mode
                     && ssh_config.auth_policy.method_enabled("password")
-                    && io::stdin().is_terminal()
+                    && crate::utils::ask::availability().is_ok()
                     && is_auth_error_for_password_fallback(err) =>
             {
                 tracing::debug!(

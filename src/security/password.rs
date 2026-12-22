@@ -39,7 +39,7 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use crate::diagnosticln as eprintln;
-use crate::utils::tty::read_password;
+use crate::utils::ask::read_password;
 
 /// A secure wrapper for SSH authentication passwords.
 ///
@@ -105,14 +105,18 @@ impl fmt::Debug for Password {
     }
 }
 
-/// Ask for a secret, such as a PIN, on the controlling terminal.
+/// Ask for a secret, such as a PIN, on the controlling terminal or with the
+/// `SSH_ASKPASS` program.
 ///
-/// The answer is not shown, may be empty, and may take as long as the user
-/// needs. Standard input is never read, so without a controlling terminal this
-/// is an error.
+/// `SSH_ASKPASS_REQUIRE`, `DISPLAY` and `WAYLAND_DISPLAY` select the program as
+/// they do for OpenSSH. The answer is not shown, may be empty, and may take as
+/// long as the user needs. Standard input is never read, so without a
+/// controlling terminal and a program this is an error, as is a program that
+/// fails.
 ///
 /// Signals that end or stop the process take effect once the terminal is
-/// restored, and after a suspension the question is repeated. If the process
+/// restored or the program has ended, and after a suspension the question is
+/// repeated on the terminal. If the process
 /// handles such a signal itself, this fails with
 /// [`std::io::ErrorKind::Interrupted`].
 pub fn prompt_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
@@ -121,9 +125,7 @@ pub fn prompt_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
 
 /// Prompt the user for an SSH password securely.
 ///
-/// Asks on the controlling terminal without echo and, like OpenSSH, waits as
-/// long as the user takes. A signal that ends or stops the process does so once
-/// the terminal is restored. Without a terminal this is an error.
+/// Asks like [`prompt_secret`].
 /// The prompt is intentionally non-host-specific because the same password is
 /// reused for every node in the cluster.
 ///

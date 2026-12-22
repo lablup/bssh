@@ -481,7 +481,10 @@ async fn handle_control_master(
     let master = match start_control_master_with_bootstrap_session_and_forwarding_policy(
         &control.path,
         client.clone(),
-        control.policy.master.requires_confirmation(),
+        control
+            .policy
+            .master
+            .attach_permission(resolved_connection.auth_policy.batch_mode),
         bootstrap_session,
         control.permit_remote_open.clone(),
     ) {
@@ -1387,13 +1390,6 @@ async fn handle_exec_command(
         #[cfg(target_os = "macos")]
         let use_keychain = determine_use_keychain(&ctx.ssh_config, hostname.as_deref());
 
-        // Get sudo password if flag is set
-        let sudo_password = if cli.sudo_password {
-            Some(Arc::new(get_sudo_password(true)?))
-        } else {
-            None
-        };
-
         // Preserve source precedence in the resolver. Downstream receives only
         // the explicit CLI override and must not mistake YAML for CLI input.
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
@@ -1416,6 +1412,19 @@ async fn handle_exec_command(
         // task resolves it against that task's node host.
         let ssh_connection_config_resolver =
             build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
+
+        // Get sudo password if flag is set
+        let sudo_password = if cli.sudo_password {
+            let hosts: Vec<_> = ctx.nodes.iter().map(|node| node.config_host()).collect();
+            anyhow::ensure!(
+                std::env::var_os("BSSH_SUDO_PASSWORD").is_some()
+                    || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &hosts,),
+                "BatchMode does not allow to ask for the sudo password; set BSSH_SUDO_PASSWORD"
+            );
+            Some(Arc::new(get_sudo_password(true)?))
+        } else {
+            None
+        };
 
         let params = ExecuteCommandParams {
             nodes: ctx.nodes.clone(),
