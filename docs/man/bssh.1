@@ -2227,7 +2227,7 @@ Overall execution summary with success/failure counts for all nodes
 
 Each output file includes metadata headers with command, host, user, exit status, and timestamp information. The time is local time. If several hosts have the same name, their file names also contain the port, as in
 .IR hostname_PORT_YYYYMMDD_HHMMSS.stdout .
-Each file holds the last 10 MB of an output.
+Existing files are never replaced: if another run ended within the same second, a number follows the time. Each file holds the last 10 MB of an output.
 
 .SH FILES
 .TP

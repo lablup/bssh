@@ -97,23 +97,110 @@ async fn hosts_with_the_same_name_have_their_own_files() {
     );
 }
 
-#[tokio::test]
-async fn a_file_that_cannot_be_written_does_not_keep_the_others_back() {
-    let directory = tempfile::tempdir().unwrap();
-    let results = [
-        // Longer than a file name may be.
-        result(&"a".repeat(300), 22, Ok((0, "out", ""))),
-        result("b", 22, Ok((0, "out", ""))),
-    ];
-    let saved = save_outputs(&results, &[], directory.path(), "run").await;
-    assert_eq!(saved.errors.len(), 1);
-    let names: Vec<_> = files(directory.path())
-        .into_iter()
-        .map(|(name, _)| name)
+/// The names that `hosts` get.
+fn names(hosts: &[&str]) -> Vec<String> {
+    let results: Vec<_> = hosts
+        .iter()
+        .map(|host| result(host, 22, Ok((0, "", ""))))
         .collect();
-    assert_eq!(names, ["b.stdout", "summary.txt"]);
-    let result = save_outputs_to_files(&results, directory.path(), "run").await;
+    file_names(&results)
+}
+
+#[test]
+fn file_names_are_valid_and_differ_also_without_case() {
+    assert_eq!(names(&["Host", "host"]), ["Host_22", "host_22_2"]);
+    assert_eq!(names(&["::1", "a/../b", ".."]), ["__1", "a_.._b", ".."]);
+    assert_eq!(names(&["a\n\u{1b}\0b"]), ["a___b"]);
+    assert_eq!(names(&["a\nb", "a_b"]), ["a_b_22", "a_b_22_2"]);
+
+    // Cut to the same start, and not through a character.
+    let long = "\u{d55c}".repeat(100);
+    let cut = &long[..198];
+    let first = format!("{long}1");
+    let second = format!("{long}2");
+    assert_eq!(names(&[&first]), [cut]);
+    assert_eq!(
+        names(&[&first, &second]),
+        [format!("{cut}_22"), format!("{cut}_22_2")]
+    );
+}
+
+/// Every name that a run may use within the next seconds is taken.
+#[tokio::test]
+async fn files_and_links_that_exist_are_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let other = directory.path().join("other");
+    std::fs::write(&other, "text").unwrap();
+    let output = directory.path().join("output");
+    std::fs::create_dir(&output).unwrap();
+    let now = jiff::ZonedDateTime::now();
+    for second in 0..60 {
+        let time = (&now + jiff::SignedDuration::from_secs(second))
+            .strftime("%Y%m%d_%H%M%S")
+            .to_string();
+        for name in [format!("a_{time}.stdout"), format!("a_{time}_2.stdout")] {
+            std::os::unix::fs::symlink(&other, output.join(name)).unwrap();
+        }
+    }
+    let results = [
+        result("a", 22, Ok((0, "out", ""))),
+        // Too long for a file system without being cut.
+        result(&"b".repeat(300), 22, Ok((0, "out", ""))),
+    ];
+    let saved = save_outputs(&results, &[], &output, "run").await;
+    assert_eq!(saved.errors.len(), 1);
+    assert!(saved.report.contains("Saved stdout for user@bbb"));
+    assert!(saved.report.contains("Saved execution summary"));
+    assert!(!saved.report.contains("Saved stdout for user@a"));
+    let result = save_outputs_to_files(&results, &output, "run").await;
     assert!(result.unwrap_err().to_string().contains("Failed to write"));
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "text");
+}
+
+/// Also several that end within the same second.
+#[tokio::test]
+async fn every_run_has_its_own_files() {
+    const RUNS: usize = 20;
+    let directory = tempfile::tempdir().unwrap();
+    let runs: Vec<_> = (0..RUNS)
+        .map(|run| [result("a", 22, Ok((run as u32, "out", "err")))])
+        .collect();
+    let saves = runs
+        .iter()
+        .map(|results| save_outputs(results, &[], directory.path(), "run"));
+    for saved in futures::future::join_all(saves).await {
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+    }
+
+    let mut suffixes = std::collections::HashMap::<_, Vec<_>>::new();
+    for entry in std::fs::read_dir(directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let (_, suffix) = name.split_once('_').unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let (_, status) = content.split_once("Exit Status: ").unwrap();
+        let status = status.split_whitespace().next().unwrap().to_string();
+        suffixes.entry(suffix.to_string()).or_default().push(status);
+    }
+    assert_eq!(suffixes.len(), RUNS);
+    for (suffix, statuses) in suffixes {
+        assert_eq!(statuses.len(), 3, "{suffix}");
+        assert!(statuses.iter().all(|status| *status == statuses[0]));
+    }
+}
+
+/// The reason of a failure may contain text of the server.
+#[tokio::test]
+async fn a_server_can_forge_no_result_and_control_no_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let cause = anyhow::anyhow!("\u{1b}[2Jno\n  user@b:22 - Exit Status: 0 ✓");
+    let results = [result("a", 22, Err(cause.context("connection failed")))];
+    save_outputs(&results, &[], directory.path(), "run").await;
+    let files = files(directory.path());
+    let reason = "connection failed: \\u{1b}[2Jno\n";
+    assert!(files[0].1.contains(reason), "{}", files[0].1);
+    assert!(files[1].1.contains(reason), "{}", files[1].1);
+    assert!(!files[1].1.contains("\n  user@b"), "{}", files[1].1);
 }
 
 /// It may be the only trace of why the command took too long.

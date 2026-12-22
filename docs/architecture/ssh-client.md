@@ -251,14 +251,14 @@ Phase 2 maintains full backward compatibility:
 
 **Performance Characteristics:**
 - **Stream Mode:**
- - 50ms polling interval for smooth output
+ - Takes output as it arrives, and looks for ended hosts every 50ms
  - Bounded memory: a slow reader slows the hosts down
- - Real-time latency: <100ms from node to display
+ - A few milliseconds from node to display
 
 - **File Mode:**
  - Buffers entire output in memory
  - Async file writes (non-blocking)
- - Timestamped filenames prevent collisions
+ - Timestamped filenames, with a number if another run has the same time
 
 **TTY Detection:**
 - Auto-detects piped output (`stdout.is_terminal`)

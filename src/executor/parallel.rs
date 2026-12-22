@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+use crate::commands::error_format::format_connection_error;
 use crate::diagnosticln as eprintln;
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
@@ -35,7 +36,7 @@ use super::connection_manager::{ExecutionConfig, download_from_node};
 use super::ctrl_c::{self, CtrlC, Jobs};
 use super::execution_strategy::{
     create_progress_style, download_file_task, execute_command_task, setup_download_progress_bar,
-    setup_progress_bar, upload_file_task,
+    setup_progress_bar, short_error, upload_file_task,
 };
 use super::output_handlers::{AbortOnDrop, prepare_output_dir};
 use super::output_mode::OutputMode;
@@ -522,21 +523,7 @@ impl ParallelExecutor {
                             ));
                         }
                     }
-                    Err(e) => {
-                        let error_msg = format!("{e:#}");
-                        let first_line = error_msg.lines().next().unwrap_or("Unknown error");
-                        let short_error = if first_line.len() > 50 {
-                            // Find a valid char boundary at or before position 47
-                            let mut end = 47.min(first_line.len());
-                            while end > 0 && !first_line.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            format!("{}...", &first_line[..end])
-                        } else {
-                            first_line.to_string()
-                        };
-                        pb.finish_with_message(format!("● {short_error}"));
-                    }
+                    Err(e) => pb.finish_with_message(format!("● {}", short_error(e))),
                 }
 
                 ExecutionResult {
@@ -580,7 +567,7 @@ impl ParallelExecutor {
                 let _ = cancel.send(true);
                 let reason = match &result.result {
                     Ok(command) => format!("exit code {}", command.exit_status),
-                    Err(error) => format!("{error}"),
+                    Err(error) => format_connection_error(error),
                 };
                 eprintln!(
                     "\n[fail-fast] Execution stopped: {} failed ({reason})",
@@ -833,7 +820,7 @@ impl ParallelExecutor {
                                 pb.finish_with_message(format!("✓ Downloaded {}", path.display()));
                             }
                             Err(e) => {
-                                pb.finish_with_message(format!("✗ Failed: {e}"));
+                                pb.finish_with_message(format!("✗ Failed: {}", short_error(e)));
                             }
                         }
 
@@ -983,7 +970,7 @@ impl ParallelExecutor {
             prepare_output_dir(output_dir).await?;
         }
 
-        use super::stream_manager::MultiNodeStreamManager;
+        use super::stream_manager::{CHANNEL, MultiNodeStreamManager, TUI_CHANNEL};
         use crate::ssh::SshClient;
         use crate::ssh::client::ConnectionConfig;
         use tokio::sync::mpsc;
@@ -1006,8 +993,9 @@ impl ParallelExecutor {
         let ssh_config_for_tasks = self.ssh_config.clone();
 
         // Spawn tasks for each node with streaming
+        let capacity = if is_tui { TUI_CHANNEL } else { CHANNEL };
         for node in &self.nodes {
-            let (tx, rx) = mpsc::channel(1000);
+            let (tx, rx) = mpsc::channel(capacity);
             manager.add_stream(node.clone(), rx);
 
             let node_clone = node.clone();

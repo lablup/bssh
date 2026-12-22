@@ -87,7 +87,7 @@ pub fn has_log_file() -> bool {
 /// but with [`allow_leaving_workers`] no other task of the runtime does, such as
 /// the one that hears Ctrl+C.
 fn write(bytes: &[u8]) -> io::Result<()> {
-    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) && may_block(bytes.len()) {
+    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) && may_block() {
         leaving_the_worker(|| write_now(bytes))
     } else {
         write_now(bytes)
@@ -107,30 +107,38 @@ fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// Whether a write may have to wait for a reader or another writer.
-fn may_block(length: usize) -> bool {
+///
+/// That is so for everything but a file on disk. Asking a pipe whether it is
+/// ready does not help: other tasks may fill it before the write, and a named
+/// pipe on macOS says yes although the write then waits.
+fn may_block() -> bool {
     let Ok(destination) = LOG_FILE.try_lock() else {
         return true;
     };
-    if destination.is_some() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        let mut request = libc::pollfd {
-            fd: libc::STDERR_FILENO,
-            events: libc::POLLOUT,
-            revents: 0,
+        use std::os::fd::AsFd as _;
+
+        let is_on_disk = match destination.as_ref() {
+            Some(file) => is_regular_file(file.as_fd()),
+            None => is_regular_file(io::stderr().as_fd()),
         };
-        // SAFETY: `request` is one valid entry, and the call returns at once.
-        let ready = unsafe { libc::poll(&mut request, 1, 0) };
-        // A pipe that is ready has at least this much room.
-        ready != 1 || length > libc::PIPE_BUF
+        !is_on_disk
     }
     #[cfg(not(unix))]
     {
-        let _ = length;
+        let _ = destination;
         true
     }
+}
+
+#[cfg(unix)]
+fn is_regular_file(descriptor: std::os::fd::BorrowedFd<'_>) -> bool {
+    use nix::sys::stat::{SFlag, fstat};
+
+    fstat(descriptor).is_ok_and(|status| {
+        SFlag::from_bits_truncate(status.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+    })
 }
 
 fn write_now(bytes: &[u8]) -> io::Result<()> {
@@ -223,15 +231,24 @@ macro_rules! warningln {
 mod tests {
     use super::*;
 
-    /// A program that uses the library may do this, and must not panic. On
-    /// macOS, every message above 512 bytes counts as one that may block.
+    /// A program that uses the library may do this, and must not panic.
     #[test]
-    fn a_long_message_can_be_written_in_a_local_set() {
+    fn a_message_can_be_written_in_a_local_set() {
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let message = " ".repeat(libc::PIPE_BUF + 1);
         tokio::task::LocalSet::new().block_on(&runtime, async {
-            write_line(format_args!("{message}"));
+            write_line(format_args!(" "));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_on_disk_never_block() {
+        use std::os::fd::AsFd as _;
+
+        assert!(is_regular_file(tempfile::tempfile().unwrap().as_fd()));
+        let (_reader, writer) = io::pipe().unwrap();
+        assert!(!is_regular_file(writer.as_fd()));
+        assert!(!is_regular_file(File::open("/dev/null").unwrap().as_fd()));
     }
 
     #[test]

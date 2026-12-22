@@ -25,7 +25,7 @@ use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::ssh::client::CommandResult;
 use crate::ui::tui::{self, TuiExitReason};
-use crate::utils::output::{PartialOutput, save_outputs};
+use crate::utils::output::{PartialOutput, save_outputs, write_new};
 
 use super::ctrl_c::{CtrlC, Jobs};
 use super::line_buffer::LineBuffer;
@@ -34,8 +34,13 @@ use super::parallel::ParallelExecutor;
 use super::result_types::ExecutionResult;
 use super::stream_manager::{MultiNodeStreamManager, NodeStream};
 
-/// How often streaming and file mode look for new output.
+/// How often streaming and file mode look whether hosts are done or a part of a
+/// line is due.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The pause after output arrives, in which more may follow. Many small chunks
+/// would otherwise cause a look and a write each.
+const GATHER_INTERVAL: Duration = Duration::from_millis(1);
 
 /// What the task of a host returns, with the exit status of its command.
 pub(super) type HostTask = JoinHandle<(Node, Result<u32>)>;
@@ -135,14 +140,18 @@ fn execution_results(
 
 /// The pause between two looks at the output, during which Ctrl+C is handled.
 /// It is as short as possible if the last look did not take all output.
-async fn wait_for_output(manager: &MultiNodeStreamManager, jobs: &Jobs, ctrl_c: &mut CtrlC) {
+async fn wait_for_output(manager: &mut MultiNodeStreamManager, jobs: &Jobs, ctrl_c: &mut CtrlC) {
     if manager.has_more() {
         ctrl_c.wait_for(tokio::task::yield_now(), jobs).await;
-    } else {
-        ctrl_c
-            .wait_for(tokio::time::sleep(POLL_INTERVAL), jobs)
-            .await;
+        return;
     }
+    let arrival = async {
+        manager.arrival().await;
+        tokio::time::sleep(GATHER_INTERVAL).await;
+    };
+    // Nothing is lost at the time limit, since what arrived is kept.
+    let pause = tokio::time::timeout(POLL_INTERVAL, arrival);
+    let _ = ctrl_c.wait_for(pause, jobs).await;
 }
 
 /// Assembles the lines of one host.
@@ -409,8 +418,10 @@ pub(super) async fn prepare_output_dir(output_dir: &Path) -> Result<()> {
         )
     })?;
 
-    let test_file = output_dir.join(".bssh_test_write");
-    fs::File::create(&test_file).await.with_context(|| {
+    // Not a fixed name, which could be a file of the user or of another run.
+    let name = format!(".bssh_test_write_{:032x}", rand::random::<u128>());
+    let test_file = output_dir.join(name);
+    write_new(&test_file, Vec::new()).await.with_context(|| {
         format!(
             "Output directory '{}' is not writable",
             output_dir.display()

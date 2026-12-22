@@ -17,6 +17,7 @@
 //! This module provides heuristics to parse progress information from command output,
 //! detecting patterns like "78%", "23/100", or common progress bar formats.
 
+use crate::ui::truncate;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -108,16 +109,6 @@ pub fn parse_progress_from_output(output: &[u8]) -> Option<f32> {
         .take(20)
         .filter_map(parse_progress)
         .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-}
-
-/// `text`, cut to at most `max` bytes with an ellipsis if it is longer. Never
-/// cuts through a character.
-pub(super) fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let end = text.floor_char_boundary(max.saturating_sub(3));
-    format!("{}...", &text[..end])
 }
 
 /// Extract a human-readable status message from the last few lines of output

@@ -15,7 +15,8 @@
 //! Summary view showing all nodes with status and progress
 
 use crate::executor::{ExecutionStatus, MultiNodeStreamManager};
-use crate::ui::tui::progress::{extract_status_message, parse_progress_from_output, truncate};
+use crate::ui::truncate;
+use crate::ui::tui::progress::{extract_status_message, parse_progress_from_output};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},

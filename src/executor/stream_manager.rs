@@ -18,6 +18,8 @@
 //! in a multi-node execution context. Each node maintains its own output buffers
 //! and execution state, allowing for non-blocking polling and flexible output modes.
 
+use std::task::{Context, Poll};
+
 use crate::node::Node;
 use crate::ssh::tokio_client::CommandOutput;
 use tokio::sync::mpsc;
@@ -37,6 +39,16 @@ const MAX_CHUNKS_PER_POLL: usize = 1000;
 /// Bytes after which one poll ends. A caller that takes the output after every
 /// poll must get all of it, so this is less than what a buffer keeps.
 const MAX_BYTES_PER_POLL: usize = MAX_BUFFER_SIZE / 2;
+
+/// Chunks that wait in the channel of a host, at most 4 MB at the usual size of
+/// up to 32 KB. Small, because each host needs that much while the reader is
+/// slow, and enough because [`MultiNodeStreamManager::arrival`] ends the pause
+/// as soon as there is something.
+pub(crate) const CHANNEL: usize = 128;
+
+/// The same for the TUI, which looks for output only a few times per second. A
+/// smaller channel would slow the hosts down.
+pub(crate) const TUI_CHANNEL: usize = 1000;
 
 /// A rolling buffer that maintains a fixed maximum size
 /// When the buffer exceeds MAX_BUFFER_SIZE, old data is discarded
@@ -58,18 +70,17 @@ impl RollingBuffer {
 
     /// Append data to the buffer, dropping old data if necessary.
     ///
-    /// Returns whether the limit was crossed, which happens again only after
-    /// the old data was moved out.
+    /// Returns whether this is the first time that data is lost.
     fn append(&mut self, new_data: &[u8]) -> bool {
-        let was_within_limit = self.data.len() <= MAX_BUFFER_SIZE;
+        let was_complete = self.bytes_dropped == 0 && self.data.len() <= MAX_BUFFER_SIZE;
         self.total_bytes_received += new_data.len();
         self.data.extend_from_slice(new_data);
 
-        let is_crossed = was_within_limit && self.data.len() > MAX_BUFFER_SIZE;
+        let is_first_loss = was_complete && self.data.len() > MAX_BUFFER_SIZE;
         if self.data.len() > TRIM_THRESHOLD {
             self.trim();
         }
-        is_crossed
+        is_first_loss
     }
 
     /// Keep only the most recent data.
@@ -118,6 +129,8 @@ pub struct NodeStream {
     pub node: Node,
     /// Channel receiver for command output
     receiver: mpsc::Receiver<CommandOutput>,
+    /// What [`Self::has_arrived`] had to take from the channel
+    next: Option<CommandOutput>,
     /// Buffer for standard output (with overflow protection)
     stdout_buffer: RollingBuffer,
     /// Buffer for standard error (with overflow protection)
@@ -140,6 +153,7 @@ impl NodeStream {
         Self {
             node,
             receiver,
+            next: None,
             stdout_buffer: RollingBuffer::new(),
             stderr_buffer: RollingBuffer::new(),
             status: ExecutionStatus::Pending,
@@ -189,7 +203,11 @@ impl NodeStream {
                 self.has_more = true;
                 break;
             }
-            match self.receiver.try_recv() {
+            let received = match self.next.take() {
+                Some(output) => Ok(output),
+                None => self.receiver.try_recv(),
+            };
+            match received {
                 Ok(output) => {
                     received_data = true;
                     match output {
@@ -240,6 +258,25 @@ impl NodeStream {
         }
 
         received_data
+    }
+
+    /// Whether the next poll finds output or the end of the channel. Otherwise
+    /// `context` is woken when that changes.
+    fn has_arrived(&mut self, context: &mut Context<'_>) -> bool {
+        if self.next.is_some() {
+            return true;
+        }
+        // The end is found only once. Its task may still have to finish.
+        if self.closed {
+            return false;
+        }
+        match self.receiver.poll_recv(context) {
+            Poll::Ready(output) => {
+                self.next = output;
+                true
+            }
+            Poll::Pending => false,
+        }
     }
 
     /// Get reference to stdout buffer
@@ -332,6 +369,19 @@ impl MultiNodeStreamManager {
             }
         }
         any_received
+    }
+
+    /// Wait until the next poll of a stream finds something.
+    pub(crate) async fn arrival(&mut self) {
+        std::future::poll_fn(|context| {
+            let mut streams = self.streams.iter_mut();
+            if streams.any(|stream| stream.has_arrived(context)) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// Whether a stream had more output than the last poll took.
@@ -538,7 +588,8 @@ mod tests {
         assert_eq!(buffer.data.len(), MAX_BUFFER_SIZE);
         assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
 
-        assert!(buffer.append(b"end"), "the next cycle warns again");
+        // An endless output would cause a warning for every 2.5 MB.
+        assert!(!buffer.append(b"end"), "warns again");
         assert_ne!(buffer.data.len(), MAX_BUFFER_SIZE, "moves data each time");
         assert_eq!(buffer.as_slice().len(), MAX_BUFFER_SIZE);
         assert!(buffer.as_slice().ends_with(b"end"));
@@ -569,6 +620,48 @@ mod tests {
         assert!(stream.poll());
         assert_eq!(stream.stdout().len(), MAX_CHUNKS_PER_POLL + 1);
         assert!(stream.is_complete());
+    }
+
+    /// The first chunk is taken to wake the caller, and must not be lost.
+    #[tokio::test(start_paused = true)]
+    async fn the_arrival_of_output_and_the_end_of_a_host_end_the_wait() {
+        async fn arrives(manager: &mut MultiNodeStreamManager) -> bool {
+            let limit = std::time::Duration::from_secs(1);
+            let wait = tokio::time::timeout(limit, manager.arrival());
+            wait.await.is_ok()
+        }
+
+        let mut manager = MultiNodeStreamManager::new();
+        let mut senders = Vec::new();
+        for _ in 0..2 {
+            let node = Node::new("localhost".to_string(), 22, "test".to_string());
+            let (sender, receiver) = mpsc::channel(CHANNEL);
+            manager.add_stream(node, receiver);
+            senders.push(sender);
+        }
+        assert!(!arrives(&mut manager).await);
+
+        let second = senders.pop().unwrap();
+        let sending = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for text in ["one ", "two ", "three"] {
+                let chunk = CommandOutput::StdOut(Bytes::from_static(text.as_bytes()));
+                second.send(chunk).await.unwrap();
+            }
+            second
+        });
+        assert!(arrives(&mut manager).await);
+        assert!(arrives(&mut manager).await, "it is still there");
+        let second = sending.await.unwrap();
+        assert!(manager.poll_all());
+        assert_eq!(manager.streams()[1].stdout(), b"one two three");
+        assert!(!arrives(&mut manager).await);
+
+        drop(second);
+        assert!(arrives(&mut manager).await);
+        manager.poll_all();
+        assert!(manager.streams()[1].is_complete());
+        assert!(!arrives(&mut manager).await, "the end arrives only once");
     }
 
     /// Streaming mode takes the output after each poll.

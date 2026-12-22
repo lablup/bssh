@@ -318,7 +318,7 @@ bssh --cluster production "apt-get update"
 # - Diff view: Compare output from two nodes side-by-side
 # - Auto-scroll: Automatic following of new output
 # - Progress detection: Percentage, fraction, apt/dpkg indicators
-# - Real-time updates: Output streams in real-time (50ms polling)
+# - Real-time updates: Output streams in real-time
 # - Memory protection: 10MB buffer per node with graceful overflow
 ```
 
@@ -1482,7 +1482,7 @@ output-dir/
 ```
 
 ### File Types
-The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Each file holds the last 10 MB of an output.
+The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if another run ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. Each file holds the last 10 MB of an output.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)

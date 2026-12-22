@@ -21,9 +21,11 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::security::Password;
 use crate::ssh::tokio_client::{SshConnectionConfig, SshConnectionConfigResolver};
+use crate::ui::truncate;
 
 use super::connection_manager::{
     ExecutionConfig, download_from_node, execute_on_node_with_jump_hosts, upload_to_node,
@@ -44,11 +46,14 @@ pub(crate) fn create_progress_style() -> Result<ProgressStyle> {
 
 /// Format node display name for progress bars.
 pub(crate) fn format_node_display(node: &Node) -> String {
-    if node.to_string().len() > 20 {
-        format!("{}...", &node.to_string()[..17])
-    } else {
-        node.to_string()
-    }
+    truncate(&node.to_string(), 20)
+}
+
+/// The start of `error` for the line of a progress bar. Parts of it may come
+/// from the server, so it is escaped.
+pub(crate) fn short_error(error: &anyhow::Error) -> String {
+    let text = format_connection_error(error);
+    truncate(text.lines().next().unwrap_or("Unknown error"), 50)
 }
 
 /// Execute a command task on a single node with progress tracking.
@@ -88,14 +93,7 @@ pub(crate) async fn execute_command_task(
             }
         }
         Err(e) => {
-            let error_msg = format!("{e:#}");
-            let first_line = error_msg.lines().next().unwrap_or("Unknown error");
-            let short_error = if first_line.len() > 50 {
-                format!("{}...", &first_line[..47])
-            } else {
-                first_line.to_string()
-            };
-            pb.finish_with_message(format!("{} {}", "●".red(), short_error.red()));
+            pb.finish_with_message(format!("{} {}", "●".red(), short_error(e).red()));
         }
     }
 
@@ -160,14 +158,7 @@ pub(crate) async fn upload_file_task(
             pb.finish_with_message(format!("{} {}", "●".green(), "Uploaded".green()));
         }
         Err(e) => {
-            let error_msg = format!("{e:#}");
-            let first_line = error_msg.lines().next().unwrap_or("Unknown error");
-            let short_error = if first_line.len() > 50 {
-                format!("{}...", &first_line[..47])
-            } else {
-                first_line.to_string()
-            };
-            pb.finish_with_message(format!("{} {}", "●".red(), short_error.red()));
+            pb.finish_with_message(format!("{} {}", "●".red(), short_error(e).red()));
         }
     }
 
@@ -240,7 +231,7 @@ pub(crate) async fn download_file_task(
             pb.finish_with_message(format!("✓ Downloaded to {}", path.display()));
         }
         Err(e) => {
-            pb.finish_with_message(format!("✗ Error: {e}"));
+            pb.finish_with_message(format!("✗ Error: {}", short_error(e)));
         }
     }
 
@@ -281,4 +272,28 @@ pub(crate) fn setup_download_progress_bar(
         DOWNLOAD_PROGRESS_TICK_RATE_MS,
     ));
     pb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both used to end the task with a panic.
+    #[test]
+    fn the_text_of_a_progress_bar_is_not_cut_through_a_character() {
+        for start in ["", "x", "xx"] {
+            let text = format!("{start}{}", "\u{d55c}".repeat(20));
+            let error = short_error(&anyhow::anyhow!("{text}\nmore"));
+            assert!(error.ends_with("\u{d55c}...") && error.len() <= 50);
+            let node = Node::new(text, 22, "user".to_string());
+            let node = format_node_display(&node);
+            assert!(node.ends_with("\u{d55c}...") && node.len() <= 20);
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_progress_bar_cannot_control_the_terminal() {
+        let error = anyhow::anyhow!("\u{1b}[2J\rfine").context("failed");
+        assert_eq!(short_error(&error), "failed: \\u{1b}[2J\\rfine");
+    }
 }

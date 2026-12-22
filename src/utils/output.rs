@@ -13,15 +13,20 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use tokio::fs;
 
+use crate::commands::error_format::format_connection_error;
 use crate::executor::{ExecutionResult, StdoutClosed};
 use crate::ssh::client::CommandResult;
 use crate::ui::Colorize;
+
+/// The longest start of a file name. With a number, the time and the kind, the
+/// name stays below the 255 bytes that file systems allow.
+const MAX_NAME: usize = 200;
 
 /// What [`save_outputs`] did.
 pub(crate) struct SavedOutputs {
@@ -39,7 +44,7 @@ pub(crate) struct PartialOutput {
 }
 
 /// Save the output of every host and a summary to files in `output_dir`, and
-/// name them on standard output.
+/// name them on standard output. Existing files are never replaced.
 ///
 /// # Errors
 /// All files that can be written are written before this fails. A closed
@@ -55,7 +60,7 @@ pub async fn save_outputs_to_files(
         return Err(error);
     }
     written.map_err(|error| match error.kind() {
-        std::io::ErrorKind::BrokenPipe => StdoutClosed.into(),
+        ErrorKind::BrokenPipe => StdoutClosed.into(),
         _ => anyhow::Error::new(error).context("Could not write to standard output"),
     })
 }
@@ -76,6 +81,7 @@ pub(crate) async fn save_outputs(
         output_dir,
         command,
         timestamp: &timestamp,
+        suffix: timestamp.clone(),
         report: format!(
             "\n{} {} {:?}\n\n",
             "▶".cyan(),
@@ -91,12 +97,19 @@ pub(crate) async fn save_outputs(
     {
         files.errors.push(error);
     } else {
+        let summary = files.save_summary(results).await;
         let nothing = PartialOutput::default();
         for (index, (result, name)) in results.iter().zip(file_names(results)).enumerate() {
             let partial = partial.get(index).unwrap_or(&nothing);
             files.save_host(result, partial, &name).await;
         }
-        files.save_summary(results).await;
+        if let Some(path) = summary {
+            files.report.push_str(&format!(
+                "\n  {} {} {path:?}\n\n",
+                "●".blue(),
+                "Saved execution summary to".blue()
+            ));
+        }
     }
     SavedOutputs {
         report: files.report,
@@ -104,13 +117,22 @@ pub(crate) async fn save_outputs(
     }
 }
 
+/// `host` without what a file name cannot or should not contain.
+fn file_name_of(host: &str) -> String {
+    let is_unfit = |character: char| matches!(character, ':' | '/') || character.is_control();
+    let mut name = host.replace(is_unfit, "_");
+    name.truncate(name.floor_char_boundary(MAX_NAME));
+    name
+}
+
 /// The start of the file names of each host: the host, and if several results
-/// are for the same host, also the port and then a number.
+/// have the same name then, also the port and then a number. File systems may
+/// ignore case, so names that differ only by that count as the same.
 fn file_names(results: &[ExecutionResult]) -> Vec<String> {
-    let host = |result: &ExecutionResult| result.node.host.replace([':', '/'], "_");
     let mut uses = HashMap::new();
     for result in results {
-        *uses.entry(host(result)).or_insert(0) += 1;
+        let key = file_name_of(&result.node.host).to_lowercase();
+        *uses.entry(key).or_insert(0) += 1;
     }
     // Names of hosts that need no port go first, so that they are never taken.
     let mut taken: HashSet<String> = uses
@@ -121,14 +143,14 @@ fn file_names(results: &[ExecutionResult]) -> Vec<String> {
     results
         .iter()
         .map(|result| {
-            let host = host(result);
-            if uses[&host] == 1 {
+            let host = file_name_of(&result.node.host);
+            if uses[&host.to_lowercase()] == 1 {
                 return host;
             }
             let base = format!("{host}_{}", result.node.port);
             let mut name = base.clone();
             let mut number = 2;
-            while !taken.insert(name.clone()) {
+            while !taken.insert(name.to_lowercase()) {
                 name = format!("{base}_{number}");
                 number += 1;
             }
@@ -141,6 +163,8 @@ struct Files<'a> {
     output_dir: &'a Path,
     command: &'a str,
     timestamp: &'a str,
+    /// The time in the file names, with a number if another run had the same.
+    suffix: String,
     report: String,
     errors: Vec<anyhow::Error>,
 }
@@ -162,15 +186,15 @@ impl Files<'_> {
                 continue;
             }
             let content = [header.as_bytes(), bytes].concat();
-            if let Some(path) = self.write(name, kind, &content).await {
+            if let Some(path) = self.write(name, kind, content).await {
                 self.report
                     .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
             }
         }
 
         if let Err(error) = &result.result {
-            let content = format!("{header}Error: {error}\n");
-            if let Some(path) = self.write(name, "error", content.as_bytes()).await {
+            let content = format!("{header}Error: {}\n", format_connection_error(error));
+            if let Some(path) = self.write(name, "error", content.into()).await {
                 self.report.push_str(&format!(
                     "  {} Saved error for {node} to {path:?}\n",
                     "●".red()
@@ -179,11 +203,7 @@ impl Files<'_> {
         } else if stdout.is_empty() && stderr.is_empty() {
             // Without output, a marker file shows that the command ended.
             let content = format!("{header}Command produced no output.\n");
-            if self
-                .write(name, "empty", content.as_bytes())
-                .await
-                .is_some()
-            {
+            if self.write(name, "empty", content.into()).await.is_some() {
                 self.report.push_str(&format!(
                     "  ✓ Command produced no output for {} (created marker file)\n",
                     result.node
@@ -192,7 +212,12 @@ impl Files<'_> {
         }
     }
 
-    async fn save_summary(&mut self, results: &[ExecutionResult]) {
+    /// Write the summary and return its path. This comes first, because it also
+    /// finds a time that no other run has in its file names.
+    async fn save_summary(&mut self, results: &[ExecutionResult]) -> Option<PathBuf> {
+        /// More runs than this do not end within a second.
+        const MAX_RUNS: usize = 1000;
+
         let mut summary = format!(
             "Command Execution Summary\n{}\n\nCommand: {}\nTimestamp: {}\nTotal Nodes: {}\n\n",
             "=".repeat(60),
@@ -214,8 +239,11 @@ impl Files<'_> {
                         result.node, command.exit_status,
                     ));
                 }
-                Err(e) => {
-                    summary.push_str(&format!("  {} - Error: {}\n", result.node, e));
+                Err(error) => {
+                    // Parts of the reason may come from the server, and must
+                    // not look like the result of another host.
+                    let reason = format_connection_error(error).replace('\n', "\n      ");
+                    summary.push_str(&format!("  {} - Error: {reason}\n", result.node));
                 }
             }
         }
@@ -227,12 +255,21 @@ impl Files<'_> {
             "\nSummary: {success_count} successful, {failed_count} failed\n"
         ));
 
-        if let Some(path) = self.write("summary", "txt", summary.as_bytes()).await {
-            self.report.push_str(&format!(
-                "\n  {} {} {path:?}\n\n",
-                "●".blue(),
-                "Saved execution summary to".blue()
-            ));
+        let summary = summary.into_bytes();
+        let mut number = 1;
+        loop {
+            let path = self.path("summary", "txt");
+            match write_new(&path, summary.clone()).await {
+                Ok(()) => return Some(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_RUNS => {
+                    number += 1;
+                    self.suffix = format!("{}_{number}", self.timestamp);
+                }
+                Err(error) => {
+                    self.note_error(&path, error);
+                    return None;
+                }
+            }
         }
     }
 
@@ -248,20 +285,37 @@ impl Files<'_> {
         )
     }
 
+    fn path(&self, name: &str, kind: &str) -> PathBuf {
+        self.output_dir
+            .join(format!("{name}_{}.{kind}", self.suffix))
+    }
+
     /// Write one file and return its path. An error does not keep the other
     /// files from being written.
-    async fn write(&mut self, name: &str, kind: &str, content: &[u8]) -> Option<PathBuf> {
-        let file_name = format!("{name}_{}.{kind}", self.timestamp);
-        let path = self.output_dir.join(file_name);
-        match fs::write(&path, content).await {
+    async fn write(&mut self, name: &str, kind: &str, content: Vec<u8>) -> Option<PathBuf> {
+        let path = self.path(name, kind);
+        match write_new(&path, content).await {
             Ok(()) => Some(path),
             Err(error) => {
-                let context = format!("Failed to write {}", path.display());
-                self.errors.push(anyhow::Error::new(error).context(context));
+                self.note_error(&path, error);
                 None
             }
         }
     }
+
+    fn note_error(&mut self, path: &Path, error: std::io::Error) {
+        let context = format!("Failed to write {}", path.display());
+        self.errors.push(anyhow::Error::new(error).context(context));
+    }
+}
+
+/// Write a file that must not exist yet. This neither replaces a file nor
+/// follows a link that somebody else has put there.
+pub(crate) async fn write_new(path: &Path, content: Vec<u8>) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let write = move || std::fs::File::create_new(path)?.write_all(&content);
+    let task = tokio::task::spawn_blocking(write);
+    task.await.map_err(std::io::Error::other)?
 }
 
 #[cfg(test)]

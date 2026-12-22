@@ -11,6 +11,7 @@ use super::super::ctrl_c::tests::{ends_the_process, injected};
 use super::super::exit_strategy::ExitCodeStrategy;
 use super::super::output_writer::tests::{Blocked, Recorder, closed};
 use super::super::output_writer::{StdoutClosed, WhenClosed};
+use super::super::stream_manager::CHANNEL;
 use super::*;
 use crate::ssh::tokio_client::CommandOutput;
 
@@ -42,7 +43,7 @@ impl Fixture {
     where
         F: Future<Output = Result<u32>> + Send + 'static,
     {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1000);
+        let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL);
         let node = self.executor.nodes[self.tasks.len()].clone();
         self.manager.add_stream(node.clone(), receiver);
         let host = host(sender.clone());
@@ -230,6 +231,30 @@ async fn a_prompt_appears_while_the_command_runs() {
         .unwrap();
     output.finish().await.unwrap();
     assert_eq!(sink.text(), "[a] name: \n[a] hello\n");
+}
+
+/// A pause of 50 ms after every full channel would take 40 times as long.
+#[tokio::test(start_paused = true)]
+async fn many_small_chunks_do_not_wait_for_the_next_regular_look() {
+    const CHUNKS: usize = 100 * CHANNEL;
+    let mut hosts = Fixture::new(&["a"]);
+    hosts.add(async |sender| {
+        for _ in 0..CHUNKS {
+            sender.send(stdout("line\n")).await?;
+        }
+        Ok(0)
+    });
+    let (output, sink) = recorded();
+    let (mut ctrl_c, _key) = injected(false);
+    let start = Instant::now();
+    hosts.stream(&output, &mut ctrl_c).await.unwrap();
+    assert!(
+        start.elapsed() < POLL_INTERVAL * 20,
+        "{:?}",
+        start.elapsed()
+    );
+    output.finish().await.unwrap();
+    assert!(sink.text() == "[a] line\n".repeat(CHUNKS));
 }
 
 /// Counts the hosts that are still there.
@@ -451,6 +476,22 @@ async fn hosts_that_run_when_the_tui_is_left_have_failed() {
     let codes: Vec<_> = results.iter().map(ExecutionResult::get_exit_code).collect();
     assert_eq!(codes, [0, 1, 1]);
     assert!(results[1].result.is_err() && results[2].result.is_err());
+}
+
+/// The directory may belong to several users, so others may have put links there.
+#[tokio::test]
+async fn the_check_of_the_output_directory_changes_no_other_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let other = directory.path().join("other");
+    std::fs::write(&other, "text").unwrap();
+    let output_dir = directory.path().join("output");
+    std::fs::create_dir(&output_dir).unwrap();
+    let link = output_dir.join(".bssh_test_write");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    prepare_output_dir(&output_dir).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "text");
+    assert!(link.symlink_metadata().is_ok());
+    assert_eq!(std::fs::read_dir(output_dir).unwrap().count(), 1);
 }
 
 /// More than the channels hold, so the host waits for somebody to take it.

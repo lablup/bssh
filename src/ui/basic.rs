@@ -12,10 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::commands::error_format::format_connection_error;
 use crate::executor::ExecutionResult;
 use crate::node::Node;
 use crate::ui::Colorize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// `text`, cut to at most `max` bytes with an ellipsis if it is longer. Never
+/// cuts through a character.
+pub(crate) fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max.saturating_sub(3));
+    format!("{}...", &text[..end])
+}
 
 pub enum NodeStatus {
     Pending,
@@ -233,8 +244,9 @@ impl OutputFormatter {
                     }
                 }
             }
-            Err(e) => {
-                output.push_str(&format!("{} Error: {}\n", "✗".red(), e.to_string().red()));
+            Err(error) => {
+                let error = format_connection_error(error);
+                output.push_str(&format!("{} Error: {}\n", "✗".red(), error.red()));
             }
         }
 
@@ -368,6 +380,20 @@ pub fn print_welcome_banner() {
 #[cfg(test)]
 mod tests {
     use super::OutputFormatter;
+    use crate::executor::ExecutionResult;
+    use crate::node::Node;
+
+    #[test]
+    fn the_reason_of_a_failure_is_complete_and_cannot_control_the_terminal() {
+        let result = ExecutionResult {
+            node: Node::new("host".to_string(), 22, "user".to_string()),
+            result: Err(anyhow::anyhow!("\u{1b}]0;title\u{7}").context("no connection")),
+            is_main_rank: false,
+        };
+        let text = OutputFormatter::format_node_output(&result, false);
+        let expected = "no connection: \\u{1b}]0;title\\u{7}";
+        assert!(text.contains(expected), "{text}");
+    }
 
     #[test]
     fn output_is_wrapped_also_on_the_narrowest_terminal() {

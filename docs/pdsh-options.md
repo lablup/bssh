@@ -390,7 +390,7 @@ pdsh -w servers --stream "systemctl status nginx" | grep "active (running)"
 
 **Behavior**:
 - Saves each host's output to separate files
-- Creates timestamped filenames (local time), with headers and a summary
+- Creates timestamped filenames (local time), with headers and a summary, and never replaces existing files
 
 **Syntax**:
 ```bash

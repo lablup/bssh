@@ -112,13 +112,25 @@ pub async fn execute_command(params: ExecuteCommandParams<'_>) -> Result<()> {
 
     match execute_in_mode(params, &output_mode).await {
         Ok(0) => Ok(()),
-        Ok(exit_code) => std::process::exit(exit_code),
+        Ok(exit_code) => std::process::exit(process_exit_code(exit_code, &output_mode)),
         // Without a message, as programs that SIGPIPE ends. It wins over the
         // exit code strategies, since results may be missing.
         Err(error) if error.is::<StdoutClosed>() => {
             std::process::exit(stdout_closed_exit_code(&output_mode))
         }
         Err(error) => Err(error),
+    }
+}
+
+/// The system keeps only the lowest 8 bits, and hosts may send larger numbers.
+/// A failure must not become a success that way, except where OpenSSH does the
+/// same.
+fn process_exit_code(exit_code: i32, output_mode: &OutputMode) -> i32 {
+    let looks_like_success = exit_code != 0 && exit_code & 0xff == 0;
+    if looks_like_success && !output_mode.is_raw_stream() {
+        1
+    } else {
+        exit_code
     }
 }
 
@@ -288,6 +300,16 @@ mod tests {
             assert_eq!(stdout_closed_exit_code(&mode), 141, "{mode:?}");
         }
         assert_eq!(stdout_closed_exit_code(&OutputMode::RawStream), 255);
+    }
+
+    #[test]
+    fn a_large_exit_status_does_not_become_a_success() {
+        let stream = OutputMode::Stream { no_prefix: false };
+        for (code, expected) in [(0, 0), (42, 42), (255, 255), (256, 1), (257, 257)] {
+            assert_eq!(process_exit_code(code, &OutputMode::Normal), expected);
+            assert_eq!(process_exit_code(code, &stream), expected);
+            assert_eq!(process_exit_code(code, &OutputMode::RawStream), code);
+        }
     }
 
     #[test]

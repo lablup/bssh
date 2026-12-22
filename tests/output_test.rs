@@ -18,7 +18,6 @@
 
 #![cfg(unix)]
 
-use std::io::Write as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -96,16 +95,44 @@ async fn ctrl_c_ends_a_run_whose_output_nobody_reads() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// Fill the pipe behind `writer`, which nobody reads.
+fn fill(mut writer: impl std::io::Write + std::os::fd::AsFd) {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+    while writer.write(&[b'x'; 512]).is_ok() {}
+    fcntl(&writer, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+}
+
+/// The same for the file of `-E`, which may be a pipe as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_that_cannot_write_to_its_log() {
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let path = work.root.join("log");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    // Opening both ends at once does not wait for the other.
+    let pipe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    fill(&pipe);
+    let mut command = work.command(&["-E", "log", "--batch", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    let mut client = Client::spawn(command, false);
+    wait_until(has_received(&logs, "connected", 1)).await;
+    pause(500).await;
+    client.interrupt();
+    assert_eq!(client.exit_code().await, Some(130));
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
+}
+
 /// The task of the host then blocks the only thread of the runtime while it
 /// writes the note about the new key.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_ends_a_run_that_cannot_write_to_a_full_stderr() {
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-
-    let (_reader, mut full) = std::io::pipe().unwrap();
-    fcntl(&full, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
-    while full.write(&[b'x'; 512]).is_ok() {}
-    fcntl(&full, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+    let (_reader, full) = std::io::pipe().unwrap();
+    fill(&full);
 
     let (work, logs) = two_hosts(TestServer::default()).await;
     let mut command = work.command(&["--batch", "a", "flood"]);
