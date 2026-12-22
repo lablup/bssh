@@ -217,6 +217,8 @@ enum Behavior {
     RefuseAdd,
     /// Lists its keys but refuses to sign.
     RefuseSign,
+    /// Lists its keys but never answers an add.
+    SilentAdd,
     /// Accepts connections and never answers.
     Silent,
 }
@@ -356,7 +358,9 @@ fn serve_agent(
                     constrained: kind == 25,
                     constraints: body.to_vec(),
                 });
-                if behavior == Behavior::RefuseAdd {
+                if behavior == Behavior::SilentAdd {
+                    continue;
+                } else if behavior == Behavior::RefuseAdd {
                     FAILURE.to_vec()
                 } else {
                     SUCCESS.to_vec()
@@ -506,6 +510,8 @@ impl Workspace {
                 output.push_str(&String::from_utf8_lossy(&buffer[..count]));
                 if !answered && !question.is_empty() && output.contains(question) {
                     answered = true;
+                    // A person answers after the client has set up the terminal.
+                    std::thread::sleep(Duration::from_millis(300));
                     terminal.write_all(answer.as_bytes()).unwrap();
                 }
             }
@@ -603,7 +609,12 @@ async fn only_the_key_the_server_accepts_is_added() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_failures_never_fail_the_connection() {
-    for behavior in [None, Some(Behavior::RefuseAdd), Some(Behavior::Silent)] {
+    for behavior in [
+        None,
+        Some(Behavior::RefuseAdd),
+        Some(Behavior::SilentAdd),
+        Some(Behavior::Silent),
+    ] {
         let work = Workspace::new();
         let key = new_key();
         let (port, _log) = start_server(&[&key]).await;
@@ -621,7 +632,7 @@ async fn agent_failures_never_fail_the_connection() {
             !String::from_utf8_lossy(&output.stderr).contains("agent"),
             "agent problems are debug messages: {output:?}"
         );
-        if behavior == Some(Behavior::RefuseAdd) {
+        if matches!(behavior, Some(Behavior::RefuseAdd | Behavior::SilentAdd)) {
             assert_eq!(agent.unwrap().adds(), 1, "the add was attempted");
         }
     }
@@ -722,6 +733,29 @@ async fn encrypted_key_held_by_the_agent_is_used_without_a_prompt() {
     // The control case shows that the setting is what enables this.
     work.config(&[("a", port)], "    AddKeysToAgent no");
     assert!(!work.run(Some(&agent), &args).await.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_key_is_added_after_its_passphrase_is_entered() {
+    let work = Workspace::new();
+    let key = new_key();
+    let (port, _log) = start_server(&[&key]).await;
+    let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+    let encrypted = key.encrypt(&mut rand::rng(), "secret").unwrap();
+    let path = work.write_key("id", &encrypted);
+    work.config(&[("a", port)], "    AddKeysToAgent 1h");
+
+    let (success, terminal) = work
+        .run_on_tty(
+            &agent,
+            &["-vvv", "-i", path.to_str().unwrap(), "a", "true"],
+            "passphrase",
+            "secret\n",
+        )
+        .await;
+    assert!(success, "{terminal}");
+    assert!(!terminal.contains("secret"), "{terminal}");
+    assert_eq!(agent.constraints(), [(true, vec![1, 0, 0, 0x0e, 0x10])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

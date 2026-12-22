@@ -1049,7 +1049,9 @@ A missing or failing agent never fails the connection; use
 .B -vvv
 to see why a key was not added. FIDO security keys
 .RB ( sk-* )
-are not added.
+are not added. Added keys have an empty comment, so
+.B ssh-add -l
+shows no file name for them.
 Possible values:
 .RS
 .IP \[bu] 2
