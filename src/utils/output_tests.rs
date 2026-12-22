@@ -39,7 +39,7 @@ async fn every_command_that_ended_gets_the_same_files() {
         result("c", 22, Err(anyhow::anyhow!("unreachable"))),
         result("d", 22, Ok((0, "out\n", ""))),
     ];
-    let saved = save_outputs(&results, directory.path(), "run").await;
+    let saved = save_outputs(&results, &[], directory.path(), "run").await;
     assert!(saved.errors.is_empty());
     let files = files(directory.path());
     let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
@@ -79,7 +79,7 @@ async fn hosts_with_the_same_name_have_their_own_files() {
         result("a", 2, Ok((0, "3", ""))),
         result("a_1", 22, Ok((0, "4", ""))),
     ];
-    save_outputs(&results, directory.path(), "run").await;
+    save_outputs(&results, &[], directory.path(), "run").await;
     let content: Vec<_> = files(directory.path())
         .into_iter()
         .filter(|(name, _)| name != "summary.txt")
@@ -105,7 +105,7 @@ async fn a_file_that_cannot_be_written_does_not_keep_the_others_back() {
         result(&"a".repeat(300), 22, Ok((0, "out", ""))),
         result("b", 22, Ok((0, "out", ""))),
     ];
-    let saved = save_outputs(&results, directory.path(), "run").await;
+    let saved = save_outputs(&results, &[], directory.path(), "run").await;
     assert_eq!(saved.errors.len(), 1);
     let names: Vec<_> = files(directory.path())
         .into_iter()
@@ -114,4 +114,28 @@ async fn a_file_that_cannot_be_written_does_not_keep_the_others_back() {
     assert_eq!(names, ["b.stdout", "summary.txt"]);
     let result = save_outputs_to_files(&results, directory.path(), "run").await;
     assert!(result.unwrap_err().to_string().contains("Failed to write"));
+}
+
+/// It may be the only trace of why the command took too long.
+#[tokio::test]
+async fn what_a_host_printed_before_it_failed_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let results = [
+        result("a", 22, Ok((0, "out", ""))),
+        result("b", 22, Err(anyhow::anyhow!("timed out"))),
+    ];
+    let partial = [
+        PartialOutput::default(),
+        PartialOutput {
+            stdout: b"some\n".to_vec(),
+            stderr: Vec::new(),
+        },
+    ];
+    let saved = save_outputs(&results, &partial, directory.path(), "run").await;
+    assert!(saved.errors.is_empty());
+    let files = files(directory.path());
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["a.stdout", "b.error", "b.stdout", "summary.txt"]);
+    assert!(files[2].1.ends_with("\n\nsome\n"));
+    assert!(!files[2].1.contains("Exit Status"));
 }

@@ -31,6 +31,13 @@ pub(crate) struct SavedOutputs {
     pub(crate) errors: Vec<anyhow::Error>,
 }
 
+/// What a host without an exit status printed, for which its result has no place.
+#[derive(Default)]
+pub(crate) struct PartialOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
 /// Save the output of every host and a summary to files in `output_dir`, and
 /// name them on standard output.
 ///
@@ -42,7 +49,7 @@ pub async fn save_outputs_to_files(
     output_dir: &Path,
     command: &str,
 ) -> Result<()> {
-    let saved = save_outputs(results, output_dir, command).await;
+    let saved = save_outputs(results, &[], output_dir, command).await;
     let written = std::io::stdout().write_all(saved.report.as_bytes());
     if let Some(error) = saved.errors.into_iter().next() {
         return Err(error);
@@ -53,9 +60,11 @@ pub async fn save_outputs_to_files(
     })
 }
 
-/// [`save_outputs_to_files`] that leaves the report to the caller.
+/// [`save_outputs_to_files`] that leaves the report to the caller. `partial` is
+/// in the order of the `results` or empty, and only used for those that failed.
 pub(crate) async fn save_outputs(
     results: &[ExecutionResult],
+    partial: &[PartialOutput],
     output_dir: &Path,
     command: &str,
 ) -> SavedOutputs {
@@ -82,8 +91,10 @@ pub(crate) async fn save_outputs(
     {
         files.errors.push(error);
     } else {
-        for (result, name) in results.iter().zip(file_names(results)) {
-            files.save_host(result, &name).await;
+        let nothing = PartialOutput::default();
+        for (index, (result, name)) in results.iter().zip(file_names(results)).enumerate() {
+            let partial = partial.get(index).unwrap_or(&nothing);
+            files.save_host(result, partial, &name).await;
         }
         files.save_summary(results).await;
     }
@@ -135,48 +146,48 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    async fn save_host(&mut self, result: &ExecutionResult, name: &str) {
+    async fn save_host(&mut self, result: &ExecutionResult, partial: &PartialOutput, name: &str) {
         let node = result.node.to_string().bold().to_string();
-        match &result.result {
-            Ok(command) => {
-                let header = self.header(result, Some(command));
-                for (kind, bytes, mark) in [
-                    ("stdout", &command.output, "●".green()),
-                    ("stderr", &command.stderr, "●".yellow()),
-                ] {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let content = [header.as_bytes(), bytes].concat();
-                    if let Some(path) = self.write(name, kind, &content).await {
-                        self.report
-                            .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
-                    }
-                }
-
-                // If both stdout and stderr are empty, create a marker file
-                if command.output.is_empty() && command.stderr.is_empty() {
-                    let content = format!("{header}Command produced no output.\n");
-                    if self
-                        .write(name, "empty", content.as_bytes())
-                        .await
-                        .is_some()
-                    {
-                        self.report.push_str(&format!(
-                            "  ✓ Command produced no output for {} (created marker file)\n",
-                            result.node
-                        ));
-                    }
-                }
+        let command = result.result.as_ref().ok();
+        let (stdout, stderr) = match command {
+            Some(command) => (&command.output, &command.stderr),
+            None => (&partial.stdout, &partial.stderr),
+        };
+        let header = self.header(result, command);
+        for (kind, bytes, mark) in [
+            ("stdout", stdout, "●".green()),
+            ("stderr", stderr, "●".yellow()),
+        ] {
+            if bytes.is_empty() {
+                continue;
             }
-            Err(error) => {
-                let content = format!("{}Error: {error}\n", self.header(result, None));
-                if let Some(path) = self.write(name, "error", content.as_bytes()).await {
-                    self.report.push_str(&format!(
-                        "  {} Saved error for {node} to {path:?}\n",
-                        "●".red()
-                    ));
-                }
+            let content = [header.as_bytes(), bytes].concat();
+            if let Some(path) = self.write(name, kind, &content).await {
+                self.report
+                    .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
+            }
+        }
+
+        if let Err(error) = &result.result {
+            let content = format!("{header}Error: {error}\n");
+            if let Some(path) = self.write(name, "error", content.as_bytes()).await {
+                self.report.push_str(&format!(
+                    "  {} Saved error for {node} to {path:?}\n",
+                    "●".red()
+                ));
+            }
+        } else if stdout.is_empty() && stderr.is_empty() {
+            // Without output, a marker file shows that the command ended.
+            let content = format!("{header}Command produced no output.\n");
+            if self
+                .write(name, "empty", content.as_bytes())
+                .await
+                .is_some()
+            {
+                self.report.push_str(&format!(
+                    "  ✓ Command produced no output for {} (created marker file)\n",
+                    result.node
+                ));
             }
         }
     }

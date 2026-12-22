@@ -236,10 +236,15 @@ pub async fn start_server(busy_with: &'static str, limit: Option<Duration>) -> (
     (server.start().await, server.log)
 }
 
-/// A port of the local host that nothing listens on.
+/// A port of the local host that nothing listens on. A connection keeps it
+/// taken until the process ends, or a server of another test could get it. One
+/// that is only bound would do on Linux, but macOS does not refuse it at once.
 pub fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    let connection = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = connection.local_addr().unwrap().port();
+    std::mem::forget((listener.accept().unwrap(), connection));
+    port
 }
 
 /// Hosts `a` and `b`, which accept the only key.

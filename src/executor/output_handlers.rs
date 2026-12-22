@@ -25,7 +25,7 @@ use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::ssh::client::CommandResult;
 use crate::ui::tui::{self, TuiExitReason};
-use crate::utils::output::save_outputs;
+use crate::utils::output::{PartialOutput, save_outputs};
 
 use super::ctrl_c::{CtrlC, Jobs};
 use super::line_buffer::LineBuffer;
@@ -58,18 +58,20 @@ impl Drop for AbortOnDrop {
 }
 
 /// The result of a host in every mode. Only a host without an exit status, such
-/// as one that could not be reached, has an error.
+/// as one that could not be reached, has an error, and its output stays in the
+/// buffers of `stream`. Otherwise it is moved, because it can be large.
 fn host_result(
-    stream: &NodeStream,
+    stream: &mut NodeStream,
     task: Result<(Node, Result<u32>), JoinError>,
 ) -> Result<CommandResult> {
     let (_, exit_status) =
         task.map_err(|error| anyhow::anyhow!("Task execution failed: {error}"))?;
+    let exit_status = exit_status?;
     Ok(CommandResult {
         host: stream.node.host.clone(),
-        output: stream.stdout().to_vec(),
-        stderr: stream.stderr().to_vec(),
-        exit_status: exit_status?,
+        output: stream.take_stdout(),
+        stderr: stream.take_stderr(),
+        exit_status,
     })
 }
 
@@ -87,10 +89,13 @@ impl Hosts {
 
     /// Take the results of the hosts that are done and whose output was taken
     /// from the channel. Returns why hosts failed.
-    async fn take_finished(&mut self, manager: &MultiNodeStreamManager) -> Vec<(String, String)> {
+    async fn take_finished(
+        &mut self,
+        manager: &mut MultiNodeStreamManager,
+    ) -> Vec<(String, String)> {
         let mut failures = Vec::new();
         let hosts = self.tasks.iter_mut().zip(&mut self.results);
-        for (stream, (task, slot)) in manager.streams().iter().zip(hosts) {
+        for (stream, (task, slot)) in manager.streams_mut().iter_mut().zip(hosts) {
             if slot.is_some() || !stream.is_closed() || !task.is_finished() {
                 continue;
             }
@@ -361,9 +366,18 @@ impl ParallelExecutor {
             wait_for_output(manager, &jobs, ctrl_c).await;
         }
 
+        // What a host printed before its connection broke or its time was over.
+        let partial: Vec<_> = manager
+            .streams_mut()
+            .iter_mut()
+            .map(|stream| PartialOutput {
+                stdout: stream.take_stdout(),
+                stderr: stream.take_stderr(),
+            })
+            .collect();
         let results = hosts.into_results(manager);
         let saved = ctrl_c
-            .wait_for(save_outputs(&results, output_dir, command), &jobs)
+            .wait_for(save_outputs(&results, &partial, output_dir, command), &jobs)
             .await;
         let report = async {
             output.stdout(saved.report).await?;

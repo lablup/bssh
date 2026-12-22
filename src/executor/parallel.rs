@@ -400,7 +400,6 @@ impl ParallelExecutor {
 
         // Cancellation token: false = continue, true = cancelled
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let cancel_tx = Arc::new(cancel_tx);
 
         // Track all spawned task handles
         let mut handles: Vec<tokio::task::JoinHandle<ExecutionResult>> =
@@ -550,93 +549,48 @@ impl ParallelExecutor {
             handles.push(handle);
         }
 
-        // Collect results, checking for failures as they complete
-        let mut results: Vec<ExecutionResult> = Vec::with_capacity(handles.len());
-        let mut first_failure: Option<(Node, String)> = None;
+        self.collect_until_failure(handles, &cancel_tx).await
+    }
 
-        // Process tasks as they complete
-        while !handles.is_empty() {
-            // Wait for any task to complete
-            let (completed_result, index, remaining) = futures::future::select_all(handles).await;
-            handles = remaining;
+    /// Collect the results of fail-fast tasks, which are in the order of the
+    /// nodes. The first failure is reported and cancels the hosts that wait.
+    async fn collect_until_failure(
+        &self,
+        tasks: Vec<tokio::task::JoinHandle<ExecutionResult>>,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<Vec<ExecutionResult>> {
+        use futures::stream::{FuturesUnordered, StreamExt as _};
 
-            match completed_result {
-                Ok(exec_result) => {
-                    // Check if this is a failure
-                    let is_failure = !exec_result.is_success();
-                    let node_info = exec_result.node.clone();
-
-                    // Store failure info if this is the first failure
-                    if is_failure && first_failure.is_none() {
-                        let error_msg = match &exec_result.result {
-                            Ok(cmd_result) => format!("exit code {}", cmd_result.exit_status),
-                            Err(e) => format!("{e}"),
-                        };
-                        first_failure = Some((node_info.clone(), error_msg));
-
-                        // Signal cancellation to remaining tasks
-                        let _ = cancel_tx.send(true);
-
-                        // Report failure
-                        eprintln!(
-                            "\n[fail-fast] Execution stopped: {} failed ({})",
-                            node_info,
-                            first_failure
-                                .as_ref()
-                                .map(|(_, e)| e.as_str())
-                                .unwrap_or("unknown error")
-                        );
-                    }
-
-                    results.push(exec_result);
-                }
-                Err(e) => {
-                    // Task panicked
-                    tracing::error!("Task panicked at index {}: {}", index, e);
-                    if let Some(node) = self.nodes.get(index) {
-                        let error_msg = format!("Task panicked: {e}");
-                        if first_failure.is_none() {
-                            first_failure = Some((node.clone(), error_msg.clone()));
-                            let _ = cancel_tx.send(true);
-                            eprintln!("\n[fail-fast] Execution stopped: {} panicked", node);
-                        }
-                        results.push(ExecutionResult {
-                            node: node.clone(),
-                            result: Err(anyhow::anyhow!("{}", error_msg)),
-                            is_main_rank: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Reorder results to match original node order
-        let mut ordered_results: Vec<Option<ExecutionResult>> =
-            (0..self.nodes.len()).map(|_| None).collect();
-        for result in results {
-            if let Some(idx) = self
-                .nodes
-                .iter()
-                .position(|n| n.host == result.node.host && n.port == result.node.port)
-            {
-                ordered_results[idx] = Some(result);
-            }
-        }
-
-        // Convert to final result vector, filling in missing results for cancelled tasks
-        let final_results: Vec<ExecutionResult> = ordered_results
+        let mut results: Vec<Option<ExecutionResult>> = tasks.iter().map(|_| None).collect();
+        let mut has_failed = false;
+        // Hosts finish in any order, so each task keeps the index of its node.
+        let mut running: FuturesUnordered<_> = tasks
             .into_iter()
             .enumerate()
-            .map(|(idx, opt_result)| {
-                opt_result.unwrap_or_else(|| ExecutionResult {
-                    node: self.nodes[idx].clone(),
-                    result: Err(anyhow::anyhow!("Task did not complete (cancelled)")),
-                    is_main_rank: false,
-                })
-            })
+            .map(|(index, task)| async move { (index, task.await) })
             .collect();
+        while let Some((index, result)) = running.next().await {
+            let result = result.unwrap_or_else(|error| ExecutionResult {
+                node: self.nodes[index].clone(),
+                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+                is_main_rank: false,
+            });
+            if !has_failed && !result.is_success() {
+                has_failed = true;
+                let _ = cancel.send(true);
+                let reason = match &result.result {
+                    Ok(command) => format!("exit code {}", command.exit_status),
+                    Err(error) => format!("{error}"),
+                };
+                eprintln!(
+                    "\n[fail-fast] Execution stopped: {} failed ({reason})",
+                    result.node
+                );
+            }
+            results[index] = Some(result);
+        }
 
-        self.collect_results(final_results.into_iter().map(Ok).collect())
+        self.collect_results(results.into_iter().flatten().map(Ok).collect())
     }
 
     /// Upload a file to all nodes in parallel.
@@ -1270,6 +1224,54 @@ mod tests {
     /// Panics without the hook, which would write to the terminal.
     fn panics<T>() -> T {
         std::panic::resume_unwind(Box::new("a defect"))
+    }
+
+    /// Nodes that finish earlier must not shift the others, and a node that is
+    /// listed twice has two results.
+    #[tokio::test]
+    async fn fail_fast_assigns_every_result_to_its_node() {
+        let mut nodes = two_nodes();
+        nodes.push(Node::new("third".to_string(), 22, "user".to_string()));
+        nodes.push(nodes[0].clone());
+        let tasks = nodes.iter().enumerate().map(|(index, node)| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                // The last but one ends last.
+                let delay = [0, 50, 100, 0][index];
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if index == 2 {
+                    panics()
+                }
+                ExecutionResult {
+                    result: Ok(crate::ssh::client::CommandResult {
+                        host: node.host.clone(),
+                        output: index.to_string().into_bytes(),
+                        stderr: Vec::new(),
+                        exit_status: 0,
+                    }),
+                    node,
+                    is_main_rank: false,
+                }
+            })
+        });
+        let tasks = tasks.collect();
+        let (cancel, is_cancelled) = tokio::sync::watch::channel(false);
+        let results = ParallelExecutor::new(nodes.clone(), 4, None)
+            .collect_until_failure(tasks, &cancel)
+            .await
+            .unwrap();
+        assert!(*is_cancelled.borrow());
+        assert_eq!(results.len(), nodes.len());
+        for (index, (result, node)) in results.iter().zip(&nodes).enumerate() {
+            assert_eq!(&result.node, node);
+            match &result.result {
+                Ok(command) => assert_eq!(command.output, index.to_string().into_bytes()),
+                Err(error) => {
+                    assert_eq!(index, 2);
+                    assert!(error.to_string().starts_with("Task execution failed"));
+                }
+            }
+        }
     }
 
     #[tokio::test]

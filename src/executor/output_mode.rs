@@ -47,7 +47,7 @@ pub enum OutputMode {
     ///
     /// Each node's output is saved to a separate file in the specified
     /// directory. Files are named with hostname and timestamp.
-    /// The bool indicates whether to disable the prefix in status messages.
+    /// `no_prefix` has no effect, because no status message has a prefix.
     File { path: PathBuf, no_prefix: bool },
 
     /// TUI mode - interactive terminal UI with multiple view modes

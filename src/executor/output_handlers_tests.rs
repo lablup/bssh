@@ -290,6 +290,40 @@ async fn a_failed_host_is_reported_after_its_output() {
     assert!(errors[1].starts_with("Task execution failed"), "{errors:?}");
 }
 
+#[tokio::test]
+async fn file_mode_keeps_the_output_of_a_host_that_failed() {
+    let mut hosts = Fixture::new(&["a"]);
+    hosts.add(async |sender| {
+        sender.send(stdout("text")).await?;
+        anyhow::bail!("the connection broke")
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (output, _) = recorded();
+    let (mut ctrl_c, _key) = injected(false);
+    let results = hosts
+        .executor
+        .handle_file_mode(
+            &mut hosts.manager,
+            hosts.tasks,
+            directory.path(),
+            "true",
+            &output,
+            &mut ctrl_c,
+        )
+        .await
+        .unwrap();
+    assert!(results[0].result.is_err());
+    let mut saved: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    saved.sort();
+    let kinds: Vec<_> = saved.iter().map(|path| path.extension().unwrap()).collect();
+    assert_eq!(kinds, ["error", "stdout", "txt"]);
+    let content = std::fs::read_to_string(&saved[1]).unwrap();
+    assert!(content.ends_with("\n\ntext"), "{content}");
+}
+
 /// How a host may end.
 #[derive(Clone, Copy, Debug)]
 enum End {

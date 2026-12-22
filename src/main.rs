@@ -48,6 +48,7 @@ use app::{
 /// 3. SSH compatibility mode (single host)
 #[tokio::main]
 async fn main() -> ExitCode {
+    bssh::utils::diagnostics::allow_leaving_workers();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

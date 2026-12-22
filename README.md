@@ -620,8 +620,8 @@ These exit codes do not depend on the strategy:
 |-----------|---------|
 | 1 | Output could not be written, for example to a full disk |
 | 130 | Ctrl+C terminated the run |
-| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected, and `--output-dir` first writes all files |
-| 255 | `bssh host command` only: the connection failed or standard output was closed, as in OpenSSH |
+| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first |
+| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
 
 A closed pipe is noticed when the next output is written.
 
@@ -1484,7 +1484,7 @@ output-dir/
 ### File Types
 The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Each file holds the last 10 MB of an output.
 
-- **`.stdout`**: Contains standard output, whatever the exit status of the command
+- **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
 - **`.error`**: Contains the reason why a host has no exit status, such as a failed connection
 - **`.empty`**: Marker file when command produces no output
@@ -1502,7 +1502,7 @@ Each output file includes metadata headers:
 [actual command output follows]
 ```
 
-`.error` files have no exit status.
+The files of a host without an exit status do not contain that line.
 
 ### Example Usage
 ```bash

@@ -323,6 +323,7 @@ pdsh -w hosts -t 10 -u 600 "deploy-application.sh"
 **Behavior**:
 - **Without `-N`**: `[hostname] output line`
 - **With `-N`**: `output line` (no prefix)
+- No effect with `--output-dir`, whose files have no prefixes
 
 **Syntax**:
 ```bash

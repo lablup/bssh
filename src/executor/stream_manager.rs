@@ -171,8 +171,8 @@ impl NodeStream {
         self.has_more
     }
 
-    /// [`Self::poll`] for callers that must not log, because that would block
-    /// them while nobody reads standard error.
+    /// [`Self::poll`] for callers that must not log at any level, because that
+    /// would block them while nobody reads standard error.
     pub(crate) fn poll_silently(&mut self) -> bool {
         let mut received_data = false;
         let mut bytes = 0;
@@ -211,10 +211,7 @@ impl NodeStream {
                                 ));
                             }
                         }
-                        CommandOutput::ExitCode(code) => {
-                            self.exit_code = Some(code);
-                            tracing::debug!("Node {} received exit code: {}", self.node.host, code);
-                        }
+                        CommandOutput::ExitCode(code) => self.exit_code = Some(code),
                     }
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
@@ -237,7 +234,6 @@ impl NodeStream {
                             self.status = ExecutionStatus::Completed;
                         }
                     }
-                    tracing::debug!("Channel disconnected for node {}", self.node.host);
                     break;
                 }
             }
@@ -401,6 +397,30 @@ mod tests {
         assert_eq!(stream.exit_code(), None);
         assert!(!stream.is_closed());
         assert!(!stream.is_complete());
+    }
+
+    /// Not even with `-vvv`. The log may go to a pipe that nobody reads.
+    #[tokio::test]
+    async fn a_silent_poll_logs_nothing() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let node = Node::new("localhost".to_string(), 22, "test".to_string());
+        let (tx, rx) = mpsc::channel(3);
+        let mut stream = NodeStream::new(node, rx);
+        let data = Bytes::from(vec![0; MAX_BUFFER_SIZE + 1]);
+        tx.send(CommandOutput::StdOut(data)).await.unwrap();
+        tx.send(CommandOutput::ExitCode(42)).await.unwrap();
+        drop(tx);
+        while !stream.is_complete() {
+            stream.poll_silently();
+        }
+        assert_eq!(std::fs::read_to_string(log.path()).unwrap(), "");
+        assert_eq!(stream.take_warnings().len(), 1);
     }
 
     #[tokio::test]

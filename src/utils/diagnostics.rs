@@ -32,6 +32,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
+static MAY_LEAVE_WORKER: AtomicBool = AtomicBool::new(false);
 
 /// Select whether non-error diagnostics should be suppressed.
 ///
@@ -40,6 +41,16 @@ static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
 /// any configuration warnings are produced.
 pub fn set_quiet_warnings(quiet: bool) {
     QUIET_WARNINGS.store(quiet, Ordering::Relaxed);
+}
+
+/// Let a diagnostic that waits for its reader hand the other tasks of its
+/// runtime thread to another thread.
+///
+/// Only for programs that run bssh on a multi-threaded runtime and never in a
+/// `LocalSet`, where handing tasks over panics. Nothing tells the two apart
+/// beforehand, so this is off unless the program asks for it.
+pub fn allow_leaving_workers() {
+    MAY_LEAVE_WORKER.store(true, Ordering::Relaxed);
 }
 
 /// Open `path` as the destination for subsequent bssh diagnostics.
@@ -73,16 +84,25 @@ pub fn has_log_file() -> bool {
 }
 
 /// Nobody may read standard error, and then this never returns. The caller waits,
-/// but no other task of the runtime does, such as the one that hears Ctrl+C.
+/// but with [`allow_leaving_workers`] no other task of the runtime does, such as
+/// the one that hears Ctrl+C.
 fn write(bytes: &[u8]) -> io::Result<()> {
+    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) && may_block(bytes.len()) {
+        leaving_the_worker(|| write_now(bytes))
+    } else {
+        write_now(bytes)
+    }
+}
+
+fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
 
     let is_worker = Handle::try_current()
         .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
-    if is_worker && may_block(bytes.len()) {
-        tokio::task::block_in_place(|| write_now(bytes))
+    if is_worker {
+        tokio::task::block_in_place(work)
     } else {
-        write_now(bytes)
+        work()
     }
 }
 
@@ -197,4 +217,31 @@ macro_rules! warningln {
     ($($argument:tt)*) => {
         $crate::utils::diagnostics::write_warning_line(format_args!($($argument)*))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program that uses the library may do this, and must not panic. On
+    /// macOS, every message above 512 bytes counts as one that may block.
+    #[test]
+    fn a_long_message_can_be_written_in_a_local_set() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let message = " ".repeat(libc::PIPE_BUF + 1);
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            write_line(format_args!("{message}"));
+        });
+    }
+
+    #[test]
+    fn a_worker_is_left_only_where_that_is_possible() {
+        assert_eq!(leaving_the_worker(|| 1), 1);
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(single.block_on(async { leaving_the_worker(|| 2) }), 2);
+        let multi = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        assert_eq!(multi.block_on(async { leaving_the_worker(|| 3) }), 3);
+    }
 }

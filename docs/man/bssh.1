@@ -2140,15 +2140,17 @@ Ctrl+C terminated the run
 .B 141
 Standard output was closed, as by a pipe to
 .BR head .
-This is noticed when the next output is written. The hosts are then disconnected, and
-.B --output-dir
-first writes all files.
+This is noticed when the next output is written. The hosts are then disconnected. With
+.BR --output-dir ,
+also for a single host, all files are written first.
 
 .TP
 .B 255
 Only for
-.BR "bssh host command" :
-the connection failed or standard output was closed, as in OpenSSH
+.BR "bssh host command" ,
+as in OpenSSH: the connection failed, also with
+.BR --output-dir ,
+or standard output was closed
 
 .SS ping Subcommand
 The
@@ -2205,7 +2207,7 @@ option, bssh creates the following files:
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.stdout
-Standard output of the command, whatever its exit status
+Standard output of the command, whatever its exit status, or what arrived until the connection broke or the timeout ended the command
 
 .TP
 .I hostname_YYYYMMDD_HHMMSS.stderr

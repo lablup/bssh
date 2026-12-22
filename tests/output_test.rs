@@ -182,6 +182,18 @@ async fn a_closed_pipe_causes_no_panic_in_the_other_modes() {
     }
 }
 
+/// The exit code of `bssh host command` is only for output that is passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_leaves_the_files_of_a_single_host() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let mut client = Client::start(&work, &["--output-dir", "output", "a", "both"]);
+    drop(client.stdout.take());
+    let end = client.exit_code_and_errors().await;
+    assert_eq!(end, (Some(141), String::new()));
+    let files = saved_files(&work.root.join("output"));
+    assert_eq!(kinds(&files), ["stderr", "stdout", "txt"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_stderr_ends_nothing() {
     for (mode, expected) in [
