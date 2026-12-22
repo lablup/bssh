@@ -367,6 +367,29 @@ async fn no_program_is_started_in_batch_mode() {
     }
 }
 
+/// A sudo password from the environment that cannot be used is not replaced by
+/// a question.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_sudo_password_asks_nothing_in_batch_mode() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    for value in [&b""[..], b"\xff"] {
+        let work = Workspace::new();
+        askpass(&work, ANSWER);
+        let (port, _log) = start_server(Mode::Code).await;
+        work.config(&[("a", port)], "    BatchMode yes");
+        let command = work.command(&["--sudo-password", "a", "true"]);
+        let mut command = set_up(&work, command, &[FORCE]);
+        command.env("BSSH_SUDO_PASSWORD", std::ffi::OsStr::from_bytes(value));
+        let (success, output) = work.run_without_tty(command, Stdio::null()).await;
+        assert!(
+            !success && output.contains("BSSH_SUDO_PASSWORD"),
+            "{output}"
+        );
+        assert!(calls(&work).is_empty(), "{output}");
+    }
+}
+
 /// Without a terminal and without a program nothing waits for an answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_is_asked_without_a_terminal_unless_a_program_is_allowed() {

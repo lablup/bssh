@@ -15,6 +15,7 @@
 use bssh::executor::ParallelExecutor;
 use bssh::node::Node;
 use bssh::ssh::known_hosts::StrictHostKeyChecking;
+use bssh::ssh::tokio_client::{SshAuthenticationPolicy, SshConnectionConfig};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -63,7 +64,13 @@ fn localhost_executor(nodes: Vec<Node>, max_parallel: usize) -> ParallelExecutor
             None
         }
     });
+    // Like the probe, never ask whoever runs the tests.
+    let policy = SshAuthenticationPolicy {
+        batch_mode: true,
+        ..Default::default()
+    };
     ParallelExecutor::new_with_strict_mode(nodes, max_parallel, ssh_key, StrictHostKeyChecking::No)
+        .with_ssh_connection_config(SshConnectionConfig::default().with_auth_policy(policy))
 }
 
 #[tokio::test]

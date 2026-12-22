@@ -1417,7 +1417,7 @@ async fn handle_exec_command(
         let sudo_password = if cli.sudo_password {
             let hosts: Vec<_> = ctx.nodes.iter().map(|node| node.config_host()).collect();
             anyhow::ensure!(
-                std::env::var_os("BSSH_SUDO_PASSWORD").is_some()
+                std::env::var("BSSH_SUDO_PASSWORD").is_ok()
                     || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &hosts,),
                 "BatchMode does not allow to ask for the sudo password; set BSSH_SUDO_PASSWORD"
             );

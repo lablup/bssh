@@ -666,6 +666,7 @@ Differences from OpenSSH:
 - Without `SSH_ASKPASS`, the first `ssh-askpass` found in a short list of usual places is used. OpenSSH has one path, set when it is built
 - `BSSH_PASSWORD` and `BSSH_SUDO_PASSWORD` are removed from the environment of the program, and so is an inherited `SSH_ASKPASS_PROMPT` for plain questions
 - The touch notice also respects `never`, ignores an empty `DISPLAY`, and accepts `force` in any case. It takes its turn with questions of other hosts, and ends after 120 seconds at the latest
+- The question for a login password names only the user (`user's password:`), not the host. OpenSSH asks `user@host's password:`
 - With a terminal, the `AddKeysToAgent ask` and `ControlMaster ask` questions are asked there with `[y/N]`, and only `y` or `yes` means yes
 
 ### Examples
