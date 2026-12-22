@@ -940,22 +940,32 @@ async fn key_file_is_used_when_the_agent_connection_is_lost() {
     assert_eq!(agent.adds(), 0);
 }
 
+/// `IdentityAgent` is not implemented, so its agent cannot receive the key; the
+/// one at `SSH_AUTH_SOCK` must not receive it instead.
 #[tokio::test(flavor = "multi_thread")]
-async fn identity_agent_none_keeps_keys_out_of_the_agent() {
-    let work = Workspace::new();
-    let key = new_key();
-    let (port, _log) = start_server(&[&key]).await;
-    let agent = Agent::start(work.path(), Behavior::Normal, &[]);
-    let path = work.write_key("id", &key);
-    work.config(
-        &[("a", port)],
-        "    AddKeysToAgent yes\n    IdentityAgent none",
-    );
+async fn keys_only_go_to_the_agent_the_configuration_selects() {
+    for (identity_agent, adds) in [
+        ("none", 0),
+        ("~/other.sock", 0),
+        ("~/agent.sock", 1),
+        ("$SSH_AUTH_SOCK", 1),
+        ("SSH_AUTH_SOCK", 1),
+    ] {
+        let work = Workspace::new();
+        let key = new_key();
+        let (port, _log) = start_server(&[&key]).await;
+        let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+        let path = work.write_key("id", &key);
+        work.config(
+            &[("a", port)],
+            &format!("    AddKeysToAgent yes\n    IdentityAgent {identity_agent}"),
+        );
 
-    let args = ["-i", path.to_str().unwrap(), "a", "true"];
-    assert_success(&work.run(Some(&agent), &args).await);
-    assert_eq!(agent.adds(), 0);
-    assert_eq!(*agent.lists.lock().unwrap(), 0);
+        let args = ["-i", path.to_str().unwrap(), "a", "true"];
+        assert_success(&work.run(Some(&agent), &args).await);
+        assert_eq!(agent.adds(), adds, "{identity_agent}");
+        assert_eq!(*agent.lists.lock().unwrap(), adds, "{identity_agent}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

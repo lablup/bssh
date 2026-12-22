@@ -1050,10 +1050,13 @@ When the agent holds the key but refuses to sign, for example because its
 .B confirm
 question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys when the option is
 .BR no .
-No key is added when
+The option has no effect when
 .B IdentityAgent
 is
-.BR none .
+.B none
+or names another socket than
+.BR SSH_AUTH_SOCK ,
+because bssh cannot use that agent yet.
 Use
 .B -vvv
 to see why a key was not added. FIDO security keys

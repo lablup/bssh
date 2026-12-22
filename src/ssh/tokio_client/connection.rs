@@ -593,15 +593,15 @@ impl SshConnectionConfigResolver {
                         .or_else(|| SshAuthenticationPolicy::default().pubkey_accepted_algorithms),
                     security_key_provider: config.security_key_provider.clone(),
                     // `IdentityAgent` is not implemented, but a private key must
-                    // not go to an agent the configuration rules out.
+                    // not go to an agent the configuration did not choose.
                     add_keys_to_agent: if config
                         .identity_agent
                         .as_deref()
-                        .is_some_and(|agent| agent.eq_ignore_ascii_case("none"))
+                        .is_none_or(names_environment_agent)
                     {
-                        AddKeysToAgent::default()
-                    } else {
                         config.add_keys_to_agent.unwrap_or_default()
+                    } else {
+                        AddKeysToAgent::default()
                     },
                 }
             })
@@ -801,6 +801,17 @@ impl SshConnectionConfigResolver {
 
         self.yaml_proxy_jump.as_deref().map(proxy_jump_mode)
     }
+}
+
+/// Whether an `IdentityAgent` value selects the agent bssh uses anyway, the
+/// one at `SSH_AUTH_SOCK`.
+fn names_environment_agent(identity_agent: &str) -> bool {
+    if identity_agent == "SSH_AUTH_SOCK" {
+        return true;
+    }
+    let expanded = crate::config::expand_env_vars(identity_agent);
+    let path = crate::config::expand_tilde(std::path::Path::new(&expanded));
+    std::env::var_os("SSH_AUTH_SOCK").is_some_and(|socket| path.as_os_str() == socket)
 }
 
 fn proxy_jump_mode(jump: &str) -> ProxyMode {
