@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::Signal;
 use russh::keys::signature::Signer as _;
 use russh::keys::ssh_encoding::Encode as _;
 use russh::keys::ssh_key::{LineEnding, Signature};
@@ -408,6 +409,51 @@ impl Workspace {
         args: &[&str],
         replies: &[(&'static str, &'static str)],
     ) -> (bool, String) {
+        let replies = replies
+            .iter()
+            .map(|(question, reply)| (*question, Reply::Type(reply)))
+            .collect();
+        self.run_command_on_tty(self.command(args), replies).await
+    }
+
+    /// Run a client from a shell, which reports how the client ended and in
+    /// which mode it left the terminal. `${client[@]}` in `script` stands for
+    /// the client, which prints its process ID first.
+    async fn run_in_shell(
+        &self,
+        script: &str,
+        args: &[&str],
+        replies: Vec<(&'static str, Reply)>,
+    ) -> String {
+        let client = self.command(args);
+        let mut shell = Command::new("/bin/bash");
+        shell
+            .env_clear()
+            .envs(
+                client
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .current_dir(&self.root)
+            // Only an interactive bash notices stopped jobs.
+            .args(["--noprofile", "--norc", "-i", "-c"])
+            .arg(format!(
+                r#"trap : INT
+client=(/bin/bash -c 'echo "pid=$$."; exec "$@"' client "$@")
+{script}
+echo "status=$?"; stty -a"#
+            ))
+            .arg("shell")
+            .arg(client.get_program())
+            .args(client.get_args());
+        self.run_command_on_tty(shell, replies).await.1
+    }
+
+    async fn run_command_on_tty(
+        &self,
+        mut command: Command,
+        replies: Vec<(&'static str, Reply)>,
+    ) -> (bool, String) {
         let size = nix::pty::Winsize {
             ws_row: 24,
             ws_col: 120,
@@ -415,17 +461,20 @@ impl Workspace {
             ws_ypixel: 0,
         };
         let pty = nix::pty::openpty(&size, None).unwrap();
-        let mut command = self.command(args);
         command
             .stdin(pty.slave.try_clone().unwrap())
             .stdout(pty.slave.try_clone().unwrap())
             .stderr(pty.slave);
-        // SAFETY: both calls are async-signal-safe; stdin is the terminal.
+        // SAFETY: these calls are async-signal-safe; stdin is the terminal.
         unsafe {
             command.pre_exec(|| {
                 nix::unistd::setsid()?;
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // A test runner started in the background may ignore these.
+                for signal in [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTSTP] {
+                    nix::sys::signal::signal(signal, nix::sys::signal::SigHandler::SigDfl)?;
                 }
                 Ok(())
             });
@@ -436,7 +485,6 @@ impl Workspace {
 
         let transcript = Arc::new(Mutex::new(String::new()));
         let output = Arc::clone(&transcript);
-        let replies = replies.to_vec();
         std::thread::spawn(move || {
             let mut replies = replies.into_iter().peekable();
             let mut terminal = fs::File::from(pty.master);
@@ -445,14 +493,22 @@ impl Workspace {
             while let Ok(count @ 1..) = terminal.read(&mut buffer) {
                 let mut output = output.lock().unwrap();
                 output.push_str(&String::from_utf8_lossy(&buffer[..count]));
-                while let Some((question, reply)) = replies.peek().copied()
+                while let Some((question, _)) = replies.peek()
                     && let Some(position) = output[seen..].find(question)
                 {
                     seen += position + question.len();
-                    replies.next();
+                    let (_, reply) = replies.next().unwrap();
                     // rpassword prompts before it turns off the echo.
                     std::thread::sleep(Duration::from_millis(300));
-                    terminal.write_all(reply.as_bytes()).unwrap();
+                    match reply {
+                        Reply::Type(text) => terminal.write_all(text.as_bytes()).unwrap(),
+                        Reply::Signal(signal) => {
+                            let (_, pid) = output.rsplit_once("pid=").unwrap();
+                            let pid = pid.split('.').next().unwrap().parse().unwrap();
+                            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal)
+                                .unwrap();
+                        }
+                    }
                 }
             }
         });
@@ -473,6 +529,24 @@ impl Workspace {
         let output = transcript.lock().unwrap().clone();
         (status.success(), output)
     }
+}
+
+/// What happens after a question appeared.
+enum Reply {
+    Type(&'static str),
+    /// Sent to the client that printed its process ID last.
+    Signal(Signal),
+}
+
+/// Whether the last `stty -a` in `output` shows a terminal in its usual mode.
+fn echoes(output: &str) -> bool {
+    let (_, modes) = output.rsplit_once("status=").unwrap();
+    let modes = modes
+        .split([' ', ';', '\r', '\n', '\t'])
+        .collect::<Vec<_>>();
+    ["echo", "icanon", "isig", "-echonl"]
+        .iter()
+        .all(|mode| modes.contains(mode))
 }
 
 const PROMPT: &str = "(tester@127.0.0.1) Code: ";
@@ -649,6 +723,58 @@ async fn a_key_the_agent_refused_stays_unused_after_partial_success() {
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
+/// The same for the library's agent methods, which take the agent from the
+/// environment. The test therefore runs itself with another environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_agent_refused_stays_unused_by_library_methods() {
+    use bssh::ssh::tokio_client::{AuthMethod, Client, ServerCheckMethod};
+
+    const NAME: &str = "a_key_the_agent_refused_stays_unused_by_library_methods";
+    const PORT: &str = "BSSH_TEST_REFUSED_KEY_PORT";
+    if let Ok(port) = std::env::var(PORT) {
+        let port = port.parse::<u16>().unwrap();
+        for agent in [
+            AuthMethod::with_agent(),
+            AuthMethod::with_public_key_file("refused.pub"),
+        ] {
+            let plan = AuthMethod::with_methods(vec![
+                agent,
+                AuthMethod::with_key_file("refused", None),
+                AuthMethod::with_key_file("other", None),
+            ]);
+            let address = ("127.0.0.1", port);
+            Client::connect(address, "tester", plan, ServerCheckMethod::NoCheck)
+                .await
+                .unwrap_err();
+        }
+        return;
+    }
+
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::Code).await;
+    let (refused, other) = (new_key(), new_key());
+    let (socket, asked) = start_agent(&work.root, &refused, false);
+    work.write_key("refused", &refused);
+    work.write_private("refused.pub", &refused.public_key().to_openssh().unwrap());
+    work.write_key("other", &other);
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME])
+        .env_clear()
+        .env("HOME", &work.root)
+        .env("SSH_AUTH_SOCK", socket)
+        .env(PORT, port.to_string())
+        .current_dir(&work.root)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(CLIENT_TIMEOUT, output)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    assert_eq!(events(&log), ["key", "key"], "only the other key is used");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_asked_when_disabled_or_unattended() {
     // The rejected key proves that the client did connect.
@@ -723,4 +849,132 @@ async fn a_failed_code_does_not_lead_to_another_password_prompt() {
         ["key", "password fallback", "shell"],
         "{terminal}"
     );
+}
+
+/// A client that dies at a hidden prompt must not leave the shell without echo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
+    let ctrl_c = || Reply::Type("\x03");
+    let password = "    KbdInteractiveAuthentication no";
+    let password_prompt = "tester's password: ";
+    for (args, config, prompt, reply, status) in [
+        (&["a"][..], "", PROMPT, ctrl_c(), 128 + libc::SIGINT),
+        (
+            &["a"],
+            password,
+            password_prompt,
+            ctrl_c(),
+            128 + libc::SIGINT,
+        ),
+        // While commands run, the client handles Ctrl+C itself. The prompt
+        // still ends, and with it the login.
+        (&["a", "true"], "", PROMPT, ctrl_c(), 255),
+        (
+            &["a", "true"],
+            "",
+            PROMPT,
+            Reply::Signal(Signal::SIGTERM),
+            128 + libc::SIGTERM,
+        ),
+        (
+            &["a", "true"],
+            "",
+            PROMPT,
+            Reply::Signal(Signal::SIGHUP),
+            128 + libc::SIGHUP,
+        ),
+    ] {
+        let work = Workspace::new();
+        let (port, _log) = start_server(Mode::Code).await;
+        work.config(&[("a", port)], config);
+        let output = work
+            .run_in_shell(r#""${client[@]}""#, args, vec![(prompt, reply)])
+            .await;
+        assert!(output.contains(&format!("status={status}\r\n")), "{output}");
+        assert!(!output.contains("timed out"), "{output}");
+        assert!(echoes(&output), "{output}");
+    }
+}
+
+/// Ctrl+C keeps its meaning for several hosts: the first one ends only the
+/// prompt it was typed at, and a second one within a second ends the client.
+/// Nothing draws over a prompt meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_existing_handling_of_ctrl_c_follows_the_prompt() {
+    for (second_reply, expected, transfers) in [
+        ("\x03", "status=130\r\n", 0),
+        ("123456\n", "status=1\r\n", 1),
+    ] {
+        let work = Workspace::new();
+        let (first, first_log) = start_server(Mode::Code).await;
+        let (second, second_log) = start_server(Mode::Code).await;
+        work.config(&[("a", first), ("b", second)], "");
+        let local = work.write_private("payload", "data");
+        let args = ["-H", "a,b", "upload", local.to_str().unwrap(), "/unused"];
+        let replies = vec![
+            (PROMPT, Reply::Type("\x03")),
+            (PROMPT, Reply::Type(second_reply)),
+        ];
+        let output = work.run_in_shell(r#""${client[@]}""#, &args, replies).await;
+        assert!(output.contains("Press Ctrl+C again"), "{output}");
+        assert!(output.contains(expected), "{output}");
+        assert!(echoes(&output), "{output}");
+        let logs = [first_log, second_log];
+        let started = |log: &&Arc<Mutex<Vec<String>>>| events(log).contains(&"sftp".to_string());
+        assert_eq!(logs.iter().filter(started).count(), transfers, "{output}");
+        // Only a host key notice may share the line of a prompt.
+        for after in output.split(PROMPT).skip(1) {
+            let line = after.split("\r\n").next().unwrap();
+            assert!(!line.contains("SFTP"), "{output}");
+        }
+    }
+}
+
+/// Another host fails while the prompt waits, which ends the process.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exit_during_a_prompt_restores_the_terminal() {
+    let work = Workspace::new();
+    let (port, _log) = start_server(Mode::Code).await;
+    let failing = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    work.config(
+        &[("a", port), ("b", failing.local_addr().unwrap().port())],
+        "",
+    );
+    tokio::spawn(async move {
+        let connection = failing.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(connection);
+    });
+    let args = ["-H", "a,b", "--stream", "--fail-fast", "true"];
+    let output = work
+        .run_in_shell(r#""${client[@]}""#, &args, Vec::new())
+        .await;
+    assert!(output.contains(PROMPT), "{output}");
+    assert!(output.contains("status=1\r\n"), "{output}");
+    assert!(echoes(&output), "{output}");
+}
+
+/// Ctrl+Z gives the terminal back to the shell, and `fg` asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_prompt_restores_the_terminal_and_is_shown_again() {
+    for resume in ["fg", "bg; sleep 1; fg"] {
+        let work = Workspace::new();
+        let (port, log) = start_server(Mode::Code).await;
+        work.config(&[("a", port)], "");
+        let script = format!("\"${{client[@]}}\"\necho \"status=$?\"; stty -a; {resume}");
+        let replies = vec![
+            (PROMPT, Reply::Type("12\x1a")),
+            (PROMPT, Reply::Type("123456\n")),
+        ];
+        let output = work.run_in_shell(&script, &["a", "true"], replies).await;
+        assert_eq!(output.matches("status=").count(), 2, "{resume}: {output}");
+        let (suspended, _) = output.rsplit_once("status=").unwrap();
+        assert!(echoes(suspended), "{resume}: {output}");
+        assert!(output.contains("status=0\r\n"), "{resume}: {output}");
+        assert!(echoes(&output), "{resume}: {output}");
+        assert_eq!(events(&log), ["start", "code 123456", "exec"], "{output}");
+        assert!(!output.contains("123456"), "{output}");
+    }
 }

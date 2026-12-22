@@ -18,11 +18,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use nix::sys::termios::{self, InputFlags, LocalFlags, SetArg, Termios};
+use nix::sys::signal::{Signal, raise};
+use nix::sys::termios;
 use zeroize::Zeroizing;
+
+use mode::{AnswerMode, SignalWatch};
+
+mod mode;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_ANSWER_BYTES: usize = 1024;
@@ -60,7 +66,7 @@ pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
     tty.flush()?;
 
     let deadline = Instant::now() + timeout;
-    match read_line_until(&mut tty, deadline, &AtomicBool::new(false))
+    match read_line_until(&mut tty, &|| Instant::now() >= deadline)
         .context("could not read /dev/tty")?
     {
         Some(answer) => Ok(is_affirmative(&answer)),
@@ -77,6 +83,10 @@ pub(crate) fn confirm_on_tty(prompt: &str, timeout: Duration) -> Result<bool> {
 /// Fails with [`io::ErrorKind::TimedOut`] after `timeout`, and within
 /// [`POLL_INTERVAL`] after `cancelled` is set. End of file is an empty reply,
 /// as for OpenSSH. The call blocks its thread.
+///
+/// A signal that would end the process does so once the terminal is restored.
+/// If the process handles the signal instead, the prompt fails with
+/// [`io::ErrorKind::Interrupted`]. After a suspension the question is repeated.
 pub(crate) fn read_answer(
     prompt: &str,
     echo: bool,
@@ -86,21 +96,74 @@ pub(crate) fn read_answer(
     read_answer_from(open_tty()?, prompt, echo, timeout, cancelled)
 }
 
+/// The terminal mode and the signal actions belong to the whole process.
+fn prompt_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn read_answer_from(
-    tty: File,
+    mut tty: File,
     prompt: &str,
     echo: bool,
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> io::Result<Zeroizing<String>> {
+    let _turn = prompt_turn();
+    loop {
+        wait_for_foreground(&tty, timeout, cancelled)?;
+        let deadline = Instant::now() + timeout;
+        let watch = SignalWatch::install();
+        let answer = ask_once(&mut tty, prompt, echo, &|| {
+            watch.has_caught() || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
+        });
+        let caught = watch.release();
+        if caught.is_empty() {
+            return answer;
+        }
+        for caught in &caught {
+            if caught.raise {
+                raise(caught.signal)?;
+            }
+        }
+        if caught.iter().any(|caught| caught.signal != Signal::SIGTSTP) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the prompt was interrupted",
+            ));
+        }
+    }
+}
+
+/// Stop the process while it runs in the background, as reading the terminal
+/// would. Its mode then belongs to the shell and must not be saved or changed.
+fn wait_for_foreground(tty: &File, timeout: Duration, cancelled: &AtomicBool) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
-    let mut tty = AnswerMode::enter(tty, echo)?;
-    write_until(&mut tty.file, prompt.as_bytes(), deadline, cancelled)?;
-    let Some(line) = read_line_until(&mut tty.file, deadline, cancelled)? else {
-        let _ = tty.file.write_all(b"\n");
+    // Without a foreground group this is not the controlling terminal.
+    while nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group != nix::unistd::getpgrp()) {
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Has no effect if no shell is left to resume the process.
+        raise(Signal::SIGTTOU)?;
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(())
+}
+
+fn ask_once(
+    tty: &mut File,
+    prompt: &str,
+    echo: bool,
+    is_over: &impl Fn() -> bool,
+) -> io::Result<Zeroizing<String>> {
+    let mut mode = AnswerMode::enter(tty, echo)?;
+    write_until(tty, prompt.as_bytes(), is_over)?;
+    let Some(line) = read_line_until(tty, is_over)? else {
+        let _ = tty.write_all(b"\n");
         return Err(io::ErrorKind::TimedOut.into());
     };
-    tty.answered = true;
+    mode.answered = true;
     let end = line
         .iter()
         .position(|byte| matches!(byte, b'\n' | b'\r'))
@@ -130,62 +193,14 @@ fn open_tty() -> io::Result<File> {
         .open("/dev/tty")
 }
 
-/// Line input with or without echo; dropping it restores the previous mode.
-struct AnswerMode {
-    file: File,
-    previous: Termios,
-    answered: bool,
-}
-
-impl AnswerMode {
-    fn enter(file: File, echo: bool) -> io::Result<Self> {
-        let previous = termios::tcgetattr(&file)?;
-        let mut mode = previous.clone();
-        // Another part of the process may hold the terminal in raw mode.
-        mode.input_flags.insert(InputFlags::ICRNL);
-        mode.local_flags
-            .insert(LocalFlags::ICANON | LocalFlags::ISIG);
-        mode.local_flags.set(LocalFlags::ECHO, echo);
-        mode.local_flags.set(LocalFlags::ECHONL, !echo);
-        // The flush drops input typed before the question was shown.
-        termios::tcsetattr(&file, SetArg::TCSAFLUSH, &mode)?;
-        Ok(Self {
-            file,
-            previous,
-            answered: false,
-        })
-    }
-}
-
-impl Drop for AnswerMode {
-    fn drop(&mut self) {
-        // An unfinished answer must not reach the next reader or be echoed.
-        let when = if self.answered {
-            SetArg::TCSANOW
-        } else {
-            SetArg::TCSAFLUSH
-        };
-        let _ = termios::tcsetattr(&self.file, when, &self.previous);
-    }
-}
-
-fn is_expired(deadline: Instant, cancelled: &AtomicBool) -> bool {
-    cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
-}
-
 /// Write all of `text` to a nonblocking terminal, which may be full.
-fn write_until(
-    tty: &mut File,
-    mut text: &[u8],
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> io::Result<()> {
+fn write_until(tty: &mut File, mut text: &[u8], is_over: &impl Fn() -> bool) -> io::Result<()> {
     while !text.is_empty() {
         match tty.write(text) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => text = &text[count..],
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if is_expired(deadline, cancelled) {
+                if is_over() {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -197,12 +212,10 @@ fn write_until(
     Ok(())
 }
 
-/// Read one line, or `None` when the deadline passes or the wait is cancelled
-/// first.
+/// Read one line, or `None` when `is_over` holds first.
 fn read_line_until(
     tty: &mut File,
-    deadline: Instant,
-    cancelled: &AtomicBool,
+    is_over: &impl Fn() -> bool,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut buffer = Zeroizing::new([0u8; 256]);
     // Allocated in full, because growing would leave unwiped copies behind.
@@ -221,7 +234,7 @@ fn read_line_until(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if is_expired(deadline, cancelled) {
+                if is_over() {
                     return Ok(None);
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -240,6 +253,7 @@ fn is_affirmative(answer: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::termios::{LocalFlags, SetArg};
 
     #[test]
     fn only_y_and_yes_are_affirmative() {
@@ -281,18 +295,16 @@ mod tests {
         .unwrap();
         let mut terminal = File::from(pty.master);
         let mut tty = File::from(pty.slave);
-        let waiting = AtomicBool::new(false);
-
         let deadline = Instant::now() + Duration::from_millis(100);
         assert!(
-            read_line_until(&mut tty, deadline, &waiting)
+            read_line_until(&mut tty, &|| Instant::now() >= deadline)
                 .unwrap()
                 .is_none()
         );
 
         terminal.write_all(b"yes\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let answer = read_line_until(&mut tty, deadline, &waiting).unwrap();
+        let answer = read_line_until(&mut tty, &|| Instant::now() >= deadline).unwrap();
         assert_eq!(answer.unwrap().as_slice(), b"yes\n");
 
         let mut raw = nix::sys::termios::tcgetattr(&tty).unwrap();
@@ -300,7 +312,7 @@ mod tests {
         nix::sys::termios::tcsetattr(&tty, nix::sys::termios::SetArg::TCSANOW, &raw).unwrap();
         terminal.write_all(b"y\r").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let answer = read_line_until(&mut tty, deadline, &waiting).unwrap();
+        let answer = read_line_until(&mut tty, &|| Instant::now() >= deadline).unwrap();
         assert!(answer.is_some_and(|answer| is_affirmative(&answer)));
     }
 

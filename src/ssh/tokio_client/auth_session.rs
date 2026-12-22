@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 //! State and outcomes of authenticating one SSH connection.
 
 use std::collections::HashSet;
@@ -113,8 +114,13 @@ impl AuthSession {
         self.offered.is_some()
     }
 
-    /// Whether the server's latest answer lists `method`. An empty list offers
-    /// nothing; russh also reports a closed connection that way.
+    /// The connection ended instead of an answer: russh reports that as a
+    /// rejection with an empty list, and gives up when a server sends one.
+    pub(super) fn is_disconnected(&self) -> bool {
+        self.offered.as_ref().is_some_and(|list| list.is_empty())
+    }
+
+    /// Whether the server's latest answer lists `method`.
     pub(super) fn offers(&self, method: MethodKind) -> bool {
         self.offered
             .as_ref()

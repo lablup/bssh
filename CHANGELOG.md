@@ -22,7 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - The TUI leaves the screen while a connection asks for a password, passphrase, PIN, or code. It read keys from the same terminal, so part of an answer could be taken as TUI commands (#385).
-- A password prompt that times out or is cancelled no longer leaves a reader behind that takes the next answer (#385).
+- A password, passphrase, or security key PIN prompt that times out or is cancelled no longer leaves a reader behind that takes the next answer (#385).
+- A login prompt restores the terminal mode when the process is terminated, hung up, suspended with Ctrl+Z, or exits because of another host, so the shell is not left without echo (#385).
+- Progress bars no longer draw over login prompts, for example during `upload` and `download` (#385).
+- bssh no longer asks for a password when the server does not offer password authentication (#385).
+- The default time limit for interactive sessions through jump hosts does not run while a login prompt waits for its answer (#385).
 - Interactive mode does not ask for a password once more when the server closes the connection after the user already answered a password or keyboard-interactive prompt (#385).
 - `ControlMaster ask` works on macOS. It denied every request because `poll` does not support `/dev/tty` there (#384).
 - `-o option #N` in option warnings counts the options as typed also with several hosts or `-F none` when flags such as `-p` or `-l` are given; `bssh -G` still counts those flags too (#384).

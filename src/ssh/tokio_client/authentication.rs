@@ -39,7 +39,8 @@ use super::agent_keys::{
 use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
 use super::login_prompt::{
-    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_user, lock_auth_prompt,
+    AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, TerminalPrompter, ask_key_secret, ask_user,
+    ensure_available, lock_auth_prompt,
 };
 use crate::ssh::ssh_config::AddKeysToAgent;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
@@ -357,10 +358,13 @@ impl AuthMethod {
     /// Whether one entry of the plan stands for every key of the agent.
     fn tries_all_agent_keys(&self) -> bool {
         #[cfg(not(target_os = "windows"))]
-        if matches!(self, Self::Agent | Self::AgentWithPolicy { .. }) {
-            return true;
+        {
+            matches!(self, Self::Agent | Self::AgentWithPolicy { .. })
         }
-        false
+        #[cfg(target_os = "windows")]
+        {
+            false
+        }
     }
 
     fn identity_description(&self) -> Option<String> {
@@ -797,10 +801,8 @@ fn record_key_user_interaction() {
     KEY_USER_INTERACTION_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub(super) async fn bounded_auth_prompt<T, F>(
-    prompt: &'static str,
-    operation: F,
-) -> Result<T, super::Error>
+#[cfg(target_os = "macos")]
+async fn bounded_auth_prompt<T, F>(prompt: &'static str, operation: F) -> Result<T, super::Error>
 where
     F: std::future::Future<Output = Result<T, super::Error>>,
 {
@@ -810,18 +812,6 @@ where
             prompt,
             seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
         })?
-}
-
-pub(super) async fn serialized_bounded_auth_prompt<T, F, Fut>(
-    prompt: &'static str,
-    operation: F,
-) -> Result<T, super::Error>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, super::Error>>,
-{
-    let _prompt_guard = lock_auth_prompt().await;
-    bounded_auth_prompt(prompt, operation()).await
 }
 
 async fn load_policy_private_key(
@@ -889,16 +879,10 @@ async fn load_policy_private_key(
             #[cfg(test)]
             record_key_user_interaction();
             let display_path = escape_path(key_file_path).into_owned();
-            let prompt_task = tokio::task::spawn_blocking(move || {
-                rpassword::prompt_password(format!("Enter passphrase for key {display_path}: "))
-                    .map(Zeroizing::new)
-            });
-            bounded_auth_prompt("private-key passphrase", async {
-                prompt_task
-                    .await
-                    .map_err(super::Error::JoinError)?
-                    .map_err(super::Error::IoError)
-            })
+            ask_key_secret(
+                "private-key passphrase",
+                format!("Enter passphrase for key {display_path}: "),
+            )
             .await
         },
         |passphrase| async move {
@@ -1388,11 +1372,20 @@ async fn authenticate_password_prompt<H: Handler>(
     attempts: u32,
     session: &mut AuthSession,
 ) -> Result<AttemptOutcome, super::Error> {
+    ensure_available(&session.prompter, "password")?;
     let mut outcome = Err(super::Error::PasswordWrong);
-    for _ in session.password_attempts..attempts {
+    while session.password_attempts < attempts {
         // A password typed now could not be sent anymore.
-        if handle.is_closed() {
+        if handle.is_closed() || session.is_disconnected() {
             return Err(russh::Error::Disconnect.into());
+        }
+        // The server would refuse it without checking it.
+        if session.knows_offered_methods() && !session.offers(MethodKind::Password) {
+            tracing::debug!("The server does not offer password authentication");
+            return match outcome {
+                Err(_) => Err(super::Error::PasswordNotOffered),
+                rejected => rejected,
+            };
         }
         let question = Question {
             prompt: format!("{}'s password: ", escape_field(username)),
@@ -1407,11 +1400,7 @@ async fn authenticate_password_prompt<H: Handler>(
         if !answer.is_rejected() {
             return Ok(answer);
         }
-        // Until another method succeeds, a server may refuse passwords without
-        // checking them. Those attempts must not use up the limit for later.
-        if session.offers(MethodKind::Password) {
-            session.password_attempts += 1;
-        }
+        session.password_attempts += 1;
         outcome = Ok(answer);
     }
     outcome
@@ -1739,7 +1728,11 @@ async fn run_plan<H: Handler>(
             }
             let result = authenticate_single(handle, username, method, session).await;
             if !attempted.contains(&label)
-                && !matches!(result, Err(super::Error::KeyboardInteractiveNotOffered))
+                && !matches!(
+                    result,
+                    Err(super::Error::KeyboardInteractiveNotOffered
+                        | super::Error::PasswordNotOffered)
+                )
             {
                 attempted.push(label);
             }
@@ -1803,6 +1796,7 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
             | super::Error::SecurityKeyUnavailable { .. }
             | super::Error::SecurityKeySignFailed { .. }
             | super::Error::PasswordWrong
+            | super::Error::PasswordNotOffered
             | super::Error::AgentConnectionFailed
             | super::Error::AgentRequestIdentitiesFailed
             | super::Error::AgentOperationTimeout { .. }
@@ -1833,6 +1827,7 @@ async fn authenticate_single<H: Handler>(
                 russh::keys::decode_secret_key(&key_data, key_pass.as_ref().map(|p| &***p))
                     .map_err(super::Error::KeyInvalid)?;
             let public_key = cprivk.public_key().key_data().clone();
+            ensure_usable(session, &public_key)?;
             let result = handle
                 .authenticate_publickey(
                     username,
@@ -1852,6 +1847,7 @@ async fn authenticate_single<H: Handler>(
                 russh::keys::load_secret_key(key_file_path, key_pass.as_ref().map(|p| &***p))
                     .map_err(super::Error::KeyInvalid)?;
             let public_key = cprivk.public_key().key_data().clone();
+            ensure_usable(session, &public_key)?;
             let result = handle
                 .authenticate_publickey(
                     username,
@@ -1983,7 +1979,9 @@ async fn authenticate_single<H: Handler>(
                     handle.best_supported_rsa_hash().await?.flatten(),
                     &mut agent,
                 )
-                .await?;
+                .await
+                .map_err(super::Error::from)
+                .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
             Ok(session.record_key(result, cpubk.key_data()))
         }
         #[cfg(not(target_os = "windows"))]
@@ -2012,7 +2010,11 @@ async fn authenticate_single<H: Handler>(
                         handle.best_supported_rsa_hash().await?.flatten(),
                         &mut agent,
                     )
-                    .await;
+                    .await
+                    .map_err(super::Error::from)
+                    .inspect_err(|error| {
+                        note_declined(&mut session.agent, public_key.key_data(), error)
+                    });
 
                 if let Ok(result) = result {
                     match session.record_key(result, public_key.key_data()) {
@@ -2802,9 +2804,10 @@ mod policy_execution_tests {
         assert_eq!(loaded.public_key(), expected.public_key());
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test(start_paused = true)]
-    async fn password_prompts_have_a_typed_timeout_bound() {
-        let error = serialized_bounded_auth_prompt("password", || async {
+    async fn keychain_prompts_have_a_typed_timeout_bound() {
+        let error = bounded_auth_prompt("macOS Keychain retrieval", async {
             std::future::pending::<Result<(), super::super::Error>>().await
         })
         .await
@@ -2812,7 +2815,7 @@ mod policy_execution_tests {
         assert!(matches!(
             error,
             super::super::Error::AuthenticationPromptTimeout {
-                prompt: "password",
+                prompt: "macOS Keychain retrieval",
                 seconds: 30,
             }
         ));
@@ -2975,37 +2978,17 @@ mod policy_execution_tests {
         assert!(loaded.is_ok());
         drop(guard);
 
-        let (first_entered_tx, first_entered_rx) = tokio::sync::oneshot::channel();
-        let (first_release_tx, first_release_rx) = tokio::sync::oneshot::channel();
-        let first = tokio::spawn(serialized_bounded_auth_prompt(
-            "first",
-            move || async move {
-                let _ = first_entered_tx.send(());
-                let _ = first_release_rx.await;
-                Ok::<_, super::super::Error>(())
-            },
-        ));
-        first_entered_rx.await.unwrap();
-
-        let (second_entered_tx, second_entered_rx) = tokio::sync::oneshot::channel();
-        let second = tokio::spawn(serialized_bounded_auth_prompt(
-            "second",
-            move || async move {
-                let _ = second_entered_tx.send(());
-                Ok::<_, super::super::Error>(())
-            },
-        ));
-        let mut second_entered_rx = second_entered_rx;
+        let first = lock_auth_prompt().await;
+        let second = lock_auth_prompt();
+        tokio::pin!(second);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), &mut second_entered_rx,)
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut second)
                 .await
                 .is_err(),
             "a second interactive prompt must wait for the first"
         );
-        let _ = first_release_tx.send(());
-        first.await.unwrap().unwrap();
-        second_entered_rx.await.unwrap();
-        second.await.unwrap().unwrap();
+        drop(first);
+        second.await;
     }
 
     #[test]

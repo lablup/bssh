@@ -79,6 +79,8 @@ pub enum Error {
     },
     #[error("Permission denied (password).")]
     PasswordWrong,
+    #[error("The server does not offer password authentication")]
+    PasswordNotOffered,
     #[error(
         "Permission denied ({methods}).\nbssh: SSH identities: {identity_status}\nbssh: SSH agent: {agent_status}\nbssh: Default SSH keys: not found or not authorized\nbssh: Password authentication: {password_status}\nbssh: use -i/--identity, --password, or ssh-add to configure an authentication method"
     )]
@@ -320,6 +322,7 @@ impl Error {
                 | Self::KeyPassphrasePromptDisabled { .. }
                 | Self::AuthenticationPromptTimeout { .. }
                 | Self::PasswordWrong
+                | Self::PasswordNotOffered
                 | Self::AuthenticationExhausted { .. }
                 | Self::AddressInvalid(_)
                 | Self::DnsResolution { .. }

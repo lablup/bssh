@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod fs;
 pub mod logging;
 pub mod output;
+pub(crate) mod progress;
 pub mod sanitize;
 #[cfg(unix)]
 pub(crate) mod tty;

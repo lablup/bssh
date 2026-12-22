@@ -16,7 +16,6 @@
 
 use anyhow::Result;
 use futures::future::join_all;
-use indicatif::MultiProgress;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +29,7 @@ use crate::ssh::tokio_client::{
     AddressFamily, CommandOutput, SshConnectionConfig, SshConnectionConfigResolver,
 };
 use crate::ssh::{CliTtyMode, SessionPolicy, SshConfig};
+use crate::utils::progress::new_multi_progress;
 
 use super::connection_manager::{ExecutionConfig, download_from_node};
 use super::execution_strategy::{
@@ -344,7 +344,7 @@ impl ParallelExecutor {
         }
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = MultiProgress::new();
+        let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
         let tasks: Vec<_> = self
@@ -469,7 +469,7 @@ impl ParallelExecutor {
         use tokio::sync::watch;
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = MultiProgress::new();
+        let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
         // Cancellation token: false = continue, true = cancelled
@@ -723,7 +723,7 @@ impl ParallelExecutor {
         use tokio::signal;
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = MultiProgress::new();
+        let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
         let tasks: Vec<_> = self
@@ -842,7 +842,7 @@ impl ParallelExecutor {
         use tokio::signal;
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = MultiProgress::new();
+        let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
         let tasks: Vec<_> = self
@@ -960,7 +960,7 @@ impl ParallelExecutor {
         use tokio::signal;
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = MultiProgress::new();
+        let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
         let mut all_results = Vec::new();

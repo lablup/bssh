@@ -19,7 +19,7 @@ use crossterm::terminal;
 use russh::Channel;
 use russh::client::Msg;
 use std::io::{self, IsTerminal, Write};
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::jump::{JumpHostChain, parse_jump_hosts, parser::JumpHost};
@@ -29,7 +29,8 @@ use crate::ssh::{
     known_hosts::get_check_method_for_target,
     tokio_client::{
         AgentForwardingLease, AuthMethod, Client, Error as SshError, ServerCheckMethod,
-        SshConnectionConfig, SshConnectionConfigResolver, select_proxy_jump,
+        SshConnectionConfig, SshConnectionConfigResolver, login_prompt::timeout_except_prompts,
+        select_proxy_jump,
     },
 };
 
@@ -218,7 +219,8 @@ impl InteractiveCommand {
     /// `ConnectTimeout` to the carrier and the banner and key exchange. When
     /// nothing sets a connect timeout for any host involved, the historical
     /// `30 + 15 * hops` total (capped at 600 seconds) still bounds the whole
-    /// chain so the default behavior does not change.
+    /// chain so the default behavior does not change. It does not run while the
+    /// user is asked for a secret or a code.
     async fn connect_through_jump_chain(
         &self,
         node: &Node,
@@ -258,14 +260,14 @@ impl InteractiveCommand {
             connect.await
         } else {
             let total = default_interactive_jump_timeout(hop_count);
-            timeout(total, connect)
-                .await
-                .map_err(|_| SshError::ConnectionTimeout {
+            timeout_except_prompts(total, connect).await.map_err(|_| {
+                SshError::ConnectionTimeout {
                     host: node.host.clone(),
                     port: node.port,
                     seconds: total.as_secs(),
                     stage: "jump-host chain setup",
-                })?
+                }
+            })?
         }
         .with_context(|| {
             format!(
@@ -1155,6 +1157,14 @@ Host effective-alpha
             !is_auth_error_for_password_fallback(&error),
             "KeyboardInteractiveAuthFailed should NOT trigger password fallback"
         );
+        for error in [
+            SshError::DisconnectedAfterPrompt {
+                source: russh::Error::Disconnect,
+            },
+            SshError::PasswordNotOffered,
+        ] {
+            assert!(!is_auth_error_for_password_fallback(&error), "{error:?}");
+        }
     }
 
     // Tests for issue #113: Handle SshError(Disconnect) during authentication

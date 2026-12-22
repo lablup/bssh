@@ -1,0 +1,261 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The terminal mode of a prompt, and what may end the process meanwhile.
+//!
+//! Neither a signal nor `std::process::exit` drops anything, so a prompt that
+//! only restored the mode on drop could leave the user's shell without echo.
+
+use std::fs::File;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::termios::{self, InputFlags, LocalFlags, SetArg, Termios};
+
+// -------------------------------------------------------------- terminal mode
+
+enum Terminal {
+    Idle,
+    /// A prompt changed the mode from this one.
+    Prompting(File, Termios),
+    /// The process is ending and must not change the mode anymore.
+    Exiting,
+}
+
+static TERMINAL: Mutex<Terminal> = Mutex::new(Terminal::Idle);
+
+fn terminal() -> MutexGuard<'static, Terminal> {
+    TERMINAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+extern "C" fn restore_at_exit() {
+    let mut terminal = terminal();
+    if let Terminal::Prompting(file, previous) = &*terminal {
+        let _ = termios::tcsetattr(file, SetArg::TCSAFLUSH, previous);
+    }
+    *terminal = Terminal::Exiting;
+}
+
+/// Line input with or without echo; dropping it, or leaving the process with
+/// `exit`, restores the previous mode. Only one may exist at a time.
+pub(super) struct AnswerMode {
+    pub(super) answered: bool,
+}
+
+impl AnswerMode {
+    pub(super) fn enter(file: &File, echo: bool) -> io::Result<Self> {
+        static AT_EXIT: Once = Once::new();
+        AT_EXIT.call_once(|| {
+            // SAFETY: the callback is a plain function that does not unwind.
+            // Without it a failed registration only loses the restoration.
+            unsafe { libc::atexit(restore_at_exit) };
+        });
+
+        let mut terminal = terminal();
+        if matches!(*terminal, Terminal::Exiting) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let previous = termios::tcgetattr(file)?;
+        let mut mode = previous.clone();
+        // Another part of the process may hold the terminal in raw mode.
+        mode.input_flags.insert(InputFlags::ICRNL);
+        mode.local_flags
+            .insert(LocalFlags::ICANON | LocalFlags::ISIG);
+        mode.local_flags.set(LocalFlags::ECHO, echo);
+        mode.local_flags.set(LocalFlags::ECHONL, !echo);
+        let kept = file.try_clone()?;
+        // The flush drops input typed before the question was shown.
+        termios::tcsetattr(file, SetArg::TCSAFLUSH, &mode)?;
+        *terminal = Terminal::Prompting(kept, previous);
+        Ok(Self { answered: false })
+    }
+}
+
+impl Drop for AnswerMode {
+    fn drop(&mut self) {
+        let mut terminal = terminal();
+        if let Terminal::Prompting(file, previous) = &*terminal {
+            // An unfinished answer must not reach the next reader or be echoed.
+            let when = if self.answered {
+                SetArg::TCSANOW
+            } else {
+                SetArg::TCSAFLUSH
+            };
+            let _ = termios::tcsetattr(file, when, previous);
+            *terminal = Terminal::Idle;
+        }
+    }
+}
+
+// -------------------------------------------------------------------- signals
+
+/// Signals that end or stop the process while a prompt is shown.
+const WATCHED: [Signal; 5] = [
+    Signal::SIGHUP,
+    Signal::SIGINT,
+    Signal::SIGQUIT,
+    Signal::SIGTERM,
+    Signal::SIGTSTP,
+];
+
+static CAUGHT: [AtomicBool; WATCHED.len()] = [const { AtomicBool::new(false) }; WATCHED.len()];
+
+/// Only touches atomics, as required of a signal handler.
+extern "C" fn note_signal(number: libc::c_int) {
+    for (signal, caught) in WATCHED.iter().zip(&CAUGHT) {
+        if *signal as libc::c_int == number {
+            caught.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn is_noted(action: &SigAction) -> bool {
+    matches!(action.handler(), SigHandler::Handler(handler) if handler as usize == note_signal as extern "C" fn(libc::c_int) as usize)
+}
+
+/// Holds signals back until the terminal is restored, like `readpassphrase`.
+///
+/// [`Self::release`] puts the previous actions back before the caller raises the
+/// signals again, so a signal has the effect it would have without a prompt.
+/// Ignored signals stay ignored. Only one may exist at a time.
+pub(super) struct SignalWatch {
+    previous: [Option<SigAction>; WATCHED.len()],
+}
+
+/// A signal that arrived during a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Caught {
+    pub(super) signal: Signal,
+    /// Its regular action has not run yet.
+    pub(super) raise: bool,
+}
+
+impl SignalWatch {
+    pub(super) fn install() -> Self {
+        let action = SigAction::new(
+            SigHandler::Handler(note_signal),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        for caught in &CAUGHT {
+            caught.store(false, Ordering::SeqCst);
+        }
+        let previous = WATCHED.map(|signal| {
+            // SAFETY: the handler is async-signal-safe.
+            let previous = unsafe { sigaction(signal, &action) }.ok()?;
+            if matches!(previous.handler(), SigHandler::SigIgn) {
+                // SAFETY: this restores the action that was just replaced.
+                let _ = unsafe { sigaction(signal, &previous) };
+                return None;
+            }
+            Some(previous)
+        });
+        Self { previous }
+    }
+
+    pub(super) fn has_caught(&self) -> bool {
+        CAUGHT.iter().any(|caught| caught.load(Ordering::SeqCst))
+    }
+
+    /// Stop watching and return the signals that arrived.
+    pub(super) fn release(mut self) -> Vec<Caught> {
+        let restored = self.restore();
+        WATCHED
+            .iter()
+            .zip(&CAUGHT)
+            .zip(restored)
+            .filter(|((_, caught), _)| caught.swap(false, Ordering::SeqCst))
+            .map(|((signal, _), raise)| Caught {
+                signal: *signal,
+                raise,
+            })
+            .collect()
+    }
+
+    /// Put the previous actions back. A handler installed by another part of
+    /// the process since then stays; it calls ours, and has seen the signal.
+    fn restore(&mut self) -> [bool; WATCHED.len()] {
+        let mut restored = [false; WATCHED.len()];
+        for (index, previous) in self.previous.iter_mut().enumerate() {
+            let Some(previous) = previous.take() else {
+                continue;
+            };
+            // SAFETY: `previous` was installed before, and `current` is.
+            unsafe {
+                match sigaction(WATCHED[index], &previous) {
+                    Ok(current) if !is_noted(&current) => {
+                        let _ = sigaction(WATCHED[index], &current);
+                    }
+                    result => restored[index] = result.is_ok(),
+                }
+            }
+        }
+        restored
+    }
+}
+
+impl Drop for SignalWatch {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::signal::raise;
+
+    /// Uses SIGHUP and SIGQUIT, which no other unit test sends or handles.
+    #[test]
+    fn signals_are_held_back_and_their_actions_put_back() {
+        let _turn = super::super::prompt_turn();
+        extern "C" fn other(_: libc::c_int) {}
+        fn action(handler: SigHandler) -> SigAction {
+            SigAction::new(handler, SaFlags::empty(), SigSet::empty())
+        }
+        let handler = action(SigHandler::Handler(other));
+        // SAFETY: the handlers are async-signal-safe.
+        let set = |signal, action: &SigAction| unsafe { sigaction(signal, action) }.unwrap();
+        let hangup = set(Signal::SIGHUP, &handler);
+        let quit = set(Signal::SIGQUIT, &action(SigHandler::SigIgn));
+
+        let watch = SignalWatch::install();
+        assert!(!watch.has_caught());
+        raise(Signal::SIGHUP).unwrap();
+        raise(Signal::SIGQUIT).unwrap();
+        assert!(watch.has_caught());
+        let hangup_caught = |raise| {
+            vec![Caught {
+                signal: Signal::SIGHUP,
+                raise,
+            }]
+        };
+        assert_eq!(watch.release(), hangup_caught(true));
+        let is_other = |action: SigAction| matches!(action.handler(), SigHandler::Handler(handler) if handler as usize == other as extern "C" fn(libc::c_int) as usize);
+        assert!(is_other(set(Signal::SIGHUP, &handler)));
+        assert!(matches!(
+            set(Signal::SIGQUIT, &quit).handler(),
+            SigHandler::SigIgn
+        ));
+
+        // A handler installed during the prompt is not removed.
+        let watch = SignalWatch::install();
+        raise(Signal::SIGHUP).unwrap();
+        set(Signal::SIGHUP, &handler);
+        assert_eq!(watch.release(), hangup_caught(false));
+        assert!(is_other(set(Signal::SIGHUP, &hangup)));
+    }
+}

@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 //! Asking the user for a password or a keyboard-interactive answer.
 
 use std::io::{self, IsTerminal as _, Write as _};
@@ -70,10 +71,34 @@ pub(crate) fn try_lock_terminal() -> Option<MutexGuard<'static, ()>> {
     TERMINAL_TURN.try_lock().ok()
 }
 
+/// [`tokio::time::timeout`] that does not count the time during which the user
+/// is asked something, because each prompt has its own limit.
+pub(crate) async fn timeout_except_prompts<T>(
+    limit: Duration,
+    operation: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    const STEP: Duration = Duration::from_millis(250);
+    let mut operation = std::pin::pin!(operation);
+    let mut left = limit;
+    loop {
+        let step = left.min(STEP);
+        match tokio::time::timeout(step, &mut operation).await {
+            Err(_) if prompt_is_due() => {}
+            Err(_) if step < left => left -= step,
+            result => return result,
+        }
+    }
+}
+
 /// The terminal, as far as authentication uses it.
 ///
-/// Both methods block their thread and receive text that is safe to display.
+/// `show` and `ask` block their thread and receive text that is safe to display.
 pub(super) trait LoginPrompter: Send + Sync {
+    /// Whether somebody can be asked at all.
+    fn is_available(&self) -> bool {
+        true
+    }
+
     /// Show `text`, which ends in a newline.
     fn show(&self, text: &str);
 
@@ -92,6 +117,11 @@ pub(super) trait LoginPrompter: Send + Sync {
 pub(super) struct TerminalPrompter;
 
 impl LoginPrompter for TerminalPrompter {
+    fn is_available(&self) -> bool {
+        // Redirected input means that nobody is expected to answer.
+        io::stdin().is_terminal()
+    }
+
     fn show(&self, text: &str) {
         let _ = io::stderr().write_all(text.as_bytes());
     }
@@ -103,15 +133,21 @@ impl LoginPrompter for TerminalPrompter {
         timeout: Duration,
         cancelled: &AtomicBool,
     ) -> io::Result<Zeroizing<String>> {
-        // Redirected input means that nobody is expected to answer.
-        if !io::stdin().is_terminal() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "prompting is unavailable without a terminal",
-            ));
-        }
         crate::utils::tty::read_answer(prompt, echo, timeout, cancelled)
     }
+}
+
+/// Refuse to start with `kind` when nobody can be asked.
+pub(super) fn ensure_available(
+    prompter: &Arc<dyn LoginPrompter>,
+    kind: &'static str,
+) -> Result<(), super::Error> {
+    if prompter.is_available() {
+        return Ok(());
+    }
+    Err(super::Error::AuthenticationPolicy(format!(
+        "{kind} prompting is unavailable without a terminal"
+    )))
 }
 
 pub(super) struct Question {
@@ -141,10 +177,8 @@ pub(super) async fn ask_user(
     questions: Vec<Question>,
 ) -> Result<Vec<Zeroizing<String>>, super::Error> {
     let turn = lock_auth_prompt().await;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let _cancel = CancelOnDrop(Arc::clone(&cancelled));
     let prompter = Arc::clone(prompter);
-    crate::utils::tty::blocking_with_guard(turn, move || {
+    run_prompt(turn, kind, move |cancelled| {
         if !notice.is_empty() {
             prompter.show(&notice);
         }
@@ -155,10 +189,42 @@ pub(super) async fn ask_user(
                     &question.prompt,
                     question.echo,
                     AUTH_PROMPT_TIMEOUT,
-                    &cancelled,
+                    cancelled,
                 )
             })
             .collect::<io::Result<Vec<_>>>()
+    })
+    .await
+}
+
+/// Ask for the secret of a key on the terminal, without echo. The caller holds
+/// the turn.
+pub(super) async fn ask_key_secret(
+    kind: &'static str,
+    prompt: String,
+) -> Result<Zeroizing<String>, super::Error> {
+    run_prompt((), kind, move |cancelled| {
+        crate::utils::tty::read_answer(&prompt, false, AUTH_PROMPT_TIMEOUT, cancelled)
+    })
+    .await
+}
+
+/// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
+/// returned future is dropped.
+async fn run_prompt<G, T>(
+    guard: G,
+    kind: &'static str,
+    ask: impl FnOnce(&AtomicBool) -> io::Result<T> + Send + 'static,
+) -> Result<T, super::Error>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+    crate::utils::tty::blocking_with_guard(guard, move || {
+        let _progress = crate::utils::progress::hide_progress();
+        ask(&cancelled)
     })
     .await
     .map_err(super::Error::JoinError)?

@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 //! Keyboard-interactive authentication (RFC 4256) that asks the user, after
 //! `userauth_kbdint` and `input_userauth_info_req` in OpenSSH.
 //!
@@ -23,7 +24,7 @@ use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse
 use russh::{MethodKind, MethodSet};
 
 use super::auth_session::{AttemptOutcome, AuthSession};
-use super::login_prompt::{Question, ask_user};
+use super::login_prompt::{Question, ask_user, ensure_available};
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Information requests accepted within one attempt. PAM needs a handful.
@@ -83,6 +84,7 @@ pub(super) async fn authenticate_by_asking<H: Handler>(
     if session.keyboard_interactive_attempts >= attempts {
         return Err(super::Error::KeyboardInteractiveAuthFailed);
     }
+    ensure_available(&session.prompter, "keyboard-interactive")?;
     if !session.knows_offered_methods() {
         // A `none` request returns the list of methods. OpenSSH starts every
         // login with it; here only a plan that begins with this method needs it.
@@ -92,6 +94,9 @@ pub(super) async fn authenticate_by_asking<H: Handler>(
             tracing::debug!("The server requires no authentication");
             return Ok(outcome);
         }
+    }
+    if session.is_disconnected() {
+        return Err(russh::Error::Disconnect.into());
     }
     if !session.offers(MethodKind::KeyboardInteractive) {
         tracing::debug!("The server does not offer keyboard-interactive authentication");
@@ -184,7 +189,27 @@ fn display_paragraph(text: &str) -> String {
     shown
 }
 
-/// Escape every control character except line breaks.
+/// Characters that are not control characters but are invisible or change the
+/// order of the text around them, so what is shown is not what was sent.
+/// Joiners are not listed, because some scripts and emoji need them.
+fn is_deceptive(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Escape every control and deceptive character except line breaks.
 fn escape_lines(text: &str) -> String {
     let shown = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
     let mut escaped = String::with_capacity(shown.len());
@@ -192,7 +217,13 @@ fn escape_lines(text: &str) -> String {
         if index > 0 {
             escaped.push('\n');
         }
-        escaped.push_str(&escape_field(line.strip_suffix('\r').unwrap_or(line)));
+        for character in escape_field(line.strip_suffix('\r').unwrap_or(line)).chars() {
+            if is_deceptive(character) {
+                escaped.extend(character.escape_unicode());
+            } else {
+                escaped.push(character);
+            }
+        }
     }
     if shown.len() < text.len() {
         let _ = write!(escaped, "[{} more bytes]", text.len() - shown.len());

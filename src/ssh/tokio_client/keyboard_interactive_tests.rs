@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use super::super::authentication::{
     AuthMethod, ServerCheckMethod, authenticate_with_prompter, is_retryable_rejection,
 };
-use super::super::login_prompt::{LoginPrompter, lock_auth_prompt};
+use super::super::login_prompt::{LoginPrompter, lock_auth_prompt, timeout_except_prompts};
 use super::super::{ClientHandler, Error};
 use super::{MAX_PROMPTS, MAX_ROUNDS, MAX_TEXT_BYTES, display_paragraph, escape_lines};
 
@@ -395,6 +395,28 @@ fn long_text_is_cut_at_a_character_boundary() {
     assert_eq!(display_paragraph("a\n"), "a\n");
 }
 
+#[test]
+fn invisible_and_reordering_characters_are_escaped() {
+    for character in [
+        '\u{ad}',
+        '\u{200b}',
+        '\u{200e}',
+        '\u{2028}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{feff}',
+        '\u{e0041}',
+    ] {
+        let shown = escape_lines(&format!("a{character}b"));
+        assert_eq!(shown, format!("a{}b", character.escape_unicode()));
+    }
+    // Ordinary text, joined emoji and right-to-left scripts stay readable.
+    for text in ["암호: é", "👩\u{200d}💻", "رمز", "می\u{200c}خواهم"] {
+        assert_eq!(escape_lines(text), text);
+    }
+}
+
 #[tokio::test]
 async fn a_rejecting_server_sees_the_configured_number_of_attempts() {
     for attempts in [1, 3] {
@@ -478,9 +500,81 @@ async fn none_authenticates_only_when_the_server_accepts_it() {
         ..Script::default()
     };
     let (result, log) = login(script, vec![asking(3)], &user).await;
-    assert!(result.is_err());
+    // Not "the server does not offer the method", which nobody knows.
+    assert!(
+        matches!(result, Err(Error::SshError(russh::Error::Disconnect))),
+        "{result:?}"
+    );
     assert_eq!(log, ["none"]);
     assert!(user.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_password_is_asked_for_only_while_the_server_offers_the_method() {
+    let directory = tempfile::tempdir().unwrap();
+    let (key, _) = write_key(directory.path(), "key");
+    let script = Script {
+        methods: &[Publickey],
+        ..Script::default()
+    };
+    let user = User::typing(&[]);
+    let plan = vec![key, AuthMethod::with_password_prompt(3)];
+    let (result, log) = login(script.clone(), plan, &user).await;
+    match result {
+        Err(Error::AuthenticationExhausted { methods, .. }) => assert_eq!(methods, "publickey"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(log, ["key ?"]);
+    assert!(user.asked().is_empty());
+
+    // Without an earlier answer the first attempt finds out.
+    let (result, log) = login(script, vec![AuthMethod::with_password_prompt(3)], &user).await;
+    assert!(matches!(result, Err(Error::PasswordWrong)), "{result:?}");
+    assert_eq!(log, ["password "]);
+}
+
+#[tokio::test]
+async fn nothing_is_sent_when_nobody_can_be_asked() {
+    struct Nobody;
+    impl LoginPrompter for Nobody {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn show(&self, _text: &str) {
+            unreachable!()
+        }
+        fn ask(
+            &self,
+            _prompt: &str,
+            _echo: bool,
+            _timeout: Duration,
+            _cancelled: &AtomicBool,
+        ) -> io::Result<Zeroizing<String>> {
+            unreachable!()
+        }
+    }
+    for method in [asking(3), AuthMethod::with_password_prompt(3)] {
+        let (mut handle, log) = connect(Script::default()).await;
+        let error =
+            authenticate_with_prompter(&mut handle, &"user".to_string(), method, Arc::new(Nobody))
+                .await
+                .unwrap_err();
+        assert!(matches!(error, Error::AuthenticationPolicy(_)), "{error:?}");
+        assert!(log.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_spent_on_prompts_does_not_count_towards_a_timeout() {
+    let second = Duration::from_secs(1);
+    let waited = timeout_except_prompts(second, std::future::pending::<()>());
+    assert!(waited.await.is_err());
+
+    let answer = async {
+        let _turn = lock_auth_prompt().await;
+        tokio::time::sleep(20 * second).await;
+    };
+    assert!(timeout_except_prompts(second, answer).await.is_ok());
 }
 
 #[tokio::test]
@@ -556,10 +650,14 @@ async fn a_second_key_may_be_required_but_never_the_same_one_twice() {
     result.unwrap();
     assert_eq!(log, ["key 0", "key 1"]);
 
-    // A server that never stops asking for more ends the login as well.
-    let (result, log) = login(script, vec![first.clone(), first], &user).await;
-    result.unwrap_err();
-    assert_eq!(log, ["key 0"]);
+    // A server that never stops asking for more ends the login as well, however
+    // the key is given.
+    let plain = AuthMethod::with_key_file(directory.path().join("first"), None);
+    for plan in [vec![first.clone(), first], vec![plain.clone(), plain]] {
+        let (result, log) = login(script.clone(), plan, &user).await;
+        result.unwrap_err();
+        assert_eq!(log, ["key 0"]);
+    }
 }
 
 #[tokio::test]
