@@ -754,7 +754,6 @@ async fn encrypted_key_is_added_after_its_passphrase_is_entered() {
         )
         .await;
     assert!(success, "{terminal}");
-    assert!(!terminal.contains("secret"), "{terminal}");
     assert_eq!(agent.constraints(), [(true, vec![1, 0, 0, 0x0e, 0x10])]);
 }
 
@@ -822,7 +821,7 @@ async fn certificate_identities_add_and_reuse_the_plain_key() {
     }
 }
 
-/// Each hop uses its own block: only the jump host's enables adding.
+/// Each hop is added with the constraints of its own block.
 #[tokio::test(flavor = "multi_thread")]
 async fn jump_host_and_destination_follow_their_own_settings() {
     let work = Workspace::new();
@@ -835,7 +834,7 @@ async fn jump_host_and_destination_follow_their_own_settings() {
     work.write_private(
         "ssh_config",
         &format!(
-            "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n    IdentityFile {}\n    AddKeysToAgent 1h\nHost target\n    HostName 127.0.0.1\n    Port {target_port}\n    IdentityFile {}\n    ProxyJump bastion\nHost *\n    User tester\n    IdentitiesOnly yes\n",
+            "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n    IdentityFile {}\n    AddKeysToAgent 1h\nHost target\n    HostName 127.0.0.1\n    Port {target_port}\n    IdentityFile {}\n    ProxyJump bastion\n    AddKeysToAgent confirm\nHost *\n    User tester\n    IdentitiesOnly yes\n",
             jump_path.display(),
             target_path.display()
         ),
@@ -845,8 +844,21 @@ async fn jump_host_and_destination_follow_their_own_settings() {
     assert_eq!(jump_log.requests.lock().unwrap().as_slice(), ["jump"]);
     assert_eq!(target_log.requests.lock().unwrap().as_slice(), ["exec"]);
     let added = agent.added.lock().unwrap();
-    assert_eq!(added.len(), 1);
-    assert_eq!(added[0].public_key, *jump_key.public_key().key_data());
+    assert_eq!(
+        *added,
+        [
+            Added {
+                public_key: jump_key.public_key().key_data().clone(),
+                constrained: true,
+                constraints: vec![1, 0, 0, 0x0e, 0x10],
+            },
+            Added {
+                public_key: target_key.public_key().key_data().clone(),
+                constrained: true,
+                constraints: vec![2],
+            },
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

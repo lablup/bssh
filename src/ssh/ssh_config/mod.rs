@@ -235,6 +235,13 @@ impl SshConfig {
         Ok(())
     }
 
+    /// Whether any block, applicable or not, sets an unimplemented option.
+    pub(crate) fn has_unimplemented_options(&self) -> bool {
+        self.hosts
+            .iter()
+            .any(|host| !host.unimplemented_option_sources.is_empty())
+    }
+
     /// Parse SSH configuration from a file with Include support
     pub async fn parse_from_file_with_content(path: &Path, content: &str) -> Result<Self> {
         let mut reported_diagnostics = HashSet::new();

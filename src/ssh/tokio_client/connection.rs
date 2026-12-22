@@ -741,6 +741,10 @@ impl SshConnectionConfigResolver {
         let Some(ssh_config) = self.ssh_config.as_ref() else {
             return;
         };
+        // Resolving a host may run `Match exec`, so do it only when needed.
+        if !ssh_config.has_unimplemented_options() {
+            return;
+        }
         let mut jump_hosts = std::collections::BTreeSet::new();
         for host in hosts {
             crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_host_config(host));

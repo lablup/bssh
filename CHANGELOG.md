@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - `ControlMaster ask` works on macOS. It denied every request because `poll` does not support `/dev/tty` there (#384).
-- `-o option #N` in unsupported-option warnings counts the options as typed when `-p`, `-l`, or `user@host` is also given (#384).
+- `-o option #N` in unsupported-option warnings counts the options as typed when `-p`, `-l`, or `user@host` is also given for a connection; `bssh -G` still counts those flags too (#384).
 - When the agent declines to sign with one of its keys, authentication continues with its other keys (#384).
 
 ## [3.3.1] - 2026-12-21

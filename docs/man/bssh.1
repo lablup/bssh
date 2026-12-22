@@ -1045,7 +1045,9 @@ The key is added after the server accepts it and before it signs, at most once p
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
-A missing or failing agent never fails the connection; use
+A missing or failing agent never fails the connection, and the key file is used when the agent does not sign, also when its
+.B confirm
+question is declined. Use
 .B -vvv
 to see why a key was not added. FIDO security keys
 .RB ( sk-* )
