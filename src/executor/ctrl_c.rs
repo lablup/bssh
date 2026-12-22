@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -28,6 +29,13 @@ use crate::diagnosticln;
 
 /// A second press within this time after the first one ends all jobs.
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
+
+/// How long the end of the process waits for the last message. The message may
+/// go to a pipe that nobody reads.
+const MESSAGE_LIMIT: Duration = Duration::from_millis(200);
+
+/// Messages that wait while standard error is blocked. Later ones are dropped.
+const MAX_MESSAGES: usize = 16;
 
 /// The usual exit code of a process that SIGINT ended.
 const INTERRUPTED: i32 = 130;
@@ -79,6 +87,33 @@ impl Jobs {
     }
 }
 
+/// Writes messages on a thread of its own, which ends when this is dropped or,
+/// if standard error is blocked, with the process.
+#[derive(Default)]
+struct Messages(Option<mpsc::SyncSender<(String, mpsc::Sender<()>)>>);
+
+impl Messages {
+    /// Write `text` and answer on the returned channel when that is done.
+    fn write(&mut self, text: String) -> mpsc::Receiver<()> {
+        let queue = self.0.get_or_insert_with(|| {
+            let (queue, messages) = mpsc::sync_channel::<(String, mpsc::Sender<()>)>(MAX_MESSAGES);
+            // Without the thread, Ctrl+C still works and only says nothing.
+            let _ = std::thread::Builder::new()
+                .name("bssh-ctrl-c".to_string())
+                .spawn(move || {
+                    for (text, done) in messages {
+                        diagnosticln!("{text}");
+                        let _ = done.send(());
+                    }
+                });
+            queue
+        });
+        let (done, is_done) = mpsc::channel();
+        let _ = queue.try_send((text, done));
+        is_done
+    }
+}
+
 /// Listens for Ctrl+C for as long as it exists.
 ///
 /// The first listener replaces the default action of SIGINT for the rest of the
@@ -90,6 +125,7 @@ pub(crate) struct CtrlC {
     /// The first press already ends all jobs.
     batch: bool,
     first_press: Option<Instant>,
+    messages: Messages,
     terminate: fn() -> !,
 }
 
@@ -114,6 +150,7 @@ impl CtrlC {
             presses: presses.fuse().boxed(),
             batch,
             first_press: None,
+            messages: Messages::default(),
             terminate,
         }
     }
@@ -136,22 +173,38 @@ impl CtrlC {
 
     fn handle_press(&mut self, jobs: &Jobs) {
         let what = jobs.what;
-        if self.batch {
-            diagnosticln!("\nReceived Ctrl+C (batch mode). Terminating all {what}...");
+        let message = if self.batch {
+            format!("\nReceived Ctrl+C (batch mode). Terminating all {what}...")
         } else if self
             .first_press
             .is_some_and(|first| first.elapsed() <= CONFIRMATION_WINDOW)
         {
-            diagnosticln!("Received second Ctrl+C. Terminating all {what}...");
+            format!("Received second Ctrl+C. Terminating all {what}...")
         } else {
             self.first_press = Some(Instant::now());
             let (running, completed) = jobs.count();
-            diagnosticln!("\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.");
-            diagnosticln!("Status: {running} running, {completed} completed");
+            self.messages.write(format!(
+                "\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.\n\
+                 Status: {running} running, {completed} completed"
+            ));
             return;
-        }
+        };
+        let is_written = self.messages.write(message);
         jobs.abort();
+        let _ = is_written.recv_timeout(MESSAGE_LIMIT);
         (self.terminate)()
+    }
+}
+
+/// [`CtrlC::wait_for`] for operations that may leave Ctrl+C alone.
+pub(crate) async fn wait_for<F: Future>(
+    ctrl_c: &mut Option<CtrlC>,
+    work: F,
+    jobs: &Jobs,
+) -> F::Output {
+    match ctrl_c {
+        Some(ctrl_c) => ctrl_c.wait_for(work, jobs).await,
+        None => work.await,
     }
 }
 

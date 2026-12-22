@@ -7,6 +7,7 @@
 - [Design Decisions](#design-decisions)
 - [Concurrency Model](#concurrency-model)
 - [Performance Optimizations](#performance-optimizations)
+- [Output](#output)
 - [Signal Handling](#signal-handling)
 - [Fail-Fast Mode](#fail-fast-mode)
 
@@ -14,11 +15,14 @@
 
 The parallel executor is organized into focused modules:
 
-- `executor/parallel.rs` - ParallelExecutor core logic (412 lines)
-- `executor/execution_strategy.rs` - Task spawning and progress bars (257 lines)
-- `executor/connection_manager.rs` - SSH connection setup (168 lines)
-- `executor/result_types.rs` - Result types (119 lines)
-- `executor/mod.rs` - Public API exports (25 lines)
+- `executor/parallel.rs` - ParallelExecutor core logic
+- `executor/output_handlers.rs` - What stream, file and TUI mode do with the output, and the results of all three
+- `executor/output_writer.rs` - Thread that owns all writes of a run
+- `executor/line_buffer.rs` - Lines that arrive in parts
+- `executor/execution_strategy.rs` - Task spawning and progress bars
+- `executor/connection_manager.rs` - SSH connection setup
+- `executor/result_types.rs` - Result types
+- `executor/mod.rs` - Public API exports
 
 ## Design Decisions
 
@@ -57,6 +61,18 @@ This approach ensures:
 - **Buffered I/O for output collection** - Reduces syscall overhead
 - **Early termination on critical failures** - Stops execution when failures occur
 
+## Output
+
+`OutputWriter` is a `std::thread` that writes to standard output and error, fed by one bounded queue (64 pieces of at most 64 KiB) for all hosts, so the order stays. `execute_command` creates it and prints everything through it, from the header to the summary.
+
+- A full queue makes the loop wait, then the channels of the hosts fill, and then the hosts wait. Nothing is dropped. Stream mode queues the output of one host before it looks at the next.
+- The thread is never joined, because a write to a pipe that nobody reads never returns. `finish` waits for an answer from the thread instead, inside `CtrlC::wait_for`. The thread ends when the writer is dropped and the queue is empty. It writes to the file descriptors directly, since `exit` would flush the buffer of `std::io::stdout`.
+- On `BrokenPipe` from standard output the thread ends (`WhenClosed::End`). The loop then returns `StdoutClosed`, `AbortOnDrop` aborts the tasks of the hosts, and `execute_command` exits with 141, or 255 for `bssh host command`. File mode uses `WhenClosed::GoOn`, which only drops standard output, so that all files are written first. A closed standard error ends nothing. Other errors are reported once, and the exit code becomes 1.
+- Messages about failed hosts go through the same queue. A task or the loop that wrote them itself would block while nobody reads standard error. Other diagnostics may still come from a task, so `utils::diagnostics` uses `block_in_place` when a write may block, which leaves the runtime with a thread for signals and timers.
+- `LineBuffer` holds the bytes after the last line break per host and stream, before decoding. It prints them when the line or the stream ends, after 200 ms without new bytes, at an age of one second, or at 1 MiB. New bytes are always added before these times are checked, so a loop that was blocked does not split a line. `RawStream` bypasses it.
+
+`host_result` turns the end of a task into the result for stream, file and TUI mode: any exit status is `Ok(CommandResult)`, and only a host without one has an error. `utils::output::save_outputs` then writes one set of files for file mode.
+
 ## Signal Handling
 
 The executor supports two modes for handling Ctrl+C (SIGINT) signals during parallel execution.
@@ -89,6 +105,7 @@ The executor supports two modes for handling Ctrl+C (SIGINT) signals during para
 - `Jobs` holds the abort handles of the tasks. They count finished hosts for the status line (a failed host counts as completed) and abort the rest.
 - The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers `mkdir -p`, `test -d`, the resolution of a pattern, the time between two files, and recursive directory downloads.
 - Streaming and file mode take a limited amount of output per look (`NodeStream::poll`), so a host that never stops printing cannot keep them from `wait_for`. The limit is below the size of the buffers, so streaming mode, which empties them after each look, loses nothing. If output is left, the next look follows without the usual pause.
+- The messages are written by a thread of their own, because standard error may be the same blocked pipe. The end of the process waits at most 200 ms for the last one.
 - TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag. Fail-fast execution without streaming installs no listener, so Ctrl+C ends the process directly.
 
 The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `FileTransferParams.batch` and `ping_nodes_with_batch_mode`.

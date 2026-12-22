@@ -404,6 +404,8 @@ bssh --cluster production --stream --no-prefix "uname -a"
 # Linux node2 5.15.0-generic
 ```
 
+A line that arrives in parts is printed once it is complete. A part without a line break, such as a question or a progress display, is printed after a pause of 200 ms, at the latest after one second, and what follows starts a new line.
+
 #### File Mode (Save to Per-Node Files)
 ```bash
 # Save each node's output to timestamped files
@@ -413,6 +415,7 @@ bssh --cluster production --output-dir ./logs "ps aux"
 # ./logs/node1_20251030_101523.stdout
 # ./logs/node2_20251030_101523.stdout
 # ./logs/node1_20251030_101523.stderr (if there are errors)
+# ./logs/summary_20251030_101523.txt
 ```
 
 #### Normal Mode (Traditional Output)
@@ -437,7 +440,7 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 - Single Ctrl+C: Immediately terminates all jobs
 - Useful for non-interactive scripts and CI/CD pipelines
 
-Both modes apply to commands, `upload`, `download` and `ping`, and the exit code is 130 when Ctrl+C terminates them. A transfer is handled as a whole, so the second Ctrl+C also counts when bssh has moved on to the next file. The TUI has its own keys.
+Both modes apply to commands, `upload`, `download` and `ping`, and the exit code is 130 when Ctrl+C terminates them, also while nobody reads the output. A transfer is handled as a whole, so the second Ctrl+C also counts when bssh has moved on to the next file. The TUI has its own keys.
 
 ```bash
 # Default behavior (two-stage Ctrl+C)
@@ -608,6 +611,19 @@ bssh -H "node[1-8]" "mpirun ./simulation"
 # Fail the health check if any node fails.
 bssh --require-all-success -H "node[1-8]" "health-check"
 ```
+
+The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1.
+
+These exit codes do not depend on the strategy:
+
+| Exit code | Meaning |
+|-----------|---------|
+| 1 | Output could not be written, for example to a full disk |
+| 130 | Ctrl+C terminated the run |
+| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected, and `--output-dir` first writes all files |
+| 255 | `bssh host command` only: the connection failed or standard output was closed, as in OpenSSH |
+
+A closed pipe is noticed when the next output is written.
 
 See [examples/mpi_exit_code.sh](examples/mpi_exit_code.sh) and [examples/health_check.sh](examples/health_check.sh) for detailed examples.
 
@@ -1466,9 +1482,11 @@ output-dir/
 ```
 
 ### File Types
-- **`.stdout`**: Contains standard output from successful commands
+The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Each file holds the last 10 MB of an output.
+
+- **`.stdout`**: Contains standard output, whatever the exit status of the command
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
-- **`.error`**: Contains error messages for failed connections or executions
+- **`.error`**: Contains the reason why a host has no exit status, such as a failed connection
 - **`.empty`**: Marker file when command produces no output
 - **`summary_*.txt`**: Overall execution summary with success/failure counts
 
@@ -1483,6 +1501,8 @@ Each output file includes metadata headers:
 
 [actual command output follows]
 ```
+
+`.error` files have no exit status.
 
 ### Example Usage
 ```bash

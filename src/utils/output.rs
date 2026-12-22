@@ -12,196 +12,247 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ui::Colorize;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
-use std::path::Path;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 
-use crate::executor::ExecutionResult;
+use crate::executor::{ExecutionResult, StdoutClosed};
+use crate::ssh::client::CommandResult;
+use crate::ui::Colorize;
 
+/// What [`save_outputs`] did.
+pub(crate) struct SavedOutputs {
+    /// Names the files, for standard output.
+    pub(crate) report: String,
+    /// Why files are missing.
+    pub(crate) errors: Vec<anyhow::Error>,
+}
+
+/// Save the output of every host and a summary to files in `output_dir`, and
+/// name them on standard output.
+///
+/// # Errors
+/// All files that can be written are written before this fails. A closed
+/// standard output is reported as [`StdoutClosed`].
 pub async fn save_outputs_to_files(
     results: &[ExecutionResult],
     output_dir: &Path,
     command: &str,
 ) -> Result<()> {
-    // Create output directory if it doesn't exist
-    fs::create_dir_all(output_dir)
+    let saved = save_outputs(results, output_dir, command).await;
+    let written = std::io::stdout().write_all(saved.report.as_bytes());
+    if let Some(error) = saved.errors.into_iter().next() {
+        return Err(error);
+    }
+    written.map_err(|error| match error.kind() {
+        std::io::ErrorKind::BrokenPipe => StdoutClosed.into(),
+        _ => anyhow::Error::new(error).context("Could not write to standard output"),
+    })
+}
+
+/// [`save_outputs_to_files`] that leaves the report to the caller.
+pub(crate) async fn save_outputs(
+    results: &[ExecutionResult],
+    output_dir: &Path,
+    command: &str,
+) -> SavedOutputs {
+    // Local time, as in the headers
+    let timestamp = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d_%H%M%S")
+        .to_string();
+    let mut files = Files {
+        output_dir,
+        command,
+        timestamp: &timestamp,
+        report: format!(
+            "\n{} {} {:?}\n\n",
+            "▶".cyan(),
+            "Saving outputs to".cyan(),
+            output_dir
+        ),
+        errors: Vec::new(),
+    };
+
+    if let Err(error) = fs::create_dir_all(output_dir)
         .await
-        .with_context(|| format!("Failed to create output directory: {output_dir:?}"))?;
+        .with_context(|| format!("Failed to create output directory: {output_dir:?}"))
+    {
+        files.errors.push(error);
+    } else {
+        for (result, name) in results.iter().zip(file_names(results)) {
+            files.save_host(result, &name).await;
+        }
+        files.save_summary(results).await;
+    }
+    SavedOutputs {
+        report: files.report,
+        errors: files.errors,
+    }
+}
 
-    // Get timestamp for unique file naming
-    let timestamp = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
-
-    println!(
-        "\n{} {} {:?}\n",
-        "▶".cyan(),
-        "Saving outputs to".cyan(),
-        output_dir
-    );
-
+/// The start of the file names of each host: the host, and if several results
+/// are for the same host, also the port and then a number.
+fn file_names(results: &[ExecutionResult]) -> Vec<String> {
+    let host = |result: &ExecutionResult| result.node.host.replace([':', '/'], "_");
+    let mut uses = HashMap::new();
     for result in results {
-        let node_name = result.node.host.replace([':', '/'], "_");
+        *uses.entry(host(result)).or_insert(0) += 1;
+    }
+    // Names of hosts that need no port go first, so that they are never taken.
+    let mut taken: HashSet<String> = uses
+        .iter()
+        .filter(|(_, count)| **count == 1)
+        .map(|(name, _)| name.clone())
+        .collect();
+    results
+        .iter()
+        .map(|result| {
+            let host = host(result);
+            if uses[&host] == 1 {
+                return host;
+            }
+            let base = format!("{host}_{}", result.node.port);
+            let mut name = base.clone();
+            let mut number = 2;
+            while !taken.insert(name.clone()) {
+                name = format!("{base}_{number}");
+                number += 1;
+            }
+            name
+        })
+        .collect()
+}
 
+struct Files<'a> {
+    output_dir: &'a Path,
+    command: &'a str,
+    timestamp: &'a str,
+    report: String,
+    errors: Vec<anyhow::Error>,
+}
+
+impl Files<'_> {
+    async fn save_host(&mut self, result: &ExecutionResult, name: &str) {
+        let node = result.node.to_string().bold().to_string();
         match &result.result {
-            Ok(cmd_result) => {
-                // Save stdout if not empty
-                if !cmd_result.output.is_empty() {
-                    let stdout_file = output_dir.join(format!("{node_name}_{timestamp}.stdout"));
-                    let mut file = fs::File::create(&stdout_file).await.with_context(|| {
-                        format!("Failed to create stdout file: {stdout_file:?}")
-                    })?;
-
-                    // Write metadata header
-                    let header = format!(
-                        "# Command: {}\n# Host: {}\n# User: {}\n# Exit Status: {}\n# Timestamp: {}\n\n",
-                        command,
-                        result.node.host,
-                        result.node.username,
-                        cmd_result.exit_status,
-                        timestamp
-                    );
-                    file.write_all(header.as_bytes()).await?;
-                    file.write_all(&cmd_result.output).await?;
-                    file.flush().await?;
-
-                    println!(
-                        "  {} Saved stdout for {} to {:?}",
-                        "●".green(),
-                        result.node.to_string().bold(),
-                        stdout_file
-                    );
-                }
-
-                // Save stderr if not empty
-                if !cmd_result.stderr.is_empty() {
-                    let stderr_file = output_dir.join(format!("{node_name}_{timestamp}.stderr"));
-                    let mut file = fs::File::create(&stderr_file).await.with_context(|| {
-                        format!("Failed to create stderr file: {stderr_file:?}")
-                    })?;
-
-                    // Write metadata header
-                    let header = format!(
-                        "# Command: {}\n# Host: {}\n# User: {}\n# Exit Status: {}\n# Timestamp: {}\n\n",
-                        command,
-                        result.node.host,
-                        result.node.username,
-                        cmd_result.exit_status,
-                        timestamp
-                    );
-                    file.write_all(header.as_bytes()).await?;
-                    file.write_all(&cmd_result.stderr).await?;
-                    file.flush().await?;
-
-                    println!(
-                        "  {} Saved stderr for {} to {:?}",
-                        "●".yellow(),
-                        result.node.to_string().bold(),
-                        stderr_file
-                    );
+            Ok(command) => {
+                let header = self.header(result, Some(command));
+                for (kind, bytes, mark) in [
+                    ("stdout", &command.output, "●".green()),
+                    ("stderr", &command.stderr, "●".yellow()),
+                ] {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let content = [header.as_bytes(), bytes].concat();
+                    if let Some(path) = self.write(name, kind, &content).await {
+                        self.report
+                            .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
+                    }
                 }
 
                 // If both stdout and stderr are empty, create a marker file
-                if cmd_result.output.is_empty() && cmd_result.stderr.is_empty() {
-                    let empty_file = output_dir.join(format!("{node_name}_{timestamp}.empty"));
-                    let mut file = fs::File::create(&empty_file).await.with_context(|| {
-                        format!("Failed to create empty marker file: {empty_file:?}")
-                    })?;
-
-                    let content = format!(
-                        "# Command: {}\n# Host: {}\n# User: {}\n# Exit Status: {}\n# Timestamp: {}\n\nCommand produced no output.\n",
-                        command,
-                        result.node.host,
-                        result.node.username,
-                        cmd_result.exit_status,
-                        timestamp
-                    );
-                    file.write_all(content.as_bytes()).await?;
-                    file.flush().await?;
-
-                    println!(
-                        "  ✓ Command produced no output for {} (created marker file)",
-                        result.node
-                    );
+                if command.output.is_empty() && command.stderr.is_empty() {
+                    let content = format!("{header}Command produced no output.\n");
+                    if self
+                        .write(name, "empty", content.as_bytes())
+                        .await
+                        .is_some()
+                    {
+                        self.report.push_str(&format!(
+                            "  ✓ Command produced no output for {} (created marker file)\n",
+                            result.node
+                        ));
+                    }
                 }
             }
-            Err(e) => {
-                // Save error to a file
-                let error_file = output_dir.join(format!("{node_name}_{timestamp}.error"));
-                let mut file = fs::File::create(&error_file)
-                    .await
-                    .with_context(|| format!("Failed to create error file: {error_file:?}"))?;
-
-                let content = format!(
-                    "# Command: {}\n# Host: {}\n# User: {}\n# Timestamp: {}\n\nError: {}\n",
-                    command, result.node.host, result.node.username, timestamp, e
-                );
-                file.write_all(content.as_bytes()).await?;
-                file.flush().await?;
-
-                println!(
-                    "  {} Saved error for {} to {:?}",
-                    "●".red(),
-                    result.node.to_string().bold(),
-                    error_file
-                );
+            Err(error) => {
+                let content = format!("{}Error: {error}\n", self.header(result, None));
+                if let Some(path) = self.write(name, "error", content.as_bytes()).await {
+                    self.report.push_str(&format!(
+                        "  {} Saved error for {node} to {path:?}\n",
+                        "●".red()
+                    ));
+                }
             }
         }
     }
 
-    // Create a summary file
-    let summary_file = output_dir.join(format!("summary_{timestamp}.txt"));
-    let mut file = fs::File::create(&summary_file)
-        .await
-        .with_context(|| format!("Failed to create summary file: {summary_file:?}"))?;
+    async fn save_summary(&mut self, results: &[ExecutionResult]) {
+        let mut summary = format!(
+            "Command Execution Summary\n{}\n\nCommand: {}\nTimestamp: {}\nTotal Nodes: {}\n\n",
+            "=".repeat(60),
+            self.command,
+            self.timestamp,
+            results.len()
+        );
 
-    let mut summary = format!(
-        "Command Execution Summary\n{}\n\nCommand: {}\nTimestamp: {}\nTotal Nodes: {}\n\n",
-        "=".repeat(60),
-        command,
-        timestamp,
-        results.len()
-    );
+        summary.push_str("Node Results:\n");
+        summary.push_str("-".repeat(40).as_str());
+        summary.push('\n');
 
-    summary.push_str("Node Results:\n");
-    summary.push_str("-".repeat(40).as_str());
-    summary.push('\n');
-
-    for result in results {
-        match &result.result {
-            Ok(cmd_result) => {
-                summary.push_str(&format!(
-                    "  {} - Exit Status: {} {}\n",
-                    result.node,
-                    cmd_result.exit_status,
-                    if cmd_result.is_success() {
-                        "✓"
-                    } else {
-                        "✗"
-                    }
-                ));
+        for result in results {
+            match &result.result {
+                Ok(command) => {
+                    let mark = if command.is_success() { "✓" } else { "✗" };
+                    summary.push_str(&format!(
+                        "  {} - Exit Status: {} {mark}\n",
+                        result.node, command.exit_status,
+                    ));
+                }
+                Err(e) => {
+                    summary.push_str(&format!("  {} - Error: {}\n", result.node, e));
+                }
             }
-            Err(e) => {
-                summary.push_str(&format!("  {} - Error: {}\n", result.node, e));
-            }
+        }
+
+        let success_count = results.iter().filter(|r| r.is_success()).count();
+        let failed_count = results.len() - success_count;
+
+        summary.push_str(&format!(
+            "\nSummary: {success_count} successful, {failed_count} failed\n"
+        ));
+
+        if let Some(path) = self.write("summary", "txt", summary.as_bytes()).await {
+            self.report.push_str(&format!(
+                "\n  {} {} {path:?}\n\n",
+                "●".blue(),
+                "Saved execution summary to".blue()
+            ));
         }
     }
 
-    let success_count = results.iter().filter(|r| r.is_success()).count();
-    let failed_count = results.len() - success_count;
+    /// Metadata at the start of each file. A host without `command` has no
+    /// exit status.
+    fn header(&self, result: &ExecutionResult, command: Option<&CommandResult>) -> String {
+        let status = command.map_or_else(String::new, |command| {
+            format!("# Exit Status: {}\n", command.exit_status)
+        });
+        format!(
+            "# Command: {}\n# Host: {}\n# User: {}\n{status}# Timestamp: {}\n\n",
+            self.command, result.node.host, result.node.username, self.timestamp
+        )
+    }
 
-    summary.push_str(&format!(
-        "\nSummary: {success_count} successful, {failed_count} failed\n"
-    ));
-
-    file.write_all(summary.as_bytes()).await?;
-    file.flush().await?;
-
-    println!(
-        "\n  {} {} {summary_file:?}\n",
-        "●".blue(),
-        "Saved execution summary to".blue()
-    );
-
-    Ok(())
+    /// Write one file and return its path. An error does not keep the other
+    /// files from being written.
+    async fn write(&mut self, name: &str, kind: &str, content: &[u8]) -> Option<PathBuf> {
+        let file_name = format!("{name}_{}.{kind}", self.timestamp);
+        let path = self.output_dir.join(file_name);
+        match fs::write(&path, content).await {
+            Ok(()) => Some(path),
+            Err(error) => {
+                let context = format!("Failed to write {}", path.display());
+                self.errors.push(anyhow::Error::new(error).context(context));
+                None
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;

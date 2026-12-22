@@ -519,7 +519,8 @@ pub enum TuiExitReason {
 - TUI itself doesn't determine exit code
 - Returns `TuiExitReason` to executor
 - Executor applies exit code strategy (MainRank/RequireAllSuccess/etc.)
-- Allows user to quit before completion without affecting exit code logic
+- Hosts that still run when the user quits are disconnected. They have no exit status, so they count as failed
+- If the TUI returns an error, the executor reports it and continues as with `--stream`, which shows the output so far, keeps taking what the hosts print, and handles Ctrl+C
 
 **Completion Tracking:**
 - `all_tasks_completed` flag tracks when all nodes finish

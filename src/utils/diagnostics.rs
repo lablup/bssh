@@ -15,7 +15,7 @@
 //! Routing for bssh-owned diagnostics.
 //!
 //! This deliberately does not replace file descriptor 2. Remote command
-//! stderr is written through `executor::output_sync` and must remain visible
+//! stderr is written through `executor::output_writer` and must remain visible
 //! to the caller even when `ssh -E` compatibility logging is enabled.
 
 use std::fmt;
@@ -72,7 +72,48 @@ pub fn has_log_file() -> bool {
         .unwrap_or(false)
 }
 
+/// Nobody may read standard error, and then this never returns. The caller waits,
+/// but no other task of the runtime does, such as the one that hears Ctrl+C.
 fn write(bytes: &[u8]) -> io::Result<()> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    let is_worker = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if is_worker && may_block(bytes.len()) {
+        tokio::task::block_in_place(|| write_now(bytes))
+    } else {
+        write_now(bytes)
+    }
+}
+
+/// Whether a write may have to wait for a reader or another writer.
+fn may_block(length: usize) -> bool {
+    let Ok(destination) = LOG_FILE.try_lock() else {
+        return true;
+    };
+    if destination.is_some() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let mut request = libc::pollfd {
+            fd: libc::STDERR_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `request` is one valid entry, and the call returns at once.
+        let ready = unsafe { libc::poll(&mut request, 1, 0) };
+        // A pipe that is ready has at least this much room.
+        ready != 1 || length > libc::PIPE_BUF
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = length;
+        true
+    }
+}
+
+fn write_now(bytes: &[u8]) -> io::Result<()> {
     let mut destination = LOG_FILE
         .lock()
         .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?;

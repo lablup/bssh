@@ -130,6 +130,8 @@ pub struct NodeStream {
     closed: bool,
     /// Whether the last poll ended at its limit
     has_more: bool,
+    /// Warnings that were not logged yet
+    warnings: Vec<String>,
 }
 
 impl NodeStream {
@@ -144,6 +146,7 @@ impl NodeStream {
             exit_code: None,
             closed: false,
             has_more: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -151,6 +154,26 @@ impl NodeStream {
     ///
     /// Returns true if new data was received, false if no data was available
     pub fn poll(&mut self) -> bool {
+        let received_data = self.poll_silently();
+        for warning in self.take_warnings() {
+            tracing::warn!("{warning}");
+        }
+        received_data
+    }
+
+    /// Take the warnings of [`Self::poll_silently`].
+    pub(crate) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Whether the last poll left output in the channel.
+    pub(crate) fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    /// [`Self::poll`] for callers that must not log, because that would block
+    /// them while nobody reads standard error.
+    pub(crate) fn poll_silently(&mut self) -> bool {
         let mut received_data = false;
         let mut bytes = 0;
         self.has_more = false;
@@ -173,19 +196,19 @@ impl NodeStream {
                         CommandOutput::StdOut(data) => {
                             bytes += data.len();
                             if self.stdout_buffer.append(&data) {
-                                tracing::warn!(
+                                self.warnings.push(format!(
                                     "Node {} stdout buffer overflow - old data discarded",
                                     self.node.host
-                                );
+                                ));
                             }
                         }
                         CommandOutput::StdErr(data) => {
                             bytes += data.len();
                             if self.stderr_buffer.append(&data) {
-                                tracing::warn!(
+                                self.warnings.push(format!(
                                     "Node {} stderr buffer overflow - old data discarded",
                                     self.node.host
-                                );
+                                ));
                             }
                         }
                         CommandOutput::ExitCode(code) => {

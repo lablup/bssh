@@ -245,10 +245,14 @@ impl OutputFormatter {
         let terminal_width = terminal_size::terminal_size()
             .map(|(w, _)| w.0 as usize)
             .unwrap_or(80);
+        Self::format_lines(content, is_error, terminal_width)
+    }
 
+    fn format_lines(content: &str, is_error: bool, terminal_width: usize) -> String {
         let mut output = String::new();
         let indent = "  ";
-        let max_width = terminal_width.saturating_sub(4);
+        // At least the widest character, or nothing would ever fit.
+        let max_width = terminal_width.saturating_sub(4).max(2);
 
         for line in content.lines() {
             if line.width() > max_width {
@@ -359,4 +363,17 @@ pub fn print_welcome_banner() {
 ╰───────────────────────────────────────╯
 ";
     println!("{}", banner.cyan());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutputFormatter;
+
+    #[test]
+    fn output_is_wrapped_also_on_the_narrowest_terminal() {
+        for width in 0..=5 {
+            let text = OutputFormatter::format_lines("a\u{d55c}b", false, width);
+            assert_eq!(text, "  a\n  \u{d55c}\n  b\n", "{width}");
+        }
+    }
 }

@@ -110,6 +110,16 @@ pub fn parse_progress_from_output(output: &[u8]) -> Option<f32> {
         .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// `text`, cut to at most `max` bytes with an ellipsis if it is longer. Never
+/// cuts through a character.
+pub(super) fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max.saturating_sub(3));
+    format!("{}...", &text[..end])
+}
+
 /// Extract a human-readable status message from the last few lines of output
 ///
 /// This tries to find meaningful status text near progress indicators,
@@ -125,17 +135,7 @@ pub fn extract_status_message(output: &[u8]) -> Option<String> {
             let line = line.trim();
             !line.is_empty() && line.len() < 100 // Reasonable length for status
         })
-        .map(|line| {
-            // Trim and clean up the line
-            let line = line.trim();
-
-            // If line is too long, truncate with ellipsis
-            if line.len() > 80 {
-                format!("{}...", &line[..77])
-            } else {
-                line.to_string()
-            }
-        })
+        .map(|line| truncate(line.trim(), 80))
 }
 
 #[cfg(test)]
@@ -188,6 +188,19 @@ mod tests {
         // Should return the highest value
         let output = b"Step 1: 25%\nStep 2: 50%\nStep 3: 75%\nStep 4: 60%";
         assert_eq!(parse_progress_from_output(output), Some(75.0));
+    }
+
+    /// Used to end the program with a panic.
+    #[test]
+    fn a_status_is_not_cut_through_a_character() {
+        for start in ["", "x", "xx"] {
+            let line = format!("{start}{}", "\u{d55c}".repeat(30));
+            let status = extract_status_message(line.as_bytes()).unwrap();
+            assert!(status.ends_with("\u{d55c}...") && status.len() <= 80);
+            let shorter = truncate(&status, 40);
+            assert!(shorter.ends_with("\u{d55c}...") && shorter.len() <= 40);
+        }
+        assert_eq!(truncate("short", 5), "short");
     }
 
     #[test]

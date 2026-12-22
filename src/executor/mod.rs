@@ -17,8 +17,10 @@
 mod connection_manager;
 mod ctrl_c;
 mod execution_strategy;
+mod line_buffer;
+mod output_handlers;
 mod output_mode;
-mod output_sync;
+mod output_writer;
 mod parallel;
 mod result_types;
 mod stream_manager;
@@ -28,9 +30,11 @@ pub mod rank_detector;
 
 // Re-export public types
 pub use connection_manager::download_dir_from_node;
-pub(crate) use ctrl_c::{CtrlC, Jobs};
+pub(crate) use ctrl_c::{CtrlC, Jobs, wait_for};
 pub use exit_strategy::ExitCodeStrategy;
 pub use output_mode::{OutputMode, is_tty, should_use_colors};
+pub use output_writer::StdoutClosed;
+pub(crate) use output_writer::{OutputWriter, WhenClosed};
 pub use parallel::ParallelExecutor;
 pub use rank_detector::RankDetector;
 pub use result_types::{DownloadResult, ExecutionResult, UploadResult};
