@@ -1041,7 +1041,9 @@ Example:
 .B AddKeysToAgent
 Specifies whether a private key read from a file is added to the agent at
 .BR SSH_AUTH_SOCK .
-The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting; when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
+The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting (with a single destination,
+.B Match
+blocks are evaluated for the destination only, and its jump hosts reuse the results); when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
