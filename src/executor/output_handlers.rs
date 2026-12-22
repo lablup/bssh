@@ -421,7 +421,8 @@ pub(super) async fn prepare_output_dir(output_dir: &Path) -> Result<()> {
     // Not a fixed name, which could be a file of the user or of another run.
     let name = format!(".bssh_test_write_{:032x}", rand::random::<u128>());
     let test_file = output_dir.join(name);
-    write_new(&test_file, Vec::new()).await.with_context(|| {
+    let test = write_new(&test_file, bytes::Bytes::new());
+    test.await.with_context(|| {
         format!(
             "Output directory '{}' is not writable",
             output_dir.display()

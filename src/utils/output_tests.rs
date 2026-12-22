@@ -125,7 +125,24 @@ fn file_names_are_valid_and_differ_also_without_case() {
     );
 }
 
-/// Every name that a run may use within the next seconds is taken.
+/// Put links to `other` under the first `numbers` names that a run which ends
+/// within the next seconds could give to the output of `host`.
+fn plant_links(directory: &Path, host: &str, numbers: usize, other: &Path) {
+    let now = jiff::ZonedDateTime::now();
+    for second in 0..5 {
+        let time = (&now + jiff::SignedDuration::from_secs(second))
+            .strftime("%Y%m%d_%H%M%S")
+            .to_string();
+        for number in 1..=numbers {
+            let name = match number {
+                1 => format!("{host}_{time}.stdout"),
+                _ => format!("{host}_{time}_{number}.stdout"),
+            };
+            std::os::unix::fs::symlink(other, directory.join(name)).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn files_and_links_that_exist_are_left_alone() {
     let directory = tempfile::tempdir().unwrap();
@@ -133,25 +150,23 @@ async fn files_and_links_that_exist_are_left_alone() {
     std::fs::write(&other, "text").unwrap();
     let output = directory.path().join("output");
     std::fs::create_dir(&output).unwrap();
-    let now = jiff::ZonedDateTime::now();
-    for second in 0..60 {
-        let time = (&now + jiff::SignedDuration::from_secs(second))
-            .strftime("%Y%m%d_%H%M%S")
-            .to_string();
-        for name in [format!("a_{time}.stdout"), format!("a_{time}_2.stdout")] {
-            std::os::unix::fs::symlink(&other, output.join(name)).unwrap();
-        }
-    }
+    plant_links(&output, "a", 2, &other);
+    plant_links(&output, "b", MAX_NUMBER, &other);
     let results = [
         result("a", 22, Ok((0, "out", ""))),
+        result("b", 22, Ok((0, "out", ""))),
         // Too long for a file system without being cut.
-        result(&"b".repeat(300), 22, Ok((0, "out", ""))),
+        result(&"c".repeat(300), 22, Ok((0, "out", ""))),
     ];
     let saved = save_outputs(&results, &[], &output, "run").await;
+    let lines: Vec<_> = saved.report.lines().collect();
+    let line = |text: &str| lines.iter().find(|line| line.contains(text));
+    assert!(line("stdout for user@a").unwrap().ends_with("_3.stdout\""));
+    // A file without a free name does not keep the others back.
     assert_eq!(saved.errors.len(), 1);
-    assert!(saved.report.contains("Saved stdout for user@bbb"));
-    assert!(saved.report.contains("Saved execution summary"));
-    assert!(!saved.report.contains("Saved stdout for user@a"));
+    assert!(line("stdout for user@b").is_none());
+    assert!(line("stdout for user@c").is_some());
+    assert!(line("Saved execution summary").is_some());
     let result = save_outputs_to_files(&results, &output, "run").await;
     assert!(result.unwrap_err().to_string().contains("Failed to write"));
     assert_eq!(std::fs::read_to_string(other).unwrap(), "text");

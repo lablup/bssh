@@ -618,7 +618,7 @@ These exit codes do not depend on the strategy:
 
 | Exit code | Meaning |
 |-----------|---------|
-| 1 | Output could not be written, for example to a full disk |
+| 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
 | 130 | Ctrl+C terminated the run |
 | 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first |
 | 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
@@ -1482,7 +1482,7 @@ output-dir/
 ```
 
 ### File Types
-The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if another run ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. Each file holds the last 10 MB of an output.
+The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows. Each file holds the last 10 MB of an output.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)

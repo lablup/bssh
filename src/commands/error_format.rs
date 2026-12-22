@@ -36,9 +36,19 @@ use crate::ssh::ssh_config::diagnostic::escape_field;
 /// interactive-mode and exec-mode terminal output stay visually consistent.
 ///
 /// Parts of the text may come from the server, so control characters other than
-/// line breaks are escaped.
+/// line breaks are escaped. A cause that a layer already ends with is not
+/// repeated.
 pub fn format_connection_error(error: &anyhow::Error) -> String {
-    let chain = format!("{error:#}");
+    let mut chain = String::new();
+    for (index, cause) in error.chain().enumerate() {
+        let text = cause.to_string();
+        if index == 0 {
+            chain = text;
+        } else if !chain.ends_with(&text) {
+            chain.push_str(": ");
+            chain.push_str(&text);
+        }
+    }
     let lines: Vec<_> = chain.split('\n').map(escape_field).collect();
     lines.join("\n")
 }
@@ -55,6 +65,19 @@ mod tests {
             format_connection_error(&error),
             "line\nbreak: Failure: \\u{1b}]0;title\\u{7}\\rfine"
         );
+    }
+
+    #[test]
+    fn a_cause_that_the_message_contains_is_not_repeated() {
+        let source = || std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        let error = crate::ssh::tokio_client::Error::TcpConnect {
+            host: "host".to_string(),
+            port: 22,
+            source: source(),
+        };
+        let expected = format!("failed: ssh: connect to host host port 22: {}", source());
+        let error = anyhow::Error::new(error).context("failed");
+        assert_eq!(format_connection_error(&error), expected);
     }
 
     #[test]

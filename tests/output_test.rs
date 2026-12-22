@@ -127,6 +127,27 @@ async fn ctrl_c_ends_a_run_that_cannot_write_to_its_log() {
     assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
+/// A named pipe on macOS counts as ready although a write to it then waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_whose_log_is_a_pipe_that_fills_up() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let path = work.root.join("log");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let _pipe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut command = work.command(&["-vvv", "-E", "log", "a", "flood"]);
+    command.env("TOKIO_WORKER_THREADS", "1");
+    let mut client = Client::spawn(command, false);
+    pause(1500).await;
+    assert!(client.child.try_wait().unwrap().is_none());
+    let status = client.wait_and(Client::interrupt).await;
+    // Before the first host is contacted, the signal itself ends the program.
+    assert!(status.code() == Some(130) || status.signal() == Some(libc::SIGINT));
+}
+
 /// The task of the host then blocks the only thread of the runtime while it
 /// writes the note about the new key.
 #[tokio::test(flavor = "multi_thread")]

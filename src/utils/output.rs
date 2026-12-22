@@ -17,6 +17,7 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
@@ -27,6 +28,10 @@ use crate::ui::Colorize;
 /// The longest start of a file name. With a number, the time and the kind, the
 /// name stays below the 255 bytes that file systems allow.
 const MAX_NAME: usize = 200;
+
+/// The highest number that a file gets because its name is taken. More runs
+/// than this do not end within a second.
+const MAX_NUMBER: usize = 1000;
 
 /// What [`save_outputs`] did.
 pub(crate) struct SavedOutputs {
@@ -81,7 +86,7 @@ pub(crate) async fn save_outputs(
         output_dir,
         command,
         timestamp: &timestamp,
-        suffix: timestamp.clone(),
+        number: 1,
         report: format!(
             "\n{} {} {:?}\n\n",
             "▶".cyan(),
@@ -163,8 +168,9 @@ struct Files<'a> {
     output_dir: &'a Path,
     command: &'a str,
     timestamp: &'a str,
-    /// The time in the file names, with a number if another run had the same.
-    suffix: String,
+    /// Follows the time in the file names unless it is 1. Another run may have
+    /// ended within the same second.
+    number: usize,
     report: String,
     errors: Vec<anyhow::Error>,
 }
@@ -186,7 +192,7 @@ impl Files<'_> {
                 continue;
             }
             let content = [header.as_bytes(), bytes].concat();
-            if let Some(path) = self.write(name, kind, content).await {
+            if let Some((path, _)) = self.write(name, kind, content).await {
                 self.report
                     .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
             }
@@ -194,7 +200,7 @@ impl Files<'_> {
 
         if let Err(error) = &result.result {
             let content = format!("{header}Error: {}\n", format_connection_error(error));
-            if let Some(path) = self.write(name, "error", content.into()).await {
+            if let Some((path, _)) = self.write(name, "error", content.into()).await {
                 self.report.push_str(&format!(
                     "  {} Saved error for {node} to {path:?}\n",
                     "●".red()
@@ -213,11 +219,8 @@ impl Files<'_> {
     }
 
     /// Write the summary and return its path. This comes first, because it also
-    /// finds a time that no other run has in its file names.
+    /// finds a number that no other run uses.
     async fn save_summary(&mut self, results: &[ExecutionResult]) -> Option<PathBuf> {
-        /// More runs than this do not end within a second.
-        const MAX_RUNS: usize = 1000;
-
         let mut summary = format!(
             "Command Execution Summary\n{}\n\nCommand: {}\nTimestamp: {}\nTotal Nodes: {}\n\n",
             "=".repeat(60),
@@ -255,22 +258,9 @@ impl Files<'_> {
             "\nSummary: {success_count} successful, {failed_count} failed\n"
         ));
 
-        let summary = summary.into_bytes();
-        let mut number = 1;
-        loop {
-            let path = self.path("summary", "txt");
-            match write_new(&path, summary.clone()).await {
-                Ok(()) => return Some(path),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_RUNS => {
-                    number += 1;
-                    self.suffix = format!("{}_{number}", self.timestamp);
-                }
-                Err(error) => {
-                    self.note_error(&path, error);
-                    return None;
-                }
-            }
-        }
+        let (path, number) = self.write("summary", "txt", summary.into()).await?;
+        self.number = number;
+        Some(path)
     }
 
     /// Metadata at the start of each file. A host without `command` has no
@@ -285,33 +275,41 @@ impl Files<'_> {
         )
     }
 
-    fn path(&self, name: &str, kind: &str) -> PathBuf {
-        self.output_dir
-            .join(format!("{name}_{}.{kind}", self.suffix))
-    }
-
-    /// Write one file and return its path. An error does not keep the other
-    /// files from being written.
-    async fn write(&mut self, name: &str, kind: &str, content: Vec<u8>) -> Option<PathBuf> {
-        let path = self.path(name, kind);
-        match write_new(&path, content).await {
-            Ok(()) => Some(path),
-            Err(error) => {
-                self.note_error(&path, error);
-                None
+    /// Write one file and return its path and number, which is higher than that
+    /// of the run if the name is taken. An error does not keep the other files
+    /// from being written.
+    async fn write(
+        &mut self,
+        name: &str,
+        kind: &str,
+        content: Vec<u8>,
+    ) -> Option<(PathBuf, usize)> {
+        let content = Bytes::from(content);
+        let mut number = self.number;
+        loop {
+            let time = match number {
+                1 => self.timestamp.to_string(),
+                _ => format!("{}_{number}", self.timestamp),
+            };
+            let path = self.output_dir.join(format!("{name}_{time}.{kind}"));
+            match write_new(&path, content.clone()).await {
+                Ok(()) => return Some((path, number)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_NUMBER => {
+                    number += 1;
+                }
+                Err(error) => {
+                    let context = format!("Failed to write {}", path.display());
+                    self.errors.push(anyhow::Error::new(error).context(context));
+                    return None;
+                }
             }
         }
-    }
-
-    fn note_error(&mut self, path: &Path, error: std::io::Error) {
-        let context = format!("Failed to write {}", path.display());
-        self.errors.push(anyhow::Error::new(error).context(context));
     }
 }
 
 /// Write a file that must not exist yet. This neither replaces a file nor
 /// follows a link that somebody else has put there.
-pub(crate) async fn write_new(path: &Path, content: Vec<u8>) -> std::io::Result<()> {
+pub(crate) async fn write_new(path: &Path, content: Bytes) -> std::io::Result<()> {
     let path = path.to_path_buf();
     let write = move || std::fs::File::create_new(path)?.write_all(&content);
     let task = tokio::task::spawn_blocking(write);
