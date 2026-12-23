@@ -1283,6 +1283,59 @@ mod tests {
         assert_eq!(resolved.port, None, "{hosts:#?}");
     }
 
+    /// `Include` and a second pass copy blocks. Only the one with the options is
+    /// marked, whether they are applied before or after the files are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_an_alias_from_a_file_applies_to_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config");
+        let hosts_path = temp_dir.path().join("hosts.conf");
+        write_config(
+            &config_path,
+            &format!(
+                "Include {}\nMatch final\n    ServerAliveInterval 5\n",
+                hosts_path.display()
+            ),
+        );
+        write_config(&hosts_path, "Host bastion\n    HostKeyAlias own\n");
+        let options = ["HostKeyAlias=destination".to_string()];
+
+        let for_one_host = SshConfig::load_from_file_for_host_with_options(
+            &config_path,
+            "target",
+            &options,
+            &options,
+        )
+        .await
+        .unwrap();
+        let mut for_all_hosts = SshConfig::load_from_file(&config_path).await.unwrap();
+        for_all_hosts
+            .apply_cli_options_with_sources(&options, &options)
+            .unwrap();
+
+        for config in [for_one_host, for_all_hosts] {
+            let marked = |marked: bool| {
+                let blocks = config.hosts.iter();
+                blocks
+                    .filter(|block| block.from_command_line == marked)
+                    .filter_map(|block| block.host_key_alias.as_deref())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(marked(true), ["destination"]);
+            assert_eq!(marked(false), ["own", "own"], "one for each pass");
+            for (host, own) in [("bastion", Some("own")), ("target", None)] {
+                let hop = config.find_host_config_for_jump_host(host);
+                assert_eq!(hop.host_key_alias.as_deref(), own, "{host}");
+                assert_eq!(hop.server_alive_interval, Some(5), "{host}");
+                assert!(!hop.from_command_line);
+                let destination = config.find_host_config(host);
+                assert_eq!(destination.host_key_alias.as_deref(), Some("destination"));
+            }
+        }
+    }
+
     #[test]
     fn canonical_only_activates_when_nonnegated_final_requests_second_pass() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();

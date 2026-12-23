@@ -30,6 +30,7 @@ mod login_server;
 mod terminal;
 
 use login_server::{Mode, events, new_key, start_server_with_key};
+use russh::keys::PrivateKey;
 use terminal::Workspace;
 
 const ALIAS: [&str; 2] = ["-o", "HostKeyAlias=destination"];
@@ -46,7 +47,10 @@ struct Host {
 
 impl Host {
     async fn start(name: &'static str) -> Self {
-        let key = new_key();
+        Self::start_with_key(name, new_key()).await
+    }
+
+    async fn start_with_key(name: &'static str, key: PrivateKey) -> Self {
         let (port, log) = start_server_with_key(Mode::AcceptKey, key.clone()).await;
         let public = key.public_key().to_openssh().unwrap();
         let fields: Vec<_> = public.split_whitespace().take(2).collect();
@@ -217,6 +221,94 @@ async fn every_mode_and_chain_uses_the_alias_for_the_destination_only() {
             }
         }
     }
+}
+
+/// Without an ssh_config the alias has no other way in than the option. Two
+/// servers behind one name share a key, and all three hosts are `127.0.0.1`, so
+/// only the role tells the jump host from the destinations.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_hosts_without_an_ssh_config_get_the_alias_in_every_mode() {
+    for from_cluster in [false, true] {
+        for alias in [ALIAS, ALIAS_WITH_SPACE] {
+            for mode in [
+                &["true"][..],
+                &["--stream", "true"],
+                &["--output-dir", "output", "true"],
+                &["ping"],
+            ] {
+                let work = Workspace::new();
+                let (bastion, key) = (Host::start("bastion").await, new_key());
+                let one = Host::start_with_key("one", key.clone()).await;
+                let two = Host::start_with_key("two", key).await;
+                let jump = format!("tester@127.0.0.1:{}", bastion.port);
+                let hosts = [&one, &two].map(|host| format!("tester@127.0.0.1:{}", host.port));
+                let cluster = format!(
+                    "clusters:\n  web:\n    nodes:\n      - {}\n      - {}\n    jump_host: {jump}\n",
+                    hosts[0], hosts[1]
+                );
+                let cluster = work.write_private("cluster.yaml", &cluster);
+                let hosts = hosts.join(",");
+                let mut command = work.program(env!("CARGO_BIN_EXE_bssh"));
+                command
+                    .args(["-F", "none", "--strict-host-key-checking=accept-new", "-i"])
+                    .arg(work.write_key("identity", &new_key()))
+                    .args(alias);
+                if from_cluster {
+                    command
+                        .arg("--config")
+                        .arg(cluster)
+                        .args(["--cluster", "web"]);
+                } else {
+                    command.args(["-J", &jump, "-H", &hosts]);
+                }
+                command.args(mode);
+                let (success, output) = work.run_without_tty(command, Stdio::null()).await;
+                let mut stored = known_hosts(&work, ".ssh/known_hosts");
+                stored.dedup();
+                let expected = sorted([
+                    bastion.stored_as(&bastion.real_name()),
+                    one.stored_as("destination"),
+                ]);
+                assert_eq!(stored, expected, "{alias:?} {mode:?}: {output}");
+                assert!(success, "{mode:?}: {output}");
+                for host in [&one, &two] {
+                    assert_eq!(events(&host.log), ["key", "exec"], "{output}");
+                }
+            }
+        }
+    }
+}
+
+/// What the changelog says about a key that an older version stored under the
+/// alias: which hosts are refused, and that comparing the keys shows whose it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_entry_of_the_jump_host_is_named_and_can_be_removed() {
+    let work = Workspace::new();
+    let (bastion, target) = (Host::start("bastion").await, Host::start("target").await);
+    configure(&work, &[&bastion, &target], &[], "");
+    let args = [&["-J", "bastion"][..], &ALIAS, &["target", "true"]].concat();
+    let old = bastion.stored_as("destination");
+    let file = work.write_private("known_hosts", &format!("{old}\n"));
+
+    let (success, output) = run(&work, "yes", &args).await;
+    assert!(!success, "{output}");
+    assert!(events(&bastion.log).is_empty(), "{output}");
+    assert_eq!(known_hosts(&work, "known_hosts"), [old.as_str()]);
+
+    let (success, output) = run(&work, "accept-new", &args).await;
+    assert!(!success, "{output}");
+    let line = format!("Offending key in {}:1\\n", file.display());
+    assert!(output.contains(&line), "{output}");
+    assert!(events(&target.log).is_empty(), "{output}");
+    let own = bastion.stored_as(&bastion.real_name());
+    let stored = known_hosts(&work, "known_hosts");
+    assert_eq!(stored, sorted([own.clone(), old]));
+
+    work.write_private("known_hosts", &format!("{own}\n"));
+    let (success, output) = run(&work, "accept-new", &args).await;
+    assert!(success, "{output}");
+    let expected = sorted([own, target.stored_as("destination")]);
+    assert_eq!(known_hosts(&work, "known_hosts"), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

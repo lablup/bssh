@@ -354,8 +354,8 @@ impl SshConnectionConfigResolver {
     /// Set the alias of the destination. Jump hosts do not use it.
     #[must_use]
     pub fn with_cli_host_key_alias(mut self, alias: Option<String>) -> Self {
-        if let (Some(config), Some(alias)) = (self.fixed_config.as_mut(), alias.as_ref()) {
-            config.host_key_alias = Some(alias.clone());
+        if let (Some(config), Some(_)) = (self.fixed_config.as_mut(), alias.as_ref()) {
+            config.set_host_key_alias(alias);
             return self;
         }
         self.cli_host_key_alias = alias;
@@ -909,13 +909,21 @@ impl SshConnectionConfig {
     /// `hostname`. Nothing in it may name the destination.
     #[must_use]
     pub(crate) fn into_jump_host_config(mut self, hostname: &str) -> Self {
-        self.host_key_alias = None;
-        self.auth_policy.host_key_alias = None;
+        self.set_host_key_alias(None);
         if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
-            proxy.host_key_alias = None;
             proxy.original_host = hostname.to_string();
         }
         self.with_original_host(hostname)
+    }
+
+    /// Set the alias in all places that use it: host keys, login questions and
+    /// `ProxyCommand`.
+    fn set_host_key_alias(&mut self, alias: Option<String>) {
+        if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
+            proxy.host_key_alias.clone_from(&alias);
+        }
+        self.auth_policy.host_key_alias.clone_from(&alias);
+        self.host_key_alias = alias;
     }
 
     /// Preserve the destination spelling supplied by the caller for `%n`.

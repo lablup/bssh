@@ -763,12 +763,12 @@ Host effective-target
 
         let without_resolver =
             JumpHostChain::new(vec![]).with_ssh_connection_config(config.clone());
+        let resolver = SshConnectionConfigResolver::fixed(config.clone())
+            .with_cli_host_key_alias(Some("other".to_string()));
+        assert_eq!(alias(&resolver.resolve_for_host("target")), Some("other"));
         let fixed = JumpHostChain::new(vec![])
-            .with_ssh_connection_config(config.clone())
-            .with_ssh_connection_config_resolver(
-                SshConnectionConfigResolver::fixed(config)
-                    .with_cli_host_key_alias(Some("destination".to_string())),
-            );
+            .with_ssh_connection_config(config)
+            .with_ssh_connection_config_resolver(resolver);
         for chain in [without_resolver, fixed] {
             let hop = chain.connection_config_for_jump_host("bastion");
             assert_eq!(alias(&hop), None);
