@@ -200,7 +200,8 @@ impl SshConfig {
     ///
     /// The resolver visits this block before configuration-file blocks, so
     /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules.
+    /// the parser's validation or first-obtained merge rules. A `HostKeyAlias`
+    /// among them means the destination, so jump hosts do not use it.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
             self.hosts.insert(0, overlay);
@@ -515,6 +516,23 @@ impl SshConfig {
     /// Find configuration for a specific hostname
     pub fn find_host_config(&self, hostname: &str) -> SshHostConfig {
         resolver::find_host_config(&self.hosts, hostname)
+    }
+
+    /// Find configuration for a host that is used as a jump host.
+    ///
+    /// `-o HostKeyAlias` means the destination, so only an alias from the
+    /// configuration files counts here.
+    pub(crate) fn find_host_config_for_jump_host(&self, hostname: &str) -> SshHostConfig {
+        let is_alias_of_destination =
+            |block: &SshHostConfig| block.from_command_line && block.host_key_alias.is_some();
+        if !self.hosts.iter().any(is_alias_of_destination) {
+            return self.find_host_config(hostname);
+        }
+        let mut hosts = self.hosts.clone();
+        for block in hosts.iter_mut().filter(|block| block.from_command_line) {
+            block.host_key_alias = None;
+        }
+        resolver::find_host_config(&hosts, hostname)
     }
 
     /// Find configuration for a destination with an explicit remote user.
@@ -1264,6 +1282,59 @@ mod tests {
         assert_eq!(resolved.user.as_deref(), Some("first"));
         assert_eq!(resolved.hostname.as_deref(), Some("alias"));
         assert_eq!(resolved.port, None, "{hosts:#?}");
+    }
+
+    /// `Include` and a second pass copy blocks. Only the one with the options is
+    /// marked, whether they are applied before or after the files are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_an_alias_from_a_file_applies_to_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config");
+        let hosts_path = temp_dir.path().join("hosts.conf");
+        write_config(
+            &config_path,
+            &format!(
+                "Include {}\nMatch final\n    ServerAliveInterval 5\n",
+                hosts_path.display()
+            ),
+        );
+        write_config(&hosts_path, "Host bastion\n    HostKeyAlias own\n");
+        let options = ["HostKeyAlias=destination".to_string()];
+
+        let for_one_host = SshConfig::load_from_file_for_host_with_options(
+            &config_path,
+            "target",
+            &options,
+            &options,
+        )
+        .await
+        .unwrap();
+        let mut for_all_hosts = SshConfig::load_from_file(&config_path).await.unwrap();
+        for_all_hosts
+            .apply_cli_options_with_sources(&options, &options)
+            .unwrap();
+
+        for config in [for_one_host, for_all_hosts] {
+            let marked = |marked: bool| {
+                let blocks = config.hosts.iter();
+                blocks
+                    .filter(|block| block.from_command_line == marked)
+                    .filter_map(|block| block.host_key_alias.as_deref())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(marked(true), ["destination"]);
+            assert_eq!(marked(false), ["own", "own"], "one for each pass");
+            for (host, own) in [("bastion", Some("own")), ("target", None)] {
+                let hop = config.find_host_config_for_jump_host(host);
+                assert_eq!(hop.host_key_alias.as_deref(), own, "{host}");
+                assert_eq!(hop.server_alive_interval, Some(5), "{host}");
+                assert!(!hop.from_command_line);
+                let destination = config.find_host_config(host);
+                assert_eq!(destination.host_key_alias.as_deref(), Some("destination"));
+            }
+        }
     }
 
     #[test]

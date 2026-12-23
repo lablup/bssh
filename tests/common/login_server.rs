@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::keys::{Algorithm, PrivateKey};
+use russh::keys::{Algorithm, Certificate, PrivateKey};
 use russh::server::{self, Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 
@@ -240,6 +240,15 @@ impl server::Handler for TestServer {
 }
 
 pub async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
+    start_server_with_key(mode, new_key(), None).await
+}
+
+/// Like [`start_server`], for tests that look at the host key.
+pub async fn start_server_with_key(
+    mode: Mode,
+    host_key: PrivateKey,
+    certificate: Option<Certificate>,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -258,7 +267,8 @@ pub async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
         ],
     };
     let config = Arc::new(server::Config {
-        keys: vec![new_key()],
+        keys: vec![host_key],
+        certificates: certificate.into_iter().collect(),
         methods: MethodSet::from(methods),
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),

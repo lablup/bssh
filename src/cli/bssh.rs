@@ -870,6 +870,10 @@ impl Cli {
 
     /// Return the first `-o Key=Value` option matching `key`, case-insensitively.
     /// OpenSSH keeps the first obtained value for repeated configuration keys.
+    ///
+    /// This does not find `-o "Key Value"` and does not remove quotes. For the
+    /// value that takes effect, parse [`Self::ssh_config_overrides`] with
+    /// [`SshConfig::apply_cli_options`](crate::ssh::SshConfig::apply_cli_options).
     pub fn get_ssh_option(&self, key: &str) -> Option<String> {
         self.ssh_options.iter().find_map(|option| {
             let (candidate, value) = option.split_once('=')?;

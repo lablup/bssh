@@ -248,8 +248,9 @@ impl Default for SshConnectionConfig {
 /// The dispatcher builds this once from the CLI flags, YAML defaults, and the
 /// parsed ssh_config. Per-node execution then calls
 /// [`resolve_for_host`](Self::resolve_for_host) at the last responsible moment
-/// so `Host <name>` blocks apply to the actual destination or jump hop instead
-/// of a once-per-dispatch fallback.
+/// so `Host <name>` blocks apply to the actual destination instead of a
+/// once-per-dispatch fallback. A `JumpHostChain` resolves its jump hosts in the
+/// same way, but without a `HostKeyAlias` from the command line.
 #[derive(Debug, Clone, Default)]
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
@@ -276,6 +277,8 @@ impl SshConnectionConfigResolver {
         Self::default()
     }
 
+    /// Use `config`, which describes the destination, for every host. Jump hosts
+    /// use it without its `HostKeyAlias`.
     pub fn fixed(config: SshConnectionConfig) -> Self {
         Self {
             fixed_config: Some(config),
@@ -351,20 +354,15 @@ impl SshConnectionConfigResolver {
         self
     }
 
+    /// Set the alias of the destination. Jump hosts do not use it.
     #[must_use]
     pub fn with_cli_host_key_alias(mut self, alias: Option<String>) -> Self {
-        if let (Some(config), Some(alias)) = (self.fixed_config.as_mut(), alias.as_ref()) {
-            config.host_key_alias = Some(alias.clone());
+        if let (Some(config), Some(_)) = (self.fixed_config.as_mut(), alias.as_ref()) {
+            config.set_host_key_alias(alias);
             return self;
         }
         self.cli_host_key_alias = alias;
         self
-    }
-
-    /// Whether a resolved `HostKeyAlias` comes from the configuration of that
-    /// host, and not from the command line, which means the destination.
-    pub(crate) fn has_alias_per_host(&self) -> bool {
-        self.fixed_config.is_none() && self.cli_host_key_alias.is_none()
     }
 
     #[must_use]
@@ -411,6 +409,7 @@ impl SshConnectionConfigResolver {
         self
     }
 
+    /// Resolve the settings of a destination.
     pub fn resolve_for_host(&self, hostname: &str) -> SshConnectionConfig {
         if let Some(config) = &self.fixed_config {
             let mut config = config.clone();
@@ -420,6 +419,34 @@ impl SshConnectionConfigResolver {
             return config;
         }
 
+        let host_config = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.find_host_config(hostname));
+        self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
+    }
+
+    /// Resolve the settings of a jump host. As in OpenSSH, a command-line
+    /// `HostKeyAlias` means the destination, so a jump host has only the alias
+    /// that the configuration files give it.
+    pub(crate) fn resolve_for_jump_host(&self, hostname: &str) -> SshConnectionConfig {
+        if let Some(config) = &self.fixed_config {
+            return config.clone().into_jump_host_config(hostname);
+        }
+        let host_config = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.find_host_config_for_jump_host(hostname));
+        self.resolve(hostname, host_config, None)
+    }
+
+    /// Combine the ssh_config settings of a host with the other sources.
+    fn resolve(
+        &self,
+        hostname: &str,
+        host_config: Option<SshHostConfig>,
+        cli_host_key_alias: Option<String>,
+    ) -> SshConnectionConfig {
         let keepalive_interval = self
             .cli_keepalive_interval
             .or_else(|| {
@@ -456,10 +483,6 @@ impl SshConnectionConfigResolver {
             AddressFamily::resolve(false, false, config_address_family.as_deref())
         });
 
-        let host_config = self
-            .ssh_config
-            .as_ref()
-            .map(|config| config.find_host_config(hostname));
         let connection_attempts = host_config
             .as_ref()
             .and_then(|config| config.connection_attempts)
@@ -506,7 +529,7 @@ impl SshConnectionConfigResolver {
         let global_known_hosts_files = host_config
             .as_ref()
             .and_then(|config| config.global_known_hosts_file.clone());
-        let host_key_alias = self.cli_host_key_alias.clone().or_else(|| {
+        let host_key_alias = cli_host_key_alias.or_else(|| {
             host_config
                 .as_ref()
                 .and_then(|config| config.host_key_alias.clone())
@@ -883,6 +906,27 @@ impl SshConnectionConfig {
     pub fn with_host_key_alias(mut self, alias: Option<String>) -> Self {
         self.host_key_alias = alias;
         self
+    }
+
+    /// Use a configuration that describes the destination for the jump host
+    /// `hostname`. Nothing in it may name the destination.
+    #[must_use]
+    pub(crate) fn into_jump_host_config(mut self, hostname: &str) -> Self {
+        self.set_host_key_alias(None);
+        if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
+            proxy.original_host = hostname.to_string();
+        }
+        self.with_original_host(hostname)
+    }
+
+    /// Set the alias in all places that use it: host keys, login questions and
+    /// `ProxyCommand`.
+    fn set_host_key_alias(&mut self, alias: Option<String>) {
+        if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
+            proxy.host_key_alias.clone_from(&alias);
+        }
+        self.auth_policy.host_key_alias.clone_from(&alias);
+        self.host_key_alias = alias;
     }
 
     /// Preserve the destination spelling supplied by the caller for `%n`.

@@ -60,6 +60,8 @@ pub struct SshHostConfig {
     /// was expanded. This similarly prevents re-evaluating an outer
     /// `Match exec` when the included blocks are resolved.
     pub(crate) precomputed_scope_active: Option<bool>,
+    /// Whether this block holds the command-line `-o` options.
+    pub(crate) from_command_line: bool,
     /// Parent Host/Match scopes active at an Include directive.
     pub(crate) scope_guards: Vec<ConfigBlock>,
     /// Block type (Host patterns or Match conditions)
