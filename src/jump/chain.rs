@@ -71,7 +71,8 @@ pub struct JumpHostChain {
     ///
     /// This is resolved from the destination's original ssh_config alias before
     /// `HostName` expansion and must not be looked up again using the effective
-    /// network host. When no resolver is configured, jump hosts also use it.
+    /// network host. When no resolver is configured, jump hosts also use it,
+    /// but without its `HostKeyAlias`.
     ssh_connection_config: SshConnectionConfig,
     /// Per-host SSH connection configuration resolver for jump hosts only.
     ssh_connection_config_resolver: Option<SshConnectionConfigResolver>,
@@ -160,18 +161,18 @@ impl JumpHostChain {
     }
 
     pub(crate) fn connection_config_for_jump_host(&self, host: &str) -> SshConnectionConfig {
-        let resolver = self.ssh_connection_config_resolver.as_ref();
-        let mut config = resolver
-            .map(|resolver| resolver.resolve_for_host(host))
-            .unwrap_or_else(|| self.ssh_connection_config.clone())
+        self.ssh_connection_config_resolver
+            .as_ref()
+            .map_or_else(
+                || {
+                    self.ssh_connection_config
+                        .clone()
+                        .into_jump_host_config(host)
+                },
+                |resolver| resolver.resolve_for_jump_host(host),
+            )
             .with_session_purpose(self.session_purpose)
-            .with_connect_timeout_override(self.connect_timeout);
-        // Questions would name the destination, and its password would be typed
-        // for the jump host.
-        if !resolver.is_some_and(SshConnectionConfigResolver::has_alias_per_host) {
-            config.auth_policy.host_key_alias = None;
-        }
-        config
+            .with_connect_timeout_override(self.connect_timeout)
     }
 
     /// Materialize a ProxyJump alias without losing fields explicitly supplied
@@ -539,7 +540,7 @@ mod tests {
     use super::*;
     use crate::ssh::SshConfig;
     use crate::ssh::ssh_config::{RekeyDataLimit, RekeyLimit, RekeyTimeLimit};
-    use crate::ssh::tokio_client::AddressFamily;
+    use crate::ssh::tokio_client::{AddressFamily, ProxyMode};
 
     #[test]
     fn test_jump_host_chain_creation() {
@@ -696,6 +697,92 @@ Host effective-target
             "the destination must retain its original alias policy instead of re-resolving HostName"
         );
     }
+
+    /// The one alias in all places that use it.
+    fn alias(config: &SshConnectionConfig) -> Option<&str> {
+        let alias = config.host_key_alias.as_deref();
+        assert_eq!(config.auth_policy.host_key_alias.as_deref(), alias);
+        if let Some(ProxyMode::Command(proxy)) = &config.proxy_mode {
+            assert_eq!(proxy.host_key_alias.as_deref(), alias);
+        }
+        alias
+    }
+
+    /// The alias arrives with the `-o` options, through the setter, or both.
+    #[test]
+    fn command_line_host_key_alias_is_for_the_destination_only() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (options, setter) in [
+            (&["HostKeyAlias=destination"][..], None),
+            (&["HostKeyAlias destination"], None),
+            (&[], Some("destination")),
+            (&["HostKeyAlias=destination"], Some("destination")),
+        ] {
+            let mut ssh_config = SshConfig::parse(
+                "Host named\n    HostKeyAlias own\nHost plain named\n    ProxyCommand carrier %k\nHost web-*\n    HostKeyAlias shared\n",
+            )
+            .expect("valid ssh_config");
+            let options: Vec<_> = options.iter().map(ToString::to_string).collect();
+            ssh_config
+                .apply_cli_options(&options)
+                .expect("valid options");
+            let resolver = SshConnectionConfigResolver::new()
+                .with_ssh_config(Some(ssh_config))
+                .with_cli_host_key_alias(setter.map(str::to_string));
+            let chain =
+                JumpHostChain::new(vec![]).with_ssh_connection_config_resolver(resolver.clone());
+            for (host, own) in [
+                ("named", Some("own")),
+                ("plain", None),
+                ("web-1", Some("shared")),
+                ("unknown", None),
+            ] {
+                // The role decides, not the name.
+                let hop = chain.connection_config_for_jump_host(host);
+                assert_eq!(alias(&hop), own, "{host} {options:?} {setter:?}");
+                assert_eq!(hop.original_host.as_deref(), Some(host));
+                let destination = resolver.resolve_for_host(host);
+                assert_eq!(alias(&destination), Some("destination"), "{host}");
+            }
+        }
+    }
+
+    /// A fixed configuration, or one without a resolver, describes the
+    /// destination, whose names must not be used for a jump host.
+    #[test]
+    fn jump_hosts_get_no_alias_from_a_configuration_of_the_destination() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let ssh_config = SshConfig::parse(
+            "Host target\n    HostKeyAlias destination\n    ProxyCommand carrier %k %n\n",
+        )
+        .expect("valid ssh_config");
+        let config = SshConnectionConfigResolver::new()
+            .with_ssh_config(Some(ssh_config))
+            .resolve_for_host("target");
+        assert_eq!(alias(&config), Some("destination"));
+
+        let without_resolver =
+            JumpHostChain::new(vec![]).with_ssh_connection_config(config.clone());
+        let fixed = JumpHostChain::new(vec![])
+            .with_ssh_connection_config(config.clone())
+            .with_ssh_connection_config_resolver(
+                SshConnectionConfigResolver::fixed(config)
+                    .with_cli_host_key_alias(Some("destination".to_string())),
+            );
+        for chain in [without_resolver, fixed] {
+            let hop = chain.connection_config_for_jump_host("bastion");
+            assert_eq!(alias(&hop), None);
+            assert_eq!(hop.original_host.as_deref(), Some("bastion"));
+            assert!(matches!(
+                &hop.proxy_mode,
+                Some(ProxyMode::Command(proxy)) if proxy.original_host == "bastion"
+            ));
+            let destination = chain.destination_connection_config();
+            assert_eq!(alias(&destination), Some("destination"));
+            assert_eq!(destination.original_host.as_deref(), Some("target"));
+        }
+    }
+
     /// A hop's own `Host` block sets its connect timeout: with `ConnectTimeout
     /// 1` on the bastion and no command-line flag, a bastion that never sends
     /// a banner fails in about a second, and the error names the hop.

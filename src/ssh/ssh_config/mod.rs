@@ -517,6 +517,23 @@ impl SshConfig {
         resolver::find_host_config(&self.hosts, hostname)
     }
 
+    /// Find configuration for a host that is used as a jump host.
+    ///
+    /// `-o HostKeyAlias` means the destination, so only an alias from the
+    /// configuration files counts here.
+    pub(crate) fn find_host_config_for_jump_host(&self, hostname: &str) -> SshHostConfig {
+        let is_alias_of_destination =
+            |block: &SshHostConfig| block.from_command_line && block.host_key_alias.is_some();
+        if !self.hosts.iter().any(is_alias_of_destination) {
+            return self.find_host_config(hostname);
+        }
+        let mut hosts = self.hosts.clone();
+        for block in hosts.iter_mut().filter(|block| block.from_command_line) {
+            block.host_key_alias = None;
+        }
+        resolver::find_host_config(&hosts, hostname)
+    }
+
     /// Find configuration for a destination with an explicit remote user.
     pub fn find_host_config_with_user(
         &self,

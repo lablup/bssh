@@ -514,21 +514,30 @@ async fn a_failed_login_says_that_nobody_could_be_asked() {
 /// name would get the password of the destination.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_host_does_not_ask_in_the_name_of_the_destination() {
-    for command in [Some("true"), None] {
-        for (option, question) in [("yes", "({}) Code: "), ("no", "{}'s password: ")] {
-            let work = Workspace::new();
-            askpass(&work, ANSWER);
-            let (jump_port, _) = start_server(Mode::Code).await;
-            let (port, _) = start_server(Mode::Code).await;
-            work.config(&[("bastion", jump_port), ("target", port)], "");
-            let method = format!("KbdInteractiveAuthentication={option}");
-            let alias = "HostKeyAlias=destination";
-            let mut args = vec!["-J", "bastion", "-o", alias, "-o", &method, "target"];
-            args.extend(command);
-            let (_, output) = run(&work, &args).await;
-            let asked = |host| format!("1||{}", question.replace("{}", host));
-            let expected = [asked("tester@127.0.0.1"), asked("tester@destination")];
-            assert_eq!(calls(&work), expected, "{output}");
+    for alias in ["HostKeyAlias=destination", "HostKeyAlias destination"] {
+        for (own, shown) in [("", "127.0.0.1"), ("    HostKeyAlias first\n", "first")] {
+            for command in [Some("true"), None] {
+                for (option, question) in [("yes", "({}) Code: "), ("no", "{}'s password: ")] {
+                    let work = Workspace::new();
+                    askpass(&work, ANSWER);
+                    let (jump_port, _) = start_server(Mode::Code).await;
+                    let (port, _) = start_server(Mode::Code).await;
+                    work.write_private(
+                        "ssh_config",
+                        &format!(
+                            "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n{own}Host target\n    HostName 127.0.0.1\n    Port {port}\nHost *\n    User tester\n"
+                        ),
+                    );
+                    let method = format!("KbdInteractiveAuthentication={option}");
+                    let mut args = vec!["-J", "bastion", "-o", alias, "-o", &method, "target"];
+                    args.extend(command);
+                    let (_, output) = run(&work, &args).await;
+                    let asked =
+                        |host| format!("1||{}", question.replace("{}", &format!("tester@{host}")));
+                    let expected = [asked(shown), asked("destination")];
+                    assert_eq!(calls(&work), expected, "{alias} {own}: {output}");
+                }
+            }
         }
     }
 }

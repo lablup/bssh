@@ -240,6 +240,14 @@ impl server::Handler for TestServer {
 }
 
 pub async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
+    start_server_with_key(mode, new_key()).await
+}
+
+/// Like [`start_server`], for tests that look at the host key.
+pub async fn start_server_with_key(
+    mode: Mode,
+    host_key: PrivateKey,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -258,7 +266,7 @@ pub async fn start_server(mode: Mode) -> (u16, Arc<Mutex<Vec<String>>>) {
         ],
     };
     let config = Arc::new(server::Config {
-        keys: vec![new_key()],
+        keys: vec![host_key],
         methods: MethodSet::from(methods),
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),

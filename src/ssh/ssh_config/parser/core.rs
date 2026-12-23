@@ -215,6 +215,7 @@ fn parse_cli_options_with_emission(
     let mut overlay = SshHostConfig {
         host_patterns: vec!["*".to_string()],
         block_type: Some(ConfigBlock::Host(vec!["*".to_string()])),
+        from_command_line: true,
         ..Default::default()
     };
     let mut ignored_unknown = IgnoredUnknown::default();

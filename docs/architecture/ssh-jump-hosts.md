@@ -388,6 +388,14 @@ bssh -H db.internal "uptime"  # Uses db-gateway.example.com
 - Tests verify wildcard pattern matching
 - Tests verify fallback behavior
 
+### Host Key Alias of Jump Hosts
+
+**Implementation:** `SshConnectionConfigResolver::resolve_for_jump_host` in `src/ssh/tokio_client/connection.rs`, `SshConfig::find_host_config_for_jump_host` in `src/ssh/ssh_config/mod.rs`
+
+As in OpenSSH, `-o HostKeyAlias` means the destination. A jump host uses only the `HostKeyAlias` that ssh_config gives it, in its own `Host` block or in one that also matches it, such as `Host *`. `JumpHostChain::connection_config_for_jump_host` therefore resolves jump hosts separately from the destination. That function ignores the alias in the block made from the `-o` options (`SshHostConfig::from_command_line`) and the one set with `with_cli_host_key_alias`.
+
+The result is one value for host key lookup and recording, `CheckHostIP`, `UpdateHostKeys`, `%k`, `%H`, `RevokedHostKeys`, and the name in login questions. A chain with a fixed configuration or without a resolver has only the configuration of the destination, so its jump hosts have no alias.
+
 ### Known Limitations
 
 **Connection Pooling:**

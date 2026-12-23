@@ -938,6 +938,10 @@ One or more files listing revoked host keys and host CA keys, one OpenSSH public
 Specifies an alias to use for host key lookup instead of the actual hostname.
 Useful when multiple hosts share the same host key (e.g., load-balanced services).
 The specified alias is used for looking up the host key in the known_hosts file.
+.B \-o HostKeyAlias
+applies to the destination only. A jump host uses the alias that its own
+.B Host
+block in ssh_config sets, or its real name.
 .br
 Example:
 .I HostKeyAlias lb.example.com
@@ -1003,7 +1007,9 @@ where host is the
 .B HostKeyAlias
 if one is set
 .RB ( "\-o HostKeyAlias"
-means the destination, so a jump host is then asked for by its real name),
+means the destination only, so the prompt of a jump host shows the alias of its own
+.B Host
+block, or its real name),
 and has to be answered within 30 seconds.
 Prompts of parallel connections are shown one at a time.
 Ctrl+C ends the prompt and the login it belongs to.
