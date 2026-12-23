@@ -200,7 +200,8 @@ impl SshConfig {
     ///
     /// The resolver visits this block before configuration-file blocks, so
     /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules.
+    /// the parser's validation or first-obtained merge rules. A `HostKeyAlias`
+    /// among them means the destination, so jump hosts do not use it.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
             self.hosts.insert(0, overlay);

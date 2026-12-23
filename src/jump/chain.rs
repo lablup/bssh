@@ -138,7 +138,8 @@ impl JumpHostChain {
     /// Configures keepalive interval and maximum attempts to prevent
     /// idle connection timeouts during jump host operations. The same config
     /// is retained as the pre-resolved destination policy, while a later
-    /// per-host resolver applies only to jump-host aliases.
+    /// per-host resolver applies only to jump-host aliases. Without a resolver,
+    /// jump hosts use this config too, but not its `HostKeyAlias`.
     pub fn with_ssh_connection_config(mut self, config: SshConnectionConfig) -> Self {
         self.ssh_connection_config = config;
         self.ssh_connection_config_resolver = None;

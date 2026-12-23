@@ -30,17 +30,25 @@ mod login_server;
 mod terminal;
 
 use login_server::{Mode, events, new_key, start_server_with_key};
-use russh::keys::PrivateKey;
+use russh::keys::ssh_key::certificate::{Builder, CertType};
+use russh::keys::{Certificate, HashAlg, PrivateKey, PublicKey};
 use terminal::Workspace;
 
 const ALIAS: [&str; 2] = ["-o", "HostKeyAlias=destination"];
 /// The other spelling of the same option.
 const ALIAS_WITH_SPACE: [&str; 2] = ["-o", "HostKeyAlias destination"];
 
+/// Algorithm and key, as in known_hosts.
+fn public(key: &PrivateKey) -> String {
+    let public = key.public_key().to_openssh().unwrap();
+    let fields: Vec<_> = public.split_whitespace().take(2).collect();
+    fields.join(" ")
+}
+
 struct Host {
     name: &'static str,
     port: u16,
-    /// Algorithm and key, as in known_hosts.
+    /// As in known_hosts.
     key: String,
     log: Arc<Mutex<Vec<String>>>,
 }
@@ -51,13 +59,19 @@ impl Host {
     }
 
     async fn start_with_key(name: &'static str, key: PrivateKey) -> Self {
-        let (port, log) = start_server_with_key(Mode::AcceptKey, key.clone()).await;
-        let public = key.public_key().to_openssh().unwrap();
-        let fields: Vec<_> = public.split_whitespace().take(2).collect();
+        Self::start_with_certificate(name, key, None).await
+    }
+
+    async fn start_with_certificate(
+        name: &'static str,
+        key: PrivateKey,
+        certificate: Option<Certificate>,
+    ) -> Self {
+        let (port, log) = start_server_with_key(Mode::AcceptKey, key.clone(), certificate).await;
         Self {
             name,
             port,
-            key: fields.join(" "),
+            key: public(&key),
             log,
         }
     }
@@ -279,12 +293,15 @@ async fn several_hosts_without_an_ssh_config_get_the_alias_in_every_mode() {
     }
 }
 
-/// What the changelog says about a key that an older version stored under the
-/// alias: which hosts are refused, and that comparing the keys shows whose it is.
+/// What the changelog says about keys of a jump host that are still stored under
+/// the alias: which hosts are refused, what the message shows, and that nothing
+/// is shown if the key of the destination is stored too.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_entry_of_the_jump_host_is_named_and_can_be_removed() {
     let work = Workspace::new();
-    let (bastion, target) = (Host::start("bastion").await, Host::start("target").await);
+    let key = new_key();
+    let bastion = Host::start_with_key("bastion", key.clone()).await;
+    let target = Host::start("target").await;
     configure(&work, &[&bastion, &target], &[], "");
     let args = [&["-J", "bastion"][..], &ALIAS, &["target", "true"]].concat();
     let old = bastion.stored_as("destination");
@@ -299,16 +316,68 @@ async fn an_old_entry_of_the_jump_host_is_named_and_can_be_removed() {
     assert!(!success, "{output}");
     let line = format!("Offending key in {}:1\\n", file.display());
     assert!(output.contains(&line), "{output}");
+    let sent = PublicKey::from_openssh(&target.key).unwrap();
+    let sent = sent.fingerprint(HashAlg::Sha256).to_string();
+    assert!(output.contains(&sent), "{output}");
     assert!(events(&target.log).is_empty(), "{output}");
     let own = bastion.stored_as(&bastion.real_name());
     let stored = known_hosts(&work, "known_hosts");
-    assert_eq!(stored, sorted([own.clone(), old]));
+    assert_eq!(stored, sorted([own.clone(), old.clone()]));
 
+    let right = target.stored_as("destination");
     work.write_private("known_hosts", &format!("{own}\n"));
     let (success, output) = run(&work, "accept-new", &args).await;
     assert!(success, "{output}");
-    let expected = sorted([own, target.stored_as("destination")]);
+    let expected = sorted([own.clone(), right.clone()]);
     assert_eq!(known_hosts(&work, "known_hosts"), expected);
+
+    // Another server with the key of the jump host is the destination only as
+    // long as the old line is there.
+    let other = Host::start_with_key("target", key).await;
+    configure(&work, &[&bastion, &other], &[], "");
+    for (lines, accepted) in [
+        (vec![&own, &right, &old], true),
+        (vec![&own, &right], false),
+    ] {
+        let lines: Vec<_> = lines.into_iter().map(|line| format!("{line}\n")).collect();
+        work.write_private("known_hosts", &lines.concat());
+        let (success, output) = run(&work, "accept-new", &args).await;
+        assert_eq!(success, accepted, "{output}");
+        assert_eq!(output.contains("HAS CHANGED"), !accepted, "{output}");
+    }
+}
+
+/// A revoked key of a jump host used to be accepted, because only what was
+/// revoked for the alias counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_revoked_for_the_jump_host_under_its_own_name() {
+    for (own, file) in [(None, "bastion"), (Some("HostKeyAlias first"), "first")] {
+        let work = Workspace::new();
+        let (bastion, target) = (Host::start("bastion").await, Host::start("target").await);
+        let name = own.map_or_else(|| bastion.real_name(), |_| file.to_owned());
+        let own: Vec<_> = own.into_iter().map(|line| ("bastion", line)).collect();
+        let common = format!("RevokedHostKeys {}/revoked_%k", work.root.display());
+        configure(&work, &[&bastion, &target], &own, &common);
+        let args = [&["-J", "bastion"][..], &ALIAS, &["target", "true"]].concat();
+        // Lines and files for the alias are about the destination.
+        for (marked, listed, accepted) in [
+            (name.as_str(), "none", false),
+            ("other.example", file, false),
+            ("destination", "destination", true),
+        ] {
+            for list in [file, "destination"] {
+                let keys = if list == listed { &*bastion.key } else { "" };
+                work.write_private(&format!("revoked_{list}"), keys);
+            }
+            let line = format!("@revoked {}\n", bastion.stored_as(marked));
+            work.write_private("known_hosts", &line);
+            let before = events(&bastion.log).len();
+            let (success, output) = run(&work, "accept-new", &args).await;
+            assert_eq!(success, accepted, "{marked} {listed}: {output}");
+            let logged_in = events(&bastion.log).len() > before;
+            assert_eq!(logged_in, accepted, "{marked} {listed}: {output}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -355,6 +424,48 @@ async fn a_jump_host_keeps_the_alias_of_its_own_block() {
             let (success, output) = run(&work, "accept-new", &args).await;
             assert!(!success, "{wrong}: {output}");
             assert_eq!(events(&target.log), before, "{wrong}: {output}");
+        }
+    }
+}
+
+/// Both the principal and the line of the CA have to name the jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_of_a_jump_host_for_the_alias_is_refused() {
+    for own in [None, Some("HostKeyAlias first")] {
+        let name = own.map_or("127.0.0.1", |_| "first");
+        for (principal, for_alias, accepted) in [
+            (name, false, true),
+            (name, true, false),
+            ("destination", false, false),
+            ("destination", true, false),
+        ] {
+            let work = Workspace::new();
+            let (key, ca) = (new_key(), new_key());
+            let mut certificate =
+                Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, u64::MAX)
+                    .unwrap();
+            certificate.cert_type(CertType::Host).unwrap();
+            certificate.valid_principal(principal).unwrap();
+            let certificate = certificate.sign(&ca).unwrap();
+            let bastion = Host::start_with_certificate("bastion", key, Some(certificate)).await;
+            let target = Host::start("target").await;
+            let own: Vec<_> = own.into_iter().map(|line| ("bastion", line)).collect();
+            configure(&work, &[&bastion, &target], &own, "");
+            let line_name = match (for_alias, own.is_empty()) {
+                (true, _) => "destination".to_owned(),
+                (false, true) => bastion.real_name(),
+                (false, false) => name.to_owned(),
+            };
+            let lines = format!(
+                "@cert-authority {line_name} {}\n{}\n",
+                public(&ca),
+                target.stored_as("destination")
+            );
+            work.write_private("known_hosts", &lines);
+            let args = [&["-J", "bastion"][..], &ALIAS, &["target", "true"]].concat();
+            let (success, output) = run(&work, "yes", &args).await;
+            assert_eq!(success, accepted, "{principal} {line_name}: {output}");
+            assert_eq!(events(&bastion.log).is_empty(), !accepted, "{output}");
         }
     }
 }

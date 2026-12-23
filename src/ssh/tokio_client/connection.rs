@@ -248,8 +248,9 @@ impl Default for SshConnectionConfig {
 /// The dispatcher builds this once from the CLI flags, YAML defaults, and the
 /// parsed ssh_config. Per-node execution then calls
 /// [`resolve_for_host`](Self::resolve_for_host) at the last responsible moment
-/// so `Host <name>` blocks apply to the actual destination or jump hop instead
-/// of a once-per-dispatch fallback.
+/// so `Host <name>` blocks apply to the actual destination instead of a
+/// once-per-dispatch fallback. A `JumpHostChain` resolves its jump hosts in the
+/// same way, but without a `HostKeyAlias` from the command line.
 #[derive(Debug, Clone, Default)]
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
@@ -276,6 +277,8 @@ impl SshConnectionConfigResolver {
         Self::default()
     }
 
+    /// Use `config`, which describes the destination, for every host. Jump hosts
+    /// use it without its `HostKeyAlias`.
     pub fn fixed(config: SshConnectionConfig) -> Self {
         Self {
             fixed_config: Some(config),
