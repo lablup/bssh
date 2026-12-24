@@ -46,7 +46,7 @@ use std::path::PathBuf;
 ///     authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerFileConfig {
     /// Server network and connection settings.
     pub server: ServerSettings,
@@ -75,7 +75,7 @@ pub struct ServerFileConfig {
 
 /// Server network and connection settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerSettings {
     /// Address to bind to (e.g., "0.0.0.0" or "127.0.0.1").
     ///
@@ -103,19 +103,17 @@ pub struct ServerSettings {
 
     /// Maximum number of concurrent connections with a login.
     ///
-    /// Default: 100
-    #[serde(
-        default = "default_max_connections",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub max_connections: usize,
 
-    /// Connection timeout in seconds.
+    /// The time to log in, in seconds.
     ///
-    /// Connections idle for longer than this will be closed.
-    /// Set to 0 to disable timeout.
+    /// A connection that has no login this long after it was accepted is
+    /// closed. Set to 0 for no limit. See `security.idle_timeout` and
+    /// `security.session_timeout` for the limits after the login.
     ///
-    /// Default: 300 (5 minutes)
+    /// Default: 120 (2 minutes), as `LoginGraceTime` of OpenSSH
     #[serde(
         default = "default_timeout",
         deserialize_with = "crate::utils::yaml_scalar::lenient"
@@ -124,7 +122,9 @@ pub struct ServerSettings {
 
     /// SSH keepalive interval in seconds.
     ///
-    /// Send keepalive messages at this interval to detect broken connections.
+    /// After the login, a client that is silent for this long is asked for an
+    /// answer. The connection ends when three of these messages in a row have
+    /// none. They do not count as activity for `security.idle_timeout`.
     /// Set to 0 to disable keepalives.
     ///
     /// Default: 60 (1 minute)
@@ -184,7 +184,7 @@ pub struct ServerSettings {
 
 /// Authentication configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     /// List of enabled authentication methods.
     ///
@@ -214,11 +214,12 @@ pub enum AuthMethod {
 
 /// Public key authentication settings.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PublicKeyAuthSettings {
     /// Directory containing per-user authorized_keys files.
     ///
-    /// Structure: `{dir}/{username}/authorized_keys`
+    /// Structure: `{dir}/{username}/authorized_keys`. Not together with
+    /// `authorized_keys_pattern`.
     ///
     /// Example: `/etc/bssh/authorized_keys`
     /// would look for `/etc/bssh/alice/authorized_keys` for user "alice"
@@ -234,7 +235,7 @@ pub struct PublicKeyAuthSettings {
 
 /// Password authentication settings.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PasswordAuthSettings {
     /// Path to YAML file containing user definitions.
     ///
@@ -248,8 +249,11 @@ pub struct PasswordAuthSettings {
     pub users: Vec<UserDefinition>,
 }
 
-/// User definition for password authentication.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A user of the server.
+///
+/// `shell`, `home` and `env` hold for each login of this user, also with a key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UserDefinition {
     /// Username.
     pub name: String,
@@ -263,30 +267,39 @@ pub struct UserDefinition {
     /// user cannot log in with a password.
     pub password_hash: String,
 
-    /// Override shell for this user.
+    /// Shell for the commands and shells of this user. It must exist.
+    ///
+    /// Default: `shell.default`
     #[serde(default)]
     pub shell: Option<PathBuf>,
 
-    /// Override home directory for this user.
+    /// Home directory of this user, where programs and relative paths start.
+    ///
+    /// Default: `/home/<name>`, or `/Users/<name>` on macOS
     #[serde(default)]
     pub home: Option<PathBuf>,
 
-    /// Additional environment variables for this user.
+    /// Additional environment variables for the commands and shells of this
+    /// user. They replace those of `shell.env`.
     #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
 /// Shell execution configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ShellConfig {
-    /// Default shell for command execution.
+    /// Shell for the commands and shells of users that have none of their own.
     ///
     /// Default: "/bin/sh"
     #[serde(default = "default_shell")]
     pub default: PathBuf,
 
-    /// Global environment variables to set for all sessions.
+    /// Environment variables for the commands and shells of all users.
+    ///
+    /// Variables that make programs load or run other code, such as
+    /// `LD_PRELOAD` and `BASH_ENV`, are errors. `HOME`, `USER`, `LOGNAME` and
+    /// `SHELL` always describe the user.
     #[serde(default)]
     pub env: HashMap<String, String>,
 
@@ -305,9 +318,9 @@ pub struct ShellConfig {
 
 /// SFTP subsystem configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SftpConfig {
-    /// Enable SFTP subsystem.
+    /// Enable SFTP subsystem. A client gets a failure for it otherwise.
     ///
     /// Default: true
     #[serde(
@@ -337,9 +350,10 @@ pub struct SftpConfig {
 
 /// SCP protocol configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScpConfig {
-    /// Enable SCP protocol support.
+    /// Enable SCP protocol support. An `scp` command fails with a message
+    /// otherwise, and nothing is started for it.
     ///
     /// Default: true
     #[serde(
@@ -359,9 +373,12 @@ pub struct ScpConfig {
 
 /// File transfer filtering configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FilterConfig {
     /// Enable file transfer filtering.
+    ///
+    /// This version has no filter for transfers, so the server does not start
+    /// when this is set.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
@@ -382,6 +399,7 @@ pub struct FilterConfig {
 
 /// A single file transfer filter rule.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FilterRule {
     /// Rule name (for logging and debugging).
     ///
@@ -457,6 +475,7 @@ pub struct FilterRule {
 
 /// Configuration for composite filter rules.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompositeRuleConfig {
     /// Type of composite logic: "and", "or", or "not"
     #[serde(rename = "type")]
@@ -485,7 +504,7 @@ pub enum CompositeLogicType {
 
 /// Configuration for a single matcher within a composite rule.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MatcherConfig {
     /// Glob pattern
     #[serde(default)]
@@ -525,9 +544,12 @@ pub enum FilterAction {
 
 /// Audit logging configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditConfig {
     /// Enable audit logging.
+    ///
+    /// This version writes no audit log, so the server does not start when
+    /// this is set.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
@@ -542,7 +564,7 @@ pub struct AuditConfig {
 
 /// Audit log exporter configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum AuditExporterConfig {
     /// Export audit logs to a file.
     #[serde(rename = "file")]
@@ -571,7 +593,7 @@ pub enum AuditExporterConfig {
 
 /// Security and access control configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Maximum authentication attempts before banning IP.
     ///
@@ -608,31 +630,45 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub whitelist_ips: Vec<String>,
 
-    /// Maximum number of concurrent sessions per user.
+    /// Maximum number of concurrent connections with a login per user.
     ///
-    /// Default: 10
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
+    pub max_sessions_per_user: usize,
+
+    /// Maximum number of connections that have not logged in yet.
+    ///
+    /// Default: 100
     #[serde(
-        default = "default_max_sessions_per_user",
+        default = "default_max_pending_logins",
         deserialize_with = "crate::utils::yaml_scalar::lenient"
     )]
-    pub max_sessions_per_user: usize,
+    pub max_pending_logins: usize,
+
+    /// The same for the connections from one address.
+    ///
+    /// Default: 50
+    #[serde(
+        default = "default_max_pending_logins_per_address",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
+    pub max_pending_logins_per_address: usize,
 
     /// Idle session timeout in seconds.
     ///
-    /// Sessions idle for longer than this will be terminated.
-    /// Set to 0 to disable.
+    /// A connection with a login ends after this time without a request, input
+    /// or output. Keepalive messages are no activity. Commands and shells
+    /// without a terminal, SFTP and SCP may be silent for longer. Set to 0 to
+    /// disable.
     ///
-    /// Default: 3600 (1 hour)
-    #[serde(
-        default = "default_idle_timeout",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (disabled)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub idle_timeout: u64,
 
     /// Maximum session duration in seconds (optional).
     ///
-    /// If set, sessions are terminated after this duration regardless of activity.
-    /// Set to 0 to disable.
+    /// A connection ends this long after its login, with the programs that it
+    /// runs, regardless of activity. Set to 0 to disable.
     ///
     /// Default: 0 (disabled)
     #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
@@ -666,12 +702,8 @@ fn default_port() -> u16 {
     2222
 }
 
-fn default_max_connections() -> usize {
-    100
-}
-
 fn default_timeout() -> u64 {
-    300
+    120
 }
 
 fn default_keepalive() -> u64 {
@@ -720,12 +752,13 @@ fn default_ban_time() -> u64 {
     300
 }
 
-fn default_max_sessions_per_user() -> usize {
-    10
+pub(super) fn default_max_pending_logins() -> usize {
+    100
 }
 
-fn default_idle_timeout() -> u64 {
-    3600
+/// One address cannot keep all others out.
+pub(super) fn default_max_pending_logins_per_address() -> usize {
+    50
 }
 
 // Default implementations
@@ -736,7 +769,7 @@ impl Default for ServerSettings {
             bind_address: default_bind_address(),
             port: default_port(),
             host_keys: Vec::new(),
-            max_connections: default_max_connections(),
+            max_connections: 0,
             timeout: default_timeout(),
             keepalive_interval: default_keepalive(),
             compression: false,
@@ -791,8 +824,10 @@ impl Default for SecurityConfig {
             auth_window: default_auth_window(),
             ban_time: default_ban_time(),
             whitelist_ips: Vec::new(),
-            max_sessions_per_user: default_max_sessions_per_user(),
-            idle_timeout: default_idle_timeout(),
+            max_sessions_per_user: 0,
+            max_pending_logins: default_max_pending_logins(),
+            max_pending_logins_per_address: default_max_pending_logins_per_address(),
+            idle_timeout: 0,
             session_timeout: 0,
             allowed_ips: Vec::new(),
             blocked_ips: Vec::new(),
@@ -871,7 +906,9 @@ security:
         let config = ServerFileConfig::default();
         assert_eq!(config.server.bind_address, "0.0.0.0");
         assert_eq!(config.server.port, 2222);
-        assert_eq!(config.server.max_connections, 100);
+        assert_eq!(config.server.max_connections, 0);
+        assert_eq!(config.security.max_sessions_per_user, 0);
+        assert_eq!(config.security.idle_timeout, 0);
         assert!(config.sftp.enabled);
         assert!(config.scp.enabled);
         assert!(!config.filter.enabled);

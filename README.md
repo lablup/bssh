@@ -717,7 +717,7 @@ Parallel hosts ask one at a time, so with many hosts one of them can wait longer
 - If logins fail because of the wait, use a lower `--parallel`, so that fewer hosts wait
 
 ### Too Many Connections at a Time
-Servers limit how many connections may exist without a login, all together (`MaxStartups` in OpenSSH, which refuses some from 10 on by default) or from one address (50 with bssh-server). A server that refuses a connection for this reason closes it before the key exchange, and the error says so. This can happen with many hosts behind one address, and with `-J`, because each host has its own connection to the jump host. Use a lower `--parallel` then.
+Servers limit how many connections may exist without a login, all together (`MaxStartups` in OpenSSH, which refuses some from 10 on by default) or from one address (50 with bssh-server by default). A server that refuses a connection for this reason closes it before the key exchange, and the error says so. This can happen with many hosts behind one address, and with `-J`, because each host has its own connection to the jump host. Use a lower `--parallel` then.
 
 ### Askpass Programs
 bssh can ask with a program instead of the terminal, for example when it is started from a desktop or a script. This works as in OpenSSH and covers every question: passwords, server prompts, key passphrases, security key PINs, `AddKeysToAgent ask` and `ControlMaster ask`. The program also shows the notice that a security key waits for a touch.

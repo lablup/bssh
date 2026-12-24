@@ -221,6 +221,11 @@ impl PtyMaster {
             .take()
     }
 
+    /// The process group in the foreground of the terminal.
+    pub(super) fn foreground_group(&self) -> Option<nix::unistd::Pid> {
+        nix::unistd::tcgetpgrp(self.async_fd.get_ref()).ok()
+    }
+
     /// Get the PTY configuration.
     pub fn config(&self) -> &PtyConfig {
         &self.config

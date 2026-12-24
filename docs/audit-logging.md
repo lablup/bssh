@@ -5,6 +5,8 @@
 This guide covers setting up and using audit logging in bssh-server for security monitoring,
 compliance, and troubleshooting.
 
+This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
+
 ## Table of Contents
 
 - [Overview](#overview)
@@ -150,10 +152,8 @@ Use logrotate for log rotation:
     missingok
     notifempty
     create 0600 root root
-    postrotate
-        # Signal bssh-server to reopen log files if needed
-        systemctl reload bssh-server 2>/dev/null || true
-    endscript
+    # bssh-server has no signal to open its log files again
+    copytruncate
 }
 ```
 
