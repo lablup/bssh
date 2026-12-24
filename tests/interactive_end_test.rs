@@ -188,12 +188,17 @@ fn output_is_shown_while_the_input_waits() {
 /// A shell that waits until its output is read takes no input meanwhile.
 #[test]
 fn much_input_and_output_at_once() {
-    let server = Server::start(json!({}));
-    let (client, mut stdin) = with_pipe(&server, &both_names(&server)[..1]);
+    // A small window, so that less data fills all buffers.
+    let server = Server::start(json!({ "server": { "window_size": 131_072 } }));
+    let (mut client, mut stdin) = with_pipe(&server, &both_names(&server)[..1]);
     let line = format!("{}\n", "x".repeat(1023));
-    let lines = 12 * 1024;
+    let lines = 5 * 1024;
+    // Some shells would read what comes at once as commands.
+    stdin.write_all(b"echo re''ady; exec cat\n").unwrap();
+    client.wait_for("the shell", |client| {
+        client.stdout.text().contains("ready\n")
+    });
     let writer = std::thread::spawn(move || {
-        stdin.write_all(b"cat\n").unwrap();
         for _ in 0..lines {
             stdin.write_all(line.as_bytes()).unwrap();
         }
