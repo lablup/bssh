@@ -91,6 +91,17 @@ fn build_ssh_connection_config_resolver(
         .with_stdio_forward(cli.stdio_forward.is_some())
 }
 
+/// Check the files with host keys that the targets and their jump hosts name. An
+/// error ends the run before the first connection.
+pub(super) fn check_known_hosts_paths(cli: &Cli, ctx: &AppContext) -> Result<()> {
+    build_ssh_connection_config_resolver(
+        cli,
+        ctx,
+        ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
+    )
+    .check_known_hosts_paths(&ctx.nodes)
+}
+
 /// Warn once about ssh_config options that apply to a target or one of its
 /// jump hosts but have no runtime behavior.
 ///

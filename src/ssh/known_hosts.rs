@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ssh_config::diagnostic::escape_field;
 use super::tokio_client::host_verification::ensure_readable;
 use super::tokio_client::{ProxyMode, ServerCheckMethod, SshConnectionConfig};
+use anyhow::{Context as _, Result, bail};
 use sha1::{Digest as _, Sha1};
 use std::collections::HashSet;
+use std::env::VarError;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -204,20 +207,61 @@ fn expand_known_hosts_files(
     templates
         .iter()
         .filter_map(|template| {
+            // `check_configured_file` has reported an error.
             expand_known_hosts_path(template, connection_config, hostname, port, remote_username)
+                .ok()?
         })
         .collect()
 }
 
+/// The paths of `UserKnownHostsFile`, `GlobalKnownHostsFile` and
+/// `RevokedHostKeys`, each with the name of its option. For a jump host, this has
+/// the files of the destination too, because they can refuse it.
+pub(crate) fn configured_files(
+    config: &SshConnectionConfig,
+) -> impl Iterator<Item = (&'static str, &String)> {
+    let (user, global) = ("UserKnownHostsFile", "GlobalKnownHostsFile");
+    let own = [
+        (user, config.user_known_hosts_files.as_ref()),
+        (global, config.global_known_hosts_files.as_ref()),
+        ("RevokedHostKeys", Some(&config.revoked_host_keys)),
+    ];
+    let of_destination = config.destination_host_key_options.as_ref().map(|options| {
+        [
+            (user, Some(&options.user_known_hosts_file)),
+            (global, Some(&options.global_known_hosts_file)),
+        ]
+    });
+    own.into_iter()
+        .chain(of_destination.into_iter().flatten())
+        .flat_map(|(option, paths)| paths.into_iter().flatten().map(move |path| (option, path)))
+}
+
+/// Check that a path has a meaning. As in OpenSSH, one with a variable that is not
+/// set is an error: without the file, bssh could trust a key that the file refuses.
+pub(crate) fn check_configured_file(
+    (option, template): (&str, &str),
+    connection_config: &SshConnectionConfig,
+    hostname: &str,
+    port: u16,
+    remote_username: &str,
+) -> Result<()> {
+    expand_known_hosts_path(template, connection_config, hostname, port, remote_username)
+        .map(drop)
+        .with_context(|| format!("{option} '{}' cannot be used", escape_field(template)))
+}
+
+/// The path that an option names. `None` is no file: `none`, `/dev/null`, or a path
+/// in the home directory if there is none.
 pub(crate) fn expand_known_hosts_path(
     template: &str,
     connection_config: &SshConnectionConfig,
     hostname: &str,
     port: u16,
     remote_username: &str,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if template.eq_ignore_ascii_case("none") || template == "/dev/null" {
-        return None;
+        return Ok(None);
     }
 
     let home = dirs::home_dir().map(|path| path.to_string_lossy().into_owned());
@@ -270,37 +314,26 @@ pub(crate) fn expand_known_hosts_path(
                 match chars.next() {
                     Some('}') => break,
                     Some(character) => name.push(character),
-                    None => {
-                        tracing::warn!(
-                            "Ignoring known_hosts path with an unterminated environment token: {template}"
-                        );
-                        return None;
-                    }
+                    None => bail!("an environment variable is missing the closing '}}'"),
                 }
             }
             if !valid_environment_name(&name) {
-                tracing::warn!(
-                    "Ignoring known_hosts path with an invalid environment variable name: {template}"
-                );
-                return None;
+                bail!("'{}' is no name of a variable", escape_field(&name));
             }
-            let Ok(value) = std::env::var(&name) else {
-                tracing::warn!(
-                    "Ignoring known_hosts path because environment variable ${{{name}}} is not set: {template}"
-                );
-                return None;
-            };
-            expanded.push_str(&value);
+            match std::env::var(&name) {
+                Ok(value) => expanded.push_str(&value),
+                Err(VarError::NotPresent) => bail!("the environment variable {name} is not set"),
+                Err(VarError::NotUnicode(_)) => {
+                    bail!("the environment variable {name} is not valid UTF-8")
+                }
+            }
             continue;
         }
         if ch != '%' {
             expanded.push(ch);
             continue;
         }
-        let Some(token) = chars.next() else {
-            tracing::warn!("Ignoring known_hosts path with a trailing '%' token: {template}");
-            return None;
-        };
+        let token = chars.next().context("it ends with an incomplete token")?;
         match token {
             '%' => expanded.push('%'),
             'C' => expanded.push_str(&connection_hash),
@@ -309,7 +342,7 @@ pub(crate) fn expand_known_hosts_path(
                     tracing::warn!(
                         "Ignoring known_hosts path requiring %d because no home directory is available: {template}"
                     );
-                    return None;
+                    return Ok(None);
                 };
                 expanded.push_str(home);
             }
@@ -322,44 +355,30 @@ pub(crate) fn expand_known_hosts_path(
             'p' => expanded.push_str(&port),
             'r' => expanded.push_str(remote_username),
             'u' => expanded.push_str(&local_username),
-            other => {
-                tracing::warn!(
-                    "Ignoring known_hosts path with unsupported %{other} token: {template}"
-                );
-                return None;
-            }
+            other => bail!("%{} is not supported", other.escape_debug()),
         }
     }
 
-    if expanded == "~" {
+    if let Some(rest) = expanded.strip_prefix('~') {
+        let suffix = rest.trim_start_matches('/');
+        if !rest.is_empty() && suffix.len() == rest.len() {
+            bail!("bssh finds only your own home directory, so use the full path");
+        }
         let Some(home) = home else {
             tracing::warn!(
                 "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {template}"
             );
-            return None;
+            return Ok(None);
         };
-        return Some(home);
-    }
-    if let Some(suffix) = expanded.strip_prefix("~/") {
-        let Some(home) = home else {
-            tracing::warn!(
-                "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {template}"
-            );
-            return None;
-        };
-        return Some(
-            PathBuf::from(home)
-                .join(suffix)
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let path = PathBuf::from(home).join(suffix);
+        return Ok(Some(path.to_string_lossy().into_owned()));
     }
 
     if expanded.eq_ignore_ascii_case("none") || expanded == "/dev/null" {
-        return None;
+        return Ok(None);
     }
 
-    Some(expanded)
+    Ok(Some(expanded))
 }
 
 fn valid_environment_name(name: &str) -> bool {
@@ -697,11 +716,11 @@ mod tests {
         let home = dirs::home_dir().expect("test environment must have a home directory");
         let config = SshConnectionConfig::new();
         assert_eq!(
-            expand_known_hosts_path("%d/.ssh/custom", &config, "node", 22, "remote"),
+            expand_known_hosts_path("%d/.ssh/custom", &config, "node", 22, "remote").unwrap(),
             Some(home.join(".ssh/custom").to_string_lossy().into_owned())
         );
         assert_eq!(
-            expand_known_hosts_path("~/.ssh/other", &config, "node", 22, "remote"),
+            expand_known_hosts_path("~/.ssh/other", &config, "node", 22, "remote").unwrap(),
             Some(home.join(".ssh/other").to_string_lossy().into_owned())
         );
     }
@@ -739,7 +758,8 @@ mod tests {
                 "effective.example",
                 2222,
                 "remote",
-            ),
+            )
+            .unwrap(),
             Some(format!(
                 "{home}/{connection_hash}-{}-{local_short}-{local_host}-alias-key-alias-%-$",
                 local_uid()

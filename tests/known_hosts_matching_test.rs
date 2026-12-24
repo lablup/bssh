@@ -19,6 +19,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -993,4 +994,97 @@ async fn a_file_with_revoked_keys_has_to_be_readable_in_full() {
         failures
     }))
     .await;
+}
+
+/// As in OpenSSH, bssh does not connect without a file that the user names. The
+/// file could refuse the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_without_a_meaning_ends_the_run_before_any_connection() {
+    // Nobody accepts a connection to them, but the system does.
+    let start = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::default();
+        (listener, Host { port, log })
+    };
+    let ((listener_a, bastion), (listener_b, target)) = (start(), start());
+    let limit = "ConnectTimeout 2\n StrictHostKeyChecking no";
+    let mut failures = Vec::new();
+    let mut check = |args: &[&str], (success, output): (bool, String), texts: &[&str]| {
+        let is_connected = [&listener_a, &listener_b]
+            .iter()
+            .any(|listener| listener.accept().is_ok());
+        let is_said_once = |text: &&str| output.matches(*text).count() == 1;
+        if success || is_connected || !texts.iter().all(is_said_once) {
+            failures.push(format!("{args:?}, {is_connected}, {texts:?}: {output}"));
+        }
+    };
+    for option in [
+        "UserKnownHostsFile",
+        "GlobalKnownHostsFile",
+        "RevokedHostKeys",
+    ] {
+        let client = Client::new((&bastion, limit), (&target, limit));
+        for (path, reason) in [
+            ("${BSSH_NOT_SET}/keys", "variable BSSH_NOT_SET is not set"),
+            ("ROOT/good ROOT/${BSSH_NOT_SET}", "BSSH_NOT_SET is not set"),
+            ("ROOT/${BSSH_NOT_SET", "missing the closing '}'"),
+            ("ROOT/${not-set}", "'not-set' is no name of a variable"),
+            ("ROOT/%Z", "%Z is not supported"),
+            ("ROOT/keys%", "incomplete token"),
+            ("~nobody/keys", "use the full path"),
+        ] {
+            let given = format!("{option}={path}");
+            let args = ["-o", &given, "target", "true"];
+            let named = format!("{option} '");
+            let texts = [reason, &named, "'target'"];
+            check(&args, client.run(&args).await, &texts);
+        }
+
+        // The option of one host or jump host is enough, in every mode.
+        let bad = format!("{limit}\n {option} ${{BSSH_NOT_SET}}/keys");
+        let texts = ["BSSH_NOT_SET is not set", option, "'bastion'"];
+        let client = Client::new((&bastion, &bad), (&target, limit));
+        for args in [
+            &["-J", "bastion", "target", "true"][..],
+            &["-H", "target,bastion", "true"],
+            &["--stream", "-H", "target,bastion", "true"],
+            &["-H", "target,bastion", "ping"],
+            &[
+                "-H",
+                "target,bastion",
+                "upload",
+                "ROOT/.ssh/config",
+                "/tmp/",
+            ],
+            &["-H", "target,bastion", "download", "/tmp/x", "ROOT"],
+            &["-H", "target,bastion", "interactive"],
+        ] {
+            check(args, client.run(args).await, &texts);
+        }
+        let client = Client::new((&bastion, limit), (&target, &bad));
+        let args = ["-J", "bastion", "target", "true"];
+        check(&args, client.run(&args).await, &[texts[0], "'target'"]);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_without_a_meaning_only_matters_to_its_host() {
+    let key = new_key();
+    let [bastion, target] = &two_servers(&key).await;
+    let bad = "UserKnownHostsFile ${BSSH_NOT_SET}/a\n GlobalKnownHostsFile ${BSSH_NOT_SET}/b\n RevokedHostKeys ${BSSH_NOT_SET}/c";
+    let good = "UserKnownHostsFile ${HOME}/%%-%p-$x\n StrictHostKeyChecking yes";
+    let client = Client::new((bastion, bad), (target, good));
+    let store = format!("%-{}-$x", target.port);
+    client.write(&store, format!("{} {}\n", target.name(), public(&key)));
+    let (success, output) = client.run(&["target", "true"]).await;
+    assert!(success, "{output}");
+    assert!(target.was_used() && !bastion.was_used(), "{output}");
+    assert!(!output.contains("BSSH_NOT_SET"), "{output}");
+    // This command makes no login.
+    let args = ["-H", "bastion", "network-ping", "--count", "1"];
+    let (_, output) = client.run(&args).await;
+    assert!(!output.contains("BSSH_NOT_SET"), "{output}");
 }

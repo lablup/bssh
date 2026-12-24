@@ -16,7 +16,7 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::{Cli, PdshCli},
+    cli::{Cli, Commands, PdshCli},
     config::Config,
     jump::parse_jump_hosts,
     node::Node,
@@ -280,14 +280,19 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
             .unwrap_or(cli.parallel) // Fall back to CLI default (10)
     };
 
-    Ok(AppContext {
+    let context = AppContext {
         config,
         ssh_config,
         nodes,
         cluster_name: actual_cluster_name,
         jump_hosts,
         max_parallel,
-    })
+    };
+    // This command makes no login, so it checks no host key.
+    if !matches!(cli.command, Some(Commands::NetworkPing { .. })) {
+        super::dispatcher::check_known_hosts_paths(cli, &context)?;
+    }
+    Ok(context)
 }
 
 /// Determine SSH key path with integration of SSH config

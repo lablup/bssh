@@ -146,7 +146,8 @@ impl JumpHostKeyCheck {
         let options = config.destination_host_key_options.clone()?;
         let expand = |option, templates: &[String]| {
             let paths = templates.iter().filter_map(|template| {
-                expand_known_hosts_path(template, config, hostname, port, user)
+                // `check_configured_file` has reported an error.
+                expand_known_hosts_path(template, config, hostname, port, user).ok()?
             });
             paths
                 .map(|path| GivenFile { option, path })

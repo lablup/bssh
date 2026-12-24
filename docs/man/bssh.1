@@ -1251,6 +1251,12 @@ Files with the keys of known hosts, separated by spaces. The defaults are
 option replaces only its own two files. All files count as one list, and new
 keys go to the first user file.
 .IP
+A path may contain ~ for your home directory, percent tokens such as %h, and
+environment variables such as ${NAME}. A path with a variable that is not set, a
+token that does not exist or the home directory of another user (~name) is an
+error before the first connection, if the option applies to a host or jump host
+of the run.
+.IP
 If a file exists but cannot be read, is not a regular file, or is larger than
 256 MiB, the host is refused, because the file can have another key for it. With
 .BR "StrictHostKeyChecking no" ,
@@ -1347,7 +1353,7 @@ line or by RevokedHostKeys. On a non-default port a @cert-authority line naming 
 
 .TP
 .B RevokedHostKeys
-One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read or is not a regular file, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
+One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded is an error before the first connection, as for UserKnownHostsFile. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read or is not a regular file, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
 
 .TP
 .B HostKeyAlias

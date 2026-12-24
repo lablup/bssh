@@ -20,7 +20,7 @@
 use anyhow::Context as _;
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
@@ -50,7 +50,7 @@ use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
 use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
-use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::known_hosts::{StrictHostKeyChecking, check_configured_file, configured_files};
 use crate::ssh::ssh_config::{
     AddKeysToAgent, DestinationHostKeyOptions, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig,
 };
@@ -889,6 +889,35 @@ impl SshConnectionConfigResolver {
             .with_auth_policy(auth_policy)
             .with_forwarding_plan(forwarding_plan)
             .with_rekey_limit(rekey_limit)
+    }
+
+    /// Check the paths of `UserKnownHostsFile`, `GlobalKnownHostsFile` and
+    /// `RevokedHostKeys` of `nodes` and all jump hosts on their paths. An error
+    /// must end the run before the first connection.
+    pub fn check_known_hosts_paths(&self, nodes: &[Node]) -> anyhow::Result<()> {
+        // Most hosts have the same ones.
+        let mut checked = HashSet::new();
+        let mut check = |config: &SshConnectionConfig, host: &str| {
+            for (option, path) in configured_files(config) {
+                if checked.insert((option, path.clone())) {
+                    // The values of the tokens do not matter.
+                    check_configured_file((option, path), config, "", 0, "")
+                        .with_context(|| format!("Cannot check the key of '{host}'"))?;
+                }
+            }
+            anyhow::Ok(())
+        };
+        for node in nodes {
+            let config = self.resolve_for_node(node);
+            check(&config, node.config_host())?;
+            if let Some(ProxyMode::Jump(spec)) = &config.proxy_mode {
+                // An invalid specification is reported by the connection itself.
+                for hop in crate::jump::parse_jump_hosts(spec).unwrap_or_default() {
+                    check(&self.resolve_hop(&hop).0, &hop.host)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Warn about unimplemented ssh_config options in effect for `nodes` and
@@ -3121,7 +3150,7 @@ enum RevokedHostKeysPolicy {
     /// Configured, but an entry could not be expanded (an unset environment
     /// variable or an unsupported token), or `none` was mixed with paths. The
     /// revocation list cannot be consulted as written, so every host key is
-    /// refused rather than accepted unchecked.
+    /// refused rather than accepted unchecked, with this message.
     Unusable(String),
 }
 
@@ -3140,12 +3169,14 @@ impl RevokedHostKeysPolicy {
             [sole] if disables(sole) => return Self::Disabled,
             _ => {}
         }
+        let unusable =
+            |value: &str| Self::Unusable(format!("RevokedHostKeys {value} cannot be applied"));
         let mut files = Vec::with_capacity(templates.len());
         for template in templates {
             // The parser rejects `none` mixed with paths; a programmatic
             // config that still mixes them fails closed.
             if disables(template) {
-                return Self::Unusable(templates.join(" "));
+                return unusable(&templates.join(" "));
             }
             match crate::ssh::known_hosts::expand_known_hosts_path(
                 template,
@@ -3154,8 +3185,8 @@ impl RevokedHostKeysPolicy {
                 port,
                 username,
             ) {
-                Some(path) => files.push(path),
-                None => return Self::Unusable(template.clone()),
+                Ok(Some(path)) => files.push(path),
+                _ => return unusable(template),
             }
         }
         Self::Files(files)
@@ -3167,9 +3198,7 @@ impl RevokedHostKeysPolicy {
         match self {
             Self::Disabled => Ok(&[]),
             Self::Files(paths) => Ok(paths),
-            Self::Unusable(template) => Err(super::Error::HostKeyRefused(format!(
-                "RevokedHostKeys {template} cannot be applied"
-            ))),
+            Self::Unusable(message) => Err(super::Error::HostKeyRefused(message.clone())),
         }
     }
 }
@@ -3226,6 +3255,24 @@ impl KnownHostRuntimePolicy {
                     tracing::error!("Invalid CASignatureAlgorithms: {error}");
                     Vec::new()
                 });
+        // The program ends before it connects to a host if a path has no meaning.
+        // Users of the library get here, and no key can be checked without the file.
+        let revoked_host_keys = configured_files(config)
+            .try_for_each(|(option, path)| {
+                check_configured_file((option, path), config, target_host, port, username)
+            })
+            .map_or_else(
+                |error| RevokedHostKeysPolicy::Unusable(format!("{error:#}")),
+                |()| {
+                    RevokedHostKeysPolicy::from_templates(
+                        &config.revoked_host_keys,
+                        config,
+                        target_host,
+                        port,
+                        username,
+                    )
+                },
+            );
         Self {
             hash_known_hosts: config.hash_known_hosts,
             check_host_ip: config.check_host_ip,
@@ -3261,13 +3308,7 @@ impl KnownHostRuntimePolicy {
                 .clone()
                 .unwrap_or_else(|| super::algorithms::default_host_key_algorithms().to_vec()),
             ca_signature_algorithms,
-            revoked_host_keys: RevokedHostKeysPolicy::from_templates(
-                &config.revoked_host_keys,
-                config,
-                target_host,
-                port,
-                username,
-            ),
+            revoked_host_keys,
         }
     }
 }
@@ -5214,6 +5255,32 @@ mod revoked_host_keys_policy_tests {
             matches!(result, Err(super::super::Error::HostKeyRevoked { .. })),
             "a key revoked only by the second file must be refused, got {result:?}"
         );
+    }
+
+    /// The program ends before it connects, but users of the library get here.
+    #[tokio::test]
+    async fn a_path_without_a_meaning_refuses_every_host_key() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let key = generate_key();
+        for option in [
+            "UserKnownHostsFile",
+            "GlobalKnownHostsFile",
+            "RevokedHostKeys",
+        ] {
+            let own = match option {
+                "RevokedHostKeys" => String::new(),
+                _ => format!("none\n    {option} "),
+            };
+            let value = format!("{own}/a ${{BSSH_TEST_NOT_SET}}/b");
+            let result = check_with_revoked_host_keys(&value, &key).await;
+            let expected = format!(
+                "{option} '${{BSSH_TEST_NOT_SET}}/b' cannot be used: the environment variable BSSH_TEST_NOT_SET is not set"
+            );
+            assert!(
+                matches!(&result, Err(super::super::Error::HostKeyRefused(text)) if *text == expected),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]
