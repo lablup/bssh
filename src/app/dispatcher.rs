@@ -35,10 +35,11 @@ use bssh::{
         CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient, TimeLimit,
         client::ConnectionConfig,
         control::{
-            AttachOutcome, ControlCommand, ControlPathContext, ControlPolicy, ControlResponseKind,
-            PreparedSession, Refusal, SessionOpenRequest, attach_session_within,
-            connect_control_socket, expand_control_path, prepare_attached_session,
-            remove_stale_control_socket, send_control_command,
+            AttachOutcome, ControlCommand, ControlPathContext, ControlPathState, ControlPolicy,
+            ControlResponseKind, PreparedSession, Refusal, SessionOpenRequest,
+            attach_session_within, connect_control_socket, expand_control_path,
+            prepare_attached_session, probe_control_socket, remove_stale_control_socket,
+            send_control_command,
             start_control_master_with_bootstrap_session_and_forwarding_policy,
         },
         tokens::last_jump_host,
@@ -548,32 +549,36 @@ async fn execute_initial_control_session(
         return Ok(TimeLimit::apply(limit, session).await??);
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel(128);
-    let output = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt as _;
+    // Returns whether standard output is still read.
+    let mut output = tokio::spawn(async move {
+        use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
+        async fn write(
+            target: &mut (impl AsyncWrite + Unpin),
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            target.write_all(bytes).await?;
+            target.flush().await
+        }
         let mut stdout = tokio::io::stdout();
         let mut stderr = tokio::io::stderr();
-        let mut stdout_open = true;
         let mut stderr_open = true;
         while let Some(event) = receiver.recv().await {
             match event {
-                bssh::ssh::tokio_client::CommandOutput::StdOut(bytes) if stdout_open => {
-                    if stdout.write_all(&bytes).await.is_err() {
-                        stdout_open = false;
-                    } else {
-                        stdout.flush().await.ok();
+                bssh::ssh::tokio_client::CommandOutput::StdOut(bytes) => {
+                    if let Err(error) = write(&mut stdout, &bytes).await
+                        && error.kind() == std::io::ErrorKind::BrokenPipe
+                    {
+                        return false;
                     }
                 }
                 bssh::ssh::tokio_client::CommandOutput::StdErr(bytes) if stderr_open => {
-                    if stderr.write_all(&bytes).await.is_err() {
-                        stderr_open = false;
-                    } else {
-                        stderr.flush().await.ok();
-                    }
+                    stderr_open = write(&mut stderr, &bytes).await.is_ok();
                 }
                 _ => {}
             }
         }
+        true
     });
     let session = async {
         if policy.stdin_null {
@@ -584,31 +589,50 @@ async fn execute_initial_control_session(
                 .await
         }
     };
-    let result = TimeLimit::apply(limit, session).await;
-    output.await.context("Control-master output task failed")?;
+    let session = TimeLimit::apply(limit, session);
+    tokio::pin!(session);
+    let result = tokio::select! {
+        biased;
+        result = &mut session => {
+            output.await.context("Control-master output task failed")?;
+            result
+        }
+        is_read = &mut output => {
+            if !is_read.context("Control-master output task failed")? {
+                // As in OpenSSH, this ends the session. Others may go on.
+                return Ok(Some(LEFT_SESSION_STATUS));
+            }
+            session.await
+        }
+    };
     Ok(Some(result??))
 }
 
 /// Whether this run can become the master at `path`. Removes what a master left
 /// there that is gone.
 async fn can_become_master(path: &Path) -> Result<bool> {
-    match connect_control_socket(path).await {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            anyhow::ensure!(
-                remove_stale_control_socket(path)?,
-                "Refusing to remove stale ControlPath '{}': it is not an owned Unix socket",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) => Err(error).with_context(|| {
+    let probe = || async {
+        probe_control_socket(path).await.with_context(|| {
             format!(
                 "Could not inspect existing ControlPath '{}'",
                 path.display()
             )
-        }),
+        })
+    };
+    let state = probe().await?;
+    let ControlPathState::Stale { device, inode } = state else {
+        return Ok(state == ControlPathState::Free);
+    };
+    if remove_stale_control_socket(path, device, inode)? {
+        return Ok(true);
+    }
+    match probe().await? {
+        ControlPathState::Stale { .. } => anyhow::bail!(
+            "Refusing to remove stale ControlPath '{}': it is not an owned Unix socket",
+            path.display()
+        ),
+        // Another run was faster.
+        state => Ok(state == ControlPathState::Free),
     }
 }
 

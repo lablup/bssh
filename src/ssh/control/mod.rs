@@ -38,7 +38,10 @@ pub use runtime::{
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };
 #[cfg(unix)]
+pub(crate) use socket::remove_last_socket;
+#[cfg(unix)]
 pub use socket::verify_same_user;
 pub use socket::{
-    ControlSocketGuard, bind_control_socket, connect_control_socket, remove_stale_control_socket,
+    ControlPathState, ControlSocketGuard, bind_control_socket, connect_control_socket,
+    probe_control_socket, remove_stale_control_socket,
 };

@@ -597,7 +597,7 @@ async fn control_persist_detaches_master_but_keeps_initial_exit_status_and_one_a
         &ssh,
         Some(&path),
         "test",
-        &["-M", "-N", "-o", "ControlPersist=yes"],
+        &["-N", "-o", "ControlPersist=yes"],
     )
     .await;
     assert!(

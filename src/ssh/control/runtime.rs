@@ -31,7 +31,7 @@ mod unix {
     use std::collections::BTreeMap;
     use std::fmt;
     use std::io;
-    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::os::fd::AsFd as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -43,6 +43,7 @@ mod unix {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Semaphore, mpsc, watch};
     use tokio::task::{JoinHandle, JoinSet};
+    use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::AbortOnDropHandle;
 
@@ -69,6 +70,8 @@ mod unix {
     const CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
     const CONTROL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_CONTROL_CLIENTS: usize = 128;
+    /// How long a master waits after an error before it takes the next client.
+    const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
     /// How often the master looks whether a client is gone whose input has ended.
     const CLIENT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
     /// How long the end of a session may take after its client is gone.
@@ -436,7 +439,7 @@ mod unix {
             return Ok(result?.unwrap_or(LEFT_SESSION_STATUS));
         }
         let mut screen = Screen::Streams {
-            stdout: Some(tokio::io::stdout()),
+            stdout: tokio::io::stdout(),
             stderr: Some(tokio::io::stderr()),
         };
         let output = show_output(&mut reader, session_id, &mut screen);
@@ -447,13 +450,13 @@ mod unix {
         };
         let mut input = StreamInput::new(source);
         let status = relay_until_end(output, &mut input, writer, session_id, false).await?;
-        status.context("the session ended without an exit status")
+        Ok(status.unwrap_or(LEFT_SESSION_STATUS))
     }
 
-    /// Returns the exit status, or `None` if the user left the session. The
-    /// master learns that from the end of the connection.
+    /// Returns the exit status, or `None` if the user left the session or reads
+    /// nothing more. The master learns that from the end of the connection.
     async fn relay_until_end(
-        output: impl Future<Output = Result<u32>>,
+        output: impl Future<Output = Result<Option<u32>>>,
         input: &mut impl SessionInput,
         writer: OwnedWriteHalf,
         session_id: u64,
@@ -465,7 +468,7 @@ mod unix {
         tokio::pin!(input);
         tokio::select! {
             biased;
-            status = &mut output => return status.map(Some),
+            status = &mut output => return status,
             result = &mut input => match result {
                 Ok(()) => return Ok(None),
                 // The answer of the master tells more.
@@ -475,7 +478,7 @@ mod unix {
                 Err(InputFailure::Local(error)) => anyhow::bail!(error),
             },
         }
-        output.await.map(Some)
+        output.await
     }
 
     enum InputFailure {
@@ -529,9 +532,9 @@ mod unix {
 
     enum Screen<'a> {
         Terminal(&'a mut LocalScreen),
-        /// `None` once nobody reads it, which does not end the session.
+        /// Nobody may read the messages, which does not end the session.
         Streams {
-            stdout: Option<tokio::io::Stdout>,
+            stdout: tokio::io::Stdout,
             stderr: Option<tokio::io::Stderr>,
         },
     }
@@ -545,12 +548,12 @@ mod unix {
         }
 
         async fn show(&mut self, stream: ControlDataStream, payload: Vec<u8>) -> io::Result<()> {
-            async fn write<W: AsyncWrite + Unpin>(target: &mut Option<W>, payload: &[u8]) {
-                if let Some(open) = target
-                    && (open.write_all(payload).await.is_err() || open.flush().await.is_err())
-                {
-                    *target = None;
-                }
+            async fn write<W: AsyncWrite + Unpin>(
+                target: &mut W,
+                payload: &[u8],
+            ) -> io::Result<()> {
+                target.write_all(payload).await?;
+                target.flush().await
             }
             match (self, stream) {
                 (Self::Terminal(screen), ControlDataStream::Stdout) => {
@@ -560,11 +563,17 @@ mod unix {
                     screen.write(&CommandOutput::StdErr(payload.into()))
                 }
                 (Self::Streams { stdout, .. }, ControlDataStream::Stdout) => {
-                    write(stdout, &payload).await;
-                    Ok(())
+                    match write(stdout, &payload).await {
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
+                        _ => Ok(()),
+                    }
                 }
                 (Self::Streams { stderr, .. }, ControlDataStream::Stderr) => {
-                    write(stderr, &payload).await;
+                    if let Some(open) = stderr
+                        && write(open, &payload).await.is_err()
+                    {
+                        *stderr = None;
+                    }
                     Ok(())
                 }
                 (_, ControlDataStream::Stdin) => Ok(()),
@@ -572,12 +581,12 @@ mod unix {
         }
     }
 
-    /// Returns the exit status.
+    /// Returns the exit status, or `None` if nobody reads the output anymore.
     async fn show_output(
         reader: &mut OwnedReadHalf,
         session_id: u64,
         screen: &mut Screen<'_>,
-    ) -> Result<u32> {
+    ) -> Result<Option<u32>> {
         loop {
             let message = match read_control_message(reader).await {
                 Err(ControlProtocolError::Io(error)) => {
@@ -591,7 +600,12 @@ mod unix {
             match message {
                 ControlMessage::TerminalRefused => screen.go_on_without_terminal(),
                 ControlMessage::Data(data) if data.session_id == session_id => {
-                    screen.show(data.stream, data.payload).await?;
+                    match screen.show(data.stream, data.payload).await {
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                            return Ok(None);
+                        }
+                        result => result?,
+                    }
                 }
                 ControlMessage::Response(ControlResponse {
                     request_id: OPERATION_REQUEST_ID,
@@ -600,7 +614,7 @@ mod unix {
                             session_id: response_session,
                             status,
                         },
-                }) if response_session == session_id => return Ok(status),
+                }) if response_session == session_id => return Ok(Some(status)),
                 ControlMessage::Response(ControlResponse {
                     request_id: OPERATION_REQUEST_ID,
                     kind: ControlResponseKind::Error { code, message },
@@ -677,14 +691,27 @@ mod unix {
         let approved_forwards = ApprovedForwards::default();
         let handler_slots = Arc::new(Semaphore::new(MAX_CONTROL_CLIENTS));
         let mut handlers = JoinSet::new();
+        let mut accepts_from = Instant::now();
         let immediate = loop {
             tokio::select! {
                 signal = signal_rx.recv() => match signal {
                     Some(MasterSignal::Exit) => break true,
                     Some(MasterSignal::Stop) | None => break false,
                 },
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted.context("Control socket accept failed")?;
+                accepted = async {
+                    tokio::time::sleep_until(accepts_from).await;
+                    listener.accept().await
+                } => {
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        // The client is gone, or there is no room for it. That is
+                        // no reason to end the other sessions.
+                        Err(error) => {
+                            tracing::warn!("Could not accept a control client: {error}");
+                            accepts_from = Instant::now() + ACCEPT_PAUSE;
+                            continue;
+                        }
+                    };
                     if let Err(error) = verify_same_user(&stream) {
                         tracing::warn!("Rejected control client: {error}");
                         continue;
@@ -817,6 +844,27 @@ mod unix {
                 forwards,
                 address_family,
             } => {
+                let question = match command {
+                    ControlCommand::Stop => Some("Stop sharing the SSH connection"),
+                    ControlCommand::Exit => Some("End the shared SSH connection"),
+                    _ => None,
+                };
+                if let Some(question) = question {
+                    let refusal = match is_permitted(&permission, question).await {
+                        Ok(true) => None,
+                        Ok(false) => Some("control master did not approve its end".to_string()),
+                        Err(error) => Some(format!("{error:#}")),
+                    };
+                    if let Some(refusal) = refusal {
+                        return send_error(
+                            &mut stream,
+                            request.request_id,
+                            "permission_denied",
+                            &refusal,
+                        )
+                        .await;
+                    }
+                }
                 if matches!(command, ControlCommand::Forward)
                     && !may_forward(&permission, &approved_forwards, &forwards).await?
                 {
@@ -1176,12 +1224,8 @@ mod unix {
             }
             return Err(error);
         }
-        let connection = nix::unistd::dup(&stream)?;
         let (reader, mut writer) = stream.into_split();
         let gone = CancellationToken::new();
-        // Input may wait until the session takes it, and an end of the client
-        // must not wait behind it.
-        let _watch = AbortOnDropHandle::new(tokio::spawn(watch_for_end(connection, gone.clone())));
         let (messages_tx, messages) = mpsc::channel(4);
         let _input = AbortOnDropHandle::new(tokio::spawn(read_input(
             reader,
@@ -1351,55 +1395,66 @@ mod unix {
     ) {
         let mut has_ended = false;
         loop {
-            let message = match read_control_message(&mut reader).await {
+            let (first, second) = match read_control_message(&mut reader).await {
                 Ok(ControlMessage::Data(data))
                     if data.session_id == session_id
                         && matches!(data.stream, ControlDataStream::Stdin)
                         && !has_ended =>
                 {
                     has_ended = data.eof;
-                    if !data.payload.is_empty()
-                        && messages
-                            .send(PtyMessage::LocalInput(data.payload.as_slice().into()))
-                            .await
-                            .is_err()
-                    {
-                        return;
-                    }
-                    if !data.eof {
-                        continue;
-                    }
-                    PtyMessage::InputEnd
+                    let input = PtyMessage::LocalInput(data.payload.as_slice().into());
+                    (
+                        (!data.payload.is_empty()).then_some(input),
+                        data.eof.then_some(PtyMessage::InputEnd),
+                    )
                 }
-                Ok(ControlMessage::Resize(size)) => PtyMessage::Resize {
-                    width: size.columns,
-                    height: size.rows,
-                },
+                Ok(ControlMessage::Resize(size)) => {
+                    let size = PtyMessage::Resize {
+                        width: size.columns,
+                        height: size.rows,
+                    };
+                    (Some(size), None)
+                }
                 // Clients of earlier versions close this direction after the end
-                // of their input. `watch_for_end` sees when they are gone.
-                Err(ControlProtocolError::Io(_)) if has_ended => return,
+                // of their input.
+                Err(ControlProtocolError::Io(_)) if has_ended => {
+                    end_of(reader.as_ref()).await;
+                    gone.cancel();
+                    return;
+                }
                 result => {
                     tracing::debug!("The input of session {session_id} is over: {result:?}");
                     gone.cancel();
                     return;
                 }
             };
-            if messages.send(message).await.is_err() {
-                return;
+            for message in [first, second].into_iter().flatten() {
+                // Input may wait until the session takes it, and an end of the
+                // client must not wait behind it.
+                tokio::select! {
+                    biased;
+                    result = messages.send(message) => {
+                        if result.is_err() {
+                            return;
+                        }
+                    }
+                    () = end_of(reader.as_ref()) => {
+                        gone.cancel();
+                        return;
+                    }
+                }
             }
         }
     }
 
-    /// Cancel `gone` when the other end of `connection` is closed for both
-    /// directions.
-    async fn watch_for_end(connection: OwnedFd, gone: CancellationToken) {
-        while !is_closed_by_peer(&connection) {
+    /// Returns when the other end of `connection` is closed for both directions.
+    async fn end_of(connection: &UnixStream) {
+        while !is_closed_by_peer(connection) {
             tokio::time::sleep(CLIENT_CHECK_INTERVAL).await;
         }
-        gone.cancel();
     }
 
-    fn is_closed_by_peer(connection: &OwnedFd) -> bool {
+    fn is_closed_by_peer(connection: &UnixStream) -> bool {
         use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
         let mut poll_fd = [PollFd::new(connection.as_fd(), PollFlags::POLLOUT)];
@@ -1468,7 +1523,6 @@ mod unix {
         #[tokio::test]
         async fn only_a_full_close_means_that_the_client_is_gone() {
             let (master, client) = UnixStream::pair().unwrap();
-            let master = OwnedFd::from(master.into_std().unwrap());
             assert!(!is_closed_by_peer(&master));
             let client = client.into_std().unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();

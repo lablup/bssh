@@ -37,11 +37,23 @@ pub struct Setup {
 
 impl Drop for Setup {
     fn drop(&mut self) {
-        let _ = self
-            .work
-            .command(&["-S", &self.socket(), "-O", "exit", "here"])
-            .stdin(Stdio::null())
-            .output();
+        for command in ["exit", "check"] {
+            let answer = self
+                .work
+                .command(&["-S", &self.socket(), "-O", command, "here"])
+                .stdin(Stdio::null())
+                .output();
+            // One that asks may have got a no.
+            if let Ok(answer) = answer
+                && let Some(pid) = stderr(&answer).split("pid=").nth(1)
+                && let Some(Ok(pid)) = pid.split(')').next().map(str::parse)
+            {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
         for server in &mut self.servers {
             let _ = server.kill();
             let _ = server.wait();
@@ -215,7 +227,7 @@ pub fn connect(port: u16) -> Option<TcpStream> {
 }
 
 #[track_caller]
-pub fn wait_until(condition: impl Fn() -> bool) {
+pub fn wait_until(mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
         assert!(start.elapsed() < LIMIT, "it did not happen in time");

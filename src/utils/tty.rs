@@ -38,6 +38,33 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Shorter in tests, because macOS does not accept longer lines from a terminal.
 pub(super) const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
 
+/// Holds back the signals that would end this process, so that another one can
+/// end first. Without [`Self::take_effect`], what arrives has no effect. What was
+/// ignored stays ignored. Nothing may ask a question meanwhile.
+pub struct HeldSignals(SignalWatch);
+
+impl HeldSignals {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(SignalWatch::install(&ENDING))
+    }
+
+    /// Returns when a signal has arrived.
+    pub async fn arrived(&self) -> Signal {
+        loop {
+            if let Some(signal) = self.0.caught().next() {
+                return signal;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// What has arrived does now what it would have done before.
+    pub fn take_effect(self) -> io::Result<()> {
+        self.0.release_and_raise().map(drop)
+    }
+}
+
 /// Run `operation` on a blocking thread and hold `guard` until it returns.
 ///
 /// Dropping the returned future does not stop the thread. If the caller held the

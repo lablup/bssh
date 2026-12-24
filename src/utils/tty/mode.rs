@@ -200,7 +200,16 @@ impl SignalWatch {
     }
 
     pub(crate) fn has_caught(&self) -> bool {
-        CAUGHT.iter().any(|caught| caught.load(Ordering::SeqCst))
+        self.caught().next().is_some()
+    }
+
+    /// The signals that have arrived so far.
+    pub(super) fn caught(&self) -> impl Iterator<Item = Signal> {
+        WATCHED
+            .into_iter()
+            .zip(&CAUGHT)
+            .filter(|(_, caught)| caught.load(Ordering::SeqCst))
+            .map(|(signal, _)| signal)
     }
 
     /// Stop watching, let the signals that arrived take effect, and return them.

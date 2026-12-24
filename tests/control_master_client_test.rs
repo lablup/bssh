@@ -416,12 +416,13 @@ async fn large_input_and_output_pass_through_a_master() {
     let Some(setup) = Setup::new().await else {
         return;
     };
-    let lines: String = (0..1_000_000).map(|line| format!("{line}\n")).collect();
+    // More than fits into the window of a channel and all buffers on the way.
+    let lines: String = (0..600_000).map(|line| format!("{line}\n")).collect();
     let new = setup.path("new");
     for options in [&["-S", &setup.socket()][..], &["-M", "-S", &new]] {
         for (tty, command, input) in [
             ("-T", "tee /dev/stderr", &*lines),
-            ("-tt", "stty -opost; seq 0 999999", ""),
+            ("-tt", "stty -opost; seq 0 599999", ""),
         ] {
             let mut client = setup.work.command(options);
             client.args([tty, "here", command]);
@@ -434,6 +435,52 @@ async fn large_input_and_output_pass_through_a_master() {
             assert!(is_complete, "{options:?} {tty}: {sizes:?} {output:?}");
         }
     }
+}
+
+/// As in `bssh host yes | head -1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_nobody_reads_its_output() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    let socket = setup.socket();
+    let shared = ["-S", &*socket];
+    let new = setup.path("new");
+    let first = ["-M", "-S", &new];
+    let persist = ["-M", "-S", &new, "-o", "ControlPersist=1"];
+    for options in [&[][..], &shared, &first, &persist] {
+        for tty in ["-T", "-tt"] {
+            let mut client = setup.work.command(options);
+            client
+                .args([tty, "here", "yes"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut client = client.spawn().unwrap();
+            let mut output = client.stdout.take().unwrap();
+            output.read_exact(&mut [0; 2]).unwrap();
+            drop(output);
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = client.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > SOON {
+                    client.kill().unwrap();
+                    client.wait().unwrap();
+                    panic!("{options:?} {tty}: it goes on");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(255), "{options:?} {tty}");
+        }
+        wait_until(|| UnixStream::connect(&new).is_err());
+    }
+    wait_until(|| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(sessions(&setup)) == 0
+        })
+    });
 }
 
 /// Answers one client with `answers` and ends. An empty answer waits for a

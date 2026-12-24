@@ -423,6 +423,7 @@ fn is_ready(
 
 /// End the process as `number` would have done without a session.
 fn end_by(number: Signal) -> ! {
+    crate::ssh::control::remove_last_socket();
     let was_raw = changed()
         .as_ref()
         .is_some_and(|changed| changed.mode == SessionMode::Raw);
