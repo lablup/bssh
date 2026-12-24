@@ -434,10 +434,14 @@ says \fBadministratively prohibited\fR, or for \fB\-R\fR \fBremote port forwardi
 for listen port\fR, and \fBbssh \-J\fR says \fBFailed to open direct\-tcpip channel\fR. With
 \fB\-L\fR and \fB\-D\fR, the listener opens, and each connection through it fails.
 .PP
-\fBscp \-O\fR refuses files of more than 10 GB. The default protocol of
+\fBscp \-O \-r\fR from the server leaves out symbolic links in a directory, and
+\fBscp \-O\fR expands no patterns such as \fB*.log\fR on the server. The default protocol of
 .BR scp (1),
-SFTP, has no such limit. \fBscp \-O \-r\fR from the server leaves out symbolic links in a
-directory, and \fBscp \-O\fR expands no patterns such as \fB*.log\fR on the server.
+SFTP, has neither limit.
+.PP
+Requests of a client to send a signal to its program are ignored.
+.BR ssh (1)
+and \fBbssh\fR do not send them.
 .PP
 When the reader of its output ends, as in \fBssh host yes | head\fR,
 .BR ssh (1)

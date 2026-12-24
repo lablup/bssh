@@ -35,7 +35,7 @@ use serde_json::json;
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
+use bssh_server::{Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, memory, run};
 
 const LARGE: usize = 32 * 1024 * 1024;
 
@@ -272,19 +272,6 @@ fn a_command_may_leave_its_input() {
             "{command}: {errors}"
         );
     }
-}
-
-/// How much memory a process uses, in bytes.
-fn memory(pid: u32) -> usize {
-    let mut ps = Command::new("/bin/ps");
-    ps.args(["-o", "rss=", "-p", &pid.to_string()]);
-    let output = ps.output().unwrap();
-    let kilobytes: usize = String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    kilobytes * 1024
 }
 
 async fn start(client: &Client, terminal: bool, command: &str) -> Channel<Msg> {
@@ -1057,6 +1044,20 @@ async fn a_broken_upload_is_a_failure() {
     for (sent, answer) in [
         // The client goes away in the middle of a file.
         (&b"C0600 10 file\n12345"[..], &b"\0\0"[..]),
+        // No size is too large, except one that no file can have.
+        (b"C0600 9223372036854775807 file\n12345", b"\0\0"),
+        (
+            b"C0600 9223372036854775808 file\n",
+            b"\0\x02scp: Invalid size\n",
+        ),
+        (
+            b"C0600 99999999999999999999 file\n",
+            b"\0\x02scp: Invalid size\n",
+        ),
+        (b"C0600 -1 file\n", b"\0\x02scp: Invalid size\n"),
+        (b"C0600 +1 file\n", b"\0\x02scp: Invalid size\n"),
+        // The rest is not part of the file, and no answer to it.
+        (b"C0600 1 file\n12345", b"\0\0"),
         (b"D0700 0 dir\n", b"\0\0"),
         (b"\x02out of memory\n", b"\0"),
         (b"C0600 1 ../file\n", b"\0\x02scp: Invalid filename\n"),

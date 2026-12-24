@@ -81,9 +81,6 @@ const SCP_OK: u8 = 0;
 const SCP_WARNING: u8 = 1;
 const SCP_ERROR: u8 = 2;
 
-/// Maximum file size for SCP transfers (10 GB).
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024;
-
 /// Buffer size for file transfers (64 KB).
 const BUFFER_SIZE: usize = 64 * 1024;
 
@@ -452,6 +449,17 @@ fn resolve_no_chroot_scp(requested: &Path, cwd: &Path) -> PathBuf {
     normalize_components(&joined)
 }
 
+/// A number of a header, which has only digits. `None` also for one that is too
+/// large for the size of a file, as with OpenSSH.
+fn number(digits: &[u8], radix: u32) -> Option<u64> {
+    let digits = std::str::from_utf8(digits).ok()?;
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let number = i64::from_str_radix(digits, radix).ok()?;
+    u64::try_from(number).ok()
+}
+
 /// The header of a file or directory. The name may be any bytes, but a line
 /// break would end the header, so it is written as `scp` of OpenSSH does.
 fn header(kind: char, mode: u32, size: u64, name: &OsStr) -> Vec<u8> {
@@ -795,10 +803,9 @@ impl ScpHandler {
         let [mode, size, name] = parts[..] else {
             anyhow::bail!("Invalid header");
         };
-        let mode = std::str::from_utf8(mode).context("Invalid mode")?;
-        let mode = u32::from_str_radix(mode, 8).context("Invalid mode")?;
-        let size = std::str::from_utf8(size).context("Invalid size")?;
-        let size = size.parse().context("Invalid size")?;
+        let mode = number(mode, 8).and_then(|mode| u32::try_from(mode).ok());
+        let mode = mode.context("Invalid mode")?;
+        let size = number(size, 10).context("Invalid size")?;
 
         // Security: validate the name
         if name.is_empty() || name.contains(&b'/') || name == b".." || name == b"." {
@@ -900,18 +907,6 @@ impl ScpHandler {
         size: u64,
         path: &Path,
     ) -> Result<(File, PathBuf, Option<u32>)> {
-        // Check file size limit
-        if size > MAX_FILE_SIZE {
-            tracing::warn!(
-                event = "file_size_exceeded",
-                user = %self.user_info.username,
-                size = %size,
-                max_size = %MAX_FILE_SIZE,
-                "Security: file size limit exceeded"
-            );
-            return Err(ForClient("File too large").into());
-        }
-
         // The name may be that of a link. Without chroot, the OS handles access
         // checks.
         let mut target_path = self.inside_root(path.to_path_buf())?;
@@ -1144,7 +1139,8 @@ impl ScpHandler {
                 let error = match read {
                     Ok(0) => ForClient("The file became shorter while it was sent").into(),
                     Ok(count) => {
-                        self.send_data(output, &part[..count]).await?;
+                        let sending = self.send_data(output, &part[..count]);
+                        input.input.during(sending).await?;
                         remaining -= count as u64;
                         continue;
                     }
@@ -1154,7 +1150,8 @@ impl ScpHandler {
                 part.fill(0);
                 part.len()
             };
-            self.send_data(output, &part[..count]).await?;
+            let sending = self.send_data(output, &part[..count]);
+            input.input.during(sending).await?;
             remaining -= count as u64;
         }
 
@@ -1597,7 +1594,17 @@ mod tests {
         let parsed = ScpHandler::parse_header(line.trim_ascii_end()).unwrap();
         assert_eq!(parsed, (0o640, 7, name));
         assert_eq!(header('D', 0o7, 0, OsStr::new("a\nb")), b"D0007 0 a\\^Jb\n");
-        for line in ["C0644 1 ", "C0644 1", "C0644 x a", "C9 1 a", "C0644 1 .."] {
+        for line in [
+            "C0644 1 ",
+            "C0644 1",
+            "C0644 x a",
+            "C0644  a",
+            "C9 1 a",
+            "C+644 1 a",
+            "C-644 1 a",
+            "C40000000000 1 a",
+            "C0644 1 ..",
+        ] {
             assert!(ScpHandler::parse_header(line.as_bytes()).is_err(), "{line}");
         }
     }
