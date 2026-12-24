@@ -199,7 +199,7 @@ pub struct Cli {
         long,
         value_name = "MODE",
         value_parser = <StrictHostKeyChecking as std::str::FromStr>::from_str,
-        help = "Host key checking mode for all hosts (yes/no/accept-new). Without it, -o StrictHostKeyChecking, then ssh_config decide for each host [default: accept-new]\n  yes        - Refuse unknown hosts and changed keys (most secure). Also: true\n  no         - Accept all host keys (insecure, testing only). Also: off, false\n  accept-new - Accept new hosts, reject changed keys; falls back to process-only pinning when no known_hosts path is available. host certificates are accepted only when a matching @cert-authority line validates them. Also: tofu, and ask, because bssh does not ask about host keys"
+        help = "Host key checking mode for all hosts (yes/no/accept-new). Without it, -o StrictHostKeyChecking, then ssh_config decide for each host [default: accept-new]\n  yes        - Refuse unknown hosts and changed keys (most secure). Also: true\n  no         - Accept all host keys (insecure, testing only). Also: off, false\n  accept-new - Accept new hosts, reject changed keys; falls back to process-only pinning when no known_hosts path is available. host certificates are accepted only when a matching @cert-authority line validates them. Also: tofu, and ask, because bssh does not ask about host keys\nOther values are an error, and so is an SSH config file that cannot be read or parsed. Unlike OpenSSH, bssh does not skip an unreadable default file."
     )]
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
 
