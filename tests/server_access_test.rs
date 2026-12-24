@@ -249,15 +249,16 @@ impl Server {
     }
 
     /// Neither a key nor a password logs in, and nobody is asked for one.
-    fn assert_refused(&self, reason: &str) {
+    fn assert_refused(&mut self, reason: &str) {
         for output in [self.with_key(), self.with_password(PASSWORD)] {
             assert_eq!(output.stdout, b"", "{output:?}\n{}", self.log());
             assert_eq!(output.status.code(), Some(255), "{output:?}");
             let errors = String::from_utf8_lossy(&output.stderr);
             assert!(!errors.contains("Permission denied"), "{errors}");
         }
+        // The log may arrive after the end of the client.
+        self.wait_for(reason, |server| server.log().matches(reason).count() == 2);
         let log = self.log();
-        assert_eq!(log.matches(reason).count(), 2, "{log}");
         assert!(!log.contains("New client connection"), "{log}");
     }
 }
@@ -336,8 +337,10 @@ fn banned_addresses_are_refused_before_the_login() {
         assert_eq!(output.stdout, b"", "{output:?}\n{}", server.log());
         assert_eq!(output.status.code(), Some(255), "{output:?}");
     }
+    server.wait_for("the refusals", |server| {
+        server.log().matches("from banned IP").count() == 2
+    });
     let log = server.log();
-    assert_eq!(log.matches("from banned IP").count(), 2, "{log}");
     assert_eq!(
         log.matches("New client connection").count(),
         before,
