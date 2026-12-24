@@ -24,7 +24,8 @@ use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse
 use russh::{MethodKind, MethodSet};
 
 use super::auth_session::{AttemptOutcome, AuthSession};
-use super::login_prompt::{Question, ask_user, ensure_available, lock_auth_prompt};
+use super::login_prompt::{Question, ask_user, ensure_available};
+use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Information requests accepted within one attempt. PAM needs a handful.
@@ -150,7 +151,10 @@ async fn attempt<H: Handler>(
         let answers = if notice.is_empty() && prompts.is_empty() {
             Vec::new()
         } else {
-            let turn = lock_auth_prompt().await;
+            // This sees a connection that ended before the server asked, but
+            // not one that ends now: russh reads nothing before it has the
+            // answers. `login_wait` then names the wait as a possible cause.
+            let turn = take_turn(|| handle.is_closed()).await?;
             session.prompted |= !prompts.is_empty();
             let questions = prompts
                 .iter()

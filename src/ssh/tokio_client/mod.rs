@@ -35,6 +35,7 @@ mod jump_host_key;
 mod keyboard_interactive;
 mod known_hosts_command;
 pub(crate) mod login_prompt;
+pub(crate) mod login_wait;
 mod process_stdin;
 mod proxy_command;
 mod security_key_signer;
