@@ -11,7 +11,7 @@
 - Auto-loads from `~/.ssh/config` by default
 - Supports 40+ SSH directives (Host, HostName, User, Port, IdentityFile, ProxyJump, etc.)
 - **Include directive** with glob pattern support (OpenSSH 7.3+)
-- **Match directive** with conditional configuration (host, user, localuser, exec, all)
+- **Match directive** with conditional configuration, with all criteria of OpenSSH 10.3
 - Wildcard pattern matching (`*`, `?`) and negation (`!`)
 - Environment variable expansion in paths
 - First-match-wins resolution (SSH-compatible)
@@ -19,7 +19,7 @@
 
 #### Include Directive Implementation
 
-**Module:** `ssh/ssh_config/include.rs`
+**Module:** `ssh/ssh_config/include/`
 
 The Include directive allows loading configuration from external files, enabling modular SSH config management.
 
@@ -29,15 +29,16 @@ The Include directive allows loading configuration from external files, enabling
 - **Lexical Ordering:** Files matched by globs are processed in sorted order
 - **Recursive Includes:** Included files can themselves contain Include directives
 - **Relative Paths:** They start at `~/.ssh` for `~/.ssh/config` and for `-F` files, and at `/etc/ssh` for the system-wide file, also in nested files (`IncludeContext::anchor`), as in `readconf.c` of OpenSSH. With several hosts, the directory of the `-F` file was used before. `warn_about_former_match` reports a path that only matches there
-- **Scopes:** A block goes on after an Include, so the resolver repeats its `Host` or `Match` line there. The included files get the lines of the blocks around them as `scope_guards`. All copies of a line have the same `ScopeId`, and `ScopeResults` keeps the result of a `Match` line for one lookup, because the lines of a block must not change whether it applies
+- **Scopes:** A block goes on after an Include, because the evaluation enters the included file and comes back to the same block. The files of an Include in a block that does not apply do not apply either
 - **Keywords:** `value::split_keyword` is the only place that separates a keyword from its value, for blanks, tabs, `=` and quotes. Do not compare the start of a line with a keyword elsewhere. `scope_tests.rs` checks each form of a block line in both ways of loading a file
-- **Tokens:** With several hosts, `expand_include_percent` replaces the tokens that depend on the destination by `*`. If the result matches a file, the load fails, because the settings of these files could not be applied to the right hosts
+- **Tokens:** A path without tokens that depend on the host is resolved while the files are parsed. The others (`IncludePerHost`) are resolved in the evaluation of each host
 - **Tilde Expansion:** `~` expands to user home directory
 - **Environment Variables:** Supports `${VAR}` expansion in paths
 
 **Security Protections:**
 - Maximum include depth: 16 levels, as in OpenSSH
 - Maximum included files: 10,000, also for one pattern
+- Included files: read once per path and run, within 5 seconds, and a FIFO is refused
 - Maximum line length: 1 MiB
 - Cycle detection: Prevents circular Include references
 - Permission warnings: Alerts on world-writable config files
@@ -56,39 +57,26 @@ Host specific.example.com
  Port 2222
 ```
 
-**Implementation Algorithm:**
-```rust
-fn process_file_with_includes(file, content, context) -> Vec<IncludedFile> {
- for line in content.lines {
- if is_include_directive(line) {
- // Save accumulated content before Include
- save_current_content;
- // Recursively process included files at this location
- include_files = resolve_include_pattern(pattern);
- for inc_file in include_files {
- result.append(process_file_with_includes(inc_file));
- }
- } else {
- accumulate_line;
- }
- }
- save_remaining_content;
-}
-```
-
 #### Match Directive Implementation
 
-**Module:** `ssh/ssh_config/match_directive.rs`
+**Module:** `ssh/ssh_config/match_directive/`
 
 The Match directive provides conditional configuration based on connection criteria, more powerful than Host patterns.
 
 **Supported Conditions:**
-- `host <pattern>` - Match hostname patterns (supports wildcards)
-- `user <pattern>` - Match remote username
-- `localuser <pattern>` - Match local username (auto-detected via `whoami`)
-- `exec <command>` - Match based on command exit status
-- `final`, `canonical` - Match in the second pass
-- `all` - Matches all connections. It stands alone or directly after `final` or `canonical`, as in OpenSSH
+- `host <patterns>` - The `HostName` obtained so far, else the name on the command line. Ignores case
+- `originalhost <patterns>` - The name on the command line. Ignores case
+- `user <patterns>`, `localuser <patterns>` - Remote and local user
+- `tagged <patterns>` - The value of `Tag` or `-P`
+- `command <patterns>` - The command for the destination. `upload` and `download` have `sftp`, `ping` has `true`, and a jump host has none
+- `sessiontype <patterns>` - `shell`, `exec`, `subsystem` or `none`. `upload` and `download` are `subsystem`, `ping` is `exec`, and `network-ping`, `-W` and jump hosts are `none`
+- `version <patterns>` - Compared with `OpenSSH_10.3p1`, the version whose rules bssh follows
+- `localnetwork <networks>` - Addresses of the active interfaces, as CIDR lists
+- `exec <command>` - The exit status of the command
+- `final`, `canonical` - The final pass. `final` also requests it
+- `all` - Everything. As in OpenSSH, it is the last criterion with at most one before it
+
+Every criterion except `all` can be negated with `!`, and `!all` never applies. An unknown criterion is an error.
 
 **Condition Logic:**
 - Multiple conditions use AND semantics (all must match)
@@ -120,57 +108,43 @@ Match all
 ```
 
 **exec Condition Security:**
-The exec condition executes commands, requiring security measures:
-- **Command Validation:** Blocks dangerous patterns (rm, dd, pipes, redirects, etc.)
-- **Timeout:** 5-second execution limit
-- **Length Limit:** Maximum 1024 bytes
-- **Variable Expansion:** Supports %h (hostname), %u (user), %l (local user)
-- **Environment:** Sets SSH_MATCH_* environment variables
-- **Logging:** All exec commands are logged for audit
-- **Several hosts:** `ExecResults` keeps the result for each command and its variables, so all lookups of a host agree. The command runs without a shell and with the blocked patterns below. `warn_about_direct_exec` reports each command that is refused or has shell syntax once, when its condition is evaluated. With one destination, the shell runs it as in OpenSSH
+The command comes from a trusted file, so the shell of the user (`$SHELL`, else `/bin/sh`) runs it, with one host as with several:
+- **Checks:** Commands of more than 8,192 bytes and commands with control characters other than a tab are refused. Names and users that come from the command line and replace a token must not contain shell metacharacters
+- **Timeout:** 30 seconds. OpenSSH has none
+- **Errors:** A command that is refused, does not start, is killed or does not end in time is an error for its host, not a block that does not apply
+- **Tokens:** The same as in OpenSSH, including `%C`, `%j` and `%k`
+- **Once per run:** `RunResults` keeps the result for each command after its tokens are replaced. All hosts and lookups of a run share it
 
-Blocked patterns in exec commands:
-```rust
-const DANGEROUS_PATTERNS: &[&str] = &[
- "rm ", "dd ", "mkfs", "format", "fdisk",
- ">", "|", ";", "&", "`", "$(",
-];
-```
+**Evaluation (`evaluation.rs`):**
+- `evaluate` applies the blocks of the command line, then the user's file, then the system-wide file to one `Target`, a destination or a jump host. The first value counts. If a `final` criterion or `CanonicalizeHostname` requests it, a second pass follows. There, `Host` lines compare with the final host name
+- `SshConfig` keeps one result per `Target` and `for_new_run` drops them. `evaluate_hosts` evaluates many hosts at once if commands have to be waited for
+- An error is part of the result (`evaluation_error`). `SshConnectionConfigResolver::evaluate_hosts` checks all destinations and jump hosts before the first connection
+- `openssh_comparison_tests.rs` compares the evaluation with `ssh -G` of the system for generated files. It runs on request: `cargo test --lib openssh_comparison -- --ignored`
 
-**MatchContext Evaluation:**
-```rust
-pub struct MatchContext {
- hostname: String, // Connection target
- remote_user: Option<String>, // Remote username (if specified)
- local_user: String, // Current user (auto-detected)
- variables: HashMap<String, String>, // For exec expansion
-}
-```
+#### Parser Architecture
 
-#### Parser Architecture (2-Pass Design)
-
-**Pass 1: Include Resolution**
-- Process Include directives recursively
-- Build complete configuration by inserting included files at directive locations
-- Detect cycles and enforce depth limits
-- Result: Flat list of configuration chunks in proper order
-
-**Pass 2: Block Parsing**
-- Parse Host and Match blocks
-- Parse configuration options within each block
+**Parsing** happens once per file and run:
+- Parse Host and Match lines and the options in each block, and keep Include lines at their place (`Item`)
 - Support both `Option Value` and `Option=Value` syntax
 - Validate options and enforce security rules
+- Detect cycles and enforce the limits
 - The table in `parser/options/support.rs` says how many values each keyword takes and whether one may be empty, as `readconf.c` does. It also has the keywords that distributions add to OpenSSH. Any other unknown keyword ends `-G`
+
+**Evaluation** happens once per host, see above.
 
 **Module Structure:**
 ```
 ssh/ssh_config/
 ├── mod.rs # Public API and coordination
-├── parser.rs # 2-pass parsing logic
+├── parser/ # Files to blocks and Include lines
 ├── types.rs # SshHostConfig, ConfigBlock enums
-├── include.rs # Include directive processing
-├── match_directive.rs # Match condition evaluation
-├── resolver.rs # Configuration resolution with Match support
+├── include/ # Paths, tokens and files of Include
+├── match_directive/ # Match criteria, exec, localnetwork
+├── evaluation.rs # The settings of one host
+├── once_map.rs # Results that are computed once
+├── tokens.rs # Percent tokens
+├── jump_host.rs # The settings of a jump host
+├── resolver.rs # Merges blocks
 ├── pattern.rs # Wildcard pattern matching
 ├── path.rs # Path expansion utilities
 └── security/ # Security validation modules
@@ -179,30 +153,12 @@ ssh/ssh_config/
  └── string_validation.rs
 ```
 
-**Configuration Resolution with Match:**
-```rust
-pub fn find_host_config(hosts: &[SshHostConfig], hostname: &str) -> SshHostConfig {
- let context = MatchContext::new(hostname, remote_user);
-
- for host_config in hosts {
- let should_apply = match host_config.block_type {
- Host(patterns) => matches_host_pattern(hostname, patterns),
- Match(conditions) => match_block.matches(&context),
- };
-
- if should_apply {
- merge_host_config(&mut result, host_config);
- }
- }
-}
-```
-
 **Test Coverage:**
 - Include: glob patterns, cycle detection, depth limits, ordering
 - Match: all condition types, AND logic, precedence
 - Integration: Include + Match combinations, nested includes
 - Security: exec validation, path traversal prevention
-- **Total:** 62 tests passing
+- Comparison with `ssh -G`: destinations and jump hosts
 
 #### Supported SSH Configuration Options
 

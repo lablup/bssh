@@ -235,7 +235,7 @@ As in OpenSSH, `-p`, `-l`, `user@host:port` and most `-o` options mean the desti
 
 The `HostName` of a jump host comes from ssh_config, else it is the name in the specification.
 
-`Match` blocks: with `-H` or `--cluster`, they are evaluated for each jump host with its own name and user, so `-J spec@bastion` selects `Match user spec`. With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results. Use a `Host` block for settings of a jump host that must apply in both cases.
+`Match` blocks and `Include` paths are evaluated for each jump host with its own name, user and port, as in the separate `ssh` that OpenSSH starts, so `-J spec@bastion` selects `Match user spec` and `-l spec` does not. A command of `Match exec` therefore runs for jump hosts too. `Match command` sees no command there, and the session type is `none`. The first jump host uses its own `ProxyCommand`. The later ones ignore theirs, because they are reached through the one before.
 
 #### Options for jump hosts
 
@@ -1005,10 +1005,13 @@ If `/etc/ssh/ssh_config` does not exist, bssh reads `/usr/etc/ssh/ssh_config`, t
 
 As in OpenSSH, relative `Include` paths start at `~/.ssh` in `~/.ssh/config` and in a file given with `-F`, wherever that file is, and at `/etc/ssh` in `/etc/ssh/ssh_config`. This also applies to the files they include. With several hosts, bssh used to look beside the `-F` file. It prints a warning if a path only matches there.
 
-With several hosts (`-H`, `--cluster`, pdsh mode), two features do not work completely, and bssh says so instead of leaving out settings:
+Each destination and each jump host has its own evaluation of the files, with one host as with several, and the rules of OpenSSH 10.3 apply:
 
-- An `Include` path with a token that depends on the host (`%C`, `%h`, `%j`, `%k`, `%n`, `%p`, `%r`) is an error if it matches a file. Use `Host` blocks instead. Other tokens, such as `%d`, work.
-- `Match exec` runs its command without a shell, once per host. If the command needs one, or is blocked, bssh prints a warning, because the settings of the block may not apply.
+- An `Include` path with a token that depends on the host, such as `conf.d/%h`, loads the file of each host for that host only.
+- `Match` knows `all`, `canonical`, `final`, `host`, `originalhost`, `user`, `localuser`, `tagged`, `command`, `sessiontype`, `version`, `localnetwork` and `exec`. `Tag` in ssh_config or `-P` (`--tag`) sets the tag of the destination.
+- `Match exec` runs its command in your shell (`$SHELL`), at most once per run for each different command after its tokens are replaced. Pipes and other shell syntax work. bssh refuses commands of more than 8,192 bytes and commands with control characters other than a tab, and it ends a command after 30 seconds.
+- `Match version` compares with `OpenSSH_10.3p1`. For `Match sessiontype` and `Match command`, `upload` and `download` are a `subsystem` with the command `sftp`, `ping` is an `exec` of `true`, and `interactive` is a `shell`. `network-ping` and `-W` have the type `none`.
+- A line that cannot be evaluated ends bssh before the first connection, with the name of the host. Examples are an included file with an error, or a `Match exec` command that is refused, killed or too slow. Any other exit status than 0 means that the block does not apply.
 
 Lists such as `Ciphers` and `MACs` may name algorithms that only OpenSSH implements, for example `umac-128-etm@openssh.com`. bssh never offers these, and lists them with `-v`. A list without any algorithm that bssh supports is an error, and so is an unknown name.
 

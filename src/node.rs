@@ -202,6 +202,14 @@ mod tests {
     }
 
     #[test]
+    fn a_default_port_is_not_a_port_for_the_configuration() {
+        let node = Node::parse("example.com:2222", None).unwrap();
+        assert_eq!(node.config_port(), Some(2222));
+        let node = node.with_default_port(true);
+        assert_eq!((node.port, node.config_port()), (2222, None));
+    }
+
+    #[test]
     fn test_parse_user_and_host() {
         let node = Node::parse("admin@example.com", None).unwrap();
         assert_eq!(node.username, "admin");

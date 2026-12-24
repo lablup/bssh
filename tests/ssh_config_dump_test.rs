@@ -513,6 +513,39 @@ fn match_exec_uses_trusted_shell_without_leaking_output() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("user shell-selected\n"));
 }
 
+/// The tag, the command and the session type of the command line count.
+#[test]
+fn match_lines_see_the_session_of_the_command_line() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        "Match tagged work\n Port 1\nMatch command \"uname -a\" sessiontype exec\n Port 2\nMatch sessiontype none\n Port 3\nMatch sessiontype shell\n Port 4\nMatch all\n Tag late\nMatch tagged late\n User late\n",
+    )
+    .expect("config should be written");
+    for (arguments, port, is_late) in [
+        (&["-P", "work", "target"][..], 1, false),
+        (&["-Pwork", "target"], 1, false),
+        (&["--tag=work", "target"], 1, false),
+        (&["target", "-P", "work", "uname", "-a"], 1, false),
+        (&["-P", "", "target", "uname", "-a"], 2, false),
+        (&["target", "uname", "-a"], 2, true),
+        (&["target", "uname"], 22, true),
+        (&["-W", "x:1", "target"], 3, true),
+        (&["-N", "target"], 3, true),
+        (&["target"], 4, true),
+    ] {
+        let output = run(&[&["-G", "-F", path(&config)], arguments].concat());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(
+            stdout.contains(&format!("\nport {port}\n")),
+            "{arguments:?}: {stdout}"
+        );
+        assert_eq!(stdout.contains("user late\n"), is_late, "{arguments:?}");
+    }
+}
+
 #[test]
 fn setenv_and_path_keywords_expand_at_their_openssh_dump_stages() {
     let directory = tempdir().unwrap();

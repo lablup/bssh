@@ -251,7 +251,7 @@ struct Invocation {
     fixed_type: Option<&'static str>,
 }
 
-const INVOCATIONS: [Invocation; 4] = [
+const INVOCATIONS: [Invocation; 5] = [
     Invocation {
         options: &[],
         openssh: &["alias"],
@@ -283,6 +283,12 @@ const INVOCATIONS: [Invocation; 4] = [
         openssh: &["-l", "GIVEN", "-W", "x:1", "alias"],
         command: "",
         fixed_type: Some("none"),
+    },
+    Invocation {
+        options: &[],
+        openssh: &["-P", "", "alias"],
+        command: "",
+        fixed_type: None,
     },
 ];
 
@@ -327,6 +333,8 @@ fn compare(directory: &Path, index: usize, content: &str) -> Comparison {
             config.set_session(SessionContext {
                 command: invocation.command.into(),
                 fixed_type: invocation.fixed_type,
+                has_empty_tag: invocation.openssh.contains(&"-P")
+                    && !invocation.options.iter().any(|o| o.starts_with("Tag")),
             });
             settings(&config.find_host_config("alias"), "alias", None, None)
         });

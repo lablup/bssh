@@ -82,14 +82,15 @@ impl RunResults {
 /// The source, what the including line contributes, and the path.
 type FileKey = (usize, (usize, Vec<String>), PathBuf);
 
-/// What the user starts on the destination, for `Match command` and `Match
-/// sessiontype`.
+/// What the user starts on the destination, for `Match` lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionContext {
     /// The command as typed, with single spaces.
     pub command: String,
     /// The type if the command line fixes it: `none` or `subsystem`.
     pub fixed_type: Option<&'static str>,
+    /// `-P ""`, which cannot be an option line. It hides the `Tag` of ssh_config.
+    pub has_empty_tag: bool,
 }
 
 /// A host with what the command line or a jump specification says about it.
@@ -133,6 +134,9 @@ pub(super) fn evaluate(
     };
     for options in options {
         merge_host_config(&mut config, options, false);
+    }
+    if session.has_empty_tag && !target.is_jump_host {
+        config.tag.get_or_insert_default();
     }
     let given_user = target.user.clone().or_else(|| config.user.clone());
     let mut evaluation = Evaluation {

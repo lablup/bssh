@@ -65,7 +65,7 @@ fn a_jump_host_is_compared_with_its_own_values() {
         );
         config.set_session(SessionContext {
             command: "uname -a".into(),
-            fixed_type: None,
+            ..Default::default()
         });
         assert_eq!(ports(&config, "target", "other@hop"), expected, "{line}");
     }

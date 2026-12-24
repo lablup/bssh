@@ -127,6 +127,14 @@ Force pseudo-terminal allocation
 Disable pseudo-terminal allocation
 
 .TP
+.BR \-P " " \fItag\fR ", " \-\-tag " " \fItag\fR
+Set the tag of the destination for
+.B Match tagged
+blocks in ssh_config. It has priority over
+.B Tag
+there, also if it is empty, and does not apply to jump hosts.
+
+.TP
 .BR \-J " " \fIdestination\fR
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
@@ -156,13 +164,20 @@ and from
 .B jump_host
 in the configuration file.
 .IP
-With \fB-H\fR or \fB--cluster\fR,
 .B Match
-blocks are evaluated for each jump host with its own name and user, so
+blocks and
+.B Include
+paths are evaluated for each jump host with its own name, user and port, as in the separate ssh that OpenSSH starts, so
 .I \-J spec@bastion
 selects
-.BR "Match user spec" .
-With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results.
+.B Match user spec
+and
+.I \-l spec
+does not. A command of
+.B Match exec
+therefore runs for jump hosts too. The first jump host uses its own
+.BR ProxyCommand .
+The later ones ignore theirs, because they are reached through the one before.
 .IP
 .B Options for jump hosts.
 OpenSSH gives a jump host no
@@ -829,12 +844,33 @@ to the files they include. With several hosts, bssh used to look beside the
 .B \-F
 file. It prints a warning if a path only matches there.
 
-With several hosts (\-H, \-\-cluster, pdsh mode), an Include path with a token that
-depends on the host (%C, %h, %j, %k, %n, %p, %r) is an error if it matches a
-file. Use Host blocks instead. Other tokens, such as %d, work.
+Each destination and each jump host has its own evaluation of the files, with one
+host as with several, and the rules of OpenSSH 10.3 apply. An Include path with a
+token that depends on the host, such as conf.d/%h, loads the file of each host for
+that host only.
+
+.B Match
+knows all, canonical, final, host, originalhost, user, localuser, tagged, command,
+sessiontype, version, localnetwork and exec.
+.B Match version
+compares with OpenSSH_10.3p1. For
+.B Match sessiontype
+and
+.BR "Match command" ,
+upload and download are a subsystem with the command sftp, ping is an exec of true,
+and interactive is a shell. network\-ping, \-W and jump hosts have the type none,
+and a jump host has no command and no tag from the command line.
+
 .B Match exec
-runs its command without a shell, once per host. If the command needs one, or is
-blocked, bssh prints a warning, because the settings of the block may not apply.
+runs its command in the shell of the environment variable SHELL, else /bin/sh, at
+most once per run for each different command after its tokens are replaced. bssh
+refuses commands of more than 8192 bytes and commands with control characters other
+than a tab, and it ends a command after 30 seconds. A command that is refused,
+killed or too slow is an error. Any other exit status than 0 means that the block
+does not apply.
+
+A line that cannot be evaluated, also one in a file that only one host includes,
+ends bssh before the first connection. The message names the host.
 
 Lists such as Ciphers and MACs may name algorithms that only OpenSSH implements,
 for example umac-128-etm@openssh.com. bssh never offers these, and lists them
@@ -1084,6 +1120,17 @@ Valid values are:
 .IP
 Example:
 .I SessionType none
+
+.TP
+.B Tag
+Sets the tag that later
+.B Match tagged
+lines compare with. The first value counts, and
+.B \-P
+has priority.
+.br
+Example:
+.I Tag work
 
 .TP
 .B StdinNull
@@ -1358,9 +1405,7 @@ Example:
 .B AddKeysToAgent
 Specifies whether a private key read from a file is added to the agent at
 .BR SSH_AUTH_SOCK .
-The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting (with a single destination,
-.B Match
-blocks are evaluated for the destination only, and its jump hosts reuse the results); when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
+The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting; when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.

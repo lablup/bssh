@@ -291,29 +291,21 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
 /// What this run starts on the destinations, as `Match` lines see it. The
 /// options that set `SessionType` are part of the ssh_config.
 fn session_context(cli: &Cli) -> SessionContext {
-    let exec = |command: String| SessionContext {
-        command,
-        fixed_type: None,
-    };
-    if cli.stdio_forward.is_some() {
-        return SessionContext {
-            fixed_type: Some("none"),
-            ..exec(cli.get_command())
-        };
-    }
-    match cli.command {
+    let (command, fixed_type) = match cli.command {
+        _ if cli.stdio_forward.is_some() => (cli.get_command(), Some("none")),
         // As `sftp`, which starts `ssh -s host sftp`.
-        Some(Commands::Upload { .. } | Commands::Download { .. }) => SessionContext {
-            command: "sftp".to_string(),
-            fixed_type: Some("subsystem"),
-        },
-        Some(Commands::Ping) => exec("true".to_string()),
-        Some(Commands::NetworkPing { .. }) => SessionContext {
-            fixed_type: Some("none"),
-            ..Default::default()
-        },
-        Some(_) => SessionContext::default(),
-        None => exec(cli.get_command()),
+        Some(Commands::Upload { .. } | Commands::Download { .. }) => {
+            ("sftp".to_string(), Some("subsystem"))
+        }
+        Some(Commands::Ping) => ("true".to_string(), None),
+        Some(Commands::NetworkPing { .. }) => (String::new(), Some("none")),
+        Some(_) => (String::new(), None),
+        None => (cli.get_command(), None),
+    };
+    SessionContext {
+        command,
+        fixed_type,
+        has_empty_tag: cli.tag.as_deref() == Some(""),
     }
 }
 
@@ -418,6 +410,33 @@ mod tests {
         assert_eq!(host_config.user.as_deref(), Some("override-user"));
         assert_eq!(context.nodes.len(), 1);
         assert_eq!(context.nodes[0].username, "override-user");
+    }
+
+    /// OpenSSH has no `upload` or `ping`, so these are the closest sessions.
+    #[test]
+    fn every_mode_has_a_session_for_match_lines() {
+        for (args, command, fixed_type) in [
+            (&["h"][..], "", None),
+            (&["h", "uname", "-a"], "uname -a", None),
+            (&["-W", "x:22", "h"], "", Some("none")),
+            (&["-H", "h", "ping"], "true", None),
+            (&["-H", "h", "interactive"], "", None),
+            (&["-H", "h", "network-ping"], "", Some("none")),
+            (&["-H", "h", "upload", "a", "b"], "sftp", Some("subsystem")),
+            (
+                &["-H", "h", "download", "a", "b"],
+                "sftp",
+                Some("subsystem"),
+            ),
+        ] {
+            let cli = Cli::parse_from(["bssh"].iter().chain(args));
+            let session = session_context(&cli);
+            assert_eq!(session.command, command, "{args:?}");
+            assert_eq!(session.fixed_type, fixed_type, "{args:?}");
+            assert!(!session.has_empty_tag);
+        }
+        let cli = Cli::parse_from(["bssh", "-P", "", "h"]);
+        assert!(session_context(&cli).has_empty_tag);
     }
 
     #[test]
