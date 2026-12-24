@@ -39,7 +39,8 @@ use super::authentication::{
     AgentHistory, bind_agent_session, bounded_agent_setup_operation, connect_agent,
     connect_bound_agent,
 };
-use super::login_prompt::{AUTH_PROMPT_TIMEOUT, confirm, lock_auth_prompt};
+use super::login_prompt::{AUTH_PROMPT_TIMEOUT, confirm};
+use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
 
@@ -153,10 +154,11 @@ impl AddToAgent {
     async fn ask(&self) -> anyhow::Result<bool> {
         let question = format!("Add key {} to agent?", escape_path(&self.path));
         // The server is waiting for the signature, so queueing behind another
-        // host's prompt is bounded as well.
-        let turn = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, lock_auth_prompt())
+        // host's prompt is bounded as well. russh does not read the connection
+        // before it has the signature, so an end during this wait is not seen.
+        let turn = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, take_turn(|| false))
             .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))?;
+            .map_err(|_| anyhow::anyhow!("timed out waiting for another prompt"))??;
         Ok(confirm(turn, question, AUTH_PROMPT_TIMEOUT).await?)
     }
 }

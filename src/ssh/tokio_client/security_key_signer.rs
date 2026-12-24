@@ -220,6 +220,7 @@ impl SecurityKeySigner {
         .validate()
         .map_err(|error| failed(error.to_string()))?;
         let notice = if self.identity.wants_user_presence() {
+            super::login_wait::note_question();
             touch_notice(!self.interactive)
         } else {
             TouchNotice::Silent
@@ -232,7 +233,8 @@ impl SecurityKeySigner {
             let identity = Arc::clone(&self.identity);
             let data = Arc::clone(&data);
             let attempt_pin = pin.clone();
-            let serialized = Arc::clone(&PROVIDER_CALL_LOCK).lock_owned().await;
+            let turn = Arc::clone(&PROVIDER_CALL_LOCK).lock_owned();
+            let serialized = super::login_wait::count_wait(turn).await;
             // Announced only once this identity holds the provider, so the
             // notice matches the authenticator that is actually waiting
             // (`identity_sign` notifies again on the PIN retry as well).
@@ -297,7 +299,9 @@ impl SecurityKeySigner {
             self.identity.algorithm.ssh_name(),
             crate::ssh::ssh_config::diagnostic::escape_path(&self.identity.path)
         );
-        let turn = Arc::new(super::login_prompt::lock_auth_prompt().await);
+        // russh does not read the connection before it has the signature, so an
+        // end during this wait is not seen.
+        let turn = Arc::new(super::login_wait::take_turn(|| false).await?);
         super::login_prompt::ask_secret(&turn, "security key PIN", prompt).await
     }
 }
@@ -714,6 +718,40 @@ mod tests {
             1,
             "the cancelled signature was still sent to the provider"
         );
+    }
+
+    /// Its server may hang up meanwhile, which shows only after the signature.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_for_the_touch_of_another_host_is_named_as_a_possible_cause() {
+        use super::super::Error;
+        use super::super::login_wait::{
+            ConnectionEnd, connect_again_once, explain_lost_connection, start_authentication,
+        };
+
+        let provider = Arc::new(GatedProvider::default());
+        let _release = ReleaseOnDrop(Arc::clone(&provider));
+        let holder = gated_signer(&provider);
+        let holder = tokio::spawn(async move { holder.sign_blob(vec![1]).await });
+        provider.wait_for_calls(1).await;
+
+        let login = connect_again_once("host", || async {
+            let end = ConnectionEnd::default();
+            start_authentication(end.clone());
+            gated_signer(&provider).sign_blob(vec![2]).await?;
+            end.record_error(&russh::Error::Disconnect.into());
+            Err::<(), _>(explain_lost_connection(russh::Error::Disconnect.into()).await)
+        });
+        let touch = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            provider.release();
+        };
+        let (result, ()) = tokio::join!(login, touch);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::DisconnectedAfterWait { .. }),
+            "{error}"
+        );
+        holder.await.unwrap().unwrap();
     }
 
     /// Hosts queued behind a touch must not each pin a blocking thread: with

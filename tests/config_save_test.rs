@@ -1,7 +1,13 @@
 use bssh::config::{Config, InteractiveConfigUpdate, InteractiveMode};
+use serial_test::serial;
 use tempfile::tempdir;
 
+mod common;
+
+use common::EnvGuard;
+
 #[tokio::test]
+#[serial]
 async fn test_config_save_and_load() -> Result<(), Box<dyn std::error::Error>> {
     // Create a config with interactive settings
     let mut config = Config::default();
@@ -30,7 +36,10 @@ async fn test_config_save_and_load() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The update is saved to `config.yaml` in the current directory, or else to the
+/// file of whoever runs this, so both have to be somewhere else.
 #[tokio::test]
+#[serial]
 async fn test_config_update_preferences() -> Result<(), Box<dyn std::error::Error>> {
     // Create a base config
     let mut config = Config::default();
@@ -41,6 +50,8 @@ async fn test_config_update_preferences() -> Result<(), Box<dyn std::error::Erro
     let temp_dir = tempdir()?;
     let config_path = temp_dir.path().join("test_config.yaml");
     config.save(&config_path).await?;
+    std::env::set_current_dir(temp_dir.path())?;
+    let _config_home = EnvGuard::set("XDG_CONFIG_HOME", temp_dir.path());
 
     // Apply updates
     let updates = InteractiveConfigUpdate {
@@ -54,6 +65,8 @@ async fn test_config_update_preferences() -> Result<(), Box<dyn std::error::Erro
     // Verify updates were applied
     assert_eq!(config.interactive.prompt_format, "updated> ");
     assert!(!config.interactive.show_timestamps);
+    let saved = Config::load(&temp_dir.path().join("bssh/config.yaml")).await?;
+    assert_eq!(saved.interactive.prompt_format, "updated> ");
 
     println!("✅ Configuration update test passed!");
 

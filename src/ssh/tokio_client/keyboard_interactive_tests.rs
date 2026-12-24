@@ -32,6 +32,7 @@ use super::super::authentication::{
     AuthMethod, ServerCheckMethod, authenticate_with_prompter, is_retryable_rejection,
 };
 use super::super::login_prompt::{LoginPrompter, lock_auth_prompt, timeout_except_prompts};
+use super::super::login_wait::connect_again_once;
 use super::super::{ClientHandler, Error};
 use super::{MAX_PROMPTS, MAX_ROUNDS, MAX_TEXT_BYTES, display_paragraph, escape_lines};
 
@@ -935,6 +936,56 @@ async fn endless_requests_and_too_many_prompts_end_the_login() {
             assert!(!log.iter().any(|event| event.starts_with("password")));
             assert!(user.asked().is_empty());
         }
+    }
+}
+
+/// Every attempt may count towards the lockout of the account, so the second
+/// connection of a login does not repeat one. A server may refuse a password
+/// before a key and want it afterwards, so that attempt is not a repetition.
+#[tokio::test]
+async fn a_second_connection_does_not_repeat_a_refused_secret() {
+    let directory = tempfile::tempdir().unwrap();
+    let (key, public) = write_key(directory.path(), "key");
+    let password = AuthMethod::with_password("wrong");
+    let answers = super::super::AuthKeyboardInteractive::new().with_response("Code: ", "wrong");
+    let script = || Script {
+        attempts: vec![(vec![CODE], Verdict::Reject)],
+        password: Verdict::Reject,
+        // russh hangs up when a refusal leaves no method.
+        keys: vec![(
+            public.clone().into(),
+            Verdict::Partial(&[Password, KeyboardInteractive]),
+        )],
+        ..Script::default()
+    };
+    for (plan, first, second) in [
+        (
+            vec![AuthMethod::with_keyboard_interactive(answers)],
+            &["start", r#"answers ["wrong"]"#][..],
+            &[][..],
+        ),
+        (
+            vec![password, key],
+            &["password wrong", "key 0", "password wrong"],
+            &["key 0"],
+        ),
+    ] {
+        // Two connections to the same server, as far as the login knows.
+        let logs = connect_again_once("host", || async {
+            let user = User::typing(&[]);
+            let (result, first) = login(script(), plan.clone(), &user).await;
+            assert!(result.is_err());
+            let (result, second) = login(script(), plan.clone(), &user).await;
+            assert!(result.is_err());
+            Ok::<_, Error>((first, second))
+        });
+        assert_eq!(
+            logs.await.unwrap(),
+            (
+                first.iter().map(ToString::to_string).collect(),
+                second.iter().map(ToString::to_string).collect()
+            )
+        );
     }
 }
 

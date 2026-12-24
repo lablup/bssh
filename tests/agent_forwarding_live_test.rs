@@ -15,6 +15,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,6 +27,7 @@ use anyhow::Result;
 use bssh::ssh::tokio_client::{AuthMethod, Client, ServerCheckMethod, SshConnectionConfig};
 use bssh::ssh::{SessionPolicy, SessionRequest};
 use common::EnvGuard;
+use known_hosts::without_known_hosts;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Msg, Server, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
@@ -177,7 +180,7 @@ impl RunningSshServer {
             "test",
             AuthMethod::with_password("test"),
             ServerCheckMethod::NoCheck,
-            config,
+            &without_known_hosts(config.clone()),
         )
         .await
         .expect("connect to SSH test server")

@@ -493,7 +493,12 @@ Simple patterns:
 
 .TP
 .BR \-\-parallel " " \fIPARALLEL\fR
-Maximum parallel connections for multi-server mode (default: 10)
+Maximum parallel connections for multi-server mode (default: 10).
+Hosts ask for passwords, passphrases and codes one at a time. A lower value helps if logins fail
+because hosts wait for their turn longer than their servers allow. See
+.B Waiting for Questions of Other Hosts
+in
+.BR NOTES .
 Note: -p is now used for port (SSH compatibility)
 
 .TP
@@ -1269,7 +1274,9 @@ means the destination only, so the prompt of a jump host shows the alias of its 
 .B Host
 block, or its real name),
 and has to be answered within 30 seconds.
-Prompts of parallel connections are shown one at a time.
+Prompts of parallel connections are shown one at a time. If the server hangs up before the answer,
+this shows only after the answer; see
+.BR NOTES .
 Ctrl+C ends the prompt and the login it belongs to.
 The method is not used in
 .BR BatchMode ,
@@ -2711,6 +2718,32 @@ matching with the node list
 .IP 3. 4
 First node in the list (fallback)
 .RE
+
+.SS Waiting for Questions of Other Hosts
+Parallel hosts ask for passwords, passphrases and codes one at a time, so with many hosts one of them can wait longer than its server allows for a login
+.RB ( LoginGraceTime ,
+120 seconds by default in OpenSSH).
+If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or
+.BR ProxyCommand ,
+and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With
+.B \-v \-E
+.IR file ,
+the log file tells when bssh connects again.
+If the second connection fails too, the error names the length of the wait. A lower
+.B \-\-parallel
+helps then.
+.PP
+The second connection is a whole new login. Keys and a password given with
+.B \-\-password
+are sent again, and a
+.B ProxyCommand
+that asks something itself asks again. A password that the server has refused is not sent again, because that could lock the account, and an agent that declined a key is not asked for it again.
+.PP
+There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched, if an agent or the macOS Keychain took a second or longer (it may have asked), or if the server hung up within a second after its last answer, because that is a refusal.
+.PP
+For keyboard-interactive questions, security key PINs and touches, and
+.BR "AddKeysToAgent ask" ,
+bssh notices the end of the connection only after the answer, because the SSH library russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
 
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.

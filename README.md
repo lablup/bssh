@@ -706,6 +706,15 @@ bssh supports multiple authentication methods:
 - A password given with `--password` is never sent as an answer to these questions
 - Turn it off with `KbdInteractiveAuthentication no`. It is also skipped in `BatchMode` and when there is neither a terminal nor an askpass program
 
+### Waiting for Other Hosts' Questions
+Parallel hosts ask one at a time, so with many hosts one of them can wait longer than its server allows for a login (`LoginGraceTime`, 120 seconds by default in OpenSSH).
+- If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or `ProxyCommand`, and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With `-v -E <file>`, the log file tells when bssh connects again
+- The second connection is a whole new login. Keys and a password given with `--password` are sent again, and a `ProxyCommand` that asks something itself asks again. A password that the server has refused is not sent again, because that could lock the account, and an agent that declined a key is not asked for it again
+- There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched, if an agent or the macOS Keychain took a second or longer (it may have asked), or if the server hung up within a second after its last answer, because that is a refusal
+- For keyboard-interactive questions, security key PINs and touches, and `AddKeysToAgent ask`, bssh notices the end of the connection only after the answer, because russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause
+- A question that is already visible stays until it is answered or its 30 seconds are over
+- If logins fail because of the wait, use a lower `--parallel`, so that fewer hosts wait
+
 ### Askpass Programs
 bssh can ask with a program instead of the terminal, for example when it is started from a desktop or a script. This works as in OpenSSH and covers every question: passwords, server prompts, key passphrases, security key PINs, `AddKeysToAgent ask` and `ControlMaster ask`. The program also shows the notice that a security key waits for a touch.
 

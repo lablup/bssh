@@ -40,8 +40,9 @@ use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
 use super::login_prompt::{
     AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, UserPrompter, ask_secret, ask_user,
-    ensure_available, lock_auth_prompt,
+    ensure_available,
 };
+use super::login_wait::{ConnectionEnd, note_possible_question, take_turn};
 use crate::ssh::ssh_config::AddKeysToAgent;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
@@ -366,6 +367,16 @@ impl AuthMethod {
             Self::Methods(_) => "multiple",
             Self::Skipped { .. } => "none",
             _ => "publickey",
+        }
+    }
+
+    /// The error of a refusal, if this sends a password or answers that are known
+    /// without asking the user. A second connection would send them again.
+    fn refusal_of_known_secret(&self) -> Option<super::Error> {
+        match self {
+            Self::Password(_) => Some(super::Error::PasswordWrong),
+            Self::KeyboardInteractive(_) => Some(super::Error::KeyboardInteractiveAuthFailed),
+            _ => None,
         }
     }
 
@@ -763,12 +774,13 @@ where
 {
     // The agent may be asking its user (a `confirm` key, a touch, a biometric
     // check) and cannot say so, so a signature gets as long as a prompt.
-    tokio::time::timeout(AUTH_PROMPT_TIMEOUT, operation)
-        .await
-        .map_err(|_| super::Error::AgentSignerTimeout {
-            action,
-            seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
-        })?
+    let started = std::time::Instant::now();
+    let signed = tokio::time::timeout(AUTH_PROMPT_TIMEOUT, operation).await;
+    note_possible_question(started);
+    signed.map_err(|_| super::Error::AgentSignerTimeout {
+        action,
+        seconds: AUTH_PROMPT_TIMEOUT.as_secs(),
+    })?
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -828,7 +840,9 @@ where
         })?
 }
 
+/// `is_closed` tells whether the connection that needs the key has ended.
 async fn load_policy_private_key(
+    is_closed: impl Fn() -> bool,
     key_file_path: &std::path::Path,
     key_pass: Option<Zeroizing<String>>,
     allow_passphrase_prompt: bool,
@@ -854,19 +868,21 @@ async fn load_policy_private_key(
     }
     // Only actual user-interaction paths are serialized. Key parsing, agent
     // authentication, and use of pre-collected credentials remain concurrent.
-    let prompt_turn = Arc::new(lock_auth_prompt().await);
+    let prompt_turn = Arc::new(take_turn(is_closed).await?);
 
     #[cfg(target_os = "macos")]
     let cached_passphrase = if use_keychain {
         #[cfg(test)]
         record_key_user_interaction();
-        match bounded_auth_prompt("macOS Keychain retrieval", async {
+        let started = std::time::Instant::now();
+        let retrieved = bounded_auth_prompt("macOS Keychain retrieval", async {
             crate::ssh::keychain_macos::retrieve_passphrase(key_file_path)
                 .await
                 .map_err(|error| super::Error::AuthenticationPolicy(error.to_string()))
         })
-        .await
-        {
+        .await;
+        note_possible_question(started);
+        match retrieved {
             Ok(passphrase) => passphrase,
             Err(error @ super::Error::AuthenticationPromptTimeout { .. }) => return Err(error),
             Err(error) => {
@@ -1030,6 +1046,7 @@ pub(super) struct AgentHistory {
     ///
     /// Neither the agent nor a key file is asked for them again: a declined
     /// `confirm` question must not be followed by a signature from the same key.
+    /// This includes the connection to the same server before this one.
     declined: HashSet<KeyData>,
     /// The agent let a request time out and has not answered since.
     #[cfg(not(target_os = "windows"))]
@@ -1063,6 +1080,7 @@ fn note_declined(history: &mut AgentHistory, key: &KeyData, error: &super::Error
         tracing::debug!("The agent did not approve the use of a key: {error}");
         history.unresponsive |= matches!(error, super::Error::AgentSignerTimeout { .. });
         history.declined.insert(key.clone());
+        super::login_wait::note_declined_key(key);
     }
 }
 
@@ -1325,6 +1343,7 @@ async fn authenticate_certificate_file<H: Handler>(
     )
     .await?;
     let key = load_policy_private_key(
+        || handle.is_closed(),
         &key_file_path,
         key_pass,
         allow_passphrase_prompt,
@@ -1419,12 +1438,7 @@ async fn authenticate_password_prompt<H: Handler>(
                 rejected => rejected,
             };
         }
-        let turn = lock_auth_prompt().await;
-        // A password typed now could not be sent anymore. The server may have
-        // hung up while other connections had their turn.
-        if handle.is_closed() {
-            return Err(russh::Error::Disconnect.into());
-        }
+        let turn = take_turn(|| handle.is_closed()).await?;
         let question = Question {
             prompt: password_question(username, host),
             echo: false,
@@ -1716,12 +1730,15 @@ async fn authenticate_agent_certificate_file<H: Handler>(
     .await
 }
 
-/// Try an ordered authentication plan on one established SSH transport.
+/// Try an ordered authentication plan on one established SSH transport, whose
+/// handler records its end in `end`.
 pub(crate) async fn authenticate<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
     auth: AuthMethod,
+    end: ConnectionEnd,
 ) -> Result<(), super::Error> {
+    super::login_wait::start_authentication(end);
     authenticate_with_prompter(handle, username, auth, Arc::new(UserPrompter)).await
 }
 
@@ -1733,18 +1750,22 @@ pub(super) async fn authenticate_with_prompter<H: Handler>(
     prompter: Arc<dyn LoginPrompter>,
 ) -> Result<(), super::Error> {
     let mut session = AuthSession::new(prompter);
+    session.agent.declined = super::login_wait::declined_keys();
     let (auth, skipped) = split_skipped(auth);
-    run_plan(handle, username, auth, &mut session)
-        .await
-        .map_err(|error| {
-            let error = session.final_error(error);
-            let Some((mut methods, reason)) = skipped else {
-                return error;
-            };
-            // Asking would not have helped with what the server does not take.
-            methods.retain(|method| !session.excludes(method));
-            super::Error::with_skipped(error, &methods, reason)
-        })
+    let Err(error) = run_plan(handle, username, auth, &mut session).await else {
+        return Ok(());
+    };
+    let is_lost = session.is_disconnected() || error.is_connection_failure();
+    let mut error = session.final_error(error);
+    if is_lost {
+        error = super::login_wait::explain_lost_connection(error).await;
+    }
+    let Some((mut methods, reason)) = skipped else {
+        return Err(error);
+    };
+    // Asking would not have helped with what the server does not take.
+    methods.retain(|method| !session.excludes(method));
+    Err(super::Error::with_skipped(error, &methods, reason))
 }
 
 /// Take the methods that were left out of the plan from it. A plan of one method
@@ -1805,7 +1826,14 @@ async fn run_plan<H: Handler>(
             {
                 attempted_identities.push(identity);
             }
-            let result = authenticate_single(handle, username, method, session).await;
+            let refusal = method.refusal_of_known_secret();
+            let result = match refusal {
+                Some(error) if session.was_refused(&plan[index]) => {
+                    tracing::info!("Not trying {label} again, which the server has refused");
+                    Err(error)
+                }
+                _ => authenticate_single(handle, username, method, session).await,
+            };
             if !attempted.contains(&label)
                 && !matches!(
                     result,
@@ -1830,7 +1858,14 @@ async fn run_plan<H: Handler>(
                     still_required = Some(remaining.join(","));
                     continue 'plan;
                 }
-                Ok(AttemptOutcome::Rejected { reason, .. }) => reason,
+                Ok(AttemptOutcome::Rejected { reason, .. }) => {
+                    // A server that hung up instead has not said what it thinks.
+                    if plan[index].refusal_of_known_secret().is_some() && !session.is_disconnected()
+                    {
+                        session.note_refused(&plan[index]);
+                    }
+                    reason
+                }
                 Err(error) => error,
             };
             if !is_retryable_rejection(&error) || (is_single && still_required.is_none()) {
@@ -1989,6 +2024,7 @@ async fn authenticate_single<H: Handler>(
             )
             .await?;
             let key = load_policy_private_key(
+                || handle.is_closed(),
                 &key_file_path,
                 key_pass,
                 allow_passphrase_prompt,
@@ -2073,15 +2109,18 @@ async fn authenticate_single<H: Handler>(
             }
 
             ensure_usable(session, cpubk.key_data())?;
+            let mut signer = BoundedAgentSigner {
+                signer: &mut agent,
+                action: "sign public key",
+            };
             let result = handle
                 .authenticate_publickey_with(
                     username,
                     cpubk.clone(),
                     handle.best_supported_rsa_hash().await?.flatten(),
-                    &mut agent,
+                    &mut signer,
                 )
                 .await
-                .map_err(super::Error::from)
                 .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
             Ok(session.record_key(result, cpubk.key_data()))
         }
@@ -2104,24 +2143,30 @@ async fn authenticate_single<H: Handler>(
                 if ensure_usable(session, public_key.key_data()).is_err() {
                     continue;
                 }
+                let mut signer = BoundedAgentSigner {
+                    signer: &mut agent,
+                    action: "sign public key",
+                };
                 let result = handle
                     .authenticate_publickey_with(
                         username,
                         public_key.clone(),
                         handle.best_supported_rsa_hash().await?.flatten(),
-                        &mut agent,
+                        &mut signer,
                     )
                     .await
-                    .map_err(super::Error::from)
                     .inspect_err(|error| {
                         note_declined(&mut session.agent, public_key.key_data(), error)
                     });
 
-                if let Ok(result) = result {
-                    match session.record_key(result, public_key.key_data()) {
+                match result {
+                    Ok(result) => match session.record_key(result, public_key.key_data()) {
                         AttemptOutcome::Rejected { remaining, .. } => last_answer = Some(remaining),
                         outcome => return Ok(outcome),
-                    }
+                    },
+                    // A late reply would be taken for the one to the next key.
+                    Err(error @ super::Error::AgentSignerTimeout { .. }) => return Err(error),
+                    Err(_) => {}
                 }
             }
 
@@ -2351,9 +2396,14 @@ mod policy_execution_tests {
             AuthMethod::with_key_file_policy(&second_path, None, vec!["ssh-ed25519".into()]),
         ]);
 
-        authenticate(&mut handle, &"user".to_string(), methods)
-            .await
-            .unwrap();
+        authenticate(
+            &mut handle,
+            &"user".to_string(),
+            methods,
+            ConnectionEnd::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             attempts.lock().await.as_slice(),
             ["password", "first-key", "second-key"]
@@ -2402,9 +2452,14 @@ mod policy_execution_tests {
             vec!["ssh-ed25519-cert-v01@openssh.com".into()],
         );
 
-        authenticate(&mut handle, &"user".to_string(), method)
-            .await
-            .unwrap();
+        authenticate(
+            &mut handle,
+            &"user".to_string(),
+            method,
+            ConnectionEnd::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             attempts.lock().await.as_slice(),
             ["cert:matching-user-cert"]
@@ -2484,7 +2539,13 @@ mod policy_execution_tests {
 
             let methods =
                 AuthMethod::with_key_file_policy(&software_path, None, vec!["ssh-ed25519".into()]);
-            authenticate(&mut handle, &"user".to_string(), methods).await
+            authenticate(
+                &mut handle,
+                &"user".to_string(),
+                methods,
+                ConnectionEnd::default(),
+            )
+            .await
         })
         .await
         .expect("the transport must stay usable after a declined security-key signature");
@@ -2657,6 +2718,74 @@ mod policy_execution_tests {
         task.abort();
     }
 
+    /// An agent that takes long has probably asked its user, and there is no
+    /// second connection after a question.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_slow_agent_counts_as_a_question_with_every_agent_method() {
+        use super::super::login_wait::{connect_again_once, has_asked};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let socket = directory.path().join("agent");
+        let key = write_key(&directory.path().join("key"));
+        let public_path = directory.path().join("key.pub");
+        std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
+        let blob = key.public_key().to_bytes().unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let agent = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                while let Ok(length) = stream.read_u32().await {
+                    let mut request = vec![0; length as usize];
+                    stream.read_exact(&mut request).await.unwrap();
+                    let mut reply = vec![5];
+                    match request[0] {
+                        // SSH_AGENTC_REQUEST_IDENTITIES
+                        11 => {
+                            reply = vec![12, 0, 0, 0, 1];
+                            reply.extend((blob.len() as u32).to_be_bytes());
+                            reply.extend(&blob);
+                            reply.extend([0; 4]);
+                        }
+                        // SSH_AGENTC_SIGN_REQUEST
+                        13 => tokio::time::sleep(std::time::Duration::from_millis(1200)).await,
+                        _ => {}
+                    }
+                    stream.write_u32(reply.len() as u32).await.unwrap();
+                    stream.write_all(&reply).await.unwrap();
+                }
+            }
+        });
+        let _socket = crate::test_helpers::EnvGuard::set("SSH_AUTH_SOCK", &socket);
+        for method in [
+            AuthMethod::with_agent(),
+            AuthMethod::with_public_key_file(&public_path),
+            AuthMethod::AgentWithPolicy {
+                accepted_algorithms: Vec::new(),
+            },
+        ] {
+            let (address, task) = start_server(ScriptedAuthServer {
+                attempts: Arc::default(),
+                key_names: HashMap::new(),
+                accepted_key: None,
+                accepted_certificate: None,
+            })
+            .await;
+            let asked = connect_again_once("host", || async {
+                let mut handle = connect(address).await;
+                let (user, end) = ("user".to_string(), ConnectionEnd::default());
+                let result = authenticate(&mut handle, &user, method.clone(), end).await;
+                assert!(result.is_err());
+                Ok::<_, super::super::Error>(has_asked())
+            });
+            assert!(asked.await.unwrap(), "{method:?}");
+            task.abort();
+        }
+        agent.abort();
+    }
+
     #[tokio::test]
     async fn unavailable_cli_identities_are_retryable_before_a_valid_key() {
         let directory = tempfile::TempDir::new().unwrap();
@@ -2701,9 +2830,14 @@ mod policy_execution_tests {
             ),
         ]);
 
-        authenticate(&mut handle, &"user".to_string(), methods)
-            .await
-            .unwrap();
+        authenticate(
+            &mut handle,
+            &"user".to_string(),
+            methods,
+            ConnectionEnd::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(attempts.lock().await.as_slice(), ["valid-key"]);
         task.abort();
     }
@@ -2764,12 +2898,17 @@ mod policy_execution_tests {
                 None,
             ),
         ]);
-        authenticate(&mut handle, &"user".to_string(), methods)
-            .await
-            .unwrap();
+        authenticate(
+            &mut handle,
+            &"user".to_string(),
+            methods,
+            ConnectionEnd::default(),
+        )
+        .await
+        .unwrap();
         task.abort();
 
-        let error = load_policy_private_key(&encrypted_path, None, false, true)
+        let error = load_policy_private_key(|| false, &encrypted_path, None, false, true)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2895,7 +3034,7 @@ mod policy_execution_tests {
             panic!("failed to prepare Keychain-backed test: {message}");
         }
 
-        let loaded = load_policy_private_key(&key_path, None, true, true).await;
+        let loaded = load_policy_private_key(|| false, &key_path, None, true, true).await;
         let cleanup = crate::ssh::keychain_macos::delete_passphrase(&key_path).await;
         let loaded = loaded.expect("UseKeychain should decrypt the configured key");
         cleanup.expect("test Keychain entry should be deleted");
@@ -3067,18 +3206,18 @@ mod policy_execution_tests {
         let plain_path = directory.path().join("plain-key");
         write_key(&plain_path);
 
-        let guard = lock_auth_prompt().await;
+        let guard = super::super::login_prompt::lock_auth_prompt().await;
         let loaded = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            load_policy_private_key(&plain_path, None, true, false),
+            load_policy_private_key(|| false, &plain_path, None, true, false),
         )
         .await
         .expect("unencrypted key loading must not wait for the prompt mutex");
         assert!(loaded.is_ok());
         drop(guard);
 
-        let first = lock_auth_prompt().await;
-        let second = lock_auth_prompt();
+        let first = super::super::login_prompt::lock_auth_prompt().await;
+        let second = super::super::login_prompt::lock_auth_prompt();
         tokio::pin!(second);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut second)
@@ -3192,9 +3331,14 @@ mod policy_execution_tests {
             ),
         ]);
 
-        let error = authenticate(&mut handle, &"user".to_string(), methods)
-            .await
-            .unwrap_err();
+        let error = authenticate(
+            &mut handle,
+            &"user".to_string(),
+            methods,
+            ConnectionEnd::default(),
+        )
+        .await
+        .unwrap_err();
         let rendered = error.to_string();
         assert!(rendered.contains(&missing_path.display().to_string()));
         assert!(rendered.contains(&rejected_path.display().to_string()));
