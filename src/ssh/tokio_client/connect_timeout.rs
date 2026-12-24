@@ -51,6 +51,7 @@ use russh::client::{Config, Handle, Handler};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::Error;
+use super::read_ahead::ReadAhead;
 
 /// Stage reported when a carrier TCP connect exceeds its budget.
 pub(crate) const STAGE_TCP_CONNECT: &str = "tcp connect";
@@ -150,6 +151,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Some(limit) = limit else {
+        let stream = ReadAhead::new(stream);
         return Ok(russh::client::connect_stream(config, stream, handler).await);
     };
     if limit.remaining.is_zero() {
@@ -161,7 +163,7 @@ where
         ));
     }
     let progress = Arc::new(HandshakeProgress::default());
-    let stream = HandshakeStream::new(stream, Arc::clone(&progress));
+    let stream = ReadAhead::new(HandshakeStream::new(stream, Arc::clone(&progress)));
     match tokio::time::timeout(
         limit.remaining,
         russh::client::connect_stream(config, stream, handler),

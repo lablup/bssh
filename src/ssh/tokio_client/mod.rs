@@ -36,6 +36,7 @@ mod known_hosts_command;
 pub(crate) mod login_prompt;
 mod process_stdin;
 mod proxy_command;
+mod read_ahead;
 mod security_key_signer;
 mod session;
 pub mod sftp_client;

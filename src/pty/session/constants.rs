@@ -48,6 +48,11 @@ pub const TERMINAL_OUTPUT_CHUNK_SIZE: usize = 1024;
 /// - Large enough to handle burst input/output without blocking
 pub const PTY_MESSAGE_CHANNEL_SIZE: usize = 256;
 
+/// Local input that a session holds while the server does not read
+/// - Value: 256 KiB, far more than anyone types, so `~.` still works then
+/// - More input, as from a file, waits where it comes from
+pub const MAX_UNSENT_INPUT: usize = 256 * 1024;
+
 /// Input polling timeout design:
 /// - 500ms provides good balance between CPU usage and responsiveness
 /// - Longer than async timeouts (10-100ms) since this is blocking thread

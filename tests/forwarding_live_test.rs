@@ -1037,3 +1037,123 @@ fn command_config<'a>(
         ssh_password: Some(password),
     }
 }
+
+/// Send much more than all buffers hold through a forwarding to a peer that
+/// sends everything back, and reads nothing while that is not read.
+async fn large_echo(stream: TcpStream) {
+    const SIZE: usize = 40_000_000;
+    fn byte(index: usize) -> u8 {
+        (index / 7) as u8
+    }
+
+    let (mut reader, mut writer) = stream.into_split();
+    let write = tokio::spawn(async move {
+        let content: Vec<u8> = (0..SIZE).map(byte).collect();
+        writer.write_all(&content).await.unwrap();
+        // The end of one direction leaves the other one open.
+        writer.shutdown().await.unwrap();
+    });
+    let mut received = Vec::new();
+    let read = timeout(Duration::from_secs(120), reader.read_to_end(&mut received)).await;
+    let count = received.len();
+    assert!(read.is_ok(), "the transfer stopped after {count} bytes");
+    read.unwrap().unwrap();
+    assert_eq!(received.len(), SIZE);
+    assert!(
+        received
+            .iter()
+            .enumerate()
+            .all(|(index, value)| *value == byte(index))
+    );
+    write.await.unwrap();
+}
+
+/// Pass one connection on to `target`, always reading from both sides.
+///
+/// While a russh session writes to its connection, it does not read from it, so
+/// two of them can block each other for good. OpenSSH goes on reading, and this
+/// gives the server of these tests the same behavior.
+async fn always_reading(target: SocketAddr) -> SocketAddr {
+    fn pass_on(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok(count @ 1..) = from.read(&mut buffer).await {
+                if sender.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(data) = receiver.recv().await {
+                if to.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let (client_read, client_write) = client.into_split();
+        let (server_read, server_write) = TcpStream::connect(target).await.unwrap().into_split();
+        pass_on(client_read, server_write);
+        pass_on(server_read, client_write);
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwardings_carry_large_data_in_both_directions_at_once() {
+    carry_large_data(true).await;
+}
+
+/// The server of this test is a russh session, which does not read while it
+/// writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwardings_carry_large_data_with_a_server_that_does_not_always_read() {
+    carry_large_data(false).await;
+}
+
+async fn carry_large_data(server_always_reads: bool) {
+    let ssh = TestSshServer::start().await;
+    let address = if server_always_reads {
+        always_reading(ssh.address).await
+    } else {
+        ssh.address
+    };
+    let echo = EchoServer::start().await;
+    let target = format!("127.0.0.1:{}", echo.address.port());
+    let local_port = unused_port().await;
+    let config = connection_config(
+        vec![
+            ForwardingDirective::Local(format!("{local_port}:{target}")),
+            ForwardingDirective::Remote(format!("127.0.0.1:0:{target}")),
+        ],
+        true,
+    );
+    let client = Client::connect_with_ssh_config(
+        address,
+        "test",
+        AuthMethod::with_password("test"),
+        ServerCheckMethod::NoCheck,
+        &config,
+    )
+    .await
+    .unwrap();
+    let remote_port = wait_for_allocated_port(&ssh.state).await;
+    let mut transfers = tokio::task::JoinSet::new();
+    for (name, port) in [("local", local_port), ("remote", remote_port)] {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        transfers.spawn(async move { (name, tokio::spawn(large_echo(stream)).await.is_ok()) });
+    }
+    let results = transfers.join_all().await;
+    assert!(results.iter().all(|(_, passed)| *passed), "{results:?}");
+    client.disconnect().await.unwrap();
+    echo.shutdown().await;
+    ssh.shutdown().await;
+}

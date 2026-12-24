@@ -109,6 +109,65 @@ async fn handle_command_message(
     }
 }
 
+/// Send `input` to the command of `channel` and its output to `sender` until the
+/// channel ends. Returns the exit status, if there was one.
+///
+/// Both directions run at the same time. A server may stop reading input until
+/// its output is read, so a write must not keep the output waiting.
+pub(super) async fn exchange_with_command<R>(
+    channel: Channel<Msg>,
+    sender: &Sender<CommandOutput>,
+    mut input: R,
+) -> Result<Option<u32>, super::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let (mut reader, writer) = channel.split();
+    let upload = async {
+        let mut buffer = vec![0_u8; 32 * 1024];
+        loop {
+            let count = input
+                .read(&mut buffer)
+                .await
+                .map_err(super::Error::IoError)?;
+            let sent = match count {
+                0 => writer.eof().await,
+                _ => {
+                    let data = Bytes::copy_from_slice(&buffer[..count]);
+                    writer.data_bytes(data).await
+                }
+            };
+            if let Err(error) = sent {
+                // The command may have ended without reading everything. Its
+                // status tells whether it was successful.
+                tracing::debug!("The command takes no more input: {error}");
+                break;
+            }
+            if count == 0 {
+                break;
+            }
+        }
+        Ok::<(), super::Error>(())
+    };
+    let download = async {
+        let mut result = None;
+        let mut output_receiver_open = true;
+        while let Some(message) = reader.wait().await {
+            handle_command_message(sender, message, &mut output_receiver_open, &mut result).await;
+        }
+        result
+    };
+    tokio::pin!(upload, download);
+    tokio::select! {
+        biased;
+        result = &mut download => Ok(result),
+        uploaded = &mut upload => {
+            uploaded?;
+            Ok(download.await)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectTcpipRequestTarget {
     host: String,
@@ -449,7 +508,7 @@ impl Client {
         &self,
         command: &str,
         sender: Sender<CommandOutput>,
-        mut input: R,
+        input: R,
     ) -> Result<u32, super::Error>
     where
         R: AsyncRead + Unpin,
@@ -459,7 +518,7 @@ impl Client {
             let sanitized_command = crate::utils::sanitize_command(command)
                 .map_err(|e| super::Error::CommandValidationFailed(e.to_string()))?;
 
-            let mut channel = self
+            let channel = self
                 .connection_handle
                 .channel_open_session()
                 .await
@@ -474,48 +533,7 @@ impl Client {
                     })
                 })?;
 
-            let mut result: Option<u32> = None;
-            let mut output_receiver_open = true;
-            let mut input_open = true;
-            let mut input_buffer = [0_u8; 32 * 1024];
-
-            loop {
-                if input_open {
-                    tokio::select! {
-                        read = input.read(&mut input_buffer) => {
-                            match read.map_err(super::Error::IoError)? {
-                                0 => {
-                                    channel.eof().await?;
-                                    input_open = false;
-                                }
-                                count => channel.data(&input_buffer[..count]).await?,
-                            }
-                        }
-                        message = channel.wait() => {
-                            let Some(message) = message else {
-                                break;
-                            };
-                            handle_command_message(
-                                &sender,
-                                message,
-                                &mut output_receiver_open,
-                                &mut result,
-                            ).await;
-                        }
-                    }
-                } else {
-                    let Some(message) = channel.wait().await else {
-                        break;
-                    };
-                    handle_command_message(
-                        &sender,
-                        message,
-                        &mut output_receiver_open,
-                        &mut result,
-                    )
-                    .await;
-                }
-            }
+            let result = exchange_with_command(channel, &sender, input).await?;
 
             // Dropping the sender signals the output collector after the SSH channel is drained.
             drop(sender);

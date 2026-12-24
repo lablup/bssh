@@ -15,16 +15,19 @@
 //!
 //! # Architecture
 //!
-//! The tunnel consists of two concurrent tasks:
+//! The tunnel consists of two directions that run at the same time:
 //! - **Local→Remote**: Reads from local socket, writes to SSH channel
 //! - **Remote→Local**: Reads from SSH channel, writes to local socket
 //!
-//! Both tasks coordinate through shared state and cancellation tokens for
-//! proper lifecycle management.
+//! Neither waits for the other. A peer may read only while what it sends is
+//! read, and would otherwise stop the tunnel for good. The end of one direction
+//! is passed on and leaves the other one open.
 
 use crate::utils::buffer_pool::global;
 use anyhow::Result;
-use russh::Channel;
+use russh::{Channel, ChannelMsg};
+use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -97,8 +100,7 @@ impl Tunnel {
     /// Start bidirectional data transfer between a local byte stream and an
     /// SSH channel.
     ///
-    /// This function handles bidirectional data transfer by using an async loop
-    /// that polls both the local stream and SSH channel for data availability.
+    /// Both directions run at the same time, see the module documentation.
     /// The stream is usually a TCP socket, but Unix-domain forwarding passes a
     /// `UnixStream` through the same relay.
     ///
@@ -110,109 +112,109 @@ impl Tunnel {
     /// # Returns
     /// Transfer statistics upon completion
     pub async fn run<S>(
-        mut tcp_stream: S,
-        mut ssh_channel: Channel<russh::client::Msg>,
+        tcp_stream: S,
+        ssh_channel: Channel<russh::client::Msg>,
         cancel_token: CancellationToken,
     ) -> Result<TunnelStats>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let stats = TunnelStats::new();
-        let mut buffer = global::get_medium_buffer();
-        buffer.resize(buffer.capacity(), 0);
+        let (mut local_reader, mut local_writer) = tokio::io::split(tcp_stream);
+        let (mut remote_reader, remote_writer) = ssh_channel.split();
+        let remote_has_ended = CancellationToken::new();
 
         debug!("Starting bidirectional tunnel");
 
-        // Main transfer loop
-        loop {
-            tokio::select! {
-                // Read from TCP socket and forward to SSH
-                result = tcp_stream.read(buffer.as_mut_slice()) => {
-                    match result {
-                        Ok(0) => {
-                            trace!("TCP socket closed, ending tunnel");
-                            break;
+        // Ends with `Continue` when the other direction may go on.
+        let upload = async {
+            let mut buffer = global::get_medium_buffer();
+            buffer.resize(buffer.capacity(), 0);
+            loop {
+                let count = match local_reader.read(buffer.as_mut_slice()).await {
+                    Ok(0) => {
+                        trace!("The local side sends no more");
+                        if let Err(error) = remote_writer.eof().await {
+                            debug!("Failed to send EOF to SSH channel: {error}");
                         }
-                        Ok(n) => {
-                            // Write to SSH channel
-                            match ssh_channel.data(&buffer.as_slice()[..n]).await {
-                                Ok(_) => {
-                                    let bytes = stats.bytes_local_to_remote.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                                    trace!("Forwarded {} bytes TCP→SSH (total: {})", n, bytes);
-                                }
-                                Err(e) => {
-                                    stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    error!("Failed to write to SSH channel: {}", e);
-                                    return Err(anyhow::anyhow!("SSH channel write error: {e}"));
-                                }
-                            }
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    Ok(count) => count,
+                    Err(error) => {
+                        stats.error_count.fetch_add(1, Ordering::Relaxed);
+                        if is_closed(&error) {
+                            trace!("Local connection closed: {error}");
+                            return Ok(ControlFlow::Break(()));
                         }
-                        Err(e) => {
+                        error!("TCP read error: {error}");
+                        return Err(anyhow::anyhow!("TCP read error: {error}"));
+                    }
+                };
+                if let Err(error) = remote_writer.data(&buffer.as_slice()[..count]).await {
+                    stats.error_count.fetch_add(1, Ordering::Relaxed);
+                    error!("Failed to write to SSH channel: {error}");
+                    return Err(anyhow::anyhow!("SSH channel write error: {error}"));
+                }
+                stats
+                    .bytes_local_to_remote
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                trace!("Forwarded {count} bytes TCP→SSH");
+            }
+        };
+        // Ends when the channel or the local connection does.
+        let download = async {
+            while let Some(message) = remote_reader.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        if let Err(error) = local_writer.write_all(&data).await {
                             stats.error_count.fetch_add(1, Ordering::Relaxed);
-                            if e.kind() == std::io::ErrorKind::ConnectionAborted ||
-                               e.kind() == std::io::ErrorKind::ConnectionReset {
-                                trace!("TCP connection closed: {}", e);
+                            if is_closed(&error) {
+                                trace!("Local connection closed: {error}");
                                 break;
-                            } else {
-                                error!("TCP read error: {}", e);
-                                return Err(anyhow::anyhow!("TCP read error: {e}"));
                             }
+                            error!("TCP write error: {error}");
+                            return Err(anyhow::anyhow!("TCP write error: {error}"));
                         }
+                        stats
+                            .bytes_remote_to_local
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        trace!("Forwarded {} bytes SSH→TCP", data.len());
                     }
-                }
-                // Read from SSH channel and forward to TCP
-                msg = ssh_channel.wait() => {
-                    match msg {
-                        Some(russh::ChannelMsg::Data { data }) => {
-                            // Write to TCP socket
-                            match tcp_stream.write_all(&data).await {
-                                Ok(_) => {
-                                    let bytes = stats.bytes_remote_to_local.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
-                                    trace!("Forwarded {} bytes SSH→TCP (total: {})", data.len(), bytes);
-                                }
-                                Err(e) => {
-                                    stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    if e.kind() == std::io::ErrorKind::BrokenPipe ||
-                                       e.kind() == std::io::ErrorKind::ConnectionAborted {
-                                        trace!("TCP connection closed: {}", e);
-                                        break;
-                                    } else {
-                                        error!("TCP write error: {}", e);
-                                        return Err(anyhow::anyhow!("TCP write error: {e}"));
-                                    }
-                                }
-                            }
+                    ChannelMsg::Eof => {
+                        trace!("The remote side sends no more");
+                        if let Err(error) = local_writer.shutdown().await {
+                            trace!("Failed to pass on the end: {error}");
                         }
-                        Some(russh::ChannelMsg::Eof) => {
-                            trace!("SSH channel EOF");
-                            break;
-                        }
-                        Some(russh::ChannelMsg::Close) => {
-                            trace!("SSH channel closed");
-                            break;
-                        }
-                        Some(other) => {
-                            trace!("Ignoring SSH channel message: {:?}", other);
-                        }
-                        None => {
-                            trace!("SSH channel stream ended");
-                            break;
-                        }
+                        remote_has_ended.cancel();
                     }
-                }
-                // Handle cancellation
-                _ = cancel_token.cancelled() => {
-                    trace!("Tunnel cancelled");
-                    break;
+                    ChannelMsg::Close => break,
+                    other => trace!("Ignoring SSH channel message: {other:?}"),
                 }
             }
+            Ok(())
+        };
+        let relay = async {
+            tokio::pin!(upload, download);
+            tokio::select! {
+                biased;
+                result = &mut download => return result,
+                result = &mut upload => if result?.is_break() {
+                    return Ok(());
+                },
+            }
+            tokio::select! {
+                biased;
+                result = &mut download => result,
+                () = remote_has_ended.cancelled() => Ok(()),
+            }
+        };
+        tokio::select! {
+            result = relay => result?,
+            () = cancel_token.cancelled() => trace!("Tunnel cancelled"),
         }
 
         // Close SSH channel gracefully
-        if let Err(e) = ssh_channel.eof().await {
-            warn!("Failed to send EOF to SSH channel: {}", e);
-        }
-        if let Err(e) = ssh_channel.close().await {
+        if let Err(e) = remote_writer.close().await {
             warn!("Failed to close SSH channel: {}", e);
         }
 
@@ -282,6 +284,14 @@ impl Tunnel {
 
         result
     }
+}
+
+/// Whether the local peer closed the connection, which is no failure.
+fn is_closed(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    )
 }
 
 impl Default for Tunnel {
