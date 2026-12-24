@@ -15,7 +15,7 @@
 //! Cache statistics and management functionality
 
 use bssh::ui::Colorize;
-use bssh::{diagnosticln as eprintln, ssh::GLOBAL_CACHE};
+use bssh::{diagnosticln as eprintln, ssh::GLOBAL_CACHE, utils::env_vars::describe};
 
 /// Handle cache statistics command
 pub async fn handle_cache_stats(detailed: bool, clear: bool, maintain: bool) {
@@ -120,7 +120,7 @@ pub async fn handle_cache_stats(detailed: bool, clear: bool, maintain: bool) {
 
     if !config.enabled {
         println!("\n{}", "Note: Caching is currently disabled".red());
-        println!("Set BSSH_CACHE_ENABLED=true to enable caching");
+        println!("Unset BSSH_CACHE_ENABLED to enable caching");
     } else if stats.current_entries == 0 && total_requests == 0 {
         println!("\n{}", "Note: No SSH configs have been loaded yet".yellow());
         println!("Try running some bssh commands to populate the cache");
@@ -129,14 +129,8 @@ pub async fn handle_cache_stats(detailed: bool, clear: bool, maintain: bool) {
     println!("\n{}", "Environment Variables:".bright_blue());
     println!(
         "  BSSH_CACHE_ENABLED={}",
-        std::env::var("BSSH_CACHE_ENABLED").unwrap_or_else(|_| "true (default)".to_string())
+        describe("BSSH_CACHE_ENABLED", "yes")
     );
-    println!(
-        "  BSSH_CACHE_SIZE={}",
-        std::env::var("BSSH_CACHE_SIZE").unwrap_or_else(|_| "100 (default)".to_string())
-    );
-    println!(
-        "  BSSH_CACHE_TTL={}",
-        std::env::var("BSSH_CACHE_TTL").unwrap_or_else(|_| "300 (default)".to_string())
-    );
+    println!("  BSSH_CACHE_SIZE={}", describe("BSSH_CACHE_SIZE", "100"));
+    println!("  BSSH_CACHE_TTL={}", describe("BSSH_CACHE_TTL", "300"));
 }

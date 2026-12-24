@@ -15,28 +15,13 @@
 //! Global environment cache instance management
 
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use super::cache::EnvironmentCache;
 use super::config::EnvCacheConfig;
 
 /// Global environment variable cache instance (thread-safe lazy init via `LazyLock`).
 pub static GLOBAL_ENV_CACHE: LazyLock<EnvironmentCache> = LazyLock::new(|| {
-    let config = EnvCacheConfig {
-        ttl: Duration::from_secs(
-            std::env::var("BSSH_ENV_CACHE_TTL")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(30),
-        ),
-        enabled: std::env::var("BSSH_ENV_CACHE_ENABLED")
-            .map(|s| s.to_lowercase() != "false" && s != "0")
-            .unwrap_or(true),
-        max_entries: std::env::var("BSSH_ENV_CACHE_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(50),
-    };
+    let config = EnvCacheConfig::from_env();
 
     tracing::debug!(
         "Initializing environment variable cache with {} max entries, {:?} TTL, enabled: {}",

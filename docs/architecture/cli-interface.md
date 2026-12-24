@@ -164,7 +164,7 @@ bssh supports pdsh compatibility mode, allowing it to act as a drop-in replaceme
  pdsh -w hosts "uptime" # Uses pdsh compat mode
  ```
 
-2. **Environment variable**: `BSSH_PDSH_COMPAT=1` or `BSSH_PDSH_COMPAT=true`
+2. **Environment variable**: `BSSH_PDSH_COMPAT=1`, or `true`, `yes` or `on`
  ```bash
  BSSH_PDSH_COMPAT=1 bssh -w hosts "uptime"
  ```

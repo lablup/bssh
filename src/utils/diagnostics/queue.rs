@@ -41,6 +41,14 @@ const MAX_RELEASED_BYTES: usize = 16 * 1024 * 1024;
 /// Where a line goes. `None` is standard error.
 pub(super) type Destination = Option<Arc<File>>;
 
+/// Whether a line may appear while the user answers a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// For the user, and maybe urgent.
+    Message,
+    Log,
+}
+
 /// How long the writer of a line waits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wait {
@@ -55,6 +63,7 @@ type Answer = mpsc::SyncSender<io::Result<()>>;
 
 struct Line {
     destination: Destination,
+    kind: Kind,
     bytes: Vec<u8>,
     answer: Option<(Wait, Answer)>,
 }
@@ -113,6 +122,7 @@ impl Queue {
     fn add(
         &self,
         destination: Destination,
+        kind: Kind,
         bytes: &[u8],
         wait: Wait,
     ) -> mpsc::Receiver<io::Result<()>> {
@@ -124,11 +134,12 @@ impl Queue {
                 return is_written;
             }
             state.note_dropped();
-            state.push_released(destination, bytes.to_vec());
+            state.push_released(destination, kind, bytes.to_vec());
         } else {
             state.note_dropped();
             state.lines.push_back(Line {
                 destination,
+                kind,
                 bytes: bytes.to_vec(),
                 answer: Some((wait, answer)),
             });
@@ -165,7 +176,7 @@ impl Queue {
         self.state().is_released = false;
     }
 
-    fn run(&self, mut write: impl FnMut(&Destination, &[u8]) -> io::Result<()>) -> ! {
+    fn run(&self, mut write: impl FnMut(&Destination, Kind, &[u8]) -> io::Result<()>) -> ! {
         loop {
             let line = {
                 let mut state = self
@@ -178,7 +189,7 @@ impl Queue {
                 state.writing = line.bytes.len();
                 line
             };
-            let result = write(&line.destination, &line.bytes);
+            let result = write(&line.destination, line.kind, &line.bytes);
             let mut state = self.state();
             state.is_writing = false;
             if let Some((_, answer)) = state.answer.take() {
@@ -220,11 +231,12 @@ impl State {
         self.lines.is_empty() && !self.is_writing
     }
 
-    fn push_released(&mut self, destination: Destination, bytes: Vec<u8>) {
+    fn push_released(&mut self, destination: Destination, kind: Kind, bytes: Vec<u8>) {
         self.released += 1;
         self.released_bytes += bytes.len();
         self.lines.push_back(Line {
             destination,
+            kind,
             bytes,
             answer: None,
         });
@@ -236,7 +248,7 @@ impl State {
             let note = format!(
                 "bssh: {count} log messages are missing here, because nobody read the log\n"
             );
-            self.push_released(destination, note.into_bytes());
+            self.push_released(destination, Kind::Log, note.into_bytes());
         }
     }
 }
@@ -245,6 +257,7 @@ impl State {
 /// has to wait for that. Returns `None` if there is no thread to write them.
 pub(super) fn add(
     destination: Destination,
+    kind: Kind,
     bytes: &[u8],
     wait: Wait,
 ) -> Option<mpsc::Receiver<io::Result<()>>> {
@@ -252,10 +265,10 @@ pub(super) fn add(
     let is_running = *IS_RUNNING.get_or_init(|| {
         std::thread::Builder::new()
             .name("bssh-log".to_string())
-            .spawn(|| QUEUE.run(|file, bytes| super::write_to(file.as_deref(), bytes)))
+            .spawn(|| QUEUE.run(|file, kind, bytes| super::write_to(file.as_deref(), kind, bytes)))
             .is_ok()
     });
-    is_running.then(|| QUEUE.add(destination, bytes, wait))
+    is_running.then(|| QUEUE.add(destination, kind, bytes, wait))
 }
 
 /// Let everybody who waits [`Wait::UntilReleased`] go on, also those who come
@@ -288,14 +301,17 @@ pub(super) fn finish_at_exit() {
 /// waits for it. The other lines belong to tasks that the exit cuts off. They
 /// must not keep the process alive when nobody reads them.
 extern "C" fn finish() {
-    if ABANDONED.load(Ordering::Relaxed) || QUEUE.is_empty() {
+    if ABANDONED.load(Ordering::Relaxed) {
         return;
     }
-    // Nobody may read the lines, and nothing else reacts to Ctrl+C anymore.
-    #[cfg(unix)]
-    super::restore_ctrl_c();
-    QUEUE.wait_until_empty(EXIT_LIMIT);
-    QUEUE.wait_for_released();
+    if !QUEUE.is_empty() {
+        // Nobody may read the lines, and nothing else reacts to Ctrl+C anymore.
+        #[cfg(unix)]
+        super::restore_ctrl_c();
+        QUEUE.wait_until_empty(EXIT_LIMIT);
+        QUEUE.wait_for_released();
+    }
+    super::print_held_log();
 }
 
 #[cfg(test)]
@@ -310,7 +326,7 @@ mod tests {
         let (reader, may_write) = mpsc::channel();
         let (sink, written) = mpsc::channel();
         std::thread::spawn(move || {
-            queue.run(|_, bytes| {
+            queue.run(|_, _, bytes| {
                 let _ = may_write.recv();
                 let _ = sink.send(String::from_utf8(bytes.to_vec()).unwrap());
                 Ok(())
@@ -322,7 +338,7 @@ mod tests {
     #[test]
     fn a_writer_waits_until_its_line_is_written() {
         let (queue, reader, written) = blocked_queue();
-        let is_written = queue.add(None, b"line", Wait::UntilReleased);
+        let is_written = queue.add(None, Kind::Log, b"line", Wait::UntilReleased);
         assert_eq!(
             is_written.try_recv().unwrap_err(),
             mpsc::TryRecvError::Empty
@@ -339,12 +355,18 @@ mod tests {
         let gone_on = |answer: mpsc::Receiver<_>| {
             answer.recv_timeout(LIMIT).unwrap_err() == mpsc::RecvTimeoutError::Disconnected
         };
-        let waiting = [b"0", b"1"].map(|line| queue.add(None, line, Wait::UntilReleased));
+        let waiting =
+            [b"0", b"1"].map(|line| queue.add(None, Kind::Log, line, Wait::UntilReleased));
         queue.release();
         assert!(waiting.into_iter().all(gone_on));
-        assert!(gone_on(queue.add(None, b"2", Wait::UntilReleased)));
+        assert!(gone_on(queue.add(
+            None,
+            Kind::Log,
+            b"2",
+            Wait::UntilReleased
+        )));
         queue.hold();
-        let held = queue.add(None, b"3", Wait::UntilReleased);
+        let held = queue.add(None, Kind::Log, b"3", Wait::UntilReleased);
         assert_eq!(held.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
         assert!(!queue.is_empty());
         // An exit waits without a limit for "0", "1" and "2", but not for "3".
@@ -368,13 +390,13 @@ mod tests {
         const SIZE: usize = 1024 * 1024;
 
         let (queue, reader, written) = blocked_queue();
-        let is_waiting = queue.add(None, b"first", Wait::UntilReleased);
+        let is_waiting = queue.add(None, Kind::Log, b"first", Wait::UntilReleased);
         queue.release();
         assert!(is_waiting.recv_timeout(LIMIT).is_err());
         let line = "x".repeat(SIZE);
         for _ in 0..100 {
             // Nobody waits, whether there is room or not.
-            let answer = queue.add(None, line.as_bytes(), Wait::UntilReleased);
+            let answer = queue.add(None, Kind::Log, line.as_bytes(), Wait::UntilReleased);
             assert!(answer.recv_timeout(LIMIT).is_err());
         }
         let fitting = (MAX_RELEASED_BYTES - "first".len()) / SIZE;
@@ -384,7 +406,7 @@ mod tests {
             assert!(state.released_bytes <= MAX_RELEASED_BYTES);
         }
         // A message of Ctrl+C is never dropped.
-        let message = queue.add(None, b"message", Wait::UntilWritten);
+        let message = queue.add(None, Kind::Log, b"message", Wait::UntilWritten);
         let next = || {
             reader.send(()).unwrap();
             written.recv_timeout(LIMIT).unwrap()
@@ -403,7 +425,7 @@ mod tests {
 
         // Also if no line follows, before an exit goes on.
         for _ in 0..=fitting + 1 {
-            queue.add(None, line.as_bytes(), Wait::UntilReleased);
+            queue.add(None, Kind::Log, line.as_bytes(), Wait::UntilReleased);
         }
         for _ in 0..=fitting + 1 {
             reader.send(()).unwrap();
@@ -417,7 +439,7 @@ mod tests {
     #[test]
     fn an_exit_waits_only_for_lines_whose_writers_have_gone_on() {
         let (queue, reader, written) = blocked_queue();
-        let cut_off = queue.add(None, b"0", Wait::UntilReleased);
+        let cut_off = queue.add(None, Kind::Log, b"0", Wait::UntilReleased);
         while queue.state().answer.is_none() {
             std::thread::yield_now();
         }
@@ -437,9 +459,9 @@ mod tests {
     #[test]
     fn a_release_does_not_end_the_wait_for_a_message() {
         let (queue, reader, written) = blocked_queue();
-        let before = queue.add(None, b"0", Wait::UntilWritten);
+        let before = queue.add(None, Kind::Log, b"0", Wait::UntilWritten);
         queue.release();
-        let after = queue.add(None, b"1", Wait::UntilWritten);
+        let after = queue.add(None, Kind::Log, b"1", Wait::UntilWritten);
         queue.release();
         for message in [before, after] {
             assert_eq!(message.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
