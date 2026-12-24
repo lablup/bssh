@@ -153,7 +153,7 @@ pub async fn ping_nodes_with_batch_mode(
     ssh_connection_config_resolver: SshConnectionConfigResolver,
     batch: bool,
 ) -> Result<PingOutcome> {
-    println!(
+    crate::outln!(
         "{}",
         OutputFormatter::format_command_header("ping", nodes.len())
     );
@@ -186,18 +186,18 @@ pub async fn ping_nodes_with_batch_mode(
     let results = executor.execute("true").await?;
     let outcome = PingOutcome::from_results(&results);
 
-    println!("\n{} {}\n", "▶".cyan(), "Connection Test Results".bold());
+    crate::outln!("\n{} {}\n", "▶".cyan(), "Connection Test Results".bold());
 
     for result in &results {
         if result.is_success() {
-            println!(
+            crate::outln!(
                 "  {} {} - {}",
                 "●".green(),
                 result.node.to_string().bold(),
                 "Connected".green()
             );
         } else {
-            println!(
+            crate::outln!(
                 "  {} {} - {}",
                 "●".red(),
                 result.node.to_string().bold(),
@@ -209,16 +209,16 @@ pub async fn ping_nodes_with_batch_mode(
                 // Split by newlines and indent each line
                 for (i, line) in error_chain.lines().enumerate() {
                     if i == 0 {
-                        println!("    {} {}", "└".dimmed(), line.dimmed());
+                        crate::outln!("    {} {}", "└".dimmed(), line.dimmed());
                     } else {
-                        println!("      {}", line.dimmed());
+                        crate::outln!("      {}", line.dimmed());
                     }
                 }
             }
         }
     }
 
-    println!(
+    crate::outln!(
         "{}",
         OutputFormatter::format_summary(outcome.total, outcome.succeeded, outcome.failed)
     );

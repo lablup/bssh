@@ -403,7 +403,10 @@ Hostlist expressions (range expansion):
 .IP \[bu] 2
 -H "user@[::1]" \[->] the IPv6 loopback address with an explicit user
 .IP \[bu] 2
--H "^/path/to/hostfile" \[->] read hosts from file
+-H "^/path/to/hostfile" \[->] read hosts from file, see
+.B File Input
+under
+.B HOSTLIST EXPRESSIONS
 .PP
 IPv6 address literals must be enclosed in brackets. They may have a zone, as in [fe80::1%eth0]. A bracket group is interpreted as IPv6 only when its complete contents are a syntactically valid IPv6 address; numeric groups such as [1] and [1-3] remain hostlist ranges. Bare forms such as ::1 are rejected with guidance to use [::1], because a trailing numeric IPv6 segment cannot otherwise be distinguished from a port.
 .RE
@@ -411,6 +414,7 @@ IPv6 address literals must be enclosed in brackets. They may have a zone, as in 
 .TP
 .BR \-\-cluster " " \fICLUSTER\fR
 Cluster name from the bssh configuration file.
+The port and the user of a node each come from the first of these that has a value: the entry of the node, the command line (\-p, \-l, \-o Port and \-o User), the cluster, the defaults section, ssh_config for the name of the entry, and then port 22 and the local user. HostName of ssh_config applies to the name of the entry. Blocks such as \fBHost *\fR count too, so write the port and the user in the configuration file if a node must not take them from there. The nodes of Backend.AI keep their user and port.
 
 .TP
 .BR \-\-config " " \fIFILE\fR
@@ -483,8 +487,6 @@ Password is never logged or printed in any output
 .BR \-\-filter " " \fIPATTERN\fR
 Filter hosts by pattern. Supports both wildcards and hostlist expressions.
 Use with -H or --cluster to execute on a subset of hosts.
-With -H, the pattern is compared with the names you gave. Only if none matches, it
-is compared with the HostName, user and port of ssh_config.
 .RS
 .PP
 Examples:
@@ -494,15 +496,32 @@ Examples:
 --filter "node[1-5]" \[->] matches node1 through node5 (hostlist expression)
 .IP \[bu] 2
 --filter "node[1,3,5]" \[->] matches node1, node3, node5 (specific values)
+.IP \[bu] 2
+--filter "^/path/to/hostfile" \[->] matches the hosts of a file
+.PP
+The rules for patterns are those of \-\-exclude.
 .RE
 
 .TP
 .BR \-\-exclude " " \fIHOSTS\fR
 Exclude hosts from target list (comma-separated).
 Supports wildcards, glob patterns, and hostlist expressions.
-Applied after --filter option. A host is meant by the name that you gave, and by the
-HostName, user and port that ssh_config has for this name.
+Both options are compared with all hosts, and a host that is excluded is never used.
 .RS
+.PP
+A pattern of \fB\-\-filter\fR, \fB\-\-exclude\fR or \fB-x\fR is compared with the name of each host as you wrote it, or as \fBconfig.yaml\fR has it, and with its address after ssh_config. One match is enough. A pattern may also have the user, the port, or both, as in \fBadmin@web1:22\fR.
+.IP \[bu] 2
+\fB\-\-filter\fR looks at the address only if the pattern matches no name as you wrote it, or has a user or a port. \fB\-\-exclude\fR and \fB-x\fR always look at both. ssh_config is not evaluated for a host that is left out by its name, so an error or a \fBMatch exec\fR command for it does not matter.
+.IP \[bu] 2
+A pattern without a wildcard means the whole name, in upper or lower case. \fBnode1\fR does not mean \fBnode10\fR, but \fB'*node1*'\fR does. If hosts remain that have the pattern of \fB\-\-exclude\fR or \fB-x\fR as a part of their names, a warning lists them.
+.IP \[bu] 2
+A host that is excluded by one name is left out under its other names too: if another host of the list has the same address and port, and the same jump host and proxy, a warning lists it. A pattern with a user, as in \fBuser@web1\fR, means only the logins of this user. bssh compares addresses in all their forms, such as \fB127.1\fR and \fB127.0.0.1\fR, but does not ask DNS. A name and its address are the same host only if ssh_config or \fBconfig.yaml\fR says so. A \fBMatch exec\fR command does not run for an excluded host, so if its settings depend on one, or have an error, a warning says that other names of it may be used.
+.IP \[bu] 2
+An exclusion with a wildcard is also compared with \fBuser@name:port\fR as a whole, so \fB'*2'\fR leaves out all hosts with port 22. A warning lists them. \fB'*@*2:*'\fR compares each part separately. A filter compares the user and the port only if the pattern has \fB@\fR or \fB:\fR, and tells upper and lower case of the user apart.
+.IP \[bu] 2
+A pattern that matches no host is an error with status 1 before any connection. An entry of a file may match none, but one entry of the file has to match.
+.IP \[bu] 2
+Brackets with numbers are ranges: \fBweb[1,2]\fR means \fBweb1\fR and \fBweb2\fR, and \fBweb[12]\fR means \fBweb12\fR. If \fB\-\-filter\fR or \fB\-\-exclude\fR has the latter and there is a \fBweb1\fR or \fBweb2\fR, bssh asks for a clear form with an error. Other brackets, as in \fBweb[a-c]\fR, are sets of characters.
 .PP
 Glob patterns:
 .IP \[bu] 2
@@ -510,7 +529,7 @@ Glob patterns:
 .IP \[bu] 2
 --exclude "*-backup" \[->] exclude backup nodes
 .IP \[bu] 2
---exclude "web[12]" \[->] exclude web1 and web2 (glob character class)
+--exclude "web[a-c]" \[->] exclude weba, webb and webc (glob character class)
 .PP
 Hostlist expressions:
 .IP \[bu] 2
@@ -525,6 +544,8 @@ Simple patterns:
 --exclude "node2" \[->] exclude single host
 .IP \[bu] 2
 --exclude "web1,web2" \[->] exclude multiple hosts
+.IP \[bu] 2
+--exclude "^/path/to/hostfile" \[->] exclude the hosts of a file
 .RE
 
 .TP
@@ -705,7 +726,11 @@ Usage: bssh upload \fISOURCE\fR \fIDESTINATION\fR
 .br
 Uploads the local file(s) matching SOURCE pattern to DESTINATION path on all specified remote hosts.
 SOURCE can be a single file path or a glob pattern (e.g., *.txt, logs/*.log).
-When uploading multiple files, DESTINATION should be a directory (end with /).
+DESTINATION is a directory if it ends with /, if several files are uploaded, or if \fB-r\fR copies a directory.
+Missing directories are created. If one cannot be created, nothing is uploaded to this host.
+Two files with the same target are an error before the first upload.
+In a directory, symbolic links and special files are left out, and a warning has their number. Empty directories are copied.
+A new file or directory has the mode of its source, less what the umask of the server takes away, and without the setuid, setgid and sticky bits. One that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR. Directories without write permission get their modes after the last file, with one more login.
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE
 
@@ -717,7 +742,18 @@ Usage: bssh download \fISOURCE\fR \fIDESTINATION\fR
 .br
 Downloads the remote file(s) matching SOURCE pattern from all specified hosts to the local DESTINATION directory.
 SOURCE can be a single file path or a glob pattern (e.g., /var/log/*.log, /etc/*.conf).
-Each downloaded file is saved with a name prefixed by the hostname.
+Each downloaded file is saved as \fIaddress\fR_\fIfile\fR. If several hosts of the run have the same address, the name is \fIaddress\fR_\fIport\fR_\fIfile\fR, and if they also have the same port, it is \fIuser\fR@\fIaddress\fR_\fIport\fR_\fIfile\fR. If names are still equal, or differ only in case, a number follows the part before the file.
+A file from an earlier run is replaced.
+.PP
+With \fB-r\fR, a directory is saved in \fIuser\fR@\fIaddress\fR:\fIport\fR, and a file as without \fB-r\fR. Without \fB-r\fR, a directory is an error. Two remote names that are one name on the local file system end the download from this host with an error.
+.PP
+In a directory, symbolic links, pipes, sockets and devices are left out, and a warning has their number. A link that you name yourself is followed. A remote pipe or device is an error.
+.PP
+A new file or directory has the mode of its source, less what the umask takes away, and without the setuid, setgid and sticky bits. You can always write to a new file. A file or directory that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR.
+.PP
+A local link in the place of a file or directory is an error, and nothing is written to what it leads to. DESTINATION, and the directories above it, can be links.
+.PP
+The first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
 .PP
 A pattern may hold *, ? and [...], and is resolved on the first host; a backslash takes the next character literally, and a leading ~/ is the home directory.
 Quote it to keep the local shell from expanding it.
@@ -2040,8 +2076,8 @@ Use --pdsh-compat flag:
 l l l.
 pdsh option	bssh equivalent	Description
 _
--w hosts	-H hosts	Target hosts
--x hosts	--exclude hosts	Exclude hosts
+-w hosts	-H hosts	Target hosts (ranges, ^file)
+-x hosts	--exclude hosts	Exclude hosts (ranges, wildcards, ^file)
 -f N	--parallel N	Fanout (default: 32)
 -l user	-l user	Remote username
 -t N	--connect-timeout N	Connection timeout
@@ -2071,7 +2107,7 @@ Exclude specific hosts:
 Query mode (show hosts without executing):
 .B pdsh -w host1,host2,host3 -x host2 -q
 .RS
-Shows only host1 and host3
+Shows only host1 and host3, the hosts that a run with the same options uses
 .RE
 
 .TP
@@ -2143,8 +2179,17 @@ selects one IPv6 host. Brackets are required and are distinct from range bracket
 .SS File Input
 .TP
 .B ^/path/to/hostfile
-Reads hosts from file, one per line. Lines starting with # are comments.
-Maximum file size: 1MB, maximum lines: 100,000.
+Reads hosts from a file.
+.PP
+An item \fB^PATH\fR in \fB-H\fR, \fB\-\-filter\fR, \fB\-\-exclude\fR, and \fB-w\fR and \fB-x\fR of the pdsh mode, stands for the entries of a file, at its place in the list. Quote it, because some shells change \fB^\fR.
+.IP \[bu] 2
+\fBPath:\fR relative to the current directory. A leading \fB~/\fR is your home directory. The path cannot contain a comma. \fB^/dev/stdin\fR reads standard input.
+.IP \[bu] 2
+\fBLines:\fR each line has one entry or several with commas, in every form that the option takes. Empty lines, space at both ends, and everything after \fB#\fR are ignored.
+.IP \[bu] 2
+\fBErrors:\fR a file that cannot be read and a line that cannot be parsed end bssh with status 1 before any connection. The message names the file and the line. \fB#include FILE\fR of pdsh is such an error, and so is \fB^\fR inside a file. A file without entries is an error for \fB-H\fR and \fB-w\fR only.
+.IP \[bu] 2
+\fBLimits:\fR 1 MiB and 100,000 lines for a file, and 100,000 hosts for a list.
 
 .SS Using with Options
 Hostlist expressions can be used with:
@@ -2167,7 +2212,7 @@ Exclude matching hosts:
 bssh -H "compute[001-100]" "hostname"
 
 # Target specific racks
-bssh -H "rack[A-C]-node[1-8]" "uptime"
+bssh -H "rack[1-3]-node[1-8]" "uptime"
 
 # Use hosts from file
 bssh -H "^/etc/cluster/hosts" "date"
@@ -2338,7 +2383,7 @@ Use SSH agent for authentication:
 
 .TP
 Use password authentication:
-.B bssh -P -H "user@host.com" "uptime"
+.B bssh --password -H "user@host.com" "uptime"
 .RS
 Prompts for password interactively
 .RE
@@ -2688,7 +2733,9 @@ Standard output was closed, as by a pipe to
 .BR head .
 This is noticed when the next output is written. The hosts are then disconnected. With
 .BR --output-dir ,
-also for a single host, all files are written first.
+also for a single host, all files are written first, and
+.BR upload " and " download
+finish their transfers.
 
 .TP
 .B 255

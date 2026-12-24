@@ -64,9 +64,6 @@ pub struct ExecuteCommandParams<'a> {
 
 const SSH_CLIENT_FAILURE_EXIT_CODE: i32 = 255;
 
-/// What a shell reports for a local command that SIGPIPE ended.
-const STDOUT_CLOSED_EXIT_CODE: i32 = 128 + libc::SIGPIPE;
-
 pub(crate) fn is_ssh_client_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -139,7 +136,7 @@ fn stdout_closed_exit_code(output_mode: &OutputMode) -> i32 {
     if output_mode.is_raw_stream() {
         SSH_CLIENT_FAILURE_EXIT_CODE
     } else {
-        STDOUT_CLOSED_EXIT_CODE
+        crate::utils::stdout::CLOSED_EXIT_CODE
     }
 }
 

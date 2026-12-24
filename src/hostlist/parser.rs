@@ -17,8 +17,6 @@
 //! This module parses hostlist expressions into structured representations
 //! that can be expanded into lists of hostnames.
 
-use std::path::Path;
-
 use super::error::HostlistError;
 use crate::utils::sanitize::is_ipv6_address;
 
@@ -79,7 +77,9 @@ impl HostPattern {
 impl RangeExpression {
     /// Count the total number of values this range expression represents
     pub fn item_count(&self) -> usize {
-        self.items.iter().map(|item| item.count()).sum()
+        self.items
+            .iter()
+            .fold(0, |sum, item| sum.saturating_add(item.count()))
     }
 
     /// Generate all values from this range expression
@@ -115,7 +115,9 @@ impl RangeItem {
             RangeItem::Single(_) => 1,
             RangeItem::Range { start, end } => {
                 if end >= start {
-                    (end - start + 1) as usize
+                    usize::try_from(end.abs_diff(*start))
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(1)
                 } else {
                     0
                 }
@@ -386,80 +388,6 @@ fn parse_number(s: &str, pattern: &str) -> Result<(i64, usize), HostlistError> {
     })?;
 
     Ok((value, padding))
-}
-
-/// Maximum file size for hostfile (1 MB)
-const MAX_HOSTFILE_SIZE: u64 = 1024 * 1024;
-
-/// Maximum number of lines in a hostfile
-const MAX_HOSTFILE_LINES: usize = 100_000;
-
-/// Parse hosts from a file (one per line)
-///
-/// # Arguments
-///
-/// * `path` - Path to the hostfile
-///
-/// # Returns
-///
-/// A vector of hostnames read from the file.
-///
-/// # Security
-///
-/// This function implements resource limits to prevent DoS attacks:
-/// - Maximum file size: 1 MB
-/// - Maximum number of lines: 100,000
-pub fn parse_hostfile(path: &Path) -> Result<Vec<String>, HostlistError> {
-    // Check file size before reading to prevent resource exhaustion
-    let metadata = std::fs::metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            HostlistError::FileNotFound {
-                path: path.display().to_string(),
-            }
-        } else {
-            HostlistError::FileReadError {
-                path: path.display().to_string(),
-                reason: e.to_string(),
-            }
-        }
-    })?;
-
-    let file_size = metadata.len();
-    if file_size > MAX_HOSTFILE_SIZE {
-        return Err(HostlistError::FileReadError {
-            path: path.display().to_string(),
-            reason: format!(
-                "file size {} bytes exceeds maximum allowed size of {} bytes",
-                file_size, MAX_HOSTFILE_SIZE
-            ),
-        });
-    }
-
-    let content = std::fs::read_to_string(path).map_err(|e| HostlistError::FileReadError {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-
-    let hosts: Vec<String> = content
-        .lines()
-        .take(MAX_HOSTFILE_LINES)
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(String::from)
-        .collect();
-
-    // Check if we hit the line limit
-    if content.lines().count() > MAX_HOSTFILE_LINES {
-        return Err(HostlistError::FileReadError {
-            path: path.display().to_string(),
-            reason: format!(
-                "file contains more than {} lines (limit exceeded)",
-                MAX_HOSTFILE_LINES
-            ),
-        });
-    }
-
-    Ok(hosts)
 }
 
 #[cfg(test)]

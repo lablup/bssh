@@ -741,7 +741,12 @@ clusters:
     let args = ["--cluster", "jump", "-J", "b", "true"];
     let outcome = setup.run_with(&set, &args).await;
     assert!(!outcome.stderr.contains("NOPE"), "{outcome}");
-    assert_eq!(setup.connections(), 1, "{outcome}");
+    // One to the jump host, and one from there.
+    assert_eq!(
+        (outcome.code, setup.connections()),
+        (Some(0), 2),
+        "{outcome}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

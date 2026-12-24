@@ -117,7 +117,8 @@ fn test_download_command_with_options() {
 
     assert_eq!(
         cli.hosts,
-        Some(vec!["node1".to_string(), "node2".to_string()])
+        // `HostLists` splits it.
+        Some(vec!["node1,node2".to_string()])
     );
     assert_eq!(cli.identity, vec![PathBuf::from("~/.ssh/id_ed25519")]);
     assert_eq!(cli.parallel, 20);

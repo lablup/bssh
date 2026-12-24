@@ -427,9 +427,13 @@ async fn hosts_that_are_left_out_are_not_evaluated() {
     for (args, is_evaluated) in [
         (&["--exclude", "bad"][..], false),
         (&["--exclude", "b*"], false),
-        (&["--exclude", "bad[1-2],bad"], false),
+        (&["--exclude", "ba*,b[a]d"], false),
+        (&["--exclude", "bad", "--filter", "good"], false),
         (&["--filter", "good"], false),
         (&["--filter", "g*"], false),
+        // The pattern means a host that is not used anyway.
+        (&["--filter", "good", "--exclude", "192.0.2.1"], false),
+        (&["--exclude", "bad,192.0.2.1"], false),
         // Only the settings say what this means.
         (&["--exclude", "192.0.2.1"], true),
         (&["--filter", "127.0.0.1"], true),
@@ -441,15 +445,26 @@ async fn hosts_that_are_left_out_are_not_evaluated() {
             "Match originalhost bad exec \"echo %n >> LOG; false\"\nHost good\n HostName 127.0.0.1\n Port {}\n User from-good\nHost bad\n HostName 192.0.2.1\n",
             good.port
         ));
-        let args = [&["-H", "good,bad"], args, &["true"]].concat();
+        fs::write(
+            setup.work.root.join("bssh.yaml"),
+            "clusters:\n  c:\n    nodes: [good, bad]\n",
+        )
+        .unwrap();
+        let cluster = ["--config", "bssh.yaml", "--cluster", "c"];
+        let expected: &[&str] = if is_evaluated { &["bad"] } else { &[] };
+        let args = [&cluster[..], args, &["true"]].concat();
         let (success, output) = setup.run(&args).await;
         assert!(success, "{args:?}: {output}");
-        assert_eq!(users(&good), ["from-good"], "{args:?}: {output}");
-        let expected: &[&str] = if is_evaluated { &["bad"] } else { &[] };
+        assert_eq!(setup.logged(), expected, "{args:?}: {output}");
+        let _ = fs::remove_file(&setup.log);
+        let args = [&["-H", "good,bad"], &args[4..]].concat();
+        let (success, output) = setup.run(&args).await;
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(users(&good), ["from-good"; 2], "{args:?}: {output}");
         assert_eq!(setup.logged(), expected, "{args:?}: {output}");
         if !is_evaluated {
             setup.config(&format!(
-                "Match originalhost bad exec \"kill -9 $$\"\nHost good\n HostName 127.0.0.1\n Port {}\n",
+                "Match originalhost bad exec \"kill -9 $$\"\nHost good\n HostName 127.0.0.1\n Port {}\nHost bad\n HostName 192.0.2.1\n",
                 good.port
             ));
             let (success, output) = setup.run(&args).await;
@@ -792,6 +807,60 @@ async fn tokens_in_users_keys_and_socket_paths_have_the_values_of_each_host() {
         .filter(|name| name.starts_with("c-") || name.starts_with("l-"))
         .collect();
     assert_eq!(sockets, ["c-one-jump", "l-u"], "{output}");
+}
+
+/// `config.yaml` and the command line win over ssh_config for a node of a cluster,
+/// so tokens must not have the values of ssh_config.
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_of_a_cluster_node_have_the_values_of_its_login() {
+    let target = server().await;
+    let port = target.port;
+    let setup = Setup::new();
+    let key = new_key();
+    setup.work.write_key(&format!("id-yaml-{port}"), &key);
+    let root = setup.work.root.display();
+    setup.config(&format!(
+        "Host node\n HostName 127.0.0.1\n Port 1\n User configured\nMatch exec \"echo '%n %h %p %r' >> LOG\"\n IdentityFile {root}/id-%r-%p\nHost *\n IdentitiesOnly yes\n"
+    ));
+    let (option, wrong) = (port.to_string(), "    user: wrong\n    port: 2\n");
+    let flags = ["-l", "yaml", "-p", &option];
+    for (content, options) in [
+        (
+            format!(
+                "defaults:\n  user: yaml\n  port: {port}\nclusters:\n  c:\n    nodes: [node]\n"
+            ),
+            &[][..],
+        ),
+        (
+            format!("clusters:\n  c:\n    nodes: [node]\n    user: yaml\n    port: {port}\n"),
+            &[],
+        ),
+        (
+            format!("clusters:\n  c:\n    nodes: ['yaml@node:{port}']\n{wrong}"),
+            &["-l", "x", "-p", "3"],
+        ),
+        (
+            format!(
+                "clusters:\n  c:\n    nodes: [{{host: node, user: yaml, port: {port}}}]\n{wrong}"
+            ),
+            &[],
+        ),
+        (
+            format!("clusters:\n  c:\n    nodes: [node]\n{wrong}"),
+            &flags,
+        ),
+    ] {
+        fs::write(setup.work.root.join("bssh.yaml"), &content).unwrap();
+        let start = ["--config", "bssh.yaml", "--cluster", "c"];
+        let (success, output) = setup.run(&[&start[..], options, &["true"]].concat()).await;
+        assert!(success, "{content}{options:?}: {output}");
+        let expected = format!("node 127.0.0.1 {port} yaml");
+        assert_eq!(setup.logged(), [expected], "{content}{options:?}: {output}");
+        fs::remove_file(&setup.log).unwrap();
+        assert_eq!(std::mem::take(&mut *target.users.lock().unwrap()), ["yaml"]);
+        let keys = std::mem::take(&mut *target.keys.lock().unwrap());
+        assert_eq!(keys, [key.public_key().clone()], "{content}{options:?}");
+    }
 }
 
 /// As in OpenSSH, and before any connection.

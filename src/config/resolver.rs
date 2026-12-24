@@ -24,12 +24,27 @@ use crate::ssh::tokio_client::is_direct_proxy_jump;
 
 use super::loader::CURRENT_DIRECTORY_FILE;
 use super::types::{Cluster, Config, JumpHostConfig, NodeConfig, SkippedFile};
-use super::utils::{expand_env_vars, expand_set_env_vars, get_current_username};
+use super::utils::{expand_env_vars, expand_set_env_vars};
 
-/// A node with the `user` of the configuration, or else the local user.
-fn new_node(host: String, port: u16, user: Option<String>) -> Node {
-    let is_default = user.is_none();
-    Node::new(host, port, user.unwrap_or_else(get_current_username)).with_default_user(is_default)
+/// Whether the command line names a user or a port. These win over the defaults
+/// of `config.yaml`, but not over the entry of a node.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommandLineLogin {
+    pub has_user: bool,
+    pub has_port: bool,
+}
+
+impl CommandLineLogin {
+    /// Look into `options`, which are those of `Cli::ssh_config_overrides`.
+    pub fn new(options: &[String]) -> Result<Self> {
+        let mut ssh_config = SshConfig::new();
+        ssh_config.apply_cli_options(options)?;
+        let options = ssh_config.find_host_config("");
+        Ok(Self {
+            has_user: options.user.is_some(),
+            has_port: options.port.is_some(),
+        })
+    }
 }
 
 /// Expand the variables of a jump host and check that it can be used. The error
@@ -118,8 +133,15 @@ impl Config {
         self.clusters.get(name)
     }
 
-    /// Resolve nodes for a cluster.
-    pub fn resolve_nodes(&self, cluster_name: &str) -> Result<Vec<Node>> {
+    /// The nodes of a cluster, as the configuration names them.
+    ///
+    /// [`Node::resolve`] completes them with ssh_config, which contains the options
+    /// of the command line. The user and the port come from the first of these that
+    /// has one: the entry of the node, the command line, the defaults of the
+    /// cluster, the global defaults, ssh_config. Otherwise they are the local user
+    /// and 22. If the command line has one, as `login` says, the defaults are left
+    /// out here.
+    pub fn resolve_nodes(&self, cluster_name: &str, login: CommandLineLogin) -> Result<Vec<Node>> {
         let cluster = self.get_cluster(cluster_name).ok_or_else(|| {
             let mut names: Vec<_> = self.clusters.keys().map(String::as_str).collect();
             names.sort_unstable();
@@ -135,8 +157,13 @@ impl Config {
             .defaults
             .user
             .as_ref()
-            .or(self.defaults.user.as_ref());
-        let default_port = cluster.defaults.port.or(self.defaults.port).unwrap_or(22);
+            .or(self.defaults.user.as_ref())
+            .filter(|_| !login.has_user);
+        let default_port = cluster
+            .defaults
+            .port
+            .or(self.defaults.port)
+            .filter(|_| !login.has_port);
 
         let mut nodes = Vec::new();
 
@@ -163,11 +190,8 @@ impl Config {
                         None => default_user.map(expand).transpose()?,
                     };
 
-                    new_node(
-                        spec.host.to_string(),
-                        spec.port.unwrap_or(default_port),
-                        user,
-                    )
+                    let port = spec.port.or(default_port);
+                    Node::given(spec.host, user.as_deref(), port)
                 }
                 NodeConfig::Detailed {
                     host, port, user, ..
@@ -181,7 +205,7 @@ impl Config {
                         expanded_host
                     };
 
-                    new_node(normalized_host, port.unwrap_or(default_port), user)
+                    Node::given(&normalized_host, user.as_deref(), port.or(default_port))
                 }
             };
 

@@ -108,7 +108,7 @@ fn render_pane(f: &mut Frame, area: Rect, stream: &crate::executor::NodeStream, 
     };
 
     // Create title with node info
-    let title = format!(" [{}] {} {} ", node_idx + 1, status_icon, node.host);
+    let title = format!(" [{}] {} {} ", node_idx + 1, status_icon, node.label());
 
     // Get output lines
     let stdout = String::from_utf8_lossy(stream.stdout());

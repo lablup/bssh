@@ -33,6 +33,12 @@ impl<K: Eq + Hash, V: Clone> OnceMap<K, V> {
         cell.get_or_init(compute).clone()
     }
 
+    /// The value of `key` if it is known already.
+    pub(super) fn known(&self, key: &K) -> Option<V> {
+        let cells = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        cells.get(key)?.get().cloned()
+    }
+
     /// The values that are known so far.
     pub(super) fn computed(&self) -> Vec<(K, V)>
     where
@@ -99,7 +105,9 @@ mod tests {
             }
         });
         assert_eq!(count.into_inner(), 1);
+        assert_eq!(map.known(&"other"), None);
         assert_eq!(map.get_or_compute("other", || 7), 7);
+        assert_eq!(map.known(&"other"), Some(7));
         let mut computed = map.computed();
         computed.sort_unstable();
         assert_eq!(computed, [("key", 0), ("other", 7)]);
