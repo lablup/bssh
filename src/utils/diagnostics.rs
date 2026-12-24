@@ -102,6 +102,18 @@ pub fn set_log_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write no more diagnostics, except to the file of [`set_log_file`].
+///
+/// For a process in the background, whose standard error may still belong to a
+/// remote command or to a reader that waits for its end.
+#[cfg(unix)]
+pub fn discard_unless_in_file() -> Result<()> {
+    if has_log_file() {
+        return Ok(());
+    }
+    set_log_file(Path::new("/dev/null"))
+}
+
 /// Return whether diagnostics currently target an explicitly selected file.
 pub fn has_log_file() -> bool {
     LOG_FILE
