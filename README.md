@@ -286,6 +286,7 @@ OpenSSH gives no `-o` option to a jump host. bssh gives it only these, which dif
 |---------|----------------|
 | `BatchMode` | only `yes` |
 | `StrictHostKeyChecking` | only `yes`, and `ask` unless ssh_config has `yes` for the jump host. The flag `--strict-host-key-checking` applies to all hosts with every value |
+| `RequiredRSASize` | only if it is larger than the value that ssh_config gives the jump host, or than 1024 without one |
 | `RevokedHostKeys` | in addition to the files that ssh_config gives the jump host. `none` is for the destination only |
 | `-i`, `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | yes |
 | `Ciphers` (`-c`), `MACs` (`-m`), `KexAlgorithms`, `Compression` (`-C`), `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress` (`-b`), `RekeyLimit`, `LogLevel` | yes |
@@ -770,7 +771,7 @@ bssh supports multiple authentication methods:
 - **Post-quantum keys**: `bssh-keygen -t mldsa44-ed25519` writes an ML-DSA-44/Ed25519 composite key (`ssh-mldsa44-ed25519`, draft-ietf-sshm-composite-sigs) to `~/.ssh/id_mldsa44_ed25519`; it interoperates with OpenSSH 10.6 and later, which also offer it as a host key. `-t mldsa87-p384` (ML-DSA-87/ECDSA P-384) is available for peers that implement it, such as bssh-server; OpenSSH does not yet. Key exchange is post-quantum hybrid by default (`mlkem768x25519-sha256`, then `sntrup761x25519-sha512`), as in OpenSSH 10.
 - **Security-key enrollment**: `bssh-keygen -t ed25519-sk` or `-t ecdsa-sk` creates OpenSSH keys using the built-in USB HID provider. Add `-O resident -O application=ssh:work -O user=alice` for a resident credential, `-O verify-required` for PIN verification on use, or `-O no-touch-required` where supported. Download resident keys with `bssh-keygen -K` into the current directory; this prompts for the authenticator PIN. Select an external OpenSSH sk-api library with `-w /path/to/provider.so`, or an environment-configured provider with `-w '$SSH_SK_PROVIDER'`. The key file contains an opaque credential handle; the authenticator is still required for signing. Enrollment supports `-O device=PATH` and `-O challenge=FILE` (1 byte–1 MiB). Resident filenames use portable escaping and numeric suffixes to keep duplicate application/user credentials distinct. Attestation-file output is not supported. Built-in resident enrollment requires a PIN and CTAP2 credential management (`credMgmt` or `credentialMgmtPreview`) to check for an existing application/user credential. Resident and `verify-required` enrollment also require `credProtect`; unsupported authenticators fail explicitly.
 - **Custom key**: Use `-i` flag to specify a key file
-- **Encrypted keys**: Automatically detects and prompts for passphrase
+- **Encrypted keys**: Automatically detects and prompts for passphrase. PKCS#8 files (`BEGIN ENCRYPTED PRIVATE KEY`) can be encrypted with AES-CBC or 3DES, with a key from PBKDF2 (up to 10,000,000 iterations) or scrypt (up to 32 MiB). In the older PEM formats (`BEGIN RSA PRIVATE KEY`) only RSA keys with AES-128-CBC can be read. A key with another encryption is named and not used. `ssh-keygen -p -f FILE` converts it to the OpenSSH format
 
 ### SSH Agent
 - **Auto-detection**: Automatically uses SSH agent if `SSH_AUTH_SOCK` is set
@@ -1281,6 +1282,29 @@ If known_hosts has another key for the host, bssh prints a warning and goes on, 
 
 Better remove the old line from known_hosts, if the change is right.
 
+#### Small RSA keys
+
+`RequiredRSASize` is the smallest RSA key in bits that bssh accepts from a host and offers for a login, as in OpenSSH. The default is 1024. A lower value has no effect. Many Linux distributions set 2048 for all hosts, in `/etc/ssh/ssh_config.d` or their crypto policy. Other key types have no limit.
+
+- **Host keys:** A smaller key is refused in every mode, also with `StrictHostKeyChecking no` and if known_hosts has it. The same applies to the key in a host certificate. The best remedy is a new host key on the server. If the server has another key already, but known_hosts has only the small one, bssh still asks for an RSA key, as OpenSSH does. Remove the old line then, and check the new key as for a new host. `UpdateHostKeys` does not add a small key, and removes one that is stored, like any key that the host does not have anymore.
+- **User keys:** A smaller key is not offered, whether it comes from a file, a certificate or the agent. For a file, bssh prints one message for the whole run, and goes on with the other keys and methods. Keys of the agent are named only if the login fails, or with `-vv`.
+- **Certificate authorities:** Their keys need 1024 bits, whatever the setting is.
+- **Other sizes:** bssh can only check host keys from 1024 to 8192 bits. A host key outside this range ends the connection with `Wrong server signature`, and the message names the range. OpenSSH takes up to 16384 bits.
+
+```
+Bad server host key of '[10.0.0.5]:2222': Invalid key length (RSA, 1024 bits, RequiredRSASize is 2048)
+load pubkey "/home/user/.ssh/id_rsa": Invalid key length (RSA, 1024 bits, RequiredRSASize is 2048)
+```
+
+To reach an old host that cannot get a new key, lower the limit for this host only, in `~/.ssh/config`, which is read before the files of the system:
+
+```ssh-config
+Host old-switch
+    RequiredRSASize 1024
+```
+
+Each host and jump host has its own value. `-o RequiredRSASize=...` means the destination, and a jump host uses it only if it is stricter.
+
 #### How known_hosts files are read
 
 bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump hosts, `CheckHostIP`, `UpdateHostKeys` and the output of `KnownHostsCommand`:
@@ -1356,7 +1380,7 @@ These options provide essential authentication management, security enforcement,
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
 | **IdentityAgent** | Custom SSH agent socket path or "none" (parsed and shown by `-G`, not applied yet) | `IdentityAgent ~/.1password/agent.sock` |
 | **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 256) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
-| **RequiredRSASize** | Minimum RSA key size in bits (1024-16384, warns <2048; parsed and shown by `-G`, not enforced yet) | `RequiredRSASize 2048` |
+| **RequiredRSASize** | Smallest RSA key in bits for host keys and user keys (default: 1024, which is also the least that applies). See [Small RSA keys](#small-rsa-keys) | `RequiredRSASize 2048` |
 | **FingerprintHash** | Fingerprint hash algorithm (md5/sha256; parsed and shown by `-G`, not applied yet) | `FingerprintHash sha256` |
 
 **Key Benefits:**

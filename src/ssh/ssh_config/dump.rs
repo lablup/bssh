@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use super::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit, SshHostConfig};
 use crate::forwarding::spec::expand_socket_paths;
 use crate::ssh::tokens::canonical_host;
+use crate::ssh::tokio_client::MIN_RSA_BITS;
 
 mod tokens;
 use tokens::TokenContext;
@@ -189,7 +190,10 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         "serveraliveinterval",
         config.server_alive_interval.unwrap_or(0),
     )?;
-    output.line("requiredrsasize", config.required_rsa_size.unwrap_or(1024))?;
+    output.line(
+        "requiredrsasize",
+        config.required_rsa_size.unwrap_or(MIN_RSA_BITS),
+    )?;
     output.line(
         "canonicalizemaxdots",
         raw_option(config, "canonicalizemaxdots")
@@ -434,7 +438,6 @@ const EMITTED_UNIMPLEMENTED: &[&str] = &[
     "nohostauthenticationforlocalhost",
     "permitremoteopen",
     "protocol",
-    "requiredrsasize",
     "stdinnull",
     "syslogfacility",
     "visualhostkey",

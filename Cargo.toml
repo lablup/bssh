@@ -88,6 +88,9 @@ p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 ipnetwork = "0.21"
+# Decrypts PKCS#8 keys in src/ssh/private_key.rs; already in the russh graph.
+# `ssh-keygen -m PKCS8` derives keys with HMAC-SHA1. 3DES is for old keys.
+pkcs8 = { version = "0.11", features = ["3des", "encryption", "sha1-insecure"] }
 bcrypt = "0.19"
 argon2 = "0.6"
 rand = "0.10"

@@ -257,7 +257,12 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
         Runtime(HostVerification),
         One,
     ),
-    ("requiredrsasize", "requiredrsasize", Unimplemented, One),
+    (
+        "requiredrsasize",
+        "requiredrsasize",
+        Runtime(HostVerification),
+        One,
+    ),
     ("fingerprinthash", "fingerprinthash", Unimplemented, One),
     ("forwardagent", "forwardagent", Runtime(Session), One),
     ("forwardx11", "forwardx11", Unimplemented, One),
@@ -464,7 +469,12 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
         One,
     ),
     // Older name of RHEL 9 and 10.
-    ("rsaminsize", "requiredrsasize", Unimplemented, One),
+    (
+        "rsaminsize",
+        "requiredrsasize",
+        Runtime(HostVerification),
+        One,
+    ),
     // Older names of `ServerAliveInterval` in Debian and Ubuntu.
     (
         "protocolkeepalives",
@@ -502,8 +512,8 @@ mod tests {
     use std::collections::HashSet;
 
     const ACCEPTED_SPELLING_COUNT: usize = 121;
-    const RUNTIME_SPELLING_COUNT: usize = 70;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 51;
+    const RUNTIME_SPELLING_COUNT: usize = 72;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 49;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -575,6 +585,7 @@ mod tests {
             ("hostkeyalias", HostVerification),
             ("verifyhostkeydns", HostVerification),
             ("updatehostkeys", HostVerification),
+            ("requiredrsasize", HostVerification),
             ("forwardagent", Session),
             ("localforward", Forwarding),
             ("remoteforward", Forwarding),
@@ -649,7 +660,6 @@ mod tests {
             "enablesshkeysign",
             "nohostauthenticationforlocalhost",
             "visualhostkey",
-            "requiredrsasize",
             "fingerprinthash",
             "forwardx11",
             "gatewayports",
