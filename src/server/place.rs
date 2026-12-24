@@ -40,7 +40,7 @@ use nix::sys::stat::{
     utimensat,
 };
 use nix::sys::time::TimeSpec;
-use nix::unistd::{Gid, Uid, UnlinkatFlags, fchownat, symlinkat, unlinkat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, fchownat, linkat, symlinkat, unlinkat};
 
 use super::filter::gate::{Names, Refused, Review};
 use super::filter::path::normalize_path;
@@ -183,7 +183,13 @@ impl Area {
 
     /// Move something. What is in a directory moves with it, so each entry is
     /// checked before.
-    pub(super) fn rename(&self, old: &Path, new: &Path) -> Result<(), Problem> {
+    ///
+    /// # Errors
+    ///
+    /// Something has the new name, unless `replaces`. Then it is gone afterwards,
+    /// so the filter has to allow that too.
+    pub(super) fn rename(&self, old: &Path, new: &Path, replaces: bool) -> Result<(), Problem> {
+        let mut replaces = replaces;
         let operation = Operation::Rename;
         let old = self.find(operation, old, Last::Keep)?;
         let new = self.find(operation, new, Last::Keep)?;
@@ -196,6 +202,16 @@ impl Area {
             let mut review = self.gate.review();
             let size = self.size(operation, &old)?;
             check(&mut review, &old.names, &new.names, size)?;
+            if replaces {
+                match new.stat(Last::Keep) {
+                    Ok(stat) => {
+                        review.check(Operation::Delete, &new.names, None, regular_size(&stat))?;
+                    }
+                    // What appears there from now on was not checked.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => replaces = false,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let entries = old.each_below(|path, stat| {
                 let (old, new) = (old.names.join(path), new.names.join(path));
                 // No request can use such a path, and rules for it take long.
@@ -216,7 +232,10 @@ impl Area {
             }
             review.finish();
         }
-        old.rename_to(&new)?;
+        match replaces {
+            true => old.rename_to(&new)?,
+            false => old.rename_to_new(&new)?,
+        }
         Ok(())
     }
 }
@@ -640,6 +659,41 @@ impl Place {
         Ok(renameat(old_directory, old, new_directory, new)?)
     }
 
+    /// Like [`Self::rename_to`], but fail if something has the new name. As in
+    /// OpenSSH, a second name for a file cannot replace anything. Other things can
+    /// only be looked at before.
+    fn rename_to_new(&self, new: &Self) -> io::Result<()> {
+        // Two of them are the same on Linux.
+        const NO_LINK: [Errno; 5] = [
+            Errno::EPERM,
+            Errno::EMLINK,
+            Errno::ENOSYS,
+            Errno::ENOTSUP,
+            Errno::EOPNOTSUPP,
+        ];
+        if is_type(&self.stat(Last::Keep)?, SFlag::S_IFREG) {
+            let ((old_directory, old), (new_directory, name)) = (self.at()?, new.at()?);
+            match linkat(old_directory, old, new_directory, name, AtFlags::empty()) {
+                Ok(()) => {
+                    let removed = self.remove(UnlinkatFlags::NoRemoveDir);
+                    if removed.is_err() {
+                        let _ = new.remove(UnlinkatFlags::NoRemoveDir);
+                    }
+                    return removed;
+                }
+                // Not each file system has links, and Linux may refuse them for the
+                // files of others.
+                Err(error) if NO_LINK.contains(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match new.stat(Last::Keep) {
+            Ok(_) => Err(Errno::EEXIST.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.rename_to(new),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn create_link(&self, target: &Path) -> io::Result<()> {
         let (directory, name) = self.at()?;
         Ok(symlinkat(target, directory, name)?)
@@ -971,7 +1025,7 @@ mod tests {
                         place.set_size(6)
                     });
                     let _ = find(Operation::Upload, &new).map(|place| place.open(write));
-                    let _ = area.rename(&new, &directory.join("new-2"));
+                    let _ = area.rename(&new, &directory.join("new-2"), true);
                     let _ = area
                         .find_allowed(Operation::Delete, &directory.join("new-2"), Last::Keep)
                         .map(|place| place.remove(UnlinkatFlags::NoRemoveDir));

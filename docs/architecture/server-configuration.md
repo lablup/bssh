@@ -817,6 +817,8 @@ A file or directory that cannot be read or written does not end a transfer. The 
 
 SFTP requests that set attributes apply the size, the permissions, the times and the owner, or fail with the reason.
 
+As with OpenSSH, the SFTP request `rename` fails if something has the new name, and the extension `posix-rename@openssh.com` replaces it. OpenSSH's `sftp` uses the extension for `rename`, and the request for `rename -l`.
+
 ### Security Features
 
 The SCP handler implements multiple security measures:
@@ -829,7 +831,7 @@ The SCP handler implements multiple security measures:
 **Symlink Escape Prevention:**
 - With a root directory, symlinks are followed before a file is opened, also in names that the client sends in recursive transfers and in links to files that do not exist yet
 - If the result is outside the root directory, access is denied
-- Symlinks inside a directory are left out of a recursive download, without a message to the client. OpenSSH copies what they lead to. SFTP, which `scp` uses by default, is not affected
+- A recursive download copies what a symlink in a directory leads to, by the name of the link, as OpenSSH does. The root directory and the rules of the filter hold for the real path. A link that leads out of the root directory, to nothing, or back to a directory that contains it is reported to the client and left out, and the status is then 1
 
 **Input Validation:**
 - The name of a file or directory cannot be empty, `.` or `..`, or contain a `/`
@@ -1039,7 +1041,7 @@ rules:
 |-----------|----------|
 | `upload` | Open a file for writing, appending, creating or truncating; change its size; the new name of a rename; each file of an SCP upload |
 | `download` | Open a file for reading; each file of an SCP download |
-| `delete` | Remove a file or directory; the old name of a rename |
+| `delete` | Remove a file or directory; the old name of a rename, and what a rename replaces |
 | `rename` | Rename, with both names. A directory is renamed only if everything in it may be |
 | `createdir` | Create a directory, also in an SCP upload |
 | `listdir` | List a directory, also in an SCP download. The names in it are not hidden, and neither is whether each is a file, a directory or a link. The list has size, owner, permissions and times only of entries that `stat` allows |

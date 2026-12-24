@@ -26,9 +26,9 @@ use super::bssh_server::{self, Files, Running, Server, has_openssh, run};
 use super::{Sftp, filter};
 
 /// Ways to find a file: by the system, below a root, and with a filter.
-const KINDS: [&str; 3] = ["plain", "root", "filter"];
+pub(super) const KINDS: [&str; 3] = ["plain", "root", "filter"];
 
-fn change(kind: &str, files: &Files) -> Value {
+pub(super) fn change(kind: &str, files: &Files) -> Value {
     let top = files.text("home/data");
     match kind {
         "root" => json!({ "sftp": { "root": top }, "scp": { "root": top } }),
@@ -38,7 +38,7 @@ fn change(kind: &str, files: &Files) -> Value {
 }
 
 /// The path of something in `home/data` for `scp`.
-fn remote(kind: &str, name: &str) -> String {
+pub(super) fn remote(kind: &str, name: &str) -> String {
     match kind {
         "root" => format!("/{name}"),
         _ => format!("data/{name}"),
@@ -46,14 +46,18 @@ fn remote(kind: &str, name: &str) -> String {
 }
 
 /// Files with the directory `home/data`.
-fn files() -> Files {
+pub(super) fn files() -> Files {
     let files = Files::new();
     std::fs::create_dir(files.path("home/data")).unwrap();
     files
 }
 
 #[track_caller]
-fn assert_status(what: &str, result: Result<impl std::fmt::Debug, Error>, expected: StatusCode) {
+pub(super) fn assert_status(
+    what: &str,
+    result: Result<impl std::fmt::Debug, Error>,
+    expected: StatusCode,
+) {
     match result {
         Err(Error::Status(status)) if status.status_code == expected => {}
         other => panic!("{what}: {other:?}"),

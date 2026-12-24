@@ -67,12 +67,26 @@ use super::program_io::{
 };
 use super::shell::{ShellSession, run_shell_io};
 use crate::shared::auth_types::UserInfo;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Standard exit code for timeout
 const EXIT_CODE_TIMEOUT: i32 = 124;
 
 /// Standard exit code for permission denied / command rejected
 const EXIT_CODE_REJECTED: i32 = 126;
+
+/// A text of a client for the log, on one line and of limited length. A command can
+/// be as long as a packet, and contain a whole script.
+pub(super) fn loggable(text: &str) -> String {
+    const MOST: usize = 500;
+
+    let end = text.char_indices().nth(MOST).map(|(end, _)| end);
+    let shown = escape_field(&text[..end.unwrap_or(text.len())]);
+    match end {
+        None => shown.into_owned(),
+        Some(_) => format!("{shown}... ({} bytes)", text.len()),
+    }
+}
 
 /// Compiled only once, because that takes longer than everything else that the
 /// check of a command does.
@@ -264,13 +278,14 @@ impl CommandExecutor {
         input: ClientInput,
         output: &ChannelOutput,
     ) -> Result<ProgramEnd> {
+        let logged = loggable(command);
         // Validate command against blocked/allowed lists
         if let Err(e) = self.validate_command(command) {
             tracing::warn!(
                 user = %user_info.username,
-                command = %command,
+                command = %logged,
                 "Command validation failed: {}",
-                e
+                loggable(&e.to_string())
             );
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
@@ -280,7 +295,7 @@ impl CommandExecutor {
 
         tracing::info!(
             user = %user_info.username,
-            command = %command,
+            command = %logged,
             "Executing command"
         );
 
@@ -302,7 +317,7 @@ impl CommandExecutor {
             }
             tracing::warn!(
                 user = %user_info.username,
-                command = %command,
+                command = %logged,
                 "Command timed out after {} seconds",
                 self.config.timeout_secs
             );
@@ -315,7 +330,7 @@ impl CommandExecutor {
             return Ok(EXIT_CODE_TIMEOUT.into());
         };
 
-        tracing::debug!(user = %user_info.username, %command, ?end, "Command completed");
+        tracing::debug!(user = %user_info.username, command = %logged, ?end, "Command completed");
         Ok(end)
     }
 
@@ -403,12 +418,12 @@ impl CommandExecutor {
             if command.contains(pattern) {
                 // Allow pipe for legitimate use cases, but log it
                 if *pattern == "|" && !command.contains("||") {
-                    tracing::info!("Command contains pipe operator: {}", command);
+                    tracing::info!("Command contains pipe operator: {}", loggable(command));
                     continue;
                 }
                 // Allow redirection for legitimate cases but be cautious
                 if (*pattern == ">" || *pattern == ">>") && !command.contains("/dev/") {
-                    tracing::info!("Command contains redirection: {}", command);
+                    tracing::info!("Command contains redirection: {}", loggable(command));
                     continue;
                 }
                 anyhow::bail!(
@@ -474,6 +489,19 @@ impl CommandExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_in_the_log_is_one_short_line() {
+        assert_eq!(loggable("echo 'ä'"), "echo 'ä'");
+        assert_eq!(
+            loggable("a\nb\t\x1b[2J\r\u{9b}"),
+            "a\\nb\\t\\u{1b}[2J\\r\\u{9b}"
+        );
+        let long = "ä".repeat(501);
+        let expected = format!("{}... (1002 bytes)", "ä".repeat(500));
+        assert_eq!(loggable(&long), expected);
+        assert_eq!(loggable(&long[2..]), &long[2..]);
+    }
 
     #[test]
     fn test_exec_config_default() {

@@ -213,7 +213,9 @@ struct Entered {
 /// A directory that is sent to the client, and what is left of it.
 struct Sent {
     place: Place,
-    shown: PathBuf,
+    target: Target,
+    /// The device and the number of the directory.
+    id: (libc::dev_t, libc::ino_t),
     listing: Listing,
     /// The next part of the list.
     next: std::vec::IntoIter<Entry>,
@@ -1140,8 +1142,7 @@ impl ScpHandler {
             Err(problem) => return self.refuse_path(output, problem).await,
         };
         if is_directory {
-            self.send_directory(output, place, &target.shown, input)
-                .await?;
+            self.send_directory(output, place, target, input).await?;
         } else {
             self.send_file(output, place, &target.shown, input).await?;
         }
@@ -1318,71 +1319,103 @@ impl ScpHandler {
         &mut self,
         output: &ChannelOutput,
         place: Place,
-        shown: &Path,
+        target: Target,
         input: &mut Reader,
     ) -> Result<()> {
         // The directories that the client has entered, as many as a path can have.
-        let first = self.begin_directory(output, place, shown, input).await?;
-        let mut sent = Vec::from_iter(first);
+        let mut sent = Vec::new();
+        self.begin_directory(output, place, target, &mut sent, input)
+            .await?;
         while let Some(last) = sent.pop() {
             let (last, entry) = last.next().await?;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.report(output, &last.shown, &error.into()).await?;
+                    self.report(output, &last.target.shown, &error.into())
+                        .await?;
                     None
                 }
             };
             let Some((name, stat)) = entry else {
                 // Send end of directory marker
                 self.send_data(output, b"E\n").await?;
-                self.is_accepted(&last.shown, input).await?;
+                self.is_accepted(&last.target.shown, input).await?;
                 continue;
             };
-            let shown = last.shown.join(&name);
+            let target = last.target.join(&name);
             let directory = Arc::new(last.listing.as_fd().try_clone_to_owned()?);
             let entry = last.place.entry(&directory, &name);
             sent.push(last);
-            let stat = match stat {
-                Ok(stat) => stat,
-                Err(error) => {
-                    self.report(output, &shown, &error.into()).await?;
-                    continue;
+            let kind = match stat {
+                Ok(stat) if is_type(&stat, SFlag::S_IFLNK) => {
+                    let entered = sent.iter().map(|directory| directory.id).collect();
+                    self.follow(&target.path, entered).await
                 }
-            };
-            if is_type(&stat, SFlag::S_IFLNK) {
-                // Skipped for security.
-            } else if is_too_long(entry.names.path()) {
-                self.report(output, &shown, &Errno::ENAMETOOLONG.into())
-                    .await?;
-            } else if is_type(&stat, SFlag::S_IFDIR) {
-                sent.extend(self.begin_directory(output, entry, &shown, input).await?);
-            } else if is_type(&stat, SFlag::S_IFREG) {
-                self.send_file(output, entry, &shown, input).await?;
-            } else {
+                Ok(_) if is_too_long(entry.names.path()) => Err(Errno::ENAMETOOLONG.into()),
+                Ok(stat) if is_type(&stat, SFlag::S_IFDIR) => Ok((entry, Some(true))),
+                Ok(stat) if is_type(&stat, SFlag::S_IFREG) => Ok((entry, Some(false))),
                 // What it is is no answer for a name that is refused.
-                match self
-                    .area
-                    .gate
-                    .check(Operation::Download, &entry.names, None)
-                {
-                    Ok(()) => self.warn(output, &shown, NOT_REGULAR).await?,
-                    Err(refused) => self.report(output, &shown, &refused.into()).await?,
+                Ok(_) => {
+                    let gate = &self.area.gate;
+                    let checked = gate.check(Operation::Download, &entry.names, None);
+                    checked.map(|()| (entry, None)).map_err(Problem::from)
                 }
+                Err(error) => Err(error.into()),
+            };
+            match kind {
+                Ok((place, Some(true))) => {
+                    self.begin_directory(output, place, target, &mut sent, input)
+                        .await?;
+                }
+                Ok((place, Some(false))) => {
+                    self.send_file(output, place, &target.shown, input).await?;
+                }
+                Ok((_, None)) => self.warn(output, &target.shown, NOT_REGULAR).await?,
+                Err(problem) => self.report(output, &target.shown, &problem).await?,
             }
         }
         Ok(())
     }
 
-    /// Announce a directory. `None` if it is left out with everything in it, and
-    /// one side has told the other why.
+    /// What a link in a directory leads to, as OpenSSH sends it. The rules and the
+    /// root hold as for a path that the client asks for.
+    ///
+    /// # Errors
+    ///
+    /// Also a link to one of the directories in `entered`, whose content is
+    /// just being sent. OpenSSH sends it again and again, until a path has too many
+    /// links for the system.
+    async fn follow(
+        &self,
+        path: &Path,
+        entered: Vec<(libc::dev_t, libc::ino_t)>,
+    ) -> Result<(Place, Option<bool>), Problem> {
+        let (area, path) = (self.area.clone(), path.to_path_buf());
+        blocking(move || {
+            let (place, kind) = Self::look(&area, &path, true)?;
+            if kind == Some(true) {
+                let id = id(&place.stat(Last::Follow)?);
+                if entered.contains(&id) {
+                    // Somebody who may not list it does not learn what it is.
+                    area.gate.check(Operation::ListDir, &place.names, None)?;
+                    return Err(Errno::ELOOP.into());
+                }
+            }
+            Ok((place, kind))
+        })
+        .await
+    }
+
+    /// Announce a directory, and add it to `sent`. If it is left out with
+    /// everything in it, one side has told the other why.
     async fn begin_directory(
         &mut self,
         output: &ChannelOutput,
         place: Place,
-        shown: &Path,
+        target: Target,
+        sent: &mut Vec<Sent>,
         input: &mut Reader,
-    ) -> Result<Option<Sent>> {
+    ) -> Result<()> {
         let gate = self.area.gate.clone();
         let opened = blocking(move || {
             gate.check(Operation::ListDir, &place.names, None)?;
@@ -1393,8 +1426,7 @@ impl ScpHandler {
         let (place, listing, stat) = match opened.await {
             Ok(opened) => opened,
             Err(problem) => {
-                self.report(output, shown, &problem).await?;
-                return Ok(None);
+                return self.report(output, &target.shown, &problem).await;
             }
         };
         let path = place.names.path();
@@ -1404,18 +1436,17 @@ impl ScpHandler {
             path = %path.display(),
             "Sending directory"
         );
-        if !self
-            .announce(output, 'D', &stat, 0, (shown, path), input)
-            .await?
-        {
-            return Ok(None);
+        let names = (&*target.shown, path);
+        if self.announce(output, 'D', &stat, 0, names, input).await? {
+            sent.push(Sent {
+                place,
+                target,
+                id: id(&stat),
+                listing,
+                next: Vec::new().into_iter(),
+            });
         }
-        Ok(Some(Sent {
-            place,
-            shown: shown.to_path_buf(),
-            listing,
-            next: Vec::new().into_iter(),
-        }))
+        Ok(())
     }
 
     /// Send data to the channel.
@@ -1470,6 +1501,11 @@ impl ScpHandler {
         self.report(output, &path, &problem).await?;
         Err(problem.into())
     }
+}
+
+/// What tells a file from all others.
+fn id(stat: &FileStat) -> (libc::dev_t, libc::ino_t) {
+    (stat.st_dev, stat.st_ino)
 }
 
 /// The permission bits that the protocol has.

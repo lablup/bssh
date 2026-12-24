@@ -632,7 +632,7 @@ SSH server implementation using the russh library for accepting incoming connect
 
 - **SftpHandler**: SFTP subsystem handler (`src/server/sftp.rs`)
   - Implements `russh_sftp::server::Handler` trait for file transfer operations
-  - Advertises and serves `limits@openssh.com` so clients negotiate the server's packet, read, write, and handle ceilings before bulk transfers
+  - Advertises and serves `limits@openssh.com` so clients negotiate the server's packet, read, write, and handle ceilings before bulk transfers, and `posix-rename@openssh.com`, the only way to replace a file by a rename
   - Path traversal prevention with chroot-like isolation
   - File operations: open, read, write, close
   - Directory operations: opendir, readdir, mkdir, rmdir

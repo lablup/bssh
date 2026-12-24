@@ -54,7 +54,7 @@ use nix::sys::stat::{FileStat, fstat};
 use nix::sys::time::TimeSpec;
 use nix::unistd::UnlinkatFlags;
 use russh_sftp::{
-    extensions::{self, LimitsExtension},
+    extensions::{self, LimitsExtension, PosixRenameExtension},
     protocol::{
         self, Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet,
         SftpHandle, Status, StatusCode, Version,
@@ -213,6 +213,9 @@ const MAX_READ_SIZE: u32 = 261120;
 
 /// Version string required by OpenSSH's `limits@openssh.com` extension.
 const LIMITS_EXTENSION_VERSION: &str = "1";
+
+/// The one of `posix-rename@openssh.com`, without which `sftp` does not use it.
+const POSIX_RENAME_VERSION: &str = "1";
 
 /// Maximum write payload size advertised to clients via `limits@openssh.com`.
 ///
@@ -595,7 +598,35 @@ impl SftpHandler {
             extensions::LIMITS.to_owned(),
             LIMITS_EXTENSION_VERSION.to_owned(),
         );
+        version.extensions.insert(
+            extensions::POSIX_RENAME.to_owned(),
+            POSIX_RENAME_VERSION.to_owned(),
+        );
         version
+    }
+
+    /// Rename a file or directory.
+    async fn move_to(
+        &self,
+        id: u32,
+        oldpath: &str,
+        newpath: &str,
+        replaces: bool,
+    ) -> Result<Status, SftpError> {
+        let (area, old) = self.host_path(oldpath)?;
+        let (_, new) = self.host_path(newpath)?;
+        let user = self.user_info.username.clone();
+        let work = move || {
+            area.rename(&old, &new, replaces)?;
+            tracing::info!(
+                user = %user,
+                from = %old.display(),
+                to = %new.display(),
+                "Renamed file/directory"
+            );
+            Ok(done(id))
+        };
+        Ok(blocking(work).await?)
     }
 
     /// Build the limits advertised through OpenSSH's `limits@openssh.com`.
@@ -811,8 +842,15 @@ impl russh_sftp::server::Handler for SftpHandler {
         &mut self,
         id: u32,
         request: String,
-        _data: Vec<u8>,
+        data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        if request == extensions::POSIX_RENAME {
+            let paths = russh_sftp::de::from_bytes(&mut data.into());
+            let PosixRenameExtension { oldpath, newpath } =
+                paths.map_err(|_| SftpError::new(StatusCode::BadMessage, "Invalid request"))?;
+            let status = self.move_to(id, &oldpath, &newpath, true).await?;
+            return Ok(Packet::Status(status));
+        }
         if request != extensions::LIMITS {
             return Err(SftpError::not_supported());
         }
@@ -1319,27 +1357,15 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(blocking(work).await?)
     }
 
-    /// Rename a file or directory.
+    /// Rename a file or directory. As with OpenSSH, only the extension
+    /// `posix-rename@openssh.com` replaces what has the new name.
     async fn rename(
         &mut self,
         id: u32,
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
-        let (area, old) = self.host_path(&oldpath)?;
-        let (_, new) = self.host_path(&newpath)?;
-        let user = self.user_info.username.clone();
-        let work = move || {
-            area.rename(&old, &new)?;
-            tracing::info!(
-                user = %user,
-                from = %old.display(),
-                to = %new.display(),
-                "Renamed file/directory"
-            );
-            Ok(done(id))
-        };
-        Ok(blocking(work).await?)
+        self.move_to(id, &oldpath, &newpath, false).await
     }
 
     /// Set file attributes by path: the size, the permissions, the times and the

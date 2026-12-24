@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
-use super::exec::CommandExecutor;
+use super::exec::{CommandExecutor, loggable};
 use super::filter::{FilterPolicy, FilterResult, ServerLog, TransferGate};
 use super::input::Backlog;
 use super::limits::{Activity, ConnectionState, as_work};
@@ -523,7 +523,7 @@ impl SshHandler {
 
     /// Answer a command with `message` and a failure instead of a program.
     fn fail_scp(&mut self, channel_id: ChannelId, message: String, session: &mut Session) {
-        tracing::info!(peer = ?self.peer_addr, "Refusing a command: {message}");
+        tracing::info!(peer = ?self.peer_addr, "Refusing a command: {}", loggable(&message));
         let connection = self.state.clone();
         let output = self
             .start_program(channel_id)
@@ -898,9 +898,10 @@ impl russh::server::Handler for SshHandler {
             }
         };
 
+        let logged = loggable(&command);
         tracing::debug!(
             channel = ?channel_id,
-            command = %command,
+            command = %logged,
             "Exec request received"
         );
 
@@ -961,7 +962,7 @@ impl russh::server::Handler for SshHandler {
                         user = %username,
                         peer = ?peer_addr,
                         mode = %scp_command.mode,
-                        path = %scp_command.path.display(),
+                        path = %loggable(&scp_command.path.to_string_lossy()),
                         recursive = %scp_command.recursive,
                         "Executing SCP command"
                     );
@@ -976,7 +977,7 @@ impl russh::server::Handler for SshHandler {
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
-                    command = %command,
+                    command = %logged,
                     "Executing command"
                 );
                 let executor = CommandExecutor::new(exec_config);
@@ -986,7 +987,7 @@ impl russh::server::Handler for SshHandler {
                     Err(error) => {
                         tracing::error!(
                             user = %username,
-                            command = %command,
+                            command = %logged,
                             "Command execution failed: {error:#}"
                         );
                         let message = format!("{}\n", start_problem(&error));
@@ -997,7 +998,7 @@ impl russh::server::Handler for SshHandler {
             }
             .await
             .unwrap_or(ProgramEnd::Status(1));
-            tracing::debug!(user = %username, %command, ?end, "Command completed");
+            tracing::debug!(user = %username, command = %logged, ?end, "Command completed");
             output.finish(end).await;
         };
         let task = if is_work {
@@ -1112,7 +1113,7 @@ impl russh::server::Handler for SshHandler {
         session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(
-            subsystem = %name,
+            subsystem = %loggable(name),
             channel = ?channel_id,
             peer = ?self.peer_addr,
             "Subsystem request"
@@ -1201,7 +1202,7 @@ impl russh::server::Handler for SshHandler {
 
         // Unknown or disabled subsystem - reject
         tracing::debug!(
-            subsystem = %name,
+            subsystem = %loggable(name),
             "Rejecting the subsystem"
         );
         self.refuse(channel_id, session);
