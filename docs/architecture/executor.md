@@ -106,12 +106,23 @@ The executor supports two modes for handling Ctrl+C (SIGINT) signals during para
 - The first tokio listener replaces the default action of SIGINT for the rest of the process, and a listener does not see earlier signals. One listener is therefore created before the first host is contacted and kept until the operation is over.
 - Work that may take long runs in `CtrlC::wait_for(work, &jobs)`, which polls one future to its end and handles presses meanwhile. Streaming and file mode pass the pause between two looks at the output.
 - `Jobs` holds the abort handles of the tasks. They count finished hosts for the status line (a failed host counts as completed) and abort the rest.
-- The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers the SFTP sessions of `run_sftp`, which find out the type of a path, resolve a pattern, create directories and set their final modes, the time between two files, and recursive directory downloads.
+- The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers the search for a pattern, the time between two files, and recursive directory downloads.
 - Streaming and file mode take a limited amount of output per look (`NodeStream::poll`), so a host that never stops printing cannot keep them from `wait_for`. The limit is below the size of the buffers, so streaming mode, which empties them after each look, loses nothing. If output is left, the next look follows without the usual pause.
 - The messages are written by a thread of their own, because standard error may be the same blocked pipe. The end of the process waits at most 200 ms for the last one.
 - TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag. Fail-fast execution without streaming installs no listener, so Ctrl+C ends the process directly.
 
 The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `FileTransferParams.batch` and `ping_nodes_with_batch_mode`.
+
+## File Transfers
+
+`executor/transfer.rs` starts one task for each host, which holds one place of `--parallel` and one `TransferSession` (`ssh/tokio_client/transfer_session.rs`) until all files of the host are through.
+
+- `TransferSession` logs in before its first step. A step is a closure that works in the SFTP session and does no harm if it runs twice: creating the directories, one file, reading one remote directory, or setting the final modes.
+- An answer of the server with an error, or a local error, concerns only this step. For other errors, the session looks whether the server still answers. If not, it opens a new SFTP session on the same connection within 10 seconds, or else logs in again, once for each host and command. The interrupted step runs again, except after a time limit on a connection that works.
+- A step has no time limit as long as the server sends something. It ends after 5 minutes without that. Each SFTP request has a limit of 10 seconds of its own.
+- The tasks send their results through a channel. `upload` and `download` in `src/commands/` show them in the order of the files or hosts, from a blocking thread, so that hosts go on and Ctrl+C works while nobody reads the output.
+- All files that a command saves are in one `Created` list, with the number of the step that made them. A step that runs again may write its file again, and another step with the same file is an error.
+- One file per host is in transfer at a time, with up to 64 requests in flight.
 
 ## Fail-Fast Mode
 

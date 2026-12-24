@@ -26,14 +26,11 @@ use crate::security::Password;
 use crate::ssh::tokio_client::{SshConnectionConfig, SshConnectionConfigResolver};
 use crate::ui::truncate;
 
-use super::connection_manager::{
-    ExecutionConfig, download_from_node, execute_on_node_with_jump_hosts, upload_to_node,
-};
-use super::result_types::{DownloadResult, ExecutionResult, UploadResult};
+use super::connection_manager::{ExecutionConfig, execute_on_node_with_jump_hosts, upload_to_node};
+use super::result_types::{ExecutionResult, UploadResult};
 
 /// Progress bar tick rate configuration.
 const PROGRESS_BAR_TICK_RATE_MS: u64 = 80;
-const DOWNLOAD_PROGRESS_TICK_RATE_MS: u64 = 100;
 
 /// Create a progress bar style for operations.
 pub(crate) fn create_progress_style() -> Result<ProgressStyle> {
@@ -164,70 +161,6 @@ pub(crate) async fn upload_file_task(
     UploadResult { node, result }
 }
 
-/// Download a file task from a single node with progress tracking.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn download_file_task(
-    node: Node,
-    remote_path: String,
-    local_path: std::path::PathBuf,
-    key_path: Option<String>,
-    strict_mode: Option<crate::ssh::known_hosts::StrictHostKeyChecking>,
-    use_agent: bool,
-    use_password: bool,
-    jump_hosts: Option<String>,
-    connect_timeout: Option<u64>,
-    ssh_config: Option<crate::ssh::SshConfig>,
-    ssh_password: Option<Arc<Password>>,
-    ssh_connection_config: SshConnectionConfig,
-    ssh_connection_config_resolver: SshConnectionConfigResolver,
-    semaphore: Arc<Semaphore>,
-    pb: ProgressBar,
-) -> DownloadResult {
-    let _permit = match semaphore.acquire().await {
-        Ok(permit) => permit,
-        Err(e) => {
-            pb.finish_with_message(format!("{} {}", "●".red(), "Semaphore closed".red()));
-            return DownloadResult {
-                node,
-                result: Err(anyhow::anyhow!("Semaphore acquisition failed: {e}")),
-            };
-        }
-    };
-
-    pb.set_message(format!("{}", "Downloading (SFTP)...".blue()));
-
-    let result = download_from_node(
-        node.clone(),
-        &remote_path,
-        &local_path,
-        key_path.as_deref(),
-        strict_mode,
-        use_agent,
-        use_password,
-        jump_hosts.as_deref(),
-        connect_timeout,
-        ssh_config.as_ref(),
-        ssh_password,
-        &ssh_connection_config,
-        &ssh_connection_config_resolver,
-    )
-    .await;
-
-    match &result {
-        Ok(path) => {
-            pb.finish_with_message(format!("✓ Downloaded to {}", path.display()));
-        }
-        Err(e) => {
-            pb.finish_with_message(format!("✗ Error: {}", short_error(e)));
-        }
-    }
-
-    DownloadResult {
-        node,
-        result: result.map(|_| local_path),
-    }
-}
-
 /// Setup a progress bar for a node operation.
 pub(crate) fn setup_progress_bar(
     multi_progress: &MultiProgress,
@@ -241,23 +174,6 @@ pub(crate) fn setup_progress_bar(
     pb.set_prefix(format!("[{node_display}]"));
     pb.set_message(format!("{}", initial_message.cyan()));
     pb.enable_steady_tick(std::time::Duration::from_millis(PROGRESS_BAR_TICK_RATE_MS));
-    pb
-}
-
-/// Setup a progress bar for download operations.
-pub(crate) fn setup_download_progress_bar(
-    multi_progress: &MultiProgress,
-    node: &Node,
-    style: ProgressStyle,
-    remote_path: &str,
-) -> ProgressBar {
-    let pb = multi_progress.add(ProgressBar::new_spinner());
-    pb.set_style(style);
-    pb.set_prefix(format!("[{node}]"));
-    pb.set_message(format!("Downloading {remote_path}"));
-    pb.enable_steady_tick(std::time::Duration::from_millis(
-        DOWNLOAD_PROGRESS_TICK_RATE_MS,
-    ));
     pb
 }
 

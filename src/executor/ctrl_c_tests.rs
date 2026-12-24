@@ -170,7 +170,7 @@ async fn a_press_between_two_steps_of_a_transfer_is_handled() {
     let (runner, mut ctrl_c, file) = (executor(), pressed(), local.clone());
     let download = async move {
         let _ = runner
-            .download_files_until_interrupted(vec!["/unused".to_string()], &file, &mut ctrl_c)
+            .download_files_until_interrupted(vec!["/unused".to_string()], &file, None, &mut ctrl_c)
             .await;
     };
     assert!(ends_the_process(download).await);
@@ -180,7 +180,7 @@ async fn a_press_between_two_steps_of_a_transfer_is_handled() {
     key.send(()).unwrap();
     let files = vec!["/first".to_string(), "/second".to_string()];
     let results = runner
-        .download_files_until_interrupted(files, Path::new(directory.path()), &mut ctrl_c)
+        .download_files_until_interrupted(files, Path::new(directory.path()), None, &mut ctrl_c)
         .await
         .unwrap();
     assert_eq!(results.len(), 2);

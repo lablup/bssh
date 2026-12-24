@@ -62,7 +62,6 @@ fn write(path: &Path, content: &str, mode: u32) {
 struct Setup {
     work: Workspace,
     ports: [u16; 2],
-    log: Log,
 }
 
 /// Lets the workspace be removed.
@@ -82,20 +81,18 @@ impl Setup {
         let work = Workspace::new();
         work.write_key("id", &new_key());
         let mut ports = [0; 2];
-        let log = Log::default();
         for (name, port) in ["a", "b"].iter().zip(&mut ports) {
             let root = work.root.join(name);
             std::fs::create_dir(&root).unwrap();
             let server = TestServer {
                 files: Some(root.canonicalize().unwrap()),
-                log: Log::clone(&log),
                 ..Default::default()
             };
             *port = server.start().await;
         }
         let hosts = [("a", ports[0]), ("b", ports[1])];
         work.config(&hosts, "    IdentityFile ~/id\n    IdentitiesOnly yes");
-        Self { work, ports, log }
+        Self { work, ports }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -443,27 +440,5 @@ async fn a_local_pipe_is_no_place_for_a_file() {
         let shown = String::from_utf8(stdout).unwrap() + &stderr;
         assert_eq!(code, Some(1), "{args:?}: {shown}");
         assert!(shown.contains("not a regular file"), "{args:?}: {shown}");
-    }
-}
-
-/// A new mode needs one more login, which may ask for a one-time code, only if a
-/// directory cannot be written to.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_upload_logs_in_only_as_often_as_it_must() {
-    let setup = Setup::new().await;
-    write(&setup.path("tree/one"), "", 0o644);
-    write(&setup.path("tree/two"), "", 0o644);
-    let connections = || {
-        let log = std::mem::take(&mut *setup.log.lock().unwrap());
-        log.iter().filter(|event| *event == "connected").count()
-    };
-    for (mode, expected) in [(0o755, 3), (0o555, 4)] {
-        set_mode(&setup.path("tree"), mode);
-        let target = format!("/{mode}");
-        let args = ["-H", "a", "upload", "-r", "tree", &target];
-        connections();
-        let (code, _, stderr) = Client::start(&setup.work, &args).finish().await;
-        assert_eq!(code, Some(0), "{stderr}");
-        assert_eq!(connections(), expected, "{mode:o}");
     }
 }

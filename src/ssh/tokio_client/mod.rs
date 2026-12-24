@@ -53,6 +53,7 @@ mod sudo_answers;
 // reuse `known_hosts_entry_name` instead of duplicating the `[host]:port` rule.
 pub(crate) mod host_verification;
 mod to_socket_addrs_with_hostname;
+pub(crate) mod transfer_session;
 
 // Re-export public API types for backward compatibility
 pub use address_family::AddressFamily;

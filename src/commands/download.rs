@@ -15,11 +15,13 @@
 use crate::ui::Colorize;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::commands::error_format::format_connection_error;
-use crate::executor::{self, CtrlC, DownloadResult, Jobs};
+use crate::executor::{self, CtrlC, DownloadEvent, DownloadResult, Jobs};
 use crate::node::Node;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::ssh::tokio_client::{RemoteKind, SftpClient};
@@ -91,6 +93,7 @@ pub async fn download_file(
             .download_files_until_interrupted(
                 vec![path.to_string()],
                 &validated_destination,
+                None,
                 &mut ctrl_c,
             )
             .await?;
@@ -137,97 +140,25 @@ async fn download_recursively(
     destination: &Path,
     ctrl_c: &mut CtrlC,
 ) -> Result<usize> {
-    let path = source.to_string();
-    let find_kind = move |sftp: SftpClient| {
-        let path = path.clone();
-        async move {
-            let kind = sftp.kind(&path).await;
-            kind.with_context(|| format!("Cannot find out what {path} is"))
-        }
-    };
-    let kinds = params
+    let directories = local_directories(&params.nodes);
+    let directories: Vec<_> = directories
+        .iter()
+        .map(|name| destination.join(name))
+        .collect();
+    let hosts = params
         .executor(params.nodes.clone())
-        .run_sftp("downloads", find_kind, ctrl_c)
-        .await?;
-
-    // The names are those of all nodes, whatever the source is on each of them.
-    let directory_names = local_directories(&params.nodes);
-    let file_names = executor::local_names_of(&params.nodes, &[source.to_string()]);
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    let mut results = Vec::new();
-    for (index, (node, kind)) in params.nodes.iter().zip(kinds).enumerate() {
-        let node = node.clone();
-        match kind {
-            Ok(RemoteKind::Directory) => {
-                directories.push((node, destination.join(&directory_names[index])));
-            }
-            Ok(_) => {
-                files.push((node, destination.join(&file_names[index][0])));
-            }
-            Err(error) => results.push(DownloadResult {
-                node,
-                result: Err(error),
-            }),
-        }
-    }
-
-    let mut success = 0;
-    let mut failed = 0;
-    if !directories.is_empty() {
-        crate::outln!(
-            "\n{} {} {} from {} nodes {}\n",
-            "▶".cyan(),
-            "Recursively downloading directory".cyan().bold(),
-            source.green(),
-            directories.len().to_string().yellow(),
-            "(SFTP)".dimmed()
-        );
-    }
-    for (completed, (node, local_path)) in directories.iter().enumerate() {
-        let jobs = Jobs::in_sequence("downloads", directories.len() - completed, completed);
-        let download = download_directory(params, node, source, local_path);
-        match ctrl_c.wait_for(download, &jobs).await {
-            Ok(skipped) => {
-                crate::outln!(
-                    "  {} {}",
-                    "●".green(),
-                    "Successfully downloaded directory".green()
-                );
-                if skipped > 0 {
-                    crate::warningln!(
-                        "Warning: {skipped} links or special files on {node} are not downloaded"
-                    );
-                }
-                success += 1;
-            }
-            Err(error) => {
-                crate::outln!(
-                    "  {} {} {}",
-                    "●".red(),
-                    "Failed to download directory:".red(),
-                    format_connection_error(&error).dimmed()
-                );
-                failed += 1;
-            }
-        }
-    }
-    if !files.is_empty() {
-        print_header(source, files.len(), destination);
-        let downloaded = params
-            .executor(params.nodes.clone())
-            .download_file_to(source, files, ctrl_c)
-            .await?;
-        results.extend(downloaded);
-    }
-    for result in &results {
-        result.print_summary();
-        if result.is_success() {
-            success += 1;
-        } else {
-            failed += 1;
-        }
-    }
+        .start_recursive_download(source, directories.clone(), destination)?;
+    let show = async |events| {
+        let progress = RecursiveProgress {
+            nodes: params.nodes.clone(),
+            events,
+            kinds: params.nodes.iter().map(|_| None).collect(),
+            directories: params.nodes.iter().map(|_| None).collect(),
+            files: params.nodes.iter().map(|_| None).collect(),
+        };
+        progress.show(source, destination, directories).await
+    };
+    let (success, failed) = hosts.finish("downloads", ctrl_c, show).await;
     crate::outln!(
         "{}",
         OutputFormatter::format_summary(params.nodes.len(), success, failed)
@@ -235,40 +166,145 @@ async fn download_recursively(
     Ok(failed)
 }
 
-/// Download the directory `source` of `node` to `local_path`. Returns how many
-/// links and special files were left out.
-async fn download_directory(
-    params: &FileTransferParams<'_>,
-    node: &Node,
-    source: &str,
-    local_path: &Path,
-) -> Result<usize> {
-    crate::outln!(
-        "\n{} {} {} {} {:?}",
-        "▶".cyan(),
-        "Downloading from".cyan(),
-        node.to_string().bold(),
-        "to".dimmed(),
-        local_path
-    );
-    let key_path = params.key_path.map(|path| path.to_string_lossy());
-    let resolver = &params.ssh_connection_config_resolver;
-    executor::download_dir_from_node(
-        node.clone(),
-        source,
-        local_path,
-        key_path.as_deref(),
-        None,
-        params.use_agent,
-        params.use_password,
-        params.jump_hosts.as_deref(),
-        params.connect_timeout,
-        params.ssh_config,
-        params.ssh_password.clone(),
-        &resolver.resolve_for_node(node),
-        resolver,
-    )
-    .await
+/// What is known about a recursive download from several hosts. It is shown in the
+/// order of the hosts, however far each one is.
+struct RecursiveProgress {
+    nodes: Vec<Node>,
+    events: UnboundedReceiver<(usize, DownloadEvent)>,
+    /// What the source is on each host.
+    kinds: Vec<Option<Result<RemoteKind>>>,
+    directories: Vec<Option<Result<usize>>>,
+    files: Vec<Option<Result<PathBuf>>>,
+}
+
+impl RecursiveProgress {
+    /// Wait until `is_known`, or until all hosts are done.
+    async fn receive_until(&mut self, is_known: impl Fn(&Self) -> bool) {
+        while !is_known(self) {
+            match self.events.recv().await {
+                Some((node, DownloadEvent::Kind(kind))) => self.kinds[node] = Some(kind),
+                Some((node, DownloadEvent::Directory(result))) => {
+                    self.directories[node] = Some(result);
+                }
+                Some((node, DownloadEvent::File(result))) => self.files[node] = Some(result),
+                None => return,
+            }
+        }
+    }
+
+    /// Show everything while it happens. Returns how many hosts succeeded and how
+    /// many failed.
+    async fn show(
+        mut self,
+        source: &str,
+        destination: &Path,
+        local_paths: Vec<PathBuf>,
+    ) -> (usize, usize) {
+        self.receive_until(|this| this.kinds.iter().all(Option::is_some))
+            .await;
+        let (mut directories, mut files, mut results) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, kind) in std::mem::take(&mut self.kinds).into_iter().enumerate() {
+            match kind.unwrap_or_else(|| Err(executor::no_result())) {
+                Ok(RemoteKind::Directory) => directories.push(index),
+                Ok(_) => files.push(index),
+                Err(error) => results.push(DownloadResult {
+                    node: self.nodes[index].clone(),
+                    result: Err(error),
+                }),
+            }
+        }
+
+        let (mut success, mut failed) = (0, 0);
+        if !directories.is_empty() {
+            let (source, count) = (source.to_string(), directories.len());
+            stdout::print_meanwhile(move || {
+                crate::outln!(
+                    "\n{} {} {} from {} nodes {}\n",
+                    "▶".cyan(),
+                    "Recursively downloading directory".cyan().bold(),
+                    source.green(),
+                    count.to_string().yellow(),
+                    "(SFTP)".dimmed()
+                );
+            })
+            .await;
+        }
+        for index in directories {
+            let node = self.nodes[index].clone();
+            let (name, local_path) = (node.to_string(), local_paths[index].clone());
+            stdout::print_meanwhile(move || {
+                crate::outln!(
+                    "\n{} {} {} {} {:?}",
+                    "▶".cyan(),
+                    "Downloading from".cyan(),
+                    name.bold(),
+                    "to".dimmed(),
+                    local_path
+                );
+            })
+            .await;
+            self.receive_until(|this| this.directories[index].is_some())
+                .await;
+            let result = self.directories[index].take();
+            let result = result.unwrap_or_else(|| Err(executor::no_result()));
+            if result.is_ok() {
+                success += 1;
+            } else {
+                failed += 1;
+            }
+            stdout::print_meanwhile(move || print_directory_result(&node, result)).await;
+        }
+        if !files.is_empty() {
+            let (source, count) = (source.to_string(), files.len());
+            let destination = destination.to_path_buf();
+            stdout::print_meanwhile(move || print_header(&source, count, &destination)).await;
+        }
+        self.receive_until(|this| files.iter().all(|index| this.files[*index].is_some()))
+            .await;
+        for index in files {
+            let result = self.files[index].take();
+            results.push(DownloadResult {
+                node: self.nodes[index].clone(),
+                result: result.unwrap_or_else(|| Err(executor::no_result())),
+            });
+        }
+        success += results.iter().filter(|result| result.is_success()).count();
+        failed += results.iter().filter(|result| !result.is_success()).count();
+        stdout::print_meanwhile(move || {
+            for result in results {
+                result.print_summary();
+            }
+        })
+        .await;
+        (success, failed)
+    }
+}
+
+/// Print what became of a directory of `node`. With success, this is how many entries
+/// were left out.
+fn print_directory_result(node: &Node, result: Result<usize>) {
+    match result {
+        Ok(skipped) => {
+            crate::outln!(
+                "  {} {}",
+                "●".green(),
+                "Successfully downloaded directory".green()
+            );
+            if skipped > 0 {
+                crate::warningln!(
+                    "Warning: {skipped} links or special files on {node} are not downloaded"
+                );
+            }
+        }
+        Err(error) => {
+            crate::outln!(
+                "  {} {} {}",
+                "●".red(),
+                "Failed to download directory:".red(),
+                format_connection_error(&error).dimmed()
+            );
+        }
+    }
 }
 
 /// Download the files that match `pattern` on the first node from all nodes.
@@ -291,23 +327,27 @@ async fn download_pattern(
         .first()
         .ok_or_else(|| anyhow::anyhow!("No nodes available"))?;
     let wanted = pattern.to_string();
-    let find = move |sftp: SftpClient| {
+    let find = move |sftp: Arc<SftpClient>| {
         let wanted = wanted.clone();
         async move { find(&sftp, &wanted).await }
     };
-    let mut listings = params
-        .executor(vec![first_node.clone()])
-        .run_sftp("downloads", find, ctrl_c)
-        .await?;
+    let executor = params.executor(params.nodes.clone());
+    let mut session = executor.transfer_session(first_node);
+    let search = tokio::spawn(async move {
+        let listing = session.run(find).await;
+        (session, listing)
+    });
+    let jobs = Jobs::new("downloads", std::slice::from_ref(&search));
+    let (session, listing) = ctrl_c
+        .wait_for(search, &jobs)
+        .await
+        .with_context(|| format!("No result from {first_node}"))?;
     let Listing {
         files,
         directories,
         ignored,
         unreadable,
-    } = listings
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("No result from {first_node}"))?
-        .with_context(|| format!("Failed to list files on {first_node}"))?;
+    } = listing.with_context(|| format!("Failed to list files on {first_node}"))?;
 
     if let Some(path) = ignored.first() {
         let start: String = path.chars().take(100).collect();
@@ -357,9 +397,8 @@ async fn download_pattern(
     crate::outln!("{} {}\n", "Destination:".bold(), destination.display());
 
     let count = files.len();
-    let results = params
-        .executor(params.nodes.clone())
-        .download_files_until_interrupted(files, destination, ctrl_c)
+    let results = executor
+        .download_files_until_interrupted(files, destination, Some(session), ctrl_c)
         .await?;
     Ok(print_results(&results, params.nodes.len(), count))
 }

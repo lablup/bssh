@@ -21,7 +21,7 @@
 //! a caller-chosen depth of full-size requests outstanding instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::Config;
@@ -255,6 +255,29 @@ impl SftpClient {
         path: &str,
         modes: &HashMap<String, u32>,
     ) -> Result<Vec<(String, u32)>, super::Error> {
+        let restricted = Mutex::default();
+        self.make_directories(path, modes, &restricted).await?;
+        let mut final_modes = Vec::new();
+        for (directory, mode) in restricted
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            let final_mode = self.final_mode(&directory, mode).await.unwrap_or(mode);
+            final_modes.push((directory, final_mode));
+        }
+        Ok(final_modes)
+    }
+
+    /// [`Self::create_directories`] that adds the directories whose owner has more
+    /// access than their mode allows to `restricted`, also if this fails. They have
+    /// their mode in `modes` there, for [`Self::restrict`].
+    pub(super) async fn make_directories(
+        &self,
+        path: &str,
+        modes: &HashMap<String, u32>,
+        restricted: &Mutex<Vec<(String, u32)>>,
+    ) -> Result<(), super::Error> {
+        let restricted = || restricted.lock().unwrap_or_else(PoisonError::into_inner);
         let mut missing = Vec::new();
         let mut current = path.trim_end_matches('/');
         // The root and the directory where the session starts always exist.
@@ -277,30 +300,49 @@ impl SftpClient {
             current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
             current = current.trim_end_matches('/');
         }
-        let mut final_modes = Vec::new();
         for (directory, is_refused) in missing.into_iter().rev() {
             let mode = modes.get(directory).map(|mode| mode & 0o777);
-            let more = mode.map_or(0, |mode| 0o300 & !mode);
+            let more = mode.map_or(0, more_for_owner);
             let attrs = only_mode(mode.map(|mode| mode | more));
-            if let Err(error) = self.session.mkdir(directory, attrs).await {
-                // Another client may have been faster. After a refusal, the
-                // upload shows whether the directory can be used.
-                if !is_refused && self.kind(directory).await.ok() != Some(RemoteKind::Directory) {
-                    return Err(super::Error::RemoteDirectory {
-                        path: directory.to_string(),
-                        reason: error.to_string(),
-                    });
+            // Before the request, because its answer may be lost.
+            if let Some(mode) = mode.filter(|_| more != 0) {
+                restricted().push((directory.to_string(), mode));
+            }
+            let made = self.session.mkdir(directory, attrs).await;
+            let Err(error) = made else { continue };
+            if more != 0 && matches!(error, Error::Status(_)) {
+                restricted().pop();
+            }
+            // Another client may have been faster. After a refusal, the upload
+            // shows whether the directory can be used.
+            if !is_refused && self.kind(directory).await.ok() != Some(RemoteKind::Directory) {
+                if !matches!(error, Error::Status(_)) {
+                    return Err(error.into());
                 }
-            } else if let Some(mode) = mode
-                && more != 0
-            {
-                let attrs = self.stat(directory).await.ok();
-                let actual = attrs.and_then(|attrs| attrs.permissions);
-                let mode = actual.map_or(mode, |actual| actual & 0o7777 & !more);
-                final_modes.push((directory.to_string(), mode));
+                return Err(super::Error::RemoteDirectory {
+                    path: directory.to_string(),
+                    reason: error.to_string(),
+                });
             }
         }
-        Ok(final_modes)
+        Ok(())
+    }
+
+    /// What is left of the mode of `directory` without the access that its owner has
+    /// only during the upload. `mode` is the one of its source.
+    async fn final_mode(&self, directory: &str, mode: u32) -> SftpResult<u32> {
+        let actual = self.stat(directory).await?.permissions;
+        Ok(actual.map_or(mode, |actual| actual & 0o7777 & !more_for_owner(mode)))
+    }
+
+    /// Give a directory of [`Self::make_directories`] its final mode.
+    pub(super) async fn restrict(&self, directory: &str, mode: u32) -> SftpResult<()> {
+        let mode = match self.final_mode(directory, mode).await {
+            // The server may allow the change and not this.
+            Err(Error::Status(_)) => mode,
+            mode => mode?,
+        };
+        self.set_mode(directory, mode).await
     }
 
     /// Create a remote directory.
@@ -362,6 +404,11 @@ impl SftpClient {
     pub async fn close(&self) -> SftpResult<()> {
         self.session.close_session()
     }
+}
+
+/// The access of the owner that an upload into a directory with `mode` lacks.
+fn more_for_owner(mode: u32) -> u32 {
+    0o300 & !mode
 }
 
 /// Attributes for a request that sets nothing but the mode.

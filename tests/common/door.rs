@@ -42,6 +42,10 @@ pub enum Fate {
     HangUpWhenQuiet,
     /// Closed right after the server has logged this event and has answered.
     HangUpAfter(Arc<Mutex<Vec<String>>>, &'static str),
+    /// Closed after this many bytes in both directions together.
+    HangUpAfterBytes(usize),
+    /// Forwards no more after this many bytes, and stays open.
+    SilentAfterBytes(usize),
     /// Closed at once.
     Refuse,
     /// Never answered.
@@ -131,10 +135,23 @@ impl Door {
             .unwrap();
         let (mut from_client, mut to_client) = client.into_split();
         let (mut from_server, mut to_server) = server.into_split();
+        let forwarded = AtomicUsize::new(0);
+        // Whether `count` more bytes may pass.
+        let passes = async |count| {
+            let total = forwarded.fetch_add(count, Ordering::SeqCst) + count;
+            match fate {
+                Fate::HangUpAfterBytes(limit) => total <= limit,
+                Fate::SilentAfterBytes(limit) if total > limit => std::future::pending().await,
+                _ => true,
+            }
+        };
         let up = async {
             let mut buffer = [0; 4096];
             while let Ok(count @ 1..) = from_client.read(&mut buffer).await {
                 self.touch();
+                if !passes(count).await {
+                    break;
+                }
                 if to_server.write_all(&buffer[..count]).await.is_err() {
                     break;
                 }
@@ -144,6 +161,9 @@ impl Door {
             let mut buffer = [0; 4096];
             while let Ok(count @ 1..) = from_server.read(&mut buffer).await {
                 self.touch();
+                if !passes(count).await {
+                    break;
+                }
                 if to_client.write_all(&buffer[..count]).await.is_err() {
                     break;
                 }

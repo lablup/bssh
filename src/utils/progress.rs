@@ -33,6 +33,14 @@ pub(crate) fn new_multi_progress() -> MultiProgress {
     progress
 }
 
+/// Let `print` write to the terminal above the progress display.
+pub(crate) fn print_above_progress(print: impl FnOnce()) {
+    match shown().clone().filter(|progress| !progress.is_hidden()) {
+        Some(progress) => progress.suspend(print),
+        None => print(),
+    }
+}
+
 /// Shows the progress display again when dropped.
 pub(crate) struct HiddenProgress(Option<MultiProgress>);
 

@@ -86,6 +86,9 @@ pub const UNSIZED: &str = "unsized.log";
 /// The same, with a mode that lets nobody else read it.
 pub const PRIVATE_UNSIZED: &str = "private-unsized.log";
 
+/// A file that is never opened, while its connection stays open.
+pub const STUCK: &str = "stuck.log";
+
 /// Directories with the same files, whatever names a real file system allows. A
 /// client can wait for the answer to one request until it ends.
 struct Names {
@@ -175,6 +178,9 @@ impl russh_sftp::server::Handler for Names {
         _attributes: FileAttributes,
     ) -> Result<Handle, StatusCode> {
         self.reach(OPEN_FILE).await;
+        if path.ends_with(STUCK) {
+            std::future::pending().await
+        }
         let handle = path.into();
         Ok(Handle { id, handle })
     }

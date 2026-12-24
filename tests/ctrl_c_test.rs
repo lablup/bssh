@@ -101,11 +101,10 @@ static OPERATIONS: [Operation; 13] = [
         busy_with: "sftp",
         hosts: 2,
     },
-    // Directories are downloaded from one host after the other.
     Operation {
         args: &["download", "-r", "/unused", "output"],
         busy_with: OPEN_DIRECTORY,
-        hosts: 1,
+        hosts: 2,
     },
 ];
 

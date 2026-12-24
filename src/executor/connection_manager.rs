@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::node::Node;
@@ -243,50 +243,6 @@ pub(crate) async fn upload_to_node(
     }
 }
 
-/// Download a file from a node with jump host support.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn download_from_node(
-    node: Node,
-    remote_path: &str,
-    local_path: &Path,
-    key_path: Option<&str>,
-    strict_mode: Option<StrictHostKeyChecking>,
-    use_agent: bool,
-    use_password: bool,
-    jump_hosts: Option<&str>,
-    connect_timeout_seconds: Option<u64>,
-    ssh_config: Option<&SshConfig>,
-    pre_collected_password: Option<Arc<Password>>,
-    ssh_connection_config: &SshConnectionConfig,
-    ssh_connection_config_resolver: &SshConnectionConfigResolver,
-) -> Result<PathBuf> {
-    let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
-
-    let key_path = key_path.map(Path::new);
-
-    let effective_jump_hosts = resolve_effective_jump_hosts(jump_hosts, ssh_config, &node);
-
-    // This function handles both files and directories
-    // The caller should check if it's a directory and use the appropriate method
-    client
-        .download_file_with_jump_hosts(
-            remote_path,
-            local_path,
-            key_path,
-            strict_mode,
-            use_agent,
-            use_password,
-            effective_jump_hosts.as_deref(),
-            connect_timeout_seconds,
-            pre_collected_password,
-            ssh_connection_config,
-            Some(ssh_connection_config_resolver),
-        )
-        .await?;
-
-    Ok(local_path.to_path_buf())
-}
-
 /// Download a directory from a node with jump host support. Returns how many links
 /// and special files were left out.
 #[allow(clippy::too_many_arguments)]
@@ -362,6 +318,7 @@ fn normalize_jump_hosts(jump_hosts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::ParallelExecutor;
     use crate::node::ConfiguredJumpHost;
 
     fn node(host: &str) -> Node {
@@ -663,34 +620,10 @@ Host *.example.com
             .unwrap_err();
         errors.push(("command", error));
 
-        for (path, local_path) in [
-            ("upload-file", upload_file.as_path()),
-            ("upload-directory", temp_dir.path()),
-        ] {
-            let error = upload_to_node(
-                node.clone(),
-                local_path,
-                "/tmp/remote",
-                None,
-                None,
-                false,
-                true,
-                cli_jump,
-                Some(1),
-                Some(ssh_config),
-                Some(password.clone()),
-                &target_config,
-                resolver,
-            )
-            .await
-            .unwrap_err();
-            errors.push((path, error));
-        }
-
-        let error = download_from_node(
+        let error = upload_to_node(
             node.clone(),
-            "/tmp/remote-file",
-            &temp_dir.path().join("download.txt"),
+            temp_dir.path(),
+            "/tmp/remote",
             None,
             None,
             false,
@@ -704,7 +637,22 @@ Host *.example.com
         )
         .await
         .unwrap_err();
-        errors.push(("download-file", error));
+        errors.push(("upload-directory", error));
+
+        let executor =
+            ParallelExecutor::new_with_all_options(vec![node.clone()], 1, None, None, false, true)
+                .with_jump_hosts(cli_jump.map(str::to_string))
+                .with_connect_timeout(Some(1))
+                .with_ssh_config(Some(ssh_config.clone()))
+                .with_ssh_password(Some(password.clone()))
+                .with_ssh_connection_config_resolver(resolver.clone());
+        let results = executor.upload_file(&upload_file, "/tmp/remote").await;
+        let result = results.unwrap().pop().unwrap().result;
+        errors.push(("upload-file", result.unwrap_err()));
+        let directory = temp_dir.path();
+        let results = executor.download_file("/tmp/remote-file", directory).await;
+        let result = results.unwrap().pop().unwrap().result;
+        errors.push(("download-file", result.unwrap_err()));
 
         let error = download_dir_from_node(
             node,

@@ -24,6 +24,7 @@ mod output_writer;
 mod parallel;
 mod result_types;
 mod stream_manager;
+mod transfer;
 
 pub mod exit_strategy;
 pub mod rank_detector;
@@ -37,7 +38,7 @@ pub(crate) use output_writer::Descriptor;
 pub use output_writer::StdoutClosed;
 pub(crate) use output_writer::{OutputWriter, WhenClosed};
 pub use parallel::ParallelExecutor;
-pub(crate) use parallel::local_names_of;
 pub use rank_detector::RankDetector;
 pub use result_types::{DownloadResult, ExecutionResult, UploadResult};
 pub use stream_manager::{ExecutionStatus, MultiNodeStreamManager, NodeStream};
+pub(crate) use transfer::{DownloadEvent, Upload, UploadEvent, no_result};
