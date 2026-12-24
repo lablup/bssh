@@ -52,7 +52,8 @@ pub fn set_quiet_warnings(quiet: bool) {
 /// runtime thread to another thread.
 ///
 /// Such diagnostics are then written by a thread of their own, and Ctrl+C ends
-/// the wait for them while hosts are processed. An exit writes what is left.
+/// the wait for them while hosts are processed. An exit writes the lines that
+/// Ctrl+C left, and gives others that still wait only a short time.
 ///
 /// Only for programs that run bssh on a multi-threaded runtime and never in a
 /// `LocalSet`, where handing tasks over panics. Nothing tells the two apart

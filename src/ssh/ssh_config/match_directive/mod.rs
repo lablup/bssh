@@ -245,17 +245,10 @@ fn local_uid() -> String {
 impl MatchCondition {
     /// Parse a Match directive line into conditions
     pub fn parse_match_line(line: &str, line_number: usize) -> Result<Vec<MatchCondition>> {
-        let line = line.trim();
-        let boundary = line
-            .char_indices()
-            .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-        let Some((index, delimiter)) = boundary else {
-            anyhow::bail!("Invalid Match directive at line {line_number}");
-        };
-        if !line[..index].eq_ignore_ascii_case("match") {
+        let (keyword, remainder) = super::value::split_line(line);
+        if !keyword.eq_ignore_ascii_case("match") {
             anyhow::bail!("Invalid Match directive at line {line_number}");
         }
-        let remainder = line[index + delimiter.len_utf8()..].trim_start();
         let tokens = super::value::tokenize(remainder, line_number)?;
         if tokens.is_empty() {
             anyhow::bail!("Match directive requires conditions at line {line_number}");

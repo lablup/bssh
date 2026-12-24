@@ -24,17 +24,7 @@ use crate::ssh::ssh_config::include::IncludeContext;
 
 /// Parse an Include directive line
 pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = match boundary {
-        Some((index, delimiter)) => (
-            &line[..index],
-            line[index + delimiter.len_utf8()..].trim_start(),
-        ),
-        None => (line, ""),
-    };
+    let (keyword, remainder) = super::super::value::split_line(line);
     if !keyword.eq_ignore_ascii_case("include") {
         return Ok(None);
     }

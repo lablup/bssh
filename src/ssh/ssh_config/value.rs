@@ -5,6 +5,18 @@
 
 use anyhow::Result;
 
+/// Split a line into its keyword and what follows. White space, one `=` or both
+/// separate them, as in OpenSSH.
+pub(super) fn split_line(line: &str) -> (&str, &str) {
+    let line = line.trim();
+    let Some(end) = line.find(|ch: char| ch.is_whitespace() || ch == '=') else {
+        return (line, "");
+    };
+    let (keyword, rest) = line.split_at(end);
+    let rest = rest.trim_start();
+    (keyword, rest.strip_prefix('=').unwrap_or(rest).trim_start())
+}
+
 pub(super) fn tokenize(input: &str, line_number: usize) -> Result<Vec<String>> {
     let chars = input.chars().collect::<Vec<_>>();
     let mut result = Vec::new();
@@ -75,7 +87,26 @@ pub(crate) fn encode(value: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode, tokenize};
+    use super::{encode, split_line, tokenize};
+
+    #[test]
+    fn one_equals_sign_with_or_without_spaces_follows_a_keyword() {
+        for line in [
+            "Port 22",
+            "Port\t22",
+            "Port=22",
+            "Port= 22",
+            "Port =22",
+            " Port\t = 22 ",
+        ] {
+            assert_eq!(split_line(line), ("Port", "22"), "{line:?}");
+        }
+        assert_eq!(split_line("SetEnv = = a=b"), ("SetEnv", "= a=b"));
+        assert_eq!(split_line("SetEnv A=b"), ("SetEnv", "A=b"));
+        assert_eq!(split_line("Match"), ("Match", ""));
+        assert_eq!(split_line("= a"), ("", "a"));
+        assert_eq!(split_line(""), ("", ""));
+    }
 
     #[test]
     fn matches_openssh_quote_escape_and_comment_rules() {

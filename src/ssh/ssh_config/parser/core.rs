@@ -24,6 +24,7 @@ use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
 use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, SshHostConfig};
+use crate::ssh::ssh_config::value::{split_line, tokenize};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -516,8 +517,7 @@ fn parse_scope_guards(scopes: &[String], line_number: usize) -> Result<Vec<Confi
     scopes
         .iter()
         .map(|scope| {
-            let lower = scope.trim().to_ascii_lowercase();
-            if lower.starts_with("host ") || lower.starts_with("host=") {
+            if split_line(scope).0.eq_ignore_ascii_case("host") {
                 parse_host_line(scope, line_number).map(ConfigBlock::Host)
             } else {
                 MatchCondition::parse_match_line(scope, line_number).map(ConfigBlock::Match)
@@ -578,25 +578,8 @@ fn parse_option_line(
         return Ok((keyword, args));
     }
 
-    let remainder = config_value_remainder(line);
+    let (_, remainder) = split_line(line);
     Ok((keyword, vec![normalize_command_remainder(remainder)]))
-}
-
-fn config_value_remainder(line: &str) -> &str {
-    let line = line.trim();
-    let Some((index, delimiter)) = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=')
-    else {
-        return "";
-    };
-    let mut remainder = line[index + delimiter.len_utf8()..].trim_start();
-    if delimiter != '='
-        && let Some(after_equals) = remainder.strip_prefix('=')
-    {
-        remainder = after_equals.trim_start();
-    }
-    remainder
 }
 
 /// Collapse configuration separators without rewriting shell syntax. This
@@ -660,22 +643,7 @@ pub(super) fn parse_config_line(
     line_number: usize,
     max_value_length: usize,
 ) -> Result<(String, Vec<String>)> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = match boundary {
-        Some((index, delimiter)) => {
-            let mut remainder = line[index + delimiter.len_utf8()..].trim_start();
-            if delimiter != '='
-                && let Some(after_equals) = remainder.strip_prefix('=')
-            {
-                remainder = after_equals.trim_start();
-            }
-            (&line[..index], remainder)
-        }
-        None => (line, ""),
-    };
+    let (keyword, remainder) = split_line(line);
     if keyword.is_empty() {
         return Ok((String::new(), Vec::new()));
     }
@@ -685,7 +653,7 @@ pub(super) fn parse_config_line(
         );
     }
     let keyword = keyword.to_ascii_lowercase();
-    let args = super::super::value::tokenize(remainder, line_number)?;
+    let args = tokenize(remainder, line_number)?;
     Ok((keyword, args))
 }
 

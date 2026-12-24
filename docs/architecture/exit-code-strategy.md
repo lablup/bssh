@@ -184,7 +184,7 @@ ExitCodeStrategy::MainRankWithFailureCheck => {
 
 ### 4. LargestExitCode
 
-**Behavior**: Returns the largest exit code of all nodes. A node without an exit status, such as one that could not be reached, counts as 1.
+**Behavior**: Returns the largest exit code of all nodes. A node without an exit status, such as one that could not be reached, counts as 1. The system keeps only the lowest 8 bits of an exit code, so a node that returns a larger number counts with these, or as 1 if they are all 0.
 
 **CLI Flag**: `--any-failure`, or `-S` in pdsh mode. It conflicts with the other two flags.
 
@@ -195,7 +195,11 @@ ExitCodeStrategy::MainRankWithFailureCheck => {
 **Implementation**:
 ```rust
 ExitCodeStrategy::LargestExitCode => {
- results.iter.map(ExecutionResult::get_exit_code).max.unwrap_or(1)
+ results
+ .iter
+ .map(ExecutionResult::get_exit_code)
+ .max_by_key(|code| match code { 0 => 0, code => (code & 0xff).max(1) })
+ .unwrap_or(1)
 }
 ```
 

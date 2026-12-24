@@ -78,6 +78,11 @@ async fn the_largest_exit_code_is_returned_in_every_mode() {
         assert_eq!(succeeded, Some(0), "{mode:?}");
         let unreachable = exit_code(&[Some(0), None], &options).await;
         assert_eq!(unreachable, Some(1), "{mode:?}");
+        // Of these, 3 and 0 would be left, and 0 counts as 1.
+        for (others, expected) in [([Some(259), Some(5)], 5), ([Some(256), Some(2)], 2)] {
+            assert_eq!(exit_code(&others, &options).await, Some(expected));
+        }
+        assert_eq!(exit_code(&[Some(0), Some(256)], &options).await, Some(1));
         // The first host decides without the option.
         assert_eq!(exit_code(FAILURES, mode).await, Some(0), "{mode:?}");
     }
@@ -94,7 +99,7 @@ async fn the_option_of_pdsh_does_the_same() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_destination_keeps_its_exit_code() {
-    for status in [Some(0), Some(7), None] {
+    for status in [Some(0), Some(7), Some(256), None] {
         for mode in [&[][..], &["--stream"]] {
             let expected = exit_code(&[status], mode).await;
             let options = [mode, &["--any-failure"]].concat();

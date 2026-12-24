@@ -432,6 +432,41 @@ fn direct_algorithm_and_inverse_flags_have_openssh_priority() {
     }
 }
 
+/// All of them separate the keyword from its values, in every kind of line.
+#[test]
+fn tabs_and_spaces_around_an_equals_sign_change_nothing() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("config");
+    let included = directory.path().join("included");
+    for sep in [" ", "\t", "=", " = ", "\t=\t"] {
+        fs::write(&included, format!("Port{sep}77\n")).unwrap();
+        let include = format!(
+            "  Include{sep}{}\nHost{sep}*\n  Port{sep}22",
+            path(&included)
+        );
+        for (lines, port) in [
+            (format!("Host{sep}node\n{include}"), 77),
+            (format!("Host{sep}other\n{include}"), 22),
+            (format!("Match{sep}host node\n{include}"), 77),
+            (format!("Match{sep}host other\n{include}"), 22),
+            (format!("Match{sep}all\n{include}"), 77),
+            // In effect in the second pass only, when the port is known.
+            (format!("Match{sep}final\n{include}"), 22),
+            (
+                format!("HostName{sep}a.b\nUser{sep}u\nMatch{sep}host a.b user u\n{include}"),
+                77,
+            ),
+        ] {
+            fs::write(&config, &lines).unwrap();
+            let output = run(&["-G", "-F", path(&config), "node"]);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let errors = String::from_utf8(output.stderr).unwrap();
+            let expected = format!("\nport {port}\n");
+            assert!(stdout.contains(&expected), "{lines:?}: {stdout}{errors}");
+        }
+    }
+}
+
 #[test]
 fn include_requires_an_exact_keyword_and_a_path() {
     let directory = tempdir().unwrap();

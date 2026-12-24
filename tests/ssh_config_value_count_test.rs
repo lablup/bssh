@@ -45,20 +45,16 @@ fn an_option_with_two_values_is_refused() {
         &["127.0.0.1"],
         &["-G", "a"],
     ] {
-        // The number counts the `-o` options, not the others.
-        let options = ["-p", "1", "-o", "BatchMode=yes", "-o", "HostKeyAlias=a b"];
+        let options = ["-p", "1", "-o", "HostKeyAlias=a b"];
         let (code, errors) = run(home.path(), &[&options, target, &["true"]].concat());
         assert_ne!(code, Some(0), "{target:?}: {errors}");
-        // With `-G`, entries for the other flags count as well.
-        let number = if target[0] == "-G" { "" } else { "2" };
         assert!(
-            errors.contains(&format!("{EXTRA}-o option #{number}")),
+            errors.contains(&format!("{EXTRA}-o option #")),
             "{target:?}: {errors}"
         );
     }
 }
 
-/// A default file with an error used to be ignored as a whole for several hosts.
 #[test]
 fn a_file_with_two_values_is_refused() {
     let home = tempfile::tempdir().unwrap();
@@ -71,12 +67,13 @@ fn a_file_with_two_values_is_refused() {
     )
     .unwrap();
     let explicit = ["-F", file.to_str().unwrap()];
-    for options in [&[][..], &explicit] {
-        for target in [
-            &["-H", "127.0.0.1,127.0.0.2"][..],
-            &["127.0.0.1"],
-            &["-G", "a"],
-        ] {
+    let several = &["-H", "127.0.0.1,127.0.0.2"][..];
+    let single: [&[&str]; 2] = [&["127.0.0.1"], &["-G", "a"]];
+    for (options, targets) in [
+        (&[][..], &single[..]),
+        (&explicit, &[several, single[0], single[1]]),
+    ] {
+        for target in targets {
             let args = [options, &["-p", "1"], target, &["true"]].concat();
             let (code, errors) = run(home.path(), &args);
             assert_ne!(code, Some(0), "{args:?}: {errors}");

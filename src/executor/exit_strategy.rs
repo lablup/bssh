@@ -72,7 +72,8 @@ pub enum ExitCodeStrategy {
     /// Return the largest exit code of all nodes (`--any-failure`, `pdsh -S`).
     ///
     /// A node without an exit status, for example because it could not be
-    /// reached, counts with [`ExecutionResult::get_exit_code`].
+    /// reached, counts with [`ExecutionResult::get_exit_code`]. Of a number above
+    /// 255 only the lowest 8 bits count, as the system keeps no more of it.
     LargestExitCode,
 }
 
@@ -135,7 +136,10 @@ impl ExitCodeStrategy {
             Self::LargestExitCode => results
                 .iter()
                 .map(ExecutionResult::get_exit_code)
-                .max()
+                .max_by_key(|code| match code {
+                    0 => 0,
+                    code => (code & 0xff).max(1),
+                })
                 .unwrap_or(1), // Nothing ran, as for MainRank
         }
     }
@@ -393,6 +397,10 @@ mod tests {
         assert_eq!(largest(&[ok(), create_error_result("unreachable")]), 1);
         assert_eq!(largest(&[create_error_result("unreachable"), failed(2)]), 2);
         assert_eq!(largest(&[]), 1);
+        // The system would make 0, 3 and 0 of the larger numbers.
+        assert_eq!(largest(&[failed(256), failed(3)]), 3);
+        assert_eq!(largest(&[failed(5), failed(259)]), 5);
+        assert_eq!(largest(&[ok(), failed(256), ok()]), 256);
     }
 
     #[test]

@@ -356,12 +356,7 @@ async fn process_file_with_includes(
             pending_scope_restore = true;
         } else {
             if pending_initial_scope && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let lower = trimmed.to_ascii_lowercase();
-                let starts_new_scope = lower.starts_with("host ")
-                    || lower.starts_with("host=")
-                    || lower.starts_with("match ")
-                    || lower.starts_with("match=");
-                if !starts_new_scope {
+                if !starts_scope(trimmed) {
                     current_content.push_str(inherited_scope);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
@@ -371,12 +366,7 @@ async fn process_file_with_includes(
                 pending_initial_scope = false;
             }
             if pending_scope_restore && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let lower = trimmed.to_ascii_lowercase();
-                let starts_new_scope = lower.starts_with("host ")
-                    || lower.starts_with("host=")
-                    || lower.starts_with("match ")
-                    || lower.starts_with("match=");
-                if !starts_new_scope {
+                if !starts_scope(trimmed) {
                     current_content.push_str(&active_scope);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
@@ -389,16 +379,11 @@ async fn process_file_with_includes(
             current_content.push_str(line);
             current_content.push('\n');
             current_source_lines.push(line_number);
-            let lower = trimmed.to_ascii_lowercase();
             let mut precomputed_match = None;
             let mut precomputed_final_request = None;
-            if lower.starts_with("host ")
-                || lower.starts_with("host=")
-                || lower.starts_with("match ")
-                || lower.starts_with("match=")
-            {
+            if starts_scope(trimmed) {
                 active_scope = trimmed.to_string();
-                let is_match = lower.starts_with("match ") || lower.starts_with("match=");
+                let is_match = has_keyword(trimmed, "match");
                 let evaluation = if inherited_active {
                     scope_evaluation(trimmed, expansion)?
                 } else {
@@ -468,8 +453,7 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
             requests_final: false,
         });
     };
-    let lower = line.trim_start().to_ascii_lowercase();
-    if lower.starts_with("host ") || lower.starts_with("host\t") || lower.starts_with("host=") {
+    if has_keyword(line, "host") {
         let (_, patterns) = split_directive(line, 0)?;
         return Ok(ScopeEvaluation {
             matched: super::pattern::matches_host_pattern(original_hostname, &patterns),
@@ -568,11 +552,8 @@ fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String
     let boundary = line
         .char_indices()
         .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = boundary.map_or((line, ""), |(index, delimiter)| {
-        (
-            &line[..index],
-            line[index + delimiter.len_utf8()..].trim_start(),
-        )
+    let (keyword, remainder) = boundary.map_or((line, ""), |(index, _)| {
+        (&line[..index], super::value::split_line(line).1)
     });
     Ok((
         keyword.to_ascii_lowercase(),
@@ -607,6 +588,17 @@ fn expand_include_environment(pattern: &str) -> Result<String> {
     }
     output.push_str(remaining);
     Ok(output)
+}
+
+fn has_keyword(line: &str, keyword: &str) -> bool {
+    super::value::split_line(line)
+        .0
+        .eq_ignore_ascii_case(keyword)
+}
+
+/// Whether a `Host` or `Match` block starts here.
+fn starts_scope(line: &str) -> bool {
+    has_keyword(line, "host") || has_keyword(line, "match")
 }
 
 /// Combine multiple included files into a single configuration string

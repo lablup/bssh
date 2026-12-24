@@ -18,8 +18,10 @@
 
 #![cfg(unix)]
 
+use std::io::Read as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -309,6 +311,29 @@ async fn a_closed_pipe_ends_the_hosts_without_a_message() {
         let end = client.exit_code_and_errors().await;
         assert_eq!(end, (Some(expected), String::new()), "{mode:?}");
         wait_until(has_received(&logs, "disconnected", hosts)).await;
+    }
+}
+
+/// A line that waits for the reader of the messages must not keep the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
+    for (mode, expected) in [(STREAM, 141), (SSH, 255)] {
+        let (work, _) = two_hosts(TestServer::default()).await;
+        let mut client = Client::start(&work, &[&["-vvv"], mode, &["flood"]].concat());
+        let mut messages = client.stderr.take().unwrap();
+        let has_output = Arc::new(AtomicBool::new(false));
+        let is_enough = has_output.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            while !is_enough.load(Ordering::Relaxed) && messages.read(&mut [0; 512]).unwrap() > 0 {}
+            messages
+        });
+        client.read_until("x").await;
+        has_output.store(true, Ordering::Relaxed);
+        let _unread = reader.await.unwrap();
+        pause(500).await;
+        assert!(client.child.try_wait().unwrap().is_none(), "{mode:?}");
+        drop(client.stdout.take());
+        assert_eq!(client.exit_code().await, Some(expected), "{mode:?}");
     }
 }
 

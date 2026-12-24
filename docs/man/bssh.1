@@ -698,15 +698,16 @@ supports OpenSSH-compatible configuration via the
 .B -F
 flag or default SSH config files (~/.ssh/config, /etc/ssh/ssh_config).
 
-A file with an error ends bssh. This includes a line with more values than OpenSSH allows, such as
-.IR "HostName a b" .
-A value with spaces needs quotes, and the entries of a list such as
+In addition to standard SSH configuration directives, bssh supports advanced options for
+certificate-based authentication and port forwarding control:
+
+.SS Lines With Several Values
+A line with more values than OpenSSH allows, such as
+.IR "HostName a b" ,
+is an error. A value with spaces needs quotes, and the entries of a list such as
 .B Ciphers
 are separated by commas without spaces. The same applies to
 .BR \-o .
-
-In addition to standard SSH configuration directives, bssh supports advanced options for
-certificate-based authentication and port forwarding control:
 
 .SS Connection Options
 .TP

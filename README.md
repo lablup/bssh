@@ -957,8 +957,6 @@ If jump host authentication fails due to username mismatch, specify the username
 
 bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
 
-A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces.
-
 ### Certificate Authentication Options
 
 These options enable enterprise-grade PKI authentication using SSH certificates:
@@ -1281,6 +1279,8 @@ Host web.secure.prod.example.com
 ```
 
 ### Using SSH Config with bssh
+
+A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces.
 
 ```bash
 # Use default SSH config (~/.ssh/config)

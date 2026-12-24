@@ -26,6 +26,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::time::Duration;
+
+/// How long an exit waits for lines whose writers it cuts off.
+const EXIT_LIMIT: Duration = Duration::from_millis(200);
 
 /// Where a line goes. `None` is standard error.
 pub(super) type Destination = Option<Arc<File>>;
@@ -54,12 +58,14 @@ struct State {
     /// Of the line that is being written.
     answer: Option<(Wait, Answer)>,
     is_released: bool,
+    /// How many unwritten lines have a writer that has gone on.
+    released: usize,
 }
 
 struct Queue {
     state: Mutex<State>,
     added: Condvar,
-    emptied: Condvar,
+    written: Condvar,
 }
 
 static QUEUE: Queue = Queue::new();
@@ -75,9 +81,10 @@ impl Queue {
                 is_writing: false,
                 answer: None,
                 is_released: false,
+                released: 0,
             }),
             added: Condvar::new(),
-            emptied: Condvar::new(),
+            written: Condvar::new(),
         }
     }
 
@@ -97,6 +104,7 @@ impl Queue {
         let mut state = self.state();
         let waits = wait == Wait::UntilWritten || !state.is_released;
         let answer = waits.then_some((wait, answer));
+        state.released += usize::from(!waits);
         state.lines.push_back(Line {
             destination,
             bytes: bytes.to_vec(),
@@ -108,13 +116,19 @@ impl Queue {
 
     fn release(&self) {
         let mut state = self.state();
-        let State { lines, answer, .. } = &mut *state;
+        let State {
+            lines,
+            answer,
+            released,
+            ..
+        } = &mut *state;
         for answer in lines
             .iter_mut()
             .map(|line| &mut line.answer)
             .chain([answer])
         {
-            answer.take_if(|(wait, _)| *wait == Wait::UntilReleased);
+            let has_gone_on = answer.take_if(|(wait, _)| *wait == Wait::UntilReleased);
+            *released += usize::from(has_gone_on.is_some());
         }
         state.is_released = true;
     }
@@ -140,25 +154,37 @@ impl Queue {
             state.is_writing = false;
             if let Some((_, answer)) = state.answer.take() {
                 let _ = answer.send(result);
+            } else {
+                state.released -= 1;
             }
-            if state.lines.is_empty() {
-                self.emptied.notify_all();
-            }
+            self.written.notify_all();
         }
     }
 
     fn is_empty(&self) -> bool {
-        let state = self.state();
-        state.lines.is_empty() && !state.is_writing
+        self.state().is_empty()
     }
 
-    fn wait_until_empty(&self) {
-        let _state = self
-            .emptied
-            .wait_while(self.state(), |state| {
-                !state.lines.is_empty() || state.is_writing
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Wait until all lines are written, but not longer than `limit`.
+    fn wait_until_empty(&self, limit: Duration) {
+        drop(
+            self.written
+                .wait_timeout_while(self.state(), limit, |state| !state.is_empty()),
+        );
+    }
+
+    /// Wait for the lines whose writers have gone on, however long that takes.
+    fn wait_for_released(&self) {
+        drop(
+            self.written
+                .wait_while(self.state(), |state| state.released > 0),
+        );
+    }
+}
+
+impl State {
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && !self.is_writing
     }
 }
 
@@ -191,8 +217,8 @@ pub(super) fn add(
     is_running.then(|| QUEUE.add(destination, bytes, wait))
 }
 
-/// Let everybody who waits [`Wait::UntilReleased`] go on, and nobody wait so from now on until
-/// [`hold_writers`] is called. The lines are still written.
+/// Let everybody who waits [`Wait::UntilReleased`] go on, also those who come
+/// until [`hold_writers`] is called. The lines are still written.
 pub(crate) fn release_writers() {
     QUEUE.release();
 }
@@ -207,8 +233,7 @@ pub(crate) fn abandon_rest() {
     ABANDONED.store(true, Ordering::Relaxed);
 }
 
-/// Write what Ctrl+C left in the queue before the process exits, whichever way
-/// it does.
+/// Write what is in the queue before the process exits, whichever way it does.
 pub(super) fn finish_at_exit() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler is a plain function without arguments. It takes locks
@@ -218,6 +243,9 @@ pub(super) fn finish_at_exit() {
     });
 }
 
+/// A line that Ctrl+C let its writer leave behind counts as written, so the exit
+/// waits for it. The other lines belong to tasks that the exit cuts off. They
+/// must not keep the process alive when nobody reads them.
 extern "C" fn finish() {
     if ABANDONED.load(Ordering::Relaxed) || QUEUE.is_empty() {
         return;
@@ -225,13 +253,13 @@ extern "C" fn finish() {
     // Nobody may read the lines, and nothing else reacts to Ctrl+C anymore.
     #[cfg(unix)]
     super::restore_ctrl_c();
-    QUEUE.wait_until_empty();
+    QUEUE.wait_until_empty(EXIT_LIMIT);
+    QUEUE.wait_for_released();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -278,11 +306,38 @@ mod tests {
         let held = queue.add(None, b"3", Wait::UntilReleased);
         assert_eq!(held.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
         assert!(!queue.is_empty());
-        for _ in 0..4 {
+        // An exit waits without a limit for "0", "1" and "2", but not for "3".
+        queue.wait_until_empty(Duration::from_millis(1));
+        assert!(!queue.is_empty());
+        for _ in 0..3 {
             reader.send(()).unwrap();
         }
-        queue.wait_until_empty();
-        assert_eq!(written.try_iter().collect::<String>(), "0123");
+        queue.wait_for_released();
+        assert_eq!(written.try_iter().collect::<String>(), "012");
+        assert!(!queue.is_empty());
+        reader.send(()).unwrap();
+        queue.wait_until_empty(LIMIT);
+        assert!(queue.is_empty());
+        assert_eq!(written.try_iter().collect::<String>(), "3");
+    }
+
+    /// Also for the line that is being written when Ctrl+C is pressed.
+    #[test]
+    fn an_exit_waits_only_for_lines_whose_writers_have_gone_on() {
+        let (queue, reader, written) = blocked_queue();
+        let cut_off = queue.add(None, b"0", Wait::UntilReleased);
+        while queue.state().answer.is_none() {
+            std::thread::yield_now();
+        }
+        // Returns at once.
+        queue.wait_for_released();
+        queue.release();
+        assert!(cut_off.recv_timeout(LIMIT).is_err());
+        assert_eq!(queue.state().released, 1);
+        reader.send(()).unwrap();
+        queue.wait_for_released();
+        assert_eq!(written.try_iter().collect::<String>(), "0");
+        assert_eq!(queue.state().released, 0);
     }
 
     /// The last message of Ctrl+C. The process ends when it is written, and the
