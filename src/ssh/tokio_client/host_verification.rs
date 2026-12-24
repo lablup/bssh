@@ -35,7 +35,8 @@ use russh::keys::{Algorithm, HashAlg, PublicKey};
 use super::error::{Error, KnownHostsPlace};
 use super::host_key_question::NewKey;
 use super::known_hosts_file::{
-    COMMAND_OUTPUT, HostName, KeyResult, Purpose, Stamp, StoredLine, append_lines, look_up, stamp,
+    COMMAND_OUTPUT, HostName, KeyResult, KnownHostsLookup, Purpose, Stamp, StoredLine, Unreadable,
+    append_lines, look_up, stamp,
 };
 pub(crate) use super::known_hosts_file::{ensure_readable, known_hosts_entry_name};
 use crate::ssh::ssh_config::diagnostic::escape_path;
@@ -295,6 +296,14 @@ impl CheckMode {
     fn pins_first_key(self) -> bool {
         matches!(self, Self::Ask | Self::AcceptNew)
     }
+
+    /// Whether a known_hosts file that cannot be read is a reason to refuse a key.
+    pub fn unreadable(self) -> Unreadable {
+        match self {
+            Self::NoCheck => Unreadable::IsSkipped,
+            Self::Strict | Self::Ask | Self::AcceptNew => Unreadable::IsError,
+        }
+    }
 }
 
 /// What is known about a key that is not refused.
@@ -349,6 +358,16 @@ pub(super) struct KeyCheck<'a> {
 }
 
 impl KeyCheck<'_> {
+    fn look_up(
+        &self,
+        host: &HostName,
+        command_output: Option<&[u8]>,
+    ) -> Result<KnownHostsLookup, Error> {
+        let unreadable = self.mode.unreadable();
+        look_up(host, self.files, command_output, Purpose::Key, unreadable)
+            .map_err(|unreadable| unreadable.report(self.files))
+    }
+
     /// Look a host up in the files and in `command_output`, the output of
     /// `KnownHostsCommand` for it. Every reason to refuse the key is an error,
     /// except that it is new.
@@ -362,8 +381,7 @@ impl KeyCheck<'_> {
             ensure_recordable_hostname(hostname)?;
         }
         let host = HostName::new(hostname, Some(port));
-        let lookup = look_up(&host, self.files, command_output, Purpose::Key)
-            .map_err(|unreadable| unreadable.report(self.files))?;
+        let lookup = self.look_up(&host, command_output)?;
         match lookup.check(self.key) {
             KeyResult::Revoked(line) => Err(reject_revoked_key(&host, hostname, port, line)),
             KeyResult::Found { line, without_port } => Ok(Verdict::Known {
@@ -407,8 +425,7 @@ impl KeyCheck<'_> {
         command_output: Option<&[u8]>,
     ) -> Result<(), Error> {
         let host = HostName::new(hostname, Some(port));
-        let lookup = look_up(&host, self.files, command_output, Purpose::Key)
-            .map_err(|unreadable| unreadable.report(self.files))?;
+        let lookup = self.look_up(&host, command_output)?;
         match lookup.revocation(self.key) {
             Some(line) => Err(reject_revoked_key(&host, hostname, port, line)),
             None => Ok(()),
@@ -700,6 +717,13 @@ impl HostKeyUpdate {
         // Without a file, `accept-new` keeps the key in memory, and `no` does not.
         if self.write_path.is_none() && self.mode == CheckMode::NoCheck {
             return Ok(Outcome::Stored);
+        }
+        // The lookup has skipped a file that cannot be read, and told the user. The
+        // file and its lock are not touched.
+        if self.mode.unreadable() == Unreadable::IsSkipped
+            && (self.write_path.as_deref()).is_some_and(|path| stamp(Path::new(path)).is_err())
+        {
+            return Ok(Outcome::NotStored);
         }
         let start = Instant::now();
         let limit = if self.must_be_stored() {

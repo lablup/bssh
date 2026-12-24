@@ -33,7 +33,7 @@ use super::error::JumpHostKeyRefusal;
 use super::host_certificate::check_certificate;
 use super::host_verification::algorithm_display_name;
 use super::known_hosts_file::{
-    HostName, KeyResult, KnownHostsLookup, Purpose, StoredLine, UnreadableFile, look_up,
+    HostName, KeyResult, KnownHostsLookup, Purpose, StoredLine, Unreadable, UnreadableFile, look_up,
 };
 use crate::ssh::known_hosts::{StrictHostKeyChecking, expand_known_hosts_path};
 use crate::ssh::ssh_config::DestinationHostKeyOptions;
@@ -181,7 +181,7 @@ impl JumpHostKeyCheck {
     /// when the key is checked.
     pub(super) fn known_algorithms(&self) -> (Vec<Algorithm>, bool) {
         let host = HostName::new(&self.host.0, Some(self.host.1));
-        look_up(&host, &self.given_paths(), None, Purpose::Certificate)
+        self.look_up_in(&self.given_paths(), &host)
             .map(|lookup| (lookup.key_types(), lookup.has_authority()))
             .unwrap_or_default()
     }
@@ -193,7 +193,8 @@ impl JumpHostKeyCheck {
     /// The key is refused if a file of the destination revokes it. If it is new to
     /// the jump host, it is also refused if such a file has another key for it.
     /// `StrictHostKeyChecking no` accepts the other key, as in OpenSSH, but does
-    /// not store it, and counts it as changed.
+    /// not store it, and counts it as changed. It also goes on without a file that
+    /// cannot be read, which is a reason to refuse the key in the other modes.
     ///
     /// [`HostKeyTrust::vouched`]: super::host_verification::HostKeyTrust::vouched
     pub(super) fn ensure_not_contradicted(
@@ -349,6 +350,18 @@ impl JumpHostKeyCheck {
         }
     }
 
+    fn look_up_in(
+        &self,
+        files: &[String],
+        host: &HostName,
+    ) -> Result<KnownHostsLookup, UnreadableFile> {
+        let unreadable = match self.mode {
+            StrictHostKeyChecking::No => Unreadable::IsSkipped,
+            _ => Unreadable::IsError,
+        };
+        look_up(host, files, None, Purpose::Certificate, unreadable)
+    }
+
     fn given_paths(&self) -> Vec<String> {
         self.files.iter().map(|file| file.path.clone()).collect()
     }
@@ -357,7 +370,7 @@ impl JumpHostKeyCheck {
     /// that cannot be read, and then any line that has the key.
     fn compare(&self, (hostname, port): (&str, u16), key: &OfferedKey<'_>) -> Finding<'_> {
         let host = HostName::new(hostname, Some(port));
-        let lookup = match look_up(&host, &self.given_paths(), None, Purpose::Certificate) {
+        let lookup = match self.look_up_in(&self.given_paths(), &host) {
             Ok(lookup) => lookup,
             Err(UnreadableFile { index, error }) => {
                 return Finding::Against(Objection {
@@ -428,7 +441,7 @@ impl JumpHostKeyCheck {
     /// Whether the files of the jump host have the key.
     fn is_trusted_by_own_files(&self, key: &OfferedKey<'_>) -> bool {
         let host = HostName::new(&self.host.0, Some(self.host.1));
-        look_up(&host, &self.own_files, None, Purpose::Certificate).is_ok_and(|lookup| {
+        self.look_up_in(&self.own_files, &host).is_ok_and(|lookup| {
             matches!(lookup.check(&key.key), KeyResult::Found { .. })
                 || self
                     .certification(&lookup, &self.host.0, key)

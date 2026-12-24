@@ -120,7 +120,8 @@ pub enum JumpHostKeyRefusal {
 }
 
 impl JumpHostKeyRefusal {
-    /// Whether this counts in every mode, and also if the jump host knows the key.
+    /// Whether this counts also if the jump host knows the key, and with
+    /// `StrictHostKeyChecking no`, which only ignores an unreadable file.
     pub(super) fn is_final(self) -> bool {
         matches!(
             self,

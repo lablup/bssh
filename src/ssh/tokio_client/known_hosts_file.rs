@@ -648,6 +648,15 @@ fn read_all(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The content of another file with keys, under the same conditions.
+pub(super) fn read_key_list(path: &Path) -> io::Result<Vec<u8>> {
+    match open(path)? {
+        Some((file, _)) => read_all(file),
+        // With the text of the system.
+        None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+    }
+}
+
 /// Read a file. If it has just changed and the last line has no end, another
 /// program may be writing that line, so look again for a moment. Half a line would
 /// be a key that cannot be read.
@@ -965,19 +974,32 @@ pub(super) enum Purpose {
     Certificate,
 }
 
+/// What a lookup does with a file that exists but cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unreadable {
+    /// End with an error, because the file can have another key for the host, or
+    /// revoke its key.
+    IsError,
+    /// Go on with the other files, as OpenSSH does. This is for
+    /// `StrictHostKeyChecking no`, which accepts any key that is not revoked.
+    IsSkipped,
+}
+
 /// Find the lines for a host.
 pub(super) fn look_up(
     host: &HostName,
     files: &[String],
     command_output: Option<&[u8]>,
     purpose: Purpose,
+    unreadable: Unreadable,
 ) -> Result<KnownHostsLookup, UnreadableFile> {
     let mut lookup = KnownHostsLookup::default();
+    let mut skipped = Vec::new();
     let paths: Vec<Arc<str>> = files
         .iter()
         .map(|path| escape_path(Path::new(path)).into())
         .collect();
-    let in_all_files = |usage: &mut dyn FnMut(Source<'_>)| {
+    let mut in_all_files = |usage: &mut dyn FnMut(Source<'_>)| {
         for (index, path) in files.iter().enumerate() {
             let usage = |file: &KnownHostsFile| {
                 usage(Source {
@@ -986,7 +1008,11 @@ pub(super) fn look_up(
                     path: &paths[index],
                 });
             };
-            with_file(Path::new(path), usage).map_err(|error| UnreadableFile { index, error })?;
+            match with_file(Path::new(path), usage) {
+                Ok(_) => {}
+                Err(error) if unreadable == Unreadable::IsSkipped => skipped.push((path, error)),
+                Err(error) => return Err(UnreadableFile { index, error }),
+            }
         }
         Ok(())
     };
@@ -1007,8 +1033,33 @@ pub(super) fn look_up(
     {
         in_all_files(&mut |source| lookup.add_without_port(bare, source))?;
     }
+    warn_about_skipped_files(&skipped);
     lookup.warn_about_unreadable_keys(host);
     Ok(lookup)
+}
+
+/// Tell the user about files that are not used, once in a run.
+fn warn_about_skipped_files(skipped: &[(&String, io::Error)]) {
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    if skipped.is_empty() {
+        return;
+    }
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    let problems: Vec<_> = skipped
+        .iter()
+        .filter(|(path, _)| warned.insert((*path).clone()))
+        .map(|(path, error)| format!("cannot read {}: {error}", escape_path(Path::new(path))))
+        .collect();
+    let rest = match problems.len() {
+        0 => return,
+        1 => "this file, and stores no key in it",
+        _ => "these files, and stores no key in them",
+    };
+    crate::warningln!(
+        "Warning: {}. StrictHostKeyChecking is no, so bssh goes on without {rest}.",
+        problems.join("; ")
+    );
 }
 
 /// A file or the output of a command, as part of a list.

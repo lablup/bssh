@@ -868,7 +868,8 @@ async fn a_given_file_is_found_however_it_is_named() {
 }
 
 /// The destination is refused with such a file too. A named pipe without a
-/// writer must not block the run.
+/// writer must not block the run. As for a destination, a jump host with
+/// `StrictHostKeyChecking no` goes on without the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
     let network = Network::start().await;
@@ -886,7 +887,11 @@ async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
     }
     for way in WAYS {
         for file in ["pipe", "directory", "dangling"] {
-            for (own, mode) in [("", ""), (&known, ""), ("", "StrictHostKeyChecking no")] {
+            for (own, mode) in [
+                ("", ""),
+                (&known, ""),
+                (&known, "StrictHostKeyChecking yes"),
+            ] {
                 network.configure(mode, "", "");
                 network.write(DEFAULT, own);
                 bastion.log.lock().unwrap().clear();
@@ -898,6 +903,30 @@ async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
                     assert!(output.contains(part), "{part}: {output}");
                 }
                 assert_eq!(network.read(DEFAULT), own, "{file}: {output}");
+            }
+            let given = format!("UserKnownHostsFile={}", network.path(file));
+            for (option, is_reached) in [
+                ("ForwardX11=no", false),
+                // This is for all hosts.
+                ("--strict-host-key-checking=no", true),
+            ] {
+                network.configure("StrictHostKeyChecking no", "", "");
+                network.write(DEFAULT, "");
+                bastion.log.lock().unwrap().clear();
+                network.target.log.lock().unwrap().clear();
+                let options = match is_reached {
+                    true => vec!["-o", &given, option],
+                    false => vec!["-o", &given, "-o", option],
+                };
+                let (success, output) = network.jump(&options, way).await;
+                assert!(bastion.was_used(), "{file}: {output}");
+                assert_eq!(success, is_reached, "{file}: {output}");
+                assert_eq!(network.target.was_used(), is_reached, "{output}");
+                assert!(!output.contains(REFUSED_TEXT), "{file}: {output}");
+                let warning = "StrictHostKeyChecking is no, so bssh goes on without";
+                assert_eq!(output.matches(warning).count(), 1, "{file}: {output}");
+                // The own file of the jump host can be used.
+                assert_eq!(network.read(DEFAULT), known, "{file}: {output}");
             }
         }
         // An entry that cannot be read is no reason once the key is known.

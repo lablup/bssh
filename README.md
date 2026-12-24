@@ -265,7 +265,7 @@ Although the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are 
 | only other keys for the jump host, also of another type | accepted | refused | accepted, but not stored, and the jump host gets [no password](#a-changed-key-with-stricthostkeychecking-no) |
 | only a key that cannot be read | accepted | refused | accepted, but not stored |
 | the authority of its certificate, but the certificate is not valid | accepted | refused | accepted, but not stored |
-| the file cannot be read, or is not a regular file | refused | refused | refused |
+| the file cannot be read, or is not a regular file | refused | refused | the file does not count, also if the key is known |
 | nothing about the jump host, or the file does not exist | accepted | as `StrictHostKeyChecking` of the jump host says | accepted |
 
 If the jump host has keys of several types and its own files have none, bssh asks for a type that the file has.
@@ -1199,7 +1199,9 @@ bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump h
 | only keys that cannot be read: invalid, of another type than the line says, or of a type that bssh does not support | as a changed key. The message names the file and the line |
 | none | unknown host |
 
-A line with a key that cannot be read gives a warning if the host has another line with a readable key. A `@revoked` line may have a host certificate instead of a key, and then counts for the key in it. In every other line, a certificate is a key that cannot be read. A file that exists but cannot be read, is not a regular file, or is larger than 256 MiB, is an error. The two default files in `/etc/ssh` are the exception: bssh ignores them then, as OpenSSH does, and `-v` shows it.
+A line with a key that cannot be read gives a warning if the host has another line with a readable key. A `@revoked` line may have a host certificate instead of a key, and then counts for the key in it. In every other line, a certificate is a key that cannot be read.
+
+If a file exists but cannot be read, is not a regular file, or is larger than 256 MiB, it can have another key for the host. So the host is refused with `yes`, `ask` and `accept-new`. With `StrictHostKeyChecking no`, bssh goes on without the file, as OpenSSH does, and prints one warning for the whole run with the path and the reason. A host that only this file has is a new one then, so it can get a password. The other files count as always: a host with another key there gets the [limits](#a-changed-key-with-stricthostkeychecking-no), and a `@revoked` key is refused. bssh does not write to such a file. The two default files in `/etc/ssh` are ignored in every mode, and `-v` shows it. A file of `RevokedHostKeys` that cannot be read refuses every host in every mode.
 
 These differences from OpenSSH are intended:
 

@@ -37,6 +37,8 @@ use super::host_certificate::CertificateVerdict;
 use super::host_key_question::{NewKey, QuestionSlot, with_answers};
 use super::host_verification::{Changed, CheckMode, HostKeyTrust, KeyCheck, Verdict};
 use super::jump_host_key::{Contradiction, JumpHostKeyCheck};
+#[cfg(test)]
+use super::known_hosts_file::Unreadable;
 use super::known_hosts_file::{HostName, KnownHostsLookup, Purpose, look_up};
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
@@ -2295,6 +2297,7 @@ impl Client {
                     &mut config,
                     &policy,
                     ssh_config.host_key_alias.as_deref(),
+                    &server_check,
                 )
                 .await?;
             }
@@ -2357,6 +2360,7 @@ impl Client {
                 &mut config,
                 &policy,
                 ssh_config.host_key_alias.as_deref(),
+                &server_check,
             )
             .await?;
         }
@@ -3507,12 +3511,7 @@ impl ClientHandler {
         sshfp: super::sshfp::SshfpDecision,
     ) -> Result<HostVerification, super::Error> {
         let files = &self.known_hosts_files(method);
-        let mode = match method {
-            ServerCheckMethod::NoCheck => CheckMode::NoCheck,
-            ServerCheckMethod::AskKnownHostsFiles { .. } => CheckMode::Ask,
-            method if method_is_accept_new(method) => CheckMode::AcceptNew,
-            _ => CheckMode::Strict,
-        };
+        let mode = check_mode(method);
         let check = KeyCheck { key, files, mode };
         if sshfp == super::sshfp::SshfpDecision::Accept {
             check.ensure_not_revoked(hostname, port, command_output.as_deref())?;
@@ -3623,6 +3622,7 @@ pub(crate) async fn apply_known_hosts_command_order(
     config: &mut Config,
     policy: &KnownHostRuntimePolicy,
     host_key_alias: Option<&str>,
+    server_check: &ServerCheckMethod,
 ) -> Result<(), super::Error> {
     let hostname = host_key_alias.unwrap_or(&policy.target_host);
     let lookup_port = if host_key_alias.is_some() {
@@ -3676,6 +3676,7 @@ pub(crate) async fn apply_known_hosts_command_order(
         files,
         command_output.as_deref(),
         Purpose::Certificate,
+        check_mode(server_check).unreadable(),
     );
     let lookup = match lookup {
         Ok(lookup) => lookup,
@@ -3824,6 +3825,18 @@ fn check_host_ip_address(
         && !host.ip().is_unspecified()
         && address != policy.target_host)
         .then_some(address)
+}
+
+fn check_mode(mut method: &ServerCheckMethod) -> CheckMode {
+    while let ServerCheckMethod::HostKeyAlias { method: inner, .. } = method {
+        method = inner;
+    }
+    match method {
+        ServerCheckMethod::NoCheck => CheckMode::NoCheck,
+        ServerCheckMethod::AskKnownHostsFiles { .. } => CheckMode::Ask,
+        method if method_is_accept_new(method) => CheckMode::AcceptNew,
+        _ => CheckMode::Strict,
+    }
 }
 
 fn method_is_accept_new(method: &ServerCheckMethod) -> bool {
@@ -4390,7 +4403,7 @@ impl ClientHandler {
                     cert,
                     hostname,
                     port,
-                    &paths,
+                    (&paths, check_mode(method).unreadable()),
                     certificate_command_output.as_deref(),
                     &self.policy.ca_signature_algorithms,
                     revoked_host_keys,
@@ -4808,7 +4821,7 @@ mod known_host_policy_tests {
         let files = [path.to_string_lossy().into_owned()];
         let stored_keys = |hostname, port| {
             let host = HostName::new(hostname, port);
-            let lookup = look_up(&host, &files, None, Purpose::Key).unwrap();
+            let lookup = look_up(&host, &files, None, Purpose::Key, Unreadable::IsError).unwrap();
             lookup.key_types().len()
         };
         assert_eq!(stored_keys("shared-alias", None), 1);
@@ -4887,7 +4900,7 @@ mod known_host_policy_tests {
 
         let types = |hostname, port| {
             let host = HostName::new(hostname, Some(port));
-            let lookup = look_up(&host, &paths, None, Purpose::Key).unwrap();
+            let lookup = look_up(&host, &paths, None, Purpose::Key, Unreadable::IsError).unwrap();
             lookup.key_types()
         };
         let algorithms = types("node.example", 2222);

@@ -417,11 +417,11 @@ mod tests {
 
     /// The keys that a file has for a host at port 22, with their lines.
     fn stored_keys(hostname: &str, path: &std::path::Path) -> Vec<(usize, PublicKey)> {
-        use super::super::known_hosts_file::{Purpose, look_up};
+        use super::super::known_hosts_file::{Purpose, Unreadable, look_up};
 
         let host = HostName::new(hostname, None);
         let files = [path.to_string_lossy().into_owned()];
-        let lookup = look_up(&host, &files, None, Purpose::Key).unwrap();
+        let lookup = look_up(&host, &files, None, Purpose::Key, Unreadable::IsError).unwrap();
         lookup
             .keys()
             .iter()

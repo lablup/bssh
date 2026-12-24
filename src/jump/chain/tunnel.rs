@@ -179,12 +179,21 @@ async fn open_jump_host(
         original_host,
         jump_host.effective_port(),
     );
+    // SECURITY: Always verify host keys for jump hosts to prevent MITM attacks
+    let check_method = crate::ssh::known_hosts::get_check_method_for_target(
+        ssh_connection_config.strict_host_key_checking,
+        ssh_connection_config,
+        &jump_host.host,
+        jump_host.effective_port(),
+        &jump_host.effective_user(),
+    );
     let mut config = ssh_connection_config.to_russh_config();
     if ssh_connection_config.order_host_key_algorithms {
         apply_known_hosts_command_order(
             &mut config,
             &policy,
             ssh_connection_config.host_key_alias.as_deref(),
+            &check_method,
         )
         .await?;
     }
@@ -207,15 +216,6 @@ async fn open_jump_host(
             jump_host.effective_port()
         )
     })?;
-
-    // SECURITY: Always verify host keys for jump hosts to prevent MITM attacks
-    let check_method = crate::ssh::known_hosts::get_check_method_for_target(
-        ssh_connection_config.strict_host_key_checking,
-        ssh_connection_config,
-        &jump_host.host,
-        jump_host.effective_port(),
-        &jump_host.effective_user(),
-    );
 
     let handler =
         ClientHandler::new_with_policy(jump_host.host.clone(), socket_addr, check_method, policy)
@@ -376,16 +376,6 @@ async fn open_destination(
         destination_host,
         destination_port,
     );
-    let mut config = ssh_connection_config.to_russh_config();
-    if ssh_connection_config.order_host_key_algorithms {
-        apply_known_hosts_command_order(
-            &mut config,
-            &policy,
-            ssh_connection_config.host_key_alias.as_deref(),
-        )
-        .await?;
-    }
-    let config = Arc::new(config);
     let check_method = crate::ssh::known_hosts::get_check_method_for_target(
         strict_mode,
         ssh_connection_config,
@@ -393,6 +383,17 @@ async fn open_destination(
         destination_port,
         destination_user,
     );
+    let mut config = ssh_connection_config.to_russh_config();
+    if ssh_connection_config.order_host_key_algorithms {
+        apply_known_hosts_command_order(
+            &mut config,
+            &policy,
+            ssh_connection_config.host_key_alias.as_deref(),
+            &check_method,
+        )
+        .await?;
+    }
+    let config = Arc::new(config);
 
     // As in `connect_through_tunnel`, this address only supplies host key
     // verification context and display text for a connection that rides an

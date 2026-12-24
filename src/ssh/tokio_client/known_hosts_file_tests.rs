@@ -77,7 +77,7 @@ fn certificate(key: &PublicKey) -> String {
 
 /// The result for `key` as a word and the number of the line.
 fn result(output: &[u8], host: &HostName, files: &[String], key: &PublicKey) -> (String, usize) {
-    let lookup = look_up(host, files, Some(output), Purpose::Key).unwrap();
+    let lookup = look_up(host, files, Some(output), Purpose::Key, Unreadable::IsError).unwrap();
     let (word, line) = match lookup.check(key) {
         KeyResult::Revoked(line) => ("revoked", line.line),
         KeyResult::Found {
@@ -294,7 +294,14 @@ fn all_files_and_the_command_count() {
     assert_eq!(check(&output, &[&revoking]), "revoked");
 
     let files = [missing, bad, good.clone()];
-    let lookup = look_up(&host, &files, Some(output.as_bytes()), Purpose::Key).unwrap();
+    let lookup = look_up(
+        &host,
+        &files,
+        Some(output.as_bytes()),
+        Purpose::Key,
+        Unreadable::IsError,
+    )
+    .unwrap();
     match lookup.check(&key) {
         KeyResult::Found { line, .. } => {
             assert_eq!((line.file, &*line.path), (Some(2), good.as_str()));
@@ -316,7 +323,14 @@ fn a_shared_line_is_known_as_such() {
     ] {
         let output = format!("{names} {key}\n");
         let host = HostName::new(HOST, None);
-        let lookup = look_up(&host, &[], Some(output.as_bytes()), Purpose::Key).unwrap();
+        let lookup = look_up(
+            &host,
+            &[],
+            Some(output.as_bytes()),
+            Purpose::Key,
+            Unreadable::IsError,
+        )
+        .unwrap();
         match lookup.check(&other) {
             KeyResult::Changed(line) => assert_eq!(line.is_shared, is_shared, "{names}"),
             other => panic!("{names}: {other:?}"),
@@ -348,7 +362,14 @@ fn a_type_counts_by_its_first_key_unless_that_is_revoked() {
             .replace("SECOND", &second)
             .replace("OTHER", &other);
         let host = HostName::new("h", None);
-        let lookup = look_up(&host, &[], Some(output.as_bytes()), Purpose::Key).unwrap();
+        let lookup = look_up(
+            &host,
+            &[],
+            Some(output.as_bytes()),
+            Purpose::Key,
+            Unreadable::IsError,
+        )
+        .unwrap();
         assert_eq!(lookup.key_types(), types, "{lines}");
     }
 }
@@ -719,12 +740,19 @@ fn a_file_without_an_end_is_an_error() {
     let is_possible = |size: &&u64| file.set_len(**size).is_ok();
     assert!(sizes.iter().find(is_possible).is_some());
     let host = HostName::new(HOST, None);
-    let error = look_up(&host, std::slice::from_ref(&path), None, Purpose::Key).unwrap_err();
+    let error = look_up(
+        &host,
+        std::slice::from_ref(&path),
+        None,
+        Purpose::Key,
+        Unreadable::IsError,
+    )
+    .unwrap_err();
     assert!(error.error.to_string().contains("larger than 256 MiB"));
     append_lines(&path, b"line\n", None).unwrap_err();
 
     file.set_len(0).unwrap();
-    assert!(look_up(&host, &[path], None, Purpose::Key).is_ok());
+    assert!(look_up(&host, &[path], None, Purpose::Key, Unreadable::IsError).is_ok());
 }
 
 /// Another program can put a named pipe in the place of a file at any time.
@@ -739,7 +767,7 @@ fn a_named_pipe_does_not_block() {
     // SAFETY: the path is a valid string that lives until the call returns.
     assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
     let host = HostName::new(HOST, None);
-    look_up(&host, &[path], None, Purpose::Key).unwrap_err();
+    look_up(&host, &[path], None, Purpose::Key, Unreadable::IsError).unwrap_err();
 }
 
 #[cfg(unix)]
@@ -752,7 +780,7 @@ fn a_file_that_is_no_file_is_an_error() {
     let host = HostName::new(HOST, None);
     for bad in [&path, folder.0.path(), Path::new("/dev/null")] {
         let files = [missing.clone(), bad.display().to_string()];
-        let error = look_up(&host, &files, None, Purpose::Key).unwrap_err();
+        let error = look_up(&host, &files, None, Purpose::Key, Unreadable::IsError).unwrap_err();
         assert_eq!(error.index, 1, "{bad:?}");
         assert!(ensure_readable(&files[1]).is_err());
     }
@@ -939,7 +967,8 @@ fn arbitrary_content_has_a_result() {
             let _ = read_revoked_key(key_type, encoded);
         }
         for host in &hosts {
-            let from_output = look_up(host, &[], Some(&content), Purpose::Key).unwrap();
+            let from_output =
+                look_up(host, &[], Some(&content), Purpose::Key, Unreadable::IsError).unwrap();
             from_output.check(&key);
             from_output.revocation(&key);
             from_output.authority(&key);

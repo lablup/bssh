@@ -45,7 +45,8 @@ use russh::keys::ssh_key::{Certificate, HashAlg};
 
 use super::error::KnownHostsPlace;
 use super::known_hosts_file::{
-    HostName, Purpose, glob_match_case_sensitive, look_up, read_revoked_key,
+    HostName, Purpose, Unreadable, glob_match_case_sensitive, look_up, read_key_list,
+    read_revoked_key,
 };
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
@@ -67,12 +68,12 @@ const KRL_MAGIC: &[u8] = b"SSHKRL\n\0";
 /// Validate `certificate` for `hostname`/`port` against the configured
 /// known_hosts files, the `KnownHostsCommand` output (consulted after the
 /// files, as OpenSSH loads it into the same host-key set), and the
-/// `RevokedHostKeys` files.
+/// `RevokedHostKeys` files. Only a known_hosts file may be [`Unreadable`].
 pub(super) fn verify_host_certificate(
     certificate: &Certificate,
     hostname: &str,
     port: u16,
-    known_hosts_paths: &[String],
+    (known_hosts_paths, unreadable): (&[String], Unreadable),
     command_output: Option<&[u8]>,
     ca_signature_algorithms: &[String],
     revoked_host_keys: &[String],
@@ -86,6 +87,7 @@ pub(super) fn verify_host_certificate(
         known_hosts_paths,
         command_output,
         Purpose::Certificate,
+        unreadable,
     )
     .map_err(|unreadable| unreadable.report(known_hosts_paths))?;
 
@@ -180,7 +182,8 @@ pub(super) fn check_certificate(
 /// Only the plain-text key list format is supported. A binary KRL cannot be
 /// evaluated by bssh, so a KRL file fails closed: every host key is refused
 /// until the file is replaced with a key list. An unreadable file or line also
-/// fails closed, since the revocation policy cannot be applied.
+/// fails closed, since the revocation policy cannot be applied. This includes a
+/// named pipe, which can block forever and is empty when it is read again.
 pub(super) fn ensure_not_revoked_by_file(
     path: &str,
     keys: &[&PublicKey],
@@ -188,7 +191,7 @@ pub(super) fn ensure_not_revoked_by_file(
     port: u16,
 ) -> Result<(), super::Error> {
     let shown = escape_path(Path::new(path));
-    let contents = match std::fs::read(path) {
+    let contents = match read_key_list(Path::new(path)) {
         Ok(contents) => contents,
         Err(error) => {
             return Err(super::Error::HostKeyRefused(format!(

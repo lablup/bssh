@@ -683,6 +683,60 @@ async fn the_server_is_asked_for_the_type_of_the_stored_key() {
     }
 }
 
+/// Without a check too, and also if another file cannot be read. Else the server
+/// would send a key of another type, which counts as a changed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_read_does_not_hide_the_type_of_the_stored_key() {
+    let algorithm = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    let ecdsa = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+    let host = &Host::start(vec![new_key(), ecdsa.clone()], None).await;
+    for lines in ["", "HostKeyAlias alias"] {
+        let client = Client::new((host, "StrictHostKeyChecking no"), (host, lines));
+        fs::create_dir(client.work.root.join("bad")).unwrap();
+        let name = if lines.is_empty() {
+            host.name()
+        } else {
+            "alias".to_string()
+        };
+        client.write("good", format!("{name} {}\n", public(&ecdsa)));
+        for files in ["ROOT/bad ROOT/good", "ROOT/good ROOT/bad"] {
+            let files = format!("UserKnownHostsFile={files}");
+            for way in [&["target"][..], &["-J", "bastion", "target"]] {
+                let mode = ["-o", "StrictHostKeyChecking=no", "-o", &files];
+                let args = [&mode[..], way, &["true"]].concat();
+                let (success, output) = client.run(&args).await;
+                assert!(success, "{args:?}: {output}");
+                assert!(!output.contains("HAS CHANGED"), "{args:?}: {output}");
+                assert!(output.contains("goes on without"), "{args:?}: {output}");
+            }
+        }
+    }
+}
+
+/// A trusted authority in a file that can be read still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_read_does_not_hide_an_authority() {
+    let (key, authority) = (new_key(), new_key());
+    let certificate = certificate(&key, &authority, u64::MAX);
+    let host = &Host::start(vec![key.clone()], Some(certificate)).await;
+    let lines = "HostKeyAlias node.example\n StrictHostKeyChecking no";
+    let client = Client::new((host, ""), (host, lines));
+    fs::create_dir(client.work.root.join("bad")).unwrap();
+    // The authority vouches for a key that another line contradicts.
+    let trusted = format!("@cert-authority * {}\n", public(&authority));
+    let other = format!("node.example {}\n", public(&new_key()));
+    for (content, is_changed) in [(trusted + &other, false), (other, true)] {
+        client.write("good", &content);
+        let files = "UserKnownHostsFile=ROOT/bad ROOT/good";
+        let (success, output) = client.run(&["-o", files, "target", "true"]).await;
+        assert!(success, "{content}: {output}");
+        assert_eq!(output.contains("HAS CHANGED"), is_changed, "{output}");
+        assert_eq!(client.read("good"), content.as_bytes(), "{output}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_certificate_or_a_revoked_key_does_not_hide_a_stored_key() {
     let algorithm = Algorithm::Ecdsa {

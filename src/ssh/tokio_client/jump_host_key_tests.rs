@@ -240,14 +240,21 @@ fn a_new_key_is_compared_with_the_keys_of_the_file() {
     }
 }
 
-/// The file may revoke the key, so this counts in every mode.
+/// The file may revoke the key, so this counts also if the key is known, but not
+/// with `StrictHostKeyChecking no`.
 #[test]
 fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
     let key = new_key();
     let offered = || key.public_key().clone();
-    for mode in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+    for mode in [
+        StrictHostKeyChecking::Yes,
+        StrictHostKeyChecking::Ask,
+        StrictHostKeyChecking::AcceptNew,
+        StrictHostKeyChecking::No,
+    ] {
         let mut files = Files::new("", &line("", &key));
         files.mode = mode;
+        let expected = (mode != StrictHostKeyChecking::No).then_some((None, UnreadableFile));
         let given = files.path("given");
         // Bytes that are not UTF-8 only matter for their own line.
         fs::write(&given, b"\xff \xff\n").unwrap();
@@ -256,15 +263,52 @@ fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
         fs::remove_file(&given).unwrap();
         assert_eq!(files.refusal(offered()), None);
         fs::create_dir(&given).unwrap();
-        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        assert_eq!(files.refusal(offered()), expected);
         fs::remove_dir(&given).unwrap();
         #[cfg(unix)]
         for target in ["nowhere", "/dev/zero"] {
             std::os::unix::fs::symlink(target, &given).unwrap();
-            assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+            assert_eq!(files.refusal(offered()), expected);
             assert_eq!(files.check().known_algorithms(), (vec![], false));
             fs::remove_file(&given).unwrap();
         }
+    }
+}
+
+/// With `StrictHostKeyChecking no`, the other files count as always.
+#[test]
+fn a_file_that_cannot_be_read_does_not_hide_the_others() {
+    let key = new_key();
+    let mut files = Files::new("", "");
+    files.mode = StrictHostKeyChecking::No;
+    let bad = files.path("bad");
+    fs::create_dir(&bad).unwrap();
+    let (other, revoked) = (line("", &ecdsa_key()), line("@revoked ", &key));
+    let nistp256 = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    for (given, own, expected) in [
+        ("", "", Ok(Contradiction::None)),
+        (&*other, "", Ok(Contradiction::Changed)),
+        (&other, &*line("", &key), Ok(Contradiction::Irrelevant)),
+        (&revoked, &line("", &key), Err((Some(1), Revoked))),
+    ] {
+        fs::write(files.path("given"), given).unwrap();
+        fs::write(files.path("own"), own).unwrap();
+        let mut check = files.check();
+        check.files.insert(0, check.files[0].clone());
+        check.files[0].path = bad.clone();
+        check.own_files.insert(0, bad.clone());
+        if given == other {
+            assert_eq!(check.known_algorithms(), (vec![nistp256.clone()], false));
+        }
+        let offered = key.public_key().clone().into();
+        let result = check.ensure_not_contradicted(&offered, None, false);
+        let result = result.map_err(|error| match error {
+            Error::JumpHostKeyRefused { line, reason, .. } => (line, reason),
+            error => panic!("{error}"),
+        });
+        assert_eq!(result, expected, "{given} {own}");
     }
 }
 
@@ -431,8 +475,7 @@ fn there_is_nothing_to_check_without_a_setting_of_the_destination() {
 /// the detail from the server.
 #[test]
 fn a_message_contains_no_control_characters() {
-    let mut files = Files::new("", "");
-    files.mode = StrictHostKeyChecking::No;
+    let files = Files::new("", "");
     let mut check = files.check();
     check.options.jump_host = "bas\u{1b}[31mtion\r".into();
     check.own_user_file = Some("/tmp/\u{1b}[2Jown\n".into());

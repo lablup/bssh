@@ -256,8 +256,10 @@ for the jump host, its address is looked up too. If the jump host has keys of
 several types and its own files have none,
 .B bssh
 asks for a type that the file has. A file that cannot be read, or is not a regular
-file, refuses the jump host in every mode. A file without a line for the jump host,
-or one that does not exist, changes nothing.
+file, refuses the jump host, but does not count with
+.B StrictHostKeyChecking no
+for the jump host. A file without a line for the jump host, or one that does not
+exist, changes nothing.
 .IP
 .B StrictHostKeyChecking yes
 or ask in the ssh_config block of the destination does not apply to its jump hosts. If a
@@ -1247,9 +1249,15 @@ Files with the keys of known hosts, separated by spaces. The defaults are
 ~/.ssh/known_hosts and ~/.ssh/known_hosts2 for the user, and
 /etc/ssh/ssh_known_hosts and /etc/ssh/ssh_known_hosts2 for the system. Each
 option replaces only its own two files. All files count as one list, and new
-keys go to the first user file. A file that exists but cannot be read, is not a
-regular file, or is larger than 256 MiB, is an error, except for the two default
-files of the system.
+keys go to the first user file.
+.IP
+If a file exists but cannot be read, is not a regular file, or is larger than
+256 MiB, the host is refused, because the file can have another key for it. With
+.BR "StrictHostKeyChecking no" ,
+.B bssh
+goes on without the file, as OpenSSH does, does not write to it, and prints one
+warning for the whole run with the path and the reason. The other files count as
+always. The two default files of the system are ignored in every mode.
 .IP
 Lines are read as in OpenSSH: any number of spaces and tabs separates fields,
 letter case does not matter in names, and a list of names may contain patterns
@@ -1339,7 +1347,7 @@ line or by RevokedHostKeys. On a non-default port a @cert-authority line naming 
 
 .TP
 .B RevokedHostKeys
-One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
+One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read or is not a regular file, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
 
 .TP
 .B HostKeyAlias

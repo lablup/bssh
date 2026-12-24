@@ -904,6 +904,193 @@ async fn a_key_is_stored_in_the_current_directory() {
     assert_eq!(client.read("store"), one.line(), "{output}");
 }
 
+// ------------------------------------------------------ a file that is not usable
+
+const GOES_ON: &str = "StrictHostKeyChecking is no, so bssh goes on without";
+
+/// Paths that exist but are no usable known_hosts files, and the reasons. `root`
+/// can read a file without access rights.
+fn unusable_stores(client: &Client) -> Vec<(&'static str, &'static str)> {
+    let path = |name: &str| client.0.root.join(name);
+    fs::create_dir(path("directory")).unwrap();
+    nix::unistd::mkfifo(&path("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::os::unix::fs::symlink("nowhere", path("dangling")).unwrap();
+    client.write("large", "# mine\n");
+    let large = fs::File::options().write(true).open(path("large")).unwrap();
+    large.set_len(257 << 20).unwrap();
+    client.write("closed", "# mine\n");
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    client.write("write-only", "# mine\n");
+    fs::set_permissions(path("write-only"), fs::Permissions::from_mode(0o200)).unwrap();
+    let mut stores = vec![
+        ("directory", "not a regular file"),
+        ("pipe", "not a regular file"),
+        ("dangling", "No such file"),
+        ("large", "larger than 256 MiB"),
+    ];
+    if fs::read(path("closed")).is_err() {
+        stores.extend([("closed", "denied"), ("write-only", "denied")]);
+    }
+    stores
+}
+
+/// What a test must not change: kind, mode, size and time of a path.
+fn state(client: &Client, name: &str) -> String {
+    let metadata = fs::symlink_metadata(client.0.root.join(name)).unwrap();
+    let (kind, mode) = (metadata.file_type(), metadata.permissions().mode());
+    let modified = metadata.modified().unwrap();
+    format!("{kind:?} {mode:o} {} {modified:?}", metadata.len())
+}
+
+/// As in OpenSSH, `no` goes on, because it would accept any key of the file too.
+/// All other modes refuse, because the file can have another key for the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cannot_be_read_only_refuses_hosts_if_keys_are_checked() {
+    let hosts = [
+        Host::start("a", Mode::AcceptKey).await,
+        Host::start("b", Mode::AcceptKey).await,
+        Host::start("c", Mode::AcceptKey).await,
+    ];
+    let client = Client::new(&[(&hosts[0], ""), (&hosts[1], ""), (&hosts[2], "")], "");
+    let root = client.0.root.display().to_string();
+    for (store, why) in unusable_stores(&client) {
+        let before = state(&client, store);
+        let user_file = format!("UserKnownHostsFile={root}/{store}");
+        let problem = format!("cannot read {root}/{store}: ");
+        for mode in ["no", "off", "accept-new", "ask", "yes"] {
+            let is_accepted = matches!(mode, "no" | "off");
+            let mode = format!("StrictHostKeyChecking={mode}");
+            let args = ["-o", &user_file, "-o", &mode, "--stream", "-H", "a,b,c"];
+            let (success, output) = client.run(&[&args[..], &["true"]].concat()).await;
+            assert_eq!(success, is_accepted, "{store} {mode}: {output}");
+            // One warning for the run, but an error for each host.
+            let count = if is_accepted { 1 } else { hosts.len() };
+            for text in [&problem, why] {
+                assert_eq!(output.matches(text).count(), count, "{text}: {output}");
+            }
+            assert_eq!(output.contains(GOES_ON), is_accepted, "{output}");
+            for text in [NOT_STORED, "Permanently added", "ERROR", "WARN"] {
+                assert!(!output.contains(text), "{store} {mode}: {output}");
+            }
+            for host in &hosts {
+                let used: &[&str] = if is_accepted { &["key", "exec"] } else { &[] };
+                assert_eq!(host.take_events(), used, "{store} {mode}: {output}");
+            }
+            assert_eq!(state(&client, store), before, "{mode}: {output}");
+            let lock = client.0.root.join(format!("{store}.lock"));
+            assert!(!lock.exists() || !is_accepted, "{store} {mode}");
+        }
+    }
+    assert!(!client.0.root.join("nowhere").exists());
+}
+
+/// The same for the default file, and for each way to use a host. A password is
+/// sent, as to any new host.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_way_works_without_a_check_if_the_store_cannot_be_read() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let code = Host::start("code", Mode::Code).await;
+    let password = "PreferredAuthentications password";
+    let client = Client::new(&[(&one, ""), (&code, password)], NO);
+    fs::create_dir(client.0.root.join(STORE)).unwrap();
+    let is_warned = |output: &str| {
+        assert_eq!(output.matches(GOES_ON).count(), 1, "{output}");
+        assert!(!output.contains("disabled"), "{output}");
+    };
+
+    let (success, output) = client.run(&["one", "true"]).await;
+    assert!(success, "{output}");
+    is_warned(&output);
+    assert_eq!(one.take_events(), ["key", "exec"], "{output}");
+    let (success, output) = client.run_on_tty(&["one"], &[]).await;
+    assert!(success, "{output}");
+    is_warned(&output);
+    assert_eq!(one.take_events(), ["key", "shell"], "{output}");
+    // The server ends a transfer once it has started.
+    client.write("file", "");
+    for transfer in [["upload", "file", "/tmp/"], ["download", "/tmp/file", "."]] {
+        let args = [&["-H", "one"][..], &transfer].concat();
+        let (_, output) = client.run(&args).await;
+        is_warned(&output);
+        let events = one.take_events();
+        assert!(events.contains(&"sftp".to_string()), "{events:?}: {output}");
+    }
+    let replies = [("password: ", "fallback\n")];
+    let (success, output) = client.run_on_tty(&["code", "true"], &replies).await;
+    assert!(success, "{output}");
+    is_warned(&output);
+}
+
+/// The other files count as always.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readable_file_counts_beside_one_that_cannot_be_read() {
+    let one = Host::start("one", Mode::Code).await;
+    let client = Client::new(&[(&one, "")], NO);
+    let root = client.0.root.display().to_string();
+    fs::create_dir(client.0.root.join("bad")).unwrap();
+    let new = String::new();
+    let revoked = format!("@revoked {}", one.line());
+    for files in [
+        format!("UserKnownHostsFile={root}/bad {root}/good"),
+        format!("UserKnownHostsFile={root}/good {root}/bad"),
+        format!("GlobalKnownHostsFile={root}/bad {root}/good"),
+    ] {
+        for (line, is_accepted, is_changed) in [
+            (&one.line(), true, false),
+            (&new, true, false),
+            (&one.other_line(), false, true),
+            (&revoked, false, false),
+        ] {
+            client.write("good", line);
+            fs::write(client.0.root.join(STORE), "").unwrap();
+            let method = "PreferredAuthentications=password";
+            let args = ["--password", "-o", &files, "-o", method, "one", "true"];
+            let mut command = client.command(&args);
+            command.env("BSSH_PASSWORD", "fallback");
+            let (success, output) = client.0.run_without_tty(command, Stdio::null()).await;
+            assert_eq!(success, is_accepted, "{files} {line}: {output}");
+            assert_eq!(output.matches(GOES_ON).count(), 1, "{output}");
+            assert_eq!(output.contains("HAS CHANGED"), is_changed, "{output}");
+            assert_eq!(output.contains(PASSWORDS_OFF), is_changed, "{output}");
+            let is_revoked = line.starts_with('@');
+            assert_eq!(output.contains("REVOKED HOST KEY"), is_revoked, "{output}");
+            let events = one.take_events();
+            let has_password = events.iter().any(|event| event.starts_with("password"));
+            assert_eq!(has_password, is_accepted, "{events:?}: {output}");
+            // A new key goes to the first user file, if that one can be read.
+            let is_first = files.starts_with(&format!("UserKnownHostsFile={root}/good"));
+            let is_stored = line.is_empty() && is_first;
+            let expected = if is_stored { one.line() } else { line.clone() };
+            assert_eq!(client.read("good"), expected, "{files}: {output}");
+        }
+    }
+}
+
+/// Such a file is there to refuse keys, so it counts in every mode, as in
+/// OpenSSH.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_list_that_cannot_be_read_refuses_hosts_in_every_mode() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "");
+    let root = client.0.root.display().to_string();
+    for (list, why) in unusable_stores(&client) {
+        for mode in ["no", "off", "accept-new", "yes"] {
+            client.write(STORE, &one.line());
+            let mode = format!("StrictHostKeyChecking={mode}");
+            let option = format!("RevokedHostKeys={root}/{list}");
+            let args = ["-o", &mode, "-o", &option, "one", "true"];
+            let (success, output) = client.run(&args).await;
+            assert!(!success, "{list} {mode}: {output}");
+            let problem = format!("cannot read {root}/{list}, a file of RevokedHostKeys: ");
+            for text in [&problem, why] {
+                assert!(output.contains(text), "{list} {mode}: {output}");
+            }
+            assert!(!output.contains(GOES_ON), "{list} {mode}: {output}");
+            assert!(one.take_events().is_empty(), "{list} {mode}: {output}");
+        }
+    }
+}
+
 // ---------------------------------------------------------- one message for each
 
 /// The error says everything, so the log on the terminal does not repeat it.
