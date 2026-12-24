@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Client, Files, Server, USER, connect, has_openssh, run};
+use bssh_server::{Client, Files, Running, Server, USER, connect, has_openssh, run};
 
 fn filter(rules: Value) -> Value {
     json!({ "filter": { "enabled": true, "rules": rules } })
@@ -962,6 +962,49 @@ fn scp_keeps_times() {
                 assert_eq!(modified, old, "{protocol}: {}", path.display());
             }
         }
+    }
+}
+
+/// A private file is private before its content arrives, with each way to find
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_files_have_their_mode_from_the_start() {
+    for kind in ["plain", "root", "filter"] {
+        let files = Files::new();
+        directory(&files, "");
+        let change = match kind {
+            "root" => json!({ "sftp": { "root": files.text("home/data") } }),
+            "filter" => filter(json!([{ "min_size": 1_000_000, "action": "deny" }])),
+            _ => json!({}),
+        };
+        let server = Server::start_with(files, change);
+        let (top, host_top) = match kind {
+            "root" => (String::new(), String::new()),
+            _ => (server.files.text("home/data"), "data".to_string()),
+        };
+        let sftp = Sftp::start(&server).await;
+        let private = |mode| attributes(|it| it.permissions = Some(mode));
+        let file = format!("{top}/by-sftp");
+        works(kind, sftp.session.open(file, NEW, private(0o100_400)).await);
+        let new = format!("{top}/directory");
+        works(kind, sftp.session.mkdir(new, private(0o1700)).await);
+        assert_eq!(mode(&server.files, "by-sftp"), 0o400, "{kind}");
+        assert_eq!(mode(&server.files, "directory"), 0o700, "{kind}");
+        if !has_openssh() {
+            continue;
+        }
+        let mut client = server.ssh(&[], &format!("scp -t {host_top}/by-scp"));
+        client.stdin(Stdio::piped());
+        let mut client = Running::start(client);
+        let mut input = client.process.stdin.take().unwrap();
+        std::io::Write::write_all(&mut input, b"C0600 7 name\n").unwrap();
+        let path = server.files.path("home/data/by-scp");
+        client.wait_for("no file", |_| path.exists());
+        assert_eq!(mode(&server.files, "by-scp"), 0o600, "{kind}");
+        std::io::Write::write_all(&mut input, b"content\0").unwrap();
+        drop(input);
+        assert_eq!(client.finish().status.code(), Some(0), "{kind}");
+        assert_eq!(content(&server.files, "by-scp").unwrap(), "content");
     }
 }
 

@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`upload` and `download` keep the access mode of a file or directory, as `scp` does without `-p`.** A new one has the mode of its source, less what the umask takes away, from its start. It had the default mode, so for example a program was not executable. One that exists keeps its mode (#417).
 - `download` does not write through a local link in the place of a file or directory that it saves. This is an error now that names the link. The destination itself can be a link (#417).
 - bssh-server creates the files and directories of SFTP clients with the mode that the client asks for, less what its umask takes away, as OpenSSH does (#417).
+- A file that `scp -O` sends to bssh-server has its mode from the start, and not only after its content (#410).
 - Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `LocalLink`, `AtPath` and `SameLocalName`. `SftpClient` has `open_with_mode`, `upload_with_mode`, `stat` and `set_mode`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
 
 ### Improvements

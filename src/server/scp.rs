@@ -865,7 +865,8 @@ impl ScpHandler {
         // Create/open the file
         let open = move || {
             let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
-            Ok(place.open(flags)?)
+            // As with SFTP, a private file is private before its data arrives.
+            Ok(place.open_new(flags, mode)?)
         };
         let file = blocking(open).await.map_err(|problem| match problem {
             Problem::Refused => anyhow::anyhow!("Permission denied"),
@@ -979,7 +980,7 @@ impl ScpHandler {
             if !is_new {
                 return Ok(place);
             }
-            match place.create_directory(0o777) {
+            match place.create_directory(safe_mode) {
                 Ok(()) => place.set_mode(safe_mode)?,
                 // Directory already exists, which is acceptable
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
