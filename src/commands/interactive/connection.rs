@@ -794,6 +794,7 @@ Host beta
             request_pty: false,
             stdin_null: false,
             request: SessionRequest::Shell,
+            escape_char: Default::default(),
         };
 
         assert_eq!(

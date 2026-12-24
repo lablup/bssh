@@ -27,6 +27,7 @@ pub mod connection;
 #[cfg(test)]
 mod connection_tests;
 pub mod error;
+pub(crate) mod exchange;
 pub mod file_transfer;
 mod host_certificate;
 mod host_key_type;
@@ -36,7 +37,7 @@ mod keyboard_interactive;
 mod known_hosts_command;
 pub(crate) mod login_prompt;
 pub(crate) mod login_wait;
-mod process_stdin;
+pub(crate) mod process_stdin;
 mod proxy_command;
 mod read_ahead;
 mod security_key_signer;
@@ -63,6 +64,7 @@ pub use connection::{
 pub use error::{Error, JumpHostKeyRefusal, TransportIntegrityCause};
 pub(crate) use proxy_command::is_direct_proxy_jump;
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
+pub(crate) use session::TerminalRequest;
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;
 
 // Re-export russh types commonly used with this module

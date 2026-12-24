@@ -36,5 +36,7 @@ pub use control::{
 };
 pub use handler::BsshHandler;
 pub use pool::ConnectionPool;
-pub use session_policy::{CliTtyMode, SessionPolicy, SessionPurpose, SessionRequest};
+pub use session_policy::{
+    CliTtyMode, EscapeChar, LEFT_SESSION_STATUS, SessionPolicy, SessionPurpose, SessionRequest,
+};
 pub use ssh_config::{SshConfig, SshHostConfig};

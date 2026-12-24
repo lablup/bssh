@@ -95,6 +95,43 @@ impl SshClient {
         }
     }
 
+    /// Connect and run the session of `config` on the terminal of the user, for
+    /// which [`crate::ssh::SessionPolicy::uses_local_terminal`] has to hold.
+    ///
+    /// Without a timeout in `config`, there is no limit, because the user can
+    /// see and end the session.
+    pub async fn connect_and_run_on_terminal(
+        &mut self,
+        config: &ConnectionConfig<'_>,
+        sudo_password: Option<&SudoPassword>,
+    ) -> Result<u32> {
+        let policy = config
+            .session_policy
+            .context("A session on the terminal needs a policy")?;
+        let client = self.connect_authenticated(config).await?;
+        let operation = async {
+            policy.run_local_command().await?;
+            let session = client.run_session_on_terminal(policy, sudo_password);
+            let status = match config.timeout_seconds {
+                None | Some(0) => session.await,
+                Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), session)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Command execution timeout: The session did not end within {seconds} seconds on {}:{}",
+                            self.host, self.port
+                        )
+                    })?,
+            };
+            let status = status.with_context(|| {
+                format!("The session on {}:{} failed", self.host, self.port)
+            })?;
+            Ok(status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS))
+        }
+        .await;
+        self.finish_with_disconnect(&client, operation).await
+    }
+
     /// Connect and expose a remote `direct-tcpip` channel on local stdio.
     ///
     /// This is intentionally separate from command/session execution: `-W`

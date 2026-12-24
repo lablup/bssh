@@ -55,7 +55,9 @@ The PTY implementation provides true terminal emulation for interactive SSH sess
 
 1. **PTY Session (`pty/session/*`, Refactored, Enhanced)**
  - **Module Structure:**
- - `session/session_manager.rs` - Core session management (~400 lines)
+ - `session/session_manager.rs` - Requests of a shell session
+ - `session/local_terminal.rs` - The local terminal of every session with a remote one: input, signals, window size, output
+ - `session/local_escape.rs` - Escape commands of the user, such as `~.`
  - `session/input.rs` - Input event handling (193 lines)
  - `session/constants.rs` - Terminal key sequences and buffers (105 lines)
  - `session/terminal_modes.rs` - Terminal mode configuration (91 lines)
@@ -205,6 +207,14 @@ To validate outer-TUI preservation in Ghostty and Kitty or WezTerm:
 2. Launch `bssh` from that TUI, enable different remote flags with `printf '\033[=31u'`, and exit normally.
 3. Verify the outer TUI receives the same keyboard encoding it used before launching bssh and that its alternate-screen contents were not cleared by an unnecessary `1049l`/`1049h` round trip.
 4. Repeat after abrupt transport loss and local `~.`. From an ordinary main-screen shell, disconnect after remote `printf '\033[?1049h'` and verify bssh safely returns with `1049l`; from an outer alternate-screen TUI, use remote `printf '\033[?1049l'` and verify cleanup returns with mode 47 without clearing the outer buffer.
+
+### One terminal layer for all sessions
+
+A shell, a command with `-t`, the first session of a control master and a session on a running one all use `LocalTerminal`, and `ssh/tokio_client/exchange.rs` relays between it and the channel. A shell also saves and filters the terminal protocols described above, while a command only changes the mode, as OpenSSH does.
+
+`utils/tty/session.rs` owns the mode of the terminal. One thread waits for keys and signals with `select`, which unlike `poll` also works for `/dev/tty` on macOS. SIGHUP, SIGINT, SIGQUIT and SIGTERM put the mode back and then have their default action, SIGTSTP and `~^Z` put it back while the process is stopped, and an `atexit` handler covers `exit` and panics. A prompt pauses the thread, so an answer never goes to the remote side.
+
+`SilentTerminal` only turns the echo off. It is used where remote terminals exist but nothing reads the input, as with several hosts.
 
 ### Performance Characteristics
 

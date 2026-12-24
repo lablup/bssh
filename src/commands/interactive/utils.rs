@@ -109,6 +109,7 @@ mod tests {
                 request_pty: false,
                 stdin_null: false,
                 request: crate::ssh::SessionRequest::Shell,
+                escape_char: Default::default(),
             }),
             ssh_connection_config: SshConnectionConfig::default(),
             ssh_connection_config_resolver: Default::default(),

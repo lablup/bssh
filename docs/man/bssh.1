@@ -98,8 +98,13 @@ or
 .BR \-c ,
 do not apply, because the connection exists already, and
 .B \-\-password
-gives a warning. The command timeout in the configuration file does not apply either. In addition:
+gives a warning. A session ends with its client, and
+.B ControlPersist
+counts from then. In addition:
 .RS
+.IP \[bu] 2
+.B \-M
+makes its own connection and does not share it, with the message "ControlSocket PATH already exists, disabling multiplexing".
 .IP \[bu] 2
 .BR \-L ,
 .B \-R
@@ -119,7 +124,14 @@ Commands with
 .B \-\-output\-dir
 make their own connection and do not become a master. With
 .BR "\-O proxy" ,
-these options are an error.
+these options are an error. A timeout in the configuration file has the same effect as
+.BR \-\-timeout ,
+except that it gives a warning with
+.B \-O proxy
+and does not apply with
+.BR \-f .
+.B \-\-timeout 0
+turns it off.
 .IP \[bu] 2
 .B \-N
 makes its own connection and holds it until it is interrupted. With
@@ -180,7 +192,32 @@ Quiet mode (suppress non-error messages)
 
 .TP
 .BR \-t
-Force pseudo-terminal allocation
+Force pseudo-terminal allocation. With one destination, the local terminal is in raw mode during the session, and the remote one has its size and type. With several hosts or
+.BR \-\-output\-dir ,
+what is typed is neither shown nor passed on.
+.IP
+At the beginning of a line,
+.B ~.
+leaves the session with status 255,
+.B ~^Z
+suspends bssh,
+.B ~?
+lists these commands, and
+.B ~~
+sends one
+.BR ~ .
+
+.TP
+.BR \-e " " \fIescape_char\fR
+Use another escape character than
+.BR ~ :
+one character,
+.B ^
+and a letter for a control character, or
+.BR none .
+Equivalent to the
+.I EscapeChar
+SSH configuration directive.
 
 .TP
 .BR \-T
@@ -599,7 +636,7 @@ Note: -p is now used for port (SSH compatibility)
 .TP
 .BR \-\-timeout " " \fISECONDS\fR
 Command execution timeout in seconds. Set to 0 for unlimited execution time.
-Default is 300 seconds (5 minutes).
+Default is 300 seconds (5 minutes), and unlimited for a session on the local terminal.
 .br
 Example: --timeout 60 (1 minute timeout)
 

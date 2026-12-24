@@ -521,6 +521,7 @@ mod tests {
                         request_pty: false,
                         stdin_null: true,
                         request: SessionRequest::Exec("true".into()),
+                        escape_char: Default::default(),
                     },
                     None,
                 )
@@ -533,6 +534,7 @@ mod tests {
                 request_pty: false,
                 stdin_null: false,
                 request: SessionRequest::Exec("true".into()),
+                escape_char: Default::default(),
             },
         };
         let expected = event.clone();

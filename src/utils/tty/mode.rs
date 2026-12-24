@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
-use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, SetArg, Termios};
+use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, OutputFlags, SetArg, Termios};
 
 // -------------------------------------------------------------- terminal mode
 
@@ -60,6 +60,18 @@ extern "C" fn restore_at_exit() {
         let _ = set_and_flush(file, previous);
     }
     *terminal = Terminal::Exiting;
+    // After the prompt, whose previous mode may be that of a session.
+    let _ = super::session::leave();
+}
+
+/// Let `exit` restore what a prompt or a session changed.
+pub(super) fn restore_when_exiting() {
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| {
+        // SAFETY: the callback is a plain function that does not unwind.
+        // Without it a failed registration only loses the restoration.
+        unsafe { libc::atexit(restore_at_exit) };
+    });
 }
 
 /// Line input with or without echo; dropping it, or leaving the process with
@@ -70,13 +82,7 @@ pub(super) struct AnswerMode {
 
 impl AnswerMode {
     pub(super) fn enter(file: &File, echo: bool) -> io::Result<Self> {
-        static AT_EXIT: Once = Once::new();
-        AT_EXIT.call_once(|| {
-            // SAFETY: the callback is a plain function that does not unwind.
-            // Without it a failed registration only loses the restoration.
-            unsafe { libc::atexit(restore_at_exit) };
-        });
-
+        restore_when_exiting();
         let mut terminal = terminal();
         if matches!(*terminal, Terminal::Exiting) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -85,6 +91,8 @@ impl AnswerMode {
         let mut mode = previous.clone();
         // Another part of the process may hold the terminal in raw mode.
         mode.input_flags.insert(InputFlags::ICRNL);
+        mode.output_flags
+            .insert(OutputFlags::OPOST | OutputFlags::ONLCR);
         mode.local_flags
             .insert(LocalFlags::ICANON | LocalFlags::ISIG);
         mode.local_flags.set(LocalFlags::ECHO, echo);
@@ -199,7 +207,10 @@ impl SignalWatch {
     pub(crate) fn release_and_raise(self) -> io::Result<Vec<Signal>> {
         let caught = self.release();
         for caught in &caught {
-            if caught.raise {
+            if caught.signal == Signal::SIGTSTP && super::session::is_active() {
+                // The action of a session would only take effect later.
+                super::session::suspend();
+            } else if caught.raise {
                 raise(caught.signal)?;
             }
         }

@@ -34,13 +34,23 @@ pub enum ControlMessage {
     Request(ControlRequest),
     Response(ControlResponse),
     Data(ControlData),
+    /// The window of the client has another size. Only for a master that said
+    /// `resizes` in [`ControlResponseKind::SessionOpened`].
+    Resize(WindowSize),
+}
+
+/// The size of the terminal of a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub columns: u32,
+    pub rows: u32,
 }
 
 impl ControlMessage {
     fn validate(&self) -> Result<(), ControlProtocolError> {
         match self {
             Self::Request(request) => request.validate(),
-            Self::Response(_) => Ok(()),
+            Self::Response(_) | Self::Resize(_) => Ok(()),
             Self::Data(data) => data.validate(),
         }
     }
@@ -112,6 +122,9 @@ pub struct SessionOpenRequest {
     pub policy: SessionPolicy,
     /// Client-side terminal name used when `policy.request_pty` is true.
     pub terminal: Option<String>,
+    /// The size of that terminal, if it becomes the remote one.
+    #[serde(default)]
+    pub size: Option<WindowSize>,
 }
 
 impl SessionOpenRequest {
@@ -121,7 +134,11 @@ impl SessionOpenRequest {
         policy: SessionPolicy,
         terminal: Option<String>,
     ) -> Result<Self, ControlProtocolError> {
-        let request = Self { policy, terminal };
+        let request = Self {
+            policy,
+            terminal,
+            size: None,
+        };
         request.validate()?;
         Ok(request)
     }
@@ -154,11 +171,26 @@ pub struct ControlResponse {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ControlResponseKind {
     Ok,
-    Alive { pid: u32 },
-    Info { message: String },
-    SessionOpened { session_id: u64 },
-    ExitStatus { session_id: u64, status: u32 },
-    Error { code: String, message: String },
+    Alive {
+        pid: u32,
+    },
+    Info {
+        message: String,
+    },
+    SessionOpened {
+        session_id: u64,
+        /// Whether the master understands [`ControlMessage::Resize`].
+        #[serde(default)]
+        resizes: bool,
+    },
+    ExitStatus {
+        session_id: u64,
+        status: u32,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// Byte stream represented by a data message.
@@ -287,6 +319,7 @@ mod tests {
             request_pty: false,
             stdin_null: false,
             request: SessionRequest::Exec("printf test".into()),
+            escape_char: Default::default(),
         }
     }
 
@@ -305,6 +338,29 @@ mod tests {
         let (written, decoded) = tokio::join!(write, read);
         written.expect("write succeeds");
         assert_eq!(decoded.expect("read succeeds"), request);
+    }
+
+    /// Earlier versions neither send nor know the newer fields.
+    #[test]
+    fn messages_of_earlier_versions_are_understood() {
+        let request = SessionOpenRequest::new(session_policy(), None).unwrap();
+        let mut old = serde_json::to_value(&request).unwrap();
+        old.as_object_mut().unwrap().remove("size").unwrap();
+        let policy = old["policy"].as_object_mut().unwrap();
+        policy.remove("escape_char").unwrap();
+        assert_eq!(
+            serde_json::from_value::<SessionOpenRequest>(old).unwrap(),
+            request
+        );
+
+        let opened = serde_json::json!({"result": "session_opened", "session_id": 3});
+        assert_eq!(
+            serde_json::from_value::<ControlResponseKind>(opened).unwrap(),
+            ControlResponseKind::SessionOpened {
+                session_id: 3,
+                resizes: false
+            }
+        );
     }
 
     #[tokio::test]

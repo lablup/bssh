@@ -56,6 +56,52 @@ pub enum SessionRequest {
     None,
 }
 
+/// The exit status of a session that the user left with `~.`, as in OpenSSH.
+pub const LEFT_SESSION_STATUS: u32 = 255;
+
+/// `EscapeChar`: the key that, at the start of a line, introduces a command for
+/// bssh itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EscapeChar(Option<u8>);
+
+impl EscapeChar {
+    /// `None` if every key goes to the remote side.
+    #[must_use]
+    pub fn byte(self) -> Option<u8> {
+        self.0
+    }
+}
+
+impl Default for EscapeChar {
+    fn default() -> Self {
+        Self(Some(b'~'))
+    }
+}
+
+impl std::str::FromStr for EscapeChar {
+    type Err = anyhow::Error;
+
+    /// One character, `^` and a letter for a control character, or `none`.
+    fn from_str(value: &str) -> Result<Self> {
+        match *value.as_bytes() {
+            _ if value == "none" => Ok(Self(None)),
+            [byte] => Ok(Self(Some(byte))),
+            [b'^', byte @ 64..128] => Ok(Self(Some(byte & 31))),
+            _ => anyhow::bail!("Bad escape character '{}'", value.escape_debug()),
+        }
+    }
+}
+
+impl std::fmt::Display for EscapeChar {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => formatter.write_str("none"),
+            Some(byte @ ..32) => write!(formatter, "^{}", char::from(byte + 64)),
+            Some(byte) => write!(formatter, "{}", char::from(byte)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionPolicy {
     pub environment: Vec<(String, String)>,
@@ -70,6 +116,9 @@ pub struct SessionPolicy {
     pub request_pty: bool,
     pub stdin_null: bool,
     pub request: SessionRequest,
+    /// Only for the process that has the terminal of the user.
+    #[serde(default)]
+    pub escape_char: EscapeChar,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +138,17 @@ struct TokenContext {
 }
 
 impl SessionPolicy {
+    /// Whether the terminal of the user becomes the remote terminal.
+    #[must_use]
+    pub fn uses_local_terminal(&self) -> bool {
+        use std::io::IsTerminal as _;
+
+        self.request_pty
+            && !self.stdin_null
+            && !matches!(self.request, SessionRequest::None)
+            && std::io::stdin().is_terminal()
+    }
+
     #[must_use]
     pub fn purpose(&self) -> SessionPurpose {
         if self.request_pty {
@@ -243,6 +303,11 @@ impl SessionPolicy {
             interactive,
         )?;
 
+        let escape_char = match config.escape_char.as_deref() {
+            Some(value) => value.parse()?,
+            None => EscapeChar::default(),
+        };
+
         Ok(Self {
             environment,
             local_command,
@@ -250,6 +315,7 @@ impl SessionPolicy {
             request_pty,
             stdin_null,
             request,
+            escape_char,
         })
     }
 

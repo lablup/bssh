@@ -468,3 +468,21 @@ fn local_command_rejects_spaced_remote_user_before_shell_execution() {
     assert!(error.to_string().contains("Unsafe remote user"));
     assert!(!marker.exists());
 }
+
+#[test]
+fn escape_characters_are_those_of_openssh() {
+    for (value, byte) in [
+        ("~", Some(b'~')),
+        ("^A", Some(1)),
+        ("^a", Some(1)),
+        ("^]", Some(0x1d)),
+        ("^", Some(b'^')),
+        ("none", None),
+    ] {
+        assert_eq!(value.parse::<EscapeChar>().unwrap().byte(), byte, "{value}");
+    }
+    for value in ["", "ab", "^1", "NONE", "\u{e9}"] {
+        let error = value.parse::<EscapeChar>().unwrap_err().to_string();
+        assert!(error.starts_with("Bad escape character"), "{error}");
+    }
+}

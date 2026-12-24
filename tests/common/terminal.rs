@@ -346,6 +346,24 @@ fn reply_to(
             Reply::Type(text) | Reply::When(_, text) => {
                 keyboard.write_all(text.as_bytes()).unwrap();
             }
+            Reply::Do(action) => action(),
+            Reply::Resize(rows, columns) => {
+                let size = nix::pty::Winsize {
+                    ws_row: rows,
+                    ws_col: columns,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                // SAFETY: `size` outlives the call, which only reads it.
+                let result = unsafe {
+                    libc::ioctl(
+                        std::os::fd::AsRawFd::as_raw_fd(&keyboard),
+                        libc::TIOCSWINSZ as _,
+                        &size,
+                    )
+                };
+                assert_eq!(result, 0);
+            }
             Reply::Signal(signal) => {
                 let screen = screen.lock().unwrap();
                 let (_, pid) = screen.rsplit_once("pid=").unwrap();
@@ -377,6 +395,9 @@ pub enum Reply {
     When(Box<dyn Fn() -> bool + Send>, &'static str),
     /// Sent to the client that printed its process ID last.
     Signal(Signal),
+    /// The window gets this many rows and columns.
+    Resize(u16, u16),
+    Do(Box<dyn Fn() + Send>),
 }
 
 /// Whether the last `stty -a` in `output` shows a terminal in its usual mode.

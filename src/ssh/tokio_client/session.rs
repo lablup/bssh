@@ -21,10 +21,20 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ssh::{SessionPolicy, SessionRequest};
 
-use super::channel_manager::{
-    CommandExecutedResult, CommandOutput, CommandOutputBuffer, exchange_with_command,
-};
+use super::channel_manager::{CommandExecutedResult, CommandOutput, CommandOutputBuffer};
 use super::connection::{AgentForwardingLease, Client};
+use super::exchange::{Ended, OutputQueue, StreamInput, exchange};
+use crate::pty::{LocalTerminal, SessionInput};
+use crate::security::SudoPassword;
+
+/// The terminal to request, if the session has one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TerminalRequest<'a> {
+    /// The one of this process if there is none.
+    pub(crate) name: Option<&'a str>,
+    /// Columns and rows of the user's terminal, if it becomes the remote one.
+    pub(crate) size: Option<(u32, u32)>,
+}
 
 impl Client {
     pub async fn execute_session_streaming(
@@ -47,35 +57,69 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn execute_session_streaming_with_input<R>(
+    async fn execute_session_streaming_with_input<R>(
         &self,
         policy: &SessionPolicy,
         sender: Sender<CommandOutput>,
         input: R,
     ) -> Result<u32, super::Error>
     where
-        R: AsyncRead + Unpin,
+        R: AsyncRead + Unpin + Send,
     {
-        self.execute_session_streaming_with_input_and_terminal(policy, None, sender, input)
+        let mut input = StreamInput::new(input);
+        self.run_session(policy, TerminalRequest::default(), sender, &mut input)
             .await
     }
 
-    pub(crate) async fn execute_session_streaming_with_input_and_terminal<R>(
+    /// Run a session with any input. An end that the input asks for is
+    /// [`super::Error::CommandDidntExit`].
+    pub(crate) async fn run_session(
         &self,
         policy: &SessionPolicy,
-        terminal: Option<&str>,
+        terminal: TerminalRequest<'_>,
         sender: Sender<CommandOutput>,
-        input: R,
-    ) -> Result<u32, super::Error>
-    where
-        R: AsyncRead + Unpin,
-    {
+        input: &mut impl SessionInput,
+    ) -> Result<u32, super::Error> {
         if matches!(policy.request, SessionRequest::None) {
             return Ok(0);
         }
         let (channel, _agent_forwarding_lease) = self.open_policy_channel(policy, terminal).await?;
-        self.drain_policy_channel_with_input(channel, sender, input)
-            .await
+        match exchange(channel, input, &mut OutputQueue::new(&sender), None).await? {
+            Ended::Remotely(status) => {
+                status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
+            }
+            Ended::Locally => Err(super::Error::CommandDidntExit),
+        }
+    }
+
+    /// Run a session for which [`SessionPolicy::uses_local_terminal`] holds.
+    ///
+    /// Returns `None` if the user left it, and otherwise the exit status.
+    pub async fn run_session_on_terminal(
+        &self,
+        policy: &SessionPolicy,
+        sudo_password: Option<&SudoPassword>,
+    ) -> Result<Option<u32>, super::Error> {
+        let request = TerminalRequest {
+            name: None,
+            size: crate::pty::get_terminal_size().ok(),
+        };
+        let (channel, _agent_forwarding_lease) = self.open_policy_channel(policy, request).await?;
+        let mut terminal = LocalTerminal::open(policy)
+            .map_err(|error| super::Error::IoError(std::io::Error::other(format!("{error:#}"))))?;
+        let ended = exchange(
+            channel,
+            &mut terminal.input,
+            &mut terminal.screen,
+            sudo_password,
+        )
+        .await;
+        terminal.close(matches!(ended, Ok(Ended::Remotely(Some(_)))));
+        match ended? {
+            Ended::Locally => Ok(None),
+            Ended::Remotely(Some(status)) => Ok(Some(status)),
+            Ended::Remotely(None) => Err(self.session_error_or(super::Error::CommandDidntExit)),
+        }
     }
 
     pub async fn execute_session(
@@ -97,10 +141,10 @@ impl Client {
         })
     }
 
-    async fn open_policy_channel(
+    pub(super) async fn open_policy_channel(
         &self,
         policy: &SessionPolicy,
-        terminal: Option<&str>,
+        terminal: TerminalRequest<'_>,
     ) -> Result<(Channel<Msg>, Option<AgentForwardingLease>), super::Error> {
         let channel = self
             .connection_handle
@@ -116,16 +160,21 @@ impl Client {
 
         if policy.request_pty {
             let inherited_terminal;
-            let terminal = match terminal {
-                Some(terminal) => terminal,
+            let name = match terminal.name {
+                Some(name) => name,
                 None => {
                     inherited_terminal =
                         std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string());
                     &inherited_terminal
                 }
             };
+            let modes = terminal
+                .size
+                .map(|_| crate::pty::configure_terminal_modes())
+                .unwrap_or_default();
+            let (columns, rows) = terminal.size.unwrap_or((80, 24));
             channel
-                .request_pty(true, terminal, 80, 24, 0, 0, &[])
+                .request_pty(true, name, columns, rows, 0, 0, &modes)
                 .await
                 .map_err(|source| {
                     self.session_error_or(super::Error::CommandExecution {
@@ -167,19 +216,5 @@ impl Client {
             })
         })?;
         Ok((channel, agent_forwarding_lease))
-    }
-
-    async fn drain_policy_channel_with_input<R>(
-        &self,
-        channel: Channel<Msg>,
-        sender: Sender<CommandOutput>,
-        input: R,
-    ) -> Result<u32, super::Error>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let exit_status = exchange_with_command(channel, &sender, input).await?;
-        drop(sender);
-        exit_status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
     }
 }

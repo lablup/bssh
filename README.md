@@ -150,13 +150,22 @@ bssh -o StrictHostKeyChecking=no user@host
 bssh -Q cipher
 ```
 
-**PTY Session Escape Sequences:**
+**Sessions with a remote terminal:**
 
-Like OpenSSH, bssh supports escape sequences in PTY sessions. These must be typed at the beginning of a line (after pressing Enter):
+With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command. Without `--timeout` or a timeout in the configuration file, such a session has no time limit.
+
+The escape character, `~` by default, starts these commands at the beginning of a line (after pressing Enter):
 
 | Escape | Description |
 |--------|-------------|
-| `~.`   | Disconnect from the remote host |
+| `~.`   | Leave the session, also if the server does not answer anymore. The exit status is 255. In the first session of a control master, this ends the master too |
+| `~^Z`  | Suspend bssh (`fg` continues). Ctrl+Z itself goes to the remote side |
+| `~?`   | List these commands |
+| `~~`   | Send one `~` |
+
+Choose another character with `-e` or `EscapeChar`, for example `-e ^A`, or turn it off with `-e none`. The other escape commands of OpenSSH are not supported.
+
+With several hosts or `--output-dir`, remote terminals get no input, and what is typed meanwhile is neither shown nor passed on.
 
 ### Port Forwarding
 ```bash
@@ -209,14 +218,20 @@ What options do when a master is already running:
 
 | Options | Effect |
 |---------|--------|
+| `-M`, `ControlMaster=yes` | Makes its own connection and does not share it, with the message `ControlSocket PATH already exists, disabling multiplexing` |
 | Command, `-s`, `-n`, `-t`, `-T`, `-f`, `RemoteCommand`, `SessionType`, `SendEnv`, `SetEnv` | As without a master |
 | `-A` | Forwards the agent of the master |
 | `-L`, `-R`, `-D` | Added to the master, until it ends or `-O cancel` removes them. If that fails, bssh prints a warning and makes its own connection. A master with `ControlMaster ask` asks first |
 | `-W` | Makes its own connection and never becomes a master |
 | `--sudo-password`, `--timeout` (other than 0), `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
+| A timeout in the configuration file, with a command and without `--timeout` | The same, except that `-O proxy` gives a warning and `-f` uses the master. `--timeout 0` turns it off |
 | `-N` | Makes its own connection and holds it. With `-f` or `ControlPersist`, it only adds the forwardings to the master and ends |
 | `--password` | Not used, with a warning, because the master is logged in |
-| Options for the connection and the login, such as `-i` and `-c`, and the command timeout in the configuration file | Not used |
+| Options for the connection and the login, such as `-i` and `-c` | Not used |
+
+A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session.
+
+Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
 ### Jump Host Support (ProxyJump)
 ```bash

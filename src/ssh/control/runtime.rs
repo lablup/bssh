@@ -9,36 +9,47 @@
 mod unix {
     use std::collections::BTreeMap;
     use std::io;
+    use std::os::fd::{AsFd as _, OwnedFd};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
     use anyhow::{Context, Result};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Semaphore, mpsc, watch};
     use tokio::task::{JoinHandle, JoinSet};
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::AbortOnDropHandle;
 
     use crate::forwarding::{ForwardingDirective, ForwardingPlan};
+    use crate::pty::{LocalScreen, LocalTerminal, PtyMessage, SessionInput};
     use crate::ssh::ssh_config::diagnostic::escape_field;
+    use crate::ssh::tokio_client::exchange::StreamInput;
     use crate::ssh::tokio_client::login_prompt::{confirm, lock_auth_prompt};
-    use crate::ssh::tokio_client::{AddressFamily, Client, CommandOutput};
-    use crate::ssh::{SessionPolicy, SessionRequest};
+    use crate::ssh::tokio_client::{
+        AddressFamily, Client, CommandOutput, TerminalRequest, process_stdin,
+    };
+    use crate::ssh::{LEFT_SESSION_STATUS, SessionPolicy, SessionRequest};
 
     use super::super::{
         AttachPermission, CONTROL_PROTOCOL_VERSION, ControlCommand, ControlData, ControlDataStream,
-        ControlMessage, ControlOperation, ControlPersist, ControlRequest, ControlResponse,
-        ControlResponseKind, MAX_CONTROL_DATA_BYTES, SessionOpenRequest, bind_control_socket,
+        ControlMessage, ControlOperation, ControlPersist, ControlProtocolError, ControlRequest,
+        ControlResponse, ControlResponseKind, SessionOpenRequest, WindowSize, bind_control_socket,
         connect_control_socket, read_control_message, verify_same_user, write_control_message,
     };
 
     const HELLO_REQUEST_ID: u64 = 0;
     const OPERATION_REQUEST_ID: u64 = 1;
-    const SESSION_PIPE_CAPACITY: usize = 256 * 1024;
     const CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
     const CONTROL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_CONTROL_CLIENTS: usize = 128;
+    /// How often the master looks whether a client is gone whose input has ended.
+    const CLIENT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+    /// How long the end of a session may take after its client is gone.
+    const CLIENT_END_LIMIT: Duration = Duration::from_secs(5);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachOutcome {
@@ -240,11 +251,17 @@ mod unix {
     pub struct AttachedSession {
         stream: UnixStream,
         session_id: u64,
-        stdin_null: bool,
+        policy: SessionPolicy,
+        resizes: bool,
     }
 
     impl AttachedSession {
-        async fn open(mut stream: UnixStream, session: SessionOpenRequest) -> Result<Self> {
+        async fn open(mut stream: UnixStream, mut session: SessionOpenRequest) -> Result<Self> {
+            if session.policy.uses_local_terminal() {
+                session.size = crate::pty::get_terminal_size()
+                    .ok()
+                    .map(|(columns, rows)| WindowSize { columns, rows });
+            }
             write_control_message(
                 &mut stream,
                 &ControlMessage::Request(ControlRequest {
@@ -254,8 +271,11 @@ mod unix {
             )
             .await?;
             let opened = read_response(&mut stream, OPERATION_REQUEST_ID).await?;
-            let session_id = match opened {
-                ControlResponseKind::SessionOpened { session_id } => session_id,
+            let (session_id, resizes) = match opened {
+                ControlResponseKind::SessionOpened {
+                    session_id,
+                    resizes,
+                } => (session_id, resizes),
                 ControlResponseKind::Error { code, message } => {
                     anyhow::bail!("control master rejected session ({code}): {message}")
                 }
@@ -266,12 +286,13 @@ mod unix {
             Ok(Self {
                 stream,
                 session_id,
-                stdin_null: session.policy.stdin_null,
+                policy: session.policy,
+                resizes,
             })
         }
 
         pub async fn finish(self) -> Result<u32> {
-            run_attached_session(self.stream, self.session_id, self.stdin_null).await
+            run_attached_session(self.stream, self.session_id, &self.policy, self.resizes).await
         }
     }
 
@@ -313,71 +334,160 @@ mod unix {
     async fn run_attached_session(
         stream: UnixStream,
         session_id: u64,
-        stdin_null: bool,
+        policy: &SessionPolicy,
+        resizes: bool,
     ) -> Result<u32> {
-        let (mut reader, mut writer) = stream.into_split();
-        let input = tokio::spawn(async move {
-            let mut sequence = 0u64;
-            if !stdin_null {
-                let mut stdin = tokio::io::stdin();
-                let mut buffer = vec![0u8; MAX_CONTROL_DATA_BYTES];
-                loop {
-                    let count = stdin.read(&mut buffer).await?;
-                    if count == 0 {
-                        break;
+        let (mut reader, writer) = stream.into_split();
+        if policy.uses_local_terminal() {
+            let mut terminal = LocalTerminal::open(policy)?;
+            let mut screen = Screen::Terminal(&mut terminal.screen);
+            let output = show_output(&mut reader, session_id, &mut screen);
+            let input = &mut terminal.input;
+            let result = relay_until_end(output, input, writer, session_id, resizes).await;
+            terminal.close(matches!(result, Ok(Some(_))));
+            return Ok(result?.unwrap_or(LEFT_SESSION_STATUS));
+        }
+        let mut screen = Screen::Streams {
+            stdout: Some(tokio::io::stdout()),
+            stderr: Some(tokio::io::stderr()),
+        };
+        let output = show_output(&mut reader, session_id, &mut screen);
+        let source: Box<dyn tokio::io::AsyncRead + Send + Unpin> = if policy.stdin_null {
+            Box::new(tokio::io::empty())
+        } else {
+            process_stdin::open()?
+        };
+        let mut input = StreamInput::new(source);
+        let status = relay_until_end(output, &mut input, writer, session_id, false).await?;
+        status.context("the session ended without an exit status")
+    }
+
+    /// Returns the exit status, or `None` if the user left the session. The
+    /// master learns that from the end of the connection.
+    async fn relay_until_end(
+        output: impl Future<Output = Result<u32>>,
+        input: &mut impl SessionInput,
+        writer: OwnedWriteHalf,
+        session_id: u64,
+        resizes: bool,
+    ) -> Result<Option<u32>> {
+        tokio::pin!(output);
+        let mut writer = writer;
+        let input = send_input(input, &mut writer, session_id, resizes);
+        tokio::pin!(input);
+        tokio::select! {
+            biased;
+            status = &mut output => return status.map(Some),
+            result = &mut input => match result {
+                Ok(()) => return Ok(None),
+                // The answer of the master tells more.
+                Err(InputFailure::Master(error)) => {
+                    tracing::debug!("The control master takes no more input: {error}");
+                }
+                Err(InputFailure::Local(error)) => anyhow::bail!(error),
+            },
+        }
+        output.await.map(Some)
+    }
+
+    enum InputFailure {
+        Master(ControlProtocolError),
+        Local(String),
+    }
+
+    impl From<ControlProtocolError> for InputFailure {
+        fn from(error: ControlProtocolError) -> Self {
+            Self::Master(error)
+        }
+    }
+
+    /// Returns when the user leaves the session.
+    async fn send_input(
+        input: &mut impl SessionInput,
+        writer: &mut OwnedWriteHalf,
+        session_id: u64,
+        resizes: bool,
+    ) -> std::result::Result<(), InputFailure> {
+        let mut sequence = 0u64;
+        loop {
+            let (payload, eof) = match input.next(true).await {
+                PtyMessage::LocalInput(data) => (data.to_vec(), false),
+                PtyMessage::InputEnd => (Vec::new(), true),
+                PtyMessage::Resize { width, height } => {
+                    if resizes {
+                        let size = WindowSize {
+                            columns: width,
+                            rows: height,
+                        };
+                        write_control_message(writer, &ControlMessage::Resize(size)).await?;
                     }
-                    write_control_message(
-                        &mut writer,
-                        &ControlMessage::Data(ControlData {
-                            session_id,
-                            stream: ControlDataStream::Stdin,
-                            sequence,
-                            payload: buffer[..count].to_vec(),
-                            eof: false,
-                        }),
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
-                    sequence = sequence.saturating_add(1);
+                    continue;
+                }
+                PtyMessage::Terminate => return Ok(()),
+                PtyMessage::Error(error) => return Err(InputFailure::Local(error)),
+                PtyMessage::RemoteOutput(_) => continue,
+            };
+            let message = ControlMessage::Data(ControlData {
+                session_id,
+                stream: ControlDataStream::Stdin,
+                sequence,
+                payload,
+                eof,
+            });
+            write_control_message(writer, &message).await?;
+            sequence = sequence.saturating_add(1);
+        }
+    }
+
+    enum Screen<'a> {
+        Terminal(&'a mut LocalScreen),
+        /// `None` once nobody reads it, which does not end the session.
+        Streams {
+            stdout: Option<tokio::io::Stdout>,
+            stderr: Option<tokio::io::Stderr>,
+        },
+    }
+
+    impl Screen<'_> {
+        async fn show(&mut self, stream: ControlDataStream, payload: Vec<u8>) -> io::Result<()> {
+            async fn write<W: AsyncWrite + Unpin>(target: &mut Option<W>, payload: &[u8]) {
+                if let Some(open) = target
+                    && (open.write_all(payload).await.is_err() || open.flush().await.is_err())
+                {
+                    *target = None;
                 }
             }
-            write_control_message(
-                &mut writer,
-                &ControlMessage::Data(ControlData {
-                    session_id,
-                    stream: ControlDataStream::Stdin,
-                    sequence,
-                    payload: Vec::new(),
-                    eof: true,
-                }),
-            )
-            .await
-            .map_err(io::Error::other)
-        });
+            match (self, stream) {
+                (Self::Terminal(screen), ControlDataStream::Stdout) => {
+                    screen.write(&CommandOutput::StdOut(payload.into()))
+                }
+                (Self::Terminal(screen), ControlDataStream::Stderr) => {
+                    screen.write(&CommandOutput::StdErr(payload.into()))
+                }
+                (Self::Streams { stdout, .. }, ControlDataStream::Stdout) => {
+                    write(stdout, &payload).await;
+                    Ok(())
+                }
+                (Self::Streams { stderr, .. }, ControlDataStream::Stderr) => {
+                    write(stderr, &payload).await;
+                    Ok(())
+                }
+                (_, ControlDataStream::Stdin) => Ok(()),
+            }
+        }
+    }
 
-        let mut stdout = tokio::io::stdout();
-        let mut stderr = tokio::io::stderr();
-        let mut stdout_open = true;
-        let mut stderr_open = true;
-        let status = loop {
-            match read_control_message(&mut reader).await? {
-                ControlMessage::Data(data) if data.session_id == session_id => match data.stream {
-                    ControlDataStream::Stdout if stdout_open => {
-                        if stdout.write_all(&data.payload).await.is_err() {
-                            stdout_open = false;
-                        } else {
-                            stdout.flush().await.ok();
-                        }
-                    }
-                    ControlDataStream::Stderr if stderr_open => {
-                        if stderr.write_all(&data.payload).await.is_err() {
-                            stderr_open = false;
-                        } else {
-                            stderr.flush().await.ok();
-                        }
-                    }
-                    _ => {}
-                },
+    /// Returns the exit status.
+    async fn show_output(
+        reader: &mut OwnedReadHalf,
+        session_id: u64,
+        screen: &mut Screen<'_>,
+    ) -> Result<u32> {
+        loop {
+            match read_control_message(reader).await? {
+                ControlMessage::Data(data) if data.session_id == session_id => {
+                    screen.show(data.stream, data.payload).await?;
+                }
                 ControlMessage::Response(ControlResponse {
                     request_id: OPERATION_REQUEST_ID,
                     kind:
@@ -385,17 +495,14 @@ mod unix {
                             session_id: response_session,
                             status,
                         },
-                }) if response_session == session_id => break status,
+                }) if response_session == session_id => return Ok(status),
                 ControlMessage::Response(ControlResponse {
                     request_id: OPERATION_REQUEST_ID,
                     kind: ControlResponseKind::Error { code, message },
                 }) => anyhow::bail!("control session failed ({code}): {message}"),
                 message => anyhow::bail!("unexpected control session message: {message:?}"),
             }
-        };
-        input.abort();
-        let _ = input.await;
-        Ok(status)
+        }
     }
 
     async fn perform_hello(stream: &mut UnixStream) -> Result<()> {
@@ -927,109 +1034,178 @@ mod unix {
         send_response(
             &mut stream,
             request_id,
-            ControlResponseKind::SessionOpened { session_id },
-        )
-        .await?;
-        let (mut reader, mut writer) = stream.into_split();
-        let (input_reader, mut input_writer) = tokio::io::duplex(SESSION_PIPE_CAPACITY);
-        let input = tokio::spawn(async move {
-            loop {
-                match read_control_message(&mut reader).await? {
-                    ControlMessage::Data(data)
-                        if data.session_id == session_id
-                            && matches!(data.stream, ControlDataStream::Stdin) =>
-                    {
-                        if !data.payload.is_empty() {
-                            input_writer.write_all(&data.payload).await?;
-                        }
-                        if data.eof {
-                            input_writer.shutdown().await?;
-                            return Ok::<(), anyhow::Error>(());
-                        }
-                    }
-                    message => anyhow::bail!("unexpected session input message: {message:?}"),
-                }
-            }
-        });
-        let (output_tx, mut output_rx) = mpsc::channel(128);
-        let policy = session.policy;
-        let terminal = session.terminal;
-        let execution_client = client.clone();
-        let mut execution = tokio::spawn(async move {
-            execution_client
-                .execute_session_streaming_with_input_and_terminal(
-                    &policy,
-                    terminal.as_deref(),
-                    output_tx,
-                    input_reader,
-                )
-                .await
-        });
-        let mut status = None;
-        let mut execution_joined = false;
-        let mut output_open = true;
-        let mut sequence = 0u64;
-        let relay_result = async {
-            loop {
-                if status.is_some() && !output_open {
-                    break;
-                }
-                tokio::select! {
-                    result = &mut execution, if !execution_joined => {
-                        execution_joined = true;
-                        status = Some(result.context("Remote session task failed to join")??);
-                    }
-                    output = output_rx.recv(), if output_open => match output {
-                        Some(CommandOutput::StdOut(payload)) => {
-                            write_control_message(
-                                &mut writer,
-                                &ControlMessage::Data(ControlData {
-                                    session_id,
-                                    stream: ControlDataStream::Stdout,
-                                    sequence,
-                                    payload: payload.to_vec(),
-                                    eof: false,
-                                }),
-                            ).await?;
-                            sequence = sequence.saturating_add(1);
-                        }
-                        Some(CommandOutput::StdErr(payload)) => {
-                            write_control_message(
-                                &mut writer,
-                                &ControlMessage::Data(ControlData {
-                                    session_id,
-                                    stream: ControlDataStream::Stderr,
-                                    sequence,
-                                    payload: payload.to_vec(),
-                                    eof: false,
-                                }),
-                            ).await?;
-                            sequence = sequence.saturating_add(1);
-                        }
-                        Some(CommandOutput::ExitCode(_)) => {}
-                        None => output_open = false,
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-        input.abort();
-        let _ = input.await;
-        if !execution_joined {
-            execution.abort();
-            let _ = execution.await;
-        }
-        relay_result?;
-        send_response(
-            &mut writer,
-            request_id,
-            ControlResponseKind::ExitStatus {
+            ControlResponseKind::SessionOpened {
                 session_id,
-                status: status.context("remote session ended without exit status")?,
+                resizes: true,
             },
         )
-        .await
+        .await?;
+        let connection = nix::unistd::dup(&stream)?;
+        let (reader, mut writer) = stream.into_split();
+        let gone = CancellationToken::new();
+        // Input may wait until the session takes it, and an end of the client
+        // must not wait behind it.
+        let _watch = AbortOnDropHandle::new(tokio::spawn(watch_for_end(connection, gone.clone())));
+        let (messages_tx, messages) = mpsc::channel(4);
+        let _input = AbortOnDropHandle::new(tokio::spawn(read_input(
+            reader,
+            session_id,
+            messages_tx,
+            gone.clone(),
+        )));
+        let (output_tx, output_rx) = mpsc::channel(128);
+        let mut execution = tokio::spawn({
+            let gone = gone.clone();
+            async move {
+                let mut input = ClientInput { messages, gone };
+                let terminal = TerminalRequest {
+                    name: session.terminal.as_deref(),
+                    size: session.size.map(|size| (size.columns, size.rows)),
+                };
+                client
+                    .run_session(&session.policy, terminal, output_tx, &mut input)
+                    .await
+            }
+        });
+        let relay = async {
+            relay_output(output_rx, &mut writer, session_id).await?;
+            (&mut execution)
+                .await
+                .context("Remote session task failed to join")?
+                .map_err(anyhow::Error::from)
+        };
+        let result = tokio::select! {
+            biased;
+            result = relay => result,
+            () = gone.cancelled() => Err(anyhow::anyhow!("the client is gone")),
+        };
+        match result {
+            Ok(status) => {
+                let kind = ControlResponseKind::ExitStatus { session_id, status };
+                send_response(&mut writer, request_id, kind).await
+            }
+            Err(error) => {
+                gone.cancel();
+                // Without an answer of the server, it ends on its own later.
+                if !execution.is_finished()
+                    && tokio::time::timeout(CLIENT_END_LIMIT, &mut execution)
+                        .await
+                        .is_err()
+                {
+                    tracing::debug!("The server did not confirm the end of session {session_id}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns when the session has no more output.
+    async fn relay_output(
+        mut output: mpsc::Receiver<CommandOutput>,
+        writer: &mut OwnedWriteHalf,
+        session_id: u64,
+    ) -> Result<()> {
+        let mut sequence = 0u64;
+        while let Some(output) = output.recv().await {
+            let (stream, payload) = match output {
+                CommandOutput::StdOut(payload) => (ControlDataStream::Stdout, payload),
+                CommandOutput::StdErr(payload) => (ControlDataStream::Stderr, payload),
+                CommandOutput::ExitCode(_) => continue,
+            };
+            let message = ControlMessage::Data(ControlData {
+                session_id,
+                stream,
+                sequence,
+                payload: payload.to_vec(),
+                eof: false,
+            });
+            write_control_message(writer, &message).await?;
+            sequence = sequence.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// What a client sends for its session, until it is gone.
+    struct ClientInput {
+        messages: mpsc::Receiver<PtyMessage>,
+        gone: CancellationToken,
+    }
+
+    impl SessionInput for ClientInput {
+        async fn next(&mut self, takes_input: bool) -> PtyMessage {
+            tokio::select! {
+                biased;
+                () = self.gone.cancelled() => PtyMessage::Terminate,
+                Some(message) = self.messages.recv(), if takes_input => message,
+                else => std::future::pending().await,
+            }
+        }
+    }
+
+    async fn read_input(
+        mut reader: OwnedReadHalf,
+        session_id: u64,
+        messages: mpsc::Sender<PtyMessage>,
+        gone: CancellationToken,
+    ) {
+        let mut has_ended = false;
+        loop {
+            let message = match read_control_message(&mut reader).await {
+                Ok(ControlMessage::Data(data))
+                    if data.session_id == session_id
+                        && matches!(data.stream, ControlDataStream::Stdin)
+                        && !has_ended =>
+                {
+                    has_ended = data.eof;
+                    if !data.payload.is_empty()
+                        && messages
+                            .send(PtyMessage::LocalInput(data.payload.as_slice().into()))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    if !data.eof {
+                        continue;
+                    }
+                    PtyMessage::InputEnd
+                }
+                Ok(ControlMessage::Resize(size)) => PtyMessage::Resize {
+                    width: size.columns,
+                    height: size.rows,
+                },
+                // Clients of earlier versions close this direction after the end
+                // of their input. `watch_for_end` sees when they are gone.
+                Err(ControlProtocolError::Io(_)) if has_ended => return,
+                result => {
+                    tracing::debug!("The input of session {session_id} is over: {result:?}");
+                    gone.cancel();
+                    return;
+                }
+            };
+            if messages.send(message).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Cancel `gone` when the other end of `connection` is closed for both
+    /// directions.
+    async fn watch_for_end(connection: OwnedFd, gone: CancellationToken) {
+        while !is_closed_by_peer(&connection) {
+            tokio::time::sleep(CLIENT_CHECK_INTERVAL).await;
+        }
+        gone.cancel();
+    }
+
+    fn is_closed_by_peer(connection: &OwnedFd) -> bool {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+        let mut poll_fd = [PollFd::new(connection.as_fd(), PollFlags::POLLOUT)];
+        poll(&mut poll_fd, PollTimeout::ZERO).is_ok_and(|count| count > 0)
+            && poll_fd[0]
+                .revents()
+                .is_some_and(|events| events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
     }
 
     async fn send_response<W>(
@@ -1080,10 +1256,23 @@ mod unix {
                     request_pty: false,
                     stdin_null: true,
                     request: SessionRequest::None,
+                    escape_char: Default::default(),
                 },
                 None,
             )
             .expect("valid session request")
+        }
+
+        #[tokio::test]
+        async fn only_a_full_close_means_that_the_client_is_gone() {
+            let (master, client) = UnixStream::pair().unwrap();
+            let master = OwnedFd::from(master.into_std().unwrap());
+            assert!(!is_closed_by_peer(&master));
+            let client = client.into_std().unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert!(!is_closed_by_peer(&master));
+            drop(client);
+            assert!(is_closed_by_peer(&master));
         }
 
         #[tokio::test(start_paused = true)]

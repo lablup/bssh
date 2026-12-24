@@ -54,6 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--password` gives a warning when a control master makes it unnecessary.
 - `--sudo-password` with `-f` is an error, and `--timeout` and `--output-dir` with `-f` give a warning. They had no effect.
 - A master with `ControlMaster ask` or `autoask` asks before it adds a forwarding, as OpenSSH does.
+- The local terminal is in raw mode for every remote terminal, as in OpenSSH: for a command with `-t` or `RequestTTY`, with `--sudo-password`, and for every session of a control master. The remote terminal has the size and `TERM` of the local one and follows its changes, keys go to the remote program instead of being shown locally, and Ctrl+C reaches it. This used to be so only for a shell without a master. A command with `-t` got no input at all.
+- `~.` works in all these sessions, also if the server does not answer anymore. `~^Z`, `~?` and `~~` are new, and `EscapeChar` and `-e` take effect.
+- The mode of the terminal is restored however a session ends, also after SIGTERM and SIGHUP, and while bssh is stopped.
+- With several hosts and `-t`, what is typed is no longer shown.
+- `bssh host` ends with the exit status of the remote shell, or with 255 if the connection is lost. It used to be 0.
+- A long paste into a shell arrives at once. The end of it could wait for the next key.
+- A session on a control master ends with its client, also if that is killed. It used to go on, and `ControlPersist` did not count until the program ended.
+- `-M` goes on without sharing the connection if a control master exists, with the message of OpenSSH. It used to be an error.
+- The command timeout of the configuration file makes a command use its own connection when a control master exists, like `--timeout`. It used to be ignored.
+- Library: `SessionPolicy` and `PtyConfig` have the new public field `escape_char`, and `InteractiveResult` has `exit_status`. `PtyManager::run_single_session` returns the exit status.
 - Security: when a server presents another host key in a later key exchange of the same connection, bssh checks it like the key of a new connection, as OpenSSH does: known_hosts, `KnownHostsCommand`, `RevokedHostKeys`, SSHFP, certificate authorities and `StrictHostKeyChecking`, and for a jump host also the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. A refused key ends the connection. It used to be accepted without a check. An unchanged key is not looked up again (#336, #400).
 - Security: a client can no longer start a new key exchange with bssh-server before it has logged in (#400).
 - Connections to bssh-server from addresses that are not allowed or are banned are closed before the key exchange and authentication. A ban also applies to further attempts on open connections. IPv4 rules also match IPv4 clients of an IPv6 listener, and `whitelist_ips` accepts networks such as `10.0.0.0/8` (#400).

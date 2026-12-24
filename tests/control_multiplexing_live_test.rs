@@ -148,6 +148,7 @@ fn session(command: &str) -> (SessionPolicy, SessionOpenRequest) {
         request_pty: false,
         stdin_null: true,
         request: SessionRequest::Exec(command.to_string()),
+        escape_char: Default::default(),
     };
     let request = SessionOpenRequest::new(policy.clone(), None).expect("wire-safe session");
     (policy, request)

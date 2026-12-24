@@ -28,8 +28,8 @@ pub use path::{
 pub use protocol::{
     CONTROL_PROTOCOL_VERSION, ControlData, ControlDataStream, ControlMessage, ControlOperation,
     ControlProtocolError, ControlRequest, ControlResponse, ControlResponseKind,
-    MAX_CONTROL_DATA_BYTES, MAX_CONTROL_FRAME_BYTES, SessionOpenRequest, read_control_message,
-    write_control_message,
+    MAX_CONTROL_DATA_BYTES, MAX_CONTROL_FRAME_BYTES, SessionOpenRequest, WindowSize,
+    read_control_message, write_control_message,
 };
 pub use runtime::{
     AttachOutcome, AttachedSession, RunningControlMaster, attach_session, prepare_attached_session,
