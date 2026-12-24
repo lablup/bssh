@@ -35,6 +35,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use nix::libc;
@@ -132,6 +133,13 @@ pub struct PtyMaster {
 
     /// Path to the slave PTY device.
     slave_path: PathBuf,
+
+    /// The slave side, until a program gets it.
+    ///
+    /// While nobody holds the slave side, the terminal counts as hung up. tokio
+    /// keeps that state for good once it has seen it, and a read would then
+    /// try again and again without a pause.
+    slave: Mutex<Option<OwnedFd>>,
 }
 
 impl PtyMaster {
@@ -159,16 +167,22 @@ impl PtyMaster {
             slave: slave_fd,
         } = openpty(None, None).context("Failed to open PTY pair")?;
 
-        // Get slave path before closing slave fd
+        // Other programs of this server must not get them. Besides, a copy in
+        // the shell would keep its own terminal from ending.
+        for fd in [&master_fd, &slave_fd] {
+            nix::fcntl::fcntl(
+                fd,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )
+            .context("F_SETFD")?;
+        }
+
         let slave_path =
             unistd::ttyname(slave_fd.as_fd()).context("Failed to get slave TTY path")?;
 
         // Set initial window size on slave
         Self::set_window_size_fd(slave_fd.as_fd(), &config.winsize())
             .context("Failed to set initial window size")?;
-
-        // Close slave fd - will be reopened by child process
-        drop(slave_fd);
 
         // Make master fd non-blocking for async I/O
         Self::set_nonblocking(master_fd.as_fd())?;
@@ -184,15 +198,27 @@ impl PtyMaster {
             config,
             async_fd,
             slave_path,
+            slave: Mutex::new(Some(slave_fd)),
         })
     }
 
     /// Get the slave PTY device path.
     ///
-    /// This path should be used by the shell process to open the slave
-    /// side of the PTY.
+    /// The program of the terminal gets the slave side from
+    /// [`Self::take_slave`] instead.
     pub fn slave_path(&self) -> &PathBuf {
         &self.slave_path
+    }
+
+    /// Take the slave side for the program of this terminal, once.
+    ///
+    /// The terminal ends when the last copy is closed, so the caller closes its
+    /// own after the start of the program.
+    pub fn take_slave(&self) -> Option<OwnedFd> {
+        self.slave
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Get the PTY configuration.
@@ -219,8 +245,15 @@ impl PtyMaster {
         self.config.col_width = cols;
         self.config.row_height = rows;
 
-        let winsize = self.config.winsize();
-        Self::set_window_size_fd(self.async_fd.get_ref().as_fd(), &winsize)
+        self.set_window_size(&self.config)
+    }
+
+    /// Give the terminal the size in `config`.
+    ///
+    /// In contrast to [`Self::resize`], this works while others read and
+    /// write, and does not change [`Self::config`].
+    pub fn set_window_size(&self, config: &PtyConfig) -> Result<()> {
+        Self::set_window_size_fd(self.async_fd.get_ref().as_fd(), &config.winsize())
     }
 
     /// Set window size on a file descriptor.
@@ -487,6 +520,49 @@ mod tests {
         let pty = result.unwrap();
         assert!(pty.slave_path().exists());
         assert!(pty.as_raw_fd() >= 0);
+    }
+
+    /// A read of a quiet terminal waits instead of trying again and again, also
+    /// when the terminal had no program at first.
+    #[tokio::test]
+    async fn a_read_of_a_quiet_terminal_waits() {
+        let pty = PtyMaster::open(PtyConfig::default()).unwrap();
+        // Lets tokio see the state of the terminal.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let slave = pty.take_slave().unwrap();
+        assert!(pty.take_slave().is_none());
+        let mut buffer = [0; 16];
+        {
+            let read = pty.read(&mut buffer);
+            tokio::pin!(read);
+            for _ in 0..3 {
+                // A read that spins uses up the budget of its task, which wakes
+                // the task at once, so that the timeout would be the only end.
+                let polls = std::sync::atomic::AtomicUsize::new(0);
+                let count = std::future::poll_fn(|context| {
+                    polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    read.as_mut().poll(context).map(drop)
+                });
+                let wait = std::time::Duration::from_millis(50);
+                assert!(tokio::time::timeout(wait, count).await.is_err());
+                assert!(polls.into_inner() < 10);
+            }
+        }
+        nix::unistd::write(&slave, b"hello").unwrap();
+        assert_eq!(pty.read(&mut buffer).await.unwrap(), 5);
+        assert_eq!(&buffer[..5], b"hello");
+    }
+
+    #[test]
+    fn programs_do_not_inherit_the_terminal() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let pty = PtyMaster::open(PtyConfig::default()).unwrap();
+        let slave = pty.take_slave().unwrap();
+        for fd in [pty.async_fd.get_ref().as_fd(), slave.as_fd()] {
+            let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
     }
 
     #[tokio::test]

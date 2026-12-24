@@ -60,6 +60,7 @@ use russh::server::Handle;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::shared::auth_types::UserInfo;
 
@@ -238,6 +239,7 @@ impl CommandExecutor {
     /// * `user_info` - Information about the authenticated user
     /// * `channel_id` - The SSH channel ID to send output to
     /// * `handle` - The russh session handle for sending data
+    /// * `closed` - Cancelled when the channel or the connection is gone
     ///
     /// # Returns
     ///
@@ -256,6 +258,7 @@ impl CommandExecutor {
         user_info: &UserInfo,
         channel_id: ChannelId,
         handle: Handle,
+        closed: CancellationToken,
     ) -> Result<i32> {
         // Validate command against blocked/allowed lists
         if let Err(e) = self.validate_command(command) {
@@ -341,11 +344,12 @@ impl CommandExecutor {
         // Create handles for streaming tasks
         let stdout_handle = handle.clone();
         let stderr_handle = handle.clone();
+        let stdout_closed = closed.clone();
 
         // Spawn streaming tasks
         let stdout_task = tokio::spawn(async move {
             if let Some(stdout) = stdout {
-                Self::stream_output(stdout, channel_id, stdout_handle, false).await
+                Self::stream_output(stdout, channel_id, stdout_handle, false, stdout_closed).await
             } else {
                 Ok(())
             }
@@ -353,7 +357,7 @@ impl CommandExecutor {
 
         let stderr_task = tokio::spawn(async move {
             if let Some(stderr) = stderr {
-                Self::stream_output(stderr, channel_id, stderr_handle, true).await
+                Self::stream_output(stderr, channel_id, stderr_handle, true, closed).await
             } else {
                 Ok(())
             }
@@ -417,41 +421,47 @@ impl CommandExecutor {
         Ok(exit_code)
     }
 
-    /// Stream process output to SSH channel.
+    /// Stream process output to the SSH channel, until the channel or the
+    /// connection is gone. The pipe closes then, which ends a command that goes
+    /// on printing. Others run to their end, as with OpenSSH.
     async fn stream_output(
         mut output: impl AsyncReadExt + Unpin,
         channel_id: ChannelId,
         handle: Handle,
         is_stderr: bool,
+        closed: CancellationToken,
     ) -> Result<()> {
-        let mut buffer = [0u8; 8192];
+        let stream = async {
+            let mut buffer = [0u8; 8192];
+            loop {
+                let n = output.read(&mut buffer).await?;
+                if n == 0 {
+                    return Ok(());
+                }
 
-        loop {
-            let n = output.read(&mut buffer).await?;
-            if n == 0 {
-                break;
+                let data = bytes::Bytes::copy_from_slice(&buffer[..n]);
+
+                let result = if is_stderr {
+                    // Extended data type 1 = stderr
+                    handle.extended_data(channel_id, 1, data).await
+                } else {
+                    handle.data(channel_id, data).await
+                };
+
+                if result.is_err() {
+                    tracing::warn!(
+                        channel = ?channel_id,
+                        is_stderr = %is_stderr,
+                        "Failed to send data to channel"
+                    );
+                    return Ok(());
+                }
             }
-
-            let data = bytes::Bytes::copy_from_slice(&buffer[..n]);
-
-            let result = if is_stderr {
-                // Extended data type 1 = stderr
-                handle.extended_data(channel_id, 1, data).await
-            } else {
-                handle.data(channel_id, data).await
-            };
-
-            if result.is_err() {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    is_stderr = %is_stderr,
-                    "Failed to send data to channel"
-                );
-                break;
-            }
+        };
+        tokio::select! {
+            result = stream => result,
+            () = closed.cancelled() => Ok(()),
         }
-
-        Ok(())
     }
 
     /// Validate command against allowed/blocked lists.

@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use russh::keys::ssh_key;
-use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
+use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::auth::AuthProvider;
@@ -38,7 +39,8 @@ use super::session::{
     ChannelState, PtyConfig, SessionError, SessionId, SessionInfo, SessionManager,
 };
 use super::sftp::SftpHandler;
-use super::shell::ShellSession;
+use super::shell::{ShellSession, run_shell_io};
+use crate::shared::auth_types::UserInfo;
 use crate::shared::rate_limit::RateLimiter;
 
 /// SSH handler for a single client connection.
@@ -483,6 +485,72 @@ impl SshHandler {
     }
 }
 
+/// The terminal that a client asked for.
+fn terminal_config(pty: &PtyConfig) -> PtyMasterConfig {
+    PtyMasterConfig::new(
+        pty.term.clone(),
+        pty.col_width,
+        pty.row_height,
+        pty.pix_width,
+        pty.pix_height,
+    )
+}
+
+/// The authenticated user of a request, or `None` after an error was logged.
+async fn lookup_user(auth_provider: &dyn AuthProvider, username: &str) -> Option<UserInfo> {
+    match auth_provider.get_user_info(username).await {
+        Ok(Some(info)) => Some(info),
+        Ok(None) => {
+            tracing::error!(user = %username, "User not found after authentication");
+            None
+        }
+        Err(error) => {
+            tracing::error!(user = %username, %error, "Failed to get user info");
+            None
+        }
+    }
+}
+
+/// Report the end of a program and close its channel. Without this, the client
+/// waits forever or reports a failure.
+async fn finish_program(handle: &Handle, channel_id: ChannelId, exit_code: i32) {
+    let _ = handle
+        .exit_status_request(channel_id, exit_code as u32)
+        .await;
+    let _ = handle.eof(channel_id).await;
+    let _ = handle.close(channel_id).await;
+}
+
+impl SshHandler {
+    /// Refuse a request. The channel gets no program, so nothing would read
+    /// what the client sends to it, and it is dropped.
+    fn refuse(&mut self, channel_id: ChannelId, session: &mut Session) {
+        if let Some(state) = self.channels.get_mut(&channel_id) {
+            drop(state.take_channel());
+        }
+        let _ = session.channel_failure(channel_id);
+    }
+
+    /// Start the only program of a channel. Returns the channel for its input,
+    /// a token that is cancelled when the channel or the connection is gone,
+    /// and the user. The channel is absent after a refused request.
+    fn start_program(
+        &mut self,
+        channel_id: ChannelId,
+    ) -> Option<(Option<Channel<Msg>>, CancellationToken, String)> {
+        let Some(username) = self.session_info.as_ref().and_then(|s| s.user.clone()) else {
+            tracing::warn!(channel = ?channel_id, "Request without authenticated user");
+            return None;
+        };
+        let state = self.channels.get_mut(&channel_id)?;
+        let Some(closed) = state.start_program() else {
+            tracing::warn!(channel = ?channel_id, "The channel already runs a program");
+            return None;
+        };
+        Some((state.take_channel(), closed, username))
+    }
+}
+
 impl russh::server::Handler for SshHandler {
     type Error = anyhow::Error;
 
@@ -500,7 +568,7 @@ impl russh::server::Handler for SshHandler {
             "Channel opened for session"
         );
 
-        // Store the channel itself so we can use it for subsystems like SFTP
+        // Kept until a request starts a program, which reads or drops it.
         self.channels
             .insert(channel_id, ChannelState::with_channel(channel));
         async move {
@@ -908,7 +976,7 @@ impl russh::server::Handler for SshHandler {
                     error = %e,
                     "Invalid UTF-8 in exec command"
                 );
-                let _ = session.channel_failure(channel_id);
+                self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             }
         };
@@ -919,186 +987,97 @@ impl russh::server::Handler for SshHandler {
             "Exec request received"
         );
 
-        // Update channel state
-        if let Some(channel_state) = self.channels.get_mut(&channel_id) {
-            channel_state.set_exec(command.clone());
-        }
-
-        // Get authenticated user info
-        let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-            Some(user) => user,
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Exec request without authenticated user"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
+        let Some((channel, closed, username)) = self.start_program(channel_id) else {
+            self.refuse(channel_id, session);
+            return async { Ok(()) }.boxed();
         };
-
-        // Clone what we need for the async block
-        let auth_provider = Arc::clone(&self.auth_provider);
-        let exec_config = self.config.exec.clone();
-        let scp_enabled = self.config.scp_enabled;
-        let handle = session.handle();
-        let peer_addr = self.peer_addr;
-
-        // Check if this is an SCP command
-        let scp_command = if scp_enabled && ScpCommand::is_scp_command(&command) {
+        // Check if this is an SCP command, which gets the input of the client.
+        let scp_command = if self.config.scp_enabled && ScpCommand::is_scp_command(&command) {
             ScpCommand::parse(&command).ok()
         } else {
             None
         };
-
-        // If SCP, we need to set up data forwarding
-        let scp_data_rx = if scp_command.is_some() {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-            // Store the sender in channel state for data forwarding
-            if let Some(state) = self.channels.get_mut(&channel_id) {
-                state.shell_data_tx = Some(tx);
+        let scp = match (scp_command, channel) {
+            (Some(scp_command), Some(channel)) => Some((scp_command, channel)),
+            (Some(_), None) => {
+                tracing::warn!(channel = ?channel_id, "SCP request after a refused request");
+                self.refuse(channel_id, session);
+                return async { Ok(()) }.boxed();
             }
-            Some(rx)
-        } else {
-            None
+            // Other commands get no input, so their channel is dropped here.
+            (None, _) => None,
         };
+        if let Some(channel_state) = self.channels.get_mut(&channel_id) {
+            channel_state.set_exec(command.clone());
+        }
+
+        let auth_provider = Arc::clone(&self.auth_provider);
+        let exec_config = self.config.exec.clone();
+        // Honor the configured chroot. SCP falls back to sftp_root (already
+        // merged in into_server_config). When None, no chroot is applied,
+        // matching OpenSSH semantics.
+        let scp_root = self.config.scp_root.clone();
+        let handle = session.handle();
+        let peer_addr = self.peer_addr;
 
         // Signal channel success before executing
         let _ = session.channel_success(channel_id);
 
-        async move {
-            // Get user info from auth provider
-            let user_info = match auth_provider.get_user_info(&username).await {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    tracing::error!(
+        // The connection waits for this function, so the program runs in its
+        // own task. Otherwise it would stop all channels, and also itself once
+        // its output fills the queue of the connection.
+        tokio::spawn(async move {
+            let exit_code = async {
+                let user_info = lookup_user(&*auth_provider, &username).await?;
+                if let Some((scp_command, channel)) = scp {
+                    tracing::info!(
                         user = %username,
-                        "User not found after authentication"
+                        peer = ?peer_addr,
+                        mode = %scp_command.mode,
+                        path = %scp_command.path.display(),
+                        recursive = %scp_command.recursive,
+                        "Executing SCP command"
                     );
-                    let _ = handle.exit_status_request(channel_id, 1).await;
-                    let _ = handle.eof(channel_id).await;
-                    let _ = handle.close(channel_id).await;
-                    return Ok(());
+                    let home = user_info.home_dir.clone();
+                    let scp = ScpHandler::from_command(&scp_command, user_info, scp_root, home);
+                    return Some(scp.run(channel, handle.clone()).await);
                 }
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        error = %e,
-                        "Failed to get user info"
-                    );
-                    let _ = handle.exit_status_request(channel_id, 1).await;
-                    let _ = handle.eof(channel_id).await;
-                    let _ = handle.close(channel_id).await;
-                    return Ok(());
-                }
-            };
-
-            // Handle SCP commands specially
-            if let Some(scp_cmd) = scp_command {
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
-                    mode = %scp_cmd.mode,
-                    path = %scp_cmd.path.display(),
-                    recursive = %scp_cmd.recursive,
-                    "Executing SCP command"
+                    command = %command,
+                    "Executing command"
                 );
-
-                // Get the receiver that was set up earlier
-                let data_rx = match scp_data_rx {
-                    Some(rx) => rx,
-                    None => {
-                        tracing::error!("SCP data receiver not set up");
-                        let _ = handle.exit_status_request(channel_id, 1).await;
-                        let _ = handle.eof(channel_id).await;
-                        let _ = handle.close(channel_id).await;
-                        return Ok(());
-                    }
-                };
-
-                let handle_clone = handle.clone();
-
-                // Honor the configured chroot. SCP falls back to sftp_root
-                // (already merged in into_server_config). When None, no
-                // chroot is applied, matching OpenSSH semantics.
-                let scp_handler = ScpHandler::from_command(
-                    &scp_cmd,
-                    user_info.clone(),
-                    self.config.scp_root.clone(),
-                    user_info.home_dir.clone(),
-                );
-
-                // Run SCP in a spawned task so the session loop can process incoming data
-                // The data() handler will forward data to shell_data_tx which the SCP handler
-                // will receive via data_rx
-                tokio::spawn(async move {
-                    let exit_code = scp_handler
-                        .run(channel_id, handle_clone.clone(), data_rx)
-                        .await;
-
-                    // Send exit status, EOF, and close channel
-                    let _ = handle_clone
-                        .exit_status_request(channel_id, exit_code as u32)
-                        .await;
-                    let _ = handle_clone.eof(channel_id).await;
-                    let _ = handle_clone.close(channel_id).await;
-                });
-
-                return Ok(());
+                CommandExecutor::new(exec_config)
+                    .execute(&command, &user_info, channel_id, handle.clone(), closed)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::error!(
+                            user = %username,
+                            command = %command,
+                            %error,
+                            "Command execution failed"
+                        );
+                    })
+                    .ok()
             }
-
-            tracing::info!(
-                user = %username,
-                peer = ?peer_addr,
-                command = %command,
-                "Executing command"
-            );
-
-            // Create executor and run command
-            let executor = CommandExecutor::new(exec_config);
-            let exit_code = match executor
-                .execute(&command, &user_info, channel_id, handle.clone())
-                .await
-            {
-                Ok(code) => code,
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        command = %command,
-                        error = %e,
-                        "Command execution failed"
-                    );
-                    1 // Default error exit code
-                }
-            };
-
+            .await
+            .unwrap_or(1);
             tracing::debug!(
                 user = %username,
                 command = %command,
                 exit_code = %exit_code,
                 "Command completed"
             );
-
-            // Send exit status, EOF, and close channel
-            let _ = handle
-                .exit_status_request(channel_id, exit_code as u32)
-                .await;
-            let _ = handle.eof(channel_id).await;
-            let _ = handle.close(channel_id).await;
-
-            Ok(())
-        }
-        .boxed()
+            finish_program(&handle, channel_id, exit_code).await;
+        });
+        async { Ok(()) }.boxed()
     }
 
     /// Handle shell request.
     ///
-    /// Starts an interactive shell session for the authenticated user.
-    /// Uses Handle-based I/O for PTY output to avoid notify_waiters() race conditions.
-    /// The key insight is that Handle::data() uses notify_one() which stores a permit
-    /// if no task is waiting, while ChannelTx uses notify_waiters() which only wakes
-    /// tasks that are currently waiting. This causes intermittent failures with rapid
-    /// connections when using ChannelStream-based I/O.
+    /// Starts an interactive shell session for the authenticated user. See
+    /// [`crate::server::shell`] for how it moves the data.
     fn shell_request(
         &mut self,
         channel_id: ChannelId,
@@ -1106,50 +1085,20 @@ impl russh::server::Handler for SshHandler {
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(channel = ?channel_id, "Shell request");
 
-        // Get authenticated user info
-        let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-            Some(user) => user,
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Shell request without authenticated user"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
+        let Some((Some(channel), closed, username)) = self.start_program(channel_id) else {
+            self.refuse(channel_id, session);
+            return async { Ok(()) }.boxed();
         };
-
-        // Get PTY configuration
-        let pty_config = match self.channels.get_mut(&channel_id) {
-            Some(state) => {
-                let config = state
-                    .pty
-                    .as_ref()
-                    .map(|pty| {
-                        PtyMasterConfig::new(
-                            pty.term.clone(),
-                            pty.col_width,
-                            pty.row_height,
-                            pty.pix_width,
-                            pty.pix_height,
-                        )
-                    })
-                    .unwrap_or_default();
-                state.set_shell();
-                config
-            }
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Shell request but channel state not found"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
-        };
+        let requested_pty = self
+            .channels
+            .get(&channel_id)
+            .and_then(|state| state.pty.as_ref())
+            .map(terminal_config);
+        let has_terminal = requested_pty.is_some();
+        let pty_config = requested_pty.unwrap_or_default();
 
         // Create shell session (sync) to get the PTY
-        let shell_session = match ShellSession::new(channel_id, pty_config.clone()) {
+        let mut shell_session = match ShellSession::new(channel_id, pty_config.clone()) {
             Ok(session) => session,
             Err(e) => {
                 tracing::error!(
@@ -1157,23 +1106,16 @@ impl russh::server::Handler for SshHandler {
                     error = %e,
                     "Failed to create shell session"
                 );
-                let _ = session.channel_failure(channel_id);
+                drop(channel);
+                self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             }
         };
-
-        // Get PTY reference for window_change_request
         let pty = Arc::clone(shell_session.pty());
-
-        // Create channel for SSH -> PTY data (client input)
-        let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-
-        // Store handles in channel state for window_change callbacks and data forwarding
         if let Some(state) = self.channels.get_mut(&channel_id) {
-            state.set_shell_handles(data_tx, Arc::clone(&pty));
+            state.set_shell_pty(Arc::clone(&pty));
         }
 
-        // Clone what we need for the async block
         let auth_provider = Arc::clone(&self.auth_provider);
         let peer_addr = self.peer_addr;
         let handle = session.handle();
@@ -1181,90 +1123,35 @@ impl russh::server::Handler for SshHandler {
         // Signal success before starting shell
         let _ = session.channel_success(channel_id);
 
-        async move {
-            // Get user info from auth provider
-            let user_info = match auth_provider.get_user_info(&username).await {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    tracing::error!(
-                        user = %username,
-                        "User not found after authentication for shell"
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        error = %e,
-                        "Failed to get user info for shell"
-                    );
-                    return Ok(());
-                }
-            };
-
-            tracing::info!(
-                user = %username,
-                peer = ?peer_addr,
-                term = %pty_config.term,
-                size = %format!("{}x{}", pty_config.col_width, pty_config.row_height),
-                "Starting shell session"
-            );
-
-            // Spawn shell process (async part)
-            let mut shell_session = shell_session;
-            if let Err(e) = shell_session.spawn_shell_process(&user_info).await {
-                tracing::error!(
-                    user = %username,
-                    error = %e,
-                    "Failed to spawn shell process"
-                );
-                return Ok(());
-            }
-
-            // Get child process for the I/O loop
-            let child = shell_session.take_child();
-
-            tracing::debug!(
-                channel = ?channel_id,
-                "Spawning shell I/O task with Handle-based approach"
-            );
-
-            // IMPORTANT: Spawn the I/O loop instead of awaiting it!
-            // The session loop needs to keep running to flush Handle::data() messages
-            // to the network. If we await here, the session loop is blocked.
-            tokio::spawn(async move {
-                let exit_code = crate::server::shell::run_shell_io_loop_with_handle(
-                    channel_id,
-                    pty,
-                    child,
-                    handle.clone(),
-                    data_rx,
-                )
-                .await;
-
+        // The connection waits for this function and must go on, to send the
+        // output, so the shell has its own task.
+        tokio::spawn(async move {
+            let exit_code = async {
+                let user_info = lookup_user(&*auth_provider, &username).await?;
                 tracing::info!(
-                    channel = ?channel_id,
-                    exit_code = exit_code,
-                    "Shell session completed"
+                    user = %username,
+                    peer = ?peer_addr,
+                    term = %pty_config.term,
+                    size = %format!("{}x{}", pty_config.col_width, pty_config.row_height),
+                    "Starting shell session"
                 );
-
-                // Send exit status, EOF, and close channel (same as exec_request)
-                // This is critical - without these, the SSH client waits indefinitely
-                let _ = handle
-                    .exit_status_request(channel_id, exit_code as u32)
-                    .await;
-                let _ = handle.eof(channel_id).await;
-                let _ = handle.close(channel_id).await;
-            });
-
-            tracing::debug!(
-                channel = ?channel_id,
-                "Shell I/O task spawned, handler returning"
-            );
-
-            Ok(())
-        }
-        .boxed()
+                if let Err(error) = shell_session.spawn_shell_process(&user_info).await {
+                    tracing::error!(user = %username, %error, "Failed to spawn shell process");
+                    return None;
+                }
+                let child = shell_session.take_child()?;
+                // It holds the terminal, which has to end with the client.
+                drop(shell_session);
+                let exit_code =
+                    run_shell_io(channel, pty, child, handle.clone(), has_terminal, closed).await;
+                Some(exit_code)
+            }
+            .await
+            .unwrap_or(1);
+            tracing::info!(channel = ?channel_id, exit_code, "Shell session completed");
+            finish_program(&handle, channel_id, exit_code).await;
+        });
+        async { Ok(()) }.boxed()
     }
 
     /// Handle subsystem request.
@@ -1289,92 +1176,53 @@ impl russh::server::Handler for SshHandler {
             // Check if SFTP is enabled (default: enabled)
             // In future, this should check config.sftp.enabled
 
-            // Get the channel from our stored channels
-            let channel = self.channels.get_mut(&channel_id).and_then(|state| {
+            let Some((Some(channel), _closed, username)) = self.start_program(channel_id) else {
+                self.refuse(channel_id, session);
+                return async { Ok(()) }.boxed();
+            };
+            if let Some(state) = self.channels.get_mut(&channel_id) {
                 state.set_sftp();
-                state.take_channel()
-            });
+            }
 
-            let channel = match channel {
-                Some(ch) => ch,
-                None => {
-                    tracing::warn!(
-                        channel = ?channel_id,
-                        "SFTP request but channel not found or already taken"
-                    );
-                    let _ = session.channel_failure(channel_id);
-                    return async { Ok(()) }.boxed();
-                }
-            };
-
-            // Get authenticated user info
-            let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-                Some(user) => user,
-                None => {
-                    tracing::warn!(
-                        channel = ?channel_id,
-                        "SFTP request without authenticated user"
-                    );
-                    let _ = session.channel_failure(channel_id);
-                    return async { Ok(()) }.boxed();
-                }
-            };
-
-            // Clone what we need for the async block
             let auth_provider = Arc::clone(&self.auth_provider);
+            // Honor the configured chroot. When `sftp_root` is None, run
+            // without chroot, matching OpenSSH `sftp-server` defaults.
+            let sftp_root = self.config.sftp_root.clone();
             let peer_addr = self.peer_addr;
+            let handle = session.handle();
 
             // Signal success before spawning the SFTP handler
             let _ = session.channel_success(channel_id);
 
-            return async move {
-                // Get user info from auth provider
-                let user_info = match auth_provider.get_user_info(&username).await {
-                    Ok(Some(info)) => info,
-                    Ok(None) => {
-                        tracing::error!(
-                            user = %username,
-                            "User not found after authentication for SFTP"
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            user = %username,
-                            error = %e,
-                            "Failed to get user info for SFTP"
-                        );
-                        return Ok(());
-                    }
+            tokio::spawn(async move {
+                let Some(user_info) = lookup_user(&*auth_provider, &username).await else {
+                    drop(channel);
+                    finish_program(&handle, channel_id, 1).await;
+                    return;
                 };
-
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
                     home = %user_info.home_dir.display(),
                     "Starting SFTP session"
                 );
-
-                // Honor the configured chroot. When `sftp_root` is None,
-                // run without chroot, matching OpenSSH `sftp-server` defaults.
-                let sftp_handler = SftpHandler::new(
-                    user_info.clone(),
-                    self.config.sftp_root.clone(),
-                    user_info.home_dir,
-                );
-
-                // Run SFTP server on the channel stream
-                super::sftp_loop::run(channel.into_stream(), sftp_handler).await;
-
-                tracing::info!(
-                    user = %username,
-                    peer = ?peer_addr,
-                    "SFTP session ended"
-                );
-
-                Ok(())
-            }
-            .boxed();
+                let home = user_info.home_dir.clone();
+                let mut sftp_handler = SftpHandler::new(user_info, sftp_root, home);
+                let config = super::sftp_loop::Config::default();
+                // The stream closes the channel when it is dropped, so the
+                // status is sent before. Clients such as `scp` report a
+                // failure without one.
+                super::sftp_loop::serve(channel.into_stream(), &mut sftp_handler, &config, |end| async move {
+                    tracing::info!(user = %username, peer = ?peer_addr, ?end, "SFTP session ended");
+                    let exit_code = match end {
+                        super::sftp_loop::End::Client => 0,
+                        super::sftp_loop::End::Failure => 255,
+                    };
+                    finish_program(&handle, channel_id, exit_code).await;
+                })
+                .await;
+            });
+            return async { Ok(()) }.boxed();
         }
 
         // Unknown subsystem - reject
@@ -1382,61 +1230,7 @@ impl russh::server::Handler for SshHandler {
             subsystem = %name,
             "Unknown subsystem, rejecting"
         );
-        let _ = session.channel_failure(channel_id);
-        async { Ok(()) }.boxed()
-    }
-
-    /// Handle incoming data from the client.
-    ///
-    /// Forwards data to the active shell session if one exists.
-    fn data(
-        &mut self,
-        channel_id: ChannelId,
-        data: &[u8],
-        _session: &mut Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        tracing::debug!(
-            channel = ?channel_id,
-            bytes = %data.len(),
-            "Received data from client"
-        );
-
-        // Get the data sender if there's an active shell session
-        let data_sender = self
-            .channels
-            .get(&channel_id)
-            .and_then(|state| state.shell_data_tx.clone());
-
-        if let Some(tx) = data_sender {
-            tracing::debug!(
-                channel = ?channel_id,
-                bytes = %data.len(),
-                "Forwarding data to shell via mpsc"
-            );
-            let data = data.to_vec();
-            return async move {
-                if let Err(e) = tx.send(data).await {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        error = %e,
-                        "Error forwarding data to shell"
-                    );
-                } else {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        "Data forwarded to shell successfully"
-                    );
-                }
-                Ok(())
-            }
-            .boxed();
-        } else {
-            tracing::debug!(
-                channel = ?channel_id,
-                "No shell_data_tx found for channel, dropping data"
-            );
-        }
-
+        self.refuse(channel_id, session);
         async { Ok(()) }.boxed()
     }
 
@@ -1460,7 +1254,6 @@ impl russh::server::Handler for SshHandler {
             "Window change request"
         );
 
-        // Update stored PTY config
         if let Some(state) = self.channels.get_mut(&channel_id)
             && let Some(ref mut pty) = state.pty
         {
@@ -1468,30 +1261,16 @@ impl russh::server::Handler for SshHandler {
             pty.row_height = row_height;
             pty.pix_width = pix_width;
             pty.pix_height = pix_height;
-        }
-
-        // Get the PTY mutex if there's an active shell session
-        let pty_mutex = self
-            .channels
-            .get(&channel_id)
-            .and_then(|state| state.shell_pty.clone());
-
-        if let Some(pty) = pty_mutex {
-            return async move {
-                let mut pty_guard = pty.write().await;
-                if let Err(e) = pty_guard.resize(col_width, row_height) {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        error = %e,
-                        "Error resizing shell PTY"
-                    );
-                }
-                Ok(())
+            let config = terminal_config(pty);
+            // This must not wait for the reads and writes of the shell.
+            if let Some(shell_pty) = &state.shell_pty
+                && let Err(error) = shell_pty.set_window_size(&config)
+            {
+                tracing::debug!(channel = ?channel_id, %error, "Error resizing shell PTY");
             }
-            .boxed();
         }
 
-        async { Ok(()) }.boxed()
+        async { Ok(()) }
     }
 
     /// Handle channel EOF from the client.

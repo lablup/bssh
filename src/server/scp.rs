@@ -60,11 +60,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
-use russh::ChannelId;
-use russh::server::Handle;
+use bytes::Bytes;
+use russh::server::{Handle, Msg};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
 use crate::shared::auth_types::UserInfo;
 
@@ -513,19 +513,16 @@ impl ScpHandler {
     ///
     /// # Arguments
     ///
-    /// * `channel_id` - The SSH channel ID
+    /// * `channel` - The SSH channel, for the data from the client
     /// * `handle` - The russh session handle for sending data
-    /// * `data_rx` - Receiver for data from the SSH client
     ///
     /// # Returns
     ///
     /// Returns the exit code (0 for success, non-zero for failure).
-    pub async fn run(
-        mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        mut data_rx: mpsc::Receiver<Vec<u8>>,
-    ) -> i32 {
+    pub async fn run(mut self, channel: Channel<Msg>, handle: Handle) -> i32 {
+        let channel_id = channel.id();
+        let (reader, _) = channel.split();
+        let mut data_rx = ClientData(reader);
         tracing::info!(
             user = %self.user_info.username,
             mode = %self.mode,
@@ -571,7 +568,7 @@ impl ScpHandler {
         &mut self,
         channel_id: ChannelId,
         handle: Handle,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<()> {
         // Resolve the target path
         let target = self.resolve_path(&self.target_path)?;
@@ -698,7 +695,7 @@ impl ScpHandler {
         channel_id: ChannelId,
         handle: &Handle,
         buffer: &mut Vec<u8>,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<()> {
         // Parse header: C<mode> <size> <filename>
         // Remove the 'C' prefix
@@ -941,7 +938,7 @@ impl ScpHandler {
         &mut self,
         channel_id: ChannelId,
         handle: Handle,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<()> {
         // Resolve the source path
         let source = self.resolve_path(&self.target_path)?;
@@ -979,7 +976,7 @@ impl ScpHandler {
         channel_id: ChannelId,
         handle: &Handle,
         path: &Path,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
         let size = metadata.len();
@@ -1064,7 +1061,7 @@ impl ScpHandler {
         channel_id: ChannelId,
         handle: &Handle,
         path: &Path,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
 
@@ -1150,7 +1147,7 @@ impl ScpHandler {
     async fn read_line(
         &self,
         buffer: &mut Vec<u8>,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        data_rx: &mut ClientData,
     ) -> Result<Option<String>> {
         loop {
             // Check if we have a complete line in buffer
@@ -1189,7 +1186,7 @@ impl ScpHandler {
     /// Send data to the channel.
     async fn send_data(&self, channel_id: ChannelId, handle: &Handle, data: &[u8]) -> Result<()> {
         handle
-            .data(channel_id, bytes::Bytes::copy_from_slice(data))
+            .data(channel_id, Bytes::copy_from_slice(data))
             .await
             .map_err(|_| anyhow::anyhow!("Failed to send data"))?;
         Ok(())
@@ -1213,7 +1210,7 @@ impl ScpHandler {
     }
 
     /// Wait for OK status from client.
-    async fn wait_for_ok(&self, data_rx: &mut mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    async fn wait_for_ok(&self, data_rx: &mut ClientData) -> Result<()> {
         match data_rx.recv().await {
             Some(data) => {
                 if !data.is_empty() && data[0] != SCP_OK {
@@ -1223,6 +1220,23 @@ impl ScpHandler {
                 Ok(())
             }
             None => anyhow::bail!("Connection closed"),
+        }
+    }
+}
+
+/// What the client sends. It is read from the channel as the protocol goes on,
+/// so the client cannot send more than one window ahead.
+struct ClientData(ChannelReadHalf);
+
+impl ClientData {
+    /// The next part, or `None` when the client sends no more.
+    async fn recv(&mut self) -> Option<Bytes> {
+        loop {
+            match self.0.wait().await? {
+                ChannelMsg::Data { data } => return Some(data),
+                ChannelMsg::Eof | ChannelMsg::Close => return None,
+                _ => {}
+            }
         }
     }
 }

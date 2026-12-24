@@ -98,6 +98,15 @@ impl Default for Config {
     }
 }
 
+/// How a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The client sent all its requests and closed its side.
+    Client,
+    /// The session broke off.
+    Failure,
+}
+
 /// Why the intake side stopped producing a frame.
 #[derive(Debug)]
 enum ReadError {
@@ -330,10 +339,17 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
 ///   own status reply carrying the outcome of the merged write; on failure
 ///   all merged ids receive the same error, which is the conservative
 ///   superset of what a partially-failed serial sequence would report.
-async fn process_stream<S, H>(stream: S, handler: &mut H, cfg: &Config)
-where
+///
+/// `finish` runs before the stream is dropped, which closes a channel.
+pub(crate) async fn serve<S, H, F>(
+    stream: S,
+    handler: &mut H,
+    cfg: &Config,
+    finish: impl FnOnce(End) -> F,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send,
+    F: Future<Output = ()>,
 {
     let (mut read_half, write_half) = tokio::io::split(stream);
 
@@ -380,13 +396,13 @@ where
     // current write; it must be processed next to preserve ordering.
     let mut pending: Option<Queued> = None;
 
-    'session: loop {
+    let end = 'session: loop {
         if gate.is_terminated() {
             warn!(
                 "sftp: terminating session: {}",
                 ReadError::BacklogExceeded(budget)
             );
-            break 'session;
+            break 'session End::Failure;
         }
         let queued = match pending.take() {
             Some(queued) => queued,
@@ -401,30 +417,30 @@ where
                     // replies we already produced.
                     if let Err(err) = write_half.flush().await {
                         warn!("sftp: flush failed: {err}");
-                        break 'session;
+                        break 'session End::Failure;
                     }
                     match rx.recv().await {
                         Some(item) => {
                             release(&item);
                             decode(item)
                         }
-                        None => break 'session,
+                        None => break 'session End::Failure,
                     }
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => break 'session,
+                Err(mpsc::error::TryRecvError::Disconnected) => break 'session End::Failure,
             },
         };
 
         match queued {
-            Queued::ReadError(ReadError::Eof) => break 'session,
+            Queued::ReadError(ReadError::Eof) => break 'session End::Client,
             Queued::ReadError(err @ ReadError::BacklogExceeded(_)) => {
                 // Hard ceiling reached while responses were blocked.
                 warn!("sftp: terminating session: {err}");
-                break 'session;
+                break 'session End::Failure;
             }
             Queued::ReadError(err) => {
                 warn!("sftp: terminating session: {err}");
-                break 'session;
+                break 'session End::Failure;
             }
             Queued::Malformed => {
                 if let Err(err) = write_half
@@ -500,14 +516,17 @@ where
                 }
             }
         }
-    }
+    };
 
     if let Err(err) = write_half.flush().await {
         debug!("sftp: final flush failed: {err}");
     }
     reader.abort();
+    // `finish` may wait for the client. The backlog must not wait with it.
+    drop((rx, pending));
 
-    debug!("sftp stream ended");
+    debug!("sftp stream ended: {end:?}");
+    finish(end).await;
 }
 
 /// Serve SFTP on `stream` with the default [`Config`].
@@ -526,7 +545,7 @@ where
     H: Handler + Send + 'static,
 {
     tokio::spawn(async move {
-        process_stream(stream, &mut handler, &cfg).await;
+        serve(stream, &mut handler, &cfg, |_| std::future::ready(())).await;
     });
 }
 
@@ -708,7 +727,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -851,7 +870,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 20);
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1017,7 +1036,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1156,7 +1175,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1220,7 +1239,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);

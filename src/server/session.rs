@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 use russh::server::Msg;
 use russh::{Channel, ChannelId};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::pty::PtyMaster;
 
@@ -410,11 +410,12 @@ pub struct ChannelState {
     /// PTY configuration, if a PTY was requested.
     pub pty: Option<PtyConfig>,
 
-    /// Data sender for forwarding SSH data to PTY (active shell only).
-    pub shell_data_tx: Option<mpsc::Sender<Vec<u8>>>,
-
     /// PTY master handle for resize operations (active shell only).
-    pub shell_pty: Option<Arc<RwLock<PtyMaster>>>,
+    pub shell_pty: Option<Arc<PtyMaster>>,
+
+    /// Belongs to the program of this channel. Dropping it with this state
+    /// tells the program that the channel or the connection is gone.
+    program: Option<DropGuard>,
 
     /// Whether EOF has been received from the client.
     pub eof_received: bool,
@@ -427,8 +428,8 @@ impl std::fmt::Debug for ChannelState {
             .field("has_channel", &self.channel.is_some())
             .field("mode", &self.mode)
             .field("pty", &self.pty)
-            .field("has_shell_data_tx", &self.shell_data_tx.is_some())
             .field("has_shell_pty", &self.shell_pty.is_some())
+            .field("has_program", &self.program.is_some())
             .field("eof_received", &self.eof_received)
             .finish()
     }
@@ -442,8 +443,8 @@ impl ChannelState {
             channel: None,
             mode: ChannelMode::Idle,
             pty: None,
-            shell_data_tx: None,
             shell_pty: None,
+            program: None,
             eof_received: false,
         }
     }
@@ -456,15 +457,30 @@ impl ChannelState {
             channel: Some(channel),
             mode: ChannelMode::Idle,
             pty: None,
-            shell_data_tx: None,
             shell_pty: None,
+            program: None,
             eof_received: false,
         }
     }
 
-    /// Take the underlying channel (consumes it for use with subsystems).
+    /// Take the underlying channel, for a program that reads its input.
+    ///
+    /// Whoever takes it reads or drops it. A channel that is kept without
+    /// being read keeps the client from sending more than one window.
     pub fn take_channel(&mut self) -> Option<Channel<Msg>> {
         self.channel.take()
+    }
+
+    /// Start the program of this channel, of which there can be only one.
+    ///
+    /// The token is cancelled when the channel or the connection is gone.
+    pub fn start_program(&mut self) -> Option<CancellationToken> {
+        if self.program.is_some() {
+            return None;
+        }
+        let closed = CancellationToken::new();
+        self.program = Some(closed.clone().drop_guard());
+        Some(closed)
     }
 
     /// Check if the channel has a PTY attached.
@@ -489,37 +505,10 @@ impl ChannelState {
         self.mode = ChannelMode::Shell;
     }
 
-    /// Set the PTY handle for the active shell.
-    ///
-    /// This is used by the window_change handler to handle terminal resizes.
-    /// Note: With ChannelStream-based I/O, data flows directly through the
-    /// stream, so no data sender is needed.
-    pub fn set_shell_pty(&mut self, pty: Arc<RwLock<PtyMaster>>) {
+    /// Set the PTY handle for the active shell, for changes of its size.
+    pub fn set_shell_pty(&mut self, pty: Arc<PtyMaster>) {
         self.shell_pty = Some(pty);
         self.mode = ChannelMode::Shell;
-    }
-
-    /// Set the shell data sender and PTY handle for the active shell.
-    ///
-    /// These are used by the data and window_change handlers to forward
-    /// SSH input to the shell and handle terminal resizes.
-    /// Note: This is kept for backward compatibility but `set_shell_pty`
-    /// is preferred when using ChannelStream-based I/O.
-    #[allow(dead_code)]
-    pub fn set_shell_handles(
-        &mut self,
-        data_tx: mpsc::Sender<Vec<u8>>,
-        pty: Arc<RwLock<PtyMaster>>,
-    ) {
-        self.shell_data_tx = Some(data_tx);
-        self.shell_pty = Some(pty);
-        self.mode = ChannelMode::Shell;
-    }
-
-    /// Clear the shell handles when the shell session ends.
-    pub fn clear_shell_handles(&mut self) {
-        self.shell_data_tx = None;
-        self.shell_pty = None;
     }
 
     /// Check if the channel has an active shell session.
