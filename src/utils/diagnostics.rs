@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::ssh::ssh_config::diagnostic::escape_field;
+
 mod queue;
 
 use queue::Wait;
@@ -198,6 +200,18 @@ fn write_now(bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// `text` of a server or a client for the terminal: only line breaks and tabs
+/// keep their effect, all other control characters are escaped.
+pub fn printable(text: &str) -> String {
+    let mut printable = String::with_capacity(text.len());
+    for part in text.replace("\r\n", "\n").split_inclusive(['\n', '\t']) {
+        let words = part.strip_suffix(['\n', '\t']).unwrap_or(part);
+        printable.push_str(&escape_field(words));
+        printable.push_str(&part[words.len()..]);
+    }
+    printable
+}
+
 /// Write one human-facing diagnostic line to the configured destination.
 pub fn write_line(arguments: fmt::Arguments<'_>) {
     write_line_and_wait(arguments, Wait::UntilReleased);
@@ -283,6 +297,16 @@ macro_rules! warningln {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_of_the_server_cannot_control_the_terminal() {
+        let banner = "Hello\tthere\r\n한글\n\u{1b}]0;title\u{7}\u{9b}2J\rover\n\nend";
+        let shown = printable(banner);
+        assert!(shown.starts_with("Hello\tthere\n한글\n"), "{shown:?}");
+        assert!(shown.ends_with("over\n\nend"), "{shown:?}");
+        let is_kept = |character| matches!(character, '\n' | '\t');
+        assert!(!shown.replace(is_kept, "").contains(char::is_control));
+    }
 
     /// A program that uses the library may do this, and must not panic.
     #[test]

@@ -3949,7 +3949,7 @@ impl Handler for ClientHandler {
         _session: &mut russh::client::Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let suppress = self.suppress_auth_banner;
-        let banner = banner.to_string();
+        let banner = crate::utils::diagnostics::printable(banner);
         async move {
             if !suppress {
                 use std::io::Write as _;

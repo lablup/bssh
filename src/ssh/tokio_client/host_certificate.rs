@@ -309,7 +309,7 @@ pub(super) fn ensure_not_revoked_by_file(
 
 fn reject(hostname: &str, reason: &str) -> super::Error {
     tracing::error!("Refusing host certificate for '{hostname}': {reason}");
-    crate::diagnosticln!("{reason}");
+    crate::diagnosticln!("{}", crate::utils::diagnostics::printable(reason));
     super::Error::ServerCheckFailed
 }
 

@@ -16,18 +16,60 @@ use crate::ui::tui::log_buffer::LogBuffer;
 use crate::ui::tui::log_layer::TuiLogLayer;
 use crate::ui::{OutputStream, colors_enabled};
 use crate::utils::diagnostics::{self, DiagnosticMakeWriter};
+use std::fmt;
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex, OnceLock};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::field::{RecordFields, VisitOutput as _};
+use tracing_subscriber::fmt::FormatFields;
+use tracing_subscriber::fmt::format::{DefaultVisitor, Writer};
 use tracing_subscriber::{EnvFilter, prelude::*};
 
 /// Global log buffer for TUI mode
 static LOG_BUFFER: OnceLock<Arc<Mutex<LogBuffer>>> = OnceLock::new();
 
-/// Without `-vv`, the messages of the accept loop of bssh-server are the only
-/// ones of russh to show: they tell that it cannot take connections. Those of
-/// its modules are about what one client sends, and could fill the log.
-const RUSSH_ACCEPT: &str = "russh::server=warn,russh::server::encrypted=off,\
-    russh::server::kex=off,russh::server::session=off";
+/// Formats the values of an event as `tracing_subscriber` does. They may come
+/// from a server or a client, so control characters are escaped, and the lines
+/// after the first are indented, so that none looks like another event.
+#[derive(Default)]
+struct PrintableFields;
+
+impl<'writer> FormatFields<'writer> for PrintableFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut visitor = PrintableValues(DefaultVisitor::new(writer, true));
+        fields.record(&mut visitor);
+        visitor.0.finish()
+    }
+}
+
+struct PrintableValues<'writer>(DefaultVisitor<'writer>);
+
+impl PrintableValues<'_> {
+    fn record(&mut self, field: &Field, value: &str) {
+        let value = diagnostics::printable(value).replace('\n', "\n    ");
+        self.0.record_debug(field, &format_args!("{value}"));
+    }
+}
+
+impl Visit for PrintableValues<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.record(field, &format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.record(field, value);
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        let causes = std::iter::successors(Some(value), |error| error.source());
+        let causes: Vec<_> = causes.map(ToString::to_string).collect();
+        self.record(field, &causes.join(": "));
+    }
+}
 
 /// Create an environment filter based on verbosity level
 pub fn create_env_filter(verbosity: u8) -> EnvFilter {
@@ -37,8 +79,8 @@ pub fn create_env_filter(verbosity: u8) -> EnvFilter {
     } else {
         // Fall back to verbosity-based filter
         match verbosity {
-            0 => EnvFilter::new(format!("bssh=warn,{RUSSH_ACCEPT}")),
-            1 => EnvFilter::new(format!("bssh=info,{RUSSH_ACCEPT}")),
+            0 => EnvFilter::new("bssh=warn"),
+            1 => EnvFilter::new("bssh=info"),
             // -vv: Include russh debug logs for SSH troubleshooting
             2 => EnvFilter::new("bssh=debug,russh=debug"),
             // -vvv: Full trace including all dependencies
@@ -80,6 +122,7 @@ pub fn init_logging(verbosity: u8) -> Arc<Mutex<LogBuffer>> {
             .with_env_filter(filter)
             .with_target(true)
             .with_ansi(false)
+            .fmt_fields(PrintableFields)
             .with_writer(DiagnosticMakeWriter)
             .init();
     } else if is_tui_likely() {
@@ -96,6 +139,7 @@ pub fn init_logging(verbosity: u8) -> Arc<Mutex<LogBuffer>> {
             .with_env_filter(filter)
             .with_target(true)
             .with_ansi(colors_enabled(OutputStream::Stderr))
+            .fmt_fields(PrintableFields)
             .with_writer(DiagnosticMakeWriter)
             .init();
     }
@@ -113,6 +157,7 @@ pub fn init_logging_console_only(verbosity: u8) {
         .with_env_filter(filter)
         .with_target(true)
         .with_ansi(colors_enabled(OutputStream::Stderr))
+        .fmt_fields(PrintableFields)
         .with_writer(DiagnosticMakeWriter)
         .init();
 }
@@ -164,5 +209,46 @@ mod tests {
         let _ = create_env_filter(1);
         let _ = create_env_filter(2);
         let _ = create_env_filter(3);
+    }
+    #[test]
+    fn values_of_an_event_cannot_control_the_terminal() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .fmt_fields(PrintableFields)
+            .with_writer(move || writer.clone())
+            .finish();
+        let value = "one\n2026-01-01 INFO two\rthree\u{1b}[2J";
+        let error = std::io::Error::other(value);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(user = %value, "Login");
+            tracing::warn!(value, "Login");
+            tracing::warn!("Login of {value}");
+            tracing::warn!(error = &error as &dyn std::error::Error, "Login");
+            tracing::info_span!("session", user = %value).in_scope(|| tracing::warn!("Login"));
+        });
+        let shown = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let expected = "one\n    2026-01-01 INFO two\\rthree\\u{1b}[2J";
+        assert_eq!(shown.matches(expected).count(), 4, "{shown}");
+        assert!(shown.contains("value=\"one\\n2026"), "{shown}");
+        assert!(
+            !shown.replace('\n', "").contains(char::is_control),
+            "{shown}"
+        );
+        let events = shown.lines().filter(|line| !line.starts_with(' '));
+        assert_eq!(events.count(), 5, "{shown}");
     }
 }
