@@ -525,11 +525,10 @@ async fn a_jump_host_does_not_ask_in_the_name_of_the_destination() {
                     work.write_private(
                         "ssh_config",
                         &format!(
-                            "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n{own}Host target\n    HostName 127.0.0.1\n    Port {port}\nHost *\n    User tester\n"
+                            "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n{own}Host target\n    HostName 127.0.0.1\n    Port {port}\nHost *\n    User tester\n    KbdInteractiveAuthentication {option}\n"
                         ),
                     );
-                    let method = format!("KbdInteractiveAuthentication={option}");
-                    let mut args = vec!["-J", "bastion", "-o", alias, "-o", &method, "target"];
+                    let mut args = vec!["-J", "bastion", "-o", alias, "target"];
                     args.extend(command);
                     let (_, output) = run(&work, &args).await;
                     let asked =

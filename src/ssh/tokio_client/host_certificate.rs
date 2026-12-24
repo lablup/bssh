@@ -124,19 +124,27 @@ pub(super) fn verify_host_certificate(
         certificate.key_id()
     );
 
+    match check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms) {
+        Ok(()) => Ok(CertificateVerdict::Accepted),
+        Err(reason) => Err(reject(&hostname, &reason)),
+    }
+}
+
+/// Check everything about a certificate but the trust in its CA, `ca_key`.
+/// `hostname` is in lowercase. The error is the reason for a refusal.
+pub(super) fn check_certificate(
+    certificate: &Certificate,
+    hostname: &str,
+    ca_key: &PublicKey,
+    ca_signature_algorithms: &[String],
+) -> Result<(), String> {
     if certificate.cert_type() != CertType::Host {
-        return Err(reject(
-            &hostname,
-            "Certificate invalid: not a host certificate",
-        ));
+        return Err("Certificate invalid: not a host certificate".into());
     }
     let signature_algorithm = certificate.signature().algorithm().to_string();
     if !ca_signature_algorithms.contains(&signature_algorithm) {
-        return Err(reject(
-            &hostname,
-            &format!(
-                "Certificate signature algorithm {signature_algorithm} is not permitted by CASignatureAlgorithms"
-            ),
+        return Err(format!(
+            "Certificate signature algorithm {signature_algorithm} is not permitted by CASignatureAlgorithms"
         ));
     }
     let now = SystemTime::now()
@@ -144,43 +152,36 @@ pub(super) fn verify_host_certificate(
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
     if now < certificate.valid_after() {
-        return Err(reject(&hostname, "Certificate invalid: not yet valid"));
+        return Err("Certificate invalid: not yet valid".into());
     }
     if now >= certificate.valid_before() {
-        return Err(reject(&hostname, "Certificate invalid: expired"));
+        return Err("Certificate invalid: expired".into());
     }
     // The signature is verified before any principal is read. Until then the
     // certificate is whatever the peer sent: anyone can copy a trusted CA's
     // public key into it, so its principals are untrusted input.
     let ca_fingerprint = ca_key.fingerprint(HashAlg::Sha256);
     if let Err(error) = certificate.validate_at(now, [&ca_fingerprint]) {
-        return Err(reject(
-            &hostname,
-            &format!("Certificate invalid: signature verification failed ({error})"),
+        return Err(format!(
+            "Certificate invalid: signature verification failed ({error})"
         ));
     }
     if certificate.valid_principals().is_empty() {
-        return Err(reject(&hostname, "Certificate lacks principal list"));
+        return Err("Certificate lacks principal list".into());
     }
     // OpenSSH 10.3 `sshkey_cert_check_host` matches host principals as
     // case-sensitive patterns (`match_pattern`), not only as literal names.
     if !certificate
         .valid_principals()
         .iter()
-        .any(|principal| glob_match_case_sensitive(&hostname, principal))
+        .any(|principal| glob_match_case_sensitive(hostname, principal))
     {
-        return Err(reject(
-            &hostname,
-            "Certificate invalid: name is not a listed principal",
-        ));
+        return Err("Certificate invalid: name is not a listed principal".into());
     }
     if !certificate.critical_options().is_empty() {
-        return Err(reject(
-            &hostname,
-            "Certificate contains unsupported critical options(s)",
-        ));
+        return Err("Certificate contains unsupported critical options(s)".into());
     }
-    Ok(CertificateVerdict::Accepted)
+    Ok(())
 }
 
 /// Find the first `@cert-authority` line naming `hostname`/`port` whose key
@@ -219,7 +220,7 @@ fn find_cert_authority(
 /// identifier"), so a `*.example.com` CA line also covers port 2222. A line
 /// matching either form is accepted here, which gives the same result: a CA
 /// line naming a different key never matches in either lookup.
-fn find_cert_authority_in_text(
+pub(super) fn find_cert_authority_in_text(
     hostname: &str,
     port: u16,
     ca_key: &PublicKey,

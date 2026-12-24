@@ -30,6 +30,50 @@ impl std::fmt::Display for TransportIntegrityCause {
     }
 }
 
+/// Why [`Error::JumpHostKeyRefused`] refuses a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JumpHostKeyRefusal {
+    /// The key is revoked.
+    Revoked,
+    /// The authority that signed the certificate of the key is revoked.
+    RevokedAuthority,
+    /// The jump host is known with another key of the same type.
+    AnotherKey,
+    /// The jump host is known with keys of other types only.
+    AnotherType,
+    /// The key stored for the jump host cannot be read.
+    UnusableKey,
+    /// The authority of the certificate is trusted, but the certificate is not valid.
+    InvalidCertificate,
+    /// The file cannot be read, so the key may be revoked.
+    UnreadableFile,
+}
+
+impl JumpHostKeyRefusal {
+    /// Whether this counts in every mode, and also if the jump host knows the key.
+    pub(super) fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Revoked | Self::RevokedAuthority | Self::UnreadableFile
+        )
+    }
+}
+
+impl std::fmt::Display for JumpHostKeyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Revoked => "it is revoked",
+            Self::RevokedAuthority => "the authority of its certificate is revoked",
+            Self::AnotherKey => "another key is stored",
+            Self::AnotherType => "a key of another type is stored",
+            Self::UnusableKey => "an unusable key is stored",
+            Self::InvalidCertificate => "its certificate is not a valid one of the authority",
+            Self::UnreadableFile => "it cannot be looked up",
+        })
+    }
+}
+
 /// This is the `thiserror` error for all crate errors.
 ///
 /// Most ssh related error is wrapped in the `SshError` variant,
@@ -272,6 +316,20 @@ pub enum Error {
         port: u16,
         line: usize,
     },
+    /// A known_hosts file that `option` gives the destination speaks against the
+    /// key of a jump host.
+    #[error(
+        "Host key for jump host '{jump_host}' is refused: {reason} in {file}{place} (-o {option})",
+        place = .line.map(|line| format!(":{line}")).unwrap_or_default()
+    )]
+    JumpHostKeyRefused {
+        jump_host: String,
+        option: &'static str,
+        file: String,
+        /// Absent if the file as a whole is the reason.
+        line: Option<usize>,
+        reason: JumpHostKeyRefusal,
+    },
     #[error("SSH protocol error: {0}")]
     SshError(#[from] russh::Error),
     #[error("SSH channel send failed: {0}")]
@@ -378,6 +436,7 @@ impl Error {
                 | Self::KnownHostsCommandFailed { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }
+                | Self::JumpHostKeyRefused { .. }
                 | Self::SshError(_)
                 | Self::SendError(_)
                 | Self::TransportIntegrity { .. }

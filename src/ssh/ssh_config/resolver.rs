@@ -34,17 +34,17 @@ type ScopeResults = HashMap<ScopeId, MatchEvaluation>;
 
 /// Find configuration for a specific hostname
 pub(super) fn find_host_config(hosts: &[SshHostConfig], hostname: &str) -> SshHostConfig {
-    find_host_config_with_user(hosts, hostname, None)
+    find_host_config_with_user(hosts.iter(), hostname, None)
 }
 
 /// Find configuration for a specific hostname with optional user
-pub(super) fn find_host_config_with_user(
-    hosts: &[SshHostConfig],
+pub(super) fn find_host_config_with_user<'a>(
+    hosts: impl Iterator<Item = &'a SshHostConfig> + Clone,
     hostname: &str,
     remote_user: Option<&str>,
 ) -> SshHostConfig {
     let (mut merged_config, requests_final) =
-        resolve_first_pass_with_user(hosts, hostname, remote_user);
+        resolve_first_pass_with_user(hosts.clone(), hostname, remote_user);
 
     if requests_final || canonicalization_requested(&merged_config) {
         // OpenSSH fixes HostName to the first-pass effective destination before
@@ -52,10 +52,7 @@ pub(super) fn find_host_config_with_user(
         // it was otherwise unset during pass one.
         merged_config.hostname = Some(effective_hostname(&merged_config, hostname));
         let mut scopes = ScopeResults::new();
-        for host_config in hosts
-            .iter()
-            .filter(|config| config.pass == ConfigPass::FinalOnly)
-        {
+        for host_config in hosts.filter(|config| config.pass == ConfigPass::FinalOnly) {
             apply_source_block(
                 &mut merged_config,
                 host_config,
@@ -77,18 +74,18 @@ pub(super) fn find_host_config_first_pass(
     hosts: &[SshHostConfig],
     hostname: &str,
 ) -> SshHostConfig {
-    resolve_first_pass_with_user(hosts, hostname, None).0
+    resolve_first_pass_with_user(hosts.iter(), hostname, None).0
 }
 
-fn resolve_first_pass_with_user(
-    hosts: &[SshHostConfig],
+fn resolve_first_pass_with_user<'a>(
+    hosts: impl Iterator<Item = &'a SshHostConfig>,
     hostname: &str,
     remote_user: Option<&str>,
 ) -> (SshHostConfig, bool) {
     let mut merged_config = SshHostConfig::default();
     let mut requests_final = false;
     let mut scopes = ScopeResults::new();
-    for host_config in hosts.iter().filter(|config| config.pass == ConfigPass::Any) {
+    for host_config in hosts.filter(|config| config.pass == ConfigPass::Any) {
         requests_final |= apply_source_block(
             &mut merged_config,
             host_config,
@@ -239,7 +236,7 @@ pub(super) fn has_match_condition(
 }
 
 pub(super) fn requests_final_pass_for_host(hosts: &[SshHostConfig], hostname: &str) -> bool {
-    let (merged, requests_final) = resolve_first_pass_with_user(hosts, hostname, None);
+    let (merged, requests_final) = resolve_first_pass_with_user(hosts.iter(), hostname, None);
     requests_final || canonicalization_requested(&merged)
 }
 
