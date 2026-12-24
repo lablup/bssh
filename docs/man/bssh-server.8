@@ -436,7 +436,13 @@ for listen port\fR, and \fBbssh \-J\fR says \fBFailed to open direct\-tcpip chan
 .PP
 \fBscp \-O\fR refuses files of more than 10 GB. The default protocol of
 .BR scp (1),
-SFTP, has no such limit.
+SFTP, has no such limit. \fBscp \-O \-r\fR from the server leaves out symbolic links in a
+directory, and \fBscp \-O\fR expands no patterns such as \fB*.log\fR on the server.
+.PP
+When the reader of its output ends, as in \fBssh host yes | head\fR,
+.BR ssh (1)
+tells this only to a server of OpenSSH. With this server, the command goes on until it
+ends by itself or \fBssh\fR is stopped. \fBbssh\fR ends at once with both.
 
 .SH SECURITY CONSIDERATIONS
 .IP \(bu 2

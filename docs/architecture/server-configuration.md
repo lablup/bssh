@@ -823,7 +823,7 @@ The SCP handler implements multiple security measures:
 **Symlink Escape Prevention:**
 - With a root directory, symlinks are followed before a file is opened, also in names that the client sends in recursive transfers and in links to files that do not exist yet
 - If the result is outside the root directory, access is denied
-- Symlinks in recursive transfers are skipped for security
+- Symlinks inside a directory are left out of a recursive download, without a message to the client. OpenSSH copies what they lead to. SFTP, which `scp` uses by default, is not affected
 
 **Input Validation:**
 - Filenames cannot contain `/`, `..`, or `.`
