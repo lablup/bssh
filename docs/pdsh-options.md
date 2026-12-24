@@ -59,9 +59,11 @@ pdsh -w user1@host1,user2@host2 "command"
 # With port specification
 pdsh -w host1:2222,host2:2222 "command"
 
-# File input (if supported)
-pdsh -w ^/path/to/hostfile "command"
+# Several options add up
+pdsh -w host1 -w host2 "command"
 ```
+
+These forms of pdsh are not supported in `-w`: `^file` and `-` (hosts from a file or standard input), `-host` (exclude a host, use `-x`), `/regex/`, and `ssh:host` or `ssh:user@host`.
 
 **Examples**:
 ```bash
@@ -150,15 +152,14 @@ clusters:
 **Default**:
 - pdsh: 32
 - bssh native: 10
-- bssh pdsh mode: 32
+- bssh pdsh mode: `parallel` in the `defaults` of `config.yaml`, else 32
+
+The value must be at least 1.
 
 **Syntax**:
 ```bash
 # Limit to 10 concurrent connections
 pdsh -w host[1-100] -f 10 "command"
-
-# No limit (maximum parallelism)
-pdsh -w hosts -f 0 "command"
 
 # Sequential execution (one at a time)
 pdsh -w hosts -f 1 "command"
@@ -718,6 +719,7 @@ The following pdsh options are **not supported** in bssh. Before the command, ea
 | `-g <group>` | Target host group | Use native bssh `--cluster <cluster>` with YAML config |
 | `-a`, `-A` | Target all hosts | Define "all" cluster in config, and use native bssh `--cluster all` |
 | `-X <group>` | Exclude host group | Use `-x` with a hostlist |
+| `-F <file>` | Read another genders file | Define the clusters in `config.yaml` |
 | `-i` | Use alternate host names | Use the host names that you want to connect to |
 
 **Migration**: Convert GENDERS files to bssh YAML configuration.
@@ -730,11 +732,13 @@ pdsh has no option `-o`. It passes options to `ssh` with the environment variabl
 
 | Option | Description | Alternative |
 |--------|-------------|-------------|
-| `-j <jobs>`, `-P <partitions>` | Target the hosts of a job or partition | Use `-w` with these hosts |
+| `-j <jobs>`, `-P <partitions>`, `-C <features>` | Target the hosts of a job, partition or feature | Use `-w` with these hosts |
 | `-v` | Skip hosts that are down | Use `-x` with these hosts |
 | `-d` | Enable debug output | Use native bssh with `-v`, `-vv`, or `-vvv` |
-| `-r <n>` | Retry on connection failure | Not supported |
-| `-c` | Connect to all hosts first | Not supported |
+| `-K` | Keep the domain of host names in the output | Not needed, bssh shows the names as they were given |
+| `-Q` | List the hosts | Use `-q`, which lists only the hosts and not the option settings |
+
+As in pdsh, options can be combined (`-Nw host`), a value can follow without a space (`-whost`), the last of several options counts, except for `-w` and `-x`, which add up, and a wrong command line ends with status 1.
 
 ## bssh-Specific Extensions
 

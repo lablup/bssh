@@ -278,6 +278,23 @@ impl Config {
         self.defaults.parallel
     }
 
+    /// The parallelism level for a run. With 0, no host would ever have its turn.
+    pub fn checked_parallel(&self, cluster_name: Option<&str>) -> Result<Option<usize>> {
+        let parallel = self.get_parallel(cluster_name);
+        if parallel == Some(0) {
+            let of_cluster = cluster_name
+                .filter(|name| {
+                    self.get_cluster(name)
+                        .is_some_and(|cluster| cluster.defaults.parallel.is_some())
+                })
+                .map(|name| format!("Cluster '{name}'"));
+            let place = of_cluster.unwrap_or_else(|| "'defaults'".to_string());
+            let file = self.source();
+            anyhow::bail!("{place}, parallel: the value must be at least 1{file}");
+        }
+        Ok(parallel)
+    }
+
     /// Get jump host for a specific node in a cluster.
     ///
     /// Resolution priority (highest to lowest):

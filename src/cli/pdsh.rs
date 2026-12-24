@@ -40,7 +40,8 @@
 //! | `-q` | (query mode) | Show hosts and exit |
 //! | `-S` | `--any-failure` | Return largest exit code |
 
-use clap::{CommandFactory, Parser};
+use clap::parser::ValueSource;
+use clap::{ArgAction, CommandFactory, FromArgMatches as _, Parser};
 use std::path::Path;
 
 use crate::ssh::ssh_config::diagnostic::escape_field;
@@ -53,6 +54,8 @@ use crate::utils::env_vars;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "pdsh",
+    bin_name = "pdsh",
+    args_override_self = true,
     version,
     about = "Parallel distributed shell (bssh compatibility mode)",
     long_about = "bssh running in pdsh compatibility mode.\n\n\
@@ -86,6 +89,7 @@ pub struct PdshCli {
     #[arg(
         short = 'f',
         default_value = "32",
+        value_parser = parse_fanout,
         help = "Fanout (parallel connections)"
     )]
     pub fanout: usize,
@@ -156,9 +160,20 @@ const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
     ("-P", "Use -w with the hosts of the partition."),
     ("-v", "Use -x with the hosts that are down."),
     ("-d", "Run 'bssh -v -H HOSTS COMMAND' for more messages."),
-    ("-r", "bssh does not repeat failed connections."),
-    ("-c", "bssh has no such mode."),
+    ("-F", "Define the clusters in config.yaml."),
+    ("-C", "Use -w with the hosts that have the feature."),
+    ("-K", "bssh shows the host names as they were given."),
+    ("-Q", "Use -q to list the hosts."),
 ];
+
+/// Without a connection at a time, nothing would ever run.
+fn parse_fanout(value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(0) => Err("the fanout must be at least 1".to_string()),
+        Ok(fanout) => Ok(fanout),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 /// The message for an option that pdsh mode does not know, or `None` if `error`
 /// has another reason.
@@ -301,6 +316,33 @@ impl PdshCli {
         T: Into<std::ffi::OsString> + Clone,
     {
         PdshCli::parse_from(args)
+    }
+
+    /// Parse pdsh-style arguments as pdsh does: the hosts of every `-w` and `-x`
+    /// count, and the last of other options.
+    pub fn try_parse_args(args: &[String]) -> Result<Self, clap::Error> {
+        let all_of = |matches: &clap::ArgMatches, name| {
+            let values = matches.get_many::<String>(name)?;
+            Some(values.map(String::as_str).collect::<Vec<_>>().join(","))
+        };
+        let matches = Self::matches(args)?;
+        let mut cli = Self::from_arg_matches(&matches)?;
+        cli.hosts = all_of(&matches, "hosts");
+        cli.exclude = all_of(&matches, "exclude");
+        Ok(cli)
+    }
+
+    /// Whether `-f` is on the command line.
+    pub fn has_fanout(args: &[String]) -> bool {
+        Self::matches(&remove_pdsh_compat_flag(args))
+            .is_ok_and(|matches| matches.value_source("fanout") == Some(ValueSource::CommandLine))
+    }
+
+    fn matches(args: &[String]) -> Result<clap::ArgMatches, clap::Error> {
+        Self::command()
+            .mut_arg("hosts", |arg| arg.action(ArgAction::Append))
+            .mut_arg("exclude", |arg| arg.action(ArgAction::Append))
+            .try_get_matches_from(args)
     }
 
     /// Returns whether this is a query-only request (show hosts and exit).

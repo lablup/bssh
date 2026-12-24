@@ -752,6 +752,10 @@ async fn unknown_options_of_pdsh_stop_before_a_connection() {
         ),
         (&["-a"], "Option -a of pdsh is not supported by bssh."),
         (&["-Na"], "Option -a of pdsh is not supported by bssh."),
+        (&["-K"], "Option -K of pdsh is not supported by bssh."),
+        (&["-F", "x"], "Option -F of pdsh is not supported by bssh."),
+        // This is one of pdcp.
+        (&["-r"], "Unknown option -r."),
         (&["-Z"], "Unknown option -Z."),
         (&["-Z", "-q"], "Unknown option -Z."),
         (&["--stream"], "Unknown option --stream."),
@@ -794,4 +798,87 @@ async fn commands_of_pdsh_keep_their_options() {
     assert_eq!(outcome.code, Some(1));
     assert!(outcome.stderr.contains("No hosts specified."), "{outcome}");
     assert_eq!(setup.connections(), 0);
+}
+
+/// As with `getopt`, which pdsh uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn options_of_pdsh_work_in_every_form() {
+    let setup = Setup::new().await;
+    for options in [
+        &["-w", "a", "-l", "somebody"][..],
+        &["-lsomebody", "-wa"],
+        &["-Nw", "a"],
+        &["-bNwa"],
+        &["-N", "-N", "-f", "1", "-f2", "-w", "a"],
+    ] {
+        let args = [&["--pdsh-compat"][..], options, &["true"]].concat();
+        let outcome = setup.run(&args).await;
+        assert_eq!(outcome.code, Some(0), "{args:?}: {outcome}");
+        assert_eq!(setup.connections(), 1, "{args:?}: {outcome}");
+    }
+    for (options, hosts) in [
+        (&["-w", "a,b", "-w", "c[1-2]"][..], "a\nb\nc1\nc2\n"),
+        (&["-w", "a,b,c", "-x", "a", "-x", "b"], "c\n"),
+        (&["-qw", "a"], "a\n"),
+    ] {
+        let args = [&["--pdsh-compat"][..], options, &["-q"]].concat();
+        let outcome = setup.run(&args).await;
+        assert_eq!((outcome.code, &*outcome.stdout), (Some(0), hosts));
+    }
+    // Status 1, as every wrong command line of pdsh.
+    for options in [&["-f", "0"][..], &["-f", "x"], &["-t", "x"], &["-u"]] {
+        let args = [&["--pdsh-compat", "-w", "a"][..], options].concat();
+        let outcome = setup.run(&args).await;
+        assert_eq!(outcome.code, Some(1), "{args:?}: {outcome}");
+        assert!(outcome.stderr.contains(options[0]), "{args:?}: {outcome}");
+    }
+    for option in ["-h", "-V"] {
+        let outcome = setup.run(&["--pdsh-compat", option]).await;
+        assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""));
+        assert!(outcome.stdout.contains("pdsh "), "{outcome}");
+    }
+    assert_eq!(setup.connections(), 0);
+}
+
+/// No host would ever have its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_parallel_hosts_is_an_error_where_the_value_is_used() {
+    let setup = Setup::new().await;
+    let path = setup.path(HOME_FILE);
+    let node = &setup.nodes[0];
+    write(
+        &path,
+        &format!(
+            "defaults: {{parallel: 0}}\nclusters:\n  \
+             a: {{nodes: ['{node}']}}\n  \
+             b: {{parallel: 0, nodes: ['{node}']}}\n  \
+             c: {{parallel: 1, nodes: ['{node}']}}\n"
+        ),
+    );
+    for (args, place) in [
+        (&["--cluster", "a", "true"][..], "'defaults'"),
+        (&["-H", "a,b", "true"], "'defaults'"),
+        (&["--pdsh-compat", "-w", "a", "true"], "'defaults'"),
+        (&["--cluster", "b", "ping"], "Cluster 'b'"),
+    ] {
+        let expected = format!(
+            "{place}, parallel: the value must be at least 1 ({})",
+            path.display()
+        );
+        let outcome = setup.run(args).await;
+        assert_ne!(outcome.code, Some(0), "{args:?}: {outcome}");
+        assert!(outcome.stderr.contains(&expected), "{args:?}: {outcome}");
+    }
+    assert_eq!(setup.connections(), 0);
+    for args in [
+        &["--cluster", "c", "true"][..],
+        &["--cluster", "b", "--parallel", "2", "true"],
+        &["--pdsh-compat", "-w", "a", "-f", "2", "true"],
+        &["--pdsh-compat", "-f2", "-w", "a", "true"],
+        &["a", "true"],
+    ] {
+        let outcome = setup.run(args).await;
+        assert_eq!(outcome.code, Some(0), "{args:?}: {outcome}");
+        assert_eq!(setup.connections(), 1, "{args:?}");
+    }
 }

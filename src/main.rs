@@ -185,12 +185,14 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
 
     // Parse pdsh-style arguments
     warn_about_pdsh_compat_variable();
-    let pdsh_cli = PdshCli::try_parse_from(&filtered_args).unwrap_or_else(|error| {
-        let Some(message) = unknown_option_message(&error) else {
-            error.exit();
-        };
-        bssh::diagnosticln!("Error: {message}");
-        std::process::exit(1);
+    let pdsh_cli = PdshCli::try_parse_args(&filtered_args).unwrap_or_else(|error| {
+        if let Some(message) = unknown_option_message(&error) {
+            bssh::diagnosticln!("Error: {message}");
+        } else {
+            let _ = error.print();
+        }
+        // pdsh ends with 1 for every wrong command line. Help is no error.
+        std::process::exit(i32::from(error.use_stderr()));
     });
 
     // Handle query mode (-q): show hosts and exit

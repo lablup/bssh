@@ -16,7 +16,7 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::Cli,
+    cli::{Cli, PdshCli},
     config::Config,
     jump::parse_jump_hosts,
     node::Node,
@@ -159,10 +159,13 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         tracing::debug!("Auto-detected Backend.AI environment, setting cluster to 'bai_auto'");
     }
 
-    // Check if user explicitly specified --parallel
-    let has_explicit_parallel = args
-        .iter()
-        .any(|arg| arg == "--parallel" || arg.starts_with("--parallel="));
+    // Check if user explicitly specified --parallel, or -f in pdsh mode
+    let has_explicit_parallel = if cli.pdsh_compat {
+        PdshCli::has_fanout(args)
+    } else {
+        args.iter()
+            .any(|arg| arg == "--parallel" || arg.starts_with("--parallel="))
+    };
 
     // Hosts of the command line need no configuration, unless the settings of a
     // cluster are asked for.
@@ -273,7 +276,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         cli.parallel
     } else {
         config
-            .get_parallel(actual_cluster_name.as_deref().or(cli.cluster.as_deref()))
+            .checked_parallel(actual_cluster_name.as_deref().or(cli.cluster.as_deref()))?
             .unwrap_or(cli.parallel) // Fall back to CLI default (10)
     };
 
