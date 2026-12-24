@@ -1486,7 +1486,18 @@ async fn handle_interactive_command(
     bssh::outln!("Duration: {}", format_duration(result.duration));
     bssh::outln!("Commands executed: {}", result.commands_executed);
     bssh::outln!("Nodes connected: {}", result.nodes_connected);
-    Ok(result.status)
+    Ok(shell_exit_code(result.exit_status))
+}
+
+/// The exit code for a remote shell. One without a status has lost its connection,
+/// or a signal has ended it.
+fn shell_exit_code(status: Option<u32>) -> i32 {
+    if status.is_none() {
+        eprintln!("The remote shell ended without an exit status");
+    }
+    status
+        .and_then(|status| i32::try_from(status).ok())
+        .unwrap_or(SSH_CLIENT_FAILURE)
 }
 
 /// The type of the user's terminal, for the remote one.
@@ -1661,15 +1672,8 @@ async fn handle_exec_command(
             eprintln!("Commands executed: {}", result.commands_executed);
         }
 
-        // Also ensures proper termination. A shell without a status has lost its
-        // connection, or a signal has ended it.
-        if result.exit_status.is_none() {
-            eprintln!("The remote shell ended without an exit status");
-        }
-        let status = result.exit_status.map(i32::try_from);
-        std::process::exit(status.map_or(SSH_CLIENT_FAILURE, |status| {
-            status.unwrap_or(SSH_CLIENT_FAILURE)
-        }));
+        // Also ensures proper termination.
+        std::process::exit(shell_exit_code(result.exit_status));
     } else {
         // Regular command execution
         let timeout = if let Some(t) = cli.timeout {

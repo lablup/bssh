@@ -95,6 +95,27 @@ async fn one_host_ends_with_its_shell() {
     assert!(output.contains("Interactive session ended"), "{output}");
 }
 
+/// Also if the shell ends without a status, for example because its server is
+/// gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_host_at_a_terminal_has_the_status_of_its_shell() {
+    let server = Server::start(json!({}));
+    let ready = "echo re''ady\n";
+    for (command, status) in [
+        ("exit 7\n", 7),
+        ("sh -c 'exit 5'; exit\n", 5),
+        ("kill -KILL $$\n", 255),
+        ("kill -KILL $PPID\n", 255),
+    ] {
+        let replies = vec![type_at("Connected to", ready), type_at("\nready", command)];
+        let client = interactive(&server.files, &both_names(&server)[..1]);
+        let output = at_terminal(client, replies, status).await;
+        let has_no_status = output.contains("ended without an exit status");
+        assert_eq!(has_no_status, status == 255, "{output}");
+        assert!(output.contains("Interactive session ended"), "{output}");
+    }
+}
+
 /// The input may also be a file. The session ends with the shell, or with the
 /// input.
 #[test]

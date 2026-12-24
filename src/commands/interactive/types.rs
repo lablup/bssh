@@ -82,14 +82,12 @@ pub(super) const SSH_FAILURE: i32 = 255;
 /// Result of an interactive session
 #[derive(Debug)]
 pub struct InteractiveResult {
-    /// The exit code of a session that reads whole lines, 0 for
-    /// one that has a remote terminal of its own
-    pub status: i32,
     pub duration: Duration,
     pub commands_executed: usize,
     pub nodes_connected: usize,
-    /// Of the remote shell, if there was one shell and it has one. A session with
-    /// several hosts has one that describes it as a whole.
+    /// Of the remote shell. `None` if a signal ended it or the connection was
+    /// lost, for which the exit code is 255. A session that reads whole lines has
+    /// one that describes it, which is 255 then.
     pub exit_status: Option<u32>,
 }
 

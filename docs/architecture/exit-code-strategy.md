@@ -251,13 +251,13 @@ A unit test asserts that `PingOutcome::exit_code()` equals `ExitCodeStrategy::Re
 
 ## Interactive Sessions
 
-The strategies are for commands. `bssh interactive` with several hosts, or with redirected input, reads whole lines, and its exit code describes the session:
+The strategies are for commands. The exit code of `bssh interactive` describes the session:
 
 | Session | Exit code |
 |---------|-----------|
 | Several hosts, and the user leaves with `exit` or Ctrl+D | 0. The user has seen how each command ended. Without a terminal, bssh first waits for the end of the remote shells. If all connections are lost meanwhile, it is 255 |
 | Several hosts, and all remote shells have ended | That of the main rank (see [Main Rank Detection](#main-rank-detection)) among the connected hosts, 255 if a signal ended its shell or its connection was lost |
-| One host with redirected input | That of the remote shell, 255 if a signal ended it. bssh waits for its end after the end of the input |
+| One host | That of the remote shell, 255 if a signal ended it. With redirected input, bssh waits for its end after the end of the input |
 | No host can be connected, or all connections are lost | 255 |
 | SIGINT ends the program, also at a question before the session | 130 |
 | SIGTERM ends the program | 143 |

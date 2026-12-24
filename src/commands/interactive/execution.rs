@@ -15,7 +15,7 @@
 //! Main execution logic for interactive sessions
 
 use crate::ui::Colorize;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::sync::Arc;
 
 use crate::commands::error_format::format_connection_error;
@@ -51,7 +51,8 @@ impl InteractiveCommand {
         }
     }
 
-    /// Execute interactive session with full PTY support
+    /// A session with one host, whose bytes go to the remote terminal and back
+    /// unchanged.
     pub(super) async fn execute_with_pty(mut self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
         let ssh_compatible = self.session_policy.is_some();
@@ -60,47 +61,15 @@ impl InteractiveCommand {
             crate::outln!("Starting interactive SSH byte-stream session...");
         }
 
-        // Determine which nodes to connect to
-        let nodes_to_connect = self.select_nodes_to_connect()?;
-
-        // Connect to all selected nodes and get SSH channels
-        let mut channels = Vec::new();
-        let mut clients = Vec::new();
-        let mut agent_forwarding_leases = Vec::new();
-        let mut connected_nodes = Vec::new();
-
-        let is_only_node = nodes_to_connect.len() == 1;
-        let mut first_error = None;
-        for node in nodes_to_connect {
-            match self.connect_to_node_pty(node.clone()).await {
-                Ok((client, channel, agent_forwarding_lease)) => {
-                    if !ssh_compatible {
-                        crate::outln!("✓ Connected to {}", node.to_string().green());
-                    }
-                    channels.push(channel);
-                    clients.push(client);
-                    agent_forwarding_leases.extend(agent_forwarding_lease);
-                    connected_nodes.push(node);
-                }
-                // The caller reports it. As for a command, the exit status tells it
-                // from the end of a remote shell.
-                Err(error) if is_only_node || ssh_compatible => return Err(error),
-                Err(e) => {
-                    eprintln!(
-                        "✗ Failed to connect to {}: {}",
-                        node.to_string().red_stderr(),
-                        format_connection_error(&e)
-                    );
-                    first_error.get_or_insert(e);
-                }
-            }
+        // The caller reports an error. As for a command, the exit status tells it
+        // from the end of a remote shell.
+        let node = self.select_nodes_to_connect()?.into_iter().next();
+        let node = node.context("No host to connect to")?;
+        let (client, channel, agent_forwarding_lease) =
+            self.connect_to_node_pty(node.clone()).await?;
+        if !ssh_compatible {
+            crate::outln!("✓ Connected to {}", node.to_string().green());
         }
-
-        if channels.is_empty() {
-            return Err(no_connection(first_error));
-        }
-
-        let nodes_connected = channels.len();
 
         let mut session_config = self.pty_config.clone();
         if let Some(policy) = self.session_policy.take() {
@@ -114,29 +83,14 @@ impl InteractiveCommand {
         let mut pty_manager = PtyManager::new();
 
         let session_result: Result<Option<u32>> = async {
-            if self.single_node && channels.len() == 1 {
-                // Single PTY session
-                let session_id = pty_manager
-                    .create_single_session(
-                        channels.into_iter().next().unwrap(),
-                        session_config.clone(),
-                    )
-                    .await?;
-
-                pty_manager.run_single_session(session_id).await
-            } else {
-                // Multiple PTY sessions with multiplexing
-                let session_ids = pty_manager
-                    .create_multiplex_sessions(channels, session_config)
-                    .await?;
-
-                pty_manager.run_multiplex_sessions(session_ids).await?;
-                Ok(None)
-            }
+            let session_id = pty_manager
+                .create_single_session(channel, session_config)
+                .await?;
+            pty_manager.run_single_session(session_id).await
         }
         .await;
-        drop(agent_forwarding_leases);
-        let disconnect_result = Self::disconnect_clients(&clients).await;
+        drop(agent_forwarding_lease);
+        let disconnect_result = client.disconnect().await;
 
         if requested_remote_pty {
             crate::pty::terminal::force_terminal_cleanup();
@@ -161,27 +115,11 @@ impl InteractiveCommand {
         };
 
         Ok(InteractiveResult {
-            status: 0,
             duration: start_time.elapsed(),
             commands_executed: 0, // PTY mode doesn't count discrete commands
-            nodes_connected,
+            nodes_connected: 1,
             exit_status,
         })
-    }
-
-    async fn disconnect_clients(clients: &[crate::ssh::tokio_client::Client]) -> Result<()> {
-        let mut first_error = None;
-        for client in clients {
-            if let Err(error) = client.disconnect().await {
-                let error = anyhow::Error::new(error).context("Failed to disconnect SSH session");
-                if first_error.is_none() {
-                    first_error = Some(error);
-                } else {
-                    tracing::warn!("Additional SSH teardown failure: {error:#}");
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
     }
 
     /// Execute traditional interactive session (existing implementation)
@@ -239,11 +177,10 @@ impl InteractiveCommand {
         };
 
         Ok(InteractiveResult {
-            status,
             duration: start_time.elapsed(),
             commands_executed,
             nodes_connected,
-            exit_status: None,
+            exit_status: u32::try_from(status).ok(),
         })
     }
 }
