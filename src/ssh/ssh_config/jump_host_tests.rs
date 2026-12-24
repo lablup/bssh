@@ -214,32 +214,37 @@ fn a_block_with_both_kinds_of_options_is_split() {
 }
 
 #[test]
-fn unused_host_key_options_are_known_for_messages() {
-    let unused = |options: &[&str]| unused_host_key_options(&with_options(options).hosts, "host");
-    assert_eq!(unused(&[]), None);
+fn host_key_options_of_the_destination_are_known() {
+    let of_destination =
+        |options: &[&str]| destination_host_key_options(&with_options(options).hosts, "host");
+    let nothing = DestinationHostKeyOptions {
+        jump_host: "host".into(),
+        ..Default::default()
+    };
     for options in [
-        &["Compression=yes"][..],
+        &[][..],
+        &["Compression=yes"],
         &["StrictHostKeyChecking=yes"],
         &["KnownHostsCommand=none"],
     ] {
-        assert_eq!(unused(options), None, "{options:?}");
+        assert_eq!(of_destination(options), nothing, "{options:?}");
     }
-    let found = unused(&[
+    let found = of_destination(&[
         "UserKnownHostsFile=/a /b",
         "GlobalKnownHostsFile=/c",
         "KnownHostsCommand=/d",
         "StrictHostKeyChecking=no",
     ]);
-    let expected = UnusedHostKeyOptions {
-        jump_host: "host".into(),
+    let expected = DestinationHostKeyOptions {
         user_known_hosts_file: vec!["/a".into(), "/b".into()],
         global_known_hosts_file: vec!["/c".into()],
         known_hosts_command: true,
-        strict_host_key_checking: true,
+        weaker_mode: true,
+        ..nothing.clone()
     };
-    assert_eq!(found, Some(expected));
+    assert_eq!(found, expected);
 
     // ssh_config is no option of the command line.
     let config = SshConfig::parse("Host *\n    UserKnownHostsFile /a\n").unwrap();
-    assert_eq!(unused_host_key_options(&config.hosts, "host"), None);
+    assert_eq!(destination_host_key_options(&config.hosts, "host"), nothing);
 }

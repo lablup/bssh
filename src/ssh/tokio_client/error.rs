@@ -272,6 +272,19 @@ pub enum Error {
         port: u16,
         line: usize,
     },
+    /// The key of a jump host is new to its own known_hosts files, and a file
+    /// that `option` gives the destination has another key for it, or revokes it.
+    #[error(
+        "Host key for jump host '{jump_host}' is refused: {problem} at {file}:{line} (-o {option})",
+        problem = if *.revoked { "it is revoked" } else { "another key is stored" }
+    )]
+    JumpHostKeyRefused {
+        jump_host: String,
+        option: &'static str,
+        file: String,
+        line: usize,
+        revoked: bool,
+    },
     #[error("SSH protocol error: {0}")]
     SshError(#[from] russh::Error),
     #[error("SSH channel send failed: {0}")]
@@ -378,6 +391,7 @@ impl Error {
                 | Self::KnownHostsCommandFailed { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }
+                | Self::JumpHostKeyRefused { .. }
                 | Self::SshError(_)
                 | Self::SendError(_)
                 | Self::TransportIntegrity { .. }

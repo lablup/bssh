@@ -228,10 +228,33 @@ and
 .B \-o GlobalKnownHostsFile
 do not apply to a jump host, a key that is only in such a file is unknown for it.
 If the jump host is refused for this reason, a message names the option and the
-file. A warning appears if
-.B accept\-new
-stores a key although the file has a different one or marks it as
+file. A key that is new to the files of the jump host is also refused if such a
+file has another key of the same type for the jump host, or marks the key as
 .BR @revoked .
+The message names the option, the file and the line. If the file only has a key
+of another type, or revokes a key that the files of the jump host trust, a
+warning appears. With
+.B StrictHostKeyChecking no
+for the jump host, only a revoked key is refused. A file without a line for the
+jump host changes nothing.
+.IP
+.B StrictHostKeyChecking yes
+in the ssh_config block of the destination does not apply to its jump hosts. If a
+new key of a jump host is stored and accepted for this reason, a warning appears.
+.IP
+.B \-o PasswordAuthentication=no
+does not keep the password of
+.B \-\-password
+from a jump host, and
+.B \-o PubkeyAuthentication=no
+does not keep your keys from it, also not those in the agent. The same is true for
+.B \-o PreferredAuthentications
+and
+.BR "\-o PubkeyAcceptedAlgorithms" .
+Set these options in a block for the jump host to restrict what it gets.
+.B \-o IdentitiesOnly=yes
+limits the keys for all hosts, and no lifts the limit for all of them, also if
+ssh_config sets it for the jump host.
 
 .TP
 .BR \-Q " " \fIquery_option\fR

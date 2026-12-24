@@ -124,19 +124,27 @@ pub(super) fn verify_host_certificate(
         certificate.key_id()
     );
 
+    match check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms) {
+        Ok(()) => Ok(CertificateVerdict::Accepted),
+        Err(reason) => Err(reject(&hostname, &reason)),
+    }
+}
+
+/// Check everything about a certificate but the trust in its CA, `ca_key`.
+/// `hostname` is in lowercase. The error is the reason for a refusal.
+fn check_certificate(
+    certificate: &Certificate,
+    hostname: &str,
+    ca_key: &PublicKey,
+    ca_signature_algorithms: &[String],
+) -> Result<(), String> {
     if certificate.cert_type() != CertType::Host {
-        return Err(reject(
-            &hostname,
-            "Certificate invalid: not a host certificate",
-        ));
+        return Err("Certificate invalid: not a host certificate".into());
     }
     let signature_algorithm = certificate.signature().algorithm().to_string();
     if !ca_signature_algorithms.contains(&signature_algorithm) {
-        return Err(reject(
-            &hostname,
-            &format!(
-                "Certificate signature algorithm {signature_algorithm} is not permitted by CASignatureAlgorithms"
-            ),
+        return Err(format!(
+            "Certificate signature algorithm {signature_algorithm} is not permitted by CASignatureAlgorithms"
         ));
     }
     let now = SystemTime::now()
@@ -144,43 +152,36 @@ pub(super) fn verify_host_certificate(
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
     if now < certificate.valid_after() {
-        return Err(reject(&hostname, "Certificate invalid: not yet valid"));
+        return Err("Certificate invalid: not yet valid".into());
     }
     if now >= certificate.valid_before() {
-        return Err(reject(&hostname, "Certificate invalid: expired"));
+        return Err("Certificate invalid: expired".into());
     }
     // The signature is verified before any principal is read. Until then the
     // certificate is whatever the peer sent: anyone can copy a trusted CA's
     // public key into it, so its principals are untrusted input.
     let ca_fingerprint = ca_key.fingerprint(HashAlg::Sha256);
     if let Err(error) = certificate.validate_at(now, [&ca_fingerprint]) {
-        return Err(reject(
-            &hostname,
-            &format!("Certificate invalid: signature verification failed ({error})"),
+        return Err(format!(
+            "Certificate invalid: signature verification failed ({error})"
         ));
     }
     if certificate.valid_principals().is_empty() {
-        return Err(reject(&hostname, "Certificate lacks principal list"));
+        return Err("Certificate lacks principal list".into());
     }
     // OpenSSH 10.3 `sshkey_cert_check_host` matches host principals as
     // case-sensitive patterns (`match_pattern`), not only as literal names.
     if !certificate
         .valid_principals()
         .iter()
-        .any(|principal| glob_match_case_sensitive(&hostname, principal))
+        .any(|principal| glob_match_case_sensitive(hostname, principal))
     {
-        return Err(reject(
-            &hostname,
-            "Certificate invalid: name is not a listed principal",
-        ));
+        return Err("Certificate invalid: name is not a listed principal".into());
     }
     if !certificate.critical_options().is_empty() {
-        return Err(reject(
-            &hostname,
-            "Certificate contains unsupported critical options(s)",
-        ));
+        return Err("Certificate contains unsupported critical options(s)".into());
     }
-    Ok(CertificateVerdict::Accepted)
+    Ok(())
 }
 
 /// Find the first `@cert-authority` line naming `hostname`/`port` whose key
@@ -210,13 +211,14 @@ fn find_cert_authority(
     Ok(None)
 }
 
-/// Whether the file at `path` names the CA of `certificate` for the host. Only
-/// for a message: the certificate itself is not checked.
-pub(super) fn names_authority_of(
+/// Whether the file at `path` names the CA of `certificate` for the host, and the
+/// certificate is valid. Prints nothing. `RevokedHostKeys` is not consulted.
+pub(super) fn is_vouched_for_by(
+    path: &str,
     certificate: &Certificate,
     hostname: &str,
     port: u16,
-    path: &str,
+    ca_signature_algorithms: &[String],
 ) -> bool {
     let ca_key = PublicKey::new(certificate.signature_key().clone(), "");
     let hostname = hostname.to_ascii_lowercase();
@@ -224,6 +226,7 @@ pub(super) fn names_authority_of(
         && std::fs::read_to_string(path).is_ok_and(|contents| {
             find_cert_authority_in_text(&hostname, port, &ca_key, path, &contents).is_some()
         })
+        && check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms).is_ok()
 }
 
 /// Line number of the first `@cert-authority` line in `contents` naming

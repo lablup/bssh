@@ -256,6 +256,10 @@ Host bastion
     StrictHostKeyChecking yes
 ```
 
+A key that is new to the files of the jump host is refused if a file of `-o UserKnownHostsFile` or `-o GlobalKnownHostsFile` has another key of the same type for the jump host, or marks the key as `@revoked`. The message names the file and the line. If the file only has a key of another type, or revokes a key that the files of the jump host trust, there is a warning. With `StrictHostKeyChecking no` for the jump host, only a revoked key is refused.
+
+**Credentials:** `-o PasswordAuthentication=no` does not keep the password of `--password` from a jump host, and `-o PubkeyAuthentication=no` does not keep your keys from it, also not those in the agent. The same is true for `-o PreferredAuthentications` and `-o PubkeyAcceptedAlgorithms`. Set these options in ssh_config to restrict what a jump host gets. `-o IdentitiesOnly=yes` limits the keys for all hosts, and `no` lifts the limit for all of them, also if ssh_config sets it for the jump host.
+
 ### Multi-Server Mode (Cluster Operations)
 ```bash
 # Execute commands on multiple hosts (automatic command execution)
@@ -1081,7 +1085,7 @@ bssh never asks about a host key, so `ask` means `accept-new`. The flag also tak
 
 This is the same for one host and for several, with `-H`, `--cluster`, in pdsh mode and for file transfers, so hosts in one run can have different modes. With `yes`, add the keys of all hosts to known_hosts before the run. **`no` turns off the protection against a man in the middle**, also with several hosts.
 
-Each jump host has its own mode from this list, also with one destination. The mode that ssh_config gives the destination does not apply to its jump hosts. `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination only too, so set them in a `Host` block of the jump host if its key is in another file.
+Each jump host has its own mode from this list, also with one destination. The mode that ssh_config gives the destination does not apply to its jump hosts, so with `StrictHostKeyChecking yes` only in the block of the destination, a new key of a jump host is stored and accepted. bssh prints a warning when this happens. Use `Host *`, a block for the jump host or `--strict-host-key-checking=yes` to refuse it. `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination only too, so set them in a `Host` block of the jump host if its key is in another file.
 
 Any other value is an error, and so are a line that bssh cannot parse and a file that it cannot read. bssh then ends before it connects to a host, and names the file and the line. This also applies to `~/.ssh/config`, `/etc/ssh/ssh_config` and the files they include. OpenSSH silently skips a default file that it cannot open, but bssh does not, because the file may contain `StrictHostKeyChecking yes`. A file that does not exist is not an error.
 

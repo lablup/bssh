@@ -200,9 +200,14 @@ impl JumpHostChain {
     ) -> (SshConnectionConfig, JumpHost) {
         let (config, endpoint) = self.resolve_hop(jump_host);
         let mode = strict_mode.unwrap_or(config.strict_host_key_checking);
-        let config = config
+        let mut config = config
             .without_forwarding()
             .with_strict_host_key_checking(mode);
+        if let Some(options) = &mut config.destination_host_key_options {
+            options.jump_host_has_default_mode &= strict_mode.is_none();
+            options.destination_is_strict =
+                self.ssh_connection_config.strict_host_key_checking == StrictHostKeyChecking::Yes;
+        }
         (config, endpoint)
     }
 
@@ -874,7 +879,7 @@ Host effective-target
     fn hop_settings(config: &str, options: &[&str]) -> String {
         let (chain, _) = chain_with_options(config, options);
         let mut config = chain.connection_config_for_jump_host("bastion", None);
-        config.unused_host_key_options = None;
+        config.destination_host_key_options = None;
         format!("{config:#?}")
     }
 

@@ -32,7 +32,7 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
-use super::jump_host_notice::{JumpHostNotice, Outcome};
+use super::jump_host_key::JumpHostKeyCheck;
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
 };
@@ -42,7 +42,7 @@ use crate::jump::JumpHost;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::{
-    AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig, UnusedHostKeyOptions,
+    AddKeysToAgent, DestinationHostKeyOptions, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig,
 };
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -210,9 +210,9 @@ pub struct SshConnectionConfig {
     pub forwarding_plan: ForwardingPlan,
     /// Effective byte/time policy for SSH transport key exchange.
     pub rekey_limit: RekeyLimit,
-    /// For a jump host, host key options of the command line that only the
-    /// destination uses. They are for messages and change no check.
-    pub unused_host_key_options: Option<UnusedHostKeyOptions>,
+    /// For a jump host, host key settings that only the destination uses. A key
+    /// that is new to the files of the jump host must not contradict them.
+    pub destination_host_key_options: Option<DestinationHostKeyOptions>,
 }
 
 impl Default for SshConnectionConfig {
@@ -255,7 +255,7 @@ impl Default for SshConnectionConfig {
             auth_policy: SshAuthenticationPolicy::default(),
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
-            unused_host_key_options: None,
+            destination_host_key_options: None,
         }
     }
 }
@@ -511,11 +511,16 @@ impl SshConnectionConfigResolver {
         let settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
             None => {
+                let has_mode = self.cli_strict_host_key_checking.is_some()
+                    || host_config
+                        .as_ref()
+                        .is_some_and(|config| config.strict_host_key_checking.is_some());
                 let mut settings = self.resolve(&hop.host, host_config, None);
-                settings.unused_host_key_options = self
-                    .ssh_config
-                    .as_ref()
-                    .and_then(|config| config.unused_host_key_options(&hop.host));
+                settings.destination_host_key_options = self.ssh_config.as_ref().map(|config| {
+                    let mut options = config.destination_host_key_options(&hop.host);
+                    options.jump_host_has_default_mode = !has_mode;
+                    options
+                });
                 settings
             }
         };
@@ -2931,8 +2936,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     ca_signature_algorithms: Vec<String>,
     /// Expanded `RevokedHostKeys` files, if configured.
     revoked_host_keys: RevokedHostKeysPolicy,
-    /// What to say if options that a jump host does not use explain a result.
-    jump_host_notice: Option<JumpHostNotice>,
+    /// For a jump host, the look into the files that only the destination uses.
+    jump_host_key_check: Option<JumpHostKeyCheck>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3024,7 +3029,7 @@ impl KnownHostRuntimePolicy {
             ca_signature_algorithms: super::algorithms::resolve_ca_signature_algorithms(&[])
                 .unwrap_or_default(),
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
-            jump_host_notice: None,
+            jump_host_key_check: None,
         }
     }
 
@@ -3043,6 +3048,14 @@ impl KnownHostRuntimePolicy {
             crate::ssh::known_hosts::user_known_hosts_paths(config, target_host, port, username);
         let known_hosts_paths =
             crate::ssh::known_hosts::read_known_hosts_paths(config, target_host, port, username);
+        // An unresolvable policy selects no algorithm, so every host
+        // certificate is refused rather than one silently accepted.
+        let ca_signature_algorithms =
+            super::algorithms::resolve_ca_signature_algorithms(&config.ca_signature_algorithms)
+                .unwrap_or_else(|error| {
+                    tracing::error!("Invalid CASignatureAlgorithms: {error}");
+                    Vec::new()
+                });
         Self {
             hash_known_hosts: config.hash_known_hosts,
             check_host_ip: config.check_host_ip,
@@ -3056,12 +3069,13 @@ impl KnownHostRuntimePolicy {
             target_port: port,
             original_host: original_host.to_string(),
             proxy_jump,
-            jump_host_notice: JumpHostNotice::new(
+            jump_host_key_check: JumpHostKeyCheck::new(
                 config,
-                target_host,
-                port,
+                (target_host, port),
                 username,
                 &known_hosts_paths,
+                &rotation_paths,
+                &ca_signature_algorithms,
             ),
             rotation_paths: Some(rotation_paths),
             known_hosts_paths,
@@ -3069,15 +3083,7 @@ impl KnownHostRuntimePolicy {
                 .host_key_preferences
                 .clone()
                 .unwrap_or_else(|| super::algorithms::default_host_key_algorithms().to_vec()),
-            // An unresolvable policy selects no algorithm, so every host
-            // certificate is refused rather than one silently accepted.
-            ca_signature_algorithms: super::algorithms::resolve_ca_signature_algorithms(
-                &config.ca_signature_algorithms,
-            )
-            .unwrap_or_else(|error| {
-                tracing::error!("Invalid CASignatureAlgorithms: {error}");
-                Vec::new()
-            }),
+            ca_signature_algorithms,
             revoked_host_keys: RevokedHostKeysPolicy::from_templates(
                 &config.revoked_host_keys,
                 config,
@@ -3094,6 +3100,8 @@ struct HostVerification {
     accepted: bool,
     eligible_for_rotation: bool,
     skip_address_check: bool,
+    /// Accepted because `KnownHostsCommand` or DNS knows the key.
+    vouched: bool,
 }
 
 impl HostVerification {
@@ -3102,6 +3110,7 @@ impl HostVerification {
             accepted,
             eligible_for_rotation: accepted && !matches!(method, ServerCheckMethod::NoCheck),
             skip_address_check: false,
+            vouched: false,
         }
     }
 
@@ -3110,6 +3119,7 @@ impl HostVerification {
             accepted: true,
             eligible_for_rotation: false,
             skip_address_check: false,
+            vouched: true,
         }
     }
 
@@ -3118,6 +3128,7 @@ impl HostVerification {
             accepted: true,
             eligible_for_rotation: true,
             skip_address_check: true,
+            vouched: true,
         }
     }
 }
@@ -4099,13 +4110,11 @@ impl Handler for ClientHandler {
         }
         let mut trust = super::host_verification::HostKeyTrust::default();
         let result = self.preflight_server_key(server_key, &mut trust).await;
-        if let Some(notice) = &self.policy.jump_host_notice {
+        if let Some(check) = &self.policy.jump_host_key_check {
             match &result {
-                Ok(true) if trust.accepts_new_keys() => {
-                    notice.report(server_key, Outcome::AcceptedAsNew);
-                }
+                Ok(true) => check.ensure_not_contradicted(server_key, trust.vouched)?,
                 Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
-                    notice.report(server_key, Outcome::Refused);
+                    check.explain_refusal(server_key);
                 }
                 _ => {}
             }
@@ -4350,6 +4359,7 @@ impl ClientHandler {
                         // OpenSSH skips UpdateHostKeys when the host proved
                         // itself with a certificate.
                         trust.rotation_allowed = false;
+                        trust.vouched = true;
                         return Ok(true);
                     }
                     super::host_certificate::CertificateVerdict::NoMatchingAuthority => {
@@ -4519,6 +4529,7 @@ impl ClientHandler {
 
         trust.verified_key = Some(server_public_key.clone());
         trust.rotation_allowed = verification.eligible_for_rotation;
+        trust.vouched = verification.vouched;
         Ok(true)
     }
 }

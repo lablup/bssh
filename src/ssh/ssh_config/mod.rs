@@ -123,7 +123,7 @@ pub(crate) fn validate_trusted_shell_remote_user(user: &str) -> Result<()> {
 pub use add_keys_to_agent::{AddKeysMode, AddKeysToAgent};
 pub use dump::render_resolved_config;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
-pub use jump_host::UnusedHostKeyOptions;
+pub use jump_host::DestinationHostKeyOptions;
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };
@@ -534,8 +534,8 @@ impl SshConfig {
     }
 
     /// The host key options of the command line that a jump host does not use.
-    pub(crate) fn unused_host_key_options(&self, hostname: &str) -> Option<UnusedHostKeyOptions> {
-        jump_host::unused_host_key_options(&self.hosts, hostname)
+    pub(crate) fn destination_host_key_options(&self, hostname: &str) -> DestinationHostKeyOptions {
+        jump_host::destination_host_key_options(&self.hosts, hostname)
     }
 
     /// The configuration of a jump host, and the address, user and port to connect

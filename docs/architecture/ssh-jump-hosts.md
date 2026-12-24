@@ -287,7 +287,8 @@ pub fn get_max_jump_hosts -> usize {
 
 **Host Key Verification:**
 - Each hop is verified with its own mode: the flag `--strict-host-key-checking`, then `-o StrictHostKeyChecking=yes`, then its blocks in ssh_config, then `accept-new`. Other values of `-o` and the mode that ssh_config gives the destination do not apply
-- Each hop uses its own known_hosts files. If one is refused or accepted as new and a file of `-o UserKnownHostsFile` or `-o GlobalKnownHostsFile` would have led to another result, `jump_host_notice` prints a message
+- Each hop uses its own known_hosts files. `JumpHostKeyCheck` in `src/ssh/tokio_client/jump_host_key.rs` then compares an accepted key with the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. If the key is new to the hop and one of these has another key of the same type for it or revokes it, the result is `Error::JumpHostKeyRefused`. With `StrictHostKeyChecking no` for the hop, only a revoked key is refused. The check runs before the key is stored and before authentication
+- Warnings instead of an error: the given files only have a key of another type, they revoke a key that the hop's own files trust, or `StrictHostKeyChecking yes` is set for the destination in ssh_config and the hop has no mode of its own (OpenSSH would ask there). A key that a certificate authority, DNS or a `KnownHostsCommand` of the hop vouches for is not new. Each message is printed once in a run, because many destinations can share a hop
 - Known_hosts checked for each intermediate host
 - Prevents MITM attacks at any hop in the chain
 
@@ -419,6 +420,8 @@ OpenSSH starts a jump host as another `ssh` without the `-o` options, so they me
 | `Ciphers`, `MACs`, `KexAlgorithms`, `Compression`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress`, `RekeyLimit`, `LogLevel` | as for the destination |
 
 The test `every_keyword_has_a_decision` compares its lists with the table of accepted keywords. It fails if a keyword is added without a decision.
+
+**Credentials:** `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PubkeyAuthentication`, `PubkeyAcceptedAlgorithms` and `PreferredAuthentications` on the command line do not reach a hop, so they do not keep the password of `--password`, the agent keys or the default keys from it. `IdentitiesOnly` reaches a hop with both values.
 
 To set another option for a hop, use a `Host` block that matches it, such as `Host bastion` with `UserKnownHostsFile` or `HostKeyAlgorithms`.
 

@@ -1134,6 +1134,15 @@ Host effective-alpha
             !is_auth_error_for_password_fallback(&error),
             "HostKeyRevoked should NOT trigger password fallback (host key issue)"
         );
+        let error = SshError::JumpHostKeyRefused {
+            jump_host: "bastion".to_string(),
+            option: "UserKnownHostsFile",
+            file: "/given".to_string(),
+            line: 3,
+            revoked: true,
+        };
+        assert!(!is_auth_error_for_password_fallback(&error));
+        assert!(error.is_ssh_client_failure());
     }
 
     #[test]

@@ -141,25 +141,35 @@ fn command_line<'a, T>(
         .find_map(value)
 }
 
-/// Host key options of the command line that a jump host does not use. They are
-/// only for messages that explain why its key was refused, or accepted although
-/// a file of these options has another one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnusedHostKeyOptions {
+/// Settings for the host key of the destination that a jump host does not use.
+///
+/// A key that is new to the files of the jump host must not contradict the files
+/// named here, and messages explain why its key was refused or accepted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DestinationHostKeyOptions {
     /// The jump host as the user names it.
     pub(crate) jump_host: String,
+    /// `-o UserKnownHostsFile`
     pub(crate) user_known_hosts_file: Vec<String>,
+    /// `-o GlobalKnownHostsFile`
     pub(crate) global_known_hosts_file: Vec<String>,
+    /// `-o KnownHostsCommand` names a command.
     pub(crate) known_hosts_command: bool,
-    pub(crate) strict_host_key_checking: bool,
+    /// `-o StrictHostKeyChecking` has a value other than `yes`.
+    pub(crate) weaker_mode: bool,
+    /// Nothing sets `StrictHostKeyChecking` for the jump host.
+    pub(crate) jump_host_has_default_mode: bool,
+    /// ssh_config gives the destination `StrictHostKeyChecking yes`. The chain,
+    /// which knows the destination, sets this.
+    pub(crate) destination_is_strict: bool,
 }
 
-/// What [`find_config`] leaves out for `hostname`, if there is anything.
-pub(super) fn unused_host_key_options(
+/// What [`find_config`] leaves out for `hostname`.
+pub(super) fn destination_host_key_options(
     blocks: &[SshHostConfig],
     hostname: &str,
-) -> Option<UnusedHostKeyOptions> {
-    let unused = UnusedHostKeyOptions {
+) -> DestinationHostKeyOptions {
+    DestinationHostKeyOptions {
         jump_host: hostname.to_owned(),
         user_known_hosts_file: command_line(blocks, |block| block.user_known_hosts_file.clone())
             .unwrap_or_default(),
@@ -169,18 +179,12 @@ pub(super) fn unused_host_key_options(
         .unwrap_or_default(),
         known_hosts_command: command_line(blocks, |block| block.known_hosts_command.as_ref())
             .is_some_and(|command| !command.eq_ignore_ascii_case("none")),
-        strict_host_key_checking: command_line(blocks, |block| {
-            block.strict_host_key_checking.as_deref()
-        })
-        .is_some_and(|value| {
-            StrictHostKeyChecking::from_config_value(value) != Ok(StrictHostKeyChecking::Yes)
-        }),
-    };
-    let is_used = unused.known_hosts_command
-        || unused.strict_host_key_checking
-        || !unused.user_known_hosts_file.is_empty()
-        || !unused.global_known_hosts_file.is_empty();
-    is_used.then_some(unused)
+        weaker_mode: command_line(blocks, |block| block.strict_host_key_checking.as_deref())
+            .is_some_and(|value| {
+                StrictHostKeyChecking::from_config_value(value) != Ok(StrictHostKeyChecking::Yes)
+            }),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
