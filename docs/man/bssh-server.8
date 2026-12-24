@@ -263,6 +263,16 @@ variables of \fBenv\fR, and then those of the \fBenv\fR of the user. \fBHOME\fR,
 \fBUSER\fR, \fBLOGNAME\fR and \fBSHELL\fR always describe the user. Variables that make
 programs load or run other code, such as \fBLD_PRELOAD\fR and \fBBASH_ENV\fR, are errors.
 .IP
+Programs start in the \fBhome\fR of the user in the configuration, or else in the home
+directory of the system. If nobody can enter it, they start in \fB/\fR, with the message
+\fBCould not chdir to home directory\fR on standard error. A command reads the input of
+the client, and gets a terminal if the client asks for one (\fBssh \-t\fR). If a signal
+ends a program, the client gets the name of the signal instead of a status, and
+.BR ssh (1)
+and
+.BR bssh (1)
+end with 255.
+.IP
 Unlike
 .BR sshd (8),
 the server refuses commands whose text has one of ; & || < or a backquote, a line
@@ -320,7 +330,8 @@ address, for example of a jump host. More are closed at once with a line that sa
 After the login, there is no limit by default, as with OpenSSH. If several people share
 a server, set \fBmax_connections\fR of the \fBserver\fR section, the most connections
 with a login, \fBmax_sessions_per_user\fR, those of one user, and \fBidle_timeout\fR.
-A client that is refused gets a message. One connection can have at most 10 shells,
+A client that is refused gets a message, such as \fBToo many sessions for user NAME
+(limit N)\fR, after its login was verified. One connection can have at most 10 shells,
 commands and subsystems at a time.
 .IP
 The server raises its limit of open files to the hard limit of the system. Programs get
@@ -404,6 +415,18 @@ User-specific configuration file.
 .I ./bssh-server.yaml
 Local configuration file (checked first).
 
+.SH LIMITATIONS
+The server does not forward TCP connections or Unix sockets, so \fB\-L\fR, \fB\-R\fR,
+\fB\-D\fR, \fB\-W\fR and \fB\-J\fR through it do not work.
+.BR ssh (1)
+says \fBadministratively prohibited\fR, or for \fB\-R\fR \fBremote port forwarding failed
+for listen port\fR, and \fBbssh \-J\fR says \fBFailed to open direct\-tcpip channel\fR. With
+\fB\-L\fR and \fB\-D\fR, the listener opens, and each connection through it fails.
+.PP
+\fBscp \-O\fR refuses files of more than 10 GB. The default protocol of
+.BR scp (1),
+SFTP, has no such limit.
+
 .SH SECURITY CONSIDERATIONS
 .IP \(bu 2
 Host key files should have permissions 0600 (owner read/write only)
@@ -412,7 +435,8 @@ Configuration files may contain password hashes; protect with permissions 0600
 .IP \(bu 2
 The Diffie-Hellman groups 15 to 18 are not offered, because a client can make
 the server compute with them before it logs in. Clients need an elliptic-curve
-or post-quantum method, the group exchange, or group 14
+(Curve25519, or \fBecdh\-sha2\-nistp256\fR, \fB\-nistp384\fR or \fB\-nistp521\fR) or
+post-quantum method, the group exchange, or group 14
 .IP \(bu 2
 One connection can have at most 1024 open channels; the server refuses more
 .IP \(bu 2

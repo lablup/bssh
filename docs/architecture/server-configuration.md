@@ -347,7 +347,7 @@ One connection can have at most 10 sessions at a time, that is shells, commands 
 | Limit | What the user sees | The log says |
 |-------|--------------------|--------------|
 | `server.max_connections` | `The server has too many connections` | `Session limit reached` |
-| `security.max_sessions_per_user` | `Too many connections of this user`, after a login with valid credentials | `Per-user session limit reached` |
+| `security.max_sessions_per_user` | `Too many sessions for user NAME (limit N)`, after a login with valid credentials | `Per-user session limit reached` |
 | 10 sessions of a connection | the session is refused | `Refusing more sessions`, once per connection |
 | `security.max_pending_logins`, `security.max_pending_logins_per_address` | `Too many connections without a login` instead of the version. `ssh` shows it with `-v` | `Refusing connections, because too many have no login yet` |
 | `security.max_auth_attempts` | a failed login, and then closed connections until the end of the ban | `Banning IP` |
@@ -406,14 +406,18 @@ A command runs as `<shell> -c <command>`, which is not a login shell. The shell 
 
 - The shell is `shell` of the user, or else `shell.default`. A user whose shell is `nologin` can neither run commands nor get a shell. SFTP and SCP do not start it.
 - As with OpenSSH, a user whose shell does not exist or is not an executable file cannot log in, not even for SFTP. The client sees a failed login, and the log has the reason. All other users can log in. The start and `check-config` warn about such users.
-- Programs start in the home of the user. If it does not exist, commands and shells fail with a message, and the reason is in the log. OpenSSH would start them in `/` instead.
+- Programs start in the home of the user: the `home` of the configuration, or else that of the system, such as `/root` for `root`, or else `/home/NAME` (`/Users/NAME` on macOS). SFTP and SCP start there as well. If nobody can enter it, commands and shells start in `/` and print `Could not chdir to home directory NAME: REASON` to standard error, as with OpenSSH. `HOME` stays the same.
+- If the shell cannot be started, the client gets the message `The server cannot start the shell of this user` with the reason of the system, and status 1.
+- A command reads the input of the client, so `rsync`, `git` and `tar` work through it. If it reads slowly, the client waits. Its input ends when the client sends no more or leaves. `shell.command_timeout` also holds while there is input.
+- A command gets a terminal if the client asks for one, as with `ssh -t host top`. A transfer with SCP never gets one.
+- If a signal ends a program, the client gets the name of the signal instead of a status (`exit-signal`), as with OpenSSH: `ssh` and `bssh` end with 255. A shell that stays between, as in `sh -c 'program; exit $?'`, reports 128 plus the number as an ordinary status. The time limit still gives 124, and a refused command 126.
 - The environment has a default `PATH`, and `TERM` with a terminal. Then come the variables of `shell.env`, then those of the `env` of the user. `HOME`, `USER`, `LOGNAME` and `SHELL` always describe the user. Nothing comes from the environment of the server, or from the client (`SendEnv`). `SSH_CLIENT`, `SSH_CONNECTION` and `SSH_TTY` are not set, unlike with OpenSSH.
 - Each program leads a session of its own, without the terminal that the server was started from. It gets its own three descriptors only (standard input, output and error), and signals have their default action, also if the server was started with `nohup`.
 - `LD_PRELOAD`, `LD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `PERL5LIB`, `PYTHONPATH` and `RUBYLIB` cannot be set. The server does not start with them.
 
 Unlike OpenSSH, the server refuses a command with status 126 if its text has one of `;`, `&`, `||`, `<`, a backquote, a line break, a variable such as `$HOME`, `$(...)`, or `>` together with `/dev/`, also inside of quotes. The message names the character. A single `|` and other uses of `>` are allowed. Put such commands into a script on the server, or give them to a shell as its input, as in `ssh host < script`. This check prevents mistakes. It does not confine anybody, because a shell without a command takes everything.
 
-A user that is not in the configuration and logs in with a key has the default home and `shell.default`.
+A user that is not in the configuration and logs in with a key has the home of the system and `shell.default`.
 
 ## Environment Variable Overrides
 
@@ -703,7 +707,7 @@ The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 1. SSH client sends `pty-request` with terminal configuration
 2. SSH client sends `shell` request
 3. Server creates PTY pair and spawns shell process, which owns the PTY until it ends
-4. I/O forwarding tasks handle data flow:
+4. Tasks pass on input and output:
    - PTY master -> SSH channel (stdout/stderr)
    - SSH channel -> PTY master (stdin)
 5. Window resize events update PTY dimensions
@@ -712,6 +716,8 @@ The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 Every program (shell, command, SCP, SFTP) runs in its own task and reads its channel there. The channel window follows what the program reads, so a program that does not read holds up only its own channel. Output of shells, commands and SCP goes through `ChannelOutput` in `src/server/program_io.rs`, which waits for the window of the client, so a client that does not read holds up only that channel as well. `russh::server::Handle::data` does not wait: the session keeps what exceeds the window and sends nothing for any channel until that client reads.
 
 A shell without a `pty-request` (`ssh -T host`, `ssh host < script`) gets pipes instead of a PTY. Its output is unchanged, standard error is separate, and it ends with its input. When the client leaves, its pipes close. It gets no SIGHUP, so a program that neither reads nor prints runs to its end, like that of an exec request.
+
+The input of a program stays in the channel until the program reads it, limited by `server.window_size`. Each window adjustment of the client takes a place in the same queue (`CHANNEL_MESSAGES` in `src/server/mod.rs`). When that is full, russh reads nothing more from the connection, also not the adjustment that lets the output of the program go on.
 
 **Platform Support:**
 - Unix/Linux: Full support using POSIX PTY APIs
@@ -742,6 +748,16 @@ SSH Client Request Flow:
 │ window_change_req │ --> │ Resize PTY      │ --> │ TIOCSWINSZ   │
 └───────────────────┘     └─────────────────┘     └──────────────┘
 ```
+
+### What the Server Does Not Do
+
+bssh-server does not forward TCP connections or Unix sockets, so `-L`, `-R`, `-D`, `-W` and `-J` through it do not work. The clients say:
+
+| Option | Message |
+|--------|---------|
+| `ssh -W`, and each connection through `-L` or `-D` | `administratively prohibited` (the listener itself opens) |
+| `ssh -R` | `remote port forwarding failed for listen port` |
+| `bssh -J` with this server as the jump host | `Failed to open direct-tcpip channel` |
 
 ## SCP Protocol Handler
 
@@ -775,9 +791,15 @@ scp user@server:/home/user/file.txt ./
 | `-t` | Sink mode (target/upload) |
 | `-f` | Source mode (from/download) |
 | `-r` | Recursive transfer for directories |
-| `-p` | Preserve file modification times |
+| `-p` | Keep times and permissions. Directories get them after their content |
 | `-d` | Target is expected to be a directory |
 | `-v` | Verbose mode |
+
+### Errors
+
+A file or directory that cannot be read or written does not end a transfer. The client gets `scp: PATH: REASON`, with the path as it gave it and the reason of the system, such as `No space left on device`, and the transfer goes on with the next entry. An incomplete file stays. The status is then 1. An error of the protocol ends the transfer.
+
+SFTP requests that set attributes apply the size, the permissions, the times and the owner, or fail with the reason.
 
 ### Security Features
 
@@ -795,7 +817,7 @@ The SCP handler implements multiple security measures:
 
 **Input Validation:**
 - Filenames cannot contain `/`, `..`, or `.`
-- File size is limited to 10 GB maximum
+- File size is limited to 10 GB maximum. OpenSSH has no limit. SFTP, which `scp` uses by default, has none either
 - Permission mode bits are masked to strip setuid/setgid/sticky bits (only 0o777 allowed)
 - Protocol line length is limited to prevent DoS via buffer exhaustion
 

@@ -419,9 +419,8 @@ async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
             ctrl_c(),
             128 + libc::SIGINT,
         ),
-        // While commands run, the client handles Ctrl+C itself. The prompt
-        // still ends, and with it the login.
-        (&["a", "true"], "", PROMPT, ctrl_c(), 255),
+        // While commands run, the client handles Ctrl+C itself.
+        (&["a", "true"], "", PROMPT, ctrl_c(), 128 + libc::SIGINT),
         (
             &["a", "true"],
             "",

@@ -484,6 +484,7 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 **Default (Two-Stage)**:
 - First Ctrl+C: Shows status (running/completed counts)
 - Second Ctrl+C (within 1 second): Terminates all jobs
+- Ctrl+C at a question, such as one for a password: ends the question. If no other host is left, it also ends the run, without a second press
 
 **Batch Mode (`--batch`)**:
 - Single Ctrl+C: Immediately terminates all jobs
@@ -684,7 +685,7 @@ bssh supports multiple authentication methods:
 ### SSH Key Authentication
 - **Default keys**: Automatically tries `~/.ssh/id_ed25519`, `~/.ssh/id_ed25519_sk`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`, `~/.ssh/id_ecdsa_sk`, `~/.ssh/id_dsa`, `~/.ssh/id_mldsa44_ed25519` (the `*_sk` FIDO keys sign with an attached authenticator through the built-in `SecurityKeyProvider internal`, or an sk-api library if configured; on Linux the user needs access to the `/dev/hidraw*` device, usually through the FIDO udev rules of the `libfido2` packages; CTAP 2.1 biometric UV tokens are supported, and Windows needs an sk-api library)
 - **Key generation**: `bssh-keygen` with no options writes an ECDSA P-384 key to `~/.ssh/id_ecdsa`, following OpenSSH's default. Use `-t ecdsa -b 256` or `-b 521` for the other NIST curves, `-t ed25519` for `~/.ssh/id_ed25519`, or `-t rsa` (4096 bits by default) for legacy systems.
-- **Key exchange**: bssh offers hybrid post-quantum methods first, then Curve25519, the Diffie-Hellman group exchange and the Diffie-Hellman groups 16, 18 and 14, in OpenSSH's order. `bssh -Q kex` lists all methods that `KexAlgorithms` can add, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. bssh-server does not offer the groups 15 to 18.
+- **Key exchange**: bssh offers hybrid post-quantum methods first, then Curve25519, the Diffie-Hellman group exchange and the Diffie-Hellman groups 16, 18 and 14, in OpenSSH's order. `bssh -Q kex` lists all methods that `KexAlgorithms` can add, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. bssh-server also offers `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521`, but not the groups 15 to 18.
 - **Post-quantum keys**: `bssh-keygen -t mldsa44-ed25519` writes an ML-DSA-44/Ed25519 composite key (`ssh-mldsa44-ed25519`, draft-ietf-sshm-composite-sigs) to `~/.ssh/id_mldsa44_ed25519`; it interoperates with OpenSSH 10.6 and later, which also offer it as a host key. `-t mldsa87-p384` (ML-DSA-87/ECDSA P-384) is available for peers that implement it, such as bssh-server; OpenSSH does not yet. Key exchange is post-quantum hybrid by default (`mlkem768x25519-sha256`, then `sntrup761x25519-sha512`), as in OpenSSH 10.
 - **Security-key enrollment**: `bssh-keygen -t ed25519-sk` or `-t ecdsa-sk` creates OpenSSH keys using the built-in USB HID provider. Add `-O resident -O application=ssh:work -O user=alice` for a resident credential, `-O verify-required` for PIN verification on use, or `-O no-touch-required` where supported. Download resident keys with `bssh-keygen -K` into the current directory; this prompts for the authenticator PIN. Select an external OpenSSH sk-api library with `-w /path/to/provider.so`, or an environment-configured provider with `-w '$SSH_SK_PROVIDER'`. The key file contains an opaque credential handle; the authenticator is still required for signing. Enrollment supports `-O device=PATH` and `-O challenge=FILE` (1 byte–1 MiB). Resident filenames use portable escaping and numeric suffixes to keep duplicate application/user credentials distinct. Attestation-file output is not supported. Built-in resident enrollment requires a PIN and CTAP2 credential management (`credMgmt` or `credentialMgmtPreview`) to check for an existing application/user credential. Resident and `verify-required` enrollment also require `credProtect`; unsupported authenticators fail explicitly.
 - **Custom key**: Use `-i` flag to specify a key file
@@ -1623,6 +1624,8 @@ clusters:
 2. Cluster-specific configuration
 3. Global configuration
 4. Built-in defaults
+
+With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 

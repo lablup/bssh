@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bssh-server raises its limit of open files to the hard limit of the system, and gives programs the limit that it was started with (#410).
 - A client that bssh-server refuses because of `max_connections` or `max_sessions_per_user` gets the reason instead of a failed login (#410).
 - `bssh-server check-config` runs the check of the start, with the same options and environment variables. It reports everything that keeps the server from starting, settings that have no effect, and host keys and a `users_file` that other users have access to. `bssh-server gen-config` describes every setting (#410).
+- **Commands on bssh-server read the input of the client**, so `rsync`, `git clone`, `git push`, `tar` in a pipe and `ssh host 'cat > file'` work. They used to get no input. A client waits for a command that reads slowly (#411).
+- A command on bssh-server gets a terminal if the client asks for one, as with `ssh -t host top` (#411).
+- bssh-server offers the key exchange methods `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521`, as OpenSSH does (#411).
 
 ### Changed
 
@@ -44,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed login attempt, bssh-server still names the method, so that a client can try another key or ask for the password again, up to `max_auth_attempts`. With both methods enabled, clients such as `ssh` gave up after the first refused key or password (#400).
 - **A bssh-server shell without a request for a terminal, as with `ssh -T host` or `ssh host < script`, runs with pipes, as with OpenSSH.** It used to run on a terminal, which repeated the input, showed prompts, ended lines with CRLF, mixed both output streams and changed binary data. It is still a login shell, but not an interactive one: it shows no prompt, and does not read files such as `.bashrc` on its own. Request a terminal with `ssh -tt` if a script needs one (#400).
 - bssh refuses session, X11, direct-tcpip and direct-streamlocal channels that a server opens. They used to be accepted and kept without a use. Remote and agent forwarding are not affected (#400).
+- **A program on bssh-server that a signal ends is reported as such, as with OpenSSH.** `ssh` and `bssh` end with 255. The status used to be 1 (#411).
+- Users of bssh-server start in the home directory of the system, such as `/root` for `root`, if the configuration has none. It used to be `/home/NAME` (`/Users/NAME` on macOS) for every login with a key (#411).
+- Without a home directory that can be entered, commands and shells on bssh-server start in `/` and say so on standard error. They used to fail (#411).
+- **`bssh interactive` with one host is a session like that of `bssh host`**, also without `--single-node`. With several hosts, it reads whole lines also at a terminal (#411).
+- Ctrl+C at the question of the last host that is not done ends the run with 130, without a second press. `bssh host command` used to end with 255 (#411).
 
 ### Improvements
 
@@ -68,6 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `scp -O` with bssh-server names each file that it cannot read or write, with the reason, goes on with the others, and ends with 1. It used to stop, with the path on the server or without a message, for example when the disk was full (#411).
+- `scp -p` and `scp -O -p` to and from bssh-server keep the times of files and directories. SFTP requests for the size, the times and the owner of a file are applied, or fail. They were answered with success and had no effect (#411).
+- `scp -O -r directory host:name` to bssh-server creates `name` if it does not exist. It used to fail (#411).
+- bssh names the signal that ended a command, and shows why a server closes the connection, for example `Too many sessions for user NAME (limit N)` (#411).
+- `bssh interactive` at a terminal without `--single-node` reacts to the keys, and ends with the remote shells. It used to hang after it had connected (#411).
+- Ctrl+C at a question could end with status 1 instead of 130 on a slow machine (#411).
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).
 - Log messages of bssh-server about clients without a login have a limited length, and those about failed connections have the address. A login with a user name of more than 255 bytes fails (#410).
@@ -76,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a client of a shared connection (`ControlMaster`) ends before its command, the connection closes the session on the server as soon as the command prints something. The session used to stay open, and took one of those that the server allows for a connection (#410).
 - bssh-server removes its PID file also when it ends with an error, and listens on IPv6 addresses of `server.bind_address` such as `::` (#410).
 - Programs that bssh-server starts only get their own three descriptors, lead a session of their own, and have the default action for all signals, also if the server was started with `nohup` or with blocked signals. The programs that bssh starts, such as a `ProxyCommand`, get no other descriptors either (#410).
-- If bssh-server cannot start the shell of a user, for example because the home does not exist, the client gets a message. It used to end with status 1 only (#410).
+- If bssh-server cannot start the shell of a user, the client gets a message with the reason. It used to end with status 1 only (#410).
 - `scp -O` from bssh-server says that a file does not exist or cannot be read. It used to fail without a message (#410).
 - bssh-server no longer logs an error for each client that leaves before it says its version, as port checks do (#410).
 - `security.max_auth_attempts` of bssh-server allows as many attempts for one connection as it says. The first request of each client, which only asks for the methods, counted as one, so nobody could log in with a value of 1 (#410).
