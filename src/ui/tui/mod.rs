@@ -191,10 +191,11 @@ async fn run_event_loop(
     }
 }
 
-/// Render the UI based on current view mode
+/// Render the UI based on current view mode, and set the scroll position to what
+/// the screen shows, as only drawing tells where the output ends.
 fn render_ui(
     f: &mut ratatui::Frame,
-    app: &TuiApp,
+    app: &mut TuiApp,
     manager: &MultiNodeStreamManager,
     cluster_name: &str,
     command: &str,
@@ -208,7 +209,7 @@ fn render_ui(
     // log_area (if present) is used for rendering the log panel
 
     // Render based on view mode in the main area
-    match &app.view_mode {
+    match app.view_mode.clone() {
         ViewMode::Summary => {
             views::summary::render_in_area(
                 f,
@@ -220,26 +221,29 @@ fn render_ui(
             );
         }
         ViewMode::Detail(idx) => {
-            if let Some(stream) = manager.streams().get(*idx) {
-                let scroll = app.get_scroll(*idx);
-                views::detail::render_in_area(
+            if let Some(stream) = manager.streams().get(idx) {
+                let scroll = app.get_scroll(idx);
+                let shown = views::detail::render_in_area(
                     f,
                     main_area,
                     stream,
-                    *idx,
+                    idx,
                     scroll,
                     app.follow_mode,
                     app.all_tasks_completed,
                 );
+                app.set_scroll(idx, shown);
             }
         }
         ViewMode::Split(indices) => {
-            views::split::render_in_area(f, main_area, manager, indices);
+            views::split::render_in_area(f, main_area, manager, &indices);
         }
         ViewMode::Diff(a, b) => {
             let streams = manager.streams();
-            if let (Some(stream_a), Some(stream_b)) = (streams.get(*a), streams.get(*b)) {
-                views::diff::render_in_area(f, main_area, stream_a, stream_b, *a, *b, 0);
+            if let (Some(stream_a), Some(stream_b)) = (streams.get(a), streams.get(b)) {
+                let position = app.diff_scroll;
+                app.diff_scroll =
+                    views::diff::render_in_area(f, main_area, stream_a, stream_b, a, b, position);
             }
         }
     }
@@ -385,4 +389,148 @@ fn centered_rect(
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::Node;
+    use crate::ssh::tokio_client::CommandOutput;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+
+    /// The TUI on a small screen, and what its hosts have printed.
+    struct Session {
+        app: TuiApp,
+        manager: MultiNodeStreamManager,
+        terminal: Terminal<TestBackend>,
+    }
+
+    impl Session {
+        fn new(outputs: &[String]) -> Self {
+            let mut manager = MultiNodeStreamManager::new();
+            for (index, output) in outputs.iter().enumerate() {
+                let (sender, receiver) = tokio::sync::mpsc::channel(1);
+                let data = output.clone().into_bytes().into();
+                sender.try_send(CommandOutput::StdOut(data)).unwrap();
+                let node = Node::new(format!("host{index}"), 22, "user".to_string());
+                manager.add_stream(node, receiver);
+            }
+            manager.poll_all();
+            Self {
+                app: TuiApp::new(),
+                manager,
+                terminal: Terminal::new(TestBackend::new(60, 18)).unwrap(),
+            }
+        }
+
+        /// Press `keys` as the event loop does, and return the first and the
+        /// last line that each of two columns shows.
+        fn press(&mut self, keys: &[KeyCode]) -> [(String, String); 2] {
+            for key in keys {
+                let key = KeyEvent::new(*key, KeyModifiers::NONE);
+                event::handle_key_event(&mut self.app, key, self.manager.total_count());
+                self.draw();
+            }
+            let screen = self.draw();
+            [0..30, 30..60].map(|columns| {
+                let shown: Vec<_> = screen
+                    .iter()
+                    .map(|row| row[columns.clone()].concat())
+                    .map(|text| text.trim_matches(['│', ' ']).to_string())
+                    .filter(|text| text.starts_with("line "))
+                    .collect();
+                let end = |line: Option<&String>| line.cloned().unwrap_or_default();
+                (end(shown.first()), end(shown.last()))
+            })
+        }
+
+        fn draw(&mut self) -> Vec<Vec<String>> {
+            let (app, manager) = (&mut self.app, &self.manager);
+            let drawn = self
+                .terminal
+                .draw(|f| render_ui(f, app, manager, "cluster", "command"))
+                .unwrap();
+            let width = drawn.area.width.into();
+            let symbols = drawn.buffer.content().iter().map(|cell| cell.symbol());
+            let symbols: Vec<_> = symbols.map(str::to_string).collect();
+            symbols.chunks(width).map(<[_]>::to_vec).collect()
+        }
+    }
+
+    fn lines(count: usize) -> String {
+        (0..count).map(|index| format!("line {index}\n")).collect()
+    }
+
+    /// The first and the last of the ten lines that a column shows.
+    fn from(first: usize) -> (String, String) {
+        (format!("line {first}"), format!("line {}", first + 9))
+    }
+
+    use KeyCode::{Char, Down, End, Esc, Home, PageDown, PageUp, Up};
+
+    #[test]
+    fn both_columns_of_the_diff_view_scroll_together() {
+        let mut session = Session::new(&[lines(100), lines(25)]);
+        assert_eq!(session.press(&[Char('d')]), [from(0), from(0)]);
+        assert_eq!(session.press(&[Down, Down, Down]), [from(3), from(3)]);
+        assert_eq!(session.press(&[Up]), [from(2), from(2)]);
+        assert_eq!(session.press(&[PageDown]), [from(12), from(12)]);
+        // The shorter one stops at its end.
+        assert_eq!(session.press(&[PageDown]), [from(22), from(15)]);
+        assert_eq!(session.press(&[PageUp]), [from(12), from(12)]);
+        assert_eq!(session.press(&[End]), [from(90), from(15)]);
+        // Keys at an end leave nothing that has to be undone.
+        assert_eq!(
+            session.press(&[Down, PageDown, End, Down]),
+            [from(90), from(15)]
+        );
+        assert_eq!(session.press(&[Up]), [from(89), from(15)]);
+        assert_eq!(session.press(&[Home, Up, PageUp]), [from(0), from(0)]);
+        assert_eq!(session.press(&[Down]), [from(1), from(1)]);
+        assert_eq!(session.press(&[Esc, Char('d')]), [from(0), from(0)]);
+    }
+
+    #[test]
+    fn more_lines_than_a_u16_counts_can_be_scrolled() {
+        let count = 70_000;
+        let mut session = Session::new(&[lines(count), lines(1)]);
+        let [long, short] = session.press(&[Char('d'), End]);
+        assert_eq!(long, from(count - 10));
+        assert_eq!(short, ("line 0".to_string(), "line 0".to_string()));
+    }
+
+    /// A line that is wrapped takes several rows, and the last line must still
+    /// be reachable.
+    #[test]
+    fn the_end_of_wrapped_lines_can_be_reached() {
+        let mut output = String::new();
+        for index in 0..50 {
+            output += &format!("line {index} {}\n", "word ".repeat(12));
+        }
+        output += "line end";
+        let mut session = Session::new(&[output.clone(), lines(1)]);
+        let [(_, last), _] = session.press(&[Char('d'), End]);
+        assert_eq!(last, "line end");
+    }
+
+    /// The position used to run away from what the screen shows.
+    #[test]
+    fn the_detail_view_scrolls_from_where_it_is() {
+        let shown = |session: &mut Session, keys: &[KeyCode]| {
+            let [(first, last), _] = session.press(keys);
+            let number = |line: String| line["line ".len()..].parse::<usize>().unwrap();
+            (number(first), number(last))
+        };
+        let mut session = Session::new(&[lines(70_000)]);
+        let (first, last) = shown(&mut session, &[Char('1')]);
+        assert_eq!(last, 69_999, "follows the output");
+        assert_eq!(shown(&mut session, &[Up]), (first - 1, last - 1));
+        assert_eq!(shown(&mut session, &[End, Down]), (first, last));
+        assert_eq!(
+            shown(&mut session, &[Down, Down, Up]),
+            (first - 1, last - 1)
+        );
+        assert_eq!(shown(&mut session, &[Home]).0, 0);
+    }
 }

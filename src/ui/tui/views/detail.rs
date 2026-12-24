@@ -20,10 +20,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 
-/// Render the detail view for a single node
+/// Render the detail view for a single node. Returns the row at the top.
 pub fn render(
     f: &mut Frame,
     stream: &NodeStream,
@@ -31,7 +31,7 @@ pub fn render(
     scroll_pos: usize,
     follow_mode: bool,
     all_tasks_completed: bool,
-) {
+) -> usize {
     render_in_area(
         f,
         f.area(),
@@ -40,10 +40,11 @@ pub fn render(
         scroll_pos,
         follow_mode,
         all_tasks_completed,
-    );
+    )
 }
 
-/// Render the detail view for a single node in a specific area
+/// Render the detail view for a single node in a specific area. Returns the row
+/// at the top, which is less than `scroll_pos` at the end of the output.
 pub fn render_in_area(
     f: &mut Frame,
     area: Rect,
@@ -52,7 +53,7 @@ pub fn render_in_area(
     scroll_pos: usize,
     follow_mode: bool,
     all_tasks_completed: bool,
-) {
+) -> usize {
     let chunks = Layout::default()
         .direction(ratatui::layout::Direction::Vertical)
         .constraints([
@@ -63,8 +64,9 @@ pub fn render_in_area(
         .split(area);
 
     render_header(f, chunks[0], stream, node_index);
-    render_output(f, chunks[1], stream, scroll_pos, follow_mode);
+    let top = render_output(f, chunks[1], stream, scroll_pos, follow_mode);
     render_footer(f, chunks[2], follow_mode, all_tasks_completed);
+    top
 }
 
 /// Render the header with node information
@@ -121,67 +123,29 @@ fn render_output(
     stream: &NodeStream,
     scroll_pos: usize,
     follow_mode: bool,
-) {
+) -> usize {
     // Combine stdout and stderr
     let stdout = String::from_utf8_lossy(stream.stdout());
     let stderr = String::from_utf8_lossy(stream.stderr());
 
-    let mut lines: Vec<Line> = Vec::new();
+    let red = Style::default().fg(Color::Red);
+    let mark = |is_shown: bool, text, style| is_shown.then_some((text, style)).into_iter();
+    let lines = mark(
+        stdout.is_empty() && stderr.is_empty(),
+        "(no output yet)",
+        Style::default().fg(Color::Gray),
+    )
+    .chain(stdout.lines().map(|line| (line, Style::default())))
+    .chain(mark(
+        !stderr.is_empty(),
+        "--- stderr ---",
+        red.add_modifier(Modifier::BOLD),
+    ))
+    .chain(stderr.lines().map(|line| (line, red)));
 
-    // Add stdout lines
-    for line in stdout.lines() {
-        lines.push(Line::from(line.to_string()));
-    }
-
-    // Add stderr lines in red
-    if !stderr.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "--- stderr ---",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-
-        for line in stderr.lines() {
-            lines.push(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(Color::Red),
-            )));
-        }
-    }
-
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "(no output yet)",
-            Style::default().fg(Color::Gray),
-        )));
-    }
-
-    // Calculate scroll position with bounds checking
-    let viewport_height = area.height.saturating_sub(2) as usize; // Minus borders
-    let total_lines = lines.len();
-
-    // Ensure viewport height is at least 1 to avoid division by zero issues
-    let viewport_height = viewport_height.max(1);
-
-    // Calculate maximum scroll position
-    let max_scroll = total_lines.saturating_sub(viewport_height);
-
-    let scroll = if follow_mode {
-        // Auto-scroll to bottom
-        max_scroll
-    } else {
-        // Manual scroll position with bounds checking
-        scroll_pos.min(max_scroll)
-    };
-
-    // Ensure scroll is within valid range
-    let scroll = scroll.min(total_lines.saturating_sub(1));
-
-    let paragraph = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::LEFT | Borders::RIGHT))
-        .scroll((scroll as u16, 0))
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(paragraph, area);
+    let position = if follow_mode { usize::MAX } else { scroll_pos };
+    let block = Block::default().borders(Borders::LEFT | Borders::RIGHT);
+    super::output::render(f, area, block, lines, position)
 }
 
 /// Render the footer with help text
