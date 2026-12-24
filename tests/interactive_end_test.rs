@@ -339,6 +339,25 @@ async fn lost_connections_end_with_255() {
     }
 }
 
+/// What still ran after the input is cut off, so it is no success.
+#[test]
+fn connections_lost_after_the_input_end_with_255() {
+    for count in [1, 2] {
+        let server = Server::start(json!({}));
+        let hosts = both_names(&server);
+        let (mut client, mut stdin) = with_pipe(&server, &hosts[..count]);
+        // It ends when nobody reads it anymore.
+        writeln!(stdin, "while echo o''ut; do sleep 0.1; done").unwrap();
+        drop(stdin);
+        client.wait_for("the output", |client| {
+            client.stdout.text().matches("out\n").count() >= 4 * count
+        });
+        let pid = Pid::from_raw(i32::try_from(server.program.process.id()).unwrap());
+        kill(pid, Signal::SIGKILL).unwrap();
+        assert_eq!(client.finish().status.code(), Some(255), "{count}");
+    }
+}
+
 #[test]
 fn a_session_without_a_connection_ends_with_255() {
     let server = Server::start(json!({}));

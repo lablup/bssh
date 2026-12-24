@@ -206,9 +206,11 @@ impl InteractiveCommand {
                     }
 
                     // Send command to active nodes
+                    let mut has_active_node = false;
                     let mut command_sent = false;
                     for session in &mut sessions {
                         if session.is_connected && session.is_active {
+                            has_active_node = true;
                             let mut sending = std::pin::pin!(session.send(&command_to_execute));
                             let mut sent = Ok(());
                             while session.is_connected {
@@ -226,12 +228,12 @@ impl InteractiveCommand {
                                 }
                             }
                             if let Err(e) = sent {
+                                // The end of its output tells how the shell ended.
                                 eprintln!(
                                     "Failed to send command to {}: {}",
                                     session.node.to_string().red_stderr(),
                                     e
                                 );
-                                session.is_connected = false;
                             } else {
                                 command_sent = true;
                             }
@@ -247,7 +249,9 @@ impl InteractiveCommand {
 
                     if command_sent {
                         commands_executed += 1;
-                    } else if sessions.iter().any(|session| session.is_connected) {
+                    } else if !has_active_node
+                        && sessions.iter().any(|session| session.is_connected)
+                    {
                         eprintln!(
                             "No active nodes to send command to. Use !list to see nodes or !all to activate all."
                         );
@@ -325,7 +329,11 @@ impl InteractiveCommand {
             }
             tokio::select! {
                 () = interrupted() => status = interrupt_status(),
-                () = self.show_all(&mut sessions, &screen) => {}
+                () = self.show_all(&mut sessions, &screen) => {
+                    if sessions.iter().all(NodeSession::has_lost_connection) {
+                        status = SSH_FAILURE;
+                    }
+                }
             }
         }
         Ok((commands_executed, status))
