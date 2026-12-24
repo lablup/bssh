@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
 use russh::server::{Auth, Handler, run_stream};
 
-use super::super::login_prompt::{prompt_is_due, timeout_except_prompts};
+use super::super::login_prompt::{
+    on_own_terminal, on_this_terminal, prompt_is_due, timeout_except_prompts,
+};
 use super::super::{AuthMethod, Client, Error, ServerCheckMethod};
 use super::*;
 
@@ -79,48 +81,52 @@ async fn start_impatient_server(sends_message: bool) -> (u16, Arc<AtomicUsize>) 
 /// send a message first.
 #[tokio::test]
 async fn a_hang_up_with_a_message_leads_to_a_second_connection_as_well() {
+    let hang_ups = [true, false].map(|sends_message| {
+        on_own_terminal(a_hang_up_leads_to_a_second_connection(sends_message))
+    });
+    futures::future::join_all(hang_ups).await;
+}
+
+async fn a_hang_up_leads_to_a_second_connection(sends_message: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("id");
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let key = key.encrypt(&mut rand::rng(), "secret").unwrap();
     std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
 
-    for sends_message in [true, false] {
-        let (port, connections) = start_impatient_server(sends_message).await;
-        let turn = lock_auth_prompt().await;
-        let mut auth = AuthMethod::with_key_file_policy(&path, None, Vec::new());
-        if let AuthMethod::PrivateKeyFileWithPolicy {
-            allow_passphrase_prompt,
-            ..
-        } = &mut auth
-        {
-            *allow_passphrase_prompt = true;
-        }
-        // Any other method would write to the file of whoever runs the test.
-        let known_hosts = directory.path().join("known_hosts");
-        let check =
-            ServerCheckMethod::with_accept_new_known_hosts_file(known_hosts.to_str().unwrap());
-        let login = tokio::spawn(async move {
-            let address = ("127.0.0.1", port);
-            Client::connect(address, "user", auth, check).await
-        });
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        drop(turn);
-        let limit = Duration::from_secs(40);
-        let error = tokio::time::timeout(limit, login)
-            .await
-            .unwrap()
-            .unwrap()
-            .err()
-            .unwrap();
-        assert_eq!(connections.load(Ordering::SeqCst), 2, "{error}");
-        assert!(
-            matches!(error, Error::SecondConnectionFailed { .. }),
-            "{error}"
-        );
-        assert!(error.to_string().contains("--parallel"), "{error}");
-        assert!(error.is_ssh_client_failure());
+    let (port, connections) = start_impatient_server(sends_message).await;
+    let turn = lock_auth_prompt().await;
+    let mut auth = AuthMethod::with_key_file_policy(&path, None, Vec::new());
+    if let AuthMethod::PrivateKeyFileWithPolicy {
+        allow_passphrase_prompt,
+        ..
+    } = &mut auth
+    {
+        *allow_passphrase_prompt = true;
     }
+    // Any other method would write to the file of whoever runs the test.
+    let known_hosts = directory.path().join("known_hosts");
+    let check = ServerCheckMethod::with_accept_new_known_hosts_file(known_hosts.to_str().unwrap());
+    let login = tokio::spawn(on_this_terminal(async move {
+        let address = ("127.0.0.1", port);
+        Client::connect(address, "user", auth, check).await
+    }));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(turn);
+    let limit = Duration::from_secs(40);
+    let error = tokio::time::timeout(limit, login)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 2, "{error}");
+    assert!(
+        matches!(error, Error::SecondConnectionFailed { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("--parallel"), "{error}");
+    assert!(error.is_ssh_client_failure());
 }
 
 /// Ends the connection, whose handler has this.
@@ -134,7 +140,7 @@ fn hang_up_silently(connection: EndOnDrop) {
 /// 1.5 seconds. Returns how often it was connected.
 async fn connect_twice_at_most(before_waiting: fn(), after: Duration, hang_up: HangUp) -> usize {
     let count = AtomicUsize::new(0);
-    let result = connect_again_once(|| async {
+    let login = connect_again_once(|| async {
         let number = count.fetch_add(1, Ordering::SeqCst);
         let end = ConnectionEnd::default();
         start_authentication(end.clone());
@@ -158,9 +164,8 @@ async fn connect_twice_at_most(before_waiting: fn(), after: Duration, hang_up: H
         let error = take_turn(|| false).await.err().unwrap();
         server.await.unwrap();
         Err::<(), _>(error)
-    })
-    .await;
-    assert!(result.is_err());
+    });
+    assert!(on_own_terminal(login).await.is_err());
     count.into_inner()
 }
 
@@ -187,7 +192,7 @@ async fn how_and_when_the_connection_ended_decides_about_a_second_one() {
     // russh drops the handler without telling it, for example because a jump
     // host has ended the connection around this one.
     let untold: HangUp = drop;
-    for (after, hang_up, expected) in [
+    let cases = [
         (LONG, hang_up_silently as HangUp, 2),
         (LONG, with_message, 2),
         (LONG, untold, 2),
@@ -195,10 +200,10 @@ async fn how_and_when_the_connection_ended_decides_about_a_second_one() {
         // The answer to the last attempt, even if the login then waits.
         (SOON, hang_up_silently, 1),
         (SOON, with_message, 1),
-    ] {
-        let connections = connect_twice_at_most(|| {}, after, hang_up).await;
-        assert_eq!(connections, expected, "{after:?}");
-    }
+    ];
+    let logins = cases.map(|(after, hang_up, _)| connect_twice_at_most(|| {}, after, hang_up));
+    let connections = futures::future::join_all(logins).await;
+    assert_eq!(connections, cases.map(|(_, _, expected)| expected));
 }
 
 /// A message after the wait may be the answer to what was sent then, such as
@@ -227,42 +232,45 @@ async fn a_lost_connection_names_the_wait_unless_the_server_gave_a_reason() {
 /// The turn that is kept for the second connection goes back however that ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_turn_is_returned_after_a_panic_and_a_cancellation() {
-    for panics in [true, false] {
-        let count = Arc::new(AtomicUsize::new(0));
-        let connections = Arc::clone(&count);
-        let connect = connect_again_once(move || {
-            let number = count.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if number > 0 {
-                    assert!(keeps_turn());
-                    assert!(!panics, "expected");
-                    std::future::pending::<()>().await;
-                }
-                let end = ConnectionEnd::default();
-                start_authentication(end.clone());
-                let turn = lock_auth_prompt().await;
-                tokio::spawn(async move {
-                    tokio::time::sleep(LONG).await;
-                    hang_up_silently(EndOnDrop::new(end));
-                    drop(turn);
-                });
-                Err::<(), Error>(take_turn(|| false).await.err().unwrap())
+    on_own_terminal(a_kept_turn_is_returned(true)).await;
+    on_own_terminal(a_kept_turn_is_returned(false)).await;
+}
+
+async fn a_kept_turn_is_returned(panics: bool) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::clone(&count);
+    let connect = connect_again_once(move || {
+        let number = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if number > 0 {
+                assert!(keeps_turn());
+                assert!(!panics, "expected");
+                std::future::pending::<()>().await;
             }
-        });
-        let login = tokio::spawn(connect);
-        let limit = Duration::from_secs(20);
-        if !panics {
-            let is_waiting = async {
-                while connections.load(Ordering::SeqCst) < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(limit, is_waiting).await.unwrap();
-            login.abort();
+            let end = ConnectionEnd::default();
+            start_authentication(end.clone());
+            let turn = lock_auth_prompt().await;
+            tokio::spawn(async move {
+                tokio::time::sleep(LONG).await;
+                hang_up_silently(EndOnDrop::new(end));
+                drop(turn);
+            });
+            Err::<(), Error>(take_turn(|| false).await.err().unwrap())
         }
-        let error = tokio::time::timeout(limit, login).await.unwrap();
-        assert_eq!(error.unwrap_err().is_panic(), panics);
-        let next = tokio::time::timeout(limit, lock_auth_prompt()).await;
-        assert!(next.is_ok(), "{panics}");
+    });
+    let login = tokio::spawn(on_this_terminal(connect));
+    let limit = Duration::from_secs(20);
+    if !panics {
+        let is_waiting = async {
+            while connections.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(limit, is_waiting).await.unwrap();
+        login.abort();
     }
+    let error = tokio::time::timeout(limit, login).await.unwrap();
+    assert_eq!(error.unwrap_err().is_panic(), panics);
+    let next = tokio::time::timeout(limit, lock_auth_prompt()).await;
+    assert!(next.is_ok(), "{panics}");
 }

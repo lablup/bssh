@@ -29,23 +29,63 @@ use zeroize::Zeroizing;
 /// How long one prompt waits for its answer.
 pub(super) const AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Held by whoever asks the user: a prompt or program, or the TUI while none is due.
-static TERMINAL_TURN: Mutex<()> = Mutex::const_new(());
-/// Prompts that are shown or waiting for their turn.
-static PROMPTS_DUE: AtomicUsize = AtomicUsize::new(0);
+/// Where one prompt at a time can ask the user.
+struct Terminal {
+    /// Held by whoever asks the user: a prompt or program, or the TUI while none is due.
+    turn: Mutex<()>,
+    /// Prompts that are shown or waiting for their turn.
+    prompts_due: AtomicUsize,
+}
 
-struct PromptDue;
+impl Terminal {
+    const fn new() -> Self {
+        Self {
+            turn: Mutex::const_new(()),
+            prompts_due: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// The one of this process.
+fn terminal() -> &'static Terminal {
+    static TERMINAL: Terminal = Terminal::new();
+    #[cfg(test)]
+    if let Ok(own) = OWN_TERMINAL.try_with(|own| *own) {
+        return own;
+    }
+    &TERMINAL
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static OWN_TERMINAL: &'static Terminal;
+}
+
+/// Run a test that keeps the turn for long, so that no other test waits for it.
+/// What it spawns needs [`on_this_terminal`].
+#[cfg(test)]
+pub(super) async fn on_own_terminal<T>(test: impl Future<Output = T>) -> T {
+    let own = Box::leak(Box::new(Terminal::new()));
+    OWN_TERMINAL.scope(own, test).await
+}
+
+#[cfg(test)]
+pub(super) fn on_this_terminal<T>(task: impl Future<Output = T>) -> impl Future<Output = T> {
+    OWN_TERMINAL.scope(terminal(), task)
+}
+
+struct PromptDue(&'static Terminal);
 
 impl PromptDue {
-    fn new() -> Self {
-        PROMPTS_DUE.fetch_add(1, Ordering::SeqCst);
-        Self
+    fn new(terminal: &'static Terminal) -> Self {
+        terminal.prompts_due.fetch_add(1, Ordering::SeqCst);
+        Self(terminal)
     }
 }
 
 impl Drop for PromptDue {
     fn drop(&mut self) {
-        PROMPTS_DUE.fetch_sub(1, Ordering::SeqCst);
+        self.0.prompts_due.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -57,9 +97,10 @@ pub(crate) struct PromptTurn {
 
 /// Wait for the turn to ask the user something. The TUI makes way for it.
 pub(crate) async fn lock_auth_prompt() -> PromptTurn {
-    let due = PromptDue::new();
+    let terminal = terminal();
+    let due = PromptDue::new(terminal);
     PromptTurn {
-        _turn: TERMINAL_TURN.lock().await,
+        _turn: terminal.turn.lock().await,
         _due: due,
     }
 }
@@ -67,12 +108,12 @@ pub(crate) async fn lock_auth_prompt() -> PromptTurn {
 /// Whether a prompt needs the terminal. The TUI then has to give it up,
 /// because both would read the same keys.
 pub(crate) fn prompt_is_due() -> bool {
-    PROMPTS_DUE.load(Ordering::SeqCst) > 0
+    terminal().prompts_due.load(Ordering::SeqCst) > 0
 }
 
 /// Take the terminal for the TUI unless a prompt has it.
 pub(crate) fn try_lock_terminal() -> Option<MutexGuard<'static, ()>> {
-    TERMINAL_TURN.try_lock().ok()
+    terminal().turn.try_lock().ok()
 }
 
 /// [`tokio::time::timeout`] that does not count the time during which the user
