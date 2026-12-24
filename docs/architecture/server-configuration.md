@@ -799,6 +799,12 @@ scp user@server:/home/user/file.txt ./
 | `-d` | Target is expected to be a directory |
 | `-v` | Verbose mode |
 
+### Names and Permissions
+
+- Without `-p`, a file that is replaced keeps its permissions, and a new one gets those of the source less the umask of the server, as with OpenSSH. With `-p`, both get those of the source. A new file never has more permissions than that while it is received
+- A download has the name that the client asks for, also if that is a link: `scp -O host:current .` makes a file `current`, not one with the name of the target
+- Names may be any bytes. A line break in a name arrives as `\^J`, as with OpenSSH. A command that is not UTF-8 is refused, so such a file can be copied with its directory, or with SFTP
+
 ### Errors
 
 A file or directory that cannot be read or written does not end a transfer. The client gets `scp: PATH: REASON`, with the path as it gave it and the reason of the system, such as `No space left on device`, and the transfer goes on with the next entry. An incomplete file stays. The status is then 1. An error of the protocol ends the transfer.

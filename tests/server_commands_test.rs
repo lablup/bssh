@@ -811,6 +811,118 @@ fn copies_keep_times_and_modes() {
     }
 }
 
+/// As with `scp` of OpenSSH, only `-p` sets the mode of files that are there.
+/// New ones get that of the source, less the mask of the server.
+#[test]
+fn copies_without_p_leave_modes_to_the_server() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start_prepared(Files::new(), json!({}), |server| {
+        // SAFETY: `umask` may be called after `fork`, and cannot fail.
+        unsafe {
+            server.pre_exec(|| {
+                nix::libc::umask(0o027);
+                Ok(())
+            });
+        }
+    });
+    let files = &server.files;
+    for tree in ["from", "home/from"] {
+        std::fs::create_dir_all(files.path(tree).join("kept")).unwrap();
+    }
+    std::fs::create_dir(files.path("from/new")).unwrap();
+    let copies = [
+        ("from/new/open", 0o666, 0o640),
+        ("from/new/read-only", 0o444, 0o440),
+        ("from/new", 0o555, 0o550),
+        ("from/present", 0o755, 0o606),
+        ("from/kept", 0o755, 0o707),
+    ];
+    for (name, ..) in copies
+        .iter()
+        .filter(|(name, ..)| !files.path(name).is_dir())
+    {
+        files.write(name, name);
+    }
+    files.write("home/from/present", "something longer than the new content");
+    for (name, sent, kept) in copies {
+        files.set_mode(name, sent);
+        if !name.contains("new") {
+            files.set_mode(&format!("home/{name}"), kept);
+        }
+    }
+    succeed(server.copy("scp", &["-O", "-r", "from", "{host}:."]));
+    for (name, _, expected) in copies {
+        let copy = files.path("home").join(name);
+        let mode = std::fs::metadata(&copy).unwrap().mode() & 0o7777;
+        assert_eq!(mode, expected, "{name}: {mode:o}");
+        if copy.is_file() {
+            assert_eq!(std::fs::read(copy).unwrap(), name.as_bytes());
+        }
+    }
+    for name in ["from/new", "home/from/new"] {
+        files.set_mode(name, 0o700);
+    }
+}
+
+/// The copy has the name that the client asks for, not that of the target.
+#[test]
+fn a_copy_of_a_link_has_the_name_of_the_link() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    std::fs::create_dir(files.path("home/release-7")).unwrap();
+    files.write("home/release-7/file", "content");
+    std::os::unix::fs::symlink("release-7", files.path("home/current")).unwrap();
+    std::os::unix::fs::symlink("release-7/file", files.path("home/latest")).unwrap();
+    std::fs::create_dir(files.path("down")).unwrap();
+    for protocol in PROTOCOLS {
+        let sources = ["{host}:current", "{host}:latest", "{host}:current/."];
+        let count = if protocol == "-O" { 3 } else { 2 };
+        succeed(server.copy(
+            "scp",
+            &[&[protocol, "-r"], &sources[..count], &["down"]].concat(),
+        ));
+        for name in ["current/file", "latest"] {
+            let copy = std::fs::read(files.path("down").join(name));
+            assert_eq!(copy.unwrap(), b"content", "{protocol}: {name}");
+        }
+        std::fs::remove_dir_all(files.path("down/current")).unwrap();
+        std::fs::remove_file(files.path("down/latest")).unwrap();
+    }
+}
+
+/// On Linux, a name is any bytes. Other systems may refuse such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn copies_keep_names_that_are_not_utf_8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    let names = [&b"caf\xe9"[..], b"caf\xe8"].map(OsStr::from_bytes);
+    let directory = files.path("from").join(OsStr::from_bytes(b"\xb0\xa1"));
+    std::fs::create_dir_all(&directory).unwrap();
+    for name in names {
+        std::fs::write(directory.join(name), name.as_bytes()).unwrap();
+    }
+    succeed(server.copy("scp", &["-O", "-r", "from", "{host}:up"]));
+    succeed(server.copy("scp", &["-O", "-r", "{host}:up", "down"]));
+    for tree in ["home/up", "down"] {
+        for name in names {
+            let copy = files.path(tree).join(directory.file_name().unwrap());
+            assert_eq!(std::fs::read(copy.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+}
+
 /// The client reads which file it is and why, and nothing about the server.
 #[test]
 fn a_client_learns_why_a_file_is_not_copied() {
@@ -967,6 +1079,9 @@ async fn a_broken_upload_is_a_failure() {
         };
         assert_eq!(exit_status, 1, "{what}");
     }
+    // It is private from its start.
+    let file = std::fs::metadata(server.files.path("home/file")).unwrap();
+    assert_eq!(file.mode() & 0o777, 0o600);
 }
 
 /// Every attribute takes effect, or the client learns that it does not.

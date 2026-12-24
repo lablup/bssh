@@ -308,9 +308,8 @@ impl Drop for ClientInput {
     /// in its memory until the end of the connection, up to one window for each
     /// program, if the server closes the channel first.
     fn drop(&mut self) {
-        /// Far more than there can be without new data.
-        const MAX_MESSAGES: usize = 1000;
-        for _ in 0..MAX_MESSAGES {
+        // There can be no more without new data.
+        for _ in 0..super::CHANNEL_MESSAGES {
             if !matches!(self.reader.wait().now_or_never(), Some(Some(_))) {
                 break;
             }

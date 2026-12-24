@@ -95,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scp -O` with bssh-server names each file that it cannot read or write, with the reason, goes on with the others, and ends with 1. It used to stop, with the path on the server or without a message, for example when the disk was full (#411).
 - `scp -p` and `scp -O -p` to and from bssh-server keep the times of files and directories. SFTP requests for the size, the times and the owner of a file are applied, or fail. They were answered with success and had no effect (#411).
+- `scp -O` to bssh-server without `-p` keeps the permissions of a file that it replaces, and gives new files those of the source less the umask, as OpenSSH does. A new file has these permissions from its start (#411).
+- `scp -O` from bssh-server names the copy of a link like the link, not like its target, and names that are not UTF-8 stay as they are in both directions (#411).
 - `scp -O -r directory host:name` to bssh-server creates `name` if it does not exist. It used to fail (#411).
 - bssh names the signal that ended a command, and shows why a server closes the connection, for example `Too many sessions for user NAME (limit N)` (#411).
 - `bssh interactive` at a terminal without `--single-node` reacts to the keys, and ends with the remote shells. It used to hang after it had connected (#411).

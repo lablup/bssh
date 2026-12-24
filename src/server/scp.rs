@@ -56,6 +56,7 @@
 //! );
 //! ```
 
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -63,7 +64,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use bytes::{Buf as _, Bytes};
 use nix::sys::time::TimeSpec;
-use tokio::fs::{self, File, OpenOptions};
+use tokio::fs::{self, DirBuilder, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attributes::{Changes, Target, set_times};
@@ -119,7 +120,7 @@ impl Reader {
     }
 
     /// A line without its end, or `None` when the client sends no more.
-    async fn line(&mut self) -> Result<Option<String>> {
+    async fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         while self.fill().await {
             let end = self.data.iter().position(|byte| *byte == b'\n');
@@ -129,12 +130,11 @@ impl Reader {
             }
             if end.is_some() {
                 self.data.advance(1);
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                return Ok(Some(line));
             }
         }
         // The rest without a line end counts as well.
-        let has_rest = !line.is_empty();
-        Ok(has_rest.then(|| String::from_utf8_lossy(&line).into_owned()))
+        Ok(Some(line).filter(|line| !line.is_empty()))
     }
 
     /// The answer of the client, or the message if it could not read or write one
@@ -145,6 +145,7 @@ impl Reader {
             return Ok(None);
         }
         let message = self.line().await?.unwrap_or_default();
+        let message = String::from_utf8_lossy(&message).into_owned();
         if answer[..] == [SCP_WARNING] {
             return Ok(Some(message));
         }
@@ -177,6 +178,13 @@ struct Place {
 }
 
 impl Place {
+    /// The name that the client asks for, which can be that of a link. A path
+    /// such as `dir/..` ends with none.
+    fn name(&self) -> &OsStr {
+        let name = self.shown.file_name().or(self.path.file_name());
+        name.unwrap_or_default()
+    }
+
     /// An entry of this directory.
     fn join(&self, name: impl AsRef<Path>) -> Self {
         Self {
@@ -444,9 +452,18 @@ fn resolve_no_chroot_scp(requested: &Path, cwd: &Path) -> PathBuf {
     normalize_components(&joined)
 }
 
-/// A line break would end the header, so it is written as `scp` of OpenSSH does.
-fn name_for_header(name: &str) -> String {
-    name.replace('\n', "\\^J")
+/// The header of a file or directory. The name may be any bytes, but a line
+/// break would end the header, so it is written as `scp` of OpenSSH does.
+fn header(kind: char, mode: u32, size: u64, name: &OsStr) -> Vec<u8> {
+    let mut header = format!("{kind}{mode:04o} {size} ").into_bytes();
+    for byte in name.as_bytes() {
+        match byte {
+            b'\n' => header.extend_from_slice(b"\\^J"),
+            byte => header.push(*byte),
+        }
+    }
+    header.push(b'\n');
+    header
 }
 
 /// SCP server handler.
@@ -691,11 +708,12 @@ impl ScpHandler {
                 continue;
             }
 
-            let first_byte = line.as_bytes()[0];
+            let first_byte = line[0];
+            let text = String::from_utf8_lossy(&line[1..]);
 
             match first_byte {
                 b'C' | b'D' => {
-                    let (mode, size, name) = match self.parse_header(&line) {
+                    let (mode, size, name) = match Self::parse_header(&line) {
                         Ok(header) => header,
                         Err(e) => return self.end_with_error(output, e).await,
                     };
@@ -737,7 +755,7 @@ impl ScpHandler {
                 b'T' => {
                     // Preserve times: T<mtime> 0 <atime> 0
                     if self.preserve_times {
-                        self.stored_times = match Self::parse_times(&line) {
+                        self.stored_times = match Self::parse_times(&text) {
                             Ok(times) => Some(times),
                             Err(e) => return self.end_with_error(output, e).await,
                         };
@@ -746,12 +764,12 @@ impl ScpHandler {
                 }
                 SCP_WARNING => {
                     // The client could not open a file and goes on with the next.
-                    tracing::warn!("SCP client error: {}", &line[1..]);
+                    tracing::warn!("SCP client error: {text}");
                     self.has_errors = true;
                 }
-                SCP_ERROR => anyhow::bail!("Client error: {}", &line[1..]),
+                SCP_ERROR => anyhow::bail!("Client error: {text}"),
                 _ => {
-                    tracing::warn!("Unknown SCP command: {:?}", line);
+                    tracing::warn!("Unknown SCP command: {:?}", line.escape_ascii());
                     let error = anyhow::anyhow!("Unknown command");
                     return self.end_with_error(output, error).await;
                 }
@@ -772,21 +790,23 @@ impl ScpHandler {
 
     /// The mode, the size and the name of a file or directory header:
     /// `C<mode> <size> <name>`.
-    fn parse_header<'a>(&self, header: &'a str) -> Result<(u32, u64, &'a str)> {
-        let parts: Vec<&str> = header[1..].splitn(3, ' ').collect();
+    fn parse_header(header: &[u8]) -> Result<(u32, u64, &OsStr)> {
+        let parts: Vec<&[u8]> = header[1..].splitn(3, |byte| *byte == b' ').collect();
         let [mode, size, name] = parts[..] else {
             anyhow::bail!("Invalid header");
         };
+        let mode = std::str::from_utf8(mode).context("Invalid mode")?;
         let mode = u32::from_str_radix(mode, 8).context("Invalid mode")?;
+        let size = std::str::from_utf8(size).context("Invalid size")?;
         let size = size.parse().context("Invalid size")?;
 
         // Security: validate the name
-        if name.is_empty() || name.contains('/') || name == ".." || name == "." {
+        if name.is_empty() || name.contains(&b'/') || name == b".." || name == b"." {
             anyhow::bail!("Invalid filename");
         }
         // Security: mask mode to only allow standard permission bits
         // Prevents setuid (04000), setgid (02000), and sticky (01000) bits
-        Ok((mode & 0o777, size, name))
+        Ok((mode & 0o777, size, OsStr::from_bytes(name)))
     }
 
     /// Receive a single file.
@@ -804,7 +824,7 @@ impl ScpHandler {
         let times = self.stored_times.take();
         // The client sends the data only after it knows that there is a place
         // for them.
-        let (mut file, path) = match self.create_file(mode, size, &place.path).await {
+        let (mut file, path, mode) = match self.create_file(mode, size, &place.path).await {
             Ok(created) => created,
             Err(e) => return self.report(output, &place.shown, &e).await,
         };
@@ -828,7 +848,7 @@ impl ScpHandler {
         }
 
         let changes = Changes {
-            mode: Some(mode),
+            mode,
             accessed: times.map(|times| times.accessed),
             modified: times.map(|times| times.modified),
             ..Changes::default()
@@ -868,8 +888,18 @@ impl ScpHandler {
         Ok(())
     }
 
-    /// Open the file at `path` for new content of this `size`.
-    async fn create_file(&self, mode: u32, size: u64, path: &Path) -> Result<(File, PathBuf)> {
+    /// Open the file at `path` for new content of this `size`. The result has
+    /// the mode that the file gets after its content.
+    ///
+    /// As with OpenSSH, a file that is there keeps its mode without `-p`, and a
+    /// new one gets that of the client less the mask of the server. It is never
+    /// open to more users than that, also not before its content is complete.
+    async fn create_file(
+        &self,
+        mode: u32,
+        size: u64,
+        path: &Path,
+    ) -> Result<(File, PathBuf, Option<u32>)> {
         // Check file size limit
         if size > MAX_FILE_SIZE {
             tracing::warn!(
@@ -897,13 +927,23 @@ impl ScpHandler {
             "Receiving file"
         );
 
+        let is_new = fs::metadata(&target_path).await.is_err();
+        let until_filled = mode | 0o200;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
+            .mode(until_filled)
             .open(&target_path)
             .await?;
-        Ok((file, target_path))
+        let mode = if self.preserve_times {
+            Some(mode)
+        } else if is_new && mode != until_filled {
+            Some(mode & file.metadata().await?.permissions().mode())
+        } else {
+            None
+        };
+        Ok((file, target_path, mode))
     }
 
     /// Enter a directory (create if needed).
@@ -935,12 +975,17 @@ impl ScpHandler {
 
         // Create directory atomically - handles race conditions safely
         // If directory already exists, that's fine; we just continue
-        match fs::create_dir(path).await {
+        // Without the bits of the owner, nothing could be put into it.
+        let until_filled = mode | 0o700;
+        match DirBuilder::new().mode(until_filled).create(path).await {
             Ok(()) => {
-                // Without these bits, nothing could be put into it.
-                let until_filled = mode | 0o700;
-                fs::set_permissions(path, std::fs::Permissions::from_mode(until_filled)).await?;
-                directory.mode = (mode != until_filled).then_some(mode);
+                directory.mode = if self.preserve_times {
+                    Some(mode)
+                } else if mode != until_filled {
+                    Some(mode & fs::metadata(path).await?.permissions().mode())
+                } else {
+                    None
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !fs::metadata(path).await?.is_dir() {
@@ -967,10 +1012,10 @@ impl ScpHandler {
         Ok(())
     }
 
-    /// Parse time preservation header.
-    fn parse_times(header: &str) -> Result<Times> {
-        // Format: T<mtime> <microseconds> <atime> <microseconds>
-        let parts = header[1..].split_whitespace().map(str::parse::<i64>);
+    /// The times of a header, which follow its `T`:
+    /// `<mtime> <microseconds> <atime> <microseconds>`.
+    fn parse_times(times: &str) -> Result<Times> {
+        let parts = times.split_whitespace().map(str::parse::<i64>);
         let parts: Vec<i64> = parts.collect::<Result<_, _>>().context("Invalid times")?;
         let time = |seconds: i64, microseconds: i64| {
             let is_valid = seconds >= 0 && (0..1_000_000).contains(&microseconds);
@@ -1058,11 +1103,6 @@ impl ScpHandler {
         let size = metadata.len();
         let mode = metadata.permissions().mode() & 0o777;
 
-        let filename = path
-            .file_name()
-            .map(|name| name_for_header(&name.to_string_lossy()))
-            .unwrap_or_default();
-
         tracing::info!(
             user = %self.user_info.username,
             path = %path.display(),
@@ -1081,8 +1121,8 @@ impl ScpHandler {
         }
 
         // Send file header
-        let header = format!("C{:04o} {} {}\n", mode, size, filename);
-        self.send_data(output, header.as_bytes()).await?;
+        let header = header('C', mode, size, place.name());
+        self.send_data(output, &header).await?;
 
         // Wait for acknowledgment
         if !self.is_accepted(place, input).await? {
@@ -1155,11 +1195,6 @@ impl ScpHandler {
         };
         let mode = metadata.permissions().mode() & 0o777;
 
-        let dirname = path
-            .file_name()
-            .map(|name| name_for_header(&name.to_string_lossy()))
-            .unwrap_or_default();
-
         tracing::debug!(
             user = %self.user_info.username,
             path = %path.display(),
@@ -1177,8 +1212,8 @@ impl ScpHandler {
         }
 
         // Send directory header
-        let header = format!("D{:04o} 0 {}\n", mode, dirname);
-        self.send_data(output, header.as_bytes()).await?;
+        let header = header('D', mode, 0, place.name());
+        self.send_data(output, &header).await?;
 
         // Wait for acknowledgment
         if !self.is_accepted(place, input).await? {
@@ -1267,7 +1302,7 @@ impl ScpHandler {
             path = %shown.display(),
             "SCP cannot transfer a file: {error:#}"
         );
-        let path = name_for_header(&shown.to_string_lossy());
+        let path = shown.to_string_lossy().replace('\n', "\\^J");
         let reason = reason(error);
         let message = format!("{}scp: {path}: {reason}\n", char::from(SCP_WARNING));
         self.send_data(output, message.as_bytes()).await
@@ -1545,75 +1580,25 @@ mod tests {
 
     #[test]
     fn test_handler_parse_times() {
-        let times = ScpHandler::parse_times("T1234567890 5 1234567800 0").unwrap();
+        let times = ScpHandler::parse_times("1234567890 5 1234567800 0").unwrap();
         assert_eq!(times.modified, TimeSpec::new(1_234_567_890, 5000));
         assert_eq!(times.accessed, TimeSpec::new(1_234_567_800, 0));
-        for header in ["T", "T1 0 2", "T1 0 -2 0", "T1 1000000 2 0", "T1 0 2 0 3"] {
+        for header in ["", "1 0 2", "1 0 -2 0", "1 1000000 2 0", "1 0 2 0 3"] {
             assert!(ScpHandler::parse_times(header).is_err(), "{header}");
         }
     }
 
-    // --- Filesystem-backed tests for receive_file destination semantics -----
-
-    /// Verify the SCP single-file vs. directory destination decision matches
-    /// the issue's acceptance criteria. Uses real temp directories so we can
-    /// exercise both the existing-directory and non-existent-file cases.
+    /// Not every name of Linux is UTF-8.
     #[test]
-    fn receive_file_destination_decision() {
-        use tempfile::tempdir;
-        let dir = tempdir().unwrap();
-
-        // Case 1: target is a non-existent file (single-file destination).
-        // Without -d/-r and target_dir is not a directory -> write directly.
-        let target = dir.path().join("dest.bin");
-        assert!(!target.exists());
-        let at_top_level = true;
-        let target_is_directory = false;
-        let recursive = false;
-        let resolved = single_file_decision(
-            &target,
-            at_top_level,
-            target_is_directory,
-            recursive,
-            "src.bin",
-        );
-        assert_eq!(resolved, target);
-
-        // Case 2: target is an existing directory -> append filename.
-        let target = dir.path().to_path_buf();
-        let resolved = single_file_decision(
-            &target,
-            at_top_level,
-            target_is_directory,
-            recursive,
-            "src.bin",
-        );
-        assert_eq!(resolved, target.join("src.bin"));
-
-        // Case 3: target is non-existent but `-d` was supplied -> append.
-        let target = dir.path().join("dest_dir");
-        let resolved = single_file_decision(&target, at_top_level, true, false, "src.bin");
-        assert_eq!(resolved, target.join("src.bin"));
-
-        // Case 4: recursive descent (not top level) -> always append.
-        let target = dir.path().join("subdir");
-        let resolved = single_file_decision(&target, false, false, true, "src.bin");
-        assert_eq!(resolved, target.join("src.bin"));
-    }
-
-    /// Mirror of the destination decision logic from `receive_file`. Kept
-    /// alongside it so the tests cover the same condition the runtime uses.
-    fn single_file_decision(
-        target_dir: &Path,
-        at_top_level: bool,
-        target_is_directory: bool,
-        recursive: bool,
-        filename: &str,
-    ) -> PathBuf {
-        if at_top_level && !target_is_directory && !recursive && !target_dir.is_dir() {
-            target_dir.to_path_buf()
-        } else {
-            target_dir.join(filename)
+    fn names_are_bytes() {
+        let name = OsStr::from_bytes(b"caf\xe9 \xb0\xa1");
+        let line = header('C', 0o4640, 7, name);
+        assert_eq!(line, b"C4640 7 caf\xe9 \xb0\xa1\n");
+        let parsed = ScpHandler::parse_header(line.trim_ascii_end()).unwrap();
+        assert_eq!(parsed, (0o640, 7, name));
+        assert_eq!(header('D', 0o7, 0, OsStr::new("a\nb")), b"D0007 0 a\\^Jb\n");
+        for line in ["C0644 1 ", "C0644 1", "C0644 x a", "C9 1 a", "C0644 1 .."] {
+            assert!(ScpHandler::parse_header(line.as_bytes()).is_err(), "{line}");
         }
     }
 }
