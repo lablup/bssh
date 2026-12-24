@@ -182,7 +182,7 @@ All timeouts and buffer sizes have been carefully chosen based on empirical test
 - Multiple cleanup mechanisms ensure terminal restoration
 - `Drop` implementations provide failsafe cleanup
 - Force cleanup functions for emergency recovery
-- PTY teardown disables bracketed paste, mouse tracking, Kitty keyboard progressive enhancements, and xterm `modifyOtherKeys` on both the current and main screens before returning control to the local shell
+- If standard output is a terminal, PTY teardown disables bracketed paste, mouse tracking, Kitty keyboard progressive enhancements, and xterm `modifyOtherKeys` on both the current and main screens before returning control to the local shell
 
 ### Manual Enhanced-Keyboard Teardown Test
 

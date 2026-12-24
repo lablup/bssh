@@ -1281,6 +1281,7 @@ impl SshConnectionConfig {
         };
         let preferred = russh::Preferred {
             compression: std::borrow::Cow::Borrowed(compression_order),
+            kex: Cow::Borrowed(super::algorithms::default_kex_algorithms()),
             key: Cow::Borrowed(super::algorithms::default_host_key_algorithms()),
             ..russh::Preferred::DEFAULT
         };
@@ -1315,14 +1316,13 @@ impl SshConnectionConfig {
             ..preferred
         };
 
-        Config {
-            limits: self.rekey_limit.to_russh_limits(),
-            keepalive_interval: self.keepalive_interval.map(Duration::from_secs),
-            keepalive_max: self.keepalive_max,
-            inactivity_timeout: None,
-            preferred,
-            ..Default::default()
-        }
+        let mut config = Config::default();
+        config.limits = self.rekey_limit.to_russh_limits();
+        config.keepalive_interval = self.keepalive_interval.map(Duration::from_secs);
+        config.keepalive_max = self.keepalive_max;
+        config.inactivity_timeout = None;
+        config.preferred = preferred;
+        config
     }
 
     /// Derive the kernel TCP keepalive configuration. Returns `None` only when
@@ -2359,10 +2359,11 @@ impl Client {
             host,
             port,
         )
-        .await?
+        .await
         {
-            Ok(handle) => handle,
-            Err(error) => {
+            Ok(Ok(handle)) => handle,
+            // The command may say more about it.
+            Ok(Err(error)) | Err(error @ super::Error::ClosedBeforeKeyExchange { .. }) => {
                 if let Some(failure) = process.wait_for_failure(Duration::from_millis(250)).await {
                     return Err(super::Error::ProxyCommandFailed {
                         command: failure.command,
@@ -2376,6 +2377,7 @@ impl Client {
                     error,
                 ));
             }
+            Err(error) => return Err(error),
         };
 
         let username = username.to_string();
@@ -3175,7 +3177,24 @@ impl HostVerification {
 struct PendingHostKeyVerification {
     key_type: super::host_key_type::HostKeyType,
     certificate: bool,
-    trust: super::host_verification::HostKeyTrust,
+    /// Absent when a re-key presents the key that is trusted already.
+    trust: Option<super::host_verification::HostKeyTrust>,
+}
+
+impl PendingHostKeyVerification {
+    fn new(
+        server_key: &russh::keys::PublicKeyOrCertificate,
+        trust: Option<super::host_verification::HostKeyTrust>,
+    ) -> Self {
+        Self {
+            key_type: super::host_key_type::HostKeyType::presented(server_key),
+            certificate: matches!(
+                server_key,
+                russh::keys::PublicKeyOrCertificate::Certificate(_)
+            ),
+            trust,
+        }
+    }
 }
 
 /// SSH client handler for managing server key verification.
@@ -3988,27 +4007,20 @@ impl Handler for ClientHandler {
         Ok(())
     }
 
-    fn auth_banner(
+    async fn auth_banner(
         &mut self,
         banner: &str,
         _session: &mut russh::client::Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+    ) -> Result<(), Self::Error> {
         let suppress = self.suppress_auth_banner
             || self
                 .shown_banners
                 .as_ref()
                 .is_some_and(|shown| !shown.is_new(&self.hostname, self.host.port(), banner));
-        let banner = banner.to_string();
-        async move {
-            if !suppress {
-                use std::io::Write as _;
-
-                let mut stderr = std::io::stderr().lock();
-                stderr.write_all(banner.as_bytes())?;
-                stderr.flush()?;
-            }
-            Ok(())
+        if !suppress {
+            crate::utils::diagnostics::write_banner(banner);
         }
+        Ok(())
     }
 
     async fn disconnected(
@@ -4170,14 +4182,31 @@ impl Handler for ClientHandler {
         if !self.preflight_server_key(server_key, &mut trust).await? {
             return Ok(false);
         }
-        self.pending_host_key = Some(PendingHostKeyVerification {
-            key_type: super::host_key_type::HostKeyType::presented(server_key),
-            certificate: matches!(
-                server_key,
-                russh::keys::PublicKeyOrCertificate::Certificate(_)
-            ),
-            trust,
-        });
+        self.pending_host_key = Some(PendingHostKeyVerification::new(server_key, Some(trust)));
+        Ok(true)
+    }
+
+    /// As OpenSSH does, trust an unchanged key without another check, and
+    /// check a different one like that of a new connection.
+    async fn check_server_key_rekey(
+        &mut self,
+        server_key: russh::client::RekeyServerKey<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self.pending_host_key.is_some() || !self.initial_host_key_verified {
+            return Err(super::Error::ServerCheckFailed);
+        }
+        let presented = server_key.presented;
+        let trust = if presented == server_key.previous {
+            None
+        } else {
+            tracing::debug!("The server presents another host key on a re-key");
+            let mut trust = super::host_verification::HostKeyTrust::default();
+            if !self.preflight_server_key(presented, &mut trust).await? {
+                return Ok(false);
+            }
+            Some(trust)
+        };
+        self.pending_host_key = Some(PendingHostKeyVerification::new(presented, trust));
         Ok(true)
     }
 
@@ -4272,25 +4301,23 @@ impl Handler for ClientHandler {
 }
 
 impl ClientHandler {
-    /// Complete initial host trust before russh publishes the connected handle.
-    /// Rekey does not provide a new host key in russh 0.65.1; do not compare
-    /// the old key with a new epoch's algorithm or claim to reverify it.
+    /// Complete the host trust of a key exchange before russh uses its keys.
+    /// Every exchange presents a host key, which must be of the negotiated
+    /// type. Trust is saved only here, and only for a key that is new.
     async fn finish_host_key_verification(
         &mut self,
         negotiated: &russh::keys::Algorithm,
     ) -> Result<(), super::Error> {
         let Some(pending) = self.pending_host_key.take() else {
-            return if self.initial_host_key_verified {
-                Ok(())
-            } else {
-                Err(super::Error::ServerCheckFailed)
-            };
+            return Err(super::Error::ServerCheckFailed);
         };
         super::host_key_type::ensure_host_key_types_match(
             &super::host_key_type::HostKeyType::negotiated(negotiated, pending.certificate),
             &pending.key_type,
         )?;
-        self.publish_host_key_trust(pending.trust).await?;
+        if let Some(trust) = pending.trust {
+            self.publish_host_key_trust(trust).await?;
+        }
         self.initial_host_key_verified = true;
         Ok(())
     }
@@ -5826,12 +5853,21 @@ mod staged_host_key_tests {
             Some(&accepted)
         );
         assert!(second.initial_host_key_verified);
-        // A later rekey has no new check_server_key callback in russh 0.65.1.
-        // Its algorithm must not be compared with the previous epoch's key.
-        second
-            .finish_host_key_verification(&wrong_algorithm())
-            .await
-            .unwrap();
+        // Every later exchange presents a key as well. The key is compared with
+        // the algorithm of that exchange, also when it is the same key.
+        assert!(
+            second
+                .finish_host_key_verification(&Algorithm::Ed25519)
+                .await
+                .is_err()
+        );
+        second.pending_host_key = Some(PendingHostKeyVerification::new(&accepted.into(), None));
+        assert!(matches!(
+            second
+                .finish_host_key_verification(&wrong_algorithm())
+                .await,
+            Err(super::super::Error::HostKeyTypeMismatch { .. })
+        ));
     }
 
     #[tokio::test]
@@ -5955,6 +5991,10 @@ mod staged_host_key_tests {
         assert!(handler.verified_server_key.lock().unwrap().is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "rekey_tests.rs"]
+mod rekey_tests;
 
 #[cfg(test)]
 mod strict_host_key_checking_tests {

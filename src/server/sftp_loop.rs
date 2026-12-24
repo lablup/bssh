@@ -98,6 +98,15 @@ impl Default for Config {
     }
 }
 
+/// How a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The client sent all its requests and closed its side.
+    Client,
+    /// The session broke off.
+    Failure,
+}
+
 /// Why the intake side stopped producing a frame.
 #[derive(Debug)]
 enum ReadError {
@@ -120,6 +129,13 @@ impl std::fmt::Display for ReadError {
             Self::Other(message) => f.write_str(message),
         }
     }
+}
+
+/// The memory that a queued frame takes. Its place in the queue and its
+/// allocation count as well, because many frames can be small or empty.
+fn memory_of(frame: &Bytes) -> usize {
+    const OVERHEAD: usize = 64;
+    frame.len() + OVERHEAD
 }
 
 /// Read one length-prefixed SFTP frame, rejecting frames above `max_length`.
@@ -330,10 +346,17 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
 ///   own status reply carrying the outcome of the merged write; on failure
 ///   all merged ids receive the same error, which is the conservative
 ///   superset of what a partially-failed serial sequence would report.
-async fn process_stream<S, H>(stream: S, handler: &mut H, cfg: &Config)
-where
+///
+/// `finish` runs before the stream is dropped, which closes a channel.
+pub(crate) async fn serve<S, H, F>(
+    stream: S,
+    handler: &mut H,
+    cfg: &Config,
+    finish: impl FnOnce(End) -> F,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send,
+    F: Future<Output = ()>,
 {
     let (mut read_half, write_half) = tokio::io::split(stream);
 
@@ -351,7 +374,7 @@ where
             // desynchronized, so reading on would only misparse what follows
             // (the same fix as russh-sftp 4.0, upstream issue #104).
             let stop = item.is_err();
-            let len = item.as_ref().map_or(0, Bytes::len);
+            let len = item.as_ref().map_or(0, memory_of);
             if reader_gate.queued.fetch_add(len, Ordering::SeqCst) + len > budget {
                 // Only reachable while responses are blocked: the client
                 // keeps sending without reading its replies.
@@ -365,10 +388,10 @@ where
         }
     });
 
-    // Return a dequeued item's framed length to the byte budget.
+    // Return the memory of a dequeued item to the byte budget.
     let release = |item: &Result<Bytes, ReadError>| {
         if let Ok(bytes) = item {
-            gate.release(bytes.len());
+            gate.release(memory_of(bytes));
         }
     };
     let mut write_half = ResponseWriter {
@@ -380,13 +403,13 @@ where
     // current write; it must be processed next to preserve ordering.
     let mut pending: Option<Queued> = None;
 
-    'session: loop {
+    let end = 'session: loop {
         if gate.is_terminated() {
             warn!(
                 "sftp: terminating session: {}",
                 ReadError::BacklogExceeded(budget)
             );
-            break 'session;
+            break 'session End::Failure;
         }
         let queued = match pending.take() {
             Some(queued) => queued,
@@ -401,30 +424,30 @@ where
                     // replies we already produced.
                     if let Err(err) = write_half.flush().await {
                         warn!("sftp: flush failed: {err}");
-                        break 'session;
+                        break 'session End::Failure;
                     }
                     match rx.recv().await {
                         Some(item) => {
                             release(&item);
                             decode(item)
                         }
-                        None => break 'session,
+                        None => break 'session End::Failure,
                     }
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => break 'session,
+                Err(mpsc::error::TryRecvError::Disconnected) => break 'session End::Failure,
             },
         };
 
         match queued {
-            Queued::ReadError(ReadError::Eof) => break 'session,
+            Queued::ReadError(ReadError::Eof) => break 'session End::Client,
             Queued::ReadError(err @ ReadError::BacklogExceeded(_)) => {
                 // Hard ceiling reached while responses were blocked.
                 warn!("sftp: terminating session: {err}");
-                break 'session;
+                break 'session End::Failure;
             }
             Queued::ReadError(err) => {
                 warn!("sftp: terminating session: {err}");
-                break 'session;
+                break 'session End::Failure;
             }
             Queued::Malformed => {
                 if let Err(err) = write_half
@@ -500,14 +523,17 @@ where
                 }
             }
         }
-    }
+    };
 
     if let Err(err) = write_half.flush().await {
         debug!("sftp: final flush failed: {err}");
     }
     reader.abort();
+    // `finish` may wait for the client. The backlog must not wait with it.
+    drop((rx, pending));
 
-    debug!("sftp stream ended");
+    debug!("sftp stream ended: {end:?}");
+    finish(end).await;
 }
 
 /// Serve SFTP on `stream` with the default [`Config`].
@@ -526,7 +552,7 @@ where
     H: Handler + Send + 'static,
 {
     tokio::spawn(async move {
-        process_stream(stream, &mut handler, &cfg).await;
+        serve(stream, &mut handler, &cfg, |_| std::future::ready(())).await;
     });
 }
 
@@ -708,7 +734,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -851,7 +877,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 20);
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1017,7 +1043,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1156,7 +1182,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);
@@ -1201,6 +1227,28 @@ mod tests {
         session.await.unwrap();
     }
 
+    /// Frames without content take memory as well.
+    #[tokio::test]
+    async fn empty_frames_count_for_the_backlog() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let cfg = Config {
+            read_ahead_bytes: 256,
+            max_buffered_request_bytes: 16 * 1024,
+            ..Config::default()
+        };
+        let (mut client, server) = tokio::io::duplex(8192);
+        let session = tokio::spawn(async move {
+            let mut handler = MockHandler { shared };
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
+        });
+        // Nobody reads the replies.
+        let flood = async { while client.write_all(&[0; 4 * 256]).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(30), flood)
+            .await
+            .expect("the server takes any number of frames");
+        session.await.unwrap();
+    }
+
     /// A client that keeps sending while never reading its replies blocks the
     /// response side, so the intake reads past `read_ahead_bytes`; once the
     /// backlog reaches `max_buffered_request_bytes` the session is terminated
@@ -1220,7 +1268,7 @@ mod tests {
 
         let session = tokio::spawn(async move {
             let mut handler = MockHandler { shared };
-            process_stream(server, &mut handler, &cfg).await;
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
         });
 
         let (mut client_rd, mut client_wr) = tokio::io::split(client);

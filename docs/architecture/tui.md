@@ -148,7 +148,7 @@ A connection may ask for a password, passphrase, PIN, or keyboard-interactive an
 **Problem Solved:**
 When ERROR or WARN level logs occur during TUI mode execution, the log messages were previously printed directly to the screen, breaking the ratatui alternate screen layout. The log panel captures these messages in a buffer and displays them in a dedicated panel within the TUI.
 
-Messages that bssh writes for the user with `diagnosticln!` do not go through tracing. `HeldFromTerminal` in `src/utils/diagnostics.rs` keeps them off the terminal while the TUI draws, and prints them when it leaves the screen, also for a password prompt. With `-E`, or if standard error is not a terminal, they are written at once.
+Messages that bssh writes for the user with `diagnosticln!` do not go through tracing. `HeldFromTerminal` in `src/utils/diagnostics.rs` keeps them off the terminal while the TUI draws, and prints them when it leaves the screen, also for a password prompt. With `-E`, or if standard error is not a terminal, they are written at once. The banner of a server takes the same way with `write_banner`, but goes to standard error also with `-E`, as in OpenSSH.
 
 **Architecture:**
 

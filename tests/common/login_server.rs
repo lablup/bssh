@@ -349,14 +349,13 @@ async fn start_recording_server_with_keys(
             MethodKind::Password,
         ],
     };
-    let config = Arc::new(server::Config {
-        keys: host_keys,
-        certificates: certificate.into_iter().collect(),
-        methods: MethodSet::from(methods),
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = host_keys;
+    config.certificates = certificate.into_iter().collect();
+    config.methods = MethodSet::from(methods);
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
     RunningServer { port, log, users }
 }

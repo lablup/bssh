@@ -59,15 +59,17 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use russh::server::Msg;
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelWriteHalf};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
+use tokio::task::AbortHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::program_io::ClientInput;
 use super::pty::PtyMaster;
 
 /// Configuration for session management.
@@ -274,9 +276,6 @@ pub struct SessionInfo {
 
     /// Whether the user has been authenticated.
     pub authenticated: bool,
-
-    /// Number of authentication attempts.
-    pub auth_attempts: u32,
 }
 
 impl SessionInfo {
@@ -290,7 +289,6 @@ impl SessionInfo {
             started_at: now,
             last_activity: now,
             authenticated: false,
-            auth_attempts: 0,
         }
     }
 
@@ -299,11 +297,6 @@ impl SessionInfo {
         self.user = Some(username.into());
         self.authenticated = true;
         self.last_activity = Instant::now();
-    }
-
-    /// Increment the authentication attempt counter.
-    pub fn increment_auth_attempts(&mut self) {
-        self.auth_attempts += 1;
     }
 
     /// Update the last activity timestamp.
@@ -401,8 +394,11 @@ pub struct ChannelState {
     /// The channel ID.
     pub channel_id: ChannelId,
 
-    /// The underlying channel for subsystem communication.
+    /// The underlying channel, until a program takes it.
     channel: Option<Channel<Msg>>,
+
+    /// What is left of the channel after a refused request.
+    writer: Option<ChannelWriteHalf<Msg>>,
 
     /// Current operation mode.
     pub mode: ChannelMode,
@@ -410,11 +406,16 @@ pub struct ChannelState {
     /// PTY configuration, if a PTY was requested.
     pub pty: Option<PtyConfig>,
 
-    /// Data sender for forwarding SSH data to PTY (active shell only).
-    pub shell_data_tx: Option<mpsc::Sender<Vec<u8>>>,
+    /// PTY master handle for resize operations (active shell only). The task of
+    /// the shell owns it, so that the terminal ends with the shell.
+    pub shell_pty: Weak<PtyMaster>,
 
-    /// PTY master handle for resize operations (active shell only).
-    pub shell_pty: Option<Arc<RwLock<PtyMaster>>>,
+    /// Belongs to the program of this channel. Dropping it with this state
+    /// tells the program that the channel or the connection is gone.
+    program: Option<DropGuard>,
+
+    /// The task of the program.
+    task: Option<AbortHandle>,
 
     /// Whether EOF has been received from the client.
     pub eof_received: bool,
@@ -427,8 +428,8 @@ impl std::fmt::Debug for ChannelState {
             .field("has_channel", &self.channel.is_some())
             .field("mode", &self.mode)
             .field("pty", &self.pty)
-            .field("has_shell_data_tx", &self.shell_data_tx.is_some())
-            .field("has_shell_pty", &self.shell_pty.is_some())
+            .field("has_shell_pty", &self.has_shell())
+            .field("has_program", &self.program.is_some())
             .field("eof_received", &self.eof_received)
             .finish()
     }
@@ -440,31 +441,70 @@ impl ChannelState {
         Self {
             channel_id,
             channel: None,
+            writer: None,
             mode: ChannelMode::Idle,
             pty: None,
-            shell_data_tx: None,
-            shell_pty: None,
+            shell_pty: Weak::new(),
+            program: None,
+            task: None,
             eof_received: false,
         }
     }
 
     /// Create a new channel state with the underlying channel.
     pub fn with_channel(channel: Channel<Msg>) -> Self {
-        let id = channel.id();
-        Self {
-            channel_id: id,
-            channel: Some(channel),
-            mode: ChannelMode::Idle,
-            pty: None,
-            shell_data_tx: None,
-            shell_pty: None,
-            eof_received: false,
+        let mut state = Self::new(channel.id());
+        state.channel = Some(channel);
+        state
+    }
+
+    /// Take the underlying channel, for a program that reads its input.
+    ///
+    /// Whoever takes it reads or drops it. A channel that is kept without
+    /// being read keeps the client from sending more than one window.
+    pub fn take_channel(&mut self) -> Option<Channel<Msg>> {
+        self.channel.take()
+    }
+
+    /// Take the channel for a program that gets no input. What the client sends
+    /// is dropped from now on.
+    pub fn take_writer(&mut self) -> Option<ChannelWriteHalf<Msg>> {
+        self.drop_reader();
+        self.writer.take()
+    }
+
+    /// Drop what the client sends, because no program reads it. A program
+    /// without input can still use the channel.
+    pub fn drop_reader(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let (reader, writer) = channel.split();
+            // This also frees what has arrived already.
+            drop(ClientInput::new(reader));
+            self.writer = Some(writer);
         }
     }
 
-    /// Take the underlying channel (consumes it for use with subsystems).
-    pub fn take_channel(&mut self) -> Option<Channel<Msg>> {
-        self.channel.take()
+    /// Start the program of this channel, of which there can be only one.
+    ///
+    /// The token is cancelled when the channel or the connection is gone.
+    pub fn start_program(&mut self) -> Option<CancellationToken> {
+        if self.program.is_some() {
+            return None;
+        }
+        let closed = CancellationToken::new();
+        self.program = Some(closed.clone().drop_guard());
+        Some(closed)
+    }
+
+    /// Remember the task that runs the program.
+    pub fn set_task<T>(&mut self, task: &tokio::task::JoinHandle<T>) {
+        self.task = Some(task.abort_handle());
+    }
+
+    /// Whether the program has ended and has closed the channel. russh does not
+    /// report the close of a channel that this side closed first.
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_some_and(AbortHandle::is_finished)
     }
 
     /// Check if the channel has a PTY attached.
@@ -489,42 +529,15 @@ impl ChannelState {
         self.mode = ChannelMode::Shell;
     }
 
-    /// Set the PTY handle for the active shell.
-    ///
-    /// This is used by the window_change handler to handle terminal resizes.
-    /// Note: With ChannelStream-based I/O, data flows directly through the
-    /// stream, so no data sender is needed.
-    pub fn set_shell_pty(&mut self, pty: Arc<RwLock<PtyMaster>>) {
-        self.shell_pty = Some(pty);
+    /// Set the PTY handle for the active shell, for changes of its size.
+    pub fn set_shell_pty(&mut self, pty: &Arc<PtyMaster>) {
+        self.shell_pty = Arc::downgrade(pty);
         self.mode = ChannelMode::Shell;
-    }
-
-    /// Set the shell data sender and PTY handle for the active shell.
-    ///
-    /// These are used by the data and window_change handlers to forward
-    /// SSH input to the shell and handle terminal resizes.
-    /// Note: This is kept for backward compatibility but `set_shell_pty`
-    /// is preferred when using ChannelStream-based I/O.
-    #[allow(dead_code)]
-    pub fn set_shell_handles(
-        &mut self,
-        data_tx: mpsc::Sender<Vec<u8>>,
-        pty: Arc<RwLock<PtyMaster>>,
-    ) {
-        self.shell_data_tx = Some(data_tx);
-        self.shell_pty = Some(pty);
-        self.mode = ChannelMode::Shell;
-    }
-
-    /// Clear the shell handles when the shell session ends.
-    pub fn clear_shell_handles(&mut self) {
-        self.shell_data_tx = None;
-        self.shell_pty = None;
     }
 
     /// Check if the channel has an active shell session.
     pub fn has_shell(&self) -> bool {
-        self.shell_pty.is_some()
+        self.shell_pty.strong_count() > 0
     }
 
     /// Set the channel mode to SFTP.
@@ -916,7 +929,6 @@ mod tests {
         assert!(info.user.is_none());
         assert_eq!(info.peer_addr, Some(addr));
         assert!(!info.authenticated);
-        assert_eq!(info.auth_attempts, 0);
     }
 
     #[test]
@@ -927,18 +939,6 @@ mod tests {
         info.authenticate("testuser");
         assert!(info.authenticated);
         assert_eq!(info.user, Some("testuser".to_string()));
-    }
-
-    #[test]
-    fn test_session_info_auth_attempts() {
-        let mut info = SessionInfo::new(Some(test_addr()));
-        assert_eq!(info.auth_attempts, 0);
-
-        info.increment_auth_attempts();
-        assert_eq!(info.auth_attempts, 1);
-
-        info.increment_auth_attempts();
-        assert_eq!(info.auth_attempts, 2);
     }
 
     #[test]
