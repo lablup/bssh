@@ -150,15 +150,23 @@ impl TokenContext {
         Ok(output)
     }
 
-    pub(super) fn expand_path(&self, value: &str) -> Result<String> {
-        let value = if value == "~" {
+    fn expand_home(&self, value: &str) -> String {
+        if value == "~" {
             format!("{}/", self.local_home)
         } else if let Some(suffix) = value.strip_prefix("~/") {
             format!("{}/{suffix}", self.local_home)
         } else {
             value.to_string()
-        };
-        self.expand(&value)
+        }
+    }
+
+    pub(super) fn expand_path(&self, value: &str) -> Result<String> {
+        self.expand(&self.expand_home(value))
+    }
+
+    /// For a value whose tokens are already replaced.
+    pub(super) fn expand_home_for_dump(&self, value: &str) -> String {
+        Self::escape_for_dump(&self.expand_home(value))
     }
 
     pub(super) fn expand_for_dump(&self, value: &str) -> Result<String> {

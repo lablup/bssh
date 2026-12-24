@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The `%` tokens of `Match exec` commands and `Include` paths.
+//! The `%` tokens and `${VARIABLES}` of ssh_config values.
 
-use std::cell::OnceCell;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -44,8 +43,8 @@ pub(super) fn local_user() -> &'static str {
 }
 
 /// The values of one host at one place in the configuration.
-#[derive(Debug, Default)]
-pub(super) struct HostTokens {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct HostTokens {
     /// `%h`
     pub(super) host: String,
     /// `%n`
@@ -59,10 +58,15 @@ pub(super) struct HostTokens {
     /// `%j`, empty without a jump host.
     pub(super) jump_host: String,
     /// `%C`, which few lines use.
-    pub(super) hash: OnceCell<String>,
+    pub(super) hash: OnceLock<String>,
 }
 
 impl HostTokens {
+    /// Expand the tokens of a value without environment variables.
+    pub(crate) fn expand(&self, value: &str) -> Result<String> {
+        expand(value, false, |token| self.value(token))
+    }
+
     fn value(&self, token: char) -> Option<String> {
         Some(match token {
             'C' => self.hash.get_or_init(|| self.connection_hash()).clone(),
@@ -115,15 +119,20 @@ fn local_uid() -> String {
     "0".to_string()
 }
 
-/// Expand the tokens of a `Match exec` command.
-pub(super) fn expand_command(command: &str, host: &HostTokens) -> Result<String> {
-    expand(command, false, |token| host.value(token))
+/// Expand the tokens and `${VARIABLES}` of a value. As in OpenSSH, the result is
+/// not expanded again.
+pub(super) fn expand_with_variables(value: &str, host: &HostTokens) -> Result<String> {
+    expand(value, true, |token| host.value(token))
 }
 
-/// Expand the tokens and `${VARIABLES}` of an `Include` path. As in OpenSSH, a
-/// value is not expanded again.
-pub(super) fn expand_path(path: &str, host: &HostTokens) -> Result<String> {
-    expand(path, true, |token| host.value(token))
+/// The same for `User`, which cannot contain itself or `%C`.
+pub(super) fn expand_user(value: &str, host: &HostTokens) -> Result<String> {
+    let is_known = |token: &char| !matches!(token, 'C' | 'r');
+    expand(value, true, |token| {
+        Some(token)
+            .filter(is_known)
+            .and_then(|token| host.value(token))
+    })
 }
 
 /// Expand an `Include` path that is the same for all hosts. Without a value, it
@@ -143,9 +152,9 @@ pub(super) fn expand_common_path(path: &str) -> Result<Option<String>> {
     }
 }
 
-/// An `Include` path names an environment variable that is not set.
+/// A value names an environment variable that is not set.
 #[derive(Debug, thiserror::Error)]
-#[error("Include environment variable ${{{0}}} is not set")]
+#[error("The environment variable ${{{0}}} is not set")]
 pub(super) struct UnsetVariable(String);
 
 /// Check the tokens of a `Match exec` command. OpenSSH refuses an unknown one,
@@ -168,7 +177,7 @@ fn expand(
         if let Some(variable) = special.strip_prefix("${").filter(|_| has_variables) {
             let end = variable
                 .find('}')
-                .context("Include environment variable is missing closing '}'")?;
+                .context("An environment variable is missing the closing '}'")?;
             output.push_str(&environment_value(&variable[..end])?);
             rest = &variable[end + 1..];
         } else if let Some(token) = special.strip_prefix('%') {
@@ -196,7 +205,7 @@ fn environment_value(name: &str) -> Result<String> {
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
     {
-        anyhow::bail!("Include contains an invalid environment variable name");
+        anyhow::bail!("Invalid environment variable name in ${{{name}}}");
     }
     let value = match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => return Err(UnsetVariable(name.to_string()).into()),
@@ -205,7 +214,7 @@ fn environment_value(name: &str) -> Result<String> {
         }
     };
     if value.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
-        anyhow::bail!("Include environment variable contains a control character");
+        anyhow::bail!("The environment variable ${{{name}}} contains a control character");
     }
     Ok(value)
 }
@@ -222,20 +231,20 @@ mod tests {
             port: 2200,
             key_alias: "key-alias".into(),
             jump_host: "jump".into(),
-            hash: OnceCell::new(),
+            hash: OnceLock::new(),
         }
     }
 
     #[test]
     fn tokens_have_the_values_of_the_host() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let expanded = expand_command("%h-%n-%r-%p-%k-%j-%%-$x-${HOME}", &tokens()).unwrap();
+        let expanded = tokens().expand("%h-%n-%r-%p-%k-%j-%%-$x-${HOME}").unwrap();
         assert_eq!(
             expanded,
             "effective.example-alias-deploy-2200-key-alias-jump-%-$x-${HOME}"
         );
         for text in ["%Z", "a %", "%"] {
-            assert!(expand_command(text, &tokens()).is_err(), "{text}");
+            assert!(tokens().expand(text).is_err(), "{text}");
             assert!(check_command(text).is_err(), "{text}");
             assert!(expand_common_path(text).is_err(), "{text}");
         }
@@ -252,7 +261,7 @@ mod tests {
         // The value of a variable is not expanded again.
         let path = "${HOME}/x";
         assert_eq!(common(path).as_deref(), Some("/a%h/x"));
-        assert_eq!(expand_path(path, &tokens()).unwrap(), "/a%h/x");
+        assert_eq!(expand_with_variables(path, &tokens()).unwrap(), "/a%h/x");
         for token in HOST_TOKENS {
             assert_eq!(common(&format!("/a/%{token}")), None);
         }
@@ -261,7 +270,15 @@ mod tests {
         }
         let path = "${BSSH_NOT_SET_TEST}";
         assert_eq!(common(path), None);
-        let error = expand_path(path, &tokens()).unwrap_err();
+        let error = expand_with_variables(path, &tokens()).unwrap_err();
         assert!(error.is::<UnsetVariable>(), "{error}");
+    }
+
+    #[test]
+    fn a_user_has_no_tokens_that_contain_it() {
+        assert_eq!(expand_user("u-%n-%p", &tokens()).unwrap(), "u-alias-2200");
+        for value in ["%r", "%C", "a%", "%z", "${BSSH_TEST_NOT_SET}"] {
+            assert!(expand_user(value, &tokens()).is_err(), "{value}");
+        }
     }
 }

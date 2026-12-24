@@ -760,6 +760,31 @@ fn forwards_of_the_command_line_are_dumped_with_their_targets() {
     assert_eq!(output.status.code(), Some(255));
 }
 
+/// The values that `ssh -G` prints for the same file.
+#[test]
+fn tokens_are_replaced_once_and_only_in_socket_paths_of_forwards() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        "Host *\n HostName A.%h\n User u%%%n\n Port 2022\n ForwardAgent /a/%r/%%n\n LocalForward /tmp/%r%%-%p [fe80::1%eth0]:80\n RemoteForward 80 /tmp/%h\n IdentityFile /k/%n\n",
+    )
+    .unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "user u%host",
+        "forwardagent /a/u%host/%n",
+        "localforward /tmp/u%host%-2022 [fe80::1%eth0]:80",
+        "remoteforward 80 /tmp/a.host",
+        "identityfile /k/%n",
+    ] {
+        let has_line = stdout.lines().any(|line| line == expected);
+        assert!(has_line, "{expected}: {stdout} {errors}");
+    }
+}
+
 #[test]
 fn stdio_forward_clear_removes_rendered_explicit_forwards() {
     let directory = tempdir().unwrap();

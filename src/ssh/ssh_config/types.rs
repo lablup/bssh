@@ -17,9 +17,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::forwarding::ForwardingDirective;
 
+use super::tokens::HostTokens;
 use super::{AddKeysToAgent, IpQosPolicy, RekeyLimit};
 
 /// Configuration block type
@@ -34,6 +36,8 @@ pub enum ConfigBlock {
 /// SSH configuration for a specific host or match block
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SshHostConfig {
+    /// The values of the tokens for this host, if it was evaluated.
+    pub(crate) tokens: Option<Arc<HostTokens>>,
     /// Whether this block holds the command-line `-o` options.
     pub(crate) from_command_line: bool,
     /// Why the settings of a host are not known. No connection may use this.

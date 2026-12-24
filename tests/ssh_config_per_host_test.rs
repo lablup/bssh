@@ -713,10 +713,9 @@ async fn programs_get_no_descriptors_of_the_caller() {
     }
 }
 
-/// `-f` starts a second process, which cannot read a pipe again. Without the
-/// settings, it would use other ones for the connection.
+/// `-f` starts a second process, which cannot read a pipe again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_configuration_from_a_pipe_is_never_taken_for_an_empty_one() {
+async fn a_configuration_from_a_pipe_is_an_error_with_a_second_process() {
     for (options, success) in [("", true), ("-f", false)] {
         let target = server().await;
         let setup = Setup::new();
@@ -749,4 +748,77 @@ async fn no_file_with_results_is_left_during_a_run_in_the_background() {
     let (success, output) = setup.run(&["-f", "target", "true"]).await;
     assert!(success, "{output}");
     assert_eq!(setup.logged(), ["s"], "{output}");
+}
+
+/// The settings of a login and of its sockets have tokens, too. Each host has
+/// its own values, also a jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_in_users_keys_and_socket_paths_have_the_values_of_each_host() {
+    let (jump, one, two) = (server().await, server().await, server().await);
+    let setup = Setup::new();
+    let keys = ["jump", "one", "two"].map(|name| {
+        let key = new_key();
+        setup.work.write_key(&format!("id_{name}-u-{name}"), &key);
+        key.public_key().clone()
+    });
+    let hosts = format!(
+        "Host jump\n Port {}\nHost one\n Port {}\n ProxyJump jump\nHost two\n Port {}\n",
+        jump.port, one.port, two.port
+    );
+    setup.config(&format!(
+        "{hosts}Host *\n HostName 127.0.0.1\n User u-%n\n IdentitiesOnly yes\n IdentityFile {}/id_%n-%r\n",
+        setup.work.root.display()
+    ));
+    let (success, output) = setup.run(&["-H", "one,two", "true"]).await;
+    assert!(success, "{output}");
+    for ((server, name), key) in [(&jump, "jump"), (&one, "one"), (&two, "two")]
+        .into_iter()
+        .zip(keys)
+    {
+        assert_eq!(users(server), [format!("u-{name}")]);
+        assert_eq!(server.keys.lock().unwrap()[..], [key], "{name}");
+    }
+
+    let root = setup.work.root.display();
+    setup.config(&format!(
+        "{hosts}Host *\n HostName 127.0.0.1\n User u\n LocalForward {root}/c-%n-%j 127.0.0.1:1\n PermitLocalCommand yes\n LocalCommand /bin/ls {root} > LOG\n",
+    ));
+    let line = format!("{root}/l-%r:127.0.0.1:1");
+    let (success, output) = setup.run(&["-L", &line, "one", "true"]).await;
+    assert!(success, "{output}");
+    let sockets = setup.logged();
+    let sockets: Vec<_> = sockets
+        .iter()
+        .filter(|name| name.starts_with("c-") || name.starts_with("l-"))
+        .collect();
+    assert_eq!(sockets, ["c-one-jump", "l-u"], "{output}");
+}
+
+/// As in OpenSSH, and before any connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_token_in_a_setting_stops_the_run_before_any_connection() {
+    let target = server().await;
+    let setup = Setup::new();
+    let root = setup.work.root.display().to_string();
+    let forward = format!("{root}/%z:127.0.0.1:1");
+    for (option, args) in [
+        (format!("IdentityFile {root}/%z"), &["target"][..]),
+        (format!("CertificateFile {root}/%z"), &["target"]),
+        ("User %r".to_string(), &["target"]),
+        ("User ${BSSH_TEST_NOT_SET}".to_string(), &["target"]),
+        (format!("ForwardAgent {root}/%z"), &["target"]),
+        (format!("RemoteForward {root}/%z 127.0.0.1:1"), &["target"]),
+        (String::new(), &["-L", &forward, "target"]),
+        // The name could lead to a file that the line does not mean.
+        (format!("IdentityFile {root}/%n/id"), &["a/../../target"]),
+    ] {
+        setup.config(&format!(
+            "Host *\n HostName 127.0.0.1\n Port {}\n {option}\n",
+            target.port
+        ));
+        let (success, output) = setup.run(&[args, &["true"]].concat()).await;
+        assert!(!success, "{option} {args:?}: {output}");
+        assert!(setup.has_no_known_host(), "{option} {args:?}: {output}");
+        assert_eq!(events(&target.log), [""; 0], "{option} {args:?}: {output}");
+    }
 }

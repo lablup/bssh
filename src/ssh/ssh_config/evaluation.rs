@@ -20,10 +20,9 @@
 //! tokens. The files are parsed once, a host is evaluated once, and a `Match
 //! exec` command runs once.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic};
 
 use anyhow::{Context, Result};
 
@@ -35,12 +34,13 @@ use super::once_map::{OnceMap, SharedError};
 use super::parser::{IncludePerHost, Item, ParsedFile, Parser, check_include_limits};
 use super::pattern::{Case, matches_pattern_list};
 use super::resolver::{canonicalization_requested, effective_hostname, merge_host_config};
-use super::tokens::{HostTokens, UnsetVariable, expand_command, expand_path, local_user};
+use super::tokens::{HostTokens, UnsetVariable, expand_user, expand_with_variables, local_user};
 use super::types::{ConfigBlock, SshHostConfig};
 use super::{
     validate_command_line_hostname, validate_command_line_remote_user,
     validate_trusted_shell_remote_user,
 };
+use crate::forwarding::spec::expand_socket_paths;
 use crate::jump::JumpHost;
 use crate::ssh::tokens::{canonical_host, last_jump_host};
 
@@ -184,6 +184,7 @@ pub(super) fn evaluate(
         evaluation.included_files = 0;
         evaluation.pass(sources)?;
     }
+    evaluation.expand_settings()?;
     let mut config = evaluation.config;
     if target.previous_jump_host.is_some() {
         config.proxy_jump = None;
@@ -273,7 +274,7 @@ impl Evaluation<'_> {
         let (Some((index, source)), Some(including)) = (source, &file.path) else {
             return Ok(());
         };
-        let pattern = match expand_path(&include.pattern, &self.tokens()?) {
+        let pattern = match expand_with_variables(&include.pattern, &self.trusted_tokens()?) {
             // The settings of the file are for other hosts.
             Err(error) if !applies && error.is::<UnsetVariable>() => return Ok(()),
             pattern => pattern?,
@@ -338,7 +339,7 @@ impl Evaluation<'_> {
     }
 
     fn run_command(&self, command: &str) -> Result<bool> {
-        let expanded = expand_command(command, &self.tokens()?)?;
+        let expanded = self.trusted_tokens()?.expand(command)?;
         if let Some(result) = self.session.exec_results.get(&expanded) {
             return Ok(*result);
         }
@@ -372,15 +373,23 @@ impl Evaluation<'_> {
             .unwrap_or(if command.is_empty() { "shell" } else { "exec" })
     }
 
-    /// The values of the tokens. What the user typed may become part of a shell
-    /// command here, so it must be harmless.
-    fn tokens(&self) -> Result<HostTokens> {
+    /// The values of the tokens for `Match` and `Include` lines. What the user
+    /// typed may become part of a shell command here, so it must be harmless.
+    fn trusted_tokens(&self) -> Result<HostTokens> {
         if let Some(user) = self.given_user.as_deref() {
             validate_trusted_shell_remote_user(user)?;
         }
+        Ok(self.tokens(self.last_jump_host()?))
+    }
+
+    fn last_jump_host(&self) -> Result<String> {
+        last_jump_host(self.config.proxy_jump.as_deref().unwrap_or_default())
+    }
+
+    fn tokens(&self, jump_host: String) -> HostTokens {
         let host = self.host();
         let config = &self.config;
-        Ok(HostTokens {
+        HostTokens {
             key_alias: config
                 .host_key_alias
                 .clone()
@@ -389,10 +398,68 @@ impl Evaluation<'_> {
             original_host: self.target.host.clone(),
             user: self.user().to_string(),
             port: self.target.port.or(config.port).unwrap_or(22),
-            jump_host: last_jump_host(config.proxy_jump.as_deref().unwrap_or_default())?,
-            hash: OnceCell::new(),
-        })
+            jump_host,
+            hash: OnceLock::new(),
+        }
     }
+
+    /// Replace the tokens in the settings that a connection uses as they are.
+    /// For the other ones, such as `ControlPath`, the code that uses them does it.
+    fn expand_settings(&mut self) -> Result<()> {
+        // The check of the route reports an invalid `ProxyJump` if it is used.
+        let mut tokens = self.tokens(self.last_jump_host().unwrap_or_default());
+        tokens.host = canonical_host(&tokens.host);
+        if self.config.host_key_alias.is_none() {
+            // On `Match` and `Include` lines, it is the address.
+            tokens.key_alias.clone_from(&self.target.host);
+        }
+        let config = &mut self.config;
+        if self.target.user.is_none()
+            && let Some(user) = &mut config.user
+            && user.contains(['%', '$'])
+        {
+            *user = expand_user(user, &tokens).context("Invalid value of User")?;
+            validate_command_line_remote_user(user)?;
+            tokens.user.clone_from(user);
+        }
+        for file in &mut config.identity_files {
+            expand_file(file, &tokens).context("Invalid value of IdentityFile")?;
+        }
+        for file in &mut config.certificate_files {
+            expand_file(file, &tokens).context("Invalid value of CertificateFile")?;
+        }
+        // `$NAME` is looked up when the agent is used.
+        if let Some(socket) = &mut config.forward_agent_socket_path
+            && (!socket.starts_with('$') || socket.starts_with("${"))
+        {
+            *socket =
+                expand_with_variables(socket, &tokens).context("Invalid value of ForwardAgent")?;
+        }
+        let expand = |value: &str| tokens.expand(value);
+        let forwards = config.local_forward.iter_mut();
+        for forward in forwards.chain(&mut config.remote_forward) {
+            *forward = expand_socket_paths(forward, expand)?;
+        }
+        for directive in &mut config.forwarding_directives {
+            *directive = directive.with_expanded_paths(expand)?;
+        }
+        config.tokens = Some(Arc::new(tokens));
+        Ok(())
+    }
+}
+
+/// The path was checked without the values of the tokens.
+fn expand_file(file: &mut PathBuf, tokens: &HostTokens) -> Result<()> {
+    let Some(path) = file.to_str().filter(|path| path.contains('%')) else {
+        return Ok(());
+    };
+    let expanded = tokens.expand(path)?;
+    let mut components = Path::new(&expanded).components();
+    if components.any(|component| component == Component::ParentDir) {
+        anyhow::bail!("The path '{}' contains '..'", escape_field(&expanded));
+    }
+    *file = expanded.into();
+    Ok(())
 }
 
 /// Call `evaluate` for each item, with several threads if `waits`, because the

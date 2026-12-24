@@ -758,31 +758,13 @@ impl SshConnectionConfigResolver {
             .clone_from(&self.cli_identity_files);
         let mut local_forwards = Vec::new();
         let mut remote_forwards = Vec::new();
-        if self.cli_forwarding_order.is_empty() {
-            local_forwards.extend(
-                self.cli_local_forwards
-                    .iter()
-                    .cloned()
-                    .map(ForwardingDirective::Local),
-            );
-            local_forwards.extend(
-                self.cli_dynamic_forwards
-                    .iter()
-                    .cloned()
-                    .map(ForwardingDirective::Dynamic),
-            );
-            remote_forwards.extend(
-                self.cli_remote_forwards
-                    .iter()
-                    .cloned()
-                    .map(ForwardingDirective::Remote),
-            );
-        } else {
-            for directive in &self.cli_forwarding_order {
-                match directive {
-                    ForwardingDirective::Remote(_) => remote_forwards.push(directive.clone()),
-                    _ => local_forwards.push(directive.clone()),
-                }
+        for directive in self.cli_forwardings() {
+            // `evaluate_hosts` has reported an error.
+            let directive =
+                expand_forwarding(&directive, host_config.as_ref()).unwrap_or(directive);
+            match directive {
+                ForwardingDirective::Remote(_) => remote_forwards.push(directive),
+                _ => local_forwards.push(directive),
             }
         }
         if let Some(config) = host_config.as_ref() {
@@ -940,6 +922,15 @@ impl SshConnectionConfigResolver {
         };
         let destinations = nodes.iter().map(HostToEvaluate::destination).collect();
         ssh_config.evaluate_hosts(destinations).await?;
+        let forwardings = self.cli_forwardings();
+        if !forwardings.is_empty() {
+            for node in nodes {
+                let config = ssh_config.find_node_config(node);
+                for directive in &forwardings {
+                    expand_forwarding(directive, Some(&config))?;
+                }
+            }
+        }
         // Most destinations share their jump hosts.
         let mut chains = HashSet::new();
         let mut jump_hosts = Vec::new();
@@ -953,6 +944,21 @@ impl SshConnectionConfigResolver {
             }
         }
         ssh_config.evaluate_hosts(jump_hosts).await
+    }
+
+    /// The forwardings of the command line, in its order if that is known.
+    fn cli_forwardings(&self) -> Vec<ForwardingDirective> {
+        if !self.cli_forwarding_order.is_empty() {
+            return self.cli_forwarding_order.clone();
+        }
+        let local = self.cli_local_forwards.iter().cloned();
+        let dynamic = self.cli_dynamic_forwards.iter().cloned();
+        let remote = self.cli_remote_forwards.iter().cloned();
+        local
+            .map(ForwardingDirective::Local)
+            .chain(dynamic.map(ForwardingDirective::Dynamic))
+            .chain(remote.map(ForwardingDirective::Remote))
+            .collect()
     }
 
     fn resolve_proxy_mode(
@@ -995,6 +1001,17 @@ fn names_environment_agent(identity_agent: &str) -> bool {
 
 /// The `ProxyCommand` of a host. An alias of the command line wins over the one
 /// in its settings.
+/// Replace the tokens in the socket paths of a forwarding of the command line.
+fn expand_forwarding(
+    directive: &ForwardingDirective,
+    config: Option<&SshHostConfig>,
+) -> anyhow::Result<ForwardingDirective> {
+    match config.and_then(|config| config.tokens.as_ref()) {
+        Some(tokens) => directive.with_expanded_paths(|value| tokens.expand(value)),
+        None => Ok(directive.clone()),
+    }
+}
+
 fn proxy_command_mode(
     hostname: &str,
     host_config: &SshHostConfig,

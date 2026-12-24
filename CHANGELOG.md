@@ -84,7 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For a jump host, `%j` and `%C` contain the name of the one before it. They were like those of a direct connection in `KnownHostsCommand` and `UserKnownHostsFile` (#402).
 - `UserKnownHostsFile`, `GlobalKnownHostsFile` and `RevokedHostKeys` can contain `%j`. A path with it was ignored, and with `RevokedHostKeys` every host was refused (#402).
 - `%n` and `%k` in `KnownHostsCommand` are the name that you gave, as in OpenSSH. They were the address from `HostName` (#402).
-- Programs that bssh starts, such as `Match exec` and `ProxyCommand`, no longer get the open files of the caller, except for standard input, output and error, and a process in the background does not keep them open. OpenSSH closes them, too. **With `-f` or `ControlPersist`, `-F <(command)` is now an error.** The process in the background got an empty configuration (#402).
+- Programs that bssh starts, such as `Match exec` and `ProxyCommand`, get only standard input, output and error of its open files, as with OpenSSH. **With `-f` or `ControlPersist`, `-F <(command)` is now an error**, because the process in the background cannot read the pipe again. Use a file there (#402).
+- `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, as in OpenSSH, with the values of each host. bssh used them as they were, so `IdentityFile ~/.ssh/%n` found no key, and `User %u` logged in as `%u`. **An unknown token in them is now an error** (#402).
+- `-G` works with a forwarding to an IPv6 address with a zone, such as `[fe80::1%eth0]:80` (#402).
 - A chain of jump hosts that is too long is always an error. The library used only the first ones (#402).
 - A configuration file of more than 16 MiB is an error (#402).
 - Host names and users with shell characters are refused in every mode, also from the configuration file, as in OpenSSH (#402).
