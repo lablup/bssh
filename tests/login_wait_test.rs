@@ -695,6 +695,73 @@ async fn a_chain_of_jump_hosts_is_connected_again_as_a_whole() {
     }
 }
 
+/// `-o` options for host keys mean the destination, but its files can still speak
+/// against the key of a jump host. Each jump host is checked on both connections,
+/// and what the first check told is not repeated.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_connection_checks_the_key_of_each_jump_host_again() {
+    let public = |key: &PrivateKey| key.public_key().to_openssh().unwrap();
+    let runs = [None, Some("outer"), Some("inner")].map(|refused| async move {
+        let work = Workspace::new();
+        work.write_key("id", &new_key());
+        let (target, revoked) = (new_key(), new_key());
+        let known = format!("bee {}\n", public(&target));
+        let given = work.write_private("given", &known);
+        // Written after the first connection has ended.
+        let changed = match refused {
+            Some("outer") => format!("{known}outer {}\n", public(&new_key())),
+            Some(_) => format!("{known}@revoked inner {}\n", public(&revoked)),
+            None => known,
+        };
+        let (outer, outer_log) = start_server(Mode::AcceptKey).await;
+        let (inner, inner_log) = start_server_with_key(Mode::AcceptKey, revoked, None).await;
+        let (port, log) = start_server_with_key(Mode::Code, target, None).await;
+        let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+        let key = "    IdentityFile ~/id\n    IdentitiesOnly yes";
+        let extra = format!(
+            "{ONLY_PASSWORD}\n    ProxyJump outer,inner\n    StrictHostKeyChecking yes\nHost outer\n    Port {outer}\n    HostKeyAlias outer\n{key}\nHost inner\n    Port {inner}\n    HostKeyAlias inner\n{key}"
+        );
+        let hosts = Hosts::with(work, door, log, &extra).await;
+        let ended = hosts.door.clone();
+        let has_changed = move || {
+            ended.closed() >= 1 && {
+                std::fs::write(&given, &changed).unwrap();
+                true
+            }
+        };
+        let mut command = hosts.work.program(env!("CARGO_BIN_EXE_bssh"));
+        command
+            .args(["-F", "ssh_config", "-o", "GlobalKnownHostsFile=given"])
+            .args(["-H", "a,b", "--stream", "--require-all-success", "true"]);
+        let replies = vec![
+            hosts.answer_first_when(has_changed, "123456\n"),
+            (PASSWORD, Reply::Type("fallback\n")),
+        ];
+        let (success, terminal) = hosts.work.run_command_on_tty(command, replies).await;
+
+        let is_accepted = refused.is_none();
+        assert_eq!(success, is_accepted, "{terminal}");
+        let connections = if is_accepted { 2 } else { 1 };
+        assert_eq!(hosts.door.connections(), connections, "{terminal}");
+        let asked = terminal.matches(PASSWORD).count();
+        assert_eq!(asked, usize::from(is_accepted), "{terminal}");
+        // The wait is not why a key is refused.
+        assert!(!terminal.contains(ADVICE), "{terminal}");
+        for (name, log, logins) in [
+            ("outer", outer_log, if refused == Some("outer") { 1 } else { 2 }),
+            ("inner", inner_log, connections),
+        ] {
+            assert_eq!(events(&log), ["key", "jump"].repeat(logins), "{terminal}");
+            let warning = format!("jump host '{name}' is accepted as new");
+            assert_eq!(terminal.matches(&warning).count(), 1, "{terminal}");
+            let refusal = format!("Jump host '{name}' is refused: ");
+            let refusals = usize::from(refused == Some(name));
+            assert_eq!(terminal.matches(&refusal).count(), refusals, "{terminal}");
+        }
+    });
+    futures::future::join_all(runs).await;
+}
+
 /// The jump host ends its connection, and with it the one inside. Both are made
 /// again.
 #[tokio::test(flavor = "multi_thread")]
