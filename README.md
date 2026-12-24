@@ -194,6 +194,30 @@ bssh -L 5432:postgres:5432 user@host "psql -h localhost"
 bssh -N -L 8080:internal:80 user@gateway
 ```
 
+### Connection Sharing (ControlMaster)
+
+```bash
+# Start a master in the background, use its connection, and end it
+bssh -M -S ~/.ssh/cm-%C -fN user@host
+bssh -S ~/.ssh/cm-%C user@host uptime
+bssh -S ~/.ssh/cm-%C -O exit user@host
+```
+
+As in OpenSSH, only the control path tells one master from another. With a path without tokens, a different host, `-l`, `-p` or `-J` still leads to the host and user of the running master, so use `%C` in the path.
+
+What options do when a master is already running:
+
+| Options | Effect |
+|---------|--------|
+| Command, `-s`, `-n`, `-t`, `-T`, `-f`, `RemoteCommand`, `SessionType`, `SendEnv`, `SetEnv` | As without a master |
+| `-A` | Forwards the agent of the master |
+| `-L`, `-R`, `-D` | Added to the master, until it ends or `-O cancel` removes them. If that fails, bssh prints a warning and makes its own connection. A master with `ControlMaster ask` asks first |
+| `-W` | Makes its own connection and never becomes a master |
+| `--sudo-password`, `--timeout` (other than 0), `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
+| `-N` | Makes its own connection and holds it. With `-f` or `ControlPersist`, it only adds the forwardings to the master and ends |
+| `--password` | Not used, with a warning, because the master is logged in |
+| Options for the connection and the login, such as `-i` and `-c`, and the command timeout in the configuration file | Not used |
+
 ### Jump Host Support (ProxyJump)
 ```bash
 # Connect through a single jump host (bastion)

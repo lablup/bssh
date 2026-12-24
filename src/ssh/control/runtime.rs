@@ -446,6 +446,7 @@ mod unix {
         let active = Arc::new(AtomicUsize::new(0));
         let active_sessions = Arc::new(StdMutex::new(BTreeMap::new()));
         let bootstrap_session = Arc::new(AtomicBool::new(allow_bootstrap_session));
+        let approved_forwards = ApprovedForwards::default();
         let handler_slots = Arc::new(Semaphore::new(MAX_CONTROL_CLIENTS));
         let mut handlers = JoinSet::new();
         let immediate = loop {
@@ -473,6 +474,7 @@ mod unix {
                     let handler_bootstrap_session = Arc::clone(&bootstrap_session);
                     let handler_permit_remote_open = permit_remote_open.clone();
                     let handler_permission = permission.clone();
+                    let handler_approved_forwards = Arc::clone(&approved_forwards);
                     handlers.spawn(async move {
                         let _handler_slot = handler_slot;
                         if let Err(error) = handle_control_connection(
@@ -481,6 +483,7 @@ mod unix {
                             handler_permission,
                             handler_bootstrap_session,
                             handler_permit_remote_open,
+                            handler_approved_forwards,
                             handler_signal,
                             handler_active,
                             handler_active_tx,
@@ -528,6 +531,7 @@ mod unix {
         permission: AttachPermission,
         bootstrap_session: Arc<AtomicBool>,
         permit_remote_open: Vec<String>,
+        approved_forwards: ApprovedForwards,
         signal: mpsc::Sender<MasterSignal>,
         active: Arc<AtomicUsize>,
         active_tx: watch::Sender<usize>,
@@ -559,21 +563,14 @@ mod unix {
             }
             ControlOperation::OpenSession(session) => {
                 let is_bootstrap = bootstrap_session.swap(false, Ordering::AcqRel);
-                if !is_bootstrap {
-                    let approved = match permission {
-                        AttachPermission::Granted => true,
-                        AttachPermission::Ask { host } => confirm_attach(host.as_deref()).await?,
-                        AttachPermission::Denied => false,
-                    };
-                    if !approved {
-                        return send_error(
-                            &mut stream,
-                            request.request_id,
-                            "permission_denied",
-                            "control master did not approve the shared session",
-                        )
-                        .await;
-                    }
+                if !is_bootstrap && !is_permitted(&permission, "Allow shared SSH session").await? {
+                    return send_error(
+                        &mut stream,
+                        request.request_id,
+                        "permission_denied",
+                        "control master did not approve the shared session",
+                    )
+                    .await;
                 }
                 handle_remote_session(
                     stream,
@@ -592,6 +589,20 @@ mod unix {
                 forwards,
                 address_family,
             } => {
+                if matches!(command, ControlCommand::Forward)
+                    && !may_forward(&permission, &approved_forwards, &forwards).await?
+                {
+                    return send_error(
+                        &mut stream,
+                        request.request_id,
+                        "permission_denied",
+                        "control master did not approve the forwardings",
+                    )
+                    .await;
+                }
+                if matches!(command, ControlCommand::Cancel) {
+                    lock_approved(&approved_forwards).retain(|known| !forwards.contains(known));
+                }
                 let plan = control_forwarding_plan(forwards, address_family, &permit_remote_open);
                 let result = match command {
                     ControlCommand::Check => {
@@ -669,13 +680,65 @@ mod unix {
             .map_err(anyhow::Error::from)
     }
 
-    /// Takes the same turn as the questions of a login.
-    async fn confirm_attach(host: Option<&str>) -> Result<bool> {
+    /// The forwardings that the user has allowed. Clients with forwardings in
+    /// ssh_config request the same ones for each session.
+    type ApprovedForwards = Arc<StdMutex<Vec<ForwardingDirective>>>;
+
+    fn lock_approved(
+        approved: &ApprovedForwards,
+    ) -> std::sync::MutexGuard<'_, Vec<ForwardingDirective>> {
+        approved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn may_forward(
+        permission: &AttachPermission,
+        approved: &ApprovedForwards,
+        requested: &[ForwardingDirective],
+    ) -> Result<bool> {
+        if matches!(permission, AttachPermission::Granted) {
+            return Ok(true);
+        }
+        let new = {
+            let approved = lock_approved(approved);
+            let is_new = |forward: &&ForwardingDirective| !approved.contains(forward);
+            requested.iter().filter(is_new).cloned().collect::<Vec<_>>()
+        };
+        if new.is_empty() {
+            return Ok(true);
+        }
+        let names = new.iter().map(describe_forward).collect::<Vec<_>>();
+        let question = format!("Open {} on the shared SSH connection", names.join(", "));
+        let is_permitted = is_permitted(permission, &question).await?;
+        if is_permitted {
+            lock_approved(approved).extend(new);
+        }
+        Ok(is_permitted)
+    }
+
+    fn describe_forward(forward: &ForwardingDirective) -> String {
+        let (option, value) = match forward {
+            ForwardingDirective::Local(value) => ("-L", value),
+            ForwardingDirective::Remote(value) => ("-R", value),
+            ForwardingDirective::Dynamic(value) => ("-D", value),
+        };
+        format!("{option} {}", escape_field(value))
+    }
+
+    /// Asks `question` if the user wants to be asked. Takes the same turn as the
+    /// questions of a login.
+    async fn is_permitted(permission: &AttachPermission, question: &str) -> Result<bool> {
+        let host = match permission {
+            AttachPermission::Granted => return Ok(true),
+            AttachPermission::Denied => return Ok(false),
+            AttachPermission::Ask { host } => host.as_deref(),
+        };
         let turn = lock_auth_prompt().await;
         // A dialog shows nothing else that tells one master from another.
         let question = match host {
-            Some(host) => format!("Allow shared SSH session to {}?", escape_field(host)),
-            None => "Allow shared SSH session?".to_string(),
+            Some(host) => format!("{question} to {}?", escape_field(host)),
+            None => format!("{question}?"),
         };
         confirm(turn, question, CONTROL_CONFIRM_TIMEOUT)
             .await

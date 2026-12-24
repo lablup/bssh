@@ -118,6 +118,41 @@ struct ResolvedControlInvocation {
     address_family: AddressFamily,
     jump_spec: Option<String>,
     quiet_notifications: bool,
+    /// The option that takes effect only on a connection of its own, if any.
+    own_connection_for: Option<&'static str>,
+}
+
+/// What came of looking for a running control master.
+enum ExistingMaster {
+    /// It did everything, and this is the exit code.
+    Finished(i32),
+    /// None answers at the control path.
+    Missing,
+    /// There is one, but this run has to connect for itself.
+    Unsuitable,
+}
+
+/// Which option rules out the shared connection of a control master, because
+/// the control protocol has no counterpart for it.
+///
+/// The last three do nothing without a command, also on a connection of their
+/// own.
+fn option_that_needs_own_connection(cli: &Cli, request: &SessionRequest) -> Option<&'static str> {
+    if cli.stdio_forward.is_some() {
+        return Some("-W");
+    }
+    if matches!(request, SessionRequest::Shell | SessionRequest::None) {
+        return None;
+    }
+    if cli.sudo_password {
+        Some("--sudo-password")
+    } else if cli.timeout.is_some_and(|seconds| seconds > 0) {
+        Some("--timeout")
+    } else if cli.output_dir.is_some() {
+        Some("--output-dir")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +297,7 @@ fn resolve_control_invocation(
         .request_pty
         .then(|| std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string()));
     let session_request = SessionOpenRequest::new(remote_policy, terminal)?;
+    let own_connection_for = option_that_needs_own_connection(cli, &session_policy.request);
     Ok(Some(ResolvedControlInvocation {
         policy,
         path,
@@ -280,6 +316,7 @@ fn resolve_control_invocation(
                 .log_level
                 .as_deref()
                 .is_some_and(|level| level.eq_ignore_ascii_case("quiet")),
+        own_connection_for,
     }))
 }
 
@@ -287,7 +324,7 @@ async fn try_existing_control_master(
     cli: &Cli,
     control: &ResolvedControlInvocation,
     background_worker: Option<&BackgroundWorker>,
-) -> Result<Option<i32>> {
+) -> Result<ExistingMaster> {
     let control_command = cli
         .control_command
         .as_deref()
@@ -323,10 +360,19 @@ async fn try_existing_control_master(
             }
             response => anyhow::bail!("unexpected control command response: {response:?}"),
         }
-        return Ok(Some(EXIT_SUCCESS));
+        return Ok(ExistingMaster::Finished(EXIT_SUCCESS));
+    }
+    if proxy_session && let Some(option) = control.own_connection_for {
+        anyhow::bail!("{option} cannot be used with -O proxy");
+    }
+    if control.own_connection_for.is_some() {
+        return Ok(ExistingMaster::Unsuitable);
     }
     if !proxy_session && !control.policy.master.tries_existing() {
-        return Ok(None);
+        return Ok(ExistingMaster::Missing);
+    }
+    if let Some(outcome) = prepare_existing_master(cli, control, proxy_session).await? {
+        return Ok(outcome);
     }
     if control.fork_after_authentication {
         let Some(attached) = prepare_attached_session(
@@ -336,7 +382,7 @@ async fn try_existing_control_master(
         )
         .await?
         else {
-            return Ok(None);
+            return Ok(ExistingMaster::Missing);
         };
         let kept = KeptOutput::for_fork(&control.session_policy, cli.verbose > 0);
         background_worker
@@ -345,7 +391,7 @@ async fn try_existing_control_master(
             .await?;
         let status = attached.finish().await;
         kept.end_of_command()?;
-        return status.map(|status| Some(i32::try_from(status).unwrap_or(255)));
+        return status.map(|status| ExistingMaster::Finished(i32::try_from(status).unwrap_or(255)));
     }
     match attach_session(
         &control.path,
@@ -358,9 +404,62 @@ async fn try_existing_control_master(
             "-O proxy requires a running control master at '{}'",
             control.path.display()
         ),
-        AttachOutcome::NoMaster => Ok(None),
-        AttachOutcome::ExitStatus(status) => Ok(Some(i32::try_from(status).unwrap_or(255))),
+        AttachOutcome::NoMaster => Ok(ExistingMaster::Missing),
+        AttachOutcome::ExitStatus(status) => Ok(ExistingMaster::Finished(
+            i32::try_from(status).unwrap_or(255),
+        )),
     }
+}
+
+/// Do what has to happen before a session starts on a running master.
+///
+/// Returns `None` if the session can start there, or if nothing had to be done.
+async fn prepare_existing_master(
+    cli: &Cli,
+    control: &ResolvedControlInvocation,
+    proxy_session: bool,
+) -> Result<Option<ExistingMaster>> {
+    let no_session = matches!(control.session_policy.request, SessionRequest::None);
+    anyhow::ensure!(
+        !(proxy_session && no_session),
+        "-N cannot be used with -O proxy"
+    );
+    // With -f or ControlPersist, -N ends in the background, where the master
+    // already is. Otherwise it holds the connection until it is interrupted.
+    let holds_connection =
+        no_session && !control.fork_after_authentication && !control.policy.persist.is_enabled();
+    let forwards = &control.forwarding_directives;
+    if !holds_connection && forwards.is_empty() && !cli.password {
+        return Ok(None);
+    }
+
+    let ask = |command, forwards| {
+        send_control_command(&control.path, command, forwards, control.address_family)
+    };
+    if let Err(error) = ask(ControlCommand::Check, Vec::new()).await {
+        tracing::debug!("No control master to prepare: {error:#}");
+        // Without a session, a master that appears now would be missed.
+        return Ok((!proxy_session).then_some(ExistingMaster::Missing));
+    }
+    if holds_connection {
+        return Ok(Some(ExistingMaster::Unsuitable));
+    }
+    if !forwards.is_empty()
+        && let Err(error) = ask(ControlCommand::Forward, forwards.clone()).await
+    {
+        let error = error.context("The control master did not set up the forwardings");
+        if proxy_session {
+            return Err(error);
+        }
+        eprintln!("Warning: {error:#}; using a connection of its own");
+        return Ok(Some(ExistingMaster::Unsuitable));
+    }
+    if cli.password && !control.quiet_notifications {
+        eprintln!(
+            "Warning: --password is not used, because the connection of the control master is already logged in"
+        );
+    }
+    Ok(None)
 }
 
 async fn execute_initial_control_session(
@@ -556,6 +655,20 @@ async fn handle_direct_single_session(
     ssh_password: Option<Arc<Password>>,
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<i32> {
+    if !matches!(resolved_session.policy.request, SessionRequest::None) {
+        anyhow::ensure!(
+            !cli.sudo_password,
+            "--sudo-password cannot be used with -f, which leaves nothing in the foreground to answer sudo"
+        );
+        for (option, given) in [
+            ("--timeout", cli.timeout.is_some_and(|seconds| seconds > 0)),
+            ("--output-dir", cli.output_dir.is_some()),
+        ] {
+            if given {
+                eprintln!("Warning: {option} has no effect with -f and will be ignored");
+            }
+        }
+    }
     let node = ctx
         .nodes
         .first()
@@ -760,7 +873,9 @@ pub fn requires_background_supervision(cli: &Cli, ctx: &AppContext) -> Result<bo
         return Ok(false);
     }
     let command = cli.get_command();
-    if let Some(control) = resolve_control_invocation(cli, ctx, &command)? {
+    if let Some(control) = resolve_control_invocation(cli, ctx, &command)?
+        && control.own_connection_for.is_none()
+    {
         return Ok(control.fork_after_authentication
             || (control.policy.master.creates_master() && control.policy.persist.is_enabled()));
     }
@@ -810,12 +925,25 @@ pub async fn dispatch_command_with_background(
     // A passenger must attach before any key selection, password prompt, or
     // network authentication. This is the invariant that guarantees repeated
     // invocations reuse the master's one authenticated transport.
-    let control = resolve_control_invocation(cli, ctx, &command)?;
-    if let Some(control) = control.as_ref()
-        && let Some(exit_code) =
-            try_existing_control_master(cli, control, background_worker).await?
-    {
-        return Ok(exit_code);
+    let mut control = resolve_control_invocation(cli, ctx, &command)?;
+    if let Some(resolved) = control.as_ref() {
+        match try_existing_control_master(cli, resolved, background_worker).await? {
+            ExistingMaster::Finished(exit_code) => return Ok(exit_code),
+            ExistingMaster::Missing => {}
+            ExistingMaster::Unsuitable => {
+                // `auto` leaves becoming a master to the next run.
+                let master = resolved.policy.master;
+                if let Some(option) = resolved.own_connection_for
+                    && master.creates_master()
+                    && !master.tries_existing()
+                {
+                    eprintln!(
+                        "Warning: ControlMaster has no effect with {option}, and the connection is not shared"
+                    );
+                }
+                control = None;
+            }
+        }
     }
     let direct_session = if cli.is_ssh_mode()
         && cli.stdio_forward.is_none()

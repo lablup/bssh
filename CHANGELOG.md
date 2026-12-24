@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `-W` makes its own connection when a control master exists, and does not become a master with `ControlMaster auto`. It used to open an ordinary session.
+- `-L`, `-R` and `-D` also take effect when a control master exists: they are added to it, as in OpenSSH. If the master cannot add them, bssh prints a warning and makes its own connection. They used to be ignored.
+- Commands with `--sudo-password`, `--timeout` or `--output-dir` make their own connection when a control master exists, and do not become a master. These options used to be ignored. With `-O proxy`, they are an error.
+- `-N` holds a connection of its own when a control master exists, instead of ending at once. With `-f` or `ControlPersist`, it still ends at once, after it has added its forwardings to the master.
+- `--password` gives a warning when a control master makes it unnecessary.
+- `--sudo-password` with `-f` is an error, and `--timeout` and `--output-dir` with `-f` give a warning. They had no effect.
+- A master with `ControlMaster ask` or `autoask` asks before it adds a forwarding, as OpenSSH does.
 - Security: when a server presents another host key in a later key exchange of the same connection, bssh checks it like the key of a new connection, as OpenSSH does: known_hosts, `KnownHostsCommand`, `RevokedHostKeys`, SSHFP, certificate authorities and `StrictHostKeyChecking`, and for a jump host also the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. A refused key ends the connection. It used to be accepted without a check. An unchanged key is not looked up again (#336, #400).
 - Security: a client can no longer start a new key exchange with bssh-server before it has logged in (#400).
 - Connections to bssh-server from addresses that are not allowed or are banned are closed before the key exchange and authentication. A ban also applies to further attempts on open connections. IPv4 rules also match IPv4 clients of an IPv6 listener, and `whitelist_ips` accepts networks such as `10.0.0.0/8` (#400).

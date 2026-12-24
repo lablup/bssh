@@ -74,6 +74,66 @@ Use the specified connection-multiplexing control socket path. Equivalent to
 the
 .I ControlPath
 SSH configuration directive.
+.IP
+If a control master already runs at this path, the session uses its connection. As in OpenSSH, only the path tells one master from another. With a path without tokens, a different host,
+.BR \-l ,
+.B \-p
+or
+.B \-J
+still leads to the host and user of the running master. Use
+.B %C
+in the path to get one master for each destination.
+.IP
+A session on a master keeps its command, subsystem,
+.BR \-n ,
+.BR \-t ,
+.BR \-T ,
+.B SendEnv
+and
+.BR SetEnv .
+.B \-A
+forwards the agent of the master. Options for the connection and the login, such as
+.B \-i
+or
+.BR \-c ,
+do not apply, because the connection exists already, and
+.B \-\-password
+gives a warning. The command timeout in the configuration file does not apply either. In addition:
+.RS
+.IP \[bu] 2
+.BR \-L ,
+.B \-R
+and
+.B \-D
+are added to the master and stay until it ends or
+.B \-O cancel
+removes them. If the master cannot add one, bssh prints a warning and makes its own connection.
+.IP \[bu] 2
+.B \-W
+always makes its own connection and never becomes a master.
+.IP \[bu] 2
+Commands with
+.BR \-\-sudo\-password ,
+.B \-\-timeout
+(other than 0) or
+.B \-\-output\-dir
+make their own connection and do not become a master. With
+.BR "\-O proxy" ,
+these options are an error.
+.IP \[bu] 2
+.B \-N
+makes its own connection and holds it until it is interrupted. With
+.B \-f
+or
+.BR ControlPersist ,
+it only adds the forwardings to the master and ends.
+.IP \[bu] 2
+A master with
+.B ControlMaster ask
+or
+.B autoask
+also asks before it adds a forwarding that it has not allowed yet.
+.RE
 
 .TP
 .BR \-k
@@ -428,6 +488,9 @@ Detect sudo password prompts in command output
 .IP \[bu] 2
 Automatically inject the password when prompted
 .RE
+.IP
+It cannot be used for a command in the background
+.RB ( \-f ).
 .IP
 Alternatively, set the
 .B BSSH_SUDO_PASSWORD
