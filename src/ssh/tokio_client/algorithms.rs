@@ -309,7 +309,7 @@ pub(crate) fn resolve_kex(values: &[String]) -> Result<Vec<kex::Name>, String> {
     let supported = kex::ALL_KEX_ALGORITHMS
         .iter()
         .map(|value| **value)
-        // Without a key exchange, the server is not authenticated.
+        // Refused, as in OpenSSH.
         .filter(|value| *value != kex::NONE)
         .collect::<Vec<_>>();
     let mut resolved = resolve_policy(KEX, values, &defaults, &supported, AsRef::as_ref)?;
