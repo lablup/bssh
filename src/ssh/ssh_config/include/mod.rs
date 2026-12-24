@@ -20,7 +20,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::diagnostic::{escape_field, escape_path};
+use super::diagnostic::{escape_error, escape_field, escape_path};
 use super::value::{split_keyword, tokenize};
 
 mod resolver;
@@ -199,6 +199,7 @@ pub(crate) async fn resolve_includes_for_host_at_pass(
         None,
     )
     .await
+    .map_err(escape_error)
 }
 
 #[derive(Debug)]

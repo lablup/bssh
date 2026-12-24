@@ -794,3 +794,40 @@ fn connect_timeout_is_runtime_supported_in_dump() {
         assert!(stdout.contains(expected), "{host}: {stdout}");
     }
 }
+
+/// An error prints parts of the line, which must not control the terminal.
+#[test]
+fn errors_escape_the_control_characters_of_a_line() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    let included = directory.path().join("included");
+    for line in [
+        "Bad\u{1b}[31mKeyword yes",
+        "Port \u{1b}[31m22",
+        "StrictHostKeyChecking \u{1b}[31myes",
+        "LocalForward \u{1b}[31m",
+        "Match \u{1b}[31mall",
+        "Host \"\u{1b}[31m",
+        "Include \"\u{1b}[31m",
+        "Include ${\u{1b}[31m}",
+    ] {
+        for (main, rest) in [
+            (line.to_string(), ""),
+            (format!("Include {}", path(&included)), line),
+        ] {
+            fs::write(&config, main).unwrap();
+            fs::write(&included, rest).unwrap();
+            for arguments in [
+                &["-GF", path(&config), "host"][..],
+                &["-F", path(&config), "-H", "127.0.0.1:1", "true"],
+            ] {
+                let output = run(arguments);
+                assert!(!output.status.success(), "{line:?}");
+                let errors = String::from_utf8_lossy(&output.stderr);
+                let is_control = |character: char| character.is_control() && character != '\n';
+                assert!(!errors.contains(is_control), "{line:?}: {errors:?}");
+                assert!(!output.stdout.contains(&0x1b), "{line:?}");
+            }
+        }
+    }
+}

@@ -262,16 +262,19 @@ fn config_diagnostics_escape_control_characters_in_paths_and_keywords() {
 
     let diagnostics = fs::read_to_string(log).expect("diagnostic log should exist");
     let escaped_path = config.to_string_lossy().replace('\n', "\\n");
-    let expected =
-        format!("Unknown SSH config option 'bad\\u{{1b}}[31mkeyword' at {escaped_path}:2");
-    assert_eq!(
-        diagnostics
-            .lines()
-            .filter(|line| line.starts_with("Unknown SSH config option"))
-            .collect::<Vec<_>>(),
-        [expected],
-        "untrusted diagnostic fields must remain on one escaped line: {diagnostics:?}"
-    );
+    for expected in [
+        format!("Failed to load SSH config from \"{escaped_path}\""),
+        "Invalid keyword 'bad\\u{1b}[31mkeyword' at line 2".to_string(),
+    ] {
+        assert_eq!(
+            diagnostics
+                .lines()
+                .filter(|line| line.ends_with(&expected))
+                .count(),
+            1,
+            "untrusted diagnostic fields must remain on one escaped line: {diagnostics:?}"
+        );
+    }
     assert!(!diagnostics.contains('\u{1b}'));
     assert!(
         !diagnostics
