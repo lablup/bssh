@@ -20,11 +20,13 @@ use std::io::Read as _;
 use std::net::TcpStream;
 use std::os::unix::ffi::OsStrExt as _;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bssh::server::{BsshServer, ServerConfig};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use russh::{ChannelMsg, client};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
@@ -32,7 +34,7 @@ use serde_json::{Value, json};
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Files, LIMIT, Running, Server, USER, has_openssh, run};
+use bssh_server::{AnyKey, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
 
 /// The process whose ID a script wrote to a file.
 fn pid(files: &Files, name: &str) -> Pid {
@@ -571,6 +573,41 @@ fn a_variable_that_is_not_text_ends_the_start() {
             assert!(errors.contains(name), "{name}: {errors}");
         }
     }
+}
+
+/// Some write the highest number for a time without an end.
+#[tokio::test]
+async fn times_have_no_highest_value() {
+    let server = Server::start(json!({
+        "server": { "timeout": u64::MAX, "keepalive_interval": u64::MAX },
+        "shell": { "command_timeout": u64::MAX },
+        "security": {
+            "idle_timeout": u64::MAX,
+            "session_timeout": u64::MAX,
+            "auth_window": u64::MAX,
+            "ban_time": u64::MAX,
+            "max_auth_attempts": 1,
+        },
+    }));
+    let client = connect(&server, USER).await;
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel.exec(true, "echo in").await.unwrap();
+    let mut output = Vec::new();
+    while let Some(message) = channel.wait().await {
+        if let ChannelMsg::Data { data } = message {
+            output.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(output, b"in\n", "{}", server.log());
+
+    let config = Arc::new(client::Config::default());
+    let mut guess = client::connect(Arc::clone(&config), server.address, AnyKey)
+        .await
+        .unwrap();
+    let login = guess.authenticate_password(USER, "wrong").await;
+    assert!(!login.is_ok_and(|login| login.success()));
+    let connection = client::connect(config, server.address, AnyKey).await;
+    assert!(connection.is_err(), "no ban: {}", server.log());
 }
 
 /// OpenSSH does not even use such a host key.

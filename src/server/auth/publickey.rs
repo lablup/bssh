@@ -746,7 +746,9 @@ mod tests {
     async fn only_a_regular_file_of_a_usual_size_has_keys() {
         use nix::sys::stat::Mode;
 
+        let private = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
         let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), private(0o700)).unwrap();
         let path = directory.path().join("authorized_keys");
         let pattern = path.display().to_string();
         let verifier = PublicKeyVerifier::new(PublicKeyAuthConfig::with_pattern(pattern));
@@ -765,8 +767,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         let file = std::fs::File::create(&path).unwrap();
-        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
+        file.set_permissions(private(0o600)).unwrap();
         assert!(
             verifier
                 .load_authorized_keys("user")
