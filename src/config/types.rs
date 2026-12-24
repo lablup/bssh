@@ -14,20 +14,39 @@
 
 //! Configuration type definitions.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Main configuration structure.
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub defaults: Defaults,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub clusters: HashMap<String, Cluster>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub interactive: InteractiveConfig,
+
+    /// The file this was loaded from, for messages.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
+
+    /// A `./config.yaml` that was left out, for messages.
+    #[serde(skip)]
+    pub skipped: Option<SkippedFile>,
+}
+
+/// A configuration file that is not used, because somebody other than the user
+/// and root may have made or changed it.
+#[derive(Debug, Clone)]
+pub struct SkippedFile {
+    /// Why, as in "it belongs to ...".
+    pub reason: String,
+    /// The names of its clusters, if it can be parsed.
+    pub clusters: Option<Vec<String>>,
 }
 
 /// Jump host configuration format.
@@ -119,10 +138,10 @@ pub struct InteractiveConfig {
     #[serde(default)]
     pub history_file: Option<String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub colors: HashMap<String, String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub keybindings: KeyBindings,
 
     #[serde(default)]
@@ -239,15 +258,14 @@ pub enum NodeConfig {
     },
 }
 
-/// Structure for updating interactive configuration preferences.
-#[derive(Debug, Default)]
-pub struct InteractiveConfigUpdate {
-    pub default_mode: Option<InteractiveMode>,
-    pub prompt_format: Option<String>,
-    pub history_file: Option<String>,
-    pub work_dir: Option<String>,
-    pub show_timestamps: Option<bool>,
-    pub colors: Option<HashMap<String, String>>,
+/// Read a section without a value, which is left when all of its settings are
+/// commented out, like a missing one.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 // Default value functions for serde

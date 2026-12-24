@@ -14,35 +14,69 @@
 
 //! Configuration loading and priority management.
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use std::env;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
-use super::types::{Cluster, ClusterDefaults, Config, NodeConfig};
+use super::file::ConfigFile;
+use super::keys::Structure;
+use super::types::{Cluster, ClusterDefaults, Config, NodeConfig, SkippedFile};
 use super::utils::{expand_tilde, get_current_username};
+use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path};
+
+/// The file that is searched first. Other programs use this name, too.
+pub(super) const CURRENT_DIRECTORY_FILE: &str = "./config.yaml";
+
+/// What a run without a cluster takes from the configuration.
+const SETTINGS_WITHOUT_CLUSTER: &str = "jump_host, ssh_key, timeout, parallel, \
+    server_alive_interval and server_alive_count_max of 'defaults' and all of 'interactive'";
+
+/// Why no configuration could be loaded.
+enum LoadError {
+    /// The file in the current directory, which may not be meant for bssh.
+    InCurrentDirectory(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+/// What the current directory has for bssh.
+enum InCurrentDirectory {
+    Config(Box<Config>),
+    /// A file that others may have made or changed.
+    Skipped(SkippedFile),
+    Nothing,
+}
 
 impl Config {
-    /// Load configuration from a file.
+    /// Load configuration from a file, which has to exist.
     pub async fn load(path: &Path) -> Result<Self> {
-        // Expand tilde in path
-        let expanded_path = expand_tilde(path);
-
-        if !expanded_path.exists() {
-            tracing::debug!(
-                "Config file not found at {:?}, using defaults",
-                expanded_path
-            );
-            return Ok(Self::default());
-        }
-
-        let content = fs::read_to_string(&expanded_path)
+        let path = expand_tilde(path);
+        let text = ConfigFile::read(&path, true)
             .await
-            .with_context(|| format!("Failed to read configuration file at {}. Please check file permissions and ensure the file is accessible.", expanded_path.display()))?;
+            .ok_or_else(|| anyhow!("Configuration file not found: {}", escape_path(&path)))?
+            .text?;
+        Self::parse(&path, &text, Structure::parse(&text).ok())
+    }
 
-        let config: Config =
-            serde_saphyr::from_str(&content).with_context(|| format!("Failed to parse YAML configuration file at {}. Please check the YAML syntax is valid.\nCommon issues:\n  - Incorrect indentation (use spaces, not tabs)\n  - Missing colons after keys\n  - Unquoted special characters", expanded_path.display()))?;
+    /// Parse the `text` of the file `path`, and warn about its unknown keys.
+    fn parse(path: &Path, text: &str, structure: Option<Structure>) -> Result<Self> {
+        // The line with the mistake is not shown, because a warning has one line.
+        let mut config: Self = serde_saphyr::from_str(text).map_err(|error| {
+            let reason = error.render_with_options(serde_saphyr::render_options! {
+                formatter: &serde_saphyr::UserMessageFormatter,
+                snippets: serde_saphyr::SnippetMode::Off,
+            });
+            escape_error(anyhow!(
+                "Failed to parse configuration file {}: {reason}",
+                path.display()
+            ))
+        })?;
+        config.path = Some(path.to_path_buf());
 
+        if let Some(unknown) = structure.and_then(|keys| keys.describe_unknown_keys()) {
+            crate::warningln!("Unknown keys in {}: {unknown}", escape_path(path));
+        }
         Ok(config)
     }
 
@@ -91,145 +125,150 @@ impl Config {
         })
     }
 
-    /// Load configuration with priority order:
-    /// 1. Explicit --config path (if exists and different from default)
-    /// 2. Backend.AI environment variables
-    /// 3. Current directory config.yaml
-    /// 4. XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml or ~/.config/bssh/config.yaml)
-    /// 5. Default path (~/.config/bssh/config.yaml)
-    pub async fn load_with_priority(cli_config_path: &Path) -> Result<Self> {
-        let default_config_path = PathBuf::from("~/.config/bssh/config.yaml");
-        let expanded_cli_path = expand_tilde(cli_config_path);
-        let expanded_default_path = expand_tilde(&default_config_path);
+    /// Load the configuration.
+    ///
+    /// With `explicit`, the path of `--config`, only this file is used.
+    /// Otherwise the first of these that exists:
+    /// 1. Backend.AI environment variables
+    /// 2. `./config.yaml`, unless it belongs to another program, or somebody other
+    ///    than the user and root may have made or changed it
+    /// 3. `$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if
+    ///    the variable is not set
+    ///
+    /// Without any of them the configuration is empty. A file that cannot be read
+    /// or parsed is an error, and no later one is used instead.
+    pub async fn load_with_priority(explicit: Option<&Path>) -> Result<Self> {
+        Self::load_first(explicit)
+            .await
+            .map_err(|error| match error {
+                LoadError::InCurrentDirectory(error) => error.context(format!(
+                    "Cannot use {CURRENT_DIRECTORY_FILE}, which was found in the current \
+                     directory. Use --config to select another file."
+                )),
+                LoadError::Other(error) => error,
+            })
+    }
 
-        // Check if user explicitly specified a config file (different from default)
-        let is_custom_config = expanded_cli_path != expanded_default_path;
+    /// Like [`Self::load_with_priority`], for a run that names its hosts and takes
+    /// only general settings from the configuration.
+    ///
+    /// `./config.yaml` may belong to another program, so it does not stop such a
+    /// run. If it cannot be read or parsed, a warning says so, and the
+    /// configuration is empty.
+    pub async fn load_for_named_hosts(explicit: Option<&Path>) -> Result<Self> {
+        match Self::load_first(explicit).await {
+            Ok(config) => Ok(config),
+            Err(LoadError::InCurrentDirectory(error)) => {
+                let reason = format!("{error:#}").replace('\n', " ");
+                crate::warningln!(
+                    "Ignoring {CURRENT_DIRECTORY_FILE} in the current directory: {reason}. This \
+                     run uses no configuration file, so {SETTINGS_WITHOUT_CLUSTER} are not used. \
+                     Use --config to select a file."
+                );
+                Ok(Self::default())
+            }
+            Err(LoadError::Other(error)) => Err(error),
+        }
+    }
 
-        if is_custom_config && expanded_cli_path.exists() {
-            // User explicitly specified a config file and it exists - use it with highest priority
-            tracing::debug!(
-                "Using explicitly specified config file: {:?}",
-                expanded_cli_path
-            );
-            return Self::load(&expanded_cli_path).await;
-        } else if is_custom_config {
-            // Custom config specified but doesn't exist - log and continue
-            tracing::debug!(
-                "Custom config file not found, continuing with other sources: {:?}",
-                expanded_cli_path
-            );
+    async fn load_first(explicit: Option<&Path>) -> Result<Self, LoadError> {
+        if let Some(path) = explicit {
+            tracing::debug!("Using the configuration file of --config: {path:?}");
+            return Self::load(path).await.map_err(LoadError::Other);
         }
 
-        // Check for Backend.AI environment first
-        if let Some(backendai_cluster) = Self::from_backendai_env() {
+        if let Some(cluster) = Self::from_backendai_env() {
             tracing::debug!("Using Backend.AI cluster configuration from environment");
             let mut config = Self::default();
-            config
-                .clusters
-                .insert("bai_auto".to_string(), backendai_cluster);
+            config.clusters.insert("bai_auto".to_string(), cluster);
             return Ok(config);
         }
 
-        // Load configuration from standard locations
-        Self::load_from_standard_locations().await.or_else(|_| {
-            tracing::debug!("No config file found, using default empty configuration");
-            Ok(Self::default())
-        })
-    }
-
-    /// Load configuration from standard locations (helper method).
-    async fn load_from_standard_locations() -> Result<Self> {
-        // Try current directory config.yaml
-        let current_dir_config = PathBuf::from("config.yaml");
-        if current_dir_config.exists() {
-            tracing::debug!("Found config.yaml in current directory");
-            if let Ok(config) = Self::load(&current_dir_config).await {
-                return Ok(config);
-            }
-        }
-
-        // Try XDG config directory
-        if let Ok(xdg_config_home) = env::var("XDG_CONFIG_HOME") {
-            // Use XDG_CONFIG_HOME if set
-            let xdg_config = PathBuf::from(xdg_config_home)
-                .join("bssh")
-                .join("config.yaml");
-            tracing::debug!("Checking XDG_CONFIG_HOME path: {:?}", xdg_config);
-            if xdg_config.exists() {
-                tracing::debug!("Found config at XDG_CONFIG_HOME: {:?}", xdg_config);
-                if let Ok(config) = Self::load(&xdg_config).await {
-                    return Ok(config);
-                }
-            }
-        } else {
-            // Fallback to ~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set
-            if let Ok(home) = env::var("HOME") {
-                let xdg_config = PathBuf::from(home)
-                    .join(".config")
-                    .join("bssh")
-                    .join("config.yaml");
-                tracing::debug!("Checking ~/.config/bssh path: {:?}", xdg_config);
-                if xdg_config.exists() {
-                    tracing::debug!("Found config at ~/.config/bssh: {:?}", xdg_config);
-                    if let Ok(config) = Self::load(&xdg_config).await {
-                        return Ok(config);
-                    }
-                }
-            }
-        }
-
-        // No config file found
-        anyhow::bail!("No configuration file found")
-    }
-
-    /// Save the configuration to a file.
-    pub async fn save(&self, path: &Path) -> Result<()> {
-        let expanded_path = expand_tilde(path);
-
-        // Ensure parent directory exists
-        if let Some(parent) = expanded_path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("Failed to create directory {parent:?}"))?;
-        }
-
-        let yaml =
-            serde_saphyr::to_string(self).context("Failed to serialize configuration to YAML")?;
-
-        fs::write(&expanded_path, yaml)
+        let skipped = match Self::load_from_current_directory()
             .await
-            .with_context(|| format!("Failed to write configuration to {expanded_path:?}"))?;
-
-        Ok(())
+            .map_err(LoadError::InCurrentDirectory)?
+        {
+            InCurrentDirectory::Config(config) => return Ok(*config),
+            InCurrentDirectory::Skipped(file) => Some(file),
+            InCurrentDirectory::Nothing => None,
+        };
+        let config = Self::load_from_user_directory().await;
+        config
+            .map(|config| Self { skipped, ..config })
+            .map_err(LoadError::Other)
     }
 
-    /// Get the path to the configuration file (for saving).
-    pub(crate) fn get_config_path(&self) -> Result<PathBuf> {
-        // Priority order for determining config file path:
-        // 1. Current directory config.yaml (if it exists)
-        // 2. XDG config directory
-        // 3. Default ~/.bssh/config.yaml
-
-        let current_dir_config = PathBuf::from("config.yaml");
-        if current_dir_config.exists() {
-            return Ok(current_dir_config);
+    /// Load the file in the directory of the user, or return an empty
+    /// configuration if there is none.
+    async fn load_from_user_directory() -> Result<Self> {
+        let Some(path) = user_config_path() else {
+            return Ok(Self::default());
+        };
+        let Some(file) = ConfigFile::read(&path, true).await else {
+            tracing::debug!("No config file found, using default empty configuration");
+            return Ok(Self::default());
+        };
+        let text = file.text?;
+        tracing::debug!("Using configuration file {path:?}");
+        if let Some(reason) = file.doubt {
+            crate::warningln!(
+                "Other users may be able to change {}: {reason}. bssh uses it anyway.",
+                escape_path(&path)
+            );
         }
-
-        // Try XDG config directory
-        if let Ok(xdg_config_home) = env::var("XDG_CONFIG_HOME") {
-            let xdg_config = PathBuf::from(xdg_config_home)
-                .join("bssh")
-                .join("config.yaml");
-            return Ok(xdg_config);
-        } else if let Some(config_dir) = dirs::config_dir() {
-            let xdg_config = config_dir.join("bssh").join("config.yaml");
-            return Ok(xdg_config);
-        }
-
-        // Default to ~/.bssh/config.yaml
-        let home = env::var("HOME")
-            .or_else(|_| env::var("USERPROFILE"))
-            .context("Unable to determine home directory")?;
-        Ok(PathBuf::from(home).join(".bssh").join("config.yaml"))
+        Self::parse(&path, &text, Structure::parse(&text).ok())
     }
+
+    /// Load `./config.yaml` if it exists, is one of bssh, and belongs to the user
+    /// or root. Nobody named this file, so bssh does not use those of others.
+    async fn load_from_current_directory() -> Result<InCurrentDirectory> {
+        let path = Path::new(CURRENT_DIRECTORY_FILE);
+        // Without access to the directory, as after `sudo -u somebody` in a home,
+        // nobody knows whether there is such a file.
+        if let Err(error) = fs::symlink_metadata(path).await
+            && error.kind() == ErrorKind::PermissionDenied
+        {
+            tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}: no access to the current directory");
+            return Ok(InCurrentDirectory::Nothing);
+        }
+        let Some(file) = ConfigFile::read(path, false).await else {
+            return Ok(InCurrentDirectory::Nothing);
+        };
+        let structure = file.text.as_ref().ok();
+        let structure = structure.and_then(|text| Structure::parse(text).ok());
+        if let Some(reason) = structure.as_ref().and_then(Structure::why_foreign) {
+            tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}, which is no file of bssh: {reason}");
+            return Ok(InCurrentDirectory::Nothing);
+        }
+        if let Some(reason) = file.doubt {
+            crate::warningln!(
+                "Skipping {CURRENT_DIRECTORY_FILE} in the current directory: {reason}. Use \
+                 --config {CURRENT_DIRECTORY_FILE} to use it anyway."
+            );
+            let clusters = structure.map(|structure| structure.cluster_names());
+            return Ok(InCurrentDirectory::Skipped(SkippedFile {
+                reason,
+                clusters,
+            }));
+        }
+        let text = file.text?;
+        tracing::debug!("Using configuration file {CURRENT_DIRECTORY_FILE}");
+        let config = Self::parse(path, &text, structure)?;
+        Ok(InCurrentDirectory::Config(Box::new(config)))
+    }
+}
+
+/// `$XDG_CONFIG_HOME/bssh/config.yaml` or `~/.config/bssh/config.yaml`.
+///
+/// The XDG specification says to ignore a relative path, and that an empty one
+/// means the default.
+fn user_config_path() -> Option<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let directory =
+        absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))?;
+    Some(directory.join("bssh").join("config.yaml"))
 }

@@ -69,10 +69,10 @@ pub struct Cli {
 
     #[arg(
         long,
-        default_value = "~/.config/bssh/config.yaml",
-        help = "Configuration file path [default: ~/.config/bssh/config.yaml]\nConfig loading priority:\n  1. Backend.AI env vars (auto-detected)\n  2. Current directory (./config.yaml)\n  3. User config (~/.config/bssh/config.yaml)\n  4. This flag's value"
+        value_name = "FILE",
+        help = "Configuration file to use, and no other. It has to exist.\nWithout this option, the first of these is used:\n  1. Backend.AI env vars (auto-detected)\n  2. Current directory (./config.yaml), unless it belongs to another program, or somebody other than you and root owns it or can change it\n  3. User config ($XDG_CONFIG_HOME/bssh/config.yaml, or ~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)\nA file that cannot be read or parsed is an error. But if a run names its hosts, such a ./config.yaml only gives a warning, and the run uses no configuration file"
     )]
-    pub config: PathBuf,
+    pub config: Option<PathBuf>,
 
     #[arg(
         short = 'l',
@@ -473,7 +473,7 @@ pub struct Cli {
 pub enum Commands {
     #[command(
         about = "List available clusters",
-        long_about = "Displays all clusters defined in configuration files.\nShows cluster names, node counts, and configuration sources.\nIncludes auto-detected Backend.AI clusters if present.\n\nConfiguration sources checked (in order):\n  - Backend.AI environment variables\n  - Current directory (./config.yaml)\n  - User config (~/.config/bssh/config.yaml)"
+        long_about = "Displays all clusters defined in configuration files.\nShows cluster names, node counts, and configuration sources.\nIncludes auto-detected Backend.AI clusters if present.\n\nConfiguration sources checked (in order):\n  - The file of --config, and then no other\n  - Backend.AI environment variables\n  - Current directory (./config.yaml), if it is yours and not of another program\n  - User config ($XDG_CONFIG_HOME/bssh/config.yaml or ~/.config/bssh/config.yaml)"
     )]
     List,
 
@@ -596,7 +596,7 @@ pub enum Commands {
 
     #[command(
         about = "Display SSH config cache statistics",
-        long_about = "Shows detailed statistics and debug information about the SSH configuration cache.\nIncludes hit rates, cache size, eviction counts, and entry details.\nUseful for performance monitoring and cache tuning.\n\nCache can be configured via environment variables:\n  BSSH_CACHE_ENABLED=true/false  - Enable/disable caching\n  BSSH_CACHE_SIZE=100            - Maximum cache entries\n  BSSH_CACHE_TTL=300             - TTL in seconds",
+        long_about = "Shows detailed statistics and debug information about the SSH configuration cache.\nIncludes hit rates, cache size, eviction counts, and entry details.\nUseful for performance monitoring and cache tuning.\n\nCache can be configured via environment variables:\n  BSSH_CACHE_ENABLED=yes/no      - Enable/disable caching\n  BSSH_CACHE_SIZE=100            - Maximum cache entries\n  BSSH_CACHE_TTL=300             - TTL in seconds",
         after_help = "Examples:\n  bssh cache-stats                  # Show basic statistics\n  bssh cache-stats --detailed       # Show per-entry information\n  bssh cache-stats --clear           # Clear cache and show stats"
     )]
     CacheStats {

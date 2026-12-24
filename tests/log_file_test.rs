@@ -124,7 +124,7 @@ fn tracing_and_top_level_errors_use_the_log_file() {
     );
     let contents = std::fs::read_to_string(&log).expect("failed to read diagnostic log");
     assert!(contents.contains("Appending bssh diagnostics to log file"));
-    assert!(contents.contains("Config file not found"));
+    assert!(contents.contains("Configuration file not found"));
     assert!(contents.contains(as_str(&missing_config)));
 }
 

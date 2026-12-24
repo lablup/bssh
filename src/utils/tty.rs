@@ -25,6 +25,7 @@ use nix::sys::signal::{Signal, raise};
 use nix::sys::termios;
 use zeroize::Zeroizing;
 
+use super::diagnostics::HeldFromTerminal;
 use mode::AnswerMode;
 pub(super) use mode::WATCHED;
 pub(crate) use mode::{ENDING, SignalWatch};
@@ -65,6 +66,7 @@ pub(super) fn confirm(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> io::Result<bool> {
+    let _log = HeldFromTerminal::hold_log();
     // Input typed before the question was shown must not answer it.
     let _ = termios::tcflush(&tty, termios::FlushArg::TCIFLUSH);
     tty.write_all(prompt.as_bytes())?;
@@ -168,6 +170,8 @@ fn ask_once(
     echo: bool,
     is_over: &impl Fn() -> bool,
 ) -> io::Result<Zeroizing<String>> {
+    // Released after the mode is restored, and before a signal takes effect.
+    let _log = HeldFromTerminal::hold_log();
     let mut mode = AnswerMode::enter(tty, echo)?;
     write_until(tty, prompt.as_bytes(), is_over)?;
     let Some(line) = read_line_until(tty, is_over)? else {

@@ -120,7 +120,7 @@ pdsh -w host1,host2,host3 "uptime"
 
 ### Method 2: Environment Variable
 
-Set `BSSH_PDSH_COMPAT=1` to enable pdsh mode without a symlink:
+Set `BSSH_PDSH_COMPAT=1` (or `true`, `yes`, `on`) to enable pdsh mode without a symlink:
 
 ```bash
 # For a single command
@@ -285,13 +285,13 @@ source ~/.bashrc  # or ~/.zshrc
 - **bssh**: Advanced TUI with real-time updates (when running in terminal)
 
 **Migration**:
-- Use `--stream` flag for pdsh-like plain output
+- Use native bssh with `--stream` for pdsh-like plain output
 - Use `-N` for no hostname prefix (matches pdsh behavior)
 - Pipe to file/command to disable TUI auto-detection
 
 ```bash
 # Plain output like pdsh
-pdsh -w hosts --stream "cmd"
+bssh -H hosts --stream "cmd"
 
 # Or disable TUI by piping
 pdsh -w hosts "cmd" | cat
@@ -440,7 +440,7 @@ BSSH_PDSH_COMPAT=1 bssh -w hosts "cmd"
 **Solution**:
 ```bash
 # Use stream mode for plain output
-pdsh -w hosts --stream "cmd"
+bssh -H hosts --stream "cmd"
 
 # Disable hostname prefix
 pdsh -w hosts -N "cmd"
@@ -486,10 +486,10 @@ pdsh -w hosts -S "cmd"
 bssh --use-agent -H hosts "cmd"
 
 # Use specific SSH key
-pdsh -i ~/.ssh/key -w hosts "cmd"
+bssh -i ~/.ssh/key -H hosts "cmd"
 
 # Enable verbose logging
-pdsh -vv -w hosts "cmd"
+bssh -vv -H hosts "cmd"
 ```
 
 ### Performance differences
@@ -502,7 +502,7 @@ pdsh -vv -w hosts "cmd"
 pdsh -w hosts -f 50 "cmd"
 
 # Use stream mode instead of TUI
-pdsh -w hosts --stream "cmd"
+bssh -H hosts --stream "cmd"
 
 # Check connection timeout
 pdsh -w hosts -t 10 "cmd"

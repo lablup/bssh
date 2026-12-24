@@ -98,20 +98,13 @@ end
 # ============================================
 # Environment Variables
 # ============================================
-# Set default bssh configuration file location (preserve existing if set)
-if not set -q BSSH_CONFIG
-    set -gx BSSH_CONFIG $HOME/.config/bssh/config.yaml
-end
-
 # Enable pdsh compatibility mode globally (if desired)
 # set -gx BSSH_PDSH_COMPAT 1
 
-# Set default parallel connections
-# set -gx BSSH_PARALLEL 10
-
-# Set default timeouts
-# set -gx BSSH_CONNECT_TIMEOUT 30
-# set -gx BSSH_COMMAND_TIMEOUT 300
+# There are no variables for the configuration file, the number of parallel
+# connections and timeouts. Use `parallel` and `timeout` in the `defaults` of
+# ~/.config/bssh/config.yaml, `ConnectTimeout` in ~/.ssh/config, or an alias:
+# alias bssh='bssh --config ~/work/bssh.yaml'
 
 # ============================================
 # Fish-Specific Features
@@ -193,7 +186,7 @@ end
 # Interactive cluster selector
 function bssh-select
     # Get list of available clusters from config
-    set clusters (bssh list 2>/dev/null | tail -n +2 | awk '{print $1}')
+    set clusters (bssh list 2>/dev/null | awk '/^ *● / {print $2}')
 
     if test (count $clusters) -eq 0
         echo "No clusters found in configuration"
@@ -235,11 +228,11 @@ function bssh-info
         return 1
     end
 
-    echo "Cluster: $argv[1]"
-    echo "Nodes:"
-    bssh --cluster $argv[1] -q 2>/dev/null | while read node
-        echo "  - $node"
-    end
+    # The cluster and its nodes in the list of all clusters
+    bssh list | awk -v name=$argv[1] '
+        /^ *● / { inside = ($2 == name); found = found || inside }
+        inside
+        END { if (!found) { print "Unknown cluster: " name; exit 1 } }'
 end
 
 # ============================================

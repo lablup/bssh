@@ -26,6 +26,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::utils::diagnostics::log_warning_once;
+
 /// Which IP address family a connection may use.
 ///
 /// [`Any`](Self::Any) is the default and imposes no constraint: every resolved
@@ -72,7 +74,7 @@ impl AddressFamily {
             "inet" => Self::V4,
             "inet6" => Self::V6,
             other => {
-                tracing::warn!(
+                log_warning_once!(
                     "Unrecognized AddressFamily value '{other}' in SSH config; expected any, inet, or inet6. Falling back to 'any'"
                 );
                 Self::Any

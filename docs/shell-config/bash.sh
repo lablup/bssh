@@ -86,18 +86,13 @@ fi
 # ============================================
 # Environment Variables
 # ============================================
-# Set default bssh configuration file location
-export BSSH_CONFIG="${BSSH_CONFIG:-$HOME/.config/bssh/config.yaml}"
-
 # Enable pdsh compatibility mode globally (if desired)
 # export BSSH_PDSH_COMPAT=1
 
-# Set default parallel connections
-# export BSSH_PARALLEL=10
-
-# Set default timeouts
-# export BSSH_CONNECT_TIMEOUT=30
-# export BSSH_COMMAND_TIMEOUT=300
+# There are no variables for the configuration file, the number of parallel
+# connections and timeouts. Use `parallel` and `timeout` in the `defaults` of
+# ~/.config/bssh/config.yaml, `ConnectTimeout` in ~/.ssh/config, or an alias:
+# alias bssh='bssh --config ~/work/bssh.yaml'
 
 # ============================================
 # Examples

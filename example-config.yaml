@@ -62,6 +62,8 @@ clusters:
     ssh_key: ~/.ssh/destination_key  # Key for destination nodes
     # Legacy string format (uses cluster ssh_key for both jump host and destinations)
     jump_host: jumpuser@bastion.example.com
+    # A jump_host applies unless -J or the ProxyJump or ProxyCommand of ssh_config
+    # gives another one.
     # Alternative structured format with dedicated jump host key:
     # jump_host:
     #   host: bastion.example.com
@@ -89,7 +91,7 @@ clusters:
           user: gw_user
           ssh_key: ~/.ssh/gateway_key
       - host: direct-access.example.com
-        jump_host: ""  # Empty string disables jump host (direct connection)
+        jump_host: ""  # Empty string or none disables jump host (direct connection)
     jump_host: default-bastion.example.com  # Default for cluster (string format)
 
   # Example: Multi-hop jump chain with environment variables

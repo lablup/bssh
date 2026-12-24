@@ -28,81 +28,63 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 /// Expand environment variables in a string.
-/// Supports ${VAR} and $VAR syntax.
+/// Supports ${VAR} and $VAR syntax. An unset variable stays as it is written.
+/// The values are used as they are, also if they look like variables.
 pub fn expand_env_vars(input: &str) -> String {
-    let mut result = input.to_string();
-    let mut processed = 0;
+    expand(input, &mut |_| {})
+}
 
-    // Handle ${VAR} syntax
-    while processed < result.len() {
-        if let Some(start) = result[processed..].find("${") {
-            let abs_start = processed + start;
-            if let Some(end) = result[abs_start..].find('}') {
-                let var_name = &result[abs_start + 2..abs_start + end];
-                if !var_name.is_empty() && var_name.chars().all(|c| c.is_alphanumeric() || c == '_')
-                {
-                    let replacement = std::env::var(var_name).unwrap_or_else(|_| {
-                        tracing::debug!("Environment variable {} not found", var_name);
-                        format!("${{{var_name}}}")
-                    });
-                    result.replace_range(abs_start..abs_start + end + 1, &replacement);
-                    processed = abs_start + replacement.len();
-                } else {
-                    processed = abs_start + end + 1;
-                }
-            } else {
-                break;
+/// Like [`expand_env_vars`], but an unset variable is an error with its name.
+pub(super) fn expand_set_env_vars(input: &str) -> Result<String, String> {
+    let mut unset = None;
+    let expanded = expand(input, &mut |name| {
+        unset.get_or_insert_with(|| name.to_string());
+    });
+    unset.map_or(Ok(expanded), Err)
+}
+
+/// Expand variables, and call `on_unset` with the name of each unset one.
+fn expand(input: &str, on_unset: &mut dyn FnMut(&str)) -> String {
+    let mut expanded = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('$') {
+        let (before, variable) = rest.split_at(start);
+        expanded.push_str(before);
+        let (name, length) = variable_at_start(variable);
+        let (written, after) = variable.split_at(length);
+        rest = after;
+        if name.is_empty() {
+            expanded.push_str(written);
+            continue;
+        }
+        match std::env::var(name) {
+            Ok(value) => expanded.push_str(&value),
+            Err(_) => {
+                tracing::debug!("Environment variable {} not found", name);
+                on_unset(name);
+                expanded.push_str(written);
             }
-        } else {
-            break;
         }
     }
+    expanded.push_str(rest);
+    expanded
+}
 
-    // Handle $VAR syntax (but be careful not to expand ${} again)
-    let mut i = 0;
-    let bytes = result.as_bytes();
-    let mut new_result = String::new();
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] != b'{' {
-            let start = i;
-            i += 1;
-
-            // Find the end of the variable name
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-
-            if i > start + 1 {
-                let var_name = match std::str::from_utf8(&bytes[start + 1..i]) {
-                    Ok(name) => name,
-                    Err(_) => {
-                        // Invalid UTF-8 in environment variable name, skip
-                        new_result.push('$');
-                        continue;
-                    }
-                };
-                let replacement = std::env::var(var_name).unwrap_or_else(|_| {
-                    tracing::debug!("Environment variable {} not found", var_name);
-                    match String::from_utf8(bytes[start..i].to_vec()) {
-                        Ok(original) => original,
-                        Err(_) => {
-                            // Invalid UTF-8, use placeholder
-                            format!("$INVALID_UTF8_{start}")
-                        }
-                    }
-                });
-                new_result.push_str(&replacement);
-            } else {
-                new_result.push('$');
-            }
+/// The name of the variable that `text` begins with, after its `$`, and how many
+/// bytes `${name}` or `$name` has. Without a name, these bytes are plain text.
+fn variable_at_start(text: &str) -> (&str, usize) {
+    if let Some(braced) = text.strip_prefix("${") {
+        let name = braced.split_once('}').map_or("", |(name, _)| name);
+        return if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            (name, name.len() + "${}".len())
         } else {
-            new_result.push(bytes[i] as char);
-            i += 1;
-        }
+            ("", "${".len())
+        };
     }
-
-    new_result
+    let name = &text[1..];
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let end = end.unwrap_or(name.len());
+    (&name[..end], 1 + end)
 }
 
 /// Get current username from environment or system.

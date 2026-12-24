@@ -21,6 +21,8 @@ use jiff::ZonedDateTime;
 use std::collections::VecDeque;
 use tracing::Level;
 
+use crate::utils::env_vars;
+
 /// Default maximum number of log entries to keep in buffer
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 
@@ -33,6 +35,12 @@ const MAX_MESSAGE_BYTES: usize = 4096;
 
 /// Environment variable to configure max log entries
 const MAX_ENTRIES_ENV_VAR: &str = "BSSH_TUI_LOG_MAX_ENTRIES";
+
+/// How many log messages to keep while the TUI runs, from 1 to 10000.
+pub(crate) fn configured_max_entries() -> usize {
+    env_vars::number(MAX_ENTRIES_ENV_VAR, DEFAULT_MAX_ENTRIES, "a number")
+        .clamp(1, MAX_ENTRIES_UPPER_BOUND)
+}
 
 /// A single log entry captured from tracing events
 #[derive(Debug, Clone)]
@@ -128,12 +136,7 @@ impl LogBuffer {
     /// - Minimum: 1
     /// - Maximum: 10000 (MAX_ENTRIES_UPPER_BOUND)
     pub fn from_env() -> Self {
-        let max_entries = std::env::var(MAX_ENTRIES_ENV_VAR)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map(|v: usize| v.clamp(1, MAX_ENTRIES_UPPER_BOUND))
-            .unwrap_or(DEFAULT_MAX_ENTRIES);
-        Self::new(max_entries)
+        Self::new(configured_max_entries())
     }
 
     /// Push a new log entry to the buffer

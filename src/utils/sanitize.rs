@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Result, bail};
-use tracing::warn;
+use tracing::debug;
 
 /// Sanitize and validate SSH commands to prevent injection attacks
 ///
@@ -60,25 +60,25 @@ pub fn sanitize_command(command: &str) -> Result<String> {
 
     for (pattern, description) in &dangerous_patterns {
         if command.contains(pattern) {
-            warn!(
+            debug!(
                 "Potentially dangerous pattern detected in command: {} ({})",
                 pattern, description
             );
-            // Note: We warn but don't block - the user might have legitimate use cases
-            // In a production environment, you might want to be more restrictive
+            // This is no warning: `$(...)`, `${...}` and loops are usual in the
+            // commands that the user types.
         }
     }
 
     // Check for excessive redirections which might indicate an attack
     let redirection_count = command.matches('>').count() + command.matches('<').count();
     if redirection_count > 10 {
-        warn!("Excessive redirections in command: {}", redirection_count);
+        debug!("Excessive redirections in command: {}", redirection_count);
     }
 
     // Check for excessive pipes which might indicate complex command chains
     let pipe_count = command.matches('|').count();
     if pipe_count > 10 {
-        warn!("Excessive pipes in command: {}", pipe_count);
+        debug!("Excessive pipes in command: {}", pipe_count);
     }
 
     Ok(command.to_string())
