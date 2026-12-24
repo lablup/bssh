@@ -1213,6 +1213,18 @@ Example:
 .I VisualHostKey yes
 
 .TP
+.B KexAlgorithms
+Key exchange methods offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers.
+.B bssh -Q kex
+lists the supported ones and
+.B bssh -G
+.I host
+the ones in effect. Of the finite-field groups, diffie-hellman-group16-sha512, diffie-hellman-group18-sha512 and diffie-hellman-group14-sha256 are offered by default, as in OpenSSH. Groups 15 and 17 have to be added. The name \fInone\fR is never offered, as in OpenSSH.
+.br
+Example:
+.I KexAlgorithms +diffie-hellman-group15-sha512
+
+.TP
 .B HostKeyAlgorithms
 Host key signature algorithms offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers. Certificate forms (\fI*-cert-v01@openssh.com\fR) are accepted and, by default, the certificate form of every default algorithm is offered ahead of the plain forms, so a server holding a host certificate presents it. bssh always sends certificate names before plain names regardless of their relative order in the list.
 .br
@@ -2777,7 +2789,16 @@ There is no second connection if this host or one of its jump hosts has asked so
 .PP
 For keyboard-interactive questions, security key PINs and touches, and
 .BR "AddKeysToAgent ask" ,
-bssh notices the end of the connection only after the answer, because the SSH library russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
+bssh notices the end of the connection only after the answer, because the SSH library russh 0.67.1 does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
+
+.SS Too Many Connections at a Time
+Servers limit how many connections may exist without a login, all together
+.RB ( MaxStartups
+in OpenSSH, which refuses some from 10 on by default) or from one address (50 with bssh-server). A server that refuses a connection for this reason closes it before the key exchange, and the error says so. This can happen with many hosts behind one address, and with
+.BR \-J ,
+because each host has its own connection to the jump host. Use a lower
+.B \-\-parallel
+then.
 
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.

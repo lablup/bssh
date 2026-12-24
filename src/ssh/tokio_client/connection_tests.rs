@@ -945,7 +945,7 @@ async fn connection_attempts_never_retries_ssh_handshake_failure() {
 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
-        matches!(error, super::Error::ProtocolNegotiation { .. }),
+        matches!(error, super::Error::ClosedBeforeKeyExchange { .. }),
         "post-TCP handshake failure must preserve its typed stage: {error:?}"
     );
 }

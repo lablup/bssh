@@ -24,7 +24,8 @@ use crate::pty::{
     terminal::{TerminalOps, TerminalStateGuard},
 };
 use anyhow::{Context, Result};
-use russh::{Channel, ChannelMsg, client::Msg};
+use futures::future::BoxFuture;
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg};
 use std::io::{self, IsTerminal, Write};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Duration;
@@ -54,8 +55,9 @@ fn session_setup_plan(config: &PtyConfig) -> Vec<SessionSetupStep> {
 pub struct PtySession {
     /// Unique session identifier
     pub session_id: usize,
-    /// SSH channel for communication
-    channel: Channel<Msg>,
+    /// Both halves of the SSH channel, which are used at the same time
+    reader: ChannelReadHalf,
+    writer: ChannelWriteHalf<Msg>,
     /// PTY configuration
     config: PtyConfig,
     /// Current session state
@@ -81,9 +83,11 @@ impl PtySession {
         // Create cancellation channel
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
+        let (reader, writer) = channel.split();
         Ok(Self {
             session_id,
-            channel,
+            reader,
+            writer,
             config,
             state: PtyState::Inactive,
             terminal_guard: None,
@@ -112,7 +116,7 @@ impl PtySession {
             match step {
                 SessionSetupStep::Environment(index) => {
                     let (name, value) = &self.config.environment[index];
-                    self.channel
+                    self.writer
                         .set_env(false, name, value)
                         .await
                         .with_context(|| {
@@ -121,14 +125,13 @@ impl PtySession {
                 }
                 SessionSetupStep::TerminalEnvironment => {
                     if let Err(error) = self
-                        .channel
+                        .writer
                         .set_env(false, "TERM", &self.config.term_type)
                         .await
                     {
                         tracing::debug!("Server did not accept TERM environment variable: {error}");
                     }
-                    if let Err(error) = self.channel.set_env(false, "COLORTERM", "truecolor").await
-                    {
+                    if let Err(error) = self.writer.set_env(false, "COLORTERM", "truecolor").await {
                         tracing::trace!(
                             "Server did not accept COLORTERM environment variable: {error}"
                         );
@@ -137,7 +140,7 @@ impl PtySession {
                 SessionSetupStep::RequestPty => {
                     let (width, height) = crate::pty::utils::get_terminal_size()?;
                     let terminal_modes = configure_terminal_modes();
-                    self.channel
+                    self.writer
                         .request_pty(
                             false,
                             &self.config.term_type,
@@ -151,7 +154,7 @@ impl PtySession {
                         .with_context(|| "Failed to request PTY on SSH channel")?;
                 }
                 SessionSetupStep::RequestShell => {
-                    self.channel
+                    self.writer
                         .request_shell(false)
                         .await
                         .with_context(|| "Failed to request shell on SSH channel")?;
@@ -275,10 +278,42 @@ impl PtySession {
         let max_idle_time = Duration::from_secs(MAX_IDLE_TIME_BEFORE_WARNING_SECS);
         let mut idle_warning_shown = false;
 
+        // The server may stop reading until its output is read, so input is sent
+        // while the loop goes on.
+        let mut unsent = Vec::new();
+        let mut input_has_ended = false;
+        let mut sending: Option<BoxFuture<'_, Result<(), russh::Error>>> = None;
+
         while !should_terminate {
+            if sending.is_none() {
+                if !unsent.is_empty() {
+                    sending = Some(Box::pin(
+                        self.writer.data_bytes(std::mem::take(&mut unsent)),
+                    ));
+                } else if std::mem::take(&mut input_has_ended) {
+                    sending = Some(Box::pin(self.writer.eof()));
+                }
+            }
             tokio::select! {
+                result = async {
+                    match sending.as_mut() {
+                        Some(sending) => sending.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    sending = None;
+                    if let Err(e) = result {
+                        tracing::error!("Failed to send data to SSH channel: {e}");
+                        // Connection likely dead - terminate gracefully
+                        crate::diagnosticln!(
+                            "\r\n[bssh] Connection lost: failed to send data to remote host\r"
+                        );
+                        should_terminate = true;
+                    }
+                }
+
                 // Handle SSH channel messages
-                msg = self.channel.wait() => {
+                msg = self.reader.wait() => {
                     // Reset activity timer on any channel activity
                     last_activity = std::time::Instant::now();
                     idle_warning_shown = false;
@@ -351,7 +386,7 @@ impl PtySession {
                 }
 
                 // Handle local messages (input, resize, etc.)
-                message = msg_rx.recv() => {
+                message = msg_rx.recv(), if unsent.len() < MAX_UNSENT_INPUT => {
                     // Reset activity timer for local input (user is active)
                     if matches!(message, Some(PtyMessage::LocalInput(_))) {
                         last_activity = std::time::Instant::now();
@@ -359,16 +394,8 @@ impl PtySession {
                     }
 
                     match message {
-                        Some(PtyMessage::LocalInput(data)) => {
-                            if let Err(e) = self.channel.data(data.as_slice()).await {
-                                tracing::error!("Failed to send data to SSH channel: {e}");
-                                // Connection likely dead - terminate gracefully
-                                crate::diagnosticln!(
-                                    "\r\n[bssh] Connection lost: failed to send data to remote host\r"
-                                );
-                                should_terminate = true;
-                            }
-                        }
+                        Some(PtyMessage::LocalInput(data)) => unsent.extend_from_slice(&data),
+                        Some(PtyMessage::InputEnd) => input_has_ended = true,
                         Some(PtyMessage::RemoteOutput(data)) => {
                             let terminal_guard = &mut self.terminal_guard;
                             if let Err(e) = deliver_session_output(
@@ -388,7 +415,7 @@ impl PtySession {
                         }
                         Some(PtyMessage::Resize { width, height }) => {
                             if !self.config.disable_pty {
-                                if let Err(e) = self.channel.window_change(width, height, 0, 0).await {
+                                if let Err(e) = self.writer.window_change(width, height, 0, 0).await {
                                     tracing::warn!("Failed to send window resize to remote: {e}");
                                 } else {
                                     tracing::debug!("Terminal resized to {width}x{height}");
@@ -444,6 +471,10 @@ impl PtySession {
             }
         }
 
+        drop(sending);
+        // Ends an input task that waits for room in the queue.
+        drop(msg_rx);
+
         // Signal cancellation to all tasks
         let _ = self.cancel_tx.send(true);
 
@@ -491,7 +522,7 @@ impl PtySession {
         let _ = self.cancel_tx.send(true);
 
         // Send EOF to close the channel gracefully
-        if let Err(e) = self.channel.eof().await {
+        if let Err(e) = self.writer.eof().await {
             tracing::warn!("Failed to send EOF to SSH channel: {e}");
         }
 

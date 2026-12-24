@@ -48,6 +48,7 @@ pub(crate) fn run(
             Ok(true) => match reader.read(&mut buffer) {
                 Ok(0) => {
                     tracing::debug!("EOF received on stdin");
+                    let _ = input_tx.blocking_send(PtyMessage::InputEnd);
                     break;
                 }
                 Ok(read) => {
@@ -56,19 +57,22 @@ pub(crate) fn run(
                     }
                 }
                 Err(error) => {
-                    let _ = input_tx.try_send(PtyMessage::Error(format!("Input error: {error}")));
+                    let _ =
+                        input_tx.blocking_send(PtyMessage::Error(format!("Input error: {error}")));
                     break;
                 }
             },
             Ok(false) => continue,
             Err(error) => {
-                let _ = input_tx.try_send(PtyMessage::Error(format!("Poll error: {error}")));
+                let _ = input_tx.blocking_send(PtyMessage::Error(format!("Poll error: {error}")));
                 break;
             }
         }
     }
 }
 
+/// Wait until the session takes the input, so that none is lost while the server
+/// does not read. Returns `false` when there is nothing more to forward.
 fn forward_input(
     input_tx: &mpsc::Sender<PtyMessage>,
     detector: Option<&mut LocalEscapeDetector>,
@@ -78,16 +82,16 @@ fn forward_input(
         match action {
             LocalAction::Disconnect => {
                 tracing::debug!("Disconnect escape sequence detected");
-                let _ = input_tx.try_send(PtyMessage::Terminate);
+                let _ = input_tx.blocking_send(PtyMessage::Terminate);
                 false
             }
             LocalAction::Passthrough(data) => {
-                input_tx.try_send(PtyMessage::LocalInput(data)).is_ok()
+                input_tx.blocking_send(PtyMessage::LocalInput(data)).is_ok()
             }
         }
     } else {
         let data = smallvec::SmallVec::from_slice(bytes);
-        input_tx.try_send(PtyMessage::LocalInput(data)).is_ok()
+        input_tx.blocking_send(PtyMessage::LocalInput(data)).is_ok()
     }
 }
 

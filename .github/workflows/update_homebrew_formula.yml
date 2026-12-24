@@ -40,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout this repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install gnu-sed
         run: brew install gnu-sed

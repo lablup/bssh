@@ -84,7 +84,7 @@ server:
     - /etc/bssh/ssh_host_ed25519_key
     - /etc/bssh/ssh_host_rsa_key
 
-  # Maximum concurrent connections
+  # Maximum concurrent connections with a login
   max_connections: 100         # Default: 100
 
   # Connection timeout in seconds (0 to disable)
@@ -112,7 +112,10 @@ auth:
 
   # Password authentication settings
   password:
-    # Path to YAML file with user definitions
+    # Path to YAML file with user definitions. With password authentication
+    # enabled, the server does not start if it cannot read this file. Later
+    # changes count for new connections. If the file has an error then, the log
+    # says so and the previous users stay
     users_file: /etc/bssh/users.yaml
 
     # Inline user definitions
@@ -247,11 +250,11 @@ security:
   # Ban duration after exceeding max attempts (seconds)
   ban_time: 300                # Default: 300 (5 minutes)
 
-  # IPs that are never banned (whitelist)
-  # These IPs are exempt from rate limiting and banning
+  # Addresses and networks that are never banned (whitelist)
   whitelist_ips:
     - "127.0.0.1"
     - "::1"
+    - "10.0.0.0/8"
 
   # Max concurrent sessions per user
   max_sessions_per_user: 10    # Default: 10
@@ -288,7 +291,8 @@ The server supports IP-based connection filtering through `allowed_ips` and `blo
 **Priority Rules:**
 - Blocked IPs always take priority over allowed IPs
 - If an IP matches both `allowed_ips` and `blocked_ips`, the connection is denied
-- Connections from blocked IPs are rejected before authentication
+- Connections from addresses that are not allowed are closed right after they are accepted, before the key exchange and authentication
+- Rules for IPv4 also apply to IPv4 clients of an IPv6 listener such as `[::]`
 
 **CIDR Notation Examples:**
 - `10.0.0.0/8` - All 10.x.x.x addresses (Class A private network)
@@ -300,9 +304,19 @@ The server supports IP-based connection filtering through `allowed_ips` and `blo
 The IP access control supports dynamic updates at runtime through the `SharedIpAccessControl` API, allowing administrators to block or unblock IPs without restarting the server.
 
 **Security Behavior:**
-- Connections from blocked IPs are rejected at the connection level before any authentication attempt
-- On lock contention (rare), the system defaults to DENY for fail-closed security
+- The same applies to banned addresses. A ban also ends the login attempts of connections that were open before it
 - All access control decisions are logged for auditing
+
+### Limits before the Login
+
+A client that has not logged in yet is limited, as with `LoginGraceTime` and `MaxStartups` of OpenSSH:
+
+- It has 120 seconds to log in. Then the server closes the connection.
+- At most 100 connections without a login exist at a time, and at most 50 of them from one address. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
+
+Many clients behind one address, for example a jump host, share the limit of 50. If they reach it, let fewer of them connect at a time, with bssh by a lower `--parallel`.
+
+These connections do not count for `max_connections`.
 
 ## Environment Variable Overrides
 
@@ -323,7 +337,7 @@ The following environment variables can override configuration file settings:
 
 ## Configuration Validation
 
-The configuration system validates settings at load time:
+The configuration system validates settings at load time. A configuration file with an error ends the start with a message that names the file, also one in a default location. The default settings are used only if there is no file.
 
 ### Required Validations
 - At least one host key must be configured
@@ -339,6 +353,7 @@ The configuration system validates settings at load time:
 - `authorized_keys_pattern` must not contain `..` (path traversal prevention)
 - `authorized_keys_pattern` must use absolute paths
 - IP ranges in `allowed_ips` and `blocked_ips` must be valid CIDR notation
+- `users_file` must be readable and valid if password authentication is enabled
 
 ### Shell Validations
 - Default shell path must exist on the filesystem
@@ -561,12 +576,16 @@ The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 **Session Lifecycle:**
 1. SSH client sends `pty-request` with terminal configuration
 2. SSH client sends `shell` request
-3. Server creates PTY pair and spawns shell process
+3. Server creates PTY pair and spawns shell process, which owns the PTY until it ends
 4. I/O forwarding tasks handle data flow:
    - PTY master -> SSH channel (stdout/stderr)
    - SSH channel -> PTY master (stdin)
 5. Window resize events update PTY dimensions
 6. On disconnect, shell process receives SIGHUP
+
+Every program (shell, command, SCP, SFTP) runs in its own task and reads its channel there. The channel window follows what the program reads, so a program that does not read holds up only its own channel. Output of shells, commands and SCP goes through `ChannelOutput` in `src/server/program_io.rs`, which waits for the window of the client, so a client that does not read holds up only that channel as well. `russh::server::Handle::data` does not wait: the session keeps what exceeds the window and sends nothing for any channel until that client reads.
+
+A shell without a `pty-request` (`ssh -T host`, `ssh host < script`) gets pipes instead of a PTY. Its output is unchanged, standard error is separate, and it ends with its input. When the client leaves, its pipes close. It gets no SIGHUP, so a program that neither reads nor prints runs to its end, like that of an exec request.
 
 **Platform Support:**
 - Unix/Linux: Full support using POSIX PTY APIs
@@ -589,7 +608,7 @@ SSH Client Request Flow:
         │
         v
 ┌───────────────┐     ┌─────────────────┐     ┌──────────────────┐
-│     data      │ --> │ Forward to PTY  │ --> │  User Typing     │
+│ channel data  │ --> │ I/O task to PTY │ --> │  User Typing     │
 └───────────────┘     └─────────────────┘     └──────────────────┘
         │
         v
@@ -644,8 +663,8 @@ The SCP handler implements multiple security measures:
 - Absolute paths are stripped and joined with the user's root directory
 
 **Symlink Escape Prevention:**
-- Existing paths are canonicalized to resolve symlinks
-- If the canonical path is outside the root directory, access is denied
+- With a root directory, symlinks are followed before a file is opened, also in names that the client sends in recursive transfers and in links to files that do not exist yet
+- If the result is outside the root directory, access is denied
 - Symlinks in recursive transfers are skipped for security
 
 **Input Validation:**
@@ -953,8 +972,8 @@ let config = SessionConfig::new()
 
 **Total Session Limits:**
 - The server enforces a global maximum number of concurrent sessions
-- New connections are rejected when the limit is reached
-- Default: 1000 total sessions (matches `max_connections`)
+- Logins are rejected when the limit is reached. Connections without a login do not count
+- Default: 1000 total sessions. bssh-server uses `max_connections`
 
 ### Session Timeouts
 

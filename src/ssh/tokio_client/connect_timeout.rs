@@ -41,8 +41,8 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -51,6 +51,8 @@ use russh::client::{Config, Handle, Handler};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::Error;
+use super::read_ahead::ReadAhead;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Stage reported when a carrier TCP connect exceeds its budget.
 pub(crate) const STAGE_TCP_CONNECT: &str = "tcp connect";
@@ -134,7 +136,8 @@ impl HandshakeLimit {
 
 /// Run russh's banner exchange and initial key exchange under `limit`.
 ///
-/// The outer `Result` carries a bssh timeout; the inner one is russh's own
+/// The outer `Result` carries a bssh timeout, or that the server closed the
+/// connection before it sent its version; the inner one is russh's own
 /// outcome, so callers keep mapping protocol failures the way they did. A
 /// zero remaining budget fails at once with the key-exchange stage.
 pub(crate) async fn bounded_handshake<H, S>(
@@ -149,10 +152,9 @@ where
     H: Handler + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(limit) = limit else {
-        return Ok(russh::client::connect_stream(config, stream, handler).await);
-    };
-    if limit.remaining.is_zero() {
+    if let Some(limit) = limit
+        && limit.remaining.is_zero()
+    {
         return Err(timeout_error(
             host,
             port,
@@ -161,30 +163,37 @@ where
         ));
     }
     let progress = Arc::new(HandshakeProgress::default());
-    let stream = HandshakeStream::new(stream, Arc::clone(&progress));
-    match tokio::time::timeout(
-        limit.remaining,
-        russh::client::connect_stream(config, stream, handler),
-    )
-    .await
+    let stream = ReadAhead::new(HandshakeStream::new(stream, Arc::clone(&progress)));
+    let handshake = russh::client::connect_stream(config, stream, handler);
+    let result = match limit {
+        None => handshake.await,
+        Some(limit) => match tokio::time::timeout(limit.remaining, handshake).await {
+            Ok(result) => result,
+            Err(_) => {
+                // russh keeps its session task alive after the caller stops
+                // waiting; failing its I/O makes that task exit and release the
+                // socket instead of lingering until the peer gives up.
+                progress.abort();
+                let stage = if progress.banner_received() {
+                    STAGE_KEY_EXCHANGE
+                } else {
+                    STAGE_BANNER_EXCHANGE
+                };
+                return Err(timeout_error(host, port, limit.configured, stage));
+            }
+        },
+    };
+    progress.disarm();
+    if result.is_err()
+        && let Some(text) = progress.text_of_refusal()
     {
-        Ok(result) => {
-            progress.disarm();
-            Ok(result)
-        }
-        Err(_) => {
-            // russh keeps its session task alive after the caller stops
-            // waiting; failing its I/O makes that task exit and release the
-            // socket instead of lingering until the peer gives up.
-            progress.abort();
-            let stage = if progress.banner_received() {
-                STAGE_KEY_EXCHANGE
-            } else {
-                STAGE_BANNER_EXCHANGE
-            };
-            Err(timeout_error(host, port, limit.configured, stage))
-        }
+        return Err(Error::ClosedBeforeKeyExchange {
+            host: host.to_string(),
+            port,
+            text,
+        });
     }
+    Ok(result)
 }
 
 #[derive(Debug)]
@@ -192,6 +201,10 @@ struct HandshakeProgress {
     armed: AtomicBool,
     aborted: AtomicBool,
     banner_received: AtomicBool,
+    /// The connection ended or failed.
+    ended: AtomicBool,
+    /// What the server sent before its identification line.
+    text: Mutex<Vec<u8>>,
     /// Wakers of the last pending read and write, kept apart so an abort
     /// reaches a session task stalled on either direction (a peer that never
     /// opens its window or stops reading must not pin the transport).
@@ -205,6 +218,8 @@ impl Default for HandshakeProgress {
             armed: AtomicBool::new(true),
             aborted: AtomicBool::new(false),
             banner_received: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            text: Mutex::default(),
             read_waker: AtomicWaker::new(),
             write_waker: AtomicWaker::new(),
         }
@@ -214,6 +229,26 @@ impl Default for HandshakeProgress {
 impl HandshakeProgress {
     fn banner_received(&self) -> bool {
         self.banner_received.load(Ordering::Acquire)
+    }
+
+    fn note_text(&self, data: &[u8]) {
+        // As much as the longest line that RFC 4253 allows a version to have.
+        const MAX_TEXT: usize = 255;
+        let mut text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = MAX_TEXT.saturating_sub(text.len());
+        text.extend_from_slice(&data[..data.len().min(room)]);
+    }
+
+    /// If the connection ended without an identification line, what the server
+    /// sent instead, in one line.
+    fn text_of_refusal(&self) -> Option<String> {
+        if self.banner_received() || !self.ended.load(Ordering::Acquire) {
+            return None;
+        }
+        let text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&text);
+        let words: Vec<_> = text.split_whitespace().collect();
+        Some(escape_field(&words.join(" ")).into_owned())
     }
 
     fn disarm(&self) {
@@ -238,7 +273,8 @@ impl HandshakeProgress {
     }
 }
 
-/// Transport wrapper that notices the server identification line and lets
+/// Transport wrapper that notices the server identification line, or the end of
+/// the connection before it, and lets
 /// an expired handshake fail the russh session task's I/O. Once the
 /// handshake succeeds it is disarmed and only forwards calls.
 struct HandshakeStream<S> {
@@ -290,6 +326,30 @@ impl<S> HandshakeStream<S> {
         self.progress.write_waker.register(cx.waker());
         self.progress.check()
     }
+
+    /// russh reads nothing after a failed write. What the server sent before is
+    /// still there then, for example from a `ProxyCommand` that has ended.
+    fn note_write_error<T>(&mut self, cx: &mut Context<'_>, result: &Poll<io::Result<T>>)
+    where
+        S: AsyncRead + Unpin,
+    {
+        if !matches!(result, Poll::Ready(Err(_))) {
+            return;
+        }
+        if !self.progress.banner_received() {
+            let mut buffer = [0; 1024];
+            let mut buffer = ReadBuf::new(&mut buffer);
+            if let Poll::Ready(Ok(())) = Pin::new(&mut self.inner).poll_read(cx, &mut buffer) {
+                self.note_data(buffer.filled());
+            }
+        }
+        self.progress.ended.store(true, Ordering::Release);
+    }
+
+    fn note_data(&mut self, data: &[u8]) {
+        self.progress.note_text(data);
+        self.observe(data);
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for HandshakeStream<S> {
@@ -305,15 +365,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for HandshakeStream<S> {
         this.progress.read_waker.register(cx.waker());
         this.progress.check()?;
         let before = buf.filled().len();
+        let has_room = buf.remaining() > 0;
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(()))) && !this.progress.banner_received() {
-            this.observe(&buf.filled()[before..]);
+        match &result {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                if !this.progress.banner_received() {
+                    this.note_data(&buf.filled()[before..]);
+                }
+            }
+            Poll::Ready(Ok(())) if !has_room => {}
+            Poll::Ready(_) => this.progress.ended.store(true, Ordering::Release),
+            Poll::Pending => {}
         }
         result
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -321,13 +389,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check_write(cx)?;
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.note_write_error(cx, &result);
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.check_write(cx)?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        this.note_write_error(cx, &result);
+        result
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -341,7 +413,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check_write(cx)?;
-        Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.note_write_error(cx, &result);
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -574,6 +648,49 @@ mod tests {
             "the transport is still held by a writer stalled after the timeout"
         );
         drop(server);
+    }
+
+    /// Only a connection that ends before the version of the server is one that
+    /// the server did not want.
+    #[tokio::test]
+    async fn a_server_that_closes_before_its_version_is_reported() {
+        use tokio::io::AsyncWriteExt;
+
+        let many = "x".repeat(1000);
+        for (sent, expected) in [
+            ("", Some("")),
+            (
+                "Too many\x1b[31m\r\nconnections\r\n",
+                Some("Too many\\u{1b}[31m connections"),
+            ),
+            (
+                "Exceeded MaxStartups\r\nSSH-2",
+                Some("Exceeded MaxStartups SSH-2"),
+            ),
+            (&many, Some(&many[..255])),
+            ("SSH-2.0-Server\r\n", None),
+            ("Welcome\r\nSSH-2.0-Server\r\n", None),
+        ] {
+            for limit in [None, HandshakeLimit::full(Some(Duration::from_secs(60)))] {
+                let (client, mut server) = tokio::io::duplex(4096);
+                server.write_all(sent.as_bytes()).await.unwrap();
+                drop(server);
+                let handler = super::super::ClientHandler::new(
+                    "host".to_string(),
+                    "127.0.0.1:22".parse().unwrap(),
+                    super::super::ServerCheckMethod::NoCheck,
+                );
+                let config = Arc::new(Config::default());
+                let result = bounded_handshake(config, client, handler, limit, "host", 22).await;
+                match (result, expected) {
+                    (Err(Error::ClosedBeforeKeyExchange { text, .. }), Some(expected)) => {
+                        assert_eq!(text, expected);
+                    }
+                    (Ok(Err(Error::SshError(_))), None) => {}
+                    (result, _) => panic!("{sent:?}: {:?}", result.map(|_| ())),
+                }
+            }
+        }
     }
 
     #[tokio::test]

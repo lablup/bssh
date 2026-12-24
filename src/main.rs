@@ -22,6 +22,7 @@ use bssh::cli::{
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
 use bssh::hostlist;
+use bssh::utils::diagnostics::printable;
 use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 use glob::Pattern;
@@ -58,10 +59,16 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            bssh::diagnosticln!("Error: {error:?}");
+            report(&error);
             ExitCode::FAILURE
         }
     }
+}
+
+/// Show an error as anyhow's `Termination` impl does. Parts of it may come from a
+/// server.
+fn report(error: &anyhow::Error) {
+    bssh::diagnosticln!("Error: {}", printable(&format!("{error:?}")));
 }
 
 async fn run() -> Result<()> {
@@ -82,13 +89,13 @@ async fn run() -> Result<()> {
         if let Some(path) = bssh::cli::SshDumpInvocation::diagnostic_file(&args)
             && let Err(error) = bssh::utils::diagnostics::set_log_file(&path)
         {
-            bssh::diagnosticln!("Error: {error:?}");
+            report(&error);
             std::process::exit(255);
         }
         let invocation = match bssh::cli::SshDumpInvocation::from_argv(&args) {
             Ok(invocation) => invocation,
             Err(error) => {
-                bssh::diagnosticln!("Error: {error:?}");
+                report(&error);
                 std::process::exit(255);
             }
         };
@@ -106,7 +113,7 @@ async fn run() -> Result<()> {
         }
         warn_about_pdsh_compat_variable();
         if let Err(error) = handle_config_dump(&invocation).await {
-            bssh::diagnosticln!("Error: {error:?}");
+            report(&error);
             std::process::exit(255);
         }
         return Ok(());
@@ -159,14 +166,12 @@ fn map_hard_failure(
     error: anyhow::Error,
 ) -> anyhow::Error {
     if matches!(command, Some(Commands::Ping | Commands::NetworkPing { .. })) {
-        // Match the format anyhow's `Termination` impl uses, since this path
-        // replaces it.
-        bssh::diagnosticln!("Error: {error:?}");
+        report(&error);
         std::process::exit(PING_SSH_LEVEL_FAILURE);
     }
 
     if ssh_mode && is_ssh_client_failure(&error) {
-        bssh::diagnosticln!("{error:#}");
+        bssh::diagnosticln!("{}", printable(&format!("{error:#}")));
         std::process::exit(255);
     }
 

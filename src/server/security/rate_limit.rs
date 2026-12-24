@@ -18,10 +18,12 @@
 //! against brute-force attacks. It tracks failed authentication attempts per IP
 //! and automatically bans IPs that exceed the configured threshold.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use ipnetwork::IpNetwork;
 use tokio::sync::RwLock;
 
 /// Configuration for authentication rate limiting.
@@ -30,7 +32,7 @@ use tokio::sync::RwLock;
 /// - `max_attempts`: Maximum failed attempts before ban
 /// - `window`: Time window for counting attempts
 /// - `ban_duration`: How long to ban an IP
-/// - `whitelist`: IPs that are never banned
+/// - `whitelist`: Addresses and networks that are never banned
 /// - `max_tracked_ips`: Maximum IPs to track (prevents memory exhaustion)
 #[derive(Debug, Clone)]
 pub struct AuthRateLimitConfig {
@@ -40,8 +42,8 @@ pub struct AuthRateLimitConfig {
     pub window: Duration,
     /// Ban duration after exceeding max attempts.
     pub ban_duration: Duration,
-    /// Whitelist IPs (never banned). Uses HashSet for O(1) lookups.
-    pub whitelist: HashSet<IpAddr>,
+    /// Addresses and networks that are never banned.
+    pub whitelist: Vec<IpNetwork>,
     /// Maximum number of IPs to track (prevents memory exhaustion).
     /// When exceeded, oldest entries are removed.
     pub max_tracked_ips: usize,
@@ -53,7 +55,7 @@ impl Default for AuthRateLimitConfig {
             max_attempts: 5,
             window: Duration::from_secs(300),       // 5 minutes
             ban_duration: Duration::from_secs(300), // 5 minutes
-            whitelist: HashSet::new(),
+            whitelist: Vec::new(),
             max_tracked_ips: 10000, // Limit memory usage
         }
     }
@@ -72,19 +74,14 @@ impl AuthRateLimitConfig {
             max_attempts,
             window: Duration::from_secs(window_secs),
             ban_duration: Duration::from_secs(ban_duration_secs),
-            whitelist: HashSet::new(),
+            whitelist: Vec::new(),
             max_tracked_ips: 10000,
         }
     }
 
-    /// Add an IP to the whitelist.
-    pub fn add_whitelist(&mut self, ip: IpAddr) {
-        self.whitelist.insert(ip);
-    }
-
-    /// Set the whitelist from a list of IPs.
-    pub fn with_whitelist(mut self, whitelist: Vec<IpAddr>) -> Self {
-        self.whitelist = whitelist.into_iter().collect();
+    /// Set the whitelist from a list of addresses or networks.
+    pub fn with_whitelist(mut self, whitelist: Vec<impl Into<IpNetwork>>) -> Self {
+        self.whitelist = whitelist.into_iter().map(Into::into).collect();
         self
     }
 
@@ -144,36 +141,13 @@ impl AuthRateLimiter {
         }
     }
 
-    /// Check if an IP address is currently banned (non-blocking).
-    ///
-    /// Uses `try_read` on the bans lock so it can be called from
-    /// synchronous trait methods that run inside the tokio runtime
-    /// (e.g. `Server::new_client_with_addr`).
-    ///
-    /// Returns `None` if the lock could not be acquired immediately;
-    /// callers should treat that as "not banned" to avoid rejecting
-    /// legitimate connections under contention.
-    pub fn try_is_banned(&self, ip: &IpAddr) -> Option<bool> {
-        if self.config.whitelist.contains(ip) {
-            return Some(false);
-        }
-
-        let bans = self.bans.try_read().ok()?;
-        if let Some(expiry) = bans.get(ip)
-            && Instant::now() < *expiry
-        {
-            return Some(true);
-        }
-        Some(false)
-    }
-
     /// Check if an IP address is currently banned.
     ///
     /// Returns `true` if the IP is banned and the ban has not expired.
     /// Whitelisted IPs always return `false`.
     pub async fn is_banned(&self, ip: &IpAddr) -> bool {
         // Whitelisted IPs are never banned
-        if self.config.whitelist.contains(ip) {
+        if self.is_whitelisted(ip) {
             return false;
         }
 
@@ -197,7 +171,7 @@ impl AuthRateLimiter {
     /// `false` otherwise.
     pub async fn record_failure(&self, ip: IpAddr) -> bool {
         // Skip whitelisted IPs
-        if self.config.whitelist.contains(&ip) {
+        if self.is_whitelisted(&ip) {
             return false;
         }
 
@@ -394,7 +368,10 @@ impl AuthRateLimiter {
 
     /// Check if an IP is whitelisted.
     pub fn is_whitelisted(&self, ip: &IpAddr) -> bool {
-        self.config.whitelist.contains(ip)
+        self.config
+            .whitelist
+            .iter()
+            .any(|network| network.contains(*ip))
     }
 }
 
@@ -529,7 +506,7 @@ mod tests {
             max_attempts: 3,
             window: Duration::from_millis(50),
             ban_duration: Duration::from_secs(300),
-            whitelist: HashSet::new(),
+            whitelist: Vec::new(),
             max_tracked_ips: 10000,
         };
         let limiter = AuthRateLimiter::new(config);
@@ -557,7 +534,7 @@ mod tests {
             max_attempts: 2,
             window: Duration::from_millis(10),
             ban_duration: Duration::from_millis(10),
-            whitelist: HashSet::new(),
+            whitelist: Vec::new(),
             max_tracked_ips: 10000,
         };
         let limiter = AuthRateLimiter::new(config);

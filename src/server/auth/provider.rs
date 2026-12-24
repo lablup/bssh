@@ -170,6 +170,12 @@ pub trait AuthProvider: Send + Sync {
     /// returning `Ok(true)` and letting authentication fail naturally, or
     /// using timing attack mitigation.
     async fn user_exists(&self, username: &str) -> Result<bool>;
+
+    /// Take over changes of the users that were made after the start. After an
+    /// error, the users of the last successful call stay.
+    async fn reload(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

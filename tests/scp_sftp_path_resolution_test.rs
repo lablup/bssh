@@ -434,7 +434,8 @@ fn scp_chroot_allows_legitimate_nested_create() {
     let resolved = handler
         .resolve_path(&target)
         .expect("legitimate nested create should resolve");
-    assert!(resolved.starts_with(&chroot));
+    // The place itself, without the links on the way to it.
+    assert!(resolved.starts_with(chroot.canonicalize().unwrap()));
 }
 
 #[test]

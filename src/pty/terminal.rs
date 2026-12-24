@@ -14,6 +14,7 @@
 
 //! Terminal state management for PTY sessions.
 
+use std::io::IsTerminal as _;
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError,
     atomic::{AtomicBool, Ordering},
@@ -243,7 +244,7 @@ impl TerminalStateGuard {
         // Reset every terminal mode owned by the remote PTY through the same path
         // used by panic and last-resort cleanup.
         if self.protocol_cleanup_needed {
-            write_terminal_cleanup(&mut std::io::stdout(), &self.protocol_state);
+            reset_terminal(&self.protocol_state);
         }
 
         // Exit raw mode if it's globally active
@@ -272,6 +273,15 @@ impl Drop for TerminalStateGuard {
         {
             eprintln!("Warning: Failed to restore terminal state: {e}");
         }
+    }
+}
+
+/// Reset the modes of the terminal. Output that goes to a file or a pipe (such
+/// as with `-tt`) must not get the sequences: they would change its content.
+fn reset_terminal(state: &ProtocolState) {
+    let mut stdout = std::io::stdout();
+    if stdout.is_terminal() {
+        write_terminal_cleanup(&mut stdout, state);
     }
 }
 
@@ -308,7 +318,7 @@ pub fn force_terminal_cleanup() {
         Err(TryLockError::WouldBlock) => None,
     }
     .unwrap_or_default();
-    write_terminal_cleanup(&mut std::io::stdout(), &state);
+    reset_terminal(&state);
 
     if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
         let _ = disable_raw_mode();
