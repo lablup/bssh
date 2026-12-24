@@ -9,50 +9,39 @@ use std::io::Write as _;
 
 use anyhow::{Context, Result};
 use bssh::cli::SshDumpInvocation;
-use bssh::ssh::ssh_config::{SshConfig, render_resolved_config};
+use bssh::ssh::ssh_config::{SessionContext, SshConfig, render_resolved_config};
 
 /// Resolve and print ssh_config without initializing any connection services.
 pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
-    let mut config = match invocation.config_file.as_deref() {
-        Some(path) if path.as_os_str() == "none" => SshConfig::new(),
-        Some(path) => SshConfig::load_explicit_for_config_dump_with_option_sources(
-            path,
-            &invocation.destination,
-            &invocation.overrides,
-            &invocation.ssh_options,
-        )
-        .await
-        .with_context(|| format!("Failed to load SSH config from {path:?}"))?,
-        None => {
-            SshConfig::load_default_for_config_dump_with_option_sources(
-                &invocation.destination,
-                &invocation.overrides,
-                &invocation.ssh_options,
-            )
-            .await?
-        }
+    let session = SessionContext {
+        command: invocation.command.clone(),
+        fixed_type: invocation.stdio_forward.then_some("none"),
+        has_empty_tag: invocation.has_empty_tag,
+        ..Default::default()
     };
-    if invocation
-        .config_file
-        .as_deref()
-        .is_some_and(|path| path.as_os_str() == "none")
-    {
-        config
-            .apply_cli_options_with_sources(&invocation.overrides, &invocation.ssh_options)
-            .context("Failed to apply command-line SSH options")?;
-    }
+    let config = SshConfig::load_for_destination(
+        invocation.config_file.as_deref(),
+        &invocation.destination,
+        &invocation.overrides,
+        &invocation.ssh_options,
+        session,
+    )
+    .await?;
+    let mut resolved = config.find_host_config(&invocation.destination);
+    // Also in blocks that do not apply, and in files that only this host has.
     if let Some(keyword) = config
         .hosts
         .iter()
         .flat_map(|host| host.unknown_options.keys())
+        .chain(resolved.unknown_options.keys())
         .next()
     {
         anyhow::bail!("Unknown SSH config option '{keyword}'");
     }
-    let mut resolved = config.find_host_config(&invocation.destination);
     if invocation.stdio_forward {
         resolved.clear_all_forwardings.get_or_insert(true);
         resolved.exit_on_forward_failure.get_or_insert(true);
+        resolved.session_type = Some("none".to_string());
     }
     bssh::ssh::ssh_config::warn_unsupported_options(&resolved);
     let rendered = render_resolved_config(&invocation.destination, &resolved)?;

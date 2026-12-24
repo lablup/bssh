@@ -141,6 +141,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("usekeychain", "yes"),
     ("useprivilegedport", "yes"),
     ("user", "given"),
+    ("tag", "given"),
     ("userknownhostsfile", "/given"),
     ("userknownhostsfile2", "/given"),
     ("useroaming", "yes"),
@@ -181,12 +182,12 @@ fn with_options(options: &[&str]) -> SshConfig {
 #[test]
 fn only_the_listed_options_reach_a_jump_host() {
     // An option without an effect here, so that there is a block to filter.
-    let nothing = with_options(&["Port=1"]).find_host_config_for_jump_host("host", None);
+    let nothing = with_options(&["Port=1"]).find_jump_host_config("host", None);
     for (options, reaches) in [(REACHES, true), (DESTINATION_ONLY, false)] {
         for (keyword, value) in options {
             let option = format!("{keyword} {value}");
             let given = with_options(&[&option]);
-            let hop = given.find_host_config_for_jump_host("host", None);
+            let hop = given.find_jump_host_config("host", None);
             let destination = given.find_host_config("host");
             if reaches {
                 assert_eq!(hop, destination, "{option}");
@@ -210,7 +211,7 @@ fn a_block_with_both_kinds_of_options_is_split() {
         "StrictHostKeyChecking=no",
         "StrictHostKeyChecking=yes",
     ]);
-    let hop = given.find_host_config_for_jump_host("host", None);
+    let hop = given.find_jump_host_config("host", None);
     assert_eq!(hop.user_known_hosts_file, None);
     assert_eq!(hop.compression, Some(true));
     // The first value is the one of the command line, also if it is dropped.
@@ -220,7 +221,7 @@ fn a_block_with_both_kinds_of_options_is_split() {
 #[test]
 fn host_key_options_of_the_destination_are_known() {
     let of_destination =
-        |options: &[&str]| destination_host_key_options(&with_options(options).hosts, "host");
+        |options: &[&str]| destination_host_key_options(&with_options(options), "host");
     let nothing = DestinationHostKeyOptions {
         jump_host: "host".into(),
         ..Default::default()
@@ -250,5 +251,5 @@ fn host_key_options_of_the_destination_are_known() {
 
     // ssh_config is no option of the command line.
     let config = SshConfig::parse("Host *\n    UserKnownHostsFile /a\n").unwrap();
-    assert_eq!(destination_host_key_options(&config.hosts, "host"), nothing);
+    assert_eq!(destination_host_key_options(&config, "host"), nothing);
 }

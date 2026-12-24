@@ -1054,10 +1054,7 @@ impl ParallelExecutor {
                 let session_policy = match ssh_config
                     .as_ref()
                     .map(|ssh_config| {
-                        let effective = ssh_config.find_host_config_with_user(
-                            node_clone.config_host(),
-                            node_clone.config_user(),
-                        );
+                        let effective = ssh_config.find_node_config(&node_clone);
                         SessionPolicy::resolve_with_jump_spec(
                             &effective,
                             &node_clone,

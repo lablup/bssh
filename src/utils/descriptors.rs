@@ -29,6 +29,23 @@
 use std::io;
 use std::process::Command;
 
+/// Keep the descriptors that this process has now from all programs that it
+/// starts. It can still use them itself, so `-F <(command)` works.
+///
+/// Its parent may have left them open. They may be secret, and a process that
+/// stays in the background would keep them open. OpenSSH closes them all when it
+/// starts. A program that starts while other threads open descriptors also needs
+/// [`only_standard_streams`].
+#[cfg(unix)]
+pub fn keep_from_children() {
+    // This fails for no descriptor that is open.
+    let _ = close_others_on_exec();
+}
+
+/// Nothing is inherited without a request on other systems.
+#[cfg(not(unix))]
+pub fn keep_from_children() {}
+
 /// Start the program of `command` with its three standard streams only.
 ///
 /// Call this after everything else that the new process has to do, because it
@@ -325,8 +342,11 @@ mod of_unix {
 
     /// Do it for every number that a descriptor can have.
     pub(super) fn one_by_one() -> io::Result<()> {
+        /// Linux allows no more by default. A container may have a limit of a
+        /// billion, which would take minutes.
+        const MAX: libc::c_int = 1 << 20;
         let limit = super::limit::get()?.rlim_cur;
-        let limit = libc::c_int::try_from(limit).unwrap_or(libc::c_int::MAX);
+        let limit = libc::c_int::try_from(limit).unwrap_or(MAX).min(MAX);
         // macOS has a second limit, which the first one may be far above.
         #[cfg(target_os = "macos")]
         // SAFETY: this is one system call without arguments.

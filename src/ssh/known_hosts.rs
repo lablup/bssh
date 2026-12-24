@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::tokio_client::{ProxyMode, ServerCheckMethod, SshConnectionConfig};
-use sha1::{Digest as _, Sha1};
-use std::fmt::Write as _;
+use super::tokens::{canonical_host, connection_hash};
+use super::tokio_client::{ServerCheckMethod, SshConnectionConfig};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -205,25 +204,16 @@ pub(crate) fn expand_known_hosts_path(
         .host_key_alias
         .as_deref()
         .unwrap_or(original_host);
-    let jump_host = match connection_config.proxy_mode.as_ref() {
-        Some(ProxyMode::Jump(jump)) => jump.as_str(),
-        _ => "",
-    };
+    let jump_host = connection_config.last_jump_host();
     let port = port.to_string();
-    let mut hasher = Sha1::new();
-    for value in [
-        local_hostname.as_str(),
-        hostname,
-        port.as_str(),
+    let canonical_host = canonical_host(hostname);
+    let connection_hash = connection_hash(
+        &local_hostname,
+        &canonical_host,
+        &port,
         remote_username,
-        jump_host,
-    ] {
-        hasher.update(value.as_bytes());
-    }
-    let mut connection_hash = String::with_capacity(40);
-    for byte in hasher.finalize() {
-        let _ = write!(connection_hash, "{byte:02x}");
-    }
+        &jump_host,
+    );
     let mut expanded = String::with_capacity(template.len());
     let mut chars = template.chars().peekable();
 
@@ -283,8 +273,9 @@ pub(crate) fn expand_known_hosts_path(
                 };
                 expanded.push_str(home);
             }
-            'h' => expanded.push_str(hostname),
+            'h' => expanded.push_str(&canonical_host),
             'i' => expanded.push_str(&local_uid()),
+            'j' => expanded.push_str(&jump_host),
             'k' => expanded.push_str(host_key_alias),
             'L' => expanded.push_str(local_hostname_short),
             'l' => expanded.push_str(&local_hostname),
@@ -456,6 +447,8 @@ pub(crate) fn read_known_hosts_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::tokio_client::ProxyMode;
+    use sha1::{Digest as _, Sha1};
 
     #[test]
     fn test_strict_host_key_checking_from_str() {
@@ -705,6 +698,22 @@ mod tests {
             expand_known_hosts_path("~/.ssh/other", &config, "node", 22, "remote"),
             Some(home.join(".ssh/other").to_string_lossy().into_owned())
         );
+    }
+
+    #[test]
+    fn a_known_hosts_path_can_have_the_name_of_the_last_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let expand = |mode| {
+            let config = SshConnectionConfig::new().with_proxy_mode(mode);
+            expand_known_hosts_path("/tmp/%j-%C", &config, "node", 22, "remote").unwrap()
+        };
+        let direct = expand(None);
+        assert!(direct.starts_with("/tmp/-"), "{direct}");
+        let jump = |hosts: &str| expand(Some(ProxyMode::Jump(hosts.into())));
+        let through_inner = jump("inner");
+        assert!(through_inner.starts_with("/tmp/inner-"), "{through_inner}");
+        assert_eq!(jump("a@outer:1,b@inner:2"), through_inner);
+        assert_ne!(jump("inner,outer")[10..], through_inner[10..]);
     }
 
     #[test]

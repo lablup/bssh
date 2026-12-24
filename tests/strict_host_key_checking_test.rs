@@ -880,10 +880,9 @@ async fn skipped_names_are_shown_with_v() {
     }
 }
 
-// ------------------------- settings that several hosts cannot have completely
+// --------------------------------------- settings that depend on the host
 
-/// `%h` and similar tokens have no value before the hosts are known. The others
-/// do, so `%d` works.
+/// `%h` and similar tokens select the file of each host, and `%d` works too.
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_of_an_include_path_do_not_lose_the_file() {
     let network = Network::start("", "").await;
@@ -910,11 +909,13 @@ async fn tokens_of_an_include_path_do_not_lose_the_file() {
     let (_, output) = network.run("exec", false, &[]).await;
     assert_eq!(network.take_result(), [STORED; 2], "{output}");
     network.work.write_private(".ssh/hosts/one", strict);
-    for (path, message) in [
-        ("hosts/%h", "one destination"),
-        ("hosts/%Z", "%Z"),
-        ("hosts/one%", "Incomplete"),
-    ] {
+    network.work.write_private(".ssh/hosts/127.0.0.1", strict);
+    for (mode, from_cluster) in [("exec", false), ("exec", true), ("pdsh", false)] {
+        let (_, output) = network.run(mode, from_cluster, &[]).await;
+        let context = format!("{mode}, cluster {from_cluster}: {output}");
+        assert_eq!(network.take_result(), [REFUSED, STORED], "{context}");
+    }
+    for (path, message) in [("hosts/%Z", "%Z"), ("hosts/one%", "Incomplete")] {
         include(path);
         for (mode, from_cluster) in [("exec", false), ("exec", true), ("pdsh", false)] {
             let (success, output) = network.run(mode, from_cluster, &[]).await;
@@ -931,40 +932,34 @@ async fn tokens_of_an_include_path_do_not_lose_the_file() {
     assert_eq!(network.take_result()[0], REFUSED, "{output}");
 }
 
-/// Several hosts have no shell for `Match exec`. A block that is lost for this
-/// reason is reported once, and only if the condition was needed.
+/// `Match exec` uses the shell of the user, also with several hosts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_match_exec_that_needs_a_shell_is_a_warning_with_several_hosts() {
+async fn a_match_exec_with_shell_syntax_applies_with_several_hosts() {
     let network = Network::start("", "").await;
-    for (condition, warned) in [
-        ("originalhost one,127.0.0.1 exec \"true | cat\"", true),
-        ("originalhost one,127.0.0.1 exec \"/bin/sh -c true\"", true),
-        ("originalhost one,127.0.0.1 exec \"test -d $HOME\"", true),
-        ("originalhost one,127.0.0.1 exec \"test -d ~\"", true),
-        ("originalhost one,127.0.0.1 exec \"! false\"", true),
-        ("originalhost one,127.0.0.1 exec \"test a = '$b'\"", false),
-        ("originalhost one,127.0.0.1 exec \"false\"", false),
-        ("originalhost other exec \"true | cat\"", false),
+    for (condition, first) in [
+        ("originalhost one,127.0.0.1 exec \"true | cat\"", REFUSED),
+        (
+            "originalhost one,127.0.0.1 exec \"/bin/sh -c true\"",
+            REFUSED,
+        ),
+        ("originalhost one,127.0.0.1 exec \"test -d $HOME\"", REFUSED),
+        ("originalhost one,127.0.0.1 exec \"test -d ~\"", REFUSED),
+        ("originalhost one,127.0.0.1 exec \"! false\"", REFUSED),
+        ("originalhost one,127.0.0.1 exec \"test a = '$b'\"", STORED),
+        ("originalhost one,127.0.0.1 exec \"false\"", STORED),
+        ("originalhost other exec \"true | cat\"", STORED),
     ] {
         let block = format!("Match {condition}\n StrictHostKeyChecking yes");
         network.configure(&block, "", "");
         for from_cluster in [false, true] {
             let (_, output) = network.run("exec", from_cluster, &[]).await;
             let context = format!("{condition}: {output}");
-            assert_eq!(network.take_result(), [STORED; 2], "{context}");
-            let count = output.matches("Warning: Match exec").count();
-            assert_eq!(count, usize::from(warned), "{context}");
+            assert_eq!(network.take_result(), [first, STORED], "{context}");
+            assert!(!output.contains("Match exec"), "{context}");
         }
+        let (_, output) = network.run_args(&["one", "true"]).await;
+        assert_eq!(network.take_result()[0], first, "{condition}: {output}");
     }
-    // One destination has a shell.
-    network.configure(
-        "Match originalhost one exec \"true | cat\"\n StrictHostKeyChecking yes",
-        "",
-        "",
-    );
-    let (_, output) = network.run_args(&["one", "true"]).await;
-    assert_eq!(network.take_result()[0], REFUSED, "{output}");
-    assert!(!output.contains("Match exec"), "{output}");
 }
 
 // ------------------------------------------------------------ system-wide file
