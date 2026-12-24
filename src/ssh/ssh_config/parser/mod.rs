@@ -36,6 +36,8 @@ pub(super) use core::{
 };
 #[cfg(test)]
 pub(super) use core::{parse, parse_from_file_for_host_at_with_diagnostics};
+#[cfg(test)]
+pub(super) use options::accepted_keywords;
 
 // Re-export helper functions that might be used elsewhere
 

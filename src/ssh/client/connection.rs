@@ -226,7 +226,7 @@ impl SshClient {
         &self,
         jump_hosts: &[crate::jump::parser::JumpHost],
         auth_method: &AuthMethod,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: Option<StrictHostKeyChecking>,
         key_path: Option<&Path>,
         use_agent: bool,
         use_password: bool,
@@ -255,7 +255,7 @@ impl SshClient {
                 &self.username,
                 auth_method.clone(),
                 key_path,
-                Some(strict_mode),
+                strict_mode,
                 use_agent,
                 use_password,
             )
@@ -280,7 +280,7 @@ impl SshClient {
     pub(super) async fn establish_connection(
         &self,
         auth_method: &AuthMethod,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: Option<StrictHostKeyChecking>,
         jump_hosts_spec: Option<&str>,
         key_path: Option<&Path>,
         use_agent: bool,
@@ -296,6 +296,8 @@ impl SshClient {
             .unwrap_or_default()
             .with_session_purpose(session_purpose);
         let ssh_connection_config = Some(&selected_config);
+        // Without an override, each host has the mode of its own configuration.
+        let direct_strict_mode = strict_mode.unwrap_or(selected_config.strict_host_key_checking);
         let jump_hosts_spec = client_jump_spec(&selected_config, jump_hosts_spec);
 
         if let Some(jump_spec) = jump_hosts_spec {
@@ -308,7 +310,7 @@ impl SshClient {
                 tracing::debug!("No valid jump hosts found, using direct connection");
                 self.connect_direct(
                     auth_method,
-                    strict_mode,
+                    direct_strict_mode,
                     connect_timeout_seconds,
                     ssh_connection_config,
                 )
@@ -346,7 +348,7 @@ impl SshClient {
             tracing::debug!("Using direct connection (no jump hosts)");
             self.connect_direct(
                 auth_method,
-                strict_mode,
+                direct_strict_mode,
                 connect_timeout_seconds,
                 ssh_connection_config,
             )

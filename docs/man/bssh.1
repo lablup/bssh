@@ -107,13 +107,8 @@ Applies to the destination only, not to jump hosts (see
 .BR \-o " " \fIoption\fR
 SSH options in key=value format (e.g., -o StrictHostKeyChecking=no)
 Can be specified multiple times.
-.BR Port ,
-.BR User ,
-.B HostName
-and
-.B HostKeyAlias
-apply to the destination only, not to jump hosts (see
-.BR \-J ).
+The options apply to the destination. Jump hosts use only the ones that are listed under
+.BR \-J .
 
 .TP
 .BR \-F " " \fIconfigfile\fR
@@ -168,6 +163,117 @@ blocks are evaluated for each jump host with its own name and user, so
 selects
 .BR "Match user spec" .
 With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results.
+.IP
+.B Options for jump hosts.
+OpenSSH gives a jump host no
+.B \-o
+option and no
+.BR \-i ,
+.BR \-c ,
+.BR \-m ,
+.B \-C
+or
+.BR \-b .
+bssh differs for the options in this list, which apply to the destination and to every jump host:
+.RS
+.IP \(bu 2
+.BR BatchMode=yes .
+The value no applies to the destination only.
+.IP \(bu 2
+.BR StrictHostKeyChecking=yes ,
+also written as true. All other values apply to the destination only. The flag
+.B \-\-strict\-host\-key\-checking
+applies to all hosts with every value.
+.IP \(bu 2
+.BR RevokedHostKeys .
+The files of a jump host in ssh_config are used too. The value none applies to the destination only.
+.IP \(bu 2
+.BR IdentityFile ,
+.BR CertificateFile ,
+.BR IdentitiesOnly ,
+.BR SecurityKeyProvider ,
+and
+.BR \-i .
+.IP \(bu 2
+.BR Ciphers ,
+.BR MACs ,
+.BR KexAlgorithms ,
+.BR Compression ,
+.BR ConnectTimeout ,
+.BR ConnectionAttempts ,
+.BR ServerAliveInterval ,
+.BR ServerAliveCountMax ,
+.BR AddressFamily ,
+.BR BindAddress ,
+.BR RekeyLimit ,
+.BR LogLevel ,
+and
+.BR \-c ,
+.BR \-m ,
+.BR \-C ,
+.BR \-b .
+.RE
+.IP
+Every other option applies to the destination only, for example
+.BR UserKnownHostsFile ,
+.BR GlobalKnownHostsFile ,
+.BR KnownHostsCommand ,
+.BR HostKeyAlgorithms ,
+.BR PubkeyAuthentication ,
+.B PasswordAuthentication
+and
+.BR AddKeysToAgent .
+To set one for a jump host, use a block in ssh_config that matches the jump host:
+.IP
+.nf
+Host bastion
+    UserKnownHostsFile ~/.ssh/known_hosts_bastion
+    StrictHostKeyChecking yes
+.fi
+.IP
+Because
+.B \-o UserKnownHostsFile
+and
+.B \-o GlobalKnownHostsFile
+do not apply to a jump host, a key that is only in such a file is unknown for it.
+If the jump host is refused for this reason, a message names the option and the
+file.
+.IP
+A jump host is also refused if such a file speaks against its key. The message
+names the option, the file and the line. A key that the file marks as
+.BR @revoked ,
+or whose certificate is signed by a revoked authority, is refused in every mode,
+also if the files of the jump host trust it. A key that is new to these is refused
+if the file has only other keys for the jump host, also of another type, or a key
+that cannot be read, or if the file trusts the authority of a certificate that is
+not valid. With
+.B StrictHostKeyChecking no
+for the jump host, such a key is accepted, but not stored. With
+.B CheckHostIP yes
+for the jump host, its address is looked up too. If the jump host has keys of
+several types and its own files have none,
+.B bssh
+asks for a type that the file has. A file that cannot be read, or is not a regular
+file, refuses the jump host in every mode. A file without a line for the jump host,
+or one that does not exist, changes nothing.
+.IP
+.B StrictHostKeyChecking yes
+in the ssh_config block of the destination does not apply to its jump hosts. If a
+new key of a jump host is stored and accepted for this reason, a warning appears.
+.IP
+.B \-o PasswordAuthentication=no
+does not keep the password of
+.B \-\-password
+from a jump host, and
+.B \-o PubkeyAuthentication=no
+does not keep your keys from it, also not those in the agent. The same is true for
+.B \-o PreferredAuthentications
+and
+.BR "\-o PubkeyAcceptedAlgorithms" .
+Set these options in a block for the jump host to restrict what it gets.
+.B \-o IdentitiesOnly=yes
+limits the keys for all hosts, and no lifts the limit for all of them, also if
+ssh_config sets it for the jump host.
 
 .TP
 .BR \-Q " " \fIquery_option\fR
@@ -1010,9 +1116,12 @@ it, and accept-new. This is the same for one host and for several (\-H,
 \-\-cluster, pdsh mode, file transfers), so hosts in one run can have different
 modes.
 .IP
-Jump hosts use the mode of the destination. With \-H, \-\-cluster and in pdsh
-mode, no from \-o or ssh_config does not apply to jump hosts, which stay at
-accept-new. The flag applies to them.
+Each jump host has its own mode, also with one destination. The flag applies to
+it with every value, and
+.B \-o StrictHostKeyChecking
+only with yes. Else the Host or Match block of ssh_config that applies to the
+jump host decides, and else it is accept-new. The mode that ssh_config gives the
+destination does not apply to its jump hosts.
 .IP
 Any other value is an error, and so are a line that bssh cannot parse and a file
 that it cannot read, also in ~/.ssh/config, /etc/ssh/ssh_config and the files

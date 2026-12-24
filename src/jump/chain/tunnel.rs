@@ -80,7 +80,6 @@ pub(super) async fn connect_through_tunnel(
     use_agent: bool,
     use_password: bool,
     pre_collected_password: Option<Arc<Password>>,
-    strict_mode: StrictHostKeyChecking,
     rate_limiter: &ConnectionRateLimiter,
     ssh_connection_config: &SshConnectionConfig,
 ) -> Result<Client> {
@@ -182,7 +181,7 @@ pub(super) async fn connect_through_tunnel(
 
     // SECURITY: Always verify host keys for jump hosts to prevent MITM attacks
     let check_method = crate::ssh::known_hosts::get_check_method_for_target(
-        strict_mode,
+        ssh_connection_config.strict_host_key_checking,
         ssh_connection_config,
         &jump_host.host,
         jump_host.effective_port(),

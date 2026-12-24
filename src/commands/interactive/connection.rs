@@ -258,7 +258,8 @@ impl InteractiveCommand {
                 &node.username,
                 auth_method.clone(),
                 self.key_path.as_deref(),
-                Some(target_config.strict_host_key_checking),
+                // Each host has its own mode.
+                None,
                 self.use_agent,
                 self.use_password,
             );
@@ -1137,6 +1138,15 @@ Host effective-alpha
             !is_auth_error_for_password_fallback(&error),
             "HostKeyRevoked should NOT trigger password fallback (host key issue)"
         );
+        let error = SshError::JumpHostKeyRefused {
+            jump_host: "bastion".to_string(),
+            option: "UserKnownHostsFile",
+            file: "/given".to_string(),
+            line: Some(3),
+            reason: crate::ssh::tokio_client::JumpHostKeyRefusal::Revoked,
+        };
+        assert!(!is_auth_error_for_password_fallback(&error));
+        assert!(error.is_ssh_client_failure());
     }
 
     #[test]

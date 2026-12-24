@@ -32,6 +32,7 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
+use super::jump_host_key::JumpHostKeyCheck;
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
@@ -41,7 +42,9 @@ use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
+use crate::ssh::ssh_config::{
+    AddKeysToAgent, DestinationHostKeyOptions, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig,
+};
 use crate::ssh::{SessionPurpose, SshConfig};
 
 /// Default keepalive interval in seconds.
@@ -157,10 +160,8 @@ pub struct SshConnectionConfig {
     pub session_purpose: SessionPurpose,
 
     /// How the host key is checked: the command-line flag, else
-    /// `StrictHostKeyChecking` of this host, else `accept-new`.
-    ///
-    /// A jump host has a value here too, but `JumpHostChain` does not use it
-    /// yet. It uses the one of the destination.
+    /// `StrictHostKeyChecking` of this host, else `accept-new`. A jump host has
+    /// its own value.
     pub strict_host_key_checking: StrictHostKeyChecking,
 
     /// Raw `UserKnownHostsFile` values selected for this host.
@@ -210,6 +211,9 @@ pub struct SshConnectionConfig {
     pub forwarding_plan: ForwardingPlan,
     /// Effective byte/time policy for SSH transport key exchange.
     pub rekey_limit: RekeyLimit,
+    /// For a jump host, host key settings that only the destination uses. A key
+    /// that is new to the files of the jump host must not contradict them.
+    pub destination_host_key_options: Option<DestinationHostKeyOptions>,
 }
 
 impl Default for SshConnectionConfig {
@@ -252,6 +256,7 @@ impl Default for SshConnectionConfig {
             auth_policy: SshAuthenticationPolicy::default(),
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
+            destination_host_key_options: None,
         }
     }
 }
@@ -266,8 +271,8 @@ type ResolvedDestinations = HashMap<(String, Option<String>), SshHostConfig>;
 /// [`resolve_for_host`](Self::resolve_for_host) at the last responsible moment
 /// so `Host <name>` blocks apply to the actual destination instead of a
 /// once-per-dispatch fallback. A `JumpHostChain` resolves its jump hosts in the
-/// same way, but without the `HostName`, `User`, `Port` and `HostKeyAlias` of the
-/// command line, which mean the destination.
+/// same way, but most `-o` options of the command line mean the destination and
+/// are left out.
 #[derive(Debug, Clone, Default)]
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
@@ -283,7 +288,6 @@ pub struct SshConnectionConfigResolver {
     cli_quiet: bool,
     cli_host_key_alias: Option<String>,
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
-    always_check_jump_hosts: bool,
     cli_proxy_jump: Option<String>,
     yaml_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
@@ -402,26 +406,6 @@ impl SshConnectionConfigResolver {
         self
     }
 
-    /// Keep checking jump hosts for a destination with `StrictHostKeyChecking no`,
-    /// unless the mode comes from `--strict-host-key-checking`.
-    #[must_use]
-    pub fn with_jump_hosts_always_checked(mut self, always: bool) -> Self {
-        self.always_check_jump_hosts = always;
-        self
-    }
-
-    /// The mode for the jump hosts of a destination with the mode `destination`.
-    pub(crate) fn jump_host_strict_mode(
-        &self,
-        destination: StrictHostKeyChecking,
-    ) -> StrictHostKeyChecking {
-        if self.always_check_jump_hosts && destination == StrictHostKeyChecking::No {
-            self.cli_strict_host_key_checking.unwrap_or_default()
-        } else {
-            destination
-        }
-    }
-
     #[must_use]
     pub fn with_cli_proxy_jump(mut self, jump: Option<String>) -> Self {
         if let Some(config) = self.fixed_config.as_mut() {
@@ -505,8 +489,8 @@ impl SshConnectionConfigResolver {
 
     /// Resolve the settings of a jump host. `user` is the one of the jump
     /// specification, if any. As in OpenSSH, it selects `Match user` blocks, and
-    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
-    /// destination, so they are not used here.
+    /// the options of the command line mean the destination. The man page lists
+    /// the ones that are used here too, under `-J`.
     ///
     /// `Match` blocks that were already evaluated for a single destination while
     /// the ssh_config was loaded keep that result.
@@ -527,7 +511,19 @@ impl SshConnectionConfigResolver {
             .unzip();
         let settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
-            None => self.resolve(&hop.host, host_config, None),
+            None => {
+                let has_mode = self.cli_strict_host_key_checking.is_some()
+                    || host_config
+                        .as_ref()
+                        .is_some_and(|config| config.strict_host_key_checking.is_some());
+                let mut settings = self.resolve(&hop.host, host_config, None);
+                settings.destination_host_key_options = self.ssh_config.as_ref().map(|config| {
+                    let mut options = config.destination_host_key_options(&hop.host);
+                    options.jump_host_has_default_mode = !has_mode;
+                    options
+                });
+                settings
+            }
         };
         (settings, endpoint.unwrap_or_else(|| hop.clone()))
     }
@@ -2978,6 +2974,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     ca_signature_algorithms: Vec<String>,
     /// Expanded `RevokedHostKeys` files, if configured.
     revoked_host_keys: RevokedHostKeysPolicy,
+    /// For a jump host, the look into the files that only the destination uses.
+    jump_host_key_check: Option<JumpHostKeyCheck>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3069,6 +3067,7 @@ impl KnownHostRuntimePolicy {
             ca_signature_algorithms: super::algorithms::resolve_ca_signature_algorithms(&[])
                 .unwrap_or_default(),
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
+            jump_host_key_check: None,
         }
     }
 
@@ -3087,6 +3086,14 @@ impl KnownHostRuntimePolicy {
             crate::ssh::known_hosts::user_known_hosts_paths(config, target_host, port, username);
         let known_hosts_paths =
             crate::ssh::known_hosts::read_known_hosts_paths(config, target_host, port, username);
+        // An unresolvable policy selects no algorithm, so every host
+        // certificate is refused rather than one silently accepted.
+        let ca_signature_algorithms =
+            super::algorithms::resolve_ca_signature_algorithms(&config.ca_signature_algorithms)
+                .unwrap_or_else(|error| {
+                    tracing::error!("Invalid CASignatureAlgorithms: {error}");
+                    Vec::new()
+                });
         Self {
             hash_known_hosts: config.hash_known_hosts,
             check_host_ip: config.check_host_ip,
@@ -3100,21 +3107,21 @@ impl KnownHostRuntimePolicy {
             target_port: port,
             original_host: original_host.to_string(),
             proxy_jump,
+            jump_host_key_check: JumpHostKeyCheck::new(
+                config,
+                (target_host, port),
+                username,
+                &known_hosts_paths,
+                &rotation_paths,
+                &ca_signature_algorithms,
+            ),
             rotation_paths: Some(rotation_paths),
             known_hosts_paths,
             host_key_algorithms: config
                 .host_key_preferences
                 .clone()
                 .unwrap_or_else(|| super::algorithms::default_host_key_algorithms().to_vec()),
-            // An unresolvable policy selects no algorithm, so every host
-            // certificate is refused rather than one silently accepted.
-            ca_signature_algorithms: super::algorithms::resolve_ca_signature_algorithms(
-                &config.ca_signature_algorithms,
-            )
-            .unwrap_or_else(|error| {
-                tracing::error!("Invalid CASignatureAlgorithms: {error}");
-                Vec::new()
-            }),
+            ca_signature_algorithms,
             revoked_host_keys: RevokedHostKeysPolicy::from_templates(
                 &config.revoked_host_keys,
                 config,
@@ -3131,6 +3138,8 @@ struct HostVerification {
     accepted: bool,
     eligible_for_rotation: bool,
     skip_address_check: bool,
+    /// Accepted because `KnownHostsCommand` or DNS knows the key.
+    vouched: bool,
 }
 
 impl HostVerification {
@@ -3139,6 +3148,7 @@ impl HostVerification {
             accepted,
             eligible_for_rotation: accepted && !matches!(method, ServerCheckMethod::NoCheck),
             skip_address_check: false,
+            vouched: false,
         }
     }
 
@@ -3147,6 +3157,7 @@ impl HostVerification {
             accepted: true,
             eligible_for_rotation: false,
             skip_address_check: false,
+            vouched: true,
         }
     }
 
@@ -3155,6 +3166,7 @@ impl HostVerification {
             accepted: true,
             eligible_for_rotation: true,
             skip_address_check: true,
+            vouched: true,
         }
     }
 }
@@ -3474,6 +3486,11 @@ pub(crate) async fn apply_known_hosts_command_order(
         }
     }
 
+    if known_algorithms.is_empty()
+        && let Some(check) = &policy.jump_host_key_check
+    {
+        known_algorithms = check.known_algorithms();
+    }
     prefer_known_host_algorithms(config, &known_algorithms);
     Ok(())
 }
@@ -3485,8 +3502,10 @@ fn known_host_algorithms_from_paths(
 ) -> Result<Vec<ssh_key::Algorithm>, super::Error> {
     let mut algorithms = Vec::new();
     for path in paths {
-        let data = match std::fs::read_to_string(path) {
-            Ok(data) => data,
+        let data = match super::host_verification::read_known_hosts(path) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            // A symbolic link to nothing counts when the key is checked.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 tracing::error!("Could not read known_hosts file '{path}' for ORDER: {error}");
@@ -4310,6 +4329,37 @@ impl ClientHandler {
         server_key: &russh::keys::PublicKeyOrCertificate,
         trust: &mut super::host_verification::HostKeyTrust,
     ) -> Result<bool, super::Error> {
+        let result = self.preflight_with_own_settings(server_key, trust).await;
+        let Some(check) = &self.policy.jump_host_key_check else {
+            return result;
+        };
+        match &result {
+            Ok(true) => {
+                let alias = match &self.server_check {
+                    ServerCheckMethod::HostKeyAlias { alias, .. } => Some(alias.as_str()),
+                    _ => None,
+                };
+                let address = check_host_ip_address(&self.policy, self.host, alias);
+                let address = address.as_deref().map(|it| (it, self.host.port()));
+                if !check.ensure_not_contradicted(server_key, address, trust.vouched)? {
+                    trust.forget();
+                }
+            }
+            Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
+                check.explain_refusal(server_key);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// [`Self::preflight_server_key`] without the files that only the
+    /// destination uses.
+    async fn preflight_with_own_settings(
+        &mut self,
+        server_key: &russh::keys::PublicKeyOrCertificate,
+        trust: &mut super::host_verification::HostKeyTrust,
+    ) -> Result<bool, super::Error> {
         let mut method = &self.server_check;
         let mut host_key_alias = None;
         while let ServerCheckMethod::HostKeyAlias {
@@ -4388,6 +4438,7 @@ impl ClientHandler {
                         // OpenSSH skips UpdateHostKeys when the host proved
                         // itself with a certificate.
                         trust.rotation_allowed = false;
+                        trust.vouched = true;
                         return Ok(true);
                     }
                     super::host_certificate::CertificateVerdict::NoMatchingAuthority => {
@@ -4557,6 +4608,7 @@ impl ClientHandler {
 
         trust.verified_key = Some(server_public_key.clone());
         trust.rotation_allowed = verification.eligible_for_rotation;
+        trust.vouched = verification.vouched;
         Ok(true)
     }
 }
@@ -5930,16 +5982,23 @@ mod strict_host_key_checking_tests {
         };
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config.clone()));
         assert_eq!(modes(&resolver), [Yes, No, Yes, AcceptNew]);
-        let hop = resolver.resolve_for_jump_host("strict", None);
-        assert_eq!(hop.strict_host_key_checking, Yes);
+        let hops = |resolver: &SshConnectionConfigResolver| {
+            ["strict", "open", "other"].map(|host| {
+                let hop = resolver.resolve_for_jump_host(host, None);
+                hop.strict_host_key_checking
+            })
+        };
+        assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);
 
         config
             .apply_cli_options(&["StrictHostKeyChecking=no".into()])
             .unwrap();
         let resolver = resolver.with_ssh_config(Some(config));
         assert_eq!(modes(&resolver), [No; 4]);
+        assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);
         let resolver = resolver.with_cli_strict_host_key_checking(Some(AcceptNew));
         assert_eq!(modes(&resolver), [AcceptNew; 4]);
+        assert_eq!(hops(&resolver), [AcceptNew; 3]);
     }
 
     #[test]
@@ -5954,19 +6013,6 @@ mod strict_host_key_checking_tests {
         assert_eq!(mode(&node), StrictHostKeyChecking::AcceptNew);
         let node = node.with_default_user(true);
         assert_eq!(mode(&node), StrictHostKeyChecking::Yes);
-    }
-
-    #[test]
-    fn a_configured_no_does_not_lower_the_jump_hosts_of_several_destinations() {
-        use StrictHostKeyChecking::{AcceptNew, No, Yes};
-        let resolver = SshConnectionConfigResolver::new();
-        assert_eq!(resolver.jump_host_strict_mode(No), No);
-        let several = resolver.with_jump_hosts_always_checked(true);
-        for (destination, hop) in [(No, AcceptNew), (AcceptNew, AcceptNew), (Yes, Yes)] {
-            assert_eq!(several.jump_host_strict_mode(destination), hop);
-        }
-        let flag = several.with_cli_strict_host_key_checking(Some(No));
-        assert_eq!(flag.jump_host_strict_mode(No), No);
     }
 
     /// `mkdir` succeeds only once, so a second lookup would find `accept-new`.

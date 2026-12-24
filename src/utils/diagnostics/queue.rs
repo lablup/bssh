@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
@@ -241,18 +241,6 @@ impl State {
     }
 }
 
-fn write_line(destination: &Destination, bytes: &[u8]) -> io::Result<()> {
-    if let Some(file) = destination {
-        let mut file = &**file;
-        file.write_all(bytes)?;
-        file.flush()
-    } else {
-        let mut stderr = io::stderr().lock();
-        stderr.write_all(bytes)?;
-        stderr.flush()
-    }
-}
-
 /// Queue `bytes`. The answer comes when they are written, or fails when nobody
 /// has to wait for that. Returns `None` if there is no thread to write them.
 pub(super) fn add(
@@ -264,7 +252,7 @@ pub(super) fn add(
     let is_running = *IS_RUNNING.get_or_init(|| {
         std::thread::Builder::new()
             .name("bssh-log".to_string())
-            .spawn(|| QUEUE.run(write_line))
+            .spawn(|| QUEUE.run(|file, bytes| super::write_to(file.as_deref(), bytes)))
             .is_ok()
     });
     is_running.then(|| QUEUE.add(destination, bytes, wait))
