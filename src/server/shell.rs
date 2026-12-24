@@ -24,24 +24,29 @@
 //! - A shell process running on the slave side of the PTY
 //! - Bidirectional I/O forwarding between SSH channel and PTY master
 //!
+//! A client that asks for no terminal (`ssh -T host`, or `ssh host < script`)
+//! gets a shell with pipes instead, see [`spawn_without_terminal`]. Its output
+//! arrives unchanged and apart from its errors, and it ends with its input.
+//!
 //! # I/O Strategy
 //!
 //! One task per shell moves the data. It reads the client's input from its own
 //! half of the channel, so a program that does not read its terminal stops only
 //! this channel: the client may send one more window, and the connection and
-//! its other channels go on. Output goes through the [`Handle`] of the
-//! connection. Both directions run at the same time, because each may have to
-//! wait for the other side.
+//! its other channels go on. The same holds for the output and a client that
+//! does not read, see [`super::program_io`]. Both directions run at the same
+//! time, because each may have to wait for the other side.
 
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use russh::server::{Handle, Msg};
-use russh::{Channel, ChannelId, ChannelMsg};
-use tokio::process::Child;
+use russh::ChannelId;
+use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
+use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use super::pty::{PtyConfig, PtyMaster};
 use crate::shared::auth_types::UserInfo;
 
@@ -58,10 +63,55 @@ const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
 /// How long a shell may take to end after its client has left.
 const HANGUP_GRACE: Duration = Duration::from_secs(5);
 
-/// The end-of-file character of a terminal, and the time after which it is
-/// typed again when the shell goes on.
-const TERMINAL_EOF: &[u8] = b"\x04";
-const EOF_INTERVAL: Duration = Duration::from_millis(500);
+/// The login shell of a user in its home directory, without its input and
+/// output. It leads a session of its own.
+fn login_shell(user_info: &UserInfo) -> Result<Command> {
+    let (shell, home_dir) = (&user_info.shell, &user_info.home_dir);
+    if !shell.exists() {
+        anyhow::bail!("Shell does not exist: {}", shell.display());
+    }
+    let mut command = Command::new(shell);
+    command
+        // Login shell flag
+        .arg("-l")
+        .env_clear()
+        .env("HOME", home_dir)
+        .env("USER", &user_info.username)
+        .env("LOGNAME", &user_info.username)
+        .env("SHELL", shell)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        .current_dir(home_dir)
+        .kill_on_drop(true);
+    // SAFETY: setsid() is async-signal-safe and the closure allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid()?;
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+fn spawn(mut command: Command, user_info: &UserInfo) -> Result<Child> {
+    let child = command.spawn().context("Failed to spawn shell process")?;
+    tracing::info!(
+        shell = %user_info.shell.display(),
+        home = %user_info.home_dir.display(),
+        user = %user_info.username,
+        "Shell process spawned"
+    );
+    Ok(child)
+}
+
+/// Start a shell with pipes, for a client that asked for no terminal.
+pub fn spawn_without_terminal(user_info: &UserInfo) -> Result<Child> {
+    let mut command = login_shell(user_info)?;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn(command, user_info)
+}
 
 /// Shell session managing PTY and shell process.
 ///
@@ -104,16 +154,8 @@ impl ShellSession {
 
     /// Spawn the shell process.
     async fn spawn_shell(&self, user_info: &UserInfo) -> Result<Child> {
-        let term = self.pty.config().term.clone();
-
-        let shell = user_info.shell.clone();
-        let home_dir = user_info.home_dir.clone();
-        let username = user_info.username.clone();
-
-        // Validate shell path exists
-        if !shell.exists() {
-            anyhow::bail!("Shell does not exist: {}", shell.display());
-        }
+        let mut command = login_shell(user_info)?;
+        command.env("TERM", &self.pty.config().term);
 
         // This function closes all copies, so that only the shell and its
         // programs hold the terminal.
@@ -122,61 +164,21 @@ impl ShellSession {
             .take_slave()
             .context("The terminal already has a program")?;
         let copy = || slave.try_clone().context("Failed to duplicate slave PTY");
-        let (stdin, stdout, stderr) = (copy()?, copy()?, copy()?);
+        command.stdin(copy()?).stdout(copy()?).stderr(copy()?);
 
-        let mut cmd = tokio::process::Command::new(&shell);
-
-        // Login shell flag
-        cmd.arg("-l");
-
-        // Set up environment
-        cmd.env_clear();
-        cmd.env("HOME", &home_dir);
-        cmd.env("USER", &username);
-        cmd.env("LOGNAME", &username);
-        cmd.env("SHELL", &shell);
-        cmd.env("TERM", &term);
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-
-        // Set working directory
-        cmd.current_dir(&home_dir);
-
-        cmd.stdin(stdin);
-        cmd.stdout(stdout);
-        cmd.stderr(stderr);
-
-        // Enable process group management
-        cmd.kill_on_drop(true);
-
-        // Create new session and set controlling terminal
-        // SAFETY: These are standard POSIX operations for setting up a PTY session
+        // SAFETY: ioctl() and last_os_error() are async-signal-safe. This runs
+        // after the setsid() of `login_shell`.
         unsafe {
-            cmd.pre_exec(|| {
-                // Create new session (become session leader)
-                nix::unistd::setsid().map_err(|e| std::io::Error::other(e.to_string()))?;
-
-                // Set controlling terminal
+            command.pre_exec(|| {
                 // TIOCSCTTY with arg 0 means don't steal from another session
                 // Use `as _` to handle type differences between glibc (c_ulong) and musl (c_int)
                 if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-
                 Ok(())
             });
         }
-
-        // Spawn the process
-        let child = cmd.spawn().context("Failed to spawn shell process")?;
-
-        tracing::info!(
-            shell = %shell.display(),
-            home = %home_dir.display(),
-            user = %username,
-            "Shell process spawned"
-        );
-
-        Ok(child)
+        spawn(command, user_info)
     }
 
     /// Take the child process for use in the I/O loop.
@@ -206,32 +208,28 @@ impl ShellSession {
     }
 }
 
-/// Move data between the client and the shell until the shell ends.
+/// Move data between the client and a shell on a terminal until the shell ends.
+///
+/// The end of the input does not end the shell, as with OpenSSH. The end of the
+/// channel or the connection hangs up the terminal.
 ///
 /// # Arguments
 ///
-/// * `channel` - The channel of the client, for its input
+/// * `input` - What the client types
 /// * `pty` - The terminal of the shell
 /// * `child` - The shell
-/// * `handle` - The connection, for the output
-/// * `has_terminal` - Whether the client asked for a terminal. The end of the
-///   input ends the shell only without one, as with OpenSSH.
-/// * `closed` - Cancelled when the channel or the connection is gone, which
-///   hangs up the terminal
+/// * `client` - The channel of the client, for the output
 ///
 /// # Returns
 ///
 /// Returns the exit code of the shell process.
 pub async fn run_shell_io(
-    channel: Channel<Msg>,
+    mut input: ClientInput,
     pty: Arc<PtyMaster>,
     mut child: Child,
-    handle: Handle,
-    has_terminal: bool,
-    closed: CancellationToken,
+    client: &ChannelOutput,
 ) -> i32 {
-    let channel_id = channel.id();
-    let (mut reader, _) = channel.split();
+    let channel_id = client.id();
     let exited = CancellationToken::new();
 
     let output = async {
@@ -259,33 +257,21 @@ pub async fn run_shell_io(
                 after_exit += count;
             }
             let data = bytes::Bytes::copy_from_slice(&buffer[..count]);
-            if handle.data(channel_id, data).await.is_err() {
+            if client.send(OutputStream::Stdout, data).await.is_err() {
                 break;
             }
         }
     };
 
     let input = async {
-        let mut is_writable = true;
-        loop {
-            match reader.wait().await {
-                // Data for a terminal that has ended is dropped.
-                Some(ChannelMsg::Data { data }) if is_writable => {
-                    if let Err(error) = pty.write_all(&data).await {
-                        tracing::debug!(channel = ?channel_id, %error, "Cannot write to the terminal");
-                        is_writable = false;
-                    }
-                }
-                Some(ChannelMsg::Eof) => break,
-                Some(ChannelMsg::Close) | None => return,
-                Some(_) => {}
+        while let Some(data) = input.next().await {
+            if let Err(error) = pty.write_all(&data).await {
+                tracing::debug!(channel = ?channel_id, %error, "Cannot write to the terminal");
+                break;
             }
         }
-        // A program of the shell may take the first one, and an unfinished
-        // line needs two.
-        while !has_terminal && pty.write_all(TERMINAL_EOF).await.is_ok() {
-            tokio::time::sleep(EOF_INTERVAL).await;
-        }
+        // russh drops what arrives for a terminal that has ended.
+        drop(input);
     };
 
     let status = {
@@ -296,14 +282,14 @@ pub async fn run_shell_io(
                 status = child.wait() => break Some(status),
                 () = &mut output, if has_output => has_output = false,
                 () = &mut input, if has_input => has_input = false,
-                () = closed.cancelled() => break None,
+                () = client.closed() => break None,
             }
         };
         exited.cancel();
         if status.is_some() && has_output {
             tokio::select! {
                 () = output => {}
-                () = closed.cancelled() => {}
+                () = client.closed() => {}
             }
         }
         status

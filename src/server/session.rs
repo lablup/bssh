@@ -59,13 +59,14 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use russh::server::Msg;
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelWriteHalf};
 use thiserror::Error;
+use tokio::task::AbortHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::pty::PtyMaster;
@@ -401,8 +402,11 @@ pub struct ChannelState {
     /// The channel ID.
     pub channel_id: ChannelId,
 
-    /// The underlying channel for subsystem communication.
+    /// The underlying channel, until a program takes it.
     channel: Option<Channel<Msg>>,
+
+    /// What is left of the channel after a refused request.
+    writer: Option<ChannelWriteHalf<Msg>>,
 
     /// Current operation mode.
     pub mode: ChannelMode,
@@ -410,12 +414,16 @@ pub struct ChannelState {
     /// PTY configuration, if a PTY was requested.
     pub pty: Option<PtyConfig>,
 
-    /// PTY master handle for resize operations (active shell only).
-    pub shell_pty: Option<Arc<PtyMaster>>,
+    /// PTY master handle for resize operations (active shell only). The task of
+    /// the shell owns it, so that the terminal ends with the shell.
+    pub shell_pty: Weak<PtyMaster>,
 
     /// Belongs to the program of this channel. Dropping it with this state
     /// tells the program that the channel or the connection is gone.
     program: Option<DropGuard>,
+
+    /// The task of the program.
+    task: Option<AbortHandle>,
 
     /// Whether EOF has been received from the client.
     pub eof_received: bool,
@@ -428,7 +436,7 @@ impl std::fmt::Debug for ChannelState {
             .field("has_channel", &self.channel.is_some())
             .field("mode", &self.mode)
             .field("pty", &self.pty)
-            .field("has_shell_pty", &self.shell_pty.is_some())
+            .field("has_shell_pty", &self.has_shell())
             .field("has_program", &self.program.is_some())
             .field("eof_received", &self.eof_received)
             .finish()
@@ -441,26 +449,21 @@ impl ChannelState {
         Self {
             channel_id,
             channel: None,
+            writer: None,
             mode: ChannelMode::Idle,
             pty: None,
-            shell_pty: None,
+            shell_pty: Weak::new(),
             program: None,
+            task: None,
             eof_received: false,
         }
     }
 
     /// Create a new channel state with the underlying channel.
     pub fn with_channel(channel: Channel<Msg>) -> Self {
-        let id = channel.id();
-        Self {
-            channel_id: id,
-            channel: Some(channel),
-            mode: ChannelMode::Idle,
-            pty: None,
-            shell_pty: None,
-            program: None,
-            eof_received: false,
-        }
+        let mut state = Self::new(channel.id());
+        state.channel = Some(channel);
+        state
     }
 
     /// Take the underlying channel, for a program that reads its input.
@@ -469,6 +472,21 @@ impl ChannelState {
     /// being read keeps the client from sending more than one window.
     pub fn take_channel(&mut self) -> Option<Channel<Msg>> {
         self.channel.take()
+    }
+
+    /// Take the channel for a program that gets no input. What the client sends
+    /// is dropped from now on.
+    pub fn take_writer(&mut self) -> Option<ChannelWriteHalf<Msg>> {
+        self.drop_reader();
+        self.writer.take()
+    }
+
+    /// Drop what the client sends, because no program reads it. A program
+    /// without input can still use the channel.
+    pub fn drop_reader(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            self.writer = Some(channel.split().1);
+        }
     }
 
     /// Start the program of this channel, of which there can be only one.
@@ -481,6 +499,17 @@ impl ChannelState {
         let closed = CancellationToken::new();
         self.program = Some(closed.clone().drop_guard());
         Some(closed)
+    }
+
+    /// Remember the task that runs the program.
+    pub fn set_task<T>(&mut self, task: &tokio::task::JoinHandle<T>) {
+        self.task = Some(task.abort_handle());
+    }
+
+    /// Whether the program has ended and has closed the channel. russh does not
+    /// report the close of a channel that this side closed first.
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_some_and(AbortHandle::is_finished)
     }
 
     /// Check if the channel has a PTY attached.
@@ -506,14 +535,14 @@ impl ChannelState {
     }
 
     /// Set the PTY handle for the active shell, for changes of its size.
-    pub fn set_shell_pty(&mut self, pty: Arc<PtyMaster>) {
-        self.shell_pty = Some(pty);
+    pub fn set_shell_pty(&mut self, pty: &Arc<PtyMaster>) {
+        self.shell_pty = Arc::downgrade(pty);
         self.mode = ChannelMode::Shell;
     }
 
     /// Check if the channel has an active shell session.
     pub fn has_shell(&self) -> bool {
-        self.shell_pty.is_some()
+        self.shell_pty.strong_count() > 0
     }
 
     /// Set the channel mode to SFTP.

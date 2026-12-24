@@ -55,13 +55,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use russh::ChannelId;
-use russh::server::Handle;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 
+use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
 use crate::shared::auth_types::UserInfo;
 
 /// Standard exit code for timeout
@@ -237,9 +234,7 @@ impl CommandExecutor {
     ///
     /// * `command` - The command string to execute
     /// * `user_info` - Information about the authenticated user
-    /// * `channel_id` - The SSH channel ID to send output to
-    /// * `handle` - The russh session handle for sending data
-    /// * `closed` - Cancelled when the channel or the connection is gone
+    /// * `output` - The SSH channel to send output to
     ///
     /// # Returns
     ///
@@ -256,9 +251,7 @@ impl CommandExecutor {
         &self,
         command: &str,
         user_info: &UserInfo,
-        channel_id: ChannelId,
-        handle: Handle,
-        closed: CancellationToken,
+        output: &ChannelOutput,
     ) -> Result<i32> {
         // Validate command against blocked/allowed lists
         if let Err(e) = self.validate_command(command) {
@@ -270,13 +263,7 @@ impl CommandExecutor {
             );
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
-            let _ = handle
-                .extended_data(
-                    channel_id,
-                    1,
-                    bytes::Bytes::copy_from_slice(error_msg.as_bytes()),
-                )
-                .await;
+            let _ = output.send(OutputStream::Stderr, error_msg).await;
             return Ok(EXIT_CODE_REJECTED);
         }
 
@@ -337,78 +324,22 @@ impl CommandExecutor {
         // Spawn process
         let mut child = cmd.spawn().context("Failed to spawn command")?;
 
-        // Take stdout and stderr for streaming
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        // Create handles for streaming tasks
-        let stdout_handle = handle.clone();
-        let stderr_handle = handle.clone();
-        let stdout_closed = closed.clone();
-
-        // Spawn streaming tasks
-        let stdout_task = tokio::spawn(async move {
-            if let Some(stdout) = stdout {
-                Self::stream_output(stdout, channel_id, stdout_handle, false, stdout_closed).await
-            } else {
-                Ok(())
-            }
-        });
-
-        let stderr_task = tokio::spawn(async move {
-            if let Some(stderr) = stderr {
-                Self::stream_output(stderr, channel_id, stderr_handle, true, closed).await
-            } else {
-                Ok(())
-            }
-        });
-
-        // Wait for completion with optional timeout
-        let exit_status = if let Some(timeout) = self.config.timeout() {
-            match tokio::time::timeout(timeout, child.wait()).await {
-                Ok(status) => status?,
-                Err(_) => {
-                    tracing::warn!(
-                        user = %user_info.username,
-                        command = %command,
-                        "Command timed out after {} seconds",
-                        self.config.timeout_secs
-                    );
-                    // Kill the entire process group on Unix systems
-                    #[cfg(unix)]
-                    {
-                        if let Some(pid) = child.id() {
-                            // Kill the process group (negative PID)
-                            // SAFETY: We're sending a signal to a process group we created
-                            unsafe {
-                                libc::kill(-(pid as i32), libc::SIGKILL);
-                            }
-                        }
-                    }
-                    // Fallback: kill the immediate child
-                    let _ = child.kill().await;
-
-                    // Send timeout message to stderr
-                    let timeout_msg = format!(
-                        "Command timed out after {} seconds\n",
-                        self.config.timeout_secs
-                    );
-                    let _ = handle
-                        .extended_data(
-                            channel_id,
-                            1,
-                            bytes::Bytes::copy_from_slice(timeout_msg.as_bytes()),
-                        )
-                        .await;
-                    return Ok(EXIT_CODE_TIMEOUT);
-                }
-            }
-        } else {
-            child.wait().await?
+        let limit = self.config.timeout();
+        let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {
+            tracing::warn!(
+                user = %user_info.username,
+                command = %command,
+                "Command timed out after {} seconds",
+                self.config.timeout_secs
+            );
+            let message = format!(
+                "Command timed out after {} seconds\n",
+                self.config.timeout_secs
+            );
+            let send = output.send(OutputStream::Stderr, message);
+            let _ = tokio::time::timeout(OUTPUT_GRACE, send).await;
+            return Ok(EXIT_CODE_TIMEOUT);
         };
-
-        // Wait for output streams to complete
-        let _ = tokio::join!(stdout_task, stderr_task);
 
         let exit_code = exit_status.code().unwrap_or(1);
         tracing::debug!(
@@ -419,49 +350,6 @@ impl CommandExecutor {
         );
 
         Ok(exit_code)
-    }
-
-    /// Stream process output to the SSH channel, until the channel or the
-    /// connection is gone. The pipe closes then, which ends a command that goes
-    /// on printing. Others run to their end, as with OpenSSH.
-    async fn stream_output(
-        mut output: impl AsyncReadExt + Unpin,
-        channel_id: ChannelId,
-        handle: Handle,
-        is_stderr: bool,
-        closed: CancellationToken,
-    ) -> Result<()> {
-        let stream = async {
-            let mut buffer = [0u8; 8192];
-            loop {
-                let n = output.read(&mut buffer).await?;
-                if n == 0 {
-                    return Ok(());
-                }
-
-                let data = bytes::Bytes::copy_from_slice(&buffer[..n]);
-
-                let result = if is_stderr {
-                    // Extended data type 1 = stderr
-                    handle.extended_data(channel_id, 1, data).await
-                } else {
-                    handle.data(channel_id, data).await
-                };
-
-                if result.is_err() {
-                    tracing::warn!(
-                        channel = ?channel_id,
-                        is_stderr = %is_stderr,
-                        "Failed to send data to channel"
-                    );
-                    return Ok(());
-                }
-            }
-        };
-        tokio::select! {
-            result = stream => result,
-            () = closed.cancelled() => Ok(()),
-        }
     }
 
     /// Validate command against allowed/blocked lists.

@@ -61,11 +61,10 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use russh::server::{Handle, Msg};
-use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use crate::shared::auth_types::UserInfo;
 
 /// SCP protocol status codes.
@@ -513,16 +512,13 @@ impl ScpHandler {
     ///
     /// # Arguments
     ///
-    /// * `channel` - The SSH channel, for the data from the client
-    /// * `handle` - The russh session handle for sending data
+    /// * `input` - The data from the client
+    /// * `output` - The SSH channel for the data to the client
     ///
     /// # Returns
     ///
     /// Returns the exit code (0 for success, non-zero for failure).
-    pub async fn run(mut self, channel: Channel<Msg>, handle: Handle) -> i32 {
-        let channel_id = channel.id();
-        let (reader, _) = channel.split();
-        let mut data_rx = ClientData(reader);
+    pub async fn run(mut self, mut input: ClientInput, output: &ChannelOutput) -> i32 {
         tracing::info!(
             user = %self.user_info.username,
             mode = %self.mode,
@@ -532,14 +528,8 @@ impl ScpHandler {
         );
 
         let result = match self.mode {
-            ScpMode::Sink => {
-                self.run_sink(channel_id, handle.clone(), &mut data_rx)
-                    .await
-            }
-            ScpMode::Source => {
-                self.run_source(channel_id, handle.clone(), &mut data_rx)
-                    .await
-            }
+            ScpMode::Sink => self.run_sink(output, &mut input).await,
+            ScpMode::Source => self.run_source(output, &mut input).await,
         };
 
         match result {
@@ -564,17 +554,12 @@ impl ScpHandler {
     }
 
     /// Run sink mode (receive files from client).
-    async fn run_sink(
-        &mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        data_rx: &mut ClientData,
-    ) -> Result<()> {
+    async fn run_sink(&mut self, output: &ChannelOutput, input: &mut ClientInput) -> Result<()> {
         // Resolve the target path
         let target = self.resolve_path(&self.target_path)?;
 
         // Send initial ready signal
-        self.send_ok(channel_id, &handle).await?;
+        self.send_ok(output).await?;
 
         // Create a buffered reader from the data stream
         let mut buffer = Vec::new();
@@ -585,7 +570,7 @@ impl ScpHandler {
 
         loop {
             // Read until we have a complete line or command
-            let line = match self.read_line(&mut buffer, data_rx).await {
+            let line = match self.read_line(&mut buffer, input).await {
                 Ok(Some(line)) => line,
                 Ok(None) => break, // EOF
                 Err(e) => {
@@ -613,22 +598,21 @@ impl ScpHandler {
                             &line,
                             &current_dir,
                             at_top_level,
-                            channel_id,
-                            &handle,
+                            output,
                             &mut buffer,
-                            data_rx,
+                            input,
                         )
                         .await
                     {
                         tracing::error!("Error receiving file: {}", e);
-                        self.send_error(channel_id, &handle, &e.to_string()).await?;
+                        self.send_error(output, &e.to_string()).await?;
                         return Err(e);
                     }
                 }
                 b'D' => {
                     // Directory: D<mode> 0 <dirname>
                     if !self.recursive {
-                        self.send_error(channel_id, &handle, "Recursive mode not enabled")
+                        self.send_error(output, "Recursive mode not enabled")
                             .await?;
                         anyhow::bail!("Recursive mode not enabled");
                     }
@@ -637,10 +621,10 @@ impl ScpHandler {
                         Ok(new_dir) => {
                             dir_stack.push(new_dir.clone());
                             current_dir = new_dir;
-                            self.send_ok(channel_id, &handle).await?;
+                            self.send_ok(output).await?;
                         }
                         Err(e) => {
-                            self.send_error(channel_id, &handle, &e.to_string()).await?;
+                            self.send_error(output, &e.to_string()).await?;
                             return Err(e);
                         }
                     }
@@ -651,7 +635,7 @@ impl ScpHandler {
                         dir_stack.pop();
                         current_dir = dir_stack.last().cloned().unwrap_or(target.clone());
                     }
-                    self.send_ok(channel_id, &handle).await?;
+                    self.send_ok(output).await?;
                 }
                 b'T' => {
                     // Preserve times: T<mtime> 0 <atime> 0
@@ -660,7 +644,7 @@ impl ScpHandler {
                     {
                         tracing::warn!("Error parsing times: {}", e);
                     }
-                    self.send_ok(channel_id, &handle).await?;
+                    self.send_ok(output).await?;
                 }
                 SCP_WARNING | SCP_ERROR => {
                     // Error from client
@@ -669,8 +653,7 @@ impl ScpHandler {
                 }
                 _ => {
                     tracing::warn!("Unknown SCP command: {:?}", line);
-                    self.send_error(channel_id, &handle, "Unknown command")
-                        .await?;
+                    self.send_error(output, "Unknown command").await?;
                 }
             }
         }
@@ -692,10 +675,9 @@ impl ScpHandler {
         header: &str,
         target_dir: &Path,
         at_top_level: bool,
-        channel_id: ChannelId,
-        handle: &Handle,
+        output: &ChannelOutput,
         buffer: &mut Vec<u8>,
-        data_rx: &mut ClientData,
+        input: &mut ClientInput,
     ) -> Result<()> {
         // Parse header: C<mode> <size> <filename>
         // Remove the 'C' prefix
@@ -766,7 +748,7 @@ impl ScpHandler {
         );
 
         // Send ready signal
-        self.send_ok(channel_id, handle).await?;
+        self.send_ok(output).await?;
 
         // Create/open the file
         let mut file = OpenOptions::new()
@@ -790,7 +772,7 @@ impl ScpHandler {
 
         // Read remaining data
         while remaining > 0 {
-            let data = match data_rx.recv().await {
+            let data = match input.next().await {
                 Some(data) => data,
                 None => anyhow::bail!("Connection closed while receiving file"),
             };
@@ -832,7 +814,7 @@ impl ScpHandler {
             buffer.remove(0);
         } else {
             // Wait for the null byte
-            while let Some(data) = data_rx.recv().await {
+            while let Some(data) = input.next().await {
                 if data.is_empty() {
                     continue;
                 }
@@ -849,7 +831,7 @@ impl ScpHandler {
         }
 
         // Send success
-        self.send_ok(channel_id, handle).await?;
+        self.send_ok(output).await?;
 
         tracing::info!(
             user = %self.user_info.username,
@@ -934,36 +916,27 @@ impl ScpHandler {
     }
 
     /// Run source mode (send files to client).
-    async fn run_source(
-        &mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        data_rx: &mut ClientData,
-    ) -> Result<()> {
+    async fn run_source(&mut self, output: &ChannelOutput, input: &mut ClientInput) -> Result<()> {
         // Resolve the source path
         let source = self.resolve_path(&self.target_path)?;
 
         // Wait for ready signal from client
-        self.wait_for_ok(data_rx).await?;
+        self.wait_for_ok(input).await?;
 
         // Check if source exists
         let metadata = fs::symlink_metadata(&source).await?;
 
         if metadata.is_dir() {
             if self.recursive {
-                self.send_directory(channel_id, &handle, &source, data_rx)
-                    .await?;
+                self.send_directory(output, &source, input).await?;
             } else {
-                self.send_error(channel_id, &handle, "Is a directory")
-                    .await?;
+                self.send_error(output, "Is a directory").await?;
                 anyhow::bail!("Source is a directory but recursive mode not enabled");
             }
         } else if metadata.is_file() {
-            self.send_file(channel_id, &handle, &source, data_rx)
-                .await?;
+            self.send_file(output, &source, input).await?;
         } else {
-            self.send_error(channel_id, &handle, "Not a regular file")
-                .await?;
+            self.send_error(output, "Not a regular file").await?;
             anyhow::bail!("Source is not a regular file");
         }
 
@@ -973,10 +946,9 @@ impl ScpHandler {
     /// Send a single file to the client.
     async fn send_file(
         &self,
-        channel_id: ChannelId,
-        handle: &Handle,
+        output: &ChannelOutput,
         path: &Path,
-        data_rx: &mut ClientData,
+        input: &mut ClientInput,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
         let size = metadata.len();
@@ -1015,18 +987,16 @@ impl ScpHandler {
                 .unwrap_or(0);
 
             let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(channel_id, handle, time_header.as_bytes())
-                .await?;
-            self.wait_for_ok(data_rx).await?;
+            self.send_data(output, time_header.as_bytes()).await?;
+            self.wait_for_ok(input).await?;
         }
 
         // Send file header
         let header = format!("C{:04o} {} {}\n", mode, size, filename);
-        self.send_data(channel_id, handle, header.as_bytes())
-            .await?;
+        self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        self.wait_for_ok(input).await?;
 
         // Send file data
         let mut file = File::open(path).await?;
@@ -1037,14 +1007,14 @@ impl ScpHandler {
             if n == 0 {
                 break;
             }
-            self.send_data(channel_id, handle, &buffer[..n]).await?;
+            self.send_data(output, &buffer[..n]).await?;
         }
 
         // Send trailing null byte
-        self.send_data(channel_id, handle, &[0]).await?;
+        self.send_data(output, &[0]).await?;
 
         // Wait for final acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        self.wait_for_ok(input).await?;
 
         tracing::info!(
             user = %self.user_info.username,
@@ -1058,10 +1028,9 @@ impl ScpHandler {
     /// Send a directory and its contents recursively.
     async fn send_directory(
         &self,
-        channel_id: ChannelId,
-        handle: &Handle,
+        output: &ChannelOutput,
         path: &Path,
-        data_rx: &mut ClientData,
+        input: &mut ClientInput,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
 
@@ -1098,18 +1067,16 @@ impl ScpHandler {
                 .unwrap_or(0);
 
             let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(channel_id, handle, time_header.as_bytes())
-                .await?;
-            self.wait_for_ok(data_rx).await?;
+            self.send_data(output, time_header.as_bytes()).await?;
+            self.wait_for_ok(input).await?;
         }
 
         // Send directory header
         let header = format!("D{:04o} 0 {}\n", mode, dirname);
-        self.send_data(channel_id, handle, header.as_bytes())
-            .await?;
+        self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        self.wait_for_ok(input).await?;
 
         // Send directory contents
         let mut entries = fs::read_dir(path).await?;
@@ -1129,16 +1096,15 @@ impl ScpHandler {
             if entry_meta.is_dir() {
                 // Recurse into subdirectory
                 // Use Box::pin to allow recursion
-                Box::pin(self.send_directory(channel_id, handle, &entry_path, data_rx)).await?;
+                Box::pin(self.send_directory(output, &entry_path, input)).await?;
             } else if entry_meta.is_file() {
-                self.send_file(channel_id, handle, &entry_path, data_rx)
-                    .await?;
+                self.send_file(output, &entry_path, input).await?;
             }
         }
 
         // Send end of directory marker
-        self.send_data(channel_id, handle, b"E\n").await?;
-        self.wait_for_ok(data_rx).await?;
+        self.send_data(output, b"E\n").await?;
+        self.wait_for_ok(input).await?;
 
         Ok(())
     }
@@ -1147,7 +1113,7 @@ impl ScpHandler {
     async fn read_line(
         &self,
         buffer: &mut Vec<u8>,
-        data_rx: &mut ClientData,
+        input: &mut ClientInput,
     ) -> Result<Option<String>> {
         loop {
             // Check if we have a complete line in buffer
@@ -1166,7 +1132,7 @@ impl ScpHandler {
             }
 
             // Read more data
-            match data_rx.recv().await {
+            match input.next().await {
                 Some(data) => {
                     buffer.extend_from_slice(&data);
                 }
@@ -1184,60 +1150,34 @@ impl ScpHandler {
     }
 
     /// Send data to the channel.
-    async fn send_data(&self, channel_id: ChannelId, handle: &Handle, data: &[u8]) -> Result<()> {
-        handle
-            .data(channel_id, Bytes::copy_from_slice(data))
+    async fn send_data(&self, output: &ChannelOutput, data: &[u8]) -> Result<()> {
+        output
+            .send(OutputStream::Stdout, Bytes::copy_from_slice(data))
             .await
-            .map_err(|_| anyhow::anyhow!("Failed to send data"))?;
-        Ok(())
+            .context("Failed to send data")
     }
 
     /// Send OK status.
-    async fn send_ok(&self, channel_id: ChannelId, handle: &Handle) -> Result<()> {
-        self.send_data(channel_id, handle, &[SCP_OK]).await
+    async fn send_ok(&self, output: &ChannelOutput) -> Result<()> {
+        self.send_data(output, &[SCP_OK]).await
     }
 
     /// Send error status with message.
-    async fn send_error(
-        &self,
-        channel_id: ChannelId,
-        handle: &Handle,
-        message: &str,
-    ) -> Result<()> {
+    async fn send_error(&self, output: &ChannelOutput, message: &str) -> Result<()> {
         let error_msg = format!("{}{}\n", char::from(SCP_ERROR), message);
-        self.send_data(channel_id, handle, error_msg.as_bytes())
-            .await
+        self.send_data(output, error_msg.as_bytes()).await
     }
 
     /// Wait for OK status from client.
-    async fn wait_for_ok(&self, data_rx: &mut ClientData) -> Result<()> {
-        match data_rx.recv().await {
-            Some(data) => {
-                if !data.is_empty() && data[0] != SCP_OK {
-                    let msg = String::from_utf8_lossy(&data[1..]).to_string();
-                    anyhow::bail!("Client error: {}", msg);
-                }
-                Ok(())
-            }
-            None => anyhow::bail!("Connection closed"),
+    async fn wait_for_ok(&self, input: &mut ClientInput) -> Result<()> {
+        let mut data = input.next().await.context("Connection closed")?;
+        if data.first() == Some(&SCP_OK) {
+            // The client may have sent the next answers already.
+            input.put_back(data.split_off(1));
+            return Ok(());
         }
-    }
-}
-
-/// What the client sends. It is read from the channel as the protocol goes on,
-/// so the client cannot send more than one window ahead.
-struct ClientData(ChannelReadHalf);
-
-impl ClientData {
-    /// The next part, or `None` when the client sends no more.
-    async fn recv(&mut self) -> Option<Bytes> {
-        loop {
-            match self.0.wait().await? {
-                ChannelMsg::Data { data } => return Some(data),
-                ChannelMsg::Eof | ChannelMsg::Close => return None,
-                _ => {}
-            }
-        }
+        let message = data.get(1..).unwrap_or_default();
+        anyhow::bail!("Client error: {}", String::from_utf8_lossy(message))
     }
 }
 

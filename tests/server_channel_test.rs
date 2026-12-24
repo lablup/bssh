@@ -27,13 +27,18 @@ use std::time::Duration;
 
 use bssh::server::auth::hash_password;
 use bssh::server::config::UserDefinition;
-use bssh::server::{BsshServer, ServerConfig};
+use bssh::server::exec::ExecConfig;
+use bssh::server::{BsshServer, ServerConfig, ServerConfigBuilder};
 use russh::client::{self, Msg};
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelReadHalf};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+
+#[path = "common/always_reading.rs"]
+mod always_reading;
+use always_reading::always_reading;
 
 /// Far more than everything here takes, for busy machines.
 const LIMIT: Duration = Duration::from_secs(120);
@@ -77,6 +82,10 @@ fn free_address() -> SocketAddr {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with(|config| config).await
+    }
+
+    async fn start_with(change: impl FnOnce(ServerConfigBuilder) -> ServerConfigBuilder) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
         let keys = directory.path().join("keys").join(USER);
@@ -107,8 +116,8 @@ impl TestServer {
                 shell: Some("/bin/sh".into()),
                 home: Some(home),
                 env: Default::default(),
-            }])
-            .build();
+            }]);
+        let config = change(config).build();
         let address = free_address();
         let task = tokio::spawn(async move {
             BsshServer::new(config).run_at(address).await.unwrap();
@@ -138,7 +147,13 @@ impl TestServer {
     }
 
     async fn connect(&self) -> client::Handle<Client> {
-        let mut handle = client::connect(Arc::default(), self.address, Client::default())
+        self.connect_with(client::Config::default()).await
+    }
+
+    async fn connect_with(&self, config: client::Config) -> client::Handle<Client> {
+        // For the tests that send a lot in both directions.
+        let address = always_reading(self.address).await;
+        let mut handle = client::connect(Arc::new(config), address, Client::default())
             .await
             .unwrap();
         let login = handle.authenticate_password(USER, PASSWORD).await.unwrap();
@@ -241,6 +256,17 @@ async fn read_until(reader: &mut ChannelReadHalf, text: &str) {
     .await;
 }
 
+/// Wait until a program has ended and the server has noticed it.
+async fn wait_for_end(pid: i32, what: &str) {
+    let pid = nix::unistd::Pid::from_raw(pid);
+    within(&format!("the wait for the end of {what}"), async {
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 async fn open_shell(handle: &client::Handle<Client>) -> Channel<Msg> {
     let channel = handle.channel_open_session().await.unwrap();
     channel
@@ -303,7 +329,6 @@ async fn a_shell_that_does_not_read_blocks_no_other_channel() {
         .unwrap();
     read_until(&mut reader, "ready").await;
     let pid = std::fs::read_to_string(server.home().join("pid")).unwrap();
-    let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
 
     let writer = Arc::new(writer);
     let input = tokio::spawn({
@@ -322,32 +347,235 @@ async fn a_shell_that_does_not_read_blocks_no_other_channel() {
     assert!(!input.is_finished(), "the shell has read its input");
 
     writer.close().await.unwrap();
-    within("the shell after its channel", async {
-        while nix::sys::signal::kill(pid, None).is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    wait_for_end(pid.trim().parse().unwrap(), "the shell").await;
     input.abort();
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
 }
 
-/// Without a terminal, the end of the input is the end of the shell.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_shell_without_a_terminal_ends_with_its_input() {
-    let server = TestServer::start().await;
-    let handle = server.connect().await;
+/// Run a shell without a terminal, like `ssh -T host < input`. Returns its
+/// status, output and errors.
+async fn run_script(
+    handle: &client::Handle<Client>,
+    input: impl Into<bytes::Bytes>,
+) -> (Option<u32>, Vec<u8>, String) {
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_shell(true).await.unwrap();
-    channel
-        .data_bytes(&b"echo hello >file\n"[..])
+    let (mut reader, writer) = channel.split();
+    let input = input.into();
+    let write = async {
+        // The shell may end before it has read everything.
+        let _ = writer.data_bytes(input).await;
+        let _ = writer.eof().await;
+        std::future::pending::<()>().await;
+    };
+    let read = async {
+        let (mut status, mut output, mut errors) = (None, Vec::new(), Vec::new());
+        while let Some(message) = reader.wait().await {
+            match message {
+                ChannelMsg::Data { data } => output.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => errors.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+        (
+            status,
+            output,
+            String::from_utf8_lossy(&errors).into_owned(),
+        )
+    };
+    within("the shell", async {
+        tokio::select! {
+            result = read => result,
+            () = write => unreachable!(),
+        }
+    })
+    .await
+}
+
+/// Without a request for a terminal, the output is what the programs print, and
+/// apart from their errors. The end of the input is the end of the shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_without_a_terminal_has_pipes() {
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    let script = "echo out; echo err >&2; [ -t 0 ] || [ -t 2 ] || echo pipes; \
+                  basename \"$PWD\"; (exit 5)\n";
+    let (status, output, errors) = run_script(&handle, script).await;
+    assert_eq!(String::from_utf8_lossy(&output), "out\npipes\nhome\n");
+    assert_eq!(errors, "err\n");
+    assert_eq!(status, Some(5));
+}
+
+/// Every byte passes unchanged in both directions, also those that control a
+/// terminal, and the input arrives while the output is on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_without_a_terminal_passes_binary_data() {
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    let content: Vec<u8> = (0..2 * MORE_THAN_A_WINDOW)
+        .map(|index| (index ^ (index >> 8)) as u8)
+        .collect();
+    let mut input = b"exec cat\n".to_vec();
+    input.extend_from_slice(&content);
+    let (status, output, errors) = run_script(&handle, input).await;
+    assert_eq!(errors, "");
+    assert_eq!(status, Some(0));
+    assert!(output == content, "{} bytes", output.len());
+}
+
+/// A shell that ends early does not wait for its input, and a program that
+/// closes its input goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_without_a_terminal_may_leave_input() {
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    for (script, expected, end) in [
+        ("exit 3\n", "", 3),
+        ("exec <&-; sleep 0.2; echo hello; exit 0\n", "hello\n", 0),
+    ] {
+        let mut input = script.as_bytes().to_vec();
+        input.resize(2 * MORE_THAN_A_WINDOW, b'\n');
+        let (status, output, _) = run_script(&handle, input).await;
+        assert_eq!(String::from_utf8_lossy(&output), expected, "{script}");
+        assert_eq!(status, Some(end), "{script}");
+    }
+}
+
+/// The shell gets the end of its input when its client leaves without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_without_a_terminal_ends_with_its_channel() {
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    let (mut reader, writer) = handle.channel_open_session().await.unwrap().split();
+    writer.request_shell(true).await.unwrap();
+    writer.data_bytes(&b"echo $$\n"[..]).await.unwrap();
+    let pid = within("the process ID", async {
+        loop {
+            if let ChannelMsg::Data { data } = reader.wait().await.unwrap() {
+                break String::from_utf8_lossy(&data).trim().parse().unwrap();
+            }
+        }
+    })
+    .await;
+    writer.close().await.unwrap();
+    wait_for_end(pid, "the shell").await;
+}
+
+/// The pseudo-terminals that this process, and so the server, has open.
+fn open_terminals() -> usize {
+    let is_master = |fd: &i32| {
+        // SAFETY: ptsname() takes any number, and no other thread calls it now.
+        !unsafe { nix::libc::ptsname(*fd) }.is_null()
+    };
+    (0..1024).filter(is_master).count()
+}
+
+/// A finished shell leaves nothing behind on a connection that goes on.
+#[test]
+fn a_finished_shell_closes_its_terminal() {
+    // In a process of its own, because the other tests have terminals as well.
+    const VARIABLE: &str = "BSSH_TEST_TERMINALS";
+    if std::env::var_os(VARIABLE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_finished_shell_closes_its_terminal"])
+            .env(VARIABLE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let server = TestServer::start().await;
+        let handle = server.connect().await;
+        assert_eq!(open_terminals(), 0);
+        for _ in 0..5 {
+            let channel = open_shell(&handle).await;
+            channel.data_bytes(&b"exit 4\n"[..]).await.unwrap();
+            let (status, _) = within("the shell", finish(channel)).await;
+            assert_eq!(status, Some(4));
+        }
+        within("the end of the terminals", async {
+            while open_terminals() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // The connection is still there.
+        assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
+    });
+}
+
+/// A client that does not read the output of some programs still gets that of
+/// the others, and later the rest of the first ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_output_blocks_no_other_channel() {
+    const SIZE: usize = 3_000_000;
+    let server = TestServer::start().await;
+    std::fs::write(server.home().join("large"), vec![b'x'; SIZE]).unwrap();
+    let mut config = client::Config::default();
+    config.window_size = 64 * 1024;
+    let handle = server.connect_with(config).await;
+
+    // Nobody reads these channels yet, so they soon have no more room.
+    let command = handle.channel_open_session().await.unwrap();
+    command.exec(true, "cat large").await.unwrap();
+    let copy = handle.channel_open_session().await.unwrap();
+    copy.exec(true, "scp -f large").await.unwrap();
+    copy.data_bytes(&b"\0\0\0"[..]).await.unwrap();
+    let script = handle.channel_open_session().await.unwrap();
+    script.request_shell(true).await.unwrap();
+    script.data_bytes(&b"exec cat large\n"[..]).await.unwrap();
+    let shell = open_shell(&handle).await;
+    shell
+        .data_bytes(&b"stty -echo; PS1=; exec cat large\n"[..])
         .await
         .unwrap();
-    channel.eof().await.unwrap();
-    let (status, _) = within("the shell", finish(channel)).await;
+    for _ in 0..20 {
+        assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        within("the command", finish(command)).await,
+        (Some(0), SIZE)
+    );
+    let header = format!("C0644 {SIZE} large\n").len();
+    assert_eq!(
+        within("scp", finish(copy)).await,
+        (Some(0), header + SIZE + 1)
+    );
+    assert_eq!(within("the script", finish(script)).await, (Some(0), SIZE));
+    // With what the shell shows before.
+    let (status, count) = within("the shell", finish(shell)).await;
     assert_eq!(status, Some(0));
-    let content = std::fs::read(server.home().join("file")).unwrap();
-    assert_eq!(content, b"hello\n");
+    assert!(count >= SIZE, "{count} bytes");
+}
+
+/// The time limit of a command also holds for a client that does not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_ends_after_its_time_without_a_reader() {
+    let limit = ExecConfig::new().with_timeout_secs(1);
+    let server = TestServer::start_with(|config| config.exec(limit)).await;
+    server.script("print.sh", "echo $$ >pid; exec yes");
+    let handle = server.connect().await;
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, "./print.sh").await.unwrap();
+    let pid = within("the process ID", async {
+        loop {
+            let pid = std::fs::read_to_string(server.home().join("pid"));
+            if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse().ok()) {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    wait_for_end(pid, "the command").await;
+    // Everything that had room arrives, and then the status.
+    let (status, _) = within("the channel", finish(channel)).await;
+    assert_eq!(status, Some(124));
 }
 
 /// The last output of a shell arrives before its status.
@@ -426,7 +654,6 @@ async fn a_printing_command_ends_with_its_channel_and_connection() {
         writer.exec(true, command).await.unwrap();
         read_until(&mut reader, "started").await;
         let pid = std::fs::read_to_string(server.home().join(name)).unwrap();
-        let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
         if closes_channel {
             writer.close().await.unwrap();
         } else {
@@ -435,12 +662,7 @@ async fn a_printing_command_ends_with_its_channel_and_connection() {
                 .await
                 .unwrap();
         }
-        within(&format!("the command ({name})"), async {
-            while nix::sys::signal::kill(pid, None).is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        wait_for_end(pid.trim().parse().unwrap(), name).await;
     }
 }
 
@@ -462,6 +684,19 @@ async fn a_refused_request_blocks_no_input() {
     .await
     .unwrap();
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
+
+    // The channel can still run a program that needs no input.
+    writer.exec(true, "echo hello").await.unwrap();
+    let mut output = Vec::new();
+    within("the command after the refusal", async {
+        while let Some(message) = reader.wait().await {
+            if let ChannelMsg::Data { data } = message {
+                output.extend_from_slice(&data);
+            }
+        }
+    })
+    .await;
+    assert_eq!(output, b"hello\n");
 }
 
 /// At most 1024 channels are open at once. More are refused, and the

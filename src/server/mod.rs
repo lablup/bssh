@@ -50,6 +50,7 @@ pub mod config;
 pub mod exec;
 pub mod filter;
 pub mod handler;
+pub mod program_io;
 pub mod pty;
 pub mod scp;
 pub mod security;
