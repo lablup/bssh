@@ -898,12 +898,14 @@ mod unix {
                 }
             }
         };
-        send_response(
-            &mut stream,
-            request_id,
-            ControlResponseKind::SessionOpened { session_id },
-        )
-        .await?;
+        let opened = ControlResponseKind::SessionOpened { session_id };
+        if let Err(error) = send_response(&mut stream, request_id, opened).await {
+            // The client has left. The server would keep the channel for it.
+            if let Some(channel) = channel {
+                let _ = channel.close().await;
+            }
+            return Err(error);
+        }
         let (mut reader, mut writer) = stream.into_split();
         let (input_reader, mut input_writer) = tokio::io::duplex(SESSION_PIPE_CAPACITY);
         let input = tokio::spawn(async move {

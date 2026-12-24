@@ -18,16 +18,23 @@
 #![cfg(unix)]
 
 use std::os::unix::process::CommandExt as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bssh::ssh::control::{
+    CONTROL_PROTOCOL_VERSION, ControlMessage, ControlOperation, ControlRequest,
+    ControlResponseKind, SessionOpenRequest, connect_control_socket, read_control_message,
+    write_control_message,
+};
+use bssh::ssh::{SessionPolicy, SessionRequest};
 use nix::libc;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelOpenFailure};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -327,18 +334,16 @@ fn a_shared_connection_of_openssh_goes_on() {
 }
 
 /// The same with `bssh`. The refused session starts nothing twice.
-#[test]
-fn a_shared_connection_of_bssh_goes_on() {
-    let server = Server::start(json!({}));
+/// The path of a socket has to be short.
+fn socket_directory() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mux").tempdir_in("/tmp").unwrap()
+}
+
+/// `bssh` with a host `shared`, whose connection has the socket `s` in
+/// `directory`.
+fn shared_bssh(server: &Server, directory: &Path, arguments: &[&str]) -> Command {
     let files = &server.files;
-    files.script(
-        "home/wait",
-        "echo in\nwhile [ ! -e ../go ]; do sleep 0.1; done",
-    );
-    let directory = tempfile::Builder::new()
-        .prefix("mux")
-        .tempdir_in("/tmp")
-        .unwrap();
     let config = format!(
         "Host shared\n HostName 127.0.0.1\n Port {}\n User {USER}\n IdentityFile {}\n \
          IdentitiesOnly yes\n StrictHostKeyChecking no\n UserKnownHostsFile {}\n \
@@ -347,15 +352,101 @@ fn a_shared_connection_of_bssh_goes_on() {
         server.address.port(),
         files.text("id"),
         files.text("known_hosts"),
-        directory.path().display(),
+        directory.display(),
     );
     files.write("client", &config);
-    let bssh = |arguments: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bssh"));
-        command.args(["-F", "client"]).args(arguments);
-        files.isolate(&mut command);
-        command
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bssh"));
+    command.args(["-F", "client"]).args(arguments);
+    files.isolate(&mut command);
+    command
+}
+
+/// Ask the connection with this socket to run `command`, and return at once.
+async fn ask_for_session(socket: &Path, command: &str) -> UnixStream {
+    let mut stream = connect_control_socket(socket).await.unwrap();
+    let policy = SessionPolicy {
+        environment: Vec::new(),
+        local_command: None,
+        forward_agent: false,
+        request_pty: false,
+        stdin_null: true,
+        request: SessionRequest::Exec(command.into()),
     };
+    let hello = ControlOperation::Hello {
+        version: CONTROL_PROTOCOL_VERSION,
+    };
+    let session = SessionOpenRequest::new(policy, None).unwrap();
+    for (request_id, operation) in [(1, hello), (2, ControlOperation::OpenSession(session))] {
+        let request = ControlRequest {
+            request_id,
+            operation,
+        };
+        let request = ControlMessage::Request(request);
+        write_control_message(&mut stream, &request).await.unwrap();
+        if request_id == 1 {
+            read_control_message(&mut stream).await.unwrap();
+        }
+    }
+    stream
+}
+
+/// The connection goes on without them, so nothing else would end what they
+/// have started, and ten of them would fill the connection.
+#[tokio::test]
+async fn clients_that_leave_a_shared_connection_free_their_sessions() {
+    let server = Server::start(json!({}));
+    let script = "while echo tick; do sleep 0.1; done";
+    server.files.script("home/tick", script);
+    let directory = socket_directory();
+    let bssh = |arguments: &[&str]| shared_bssh(&server, directory.path(), arguments);
+    let (status, output, errors) = run(bssh(&["shared", "echo in"]));
+    assert_eq!((status, &*output), (Some(0), "in\n"), "{errors}");
+
+    let socket = directory.path().join("s");
+    for has_output in [false, true] {
+        let mut left = 0;
+        let start = Instant::now();
+        // The last one shows that there is room again.
+        while left <= 10 {
+            assert!(start.elapsed() < LIMIT, "{has_output} {left}");
+            let mut stream = ask_for_session(&socket, "./tick").await;
+            if !has_output && left < 10 {
+                left += 1;
+                continue;
+            }
+            let has_session = loop {
+                match within(read_control_message(&mut stream)).await.unwrap() {
+                    ControlMessage::Data(_) => break true,
+                    ControlMessage::Response(response) => match response.kind {
+                        ControlResponseKind::SessionOpened { .. } => {}
+                        ControlResponseKind::Error { .. } => break false,
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                }
+            };
+            if has_session {
+                left += 1;
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert_eq!(count(&server.log(), "Authentication successful"), 1);
+    let (status, _, errors) = run(bssh(&["-O", "exit", "shared"]));
+    assert_eq!(status, Some(0), "{errors}");
+}
+
+#[test]
+fn a_shared_connection_of_bssh_goes_on() {
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    files.script(
+        "home/wait",
+        "echo in\nwhile [ ! -e ../go ]; do sleep 0.1; done",
+    );
+    let directory = socket_directory();
+    let bssh = |arguments: &[&str]| shared_bssh(&server, directory.path(), arguments);
     let logins = || count(&server.log(), "Authentication successful");
     let local_commands = || std::fs::read_to_string(files.path("local")).unwrap();
 

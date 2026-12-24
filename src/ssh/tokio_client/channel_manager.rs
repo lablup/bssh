@@ -21,10 +21,11 @@
 //! - Port forwarding channels
 
 use bytes::Bytes;
-use russh::Channel;
 use russh::client::Msg;
+use russh::{Channel, ChannelWriteHalf};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
@@ -157,6 +158,8 @@ where
     R: AsyncRead + Unpin,
 {
     let (mut reader, writer) = channel.split();
+    let writer = Arc::new(writer);
+    let _close = CloseOnDrop(Arc::clone(&writer));
     let upload = async {
         let mut buffer = vec![0_u8; 32 * 1024];
         loop {
@@ -198,6 +201,20 @@ where
         uploaded = &mut upload => {
             uploaded?;
             Ok(download.await)
+        }
+    }
+}
+
+/// Closes the channel of a command, also of one that is given up. Its connection
+/// may go on for others, and the server would keep the program and the channel.
+struct CloseOnDrop(Arc<ChannelWriteHalf<Msg>>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let channel = Arc::clone(&self.0);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // It fails if the connection has ended.
+            runtime.spawn(async move { channel.close().await });
         }
     }
 }
