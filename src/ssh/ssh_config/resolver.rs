@@ -131,7 +131,7 @@ fn apply_source_block(
     evaluation.requests_final
 }
 
-fn effective_hostname(config: &SshHostConfig, original_hostname: &str) -> String {
+pub(super) fn effective_hostname(config: &SshHostConfig, original_hostname: &str) -> String {
     config.hostname.as_deref().map_or_else(
         || original_hostname.to_string(),
         |value| expand_hostname_value(value, original_hostname),

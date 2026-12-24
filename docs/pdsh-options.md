@@ -434,6 +434,8 @@ pdsh -w hosts -l admin "command"
 pdsh -w admin@host1,admin@host2 "command"
 ```
 
+The user applies to the hosts given with `-w`, not to jump hosts from `ProxyJump` or `jump_host`.
+
 **Examples**:
 ```bash
 # Admin operations

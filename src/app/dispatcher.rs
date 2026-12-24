@@ -668,11 +668,24 @@ fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, hosts: &[&
             .all(|host| resolver.resolve_for_host(host).auth_policy.batch_mode)
 }
 
-fn effective_authentication_targets(
+/// Whether a destination or one of its jump hosts may use a password.
+fn any_login_may_use_password(
+    resolver: &SshConnectionConfigResolver,
+    destinations: &[String],
+) -> Result<bool> {
+    let hosts: Vec<_> = destinations.iter().map(String::as_str).collect();
+    let jump_hosts = jump_hosts_of(resolver, destinations)?;
+    Ok(!all_targets_use_batch_mode(resolver, &hosts)
+        || jump_hosts
+            .iter()
+            .any(|host| !resolver.resolve_for_jump_host(host).auth_policy.batch_mode))
+}
+
+fn jump_hosts_of(
     resolver: &SshConnectionConfigResolver,
     destinations: &[String],
 ) -> Result<Vec<String>> {
-    let mut targets = destinations.to_vec();
+    let mut jump_hosts = Vec::new();
     for destination in destinations {
         let Some(ProxyMode::Jump(jump_spec)) = resolver.resolve_for_host(destination).proxy_mode
         else {
@@ -680,13 +693,13 @@ fn effective_authentication_targets(
             // hop owned by bssh, and Direct adds no target.
             continue;
         };
-        targets.extend(
+        jump_hosts.extend(
             bssh::jump::parse_jump_hosts(&jump_spec)?
                 .into_iter()
                 .map(|jump_host| jump_host.host),
         );
     }
-    Ok(targets)
+    Ok(jump_hosts)
 }
 
 fn collect_ssh_password_with<F>(collect: bool, prompt: F) -> Result<Option<Arc<Password>>>
@@ -836,13 +849,7 @@ pub async fn dispatch_command_with_background(
         password_destinations.push(host.clone());
     }
     let collect_password = if cli.password && ssh_password_is_applicable(&cli.command) {
-        let password_targets =
-            effective_authentication_targets(&password_policy_resolver, &password_destinations)?;
-        let password_target_refs = password_targets
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        !all_targets_use_batch_mode(&password_policy_resolver, &password_target_refs)
+        any_login_may_use_password(&password_policy_resolver, &password_destinations)?
     } else {
         false
     };
@@ -1637,31 +1644,46 @@ mod tests {
 
     #[test]
     fn effective_proxy_jump_hops_participate_in_batch_mode_prompt_policy() {
+        let target = ["target".to_string()];
         let mixed = bssh::ssh::SshConfig::parse(
             "Host target\n    BatchMode yes\n    ProxyJump jump\nHost jump\n    BatchMode no\n",
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(mixed));
-        let targets = effective_authentication_targets(&resolver, &["target".into()]).unwrap();
-        assert_eq!(targets, ["target", "jump"]);
-        let refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
-        assert!(!all_targets_use_batch_mode(&resolver, &refs));
+        assert_eq!(jump_hosts_of(&resolver, &target).unwrap(), ["jump"]);
+        assert!(any_login_may_use_password(&resolver, &target).unwrap());
 
         let all_batch = bssh::ssh::SshConfig::parse(
             "Host target\n    BatchMode yes\n    ProxyJump jump\nHost jump\n    BatchMode yes\n",
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(all_batch));
-        let targets = effective_authentication_targets(&resolver, &["target".into()]).unwrap();
-        let refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
-        assert!(all_targets_use_batch_mode(&resolver, &refs));
+        assert!(!any_login_may_use_password(&resolver, &target).unwrap());
 
         let proxy_command = bssh::ssh::SshConfig::parse(
             "Host target\n    BatchMode yes\n    ProxyCommand ssh jump nc %h %p\nHost jump\n    BatchMode no\n",
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(proxy_command));
-        let targets = effective_authentication_targets(&resolver, &["target".into()]).unwrap();
-        assert_eq!(targets, ["target"]);
+        assert!(jump_hosts_of(&resolver, &target).unwrap().is_empty());
+        assert!(!any_login_may_use_password(&resolver, &target).unwrap());
+    }
+
+    /// The jump host logs in as its own user, so that one selects `Match` blocks.
+    #[test]
+    fn batch_mode_of_a_jump_host_does_not_depend_on_the_command_line_user() {
+        for (user, may_use_password) in [("cliuser", true), ("hopuser", false)] {
+            let mut config = bssh::ssh::SshConfig::parse(&format!(
+                "Host jump\n    User hopuser\nHost target\n    ProxyJump jump\n    BatchMode yes\nMatch user {user}\n    BatchMode yes\n"
+            ))
+            .unwrap();
+            config.apply_cli_options(&["User=cliuser".into()]).unwrap();
+            let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
+            assert_eq!(
+                any_login_may_use_password(&resolver, &["target".into()]).unwrap(),
+                may_use_password,
+                "{user}"
+            );
+        }
     }
 }

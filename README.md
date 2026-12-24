@@ -221,7 +221,18 @@ bssh -J "jump1,jump2" --cluster production interactive
 
 # Multi-hop with file transfer
 bssh -J "bastion1,bastion2,bastion3" -H target upload -r ./app/ /opt/app/
+
+# -p and -l are for the target; the jump host has its own user and port
+bssh -p 2200 -l admin -J jump@bastion:2222 target
 ```
+
+As in OpenSSH, `-p`, `-l`, `user@host:port`, `-o Port=`, `-o User=` and `-o HostName=` mean the destination and do not change a jump host. The user and the port of a jump host each come from the first of these that has a value:
+
+1. The jump specification: `user@bastion:2222`
+2. ssh_config for that host: `Host bastion`, or another block that matches it, such as `Host *`
+3. The local user name and port 22
+
+The `HostName` of a jump host comes from ssh_config, else it is the name in the specification.
 
 ### Multi-Server Mode (Cluster Operations)
 ```bash
@@ -923,7 +934,7 @@ clusters:
 
 **Important: Username Handling**
 
-The `user` field in config applies only to **destination nodes**, not to jump hosts:
+The `user` field in config applies only to **destination nodes**, not to jump hosts. The same is true for `-l` and `-p` on the command line:
 
 ```yaml
 clusters:
@@ -935,7 +946,7 @@ clusters:
 ```
 
 - **With username in jump_host:** `bai@bastion:4300` → uses "bai" for bastion
-- **Without username:** `bastion:4300` → uses your current local username (like OpenSSH)
+- **Without username:** `bastion:4300` → uses the `User` that ssh_config gives `bastion`, else your current local username (like OpenSSH)
 
 If jump host authentication fails due to username mismatch, specify the username explicitly in the `jump_host` field.
 
@@ -1301,7 +1312,7 @@ Options:
   -N                                      Do not execute a remote command
   -k                                      Disable GSSAPI credential delegation
   -b <BIND_ADDRESS>                       Bind to a local source address
-  -J, --jump-host <JUMP_HOSTS>            Jump hosts: [user@]host[:port],... (uses local user if not specified)
+  -J, --jump-host <JUMP_HOSTS>            Jump hosts: [user@]host[:port],... (else ssh_config, else local user and port 22)
   -L, --local-forward <SPEC>              Local port forwarding [bind_address:]port:host:hostport
   -R, --remote-forward <SPEC>             Remote port forwarding [bind_address:]port:host:hostport
   -D, --dynamic-forward <SPEC>            Dynamic port forwarding (SOCKS) [bind_address:]port[/version]

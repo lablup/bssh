@@ -520,19 +520,37 @@ impl SshConfig {
 
     /// Find configuration for a host that is used as a jump host.
     ///
-    /// `-o HostKeyAlias` means the destination, so only an alias from the
-    /// configuration files counts here.
+    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
+    /// destination, so only values from the configuration files count here.
     pub(crate) fn find_host_config_for_jump_host(&self, hostname: &str) -> SshHostConfig {
-        let is_alias_of_destination =
-            |block: &SshHostConfig| block.from_command_line && block.host_key_alias.is_some();
-        if !self.hosts.iter().any(is_alias_of_destination) {
+        let names_destination = |block: &SshHostConfig| {
+            block.from_command_line
+                && (block.hostname.is_some()
+                    || block.user.is_some()
+                    || block.port.is_some()
+                    || block.host_key_alias.is_some())
+        };
+        if !self.hosts.iter().any(names_destination) {
             return self.find_host_config(hostname);
         }
         let mut hosts = self.hosts.clone();
         for block in hosts.iter_mut().filter(|block| block.from_command_line) {
+            block.hostname = None;
+            block.user = None;
+            block.port = None;
             block.host_key_alias = None;
         }
         resolver::find_host_config(&hosts, hostname)
+    }
+
+    /// The address, user and port that the configuration files give a jump host.
+    pub(crate) fn jump_host_endpoint(
+        &self,
+        hostname: &str,
+    ) -> (String, Option<String>, Option<u16>) {
+        let config = self.find_host_config_for_jump_host(hostname);
+        let address = resolver::effective_hostname(&config, hostname);
+        (address, config.user, config.port)
     }
 
     /// Find configuration for a destination with an explicit remote user.
@@ -619,7 +637,9 @@ impl SshConfig {
     /// Resolve jump host parameters from an SSH config Host alias.
     ///
     /// This method looks up a Host alias in the SSH config and extracts
-    /// the connection parameters needed for a jump host connection.
+    /// the connection parameters needed for a jump host connection. `HostName`,
+    /// `User` and `Port` from [`Self::apply_cli_options`] mean the destination
+    /// and are not used.
     ///
     /// # Arguments
     /// * `host_alias` - The Host alias to look up (e.g., "bastion" from `Host bastion`)
@@ -645,7 +665,7 @@ impl SshConfig {
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
-        let config = self.find_host_config(host_alias);
+        let config = self.find_host_config_for_jump_host(host_alias);
 
         // Get the effective hostname (HostName directive or the alias itself)
         let hostname = config

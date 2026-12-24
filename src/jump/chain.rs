@@ -178,17 +178,15 @@ impl JumpHostChain {
 
     /// Materialize a ProxyJump alias without losing fields explicitly supplied
     /// by `-J`. The alias remains the resolver lookup key while `HostName`,
-    /// `User`, and `Port` become the actual hop endpoint.
+    /// `User`, and `Port` become the actual hop endpoint. The ones on the
+    /// command line mean the destination and are not used.
     fn resolved_jump_host(&self, jump_host: &JumpHost) -> JumpHost {
         let Some(resolver) = self.ssh_connection_config_resolver.as_ref() else {
             return jump_host.clone();
         };
-        let Some((_raw_host, user, port, _identity_file)) =
-            resolver.resolve_jump_host(&jump_host.host)
-        else {
+        let Some((host, user, port)) = resolver.jump_host_endpoint(&jump_host.host) else {
             return jump_host.clone();
         };
-        let host = resolver.effective_hostname(&jump_host.host);
 
         JumpHost::with_ssh_key(
             host,
@@ -697,6 +695,136 @@ Host effective-target
             },
             "the destination must retain its original alias policy instead of re-resolving HostName"
         );
+    }
+
+    /// A chain with these options of the command line, and its resolver.
+    fn chain_with_options(
+        config: &str,
+        options: &[&str],
+    ) -> (JumpHostChain, SshConnectionConfigResolver) {
+        let mut ssh_config = SshConfig::parse(config).expect("valid ssh_config");
+        let options: Vec<_> = options.iter().map(ToString::to_string).collect();
+        ssh_config
+            .apply_cli_options(&options)
+            .expect("valid options");
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
+        let chain =
+            JumpHostChain::new(vec![]).with_ssh_connection_config_resolver(resolver.clone());
+        (chain, resolver)
+    }
+
+    #[test]
+    fn command_line_endpoint_is_for_the_destination_only() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        const CONFIG: &str = "Host bastion\n    HostName 127.0.0.1\n    Port 1201\n    User hopuser\nHost templated\n    HostName %h.internal\nHost web-*\n    User shared\n";
+        for options in [
+            &["User=cliuser", "Port=1299", "HostName=127.0.0.9"][..],
+            &["User cliuser", "Port 1299", "HostName 127.0.0.9"],
+            &["Port=1299"],
+            &["User=cliuser"],
+            &["HostName=127.0.0.9"],
+            &[],
+        ] {
+            let (chain, resolver) = chain_with_options(CONFIG, options);
+            for (spec, host, user, port) in [
+                ("bastion", "127.0.0.1", Some("hopuser"), Some(1201)),
+                ("spec@bastion", "127.0.0.1", Some("spec"), Some(1201)),
+                ("bastion:1277", "127.0.0.1", Some("hopuser"), Some(1277)),
+                ("spec@bastion:1277", "127.0.0.1", Some("spec"), Some(1277)),
+                ("templated", "templated.internal", None, None),
+                ("web-1", "web-1", Some("shared"), None),
+                ("unknown", "unknown", None, None),
+            ] {
+                let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
+                let hop = chain.resolved_jump_host(&hop);
+                assert_eq!(
+                    (hop.host.as_str(), hop.user.as_deref(), hop.port),
+                    (host, user, port),
+                    "{spec} {options:?}"
+                );
+                if spec == "unknown" {
+                    assert_eq!(hop.effective_port(), 22);
+                    let local = JumpHost::new("any".into(), None, None).effective_user();
+                    assert_eq!(hop.effective_user(), local);
+                }
+            }
+            // The role decides, not the name.
+            let config = resolver.effective_hostname("bastion");
+            let from_option = options.iter().any(|option| option.starts_with("HostName"));
+            assert_eq!(
+                config,
+                if from_option {
+                    "127.0.0.9"
+                } else {
+                    "127.0.0.1"
+                },
+                "{options:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_line_endpoint_selects_no_match_block_for_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (option, condition) in [
+            ("User=cliuser", "user cliuser"),
+            ("HostName=elsewhere", "host elsewhere"),
+        ] {
+            let config = format!(
+                "Host bastion\n    User hopuser\n    HostName 127.0.0.1\nMatch {condition}\n    ServerAliveInterval 7\n    ServerAliveCountMax 9\n    Compression yes\n    AddressFamily inet6\n    ConnectTimeout 3\n"
+            );
+            let (chain, resolver) = chain_with_options(&config, &[option]);
+            let settings = |config: &SshConnectionConfig| {
+                (
+                    config.keepalive_interval,
+                    config.keepalive_max,
+                    config.compression,
+                    config.address_family,
+                    config.connect_timeout,
+                )
+            };
+            let (_, without_options) = chain_with_options(&config, &[]);
+            assert_eq!(
+                settings(&chain.connection_config_for_jump_host("bastion")),
+                settings(&without_options.resolve_for_host("bastion")),
+                "{option}"
+            );
+            assert_eq!(
+                settings(&resolver.resolve_for_host("target")),
+                (Some(7), 9, true, AddressFamily::V6, Some(3)),
+                "{option}"
+            );
+        }
+    }
+
+    /// The other options are not changed by this rule.
+    #[test]
+    fn other_command_line_options_still_reach_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let (chain, _) = chain_with_options(
+            "Host bastion\n    Compression no\n",
+            &["Port=1299", "Compression=yes", "ServerAliveInterval=7"],
+        );
+        let hop = chain.connection_config_for_jump_host("bastion");
+        assert!(hop.compression);
+        assert_eq!(hop.keepalive_interval, Some(7));
+    }
+
+    #[test]
+    fn public_jump_host_lookup_ignores_the_command_line_endpoint() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let mut config =
+            SshConfig::parse("Host bastion\n    HostName first.example\n    User hopuser\n")
+                .expect("valid ssh_config");
+        config
+            .apply_cli_options(&["User=cliuser", "Port=1299", "HostName=x"].map(String::from))
+            .expect("valid options");
+        assert_eq!(
+            config.resolve_jump_host("bastion"),
+            Some(("first.example".into(), Some("hopuser".into()), None, None))
+        );
+        let (connection, _) = config.resolve_jump_host_connection("bastion").unwrap();
+        assert_eq!(connection, "hopuser@first.example");
     }
 
     /// The one alias in all places that use it.

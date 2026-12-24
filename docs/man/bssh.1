@@ -88,16 +88,27 @@ SSH private key file path (same as ssh -i)
 
 .TP
 .BR \-l " " \fIlogin_name\fR
-Specifies the user to log in as on the remote machine (same as ssh -l)
+Specifies the user to log in as on the remote machine (same as ssh -l).
+Applies to the destination only, not to jump hosts (see
+.BR \-J ).
 
 .TP
 .BR \-p " " \fIport\fR
-Port to connect to on the remote host (same as ssh -p)
+Port to connect to on the remote host (same as ssh -p).
+Applies to the destination only, not to jump hosts (see
+.BR \-J ).
 
 .TP
 .BR \-o " " \fIoption\fR
 SSH options in key=value format (e.g., -o StrictHostKeyChecking=no)
-Can be specified multiple times
+Can be specified multiple times.
+.BR Port ,
+.BR User ,
+.B HostName
+and
+.B HostKeyAlias
+apply to the destination only, not to jump hosts (see
+.BR \-J ).
 
 .TP
 .BR \-F " " \fIconfigfile\fR
@@ -119,6 +130,27 @@ Disable pseudo-terminal allocation
 .BR \-J " " \fIdestination\fR
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
+.IP
+The user and the port of a jump host each come from the specification
+.RI ([ user @] host [: port ]),
+else from the ssh_config blocks that match the jump host, else they are the local user and 22. Its
+.B HostName
+comes from ssh_config, else it is the name in the specification.
+As in OpenSSH, the port, user and
+.B HostName
+given for the destination do not apply to jump hosts, whether with
+.BR \-p ,
+.BR \-l ,
+.BR \-o ,
+or in the destination itself. To set them for a jump host, use
+.I \-J user@bastion:2222
+or a
+.B Host bastion
+block. The same rules apply to jump hosts from
+.B ProxyJump
+and from
+.B jump_host
+in the configuration file.
 
 .TP
 .BR \-Q " " \fIquery_option\fR

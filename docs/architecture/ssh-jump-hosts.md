@@ -388,6 +388,22 @@ bssh -H db.internal "uptime"  # Uses db-gateway.example.com
 - Tests verify wildcard pattern matching
 - Tests verify fallback behavior
 
+### Address, User and Port of Jump Hosts
+
+**Implementation:** `JumpHostChain::resolved_jump_host` in `src/jump/chain.rs`, `SshConfig::find_host_config_for_jump_host` and `SshConfig::jump_host_endpoint` in `src/ssh/ssh_config/mod.rs`
+
+As in OpenSSH, the port, user and `HostName` on the command line mean the destination only. This covers `-p`, `-l`, `user@host`, `host:port`, `ssh://user@host:port`, `-o Port=`, `-o User=` and `-o HostName=`. For each hop, separately for user and port, the order is:
+
+1. The jump specification (`user@hop:port`) from `-J`, `ProxyJump` or `jump_host`
+2. The ssh_config blocks that match the hop, including `Host *`
+3. The local user and port 22 (`JumpHost::effective_user` and `effective_port`)
+
+`HostName` comes from ssh_config with `%h` expanded, else it is the name in the specification.
+
+The command-line values are part of one `Host *` block in front of the ssh_config blocks (`SshHostConfig::from_command_line`). `find_host_config_for_jump_host` resolves a hop without `hostname`, `user`, `port` and `host_key_alias` of that block. All settings of a hop come from this one lookup, also keepalive, compression, address family, the warnings about unsupported options, and the decision whether `--password` asks. A `Match user` or `Match host` block is therefore not selected for a hop by the values of the destination. For a single destination, `Match` blocks are evaluated once for the destination, and its jump hosts reuse the results.
+
+If a host is both a jump host and the destination, the command line applies to it only as the destination. Other `-o` options still reach jump hosts.
+
 ### Host Key Alias of Jump Hosts
 
 **Implementation:** `SshConnectionConfigResolver::resolve_for_jump_host` in `src/ssh/tokio_client/connection.rs`, `SshConfig::find_host_config_for_jump_host` in `src/ssh/ssh_config/mod.rs`
