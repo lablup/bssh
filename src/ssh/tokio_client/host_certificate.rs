@@ -210,6 +210,22 @@ fn find_cert_authority(
     Ok(None)
 }
 
+/// Whether the file at `path` names the CA of `certificate` for the host. Only
+/// for a message: the certificate itself is not checked.
+pub(super) fn names_authority_of(
+    certificate: &Certificate,
+    hostname: &str,
+    port: u16,
+    path: &str,
+) -> bool {
+    let ca_key = PublicKey::new(certificate.signature_key().clone(), "");
+    let hostname = hostname.to_ascii_lowercase();
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::read_to_string(path).is_ok_and(|contents| {
+            find_cert_authority_in_text(&hostname, port, &ca_key, path, &contents).is_some()
+        })
+}
+
 /// Line number of the first `@cert-authority` line in `contents` naming
 /// `hostname`/`port` whose key is `ca_key`. `source` names the text in log
 /// messages: a file path, or [`KNOWN_HOSTS_COMMAND_SOURCE`].

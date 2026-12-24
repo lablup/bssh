@@ -271,7 +271,7 @@ pub struct Cli {
 
     // SSH-compatible options
     #[arg(short = 'o', long = "option", value_name = "option", action = clap::ArgAction::Append,
-        help = "SSH options (e.g., -o StrictHostKeyChecking=no)")]
+        help = "SSH options for the destination (e.g., -o StrictHostKeyChecking=no). The man page lists under -J which ones jump hosts use too")]
     pub ssh_options: Vec<String>,
 
     #[arg(

@@ -174,8 +174,8 @@ impl JumpHostChain {
     /// The settings of a jump host, and the host with its actual endpoint.
     ///
     /// The alias remains the lookup key while `HostName`, `User` and `Port` of
-    /// ssh_config fill in what `-J` does not name. The ones on the command line
-    /// mean the destination and are not used.
+    /// ssh_config fill in what `-J` does not name. Most options on the command
+    /// line, such as these three, mean the destination and are not used.
     fn resolve_hop(&self, jump_host: &JumpHost) -> (SshConnectionConfig, JumpHost) {
         let (config, endpoint) = match &self.ssh_connection_config_resolver {
             Some(resolver) => resolver.resolve_hop(jump_host),
@@ -191,13 +191,19 @@ impl JumpHostChain {
         (config, endpoint)
     }
 
-    /// The mode for every jump host of a destination with the mode `destination`.
-    fn jump_host_strict_mode(&self, destination: StrictHostKeyChecking) -> StrictHostKeyChecking {
-        self.ssh_connection_config_resolver
-            .as_ref()
-            .map_or(destination, |resolver| {
-                resolver.jump_host_strict_mode(destination)
-            })
+    /// Like [`Self::resolve_hop`], for a connection. A given `strict_mode` wins
+    /// over the one of the jump host.
+    fn hop_to_connect(
+        &self,
+        jump_host: &JumpHost,
+        strict_mode: Option<StrictHostKeyChecking>,
+    ) -> (SshConnectionConfig, JumpHost) {
+        let (config, endpoint) = self.resolve_hop(jump_host);
+        let mode = strict_mode.unwrap_or(config.strict_host_key_checking);
+        let config = config
+            .without_forwarding()
+            .with_strict_host_key_checking(mode);
+        (config, endpoint)
     }
 
     pub(crate) fn destination_connection_config(&self) -> SshConnectionConfig {
@@ -272,8 +278,9 @@ impl JumpHostChain {
 
     /// Connect to the destination through the jump host chain.
     ///
-    /// Without a `dest_strict_mode`, the one of the destination's configuration
-    /// applies.
+    /// A `strict_mode` applies to every host of the chain, as
+    /// `--strict-host-key-checking` does. Without one, each host has the mode of
+    /// its own configuration.
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
@@ -282,7 +289,7 @@ impl JumpHostChain {
         destination_user: &str,
         dest_auth_method: AuthMethod,
         dest_key_path: Option<&Path>,
-        dest_strict_mode: Option<StrictHostKeyChecking>,
+        strict_mode: Option<StrictHostKeyChecking>,
         dest_use_agent: bool,
         dest_use_password: bool,
     ) -> Result<JumpConnection> {
@@ -298,7 +305,7 @@ impl JumpHostChain {
                 destination_port,
                 destination_user,
                 dest_auth_method,
-                dest_strict_mode,
+                strict_mode,
                 &self.rate_limiter,
                 &ssh_connection_config,
             )
@@ -310,7 +317,7 @@ impl JumpHostChain {
                 destination_user,
                 dest_auth_method,
                 dest_key_path,
-                dest_strict_mode,
+                strict_mode,
                 dest_use_agent,
                 dest_use_password,
             )
@@ -327,7 +334,7 @@ impl JumpHostChain {
         destination_user: &str,
         dest_auth_method: AuthMethod,
         dest_key_path: Option<&Path>,
-        dest_strict_mode: Option<StrictHostKeyChecking>,
+        strict_mode: Option<StrictHostKeyChecking>,
         dest_use_agent: bool,
         dest_use_password: bool,
     ) -> Result<JumpConnection> {
@@ -342,15 +349,11 @@ impl JumpHostChain {
             anyhow::bail!("No jump hosts specified for jump connection");
         }
 
-        let dest_strict_mode =
-            dest_strict_mode.unwrap_or(self.ssh_connection_config.strict_host_key_checking);
-        let hop_strict_mode = self.jump_host_strict_mode(dest_strict_mode);
-
         // Step 1: Connect to the first jump host directly
         let mut current_client = self
             .connect_to_first_jump(
                 dest_key_path,
-                hop_strict_mode,
+                strict_mode,
                 dest_use_agent,
                 dest_use_password,
             )
@@ -366,8 +369,7 @@ impl JumpHostChain {
 
         // Step 2: Chain through intermediate jump hosts
         for (i, jump_alias) in self.jump_hosts.iter().skip(1).enumerate() {
-            let (ssh_connection_config, jump_host) = self.resolve_hop(jump_alias);
-            let ssh_connection_config = ssh_connection_config.without_forwarding();
+            let (ssh_connection_config, jump_host) = self.hop_to_connect(jump_alias, strict_mode);
             debug!(
                 "Connecting to intermediate jump host {} of {}: {}",
                 i + 2,
@@ -382,7 +384,6 @@ impl JumpHostChain {
                 dest_use_agent,
                 dest_use_password,
                 self.ssh_password.clone(),
-                hop_strict_mode,
                 &self.rate_limiter,
                 &ssh_connection_config,
             )
@@ -400,7 +401,7 @@ impl JumpHostChain {
             destination_port,
             destination_user,
             dest_auth_method,
-            dest_strict_mode,
+            strict_mode.unwrap_or(ssh_connection_config.strict_host_key_checking),
             &self.rate_limiter,
             &ssh_connection_config,
         )
@@ -436,13 +437,12 @@ impl JumpHostChain {
     async fn connect_to_first_jump(
         &self,
         key_path: Option<&Path>,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: Option<StrictHostKeyChecking>,
         use_agent: bool,
         use_password: bool,
     ) -> Result<crate::ssh::tokio_client::Client> {
         let jump_alias = &self.jump_hosts[0];
-        let (ssh_connection_config, jump_host) = self.resolve_hop(jump_alias);
-        let ssh_connection_config = ssh_connection_config.without_forwarding();
+        let (ssh_connection_config, jump_host) = self.hop_to_connect(jump_alias, strict_mode);
 
         debug!(
             "Connecting to first jump host: {} ({}:{})",
@@ -485,7 +485,7 @@ impl JumpHostChain {
         )
         .await?;
         let check_method = crate::ssh::known_hosts::get_check_method_for_target(
-            strict_mode,
+            ssh_connection_config.strict_host_key_checking,
             &ssh_connection_config,
             &jump_host.host,
             jump_host.effective_port(),
@@ -870,17 +870,153 @@ Host effective-target
         assert_eq!(config.host_key_alias.as_deref(), Some("first"));
     }
 
-    /// The other options are not changed by this rule.
+    /// All settings of a jump host, for comparisons.
+    fn hop_settings(config: &str, options: &[&str]) -> String {
+        let (chain, _) = chain_with_options(config, options);
+        let mut config = chain.connection_config_for_jump_host("bastion", None);
+        config.unused_host_key_options = None;
+        format!("{config:#?}")
+    }
+
+    /// Each option has another value than the block of the jump host, once
+    /// without and once with a value there.
     #[test]
-    fn other_command_line_options_still_reach_a_jump_host() {
+    fn options_for_the_destination_do_not_change_a_jump_host() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let (chain, _) = chain_with_options(
-            "Host bastion\n    Compression no\n",
-            &["Port=1299", "Compression=yes", "ServerAliveInterval=7"],
-        );
-        let hop = chain.connection_config_for_jump_host("bastion", None);
-        assert!(hop.compression);
-        assert_eq!(hop.keepalive_interval, Some(7));
+        let mut reached = Vec::new();
+        for (keyword, value, own) in [
+            ("StrictHostKeyChecking", "no", "yes"),
+            ("StrictHostKeyChecking", "off", "accept-new"),
+            ("StrictHostKeyChecking", "accept-new", "yes"),
+            ("StrictHostKeyChecking", "ask", "no"),
+            ("UserKnownHostsFile", "/given", "/own"),
+            ("GlobalKnownHostsFile", "/given", "/own"),
+            ("KnownHostsCommand", "/given", "/own"),
+            ("HashKnownHosts", "yes", "no"),
+            ("HashKnownHosts", "no", "yes"),
+            ("CheckHostIP", "yes", "no"),
+            ("CheckHostIP", "no", "yes"),
+            ("VerifyHostKeyDNS", "yes", "ask"),
+            ("UpdateHostKeys", "yes", "ask"),
+            ("HostKeyAlgorithms", "ssh-ed25519", "rsa-sha2-512"),
+            ("CASignatureAlgorithms", "ssh-ed25519", "rsa-sha2-512"),
+            ("PubkeyAcceptedAlgorithms", "ssh-ed25519", "rsa-sha2-512"),
+            ("PreferredAuthentications", "password", "publickey"),
+            ("PubkeyAuthentication", "no", "yes"),
+            ("PubkeyAuthentication", "yes", "no"),
+            ("PasswordAuthentication", "no", "yes"),
+            ("PasswordAuthentication", "yes", "no"),
+            ("KbdInteractiveAuthentication", "no", "yes"),
+            ("KbdInteractiveAuthentication", "yes", "no"),
+            ("NumberOfPasswordPrompts", "1", "2"),
+            ("AddKeysToAgent", "yes", "1h"),
+            ("TCPKeepAlive", "no", "yes"),
+            ("TCPKeepAlive", "yes", "no"),
+            ("IPQoS", "ef", "af21"),
+            ("BindInterface", "given0", "own0"),
+            ("BatchMode", "no", "yes"),
+            ("RevokedHostKeys", "none", "/own"),
+            ("ProxyJump", "given", "own"),
+            ("ProxyCommand", "given", "own"),
+            ("ForwardAgent", "/given", "/own"),
+        ] {
+            let option = format!("{keyword}={value}");
+            for block in [
+                "Host bastion\n    User hopuser\n".to_owned(),
+                format!("Host bastion\n    {keyword} {own}\n"),
+                format!("Host *\n    {keyword} {own}\n"),
+            ] {
+                if hop_settings(&block, &[&option]) != hop_settings(&block, &[]) {
+                    reached.push(format!("{option}: {block}"));
+                }
+                // The destination gets it, also under the name of the jump host.
+                let (_, given) = chain_with_options(&block, &[&option]);
+                let (_, alone) = chain_with_options("", &[&option]);
+                for host in ["bastion", "target"] {
+                    let settings = |resolver: &SshConnectionConfigResolver| {
+                        format!("{:?}", resolver.resolve_for_host(host))
+                    };
+                    assert_eq!(settings(&given), settings(&alone), "{option}: {block}");
+                }
+            }
+        }
+        assert!(reached.is_empty(), "{}", reached.join("\n"));
+    }
+
+    /// The same settings as if the block of the jump host began with the options.
+    #[test]
+    fn listed_options_reach_a_jump_host_before_its_own_settings() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (keyword, value, own) in [
+            ("StrictHostKeyChecking", "yes", "no"),
+            ("StrictHostKeyChecking", "true", "accept-new"),
+            ("BatchMode", "yes", "no"),
+            ("RevokedHostKeys", "/given", "none"),
+            ("IdentityFile", "/given", "/own"),
+            ("CertificateFile", "/given", "/own"),
+            ("IdentitiesOnly", "yes", "no"),
+            ("IdentitiesOnly", "no", "yes"),
+            ("SecurityKeyProvider", "/given", "/own"),
+            ("Ciphers", "aes256-ctr", "aes128-ctr"),
+            ("MACs", "hmac-sha2-512", "hmac-sha2-256"),
+            ("KexAlgorithms", "curve25519-sha256", "ecdh-sha2-nistp256"),
+            ("Compression", "yes", "no"),
+            ("Compression", "no", "yes"),
+            ("ConnectTimeout", "7", "8"),
+            ("ConnectionAttempts", "2", "3"),
+            ("ServerAliveInterval", "7", "8"),
+            ("ServerAliveCountMax", "7", "8"),
+            ("AddressFamily", "inet", "inet6"),
+            ("BindAddress", "127.0.0.2", "127.0.0.3"),
+            ("RekeyLimit", "4K", "8K"),
+            ("LogLevel", "QUIET", "DEBUG"),
+        ] {
+            let option = format!("{keyword}={value}");
+            for own in [String::new(), format!("    {keyword} {own}\n")] {
+                let without = format!("Host bastion\n{own}");
+                let with = format!("Host bastion\n    {keyword} {value}\n{own}");
+                let settings = hop_settings(&without, &[&option]);
+                assert_eq!(settings, hop_settings(&with, &[]), "{option} {own}");
+                if !own.is_empty() {
+                    assert_ne!(settings, hop_settings(&without, &[]), "{option} {own}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revoked_keys_of_the_command_line_are_added_to_those_of_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (options, own, expected) in [
+            (
+                &["RevokedHostKeys=/a /b"][..],
+                "/c",
+                &["/a", "/b", "/c"][..],
+            ),
+            (&["RevokedHostKeys=/a /b"], "/b /c", &["/a", "/b", "/c"]),
+            (&["RevokedHostKeys=/a"], "none", &["/a"]),
+            (&["RevokedHostKeys=/a"], "/dev/null", &["/a"]),
+            (&["RevokedHostKeys=NONE"], "/c", &["/c"]),
+            (&["RevokedHostKeys=/dev/null"], "/c", &["/c"]),
+            // The first one counts, as for the destination.
+            (
+                &["RevokedHostKeys=/a", "RevokedHostKeys=/b"],
+                "/c",
+                &["/a", "/c"],
+            ),
+            (&[], "none", &["none"]),
+        ] {
+            let block = format!("Host bastion\n    RevokedHostKeys {own}\n");
+            let (chain, resolver) = chain_with_options(&block, options);
+            let hop = chain.connection_config_for_jump_host("bastion", None);
+            assert_eq!(hop.revoked_host_keys, expected, "{options:?} {own}");
+            if let Some(option) = options.first() {
+                let (_, list) = option.split_once('=').unwrap();
+                let list: Vec<_> = list.split(' ').collect();
+                let destination = resolver.resolve_for_host("bastion");
+                assert_eq!(destination.revoked_host_keys, list);
+            }
+        }
     }
 
     #[test]

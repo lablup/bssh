@@ -40,6 +40,14 @@ pub(super) fn is_known_keyword(keyword: &str) -> bool {
     support::keyword_spec(keyword).is_some()
 }
 
+/// The accepted keywords, without their other spellings.
+#[cfg(test)]
+pub(in crate::ssh::ssh_config) fn accepted_keywords() -> impl Iterator<Item = &'static str> {
+    support::ACCEPTED_KEYWORDS
+        .iter()
+        .map(|(_, canonical, _)| *canonical)
+}
+
 /// Parse a configuration option for a host
 ///
 /// This function dispatches option parsing to the appropriate

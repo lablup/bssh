@@ -36,6 +36,7 @@ mod include;
 #[cfg(test)]
 mod integration_tests;
 mod ip_qos;
+mod jump_host;
 mod match_directive;
 mod parser;
 mod path;
@@ -122,6 +123,7 @@ pub(crate) fn validate_trusted_shell_remote_user(user: &str) -> Result<()> {
 pub use add_keys_to_agent::{AddKeysMode, AddKeysToAgent};
 pub use dump::render_resolved_config;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
+pub use jump_host::UnusedHostKeyOptions;
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };
@@ -223,9 +225,9 @@ impl SshConfig {
     ///
     /// The resolver visits this block before configuration-file blocks, so
     /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules. `HostName`, `User`,
-    /// `Port` and `HostKeyAlias` among them mean the destination, so jump hosts
-    /// do not use them.
+    /// the parser's validation or first-obtained merge rules. They mean the
+    /// destination. Jump hosts use only some of them, which the man page lists
+    /// under `-J`.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
             self.hosts_mut().insert(0, overlay);
@@ -519,8 +521,8 @@ impl SshConfig {
 
     /// Find configuration for a host that is used as a jump host.
     ///
-    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
-    /// destination, so only values from the configuration files count here.
+    /// The options of the command line mean the destination. Only the ones in
+    /// [`jump_host`] count here.
     /// `user` is the one of the jump specification. As with `ssh -l`, it selects
     /// `Match user` blocks. It does not replace the `User` of the result.
     pub(crate) fn find_host_config_for_jump_host(
@@ -528,24 +530,12 @@ impl SshConfig {
         hostname: &str,
         user: Option<&str>,
     ) -> SshHostConfig {
-        let names_destination = |block: &SshHostConfig| {
-            block.from_command_line
-                && (block.hostname.is_some()
-                    || block.user.is_some()
-                    || block.port.is_some()
-                    || block.host_key_alias.is_some())
-        };
-        if !self.hosts.iter().any(names_destination) {
-            return self.find_host_config_with_user(hostname, user);
-        }
-        let mut hosts = self.hosts.to_vec();
-        for block in hosts.iter_mut().filter(|block| block.from_command_line) {
-            block.hostname = None;
-            block.user = None;
-            block.port = None;
-            block.host_key_alias = None;
-        }
-        resolver::find_host_config_with_user(&hosts, hostname, user)
+        jump_host::find_config(&self.hosts, hostname, user)
+    }
+
+    /// The host key options of the command line that a jump host does not use.
+    pub(crate) fn unused_host_key_options(&self, hostname: &str) -> Option<UnusedHostKeyOptions> {
+        jump_host::unused_host_key_options(&self.hosts, hostname)
     }
 
     /// The configuration of a jump host, and the address, user and port to connect
@@ -567,7 +557,7 @@ impl SshConfig {
         hostname: &str,
         remote_user: Option<&str>,
     ) -> SshHostConfig {
-        resolver::find_host_config_with_user(&self.hosts, hostname, remote_user)
+        resolver::find_host_config_with_user(self.hosts.iter(), hostname, remote_user)
     }
 
     /// The address, user and port of a destination, from one lookup. `user` and
@@ -664,7 +654,7 @@ impl SshConfig {
     /// This method looks up a Host alias in the SSH config and extracts
     /// the connection parameters needed for a jump host connection. `HostName`,
     /// `User` and `Port` from [`Self::apply_cli_options`] mean the destination
-    /// and are not used.
+    /// and are not used. `IdentityFile` is.
     ///
     /// # Arguments
     /// * `host_alias` - The Host alias to look up (e.g., "bastion" from `Host bastion`)

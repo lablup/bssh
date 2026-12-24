@@ -255,7 +255,8 @@ impl InteractiveCommand {
             &node.username,
             auth_method,
             self.key_path.as_deref(),
-            Some(target_config.strict_host_key_checking),
+            // Each host has its own mode.
+            None,
             self.use_agent,
             self.use_password,
         );

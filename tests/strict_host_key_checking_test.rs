@@ -470,38 +470,44 @@ async fn an_unknown_value_is_an_error_that_names_its_source() {
 
 // ------------------------------------------------------------------ jump hosts
 
-/// With several hosts, a jump host was never less strict than `accept-new`
-/// without the flag. With one destination it has the value of the destination.
+/// `yes` on the command line and the flag are for jump hosts too. The setting of
+/// the destination in ssh_config is not, and no option weakens the check.
+/// `jump_host_options_test` has the settings of the jump host itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_jump_host_is_not_less_strict_than_before() {
+async fn a_jump_host_is_not_less_strict_than_accept_new_without_the_flag() {
     let network = Network::start("", "").await;
-    for (value, flag, target, unknown, changed) in [
-        ("no", None, "-H", STORED, REFUSED),
-        ("no", Some("no"), "-H", STORED, UNCHECKED),
-        ("yes", None, "-H", REFUSED, REFUSED),
-        ("yes", None, "", REFUSED, REFUSED),
-        ("no", None, "", STORED, UNCHECKED),
+    // `two` is the jump host of `one`.
+    for (option, flag, own, unknown, changed) in [
+        ("no", "", "", STORED, REFUSED),
+        ("yes", "", "", REFUSED, REFUSED),
+        ("no", "no", "", STORED, UNCHECKED),
+        ("yes", "no", "", STORED, UNCHECKED),
+        ("", "", "no", STORED, REFUSED),
+        ("", "", "yes", STORED, REFUSED),
     ] {
-        // `two` is the jump host of `one`.
-        for option in [true, false] {
-            let line = format!("StrictHostKeyChecking {value}");
-            network.configure("", if option { "" } else { &line }, "");
+        for target in ["-H", ""] {
+            let line = |value: &str| match value {
+                "" => String::new(),
+                value => format!("StrictHostKeyChecking {value}"),
+            };
+            network.configure("", &line(own), "");
+            let (option, flag) = (line(option), format!("--strict-host-key-checking={flag}"));
             let mut args = vec!["-J", "two"];
-            if option {
-                args.extend(["-o", &line]);
+            if !option.is_empty() {
+                args.extend(["-o", &option]);
             }
-            if flag.is_some() {
-                args.push("--strict-host-key-checking=no");
+            if !flag.ends_with('=') {
+                args.push(&flag);
             }
             args.extend([target, "one", "true"].iter().filter(|arg| !arg.is_empty()));
             let (_, output) = network.run_args(&args).await;
             let [_, result] = network.take_result();
-            assert_eq!(result, unknown, "{args:?}: {output}");
+            assert_eq!(result, unknown, "{own} {args:?}: {output}");
 
             network.store_other_keys();
             let (_, output) = network.run_args(&args).await;
             let [_, result] = network.take_result();
-            assert_eq!(result, changed, "{args:?}: {output}");
+            assert_eq!(result, changed, "{own} {args:?}: {output}");
         }
     }
 }

@@ -365,6 +365,35 @@ fn lookup_known_host(
     })
 }
 
+/// What a known_hosts file says about a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredKey {
+    Same,
+    Other,
+    Revoked,
+    /// Nothing, or the file cannot be read.
+    Unknown,
+}
+
+/// Look a key up only for a message. Prints nothing and decides nothing.
+///
+/// A pipe, as from `<(command)` in a shell, is not read, because the check of
+/// the destination would then find it empty.
+pub(super) fn stored_key(hostname: &str, port: u16, key: &PublicKey, path: &str) -> StoredKey {
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return StoredKey::Unknown;
+    }
+    let hostname = hostname.to_ascii_lowercase();
+    if revoked_marker_line(&hostname, port, key, path).is_some() {
+        return StoredKey::Revoked;
+    }
+    match lookup_known_host(&hostname, port, key, path) {
+        Ok(KnownHostLookup::Match) => StoredKey::Same,
+        Ok(KnownHostLookup::Conflict { .. }) => StoredKey::Other,
+        Ok(KnownHostLookup::Unknown) | Err(_) => StoredKey::Unknown,
+    }
+}
+
 /// The result of scanning known_hosts for `@revoked`/`@cert-authority`
 /// marker lines naming a host, ahead of the ordinary lookup.
 ///
@@ -761,6 +790,11 @@ struct HostKeyUpdate {
 }
 
 impl HostKeyTrust {
+    /// Whether keys of unknown hosts were accepted. The host may be known.
+    pub fn accepts_new_keys(&self) -> bool {
+        self.updates.iter().any(|update| update.accept_new)
+    }
+
     pub async fn accept_new(
         &mut self,
         identities: &[(&str, u16)],

@@ -32,6 +32,7 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
+use super::jump_host_notice::{JumpHostNotice, Outcome};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
 };
@@ -40,7 +41,9 @@ use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
+use crate::ssh::ssh_config::{
+    AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig, UnusedHostKeyOptions,
+};
 use crate::ssh::{SessionPurpose, SshConfig};
 
 /// Default keepalive interval in seconds.
@@ -156,10 +159,8 @@ pub struct SshConnectionConfig {
     pub session_purpose: SessionPurpose,
 
     /// How the host key is checked: the command-line flag, else
-    /// `StrictHostKeyChecking` of this host, else `accept-new`.
-    ///
-    /// A jump host has a value here too, but `JumpHostChain` does not use it
-    /// yet. It uses the one of the destination.
+    /// `StrictHostKeyChecking` of this host, else `accept-new`. A jump host has
+    /// its own value.
     pub strict_host_key_checking: StrictHostKeyChecking,
 
     /// Raw `UserKnownHostsFile` values selected for this host.
@@ -209,6 +210,9 @@ pub struct SshConnectionConfig {
     pub forwarding_plan: ForwardingPlan,
     /// Effective byte/time policy for SSH transport key exchange.
     pub rekey_limit: RekeyLimit,
+    /// For a jump host, host key options of the command line that only the
+    /// destination uses. They are for messages and change no check.
+    pub unused_host_key_options: Option<UnusedHostKeyOptions>,
 }
 
 impl Default for SshConnectionConfig {
@@ -251,6 +255,7 @@ impl Default for SshConnectionConfig {
             auth_policy: SshAuthenticationPolicy::default(),
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
+            unused_host_key_options: None,
         }
     }
 }
@@ -265,8 +270,8 @@ type ResolvedDestinations = HashMap<(String, Option<String>), SshHostConfig>;
 /// [`resolve_for_host`](Self::resolve_for_host) at the last responsible moment
 /// so `Host <name>` blocks apply to the actual destination instead of a
 /// once-per-dispatch fallback. A `JumpHostChain` resolves its jump hosts in the
-/// same way, but without the `HostName`, `User`, `Port` and `HostKeyAlias` of the
-/// command line, which mean the destination.
+/// same way, but most `-o` options of the command line mean the destination and
+/// are left out.
 #[derive(Debug, Clone, Default)]
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
@@ -282,7 +287,6 @@ pub struct SshConnectionConfigResolver {
     cli_quiet: bool,
     cli_host_key_alias: Option<String>,
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
-    always_check_jump_hosts: bool,
     cli_proxy_jump: Option<String>,
     yaml_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
@@ -401,26 +405,6 @@ impl SshConnectionConfigResolver {
         self
     }
 
-    /// Keep checking jump hosts for a destination with `StrictHostKeyChecking no`,
-    /// unless the mode comes from `--strict-host-key-checking`.
-    #[must_use]
-    pub fn with_jump_hosts_always_checked(mut self, always: bool) -> Self {
-        self.always_check_jump_hosts = always;
-        self
-    }
-
-    /// The mode for the jump hosts of a destination with the mode `destination`.
-    pub(crate) fn jump_host_strict_mode(
-        &self,
-        destination: StrictHostKeyChecking,
-    ) -> StrictHostKeyChecking {
-        if self.always_check_jump_hosts && destination == StrictHostKeyChecking::No {
-            self.cli_strict_host_key_checking.unwrap_or_default()
-        } else {
-            destination
-        }
-    }
-
     #[must_use]
     pub fn with_cli_proxy_jump(mut self, jump: Option<String>) -> Self {
         if let Some(config) = self.fixed_config.as_mut() {
@@ -504,8 +488,8 @@ impl SshConnectionConfigResolver {
 
     /// Resolve the settings of a jump host. `user` is the one of the jump
     /// specification, if any. As in OpenSSH, it selects `Match user` blocks, and
-    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
-    /// destination, so they are not used here.
+    /// the options of the command line mean the destination. The man page lists
+    /// the ones that are used here too, under `-J`.
     ///
     /// `Match` blocks that were already evaluated for a single destination while
     /// the ssh_config was loaded keep that result.
@@ -526,7 +510,14 @@ impl SshConnectionConfigResolver {
             .unzip();
         let settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
-            None => self.resolve(&hop.host, host_config, None),
+            None => {
+                let mut settings = self.resolve(&hop.host, host_config, None);
+                settings.unused_host_key_options = self
+                    .ssh_config
+                    .as_ref()
+                    .and_then(|config| config.unused_host_key_options(&hop.host));
+                settings
+            }
         };
         (settings, endpoint.unwrap_or_else(|| hop.clone()))
     }
@@ -2940,6 +2931,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     ca_signature_algorithms: Vec<String>,
     /// Expanded `RevokedHostKeys` files, if configured.
     revoked_host_keys: RevokedHostKeysPolicy,
+    /// What to say if options that a jump host does not use explain a result.
+    jump_host_notice: Option<JumpHostNotice>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3031,6 +3024,7 @@ impl KnownHostRuntimePolicy {
             ca_signature_algorithms: super::algorithms::resolve_ca_signature_algorithms(&[])
                 .unwrap_or_default(),
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
+            jump_host_notice: None,
         }
     }
 
@@ -3062,6 +3056,13 @@ impl KnownHostRuntimePolicy {
             target_port: port,
             original_host: original_host.to_string(),
             proxy_jump,
+            jump_host_notice: JumpHostNotice::new(
+                config,
+                target_host,
+                port,
+                username,
+                &known_hosts_paths,
+            ),
             rotation_paths: Some(rotation_paths),
             known_hosts_paths,
             host_key_algorithms: config
@@ -4097,7 +4098,19 @@ impl Handler for ClientHandler {
             return Err(super::Error::ServerCheckFailed);
         }
         let mut trust = super::host_verification::HostKeyTrust::default();
-        if !self.preflight_server_key(server_key, &mut trust).await? {
+        let result = self.preflight_server_key(server_key, &mut trust).await;
+        if let Some(notice) = &self.policy.jump_host_notice {
+            match &result {
+                Ok(true) if trust.accepts_new_keys() => {
+                    notice.report(server_key, Outcome::AcceptedAsNew);
+                }
+                Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
+                    notice.report(server_key, Outcome::Refused);
+                }
+                _ => {}
+            }
+        }
+        if !result? {
             return Ok(false);
         }
         self.pending_host_key = Some(PendingHostKeyVerification {
@@ -5879,16 +5892,23 @@ mod strict_host_key_checking_tests {
         };
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config.clone()));
         assert_eq!(modes(&resolver), [Yes, No, Yes, AcceptNew]);
-        let hop = resolver.resolve_for_jump_host("strict", None);
-        assert_eq!(hop.strict_host_key_checking, Yes);
+        let hops = |resolver: &SshConnectionConfigResolver| {
+            ["strict", "open", "other"].map(|host| {
+                let hop = resolver.resolve_for_jump_host(host, None);
+                hop.strict_host_key_checking
+            })
+        };
+        assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);
 
         config
             .apply_cli_options(&["StrictHostKeyChecking=no".into()])
             .unwrap();
         let resolver = resolver.with_ssh_config(Some(config));
         assert_eq!(modes(&resolver), [No; 4]);
+        assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);
         let resolver = resolver.with_cli_strict_host_key_checking(Some(AcceptNew));
         assert_eq!(modes(&resolver), [AcceptNew; 4]);
+        assert_eq!(hops(&resolver), [AcceptNew; 3]);
     }
 
     #[test]
@@ -5903,19 +5923,6 @@ mod strict_host_key_checking_tests {
         assert_eq!(mode(&node), StrictHostKeyChecking::AcceptNew);
         let node = node.with_default_user(true);
         assert_eq!(mode(&node), StrictHostKeyChecking::Yes);
-    }
-
-    #[test]
-    fn a_configured_no_does_not_lower_the_jump_hosts_of_several_destinations() {
-        use StrictHostKeyChecking::{AcceptNew, No, Yes};
-        let resolver = SshConnectionConfigResolver::new();
-        assert_eq!(resolver.jump_host_strict_mode(No), No);
-        let several = resolver.with_jump_hosts_always_checked(true);
-        for (destination, hop) in [(No, AcceptNew), (AcceptNew, AcceptNew), (Yes, Yes)] {
-            assert_eq!(several.jump_host_strict_mode(destination), hop);
-        }
-        let flag = several.with_cli_strict_host_key_checking(Some(No));
-        assert_eq!(flag.jump_host_strict_mode(No), No);
     }
 
     /// `mkdir` succeeds only once, so a second lookup would find `accept-new`.
