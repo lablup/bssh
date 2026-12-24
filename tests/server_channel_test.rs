@@ -17,6 +17,7 @@
 
 #![cfg(unix)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -29,9 +30,9 @@ use bssh::server::auth::hash_password;
 use bssh::server::config::UserDefinition;
 use bssh::server::exec::ExecConfig;
 use bssh::server::{BsshServer, ServerConfig, ServerConfigBuilder};
-use russh::client::{self, Msg};
-use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, ChannelReadHalf};
+use russh::client::{self, AuthResult, Msg};
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, MethodKind};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -56,6 +57,32 @@ async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     timeout(LIMIT, future)
         .await
         .unwrap_or_else(|_| panic!("{what} does not end"))
+}
+
+/// The memory allocator of the system, which also counts.
+struct CountingAllocator(AtomicUsize);
+
+#[global_allocator]
+static MEMORY: CountingAllocator = CountingAllocator(AtomicUsize::new(0));
+
+impl CountingAllocator {
+    /// The number of bytes that are allocated.
+    fn in_use(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+// SAFETY: all of the work is left to the allocator of the system.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.0.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        self.0.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(memory, layout) }
+    }
 }
 
 /// A server with one user, whose home is a temporary directory.
@@ -716,6 +743,46 @@ async fn a_refused_request_blocks_no_input() {
     assert_eq!(output, b"hello\n");
 }
 
+/// Data that arrived before a command without input is freed with the start of
+/// the command, and not kept until the end of the connection.
+#[test]
+fn unused_input_takes_no_memory() {
+    // In a process of its own, because the other tests use memory as well.
+    const VARIABLE: &str = "BSSH_TEST_MEMORY";
+    if std::env::var_os(VARIABLE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unused_input_takes_no_memory", "--nocapture"])
+            .env(VARIABLE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    const ROUNDS: usize = 8;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let server = TestServer::start().await;
+        let handle = server.connect().await;
+        for round in 0..ROUNDS {
+            let channel = handle.channel_open_session().await.unwrap();
+            // Less than a window.
+            let input = vec![b'x'; 8_000_000];
+            within("the input", channel.data_bytes(input))
+                .await
+                .unwrap();
+            channel.exec(true, "echo hello").await.unwrap();
+            assert_eq!(within("echo", finish(channel)).await, (Some(0), 6));
+            // The session reads the end of the channel a bit later than the client.
+            within(&format!("the memory of round {round}"), async {
+                while MEMORY.in_use() > 2 * 8_000_000 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
+    });
+}
+
 /// At most 1024 channels are open at once. More are refused, and the
 /// connection goes on.
 #[tokio::test(flavor = "multi_thread")]
@@ -782,6 +849,159 @@ async fn scp_transfers_end_with_status_0() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Start `scp -t` in the home, and return what the client gets for `input`.
+async fn upload(
+    handle: &client::Handle<Client>,
+    arguments: &str,
+    input: Vec<u8>,
+) -> (Option<u32>, Vec<u8>) {
+    within("the upload", async {
+        let (mut reader, writer) = handle.channel_open_session().await.unwrap().split();
+        writer.exec(true, format!("scp {arguments}")).await.unwrap();
+        // The answers are read later, because they are few.
+        writer.data_bytes(input).await.unwrap();
+        writer.eof().await.unwrap();
+        let (mut status, mut answers) = (None, Vec::new());
+        while let Some(message) = reader.wait().await {
+            match message {
+                ChannelMsg::Data { data } => answers.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+        (status, answers)
+    })
+    .await
+}
+
+/// A client need not wait for the answers, so the server gets many small files
+/// at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn scp_takes_many_files_at_once() {
+    const COUNT: usize = 2_000;
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    let mut input = b"D0755 0 many\n".to_vec();
+    for index in 0..COUNT {
+        input.extend_from_slice(format!("C0644 3 {index}\nabc\0").as_bytes());
+    }
+    input.extend_from_slice(b"E\nC0644 2000000 large\n");
+    input.resize(input.len() + 2_000_000, b'y');
+    input.push(0);
+    let (status, answers) = upload(&handle, "-r -t .", input).await;
+    assert_eq!(answers, vec![0; 1 + 1 + 2 * COUNT + 1 + 2]);
+    assert_eq!(status, Some(0));
+    let directory = server.home().join("many");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), COUNT);
+    for name in ["0", "1999"] {
+        assert_eq!(std::fs::read(directory.join(name)).unwrap(), b"abc");
+    }
+    let large = std::fs::read(server.home().join("large")).unwrap();
+    assert!(large == vec![b'y'; 2_000_000], "{} bytes", large.len());
+}
+
+/// After a file that the client could not read, the others still arrive, and the
+/// status tells that something is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn scp_goes_on_after_a_file_that_the_client_cannot_read() {
+    let server = TestServer::start().await;
+    let handle = server.connect().await;
+    let input = b"C0644 3 bad\n\0\0\0\x01cannot read\nC0644 3 good\nabc\0";
+    let (status, answers) = upload(&handle, "-t .", input.to_vec()).await;
+    assert_eq!(answers, vec![0; 5]);
+    assert_eq!(status, Some(1));
+    assert_eq!(std::fs::read(server.home().join("good")).unwrap(), b"abc");
+
+    let input = b"C0644 3 bad\nabc\x02lost\n";
+    let (status, _) = upload(&handle, "-t .", input.to_vec()).await;
+    assert_eq!(status, Some(1));
+}
+
+/// A name with a line break is one name for the client, as with OpenSSH.
+#[tokio::test(flavor = "multi_thread")]
+async fn scp_sends_names_with_line_breaks() {
+    let server = TestServer::start().await;
+    let directory = server.home().join("names");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("a\nC0644 0 b"), "abc").unwrap();
+    let handle = server.connect().await;
+    let (status, records) = upload(&handle, "-r -f names", vec![0; 6]).await;
+    let records = String::from_utf8(records).unwrap();
+    assert_eq!(status, Some(0), "{records:?}");
+    assert!(
+        records.contains(" 3 a\\^JC0644 0 b\nabc\0E\n"),
+        "{records:?}"
+    );
+}
+
+/// With a root, links that lead out of it are not followed, also if nothing is
+/// there yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn scp_and_sftp_stay_inside_their_root() {
+    use std::os::unix::fs::symlink;
+
+    let base = tempfile::tempdir().unwrap();
+    let (root, other) = (base.path().join("root"), base.path().join("other"));
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("file"), "secret").unwrap();
+    symlink(&other, root.join("dir/link")).unwrap();
+    symlink(other.join("new"), root.join("dir/new")).unwrap();
+    symlink(other.join("file"), root.join("dir/file")).unwrap();
+    symlink("target", root.join("dir/inside")).unwrap();
+    let configured_root = root.clone();
+    let server = TestServer::start_with(|config| {
+        config
+            .scp_root(Some(configured_root.clone()))
+            .sftp_root(Some(configured_root))
+    })
+    .await;
+    let handle = server.connect().await;
+
+    for name in ["link", "new", "file"] {
+        for (arguments, header) in [
+            ("-t dir".to_string(), format!("C0644 3 {name}\nabc\0")),
+            (format!("-t dir/{name}"), "C0644 3 name\nabc\0".to_string()),
+            (
+                "-r -t dir".to_string(),
+                format!("D0755 0 {name}\nC0644 3 new\nabc\0E\n"),
+            ),
+        ] {
+            let (status, answers) = upload(&handle, &arguments, header.into_bytes()).await;
+            assert_eq!(status, Some(1), "{arguments} {name}: {answers:?}");
+        }
+    }
+    let (status, _) = upload(&handle, "-t dir", b"C0644 3 inside\nabc\0".to_vec()).await;
+    assert_eq!(status, Some(0));
+    assert_eq!(std::fs::read(root.join("dir/target")).unwrap(), b"abc");
+
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    // These links are made with the server itself.
+    sftp.symlink("/dir/top", "/").await.unwrap();
+    let _ = sftp.symlink("/out", "dir/top/../other").await;
+    sftp.symlink("/twice", "/out/new").await.unwrap();
+    for name in [
+        "dir/link/new",
+        "dir/new",
+        "dir/file",
+        "out/new",
+        "out/file",
+        "twice",
+    ] {
+        assert!(sftp.create(name).await.is_err(), "{name}");
+        assert!(sftp.metadata(name).await.is_err(), "{name}");
+    }
+    sftp.create("dir/inside").await.unwrap();
+
+    let names: Vec<_> = std::fs::read_dir(&other).unwrap().collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(std::fs::read(other.join("file")).unwrap(), b"secret");
 }
 
 /// Forwards one connection and keeps the number of bytes from the server.
@@ -852,6 +1072,93 @@ async fn a_client_can_start_a_key_exchange_after_its_login() {
     handle.rekey_soon().await.unwrap();
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
     assert_eq!(client.exchanges.load(Ordering::SeqCst), 2);
+}
+
+async fn connect_without_login(server: &TestServer) -> client::Handle<Client> {
+    let config = Arc::new(client::Config::default());
+    let handle = client::connect(config, server.address, Client::default()).await;
+    handle.unwrap()
+}
+
+/// After a failed attempt, the server still names the method, so that clients
+/// go on with another key or ask again for the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_attempt_can_log_in() {
+    fn assert_remains(login: &AuthResult, method: MethodKind) {
+        if let AuthResult::Failure {
+            remaining_methods, ..
+        } = login
+        {
+            assert!(remaining_methods.contains(&method), "{login:?}");
+        }
+    }
+    let server = TestServer::start().await;
+    let mut handle = connect_without_login(&server).await;
+    for (password, is_right) in [("wrong", false), (PASSWORD, true)] {
+        let login = handle.authenticate_password(USER, password).await.unwrap();
+        assert_eq!(login.success(), is_right, "{login:?}");
+        assert_remains(&login, MethodKind::Password);
+    }
+
+    let right_key = PrivateKey::read_openssh_file(server.directory.path().join("id")).unwrap();
+    let wrong_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let mut handle = connect_without_login(&server).await;
+    for (key, is_right) in [(wrong_key, false), (right_key, true)] {
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+        let login = handle.authenticate_publickey(USER, key).await.unwrap();
+        assert_eq!(login.success(), is_right, "{login:?}");
+        assert_remains(&login, MethodKind::PublicKey);
+    }
+}
+
+/// Connections without a login take no place of a session, and there cannot be
+/// any number of them. They have no effect on a connection with a login.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_without_a_login_are_limited() {
+    /// Of one address.
+    const MAX_PENDING: usize = 50;
+    let server = TestServer::start_with(|config| config.max_connections(2)).await;
+    let first = server.connect().await;
+
+    let mut waiting = Vec::new();
+    for _ in 0..3 {
+        let mut handle = connect_without_login(&server).await;
+        assert!(!handle.authenticate_none(USER).await.unwrap().success());
+        waiting.push(handle);
+    }
+    let second = server.connect().await;
+
+    let mut streams = Vec::new();
+    let refused = within("a refused connection", async {
+        loop {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            let mut greeting = [0; 4];
+            match stream.read_exact(&mut greeting).await {
+                Ok(_) => streams.push(stream),
+                Err(error) => break error,
+            }
+        }
+    })
+    .await;
+    assert_eq!(waiting.len() + streams.len(), MAX_PENDING, "{refused}");
+    for handle in [&first, &second] {
+        assert_eq!(run(handle, "echo hello").await, (Some(0), 6));
+    }
+
+    drop((second, waiting, streams));
+    within("the end of the connections", async {
+        loop {
+            let config = Arc::new(client::Config::default());
+            if let Ok(mut handle) = client::connect(config, server.address, Client::default()).await
+                && let Ok(login) = handle.authenticate_password(USER, PASSWORD).await
+                && login.success()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
 }
 
 /// Connections that use up the file descriptors do not end the program.

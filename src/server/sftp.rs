@@ -58,6 +58,7 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use super::confine::resolve_inside;
 use crate::shared::auth_types::UserInfo;
 
 /// Error type for SFTP operations.
@@ -303,33 +304,6 @@ fn resolve_chroot(requested: &Path, root: &Path) -> Result<PathBuf, SftpError> {
     Ok(resolved)
 }
 
-/// Find the closest existing ancestor of `path` and return both the ancestor
-/// and its canonicalized form.
-///
-/// Walks up `path` (popping one component at a time) until a path that exists
-/// on the filesystem is found, then canonicalizes it. Used by chroot
-/// resolution to detect intermediate-directory symlinks pointing outside the
-/// chroot — without this check, `open(...)` / `create_dir(...)` etc. on a
-/// non-existent final path would happily follow a parent-symlink and operate
-/// outside the chroot.
-///
-/// Returns `None` when no ancestor exists or canonicalization fails for every
-/// candidate.
-fn closest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let mut cur = path.to_path_buf();
-    loop {
-        if cur.exists() {
-            if let Ok(canonical) = std::fs::canonicalize(&cur) {
-                return Some((cur, canonical));
-            }
-            return None;
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
-}
-
 /// Resolve a client-supplied path without a chroot.
 ///
 /// - Absolute paths are used verbatim, after normalizing `.` and `..`.
@@ -458,9 +432,8 @@ impl SftpHandler {
     /// - A host-looking path such as `/etc/passwd` is confined to
     ///   `<root>/etc/passwd`, never the host file.
     /// - `..` traversal is clamped to `root` (cannot escape).
-    /// - The closest existing ancestor is canonicalized and verified to stay
-    ///   inside `root`, blocking intermediate-directory symlinks that point
-    ///   outside the chroot.
+    /// - Symbolic links are followed, also to a place that does not exist, and
+    ///   the result must be inside `root`.
     ///
     /// ## Without chroot (`root_dir = None`):
     /// - Absolute paths are used verbatim.
@@ -479,31 +452,16 @@ impl SftpHandler {
             None => return Ok(resolve_no_chroot(requested, cwd)),
         };
 
-        // Chroot mode: also verify the closest existing ancestor canonicalizes
-        // inside the chroot. This catches intermediate-directory symlinks
-        // pointing outside the chroot. Without this, a chroot-internal symlink
-        // such as `chroot/escape -> /etc` would let a client target
-        // `chroot/escape/passwd` and have `open(...)` follow the symlink to
-        // write `/etc/passwd`. Lexical `starts_with(root)` alone cannot
-        // detect this; we need filesystem-level canonicalization.
-        //
-        // Compare canonical-vs-canonical: an unresolved root might itself
-        // contain symlinks, so we canonicalize both sides. If the chroot
-        // root does not exist on disk, the operator config is bad and we
-        // can only fall back to the lexical check (skip enforcement here).
+        // Links inside the root may lead out of it, which the text of the path
+        // does not show.
         let root = root_dir.expect("chroot branch implies Some(root)");
-        if let Some(canonical_root) = std::fs::canonicalize(root).ok()
-            && let Some((ancestor, canonical_ancestor)) = closest_existing_canonical(&resolved)
-            && !canonical_ancestor.starts_with(&canonical_root)
-        {
+        if resolve_inside(root, &resolved).is_none() {
             tracing::warn!(
                 event = "symlink_escape_attempt",
                 requested = %path,
                 resolved = %resolved.display(),
-                ancestor = %ancestor.display(),
-                canonical_ancestor = %canonical_ancestor.display(),
-                canonical_root = %canonical_root.display(),
-                "Security: parent-directory symlink escape blocked"
+                root = %root.display(),
+                "Security: symlink escape attempt blocked"
             );
             return Err(SftpError::permission_denied(
                 "Access denied: path outside root",
@@ -655,8 +613,6 @@ impl russh_sftp::server::Handler for SftpHandler {
         let path_result = self.resolve_path(&filename);
         let handle_id = self.new_handle();
         let handles = Arc::clone(&self.handles);
-        let root_dir = self.root_dir.clone();
-        let cwd = self.cwd.clone();
 
         tracing::debug!(
             user = %self.user_info.username,
@@ -676,36 +632,6 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
 
             let path = path_result?;
-
-            // Check if the path is a symlink and validate the target
-            let metadata = fs::symlink_metadata(&path).await;
-            if let Ok(meta) = metadata
-                && meta.is_symlink()
-            {
-                // Follow the symlink and ensure target is within root (if any)
-                let target = fs::read_link(&path).await?;
-                let resolved_target = if target.is_absolute() {
-                    target
-                } else {
-                    // Resolve relative symlink from the symlink's directory.
-                    // Fall back to cwd when the parent isn't accessible.
-                    let base = path.parent().unwrap_or(&cwd);
-                    let joined = base.join(&target);
-                    // Use tokio's canonicalize for async operation
-                    tokio::fs::canonicalize(&joined).await.unwrap_or(target)
-                };
-
-                if let Err(e) =
-                    SftpHandler::ensure_target_in_root(root_dir.as_deref(), &resolved_target)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        target = %resolved_target.display(),
-                        "Symlink target outside root directory"
-                    );
-                    return Err(e);
-                }
-            }
 
             // Build open options from flags
             let mut opts = OpenOptions::new();
@@ -1073,40 +999,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         path: String,
     ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
         let resolved = self.resolve_path(&path);
-        let root_dir = self.root_dir.clone();
-        let cwd = self.cwd.clone();
 
         async move {
             let path = resolved?;
-
-            // Use symlink_metadata first to check if it's a symlink
-            let symlink_meta = fs::symlink_metadata(&path).await?;
-
-            if symlink_meta.is_symlink() {
-                // Follow the symlink and validate the target is within root
-                // (when chroot is enabled).
-                let target = fs::read_link(&path).await?;
-                let resolved_target = if target.is_absolute() {
-                    target
-                } else {
-                    let base = path.parent().unwrap_or(&cwd);
-                    let joined = base.join(&target);
-                    tokio::fs::canonicalize(&joined).await.unwrap_or(target)
-                };
-
-                if let Err(e) =
-                    SftpHandler::ensure_target_in_root(root_dir.as_deref(), &resolved_target)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        target = %resolved_target.display(),
-                        "stat: Symlink target outside root directory"
-                    );
-                    return Err(e);
-                }
-            }
-
-            // Now get the metadata (following symlinks)
             let metadata = fs::metadata(&path).await?;
             let attrs = SftpHandler::metadata_to_attrs(&metadata);
 

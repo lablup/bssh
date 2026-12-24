@@ -143,24 +143,17 @@ impl ChannelOutput {
 /// program takes it, so the client cannot send more than one window ahead.
 pub struct ClientInput {
     reader: ChannelReadHalf,
-    returned: Bytes,
 }
 
 impl ClientInput {
     /// Read from `reader`.
     pub fn new(reader: ChannelReadHalf) -> Self {
-        Self {
-            reader,
-            returned: Bytes::new(),
-        }
+        Self { reader }
     }
 
     /// The next part, or `None` when the client sends no more. Its length says
     /// nothing: parts that arrive before they are read become one.
     pub async fn next(&mut self) -> Option<Bytes> {
-        if !self.returned.is_empty() {
-            return Some(std::mem::take(&mut self.returned));
-        }
         loop {
             match self.reader.wait().await? {
                 ChannelMsg::Data { data } => return Some(data),
@@ -168,11 +161,6 @@ impl ClientInput {
                 _ => {}
             }
         }
-    }
-
-    /// Give back the unused end of the last part.
-    pub fn put_back(&mut self, rest: Bytes) {
-        self.returned = rest;
     }
 }
 

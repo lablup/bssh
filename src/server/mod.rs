@@ -47,6 +47,7 @@
 pub mod audit;
 pub mod auth;
 pub mod config;
+mod confine;
 mod connections;
 pub mod exec;
 pub mod filter;
