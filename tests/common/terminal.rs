@@ -119,6 +119,10 @@ impl Workspace {
                 "BSSH_TEST_SYSTEM_SSH_CONFIG",
                 self.root.join("no_system_config"),
             )
+            .env(
+                "BSSH_TEST_SYSTEM_KNOWN_HOSTS",
+                self.root.join("system_known_hosts"),
+            )
             .current_dir(&self.root);
         command
     }

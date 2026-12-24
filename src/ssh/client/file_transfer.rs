@@ -810,16 +810,19 @@ fn format_ssh_error(context: &str, e: &crate::ssh::tokio_client::Error) -> Strin
                 "{context} failed: Host key verification failed, the server's host key is not trusted"
             )
         }
-        crate::ssh::tokio_client::Error::HostKeyChanged { host, port, .. } => {
-            // Name the entry as known_hosts records it, so the command also
-            // works for non-standard ports, and double quote it so zsh does not
-            // reject the unmatched `[...]` glob. No `-f` here: this path has no
-            // known_hosts path to hand, and production always uses the default
-            // file, which `ssh-keygen` picks itself.
-            let entry =
-                crate::ssh::tokio_client::host_verification::known_hosts_entry_name(host, *port);
+        crate::ssh::tokio_client::Error::HostKeyChanged { host, port, place } => {
+            let remedy = crate::ssh::tokio_client::host_verification::changed_key_remedy(
+                host,
+                *port,
+                place.as_ref(),
+            );
             format!(
-                "{context} failed: Possible man-in-the-middle attack, remove the old known_hosts entry with 'ssh-keygen -R \"{entry}\"' only if the key change is expected"
+                "{context} failed: Possible man-in-the-middle attack, {remedy} only if the key change is expected"
+            )
+        }
+        crate::ssh::tokio_client::Error::HostKeyUnknown { .. } => {
+            format!(
+                "{context} failed: Connect once with '--strict-host-key-checking accept-new' or add the key manually"
             )
         }
         // No `ssh-keygen -R` remediation here, unlike `HostKeyChanged`: the
@@ -827,7 +830,7 @@ fn format_ssh_error(context: &str, e: &crate::ssh::tokio_client::Error) -> Strin
         // deliberately to blocklist this exact key, not a stale pin.
         crate::ssh::tokio_client::Error::HostKeyRevoked { .. } => {
             format!(
-                "{context} failed: The offered host key is explicitly revoked in known_hosts, refusing to connect"
+                "{context} failed: Do not connect unless you can independently verify the server's identity out of band"
             )
         }
         crate::ssh::tokio_client::Error::PasswordWrong => {
@@ -909,17 +912,17 @@ mod tests {
             crate::ssh::tokio_client::Error::HostKeyChanged {
                 host: "node1.example.com".to_string(),
                 port: 22,
-                line: 3,
+                place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
             },
             crate::ssh::tokio_client::Error::HostKeyChanged {
                 host: "node1.example.com".to_string(),
                 port: 2222,
-                line: 3,
+                place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
             },
             crate::ssh::tokio_client::Error::HostKeyRevoked {
                 host: "node1.example.com".to_string(),
                 port: 22,
-                line: 3,
+                place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
             },
         ] {
             let detailed = format_ssh_error(&context, &e);
@@ -938,14 +941,14 @@ mod tests {
         let e = crate::ssh::tokio_client::Error::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 7,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         let cause_text = e.to_string();
         let context = "SFTP upload to host:22".to_string();
 
         let detailed = format_ssh_error(&context, &e);
         assert!(
-            detailed.contains("ssh-keygen -R \"node1.example.com\""),
+            detailed.contains("ssh-keygen -f \"/tmp/known_hosts\" -R \"node1.example.com\""),
             "guidance must include the removal command, got: {detailed}"
         );
         assert!(
@@ -970,13 +973,13 @@ mod tests {
         let e = crate::ssh::tokio_client::Error::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 2222,
-            line: 7,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         let context = "SFTP upload to host:2222".to_string();
 
         let detailed = format_ssh_error(&context, &e);
         assert!(
-            detailed.contains("ssh-keygen -R \"[node1.example.com]:2222\""),
+            detailed.contains("ssh-keygen -f \"/tmp/known_hosts\" -R \"[node1.example.com]:2222\""),
             "guidance must name the port-qualified entry, got: {detailed}"
         );
         assert!(
@@ -993,18 +996,18 @@ mod tests {
         let e = crate::ssh::tokio_client::Error::HostKeyRevoked {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 7,
+            place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
         };
         let cause_text = e.to_string();
         let context = "SFTP upload to host:22".to_string();
 
         let detailed = format_ssh_error(&context, &e);
         assert!(
-            detailed.contains("explicitly revoked"),
-            "guidance must warn about revocation, got: {detailed}"
+            detailed.contains("verify the server's identity"),
+            "guidance must warn about the server, got: {detailed}"
         );
         assert!(
-            !detailed.contains("is explicitly revoked by the known_hosts entry at line"),
+            !detailed.contains("explicitly revoked"),
             "context must not restate the cause, got: {detailed}"
         );
 

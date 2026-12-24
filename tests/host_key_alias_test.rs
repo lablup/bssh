@@ -314,7 +314,7 @@ async fn an_old_entry_of_the_jump_host_is_named_and_can_be_removed() {
 
     let (success, output) = run(&work, "accept-new", &args).await;
     assert!(!success, "{output}");
-    let line = format!("Offending key in {}:1\\n", file.display());
+    let line = format!("Offending ED25519 key in {}:1\\n", file.display());
     assert!(output.contains(&line), "{output}");
     let sent = PublicKey::from_openssh(&target.key).unwrap();
     let sent = sent.fingerprint(HashAlg::Sha256).to_string();

@@ -25,6 +25,7 @@ fn run(home: &Path, args: &[&str]) -> (Option<i32>, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_bssh"))
         .env_clear()
         .env("HOME", home)
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .env("PATH", "/usr/bin:/bin")
         .current_dir(home)
         .args(args)
@@ -92,6 +93,7 @@ fn values_of_other_flags_may_contain_spaces() {
     let output = Command::new(env!("CARGO_BIN_EXE_bssh"))
         .env_clear()
         .env("HOME", home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .args(["-S", "/tmp/a b", "-O", "check", "127.0.0.1"])
         .output()
         .unwrap();

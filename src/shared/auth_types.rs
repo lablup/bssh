@@ -304,6 +304,12 @@ pub enum ServerCheckMethod {
         files: Vec<String>,
         write_path: Option<String>,
     },
+    /// Like `AcceptNewKnownHostsFiles`, but the user is asked about the key of an
+    /// unknown host. The host is refused if nobody can be asked.
+    AskKnownHostsFiles {
+        files: Vec<String>,
+        write_path: Option<String>,
+    },
     /// Trust On First Use for the lifetime of this process only.
     AcceptNewInMemory,
     /// Use `alias` as the unbracketed known-hosts identity for the wrapped
@@ -373,6 +379,10 @@ impl From<crate::ssh::tokio_client::ServerCheckMethod> for ServerCheckMethod {
                 files,
                 write_path,
             } => Self::AcceptNewKnownHostsFiles { files, write_path },
+            crate::ssh::tokio_client::ServerCheckMethod::AskKnownHostsFiles {
+                files,
+                write_path,
+            } => Self::AskKnownHostsFiles { files, write_path },
             crate::ssh::tokio_client::ServerCheckMethod::AcceptNewKnownHostsFile(path) => {
                 Self::AcceptNewKnownHostsFile(path)
             }
@@ -401,6 +411,9 @@ impl From<ServerCheckMethod> for crate::ssh::tokio_client::ServerCheckMethod {
             ServerCheckMethod::KnownHostsFiles(paths) => Self::KnownHostsFiles(paths),
             ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path } => {
                 Self::AcceptNewKnownHostsFiles { files, write_path }
+            }
+            ServerCheckMethod::AskKnownHostsFiles { files, write_path } => {
+                Self::AskKnownHostsFiles { files, write_path }
             }
             ServerCheckMethod::AcceptNewInMemory => Self::AcceptNewInMemory,
             ServerCheckMethod::HostKeyAlias { alias, method } => Self::HostKeyAlias {
@@ -497,6 +510,10 @@ mod tests {
             ServerCheckMethod::AcceptNewKnownHostsFiles {
                 files: vec!["user".into(), "global".into()],
                 write_path: Some("user".into()),
+            },
+            ServerCheckMethod::AskKnownHostsFiles {
+                files: vec!["user".into(), "global".into()],
+                write_path: None,
             },
             ServerCheckMethod::AcceptNewKnownHostsFiles {
                 files: vec!["global".into()],

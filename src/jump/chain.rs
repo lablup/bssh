@@ -216,8 +216,10 @@ impl JumpHostChain {
             .with_strict_host_key_checking(mode);
         if let Some(options) = &mut config.destination_host_key_options {
             options.jump_host_has_default_mode &= strict_mode.is_none();
-            options.destination_is_strict =
-                self.ssh_connection_config.strict_host_key_checking == StrictHostKeyChecking::Yes;
+            options.destination_is_strict = self
+                .ssh_connection_config
+                .strict_host_key_checking
+                .is_strict();
         }
         Ok((config, endpoint))
     }
@@ -940,7 +942,6 @@ Host effective-target
             ("StrictHostKeyChecking", "no", "yes"),
             ("StrictHostKeyChecking", "off", "accept-new"),
             ("StrictHostKeyChecking", "accept-new", "yes"),
-            ("StrictHostKeyChecking", "ask", "no"),
             ("UserKnownHostsFile", "/given", "/own"),
             ("GlobalKnownHostsFile", "/given", "/own"),
             ("KnownHostsCommand", "/given", "/own"),
@@ -1002,6 +1003,8 @@ Host effective-target
         for (keyword, value, own) in [
             ("StrictHostKeyChecking", "yes", "no"),
             ("StrictHostKeyChecking", "true", "accept-new"),
+            ("StrictHostKeyChecking", "ask", "no"),
+            ("StrictHostKeyChecking", "ask", "accept-new"),
             ("BatchMode", "yes", "no"),
             ("RevokedHostKeys", "/given", "none"),
             ("IdentityFile", "/given", "/own"),
@@ -1034,6 +1037,41 @@ Host effective-target
                 }
             }
         }
+    }
+
+    /// `ask` on the command line must not turn a refusal into a question.
+    #[test]
+    fn ask_on_the_command_line_does_not_replace_yes_of_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for own in ["yes", "true"] {
+            let config = format!("Host bastion\n    StrictHostKeyChecking {own}\n");
+            let settings = hop_settings(&config, &["StrictHostKeyChecking=ask"]);
+            assert_eq!(settings, hop_settings(&config, &[]), "{own}");
+        }
+    }
+
+    /// Without it, a jump host whose key has changed is refused, as with `ssh -J`.
+    /// The setting of the destination does not count.
+    #[test]
+    fn a_jump_host_has_its_own_exit_on_forward_failure() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        for (block, option, expected) in [
+            ("", None, true),
+            ("", Some("ExitOnForwardFailure=no"), true),
+            ("Host target\n    ExitOnForwardFailure no\n", None, true),
+            ("Host bastion\n    ExitOnForwardFailure no\n", None, false),
+            ("Host *\n    ExitOnForwardFailure no\n", None, false),
+        ] {
+            let options = option.as_slice();
+            let (chain, _) = chain_with_options(block, options);
+            let hop = Hop::first(JumpHost::new("bastion".into(), None, None));
+            let (config, _) = chain.hop_to_connect(&hop, None).unwrap();
+            let is_set = config.forwarding_plan.exit_on_failure;
+            assert_eq!(is_set, expected, "{block} {option:?}");
+            assert!(config.forwarding_plan.is_empty());
+        }
+        let config = SshConnectionConfig::new().into_jump_host_config("bastion");
+        assert!(config.forwarding_plan.exit_on_failure);
     }
 
     #[test]

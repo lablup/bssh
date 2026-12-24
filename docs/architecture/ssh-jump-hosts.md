@@ -266,12 +266,14 @@ async fn upload_to_node(node: Node,
 - No credential forwarding between hops (security by default)
 
 **Host Key Verification:**
-- Each hop is verified with its own mode: the flag `--strict-host-key-checking`, then `-o StrictHostKeyChecking=yes`, then its blocks in ssh_config, then `accept-new`. Other values of `-o` and the mode that ssh_config gives the destination do not apply
-- Each hop uses its own known_hosts files. `JumpHostKeyCheck` in `src/ssh/tokio_client/jump_host_key.rs` then compares an accepted key with the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. The check runs before the key is stored and before authentication, and again if the hop presents another key in a later key exchange. It reads each file once, and results in `Error::JumpHostKeyRefused` with a `JumpHostKeyRefusal`:
-  - A revoked key, a revoked authority of a host certificate and a file that cannot be read count in every mode, also if the hop's own files trust the key
-  - Another key, a key of another type, a key that cannot be read and an invalid certificate of a trusted authority count only for a key that is new to the hop. A key that a certificate authority, DNS or a `KnownHostsCommand` of the hop vouches for is not new. With `StrictHostKeyChecking no` for the hop, the key is accepted for this connection, and `HostKeyTrust::forget` keeps it out of the hop's file, because later runs with `accept-new` would trust it
+- Each hop is verified with its own mode: the flag `--strict-host-key-checking`, then `-o StrictHostKeyChecking=yes`, then its blocks in ssh_config, then `accept-new`. `-o StrictHostKeyChecking=ask` replaces every value in ssh_config but `yes`. Other values of `-o` and the mode that ssh_config gives the destination do not apply
+- Each hop uses its own known_hosts files. `JumpHostKeyCheck` in `src/ssh/tokio_client/jump_host_key.rs` then compares an accepted key with the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. The check runs before the key is stored and before authentication, and again if the hop presents another key in a later key exchange. It uses the same lookup as all other checks (`known_hosts_file::look_up`), and results in `Error::JumpHostKeyRefused` with a `JumpHostKeyRefusal`:
+  - A revoked key and a revoked authority of a host certificate count in every mode, also if the hop's own files trust the key. So does a file that cannot be read, but with `StrictHostKeyChecking no` for the hop it is skipped, as in the hop's own files
+  - Another key, a key of another type, a key that cannot be read and an invalid certificate of a trusted authority count only for a key that is new to the hop. A key that a certificate authority, DNS or a `KnownHostsCommand` of the hop vouches for is not new. With `StrictHostKeyChecking no` for the hop, the key is accepted for this connection, and `HostKeyTrust::forget` keeps it out of the hop's file, because later runs with `accept-new` would trust it. If the file has another key for the hop, the hop gets no password, as with a changed key
   - With `CheckHostIP yes` for the hop, its address is looked up as well. If the hop's own files have no key for it, `apply_known_hosts_command_order` prefers the key types of the given files, so a hop with keys of several types sends the one that can be compared
-- A warning appears if a new key is stored while `StrictHostKeyChecking yes` is set for the destination in ssh_config and the hop has no mode of its own (OpenSSH would ask there). Each message is printed once in a run, because many destinations can share a hop
+- A hop whose key has changed is refused also with `StrictHostKeyChecking no`, unless ssh_config has `ExitOnForwardFailure no` for it (see [SSH Client](./ssh-client.md))
+- With `StrictHostKeyChecking ask`, `connect_through_tunnel` asks about each hop in turn. The hops before it stay connected, and the credentials for the hop are prepared once
+- A warning appears if a new key is stored while `StrictHostKeyChecking yes` or `ask` is set for the destination in ssh_config and the hop has no mode of its own (OpenSSH would ask there). Each message is printed once in a run, because many destinations can share a hop
 - Known_hosts checked for each intermediate host
 - Prevents MITM attacks at any hop in the chain
 
@@ -403,7 +405,7 @@ OpenSSH starts a jump host as another `ssh` without the `-o` options, so they me
 
 | Options that reach a hop | Rule |
 |--------------------------|------|
-| `BatchMode`, `StrictHostKeyChecking` | only `yes`, so the command line can make a hop stricter but not weaker |
+| `BatchMode`, `StrictHostKeyChecking` | only `yes`, and `StrictHostKeyChecking=ask` unless the hop has `yes`, so the command line can make a hop stricter but not weaker |
 | `RevokedHostKeys` | the files of both places apply, and `none` on the command line has no effect on a hop |
 | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | as for the destination |
 | `Ciphers`, `MACs`, `KexAlgorithms`, `Compression`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress`, `RekeyLimit`, `LogLevel` | as for the destination |

@@ -614,6 +614,7 @@ impl Client {
         sudo_password: &SudoPassword,
         session_policy: Option<&crate::ssh::SessionPolicy>,
     ) -> Result<u32, super::Error> {
+        self.ensure_may_get_sudo_password()?;
         let execution = async {
         // Sanitize command to prevent injection attacks
         let sanitized_command = crate::utils::sanitize_command(command)
