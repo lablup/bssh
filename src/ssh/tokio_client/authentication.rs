@@ -2283,12 +2283,10 @@ mod policy_execution_tests {
     }
 
     async fn start_server(server: ScriptedAuthServer) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let mut config = russh::server::Config {
-            auth_rejection_time: std::time::Duration::ZERO,
-            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-            inactivity_timeout: None,
-            ..russh::server::Config::default()
-        };
+        let mut config = russh::server::Config::default();
+        config.auth_rejection_time = std::time::Duration::ZERO;
+        config.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+        config.inactivity_timeout = None;
         config
             .keys
             .push(russh::keys::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
