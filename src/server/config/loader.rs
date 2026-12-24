@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 /// - `BSSH_PORT` - Server port (e.g., "2222")
 /// - `BSSH_BIND_ADDRESS` - Bind address (e.g., "0.0.0.0")
 /// - `BSSH_HOST_KEY` - Comma-separated host key paths
-/// - `BSSH_MAX_CONNECTIONS` - Maximum concurrent connections
+/// - `BSSH_MAX_CONNECTIONS` - Maximum connections with a login, 0 for no limit
 /// - `BSSH_KEEPALIVE_INTERVAL` - Keepalive interval in seconds
 /// - `BSSH_COMPRESSION` - Advertise SSH transport compression ("true"/"false"; default false because delayed-zlib interoperability is limited)
 /// - `BSSH_MAX_PACKET_SIZE` - Maximum SSH channel packet size in bytes (default 65535, clamped to at most 65535)
@@ -63,6 +63,11 @@ use std::path::{Path, PathBuf};
 /// - `BSSH_AUTHORIZED_KEYS_PATTERN` - Pattern for authorized_keys paths
 /// - `BSSH_SHELL` - Default shell path
 /// - `BSSH_COMMAND_TIMEOUT` - Command timeout in seconds
+/// - `BSSH_MAX_SESSIONS_PER_USER` - Maximum connections with a login of one user, 0 for no limit
+/// - `BSSH_MAX_PENDING_LOGINS` - Maximum connections without a login
+/// - `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` - The same for one address
+/// - `BSSH_IDLE_TIMEOUT` - Idle timeout in seconds, 0 for no limit
+/// - `BSSH_SESSION_TIMEOUT` - Session timeout in seconds, 0 for no limit
 ///
 /// # Example
 ///
@@ -338,7 +343,35 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
         );
     }
 
+    let security = &mut config.security;
+    override_number(
+        "BSSH_MAX_SESSIONS_PER_USER",
+        &mut security.max_sessions_per_user,
+    )?;
+    override_number("BSSH_MAX_PENDING_LOGINS", &mut security.max_pending_logins)?;
+    override_number(
+        "BSSH_MAX_PENDING_LOGINS_PER_ADDRESS",
+        &mut security.max_pending_logins_per_address,
+    )?;
+    override_number("BSSH_IDLE_TIMEOUT", &mut security.idle_timeout)?;
+    override_number("BSSH_SESSION_TIMEOUT", &mut security.session_timeout)?;
+
     Ok(config)
+}
+
+/// Replace `setting` with the number in the environment variable `name`, if
+/// there is one.
+fn override_number<T>(name: &str, setting: &mut T) -> Result<()>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display,
+{
+    if let Ok(value) = std::env::var(name) {
+        *setting = value
+            .parse()
+            .with_context(|| format!("Invalid {name} value: {value}"))?;
+        tracing::debug!(value = %setting, "Applied {name} override");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -571,8 +604,8 @@ auth:
                 "server.bind_address",
             ),
             (
-                |config| config.server.max_connections = 0,
-                "server.max_connections",
+                |config| config.security.max_pending_logins = 0,
+                "security.max_pending_logins",
             ),
             (|config| config.auth.methods.clear(), "auth.methods"),
             (

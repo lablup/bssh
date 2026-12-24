@@ -783,15 +783,15 @@ fn unused_input_takes_no_memory() {
     });
 }
 
-/// At most 1024 channels are open at once. More are refused, and the
-/// connection goes on.
+/// Channels count for the limit also if they run nothing yet. More are refused,
+/// and the connection goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_number_of_channels_is_limited() {
     let server = TestServer::start().await;
     let handle = server.connect().await;
     let mut channels = Vec::new();
     within("the opens", async {
-        for _ in 0..1024 {
+        for _ in 0..10 {
             channels.push(handle.channel_open_session().await.unwrap());
         }
         let refused = handle.channel_open_session().await;
@@ -799,7 +799,7 @@ async fn the_number_of_channels_is_limited() {
             matches!(
                 refused,
                 Err(russh::Error::ChannelOpenFailure(
-                    russh::ChannelOpenFailure::ResourceShortage
+                    russh::ChannelOpenFailure::ConnectFailed
                 ))
             ),
             "{refused:?}"
@@ -1253,8 +1253,8 @@ async fn the_server_survives_a_lack_of_file_descriptors() {
             streams.push(stream);
         }
     }
-    within("the error of accept()", async {
-        while !shown().contains("accept() failed") && server.try_wait().unwrap().is_none() {
+    within("the refusal", async {
+        while !shown().contains("Refusing connections") && server.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

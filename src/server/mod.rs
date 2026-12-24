@@ -89,6 +89,17 @@ pub use self::session::{
 };
 pub use self::shell::ShellSession;
 
+/// Let this process open as many files as the system allows, because each
+/// connection needs some. The programs that it starts for clients get the limit
+/// that it has had before.
+///
+/// This is for programs that are only a server, such as `bssh-server`.
+pub fn raise_open_file_limit() {
+    if let Err(error) = crate::utils::descriptors::raise_limit() {
+        tracing::warn!("Cannot raise the limit of open files: {error}");
+    }
+}
+
 /// The main SSH server struct.
 ///
 /// `BsshServer` manages the SSH server lifecycle, including accepting
@@ -295,8 +306,8 @@ impl BsshServer {
         );
 
         // Create shared rate limiter for all handlers
-        // Allow burst of 100 auth attempts, refill 10 attempts per second
-        // This allows rapid testing while still providing protection against brute force
+        // Attempts that fail, for each address: 100 at once, and then 10 per
+        // second.
         let rate_limiter = RateLimiter::with_simple_config(100, 10.0);
 
         // Create auth rate limiter with configuration

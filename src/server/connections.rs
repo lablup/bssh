@@ -14,11 +14,13 @@
 
 //! Accepting connections, and their limits.
 //!
-//! A connection must log in within the time of the configuration, and there may
-//! be [`MAX_PENDING`] without a login, as with `MaxStartups` of OpenSSH. After
-//! the login, a connection ends when it is idle or open for too long, or when
-//! its client does not answer. See [`super::limits`]. All of them end with the
-//! server.
+//! A connection must log in within the time of the configuration, and only some
+//! may be without a login, as with `MaxStartups` of OpenSSH. After the login, a
+//! connection ends when it is idle or open for too long, or when its client does
+//! not answer. See [`super::limits`]. All of them end with the server.
+//!
+//! When the system has no files or processes left, new connections are refused,
+//! and the others go on.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -26,9 +28,10 @@ use std::future::pending;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use futures::FutureExt as _;
 use russh::server::Handle;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
@@ -40,11 +43,6 @@ use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
 };
 use crate::shared::rate_limit::RateLimiter;
-
-const MAX_PENDING: usize = 100;
-
-/// One address cannot keep all others out.
-const MAX_PENDING_PER_ADDRESS: usize = MAX_PENDING / 2;
 
 /// How long a client may take to receive why the server ends its connection.
 const LAST_MESSAGE_TIME: Duration = Duration::from_secs(5);
@@ -65,19 +63,31 @@ struct Counts {
 }
 
 /// The connections without a login.
-#[derive(Clone, Default)]
-struct PendingLogins(Arc<Mutex<Counts>>);
+#[derive(Clone)]
+struct PendingLogins {
+    counts: Arc<Mutex<Counts>>,
+    max: usize,
+    max_per_address: usize,
+}
 
 impl PendingLogins {
+    fn new(max: usize, max_per_address: usize) -> Self {
+        Self {
+            counts: Arc::default(),
+            max,
+            max_per_address,
+        }
+    }
+
     fn counts(&self) -> MutexGuard<'_, Counts> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `None` if there are too many already.
     fn add(&self, address: IpAddr) -> Option<PendingLogin> {
         let mut counts = self.counts();
         let of_address = counts.by_address.get(&address).copied().unwrap_or(0);
-        if counts.total >= MAX_PENDING || of_address >= MAX_PENDING_PER_ADDRESS {
+        if counts.total >= self.max || of_address >= self.max_per_address {
             if !counts.is_reported {
                 counts.is_reported = true;
                 tracing::warn!(
@@ -111,7 +121,7 @@ impl Drop for PendingLogin {
         self.ended.cancel();
         let mut counts = self.all.counts();
         counts.total = counts.total.saturating_sub(1);
-        if counts.total < MAX_PENDING / 4 {
+        if counts.total <= self.all.max / 4 {
             counts.is_reported = false;
         }
         if let Some(of_address) = counts.by_address.get_mut(&self.address) {
@@ -173,16 +183,26 @@ impl Connections {
     /// Accept connections until the listener has an error.
     async fn accept(self, listener: &TcpListener, shared: Shared) -> Result<()> {
         let connections = Arc::new(self);
-        let pending = PendingLogins::default();
+        let config = &connections.config;
+        let pending = PendingLogins::new(
+            config.max_pending_logins,
+            config.max_pending_logins_per_address,
+        );
+        let mut shortage = Shortage::new();
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) if is_fatal(&error) => {
                     return Err(error).context("Cannot accept connections");
                 }
-                Err(error) => {
+                Err(error) if is_of_connection(&error) => {
                     tracing::warn!("accept() failed: {error}");
-                    if !is_of_connection(&error) {
+                    continue;
+                }
+                Err(error) => {
+                    shortage.report(&error);
+                    // The client would stay first in the queue.
+                    if !shortage.refuse_next(listener) {
                         tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                     continue;
@@ -194,8 +214,13 @@ impl Connections {
             if !connections.admits(peer.ip()).await {
                 continue;
             }
+            if let Err(error) = has_resources(&stream) {
+                shortage.report(&error);
+                refuse(stream, NO_RESOURCES);
+                continue;
+            }
             let Some(login) = pending.add(peer.ip()) else {
-                refuse(stream);
+                refuse(stream, "Too many connections without a login");
                 continue;
             };
             tracing::info!(%peer, "New client connection");
@@ -384,10 +409,84 @@ impl End {
 }
 
 /// Say why the connection ends, as OpenSSH does, in a line before the version.
-fn refuse(stream: TcpStream) {
+fn refuse(stream: TcpStream, reason: &str) {
     // The buffer of a new connection has room, and nothing waits if it has not.
     if let Ok(mut stream) = stream.into_std() {
-        let _ = stream.write_all(b"Too many connections without a login\r\n");
+        let _ = stream.write_all(format!("{reason}\r\n").as_bytes());
+    }
+}
+
+/// What a client is told. The log has more.
+const NO_RESOURCES: &str = "The server has no resources left";
+
+/// Try whether the system has what the login and the first program of a client
+/// need. Otherwise the login would fail or hang in the middle.
+fn has_resources(stream: &TcpStream) -> std::io::Result<()> {
+    /// A program needs almost that many for a moment.
+    #[cfg(unix)]
+    const DESCRIPTORS: usize = 10;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd as _, OwnedFd};
+        let copies = (0..DESCRIPTORS).map(|_| stream.as_fd().try_clone_to_owned());
+        copies.collect::<std::io::Result<Vec<OwnedFd>>>()?;
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+    // A thread counts as a process.
+    let thread = std::thread::Builder::new().stack_size(64 * 1024);
+    thread.spawn(|| ())?;
+    Ok(())
+}
+
+/// Refuses clients while the system has nothing left for them.
+struct Shortage {
+    /// Given up for a moment, to accept a client that is then refused.
+    spare: Option<std::fs::File>,
+    reported: Option<Instant>,
+}
+
+impl Shortage {
+    /// One line of the log is enough for all clients in this time.
+    const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            spare: Self::open_spare(),
+            reported: None,
+        }
+    }
+
+    fn open_spare() -> Option<std::fs::File> {
+        std::fs::File::open("/dev/null").ok()
+    }
+
+    fn report(&mut self, error: &std::io::Error) {
+        if self
+            .reported
+            .is_none_or(|time| time.elapsed() >= Self::LOG_INTERVAL)
+        {
+            self.reported = Some(Instant::now());
+            tracing::error!("Refusing connections, because the system has no resources: {error}");
+        }
+    }
+
+    /// Whether a client was refused that `accept()` has failed for.
+    fn refuse_next(&mut self, listener: &TcpListener) -> bool {
+        // Without it, the next try can only be better.
+        let had_spare = self.spare.take().is_some();
+        let client = had_spare
+            .then(|| listener.accept().now_or_never())
+            .flatten();
+        let is_refused = if let Some(Ok((stream, _))) = client {
+            refuse(stream, NO_RESOURCES);
+            true
+        } else {
+            false
+        };
+        self.spare = Self::open_spare();
+        is_refused
     }
 }
 
@@ -568,7 +667,9 @@ mod tests {
 
     #[test]
     fn connections_without_a_login_are_limited() {
-        let pending = PendingLogins::default();
+        const MAX: usize = 100;
+        const MAX_PER_ADDRESS: usize = 60;
+        let pending = PendingLogins::new(MAX, MAX_PER_ADDRESS);
         let address = |last: u8| IpAddr::from([192, 0, 2, last]);
         let fill = |last: u8| -> Vec<_> {
             std::iter::from_fn(|| pending.add(address(last)))
@@ -576,9 +677,9 @@ mod tests {
                 .collect()
         };
         let mut first = fill(1);
-        assert_eq!(first.len(), MAX_PENDING_PER_ADDRESS);
+        assert_eq!(first.len(), MAX_PER_ADDRESS);
         let second = fill(2);
-        assert_eq!(second.len(), MAX_PENDING - MAX_PENDING_PER_ADDRESS);
+        assert_eq!(second.len(), MAX - MAX_PER_ADDRESS);
         assert!(pending.add(address(3)).is_none());
 
         first.pop();

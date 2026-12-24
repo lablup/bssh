@@ -26,6 +26,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
+#[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
 #[path = "common/unused_port.rs"]
@@ -452,8 +453,14 @@ fn settings_without_an_effect_end_the_start() {
             &["server.bind_address"],
         ),
         (
-            json!({ "server": { "max_connections": 0 } }),
-            &["server.max_connections"],
+            json!({ "security": {
+                "max_pending_logins": 0,
+                "max_pending_logins_per_address": 0,
+            } }),
+            &[
+                "security.max_pending_logins ",
+                "security.max_pending_logins_per_address",
+            ],
         ),
         (json!({ "auth": { "methods": [] } }), &["auth.methods"]),
         (
@@ -475,10 +482,6 @@ fn settings_without_an_effect_end_the_start() {
         (
             json!({ "security": { "max_auth_attempts": 0 } }),
             &["security.max_auth_attempts"],
-        ),
-        (
-            json!({ "security": { "max_sessions_per_user": 0 } }),
-            &["security.max_sessions_per_user"],
         ),
         (json!({ "sftp": { "root": nowhere } }), &["sftp.root"]),
         (json!({ "scp": { "root": a_file } }), &["scp.root"]),
@@ -608,6 +611,11 @@ fn options_and_environment_complete_the_configuration() {
         ("BSSH_BIND_ADDRESS", "127.0.0.1"),
         ("BSSH_AUTHORIZED_KEYS_DIR", &keys),
         ("BSSH_KEEPALIVE_INTERVAL", "77"),
+        ("BSSH_MAX_SESSIONS_PER_USER", "41"),
+        ("BSSH_MAX_PENDING_LOGINS", "42"),
+        ("BSSH_MAX_PENDING_LOGINS_PER_ADDRESS", "39"),
+        ("BSSH_IDLE_TIMEOUT", "0"),
+        ("BSSH_SESSION_TIMEOUT", "44"),
     ];
     let mut check = files.program(&["check-config", "-k", &key]);
     check.envs(variables);
@@ -617,7 +625,16 @@ fn options_and_environment_complete_the_configuration() {
         return;
     }
     assert_eq!(status, Some(0), "{errors}");
-    assert!(output.contains(&keys) && output.contains("77"), "{output}");
+    for text in [
+        &*keys,
+        "Keepalive interval: 77s",
+        "Max sessions per user: 41",
+        "Max pending logins: 42, 39 per address",
+        "Idle timeout: off",
+        "Session timeout: 44s",
+    ] {
+        assert!(output.contains(text), "no {text} in {output}");
+    }
 
     let port = unused_port::unused_port().to_string();
     let mut server = files.program(&["-v", "-p", &port, "-k", &key]);
@@ -769,8 +786,15 @@ fn the_other_settings_take_effect() {
     let input = first.process.stdin.as_mut().unwrap();
     std::io::Write::write_all(input, b"echo in\n").unwrap();
     first.wait_for("the shell", |first| first.stdout.text().contains("in"));
-    let (status, _, errors) = run(server.ssh(&[], "echo in"));
-    assert_eq!(status, Some(255), "{errors}");
+    // Both sides show why there is no second connection.
+    let (status, output, errors) = run(server.ssh(&[], "echo in"));
+    assert_eq!((status, &*output), (Some(255), ""), "{errors}");
+    assert!(
+        errors.contains("Too many connections of this user"),
+        "{errors}"
+    );
+    let log = server.log();
+    assert!(log.contains("Per-user session limit reached"), "{log}");
     drop(first.process.stdin.take());
     assert_eq!(first.finish().status.code(), Some(0));
 }

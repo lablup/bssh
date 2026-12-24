@@ -155,6 +155,7 @@ async fn main() -> Result<()> {
 /// Run the SSH server
 async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("Starting bssh-server");
+    bssh::server::raise_open_file_limit();
 
     let file_config = load_settings(cli)?;
     // The server logs the warnings itself.
@@ -324,6 +325,10 @@ fn describe(config: &ServerFileConfig) -> String {
         0 => "off".to_string(),
         seconds => format!("{seconds}s"),
     };
+    let count = |number: usize| match number {
+        0 => "no limit".to_string(),
+        number => number.to_string(),
+    };
     let state = |is_on: bool| if is_on { "enabled" } else { "disabled" };
     let path = |path: &Option<PathBuf>| match path {
         Some(path) => path.display().to_string(),
@@ -369,7 +374,7 @@ fn describe(config: &ServerFileConfig) -> String {
                 ("Bind address", server.bind_address.clone()),
                 ("Port", server.port.to_string()),
                 ("Host keys", list(&keys)),
-                ("Max connections", server.max_connections.to_string()),
+                ("Max connections", count(server.max_connections)),
                 ("Time to log in", limit(server.timeout)),
                 ("Keepalive interval", limit(server.keepalive_interval)),
                 ("Compression", state(server.compression).to_string()),
@@ -417,7 +422,14 @@ fn describe(config: &ServerFileConfig) -> String {
                 ("Never banned", list(&security.whitelist_ips)),
                 (
                     "Max sessions per user",
-                    security.max_sessions_per_user.to_string(),
+                    count(security.max_sessions_per_user),
+                ),
+                (
+                    "Max pending logins",
+                    format!(
+                        "{}, {} per address",
+                        security.max_pending_logins, security.max_pending_logins_per_address
+                    ),
                 ),
                 ("Idle timeout", limit(security.idle_timeout)),
                 ("Session timeout", limit(security.session_timeout)),

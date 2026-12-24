@@ -7,6 +7,7 @@ This guide covers deploying bssh-server in containerized environments including 
 ## Table of Contents
 
 - [Docker Deployment](#docker-deployment)
+- [Many Connections of One User](#many-connections-of-one-user)
 - [Docker Compose](#docker-compose)
 - [Kubernetes Deployment](#kubernetes-deployment)
 - [Configuration Best Practices](#configuration-best-practices)
@@ -64,7 +65,6 @@ server:
   port: 22
   host_keys:
     - /etc/bssh/ssh_host_ed25519_key
-  max_connections: 100
   timeout: 120
   keepalive_interval: 60
 
@@ -87,9 +87,9 @@ scp:
 security:
   max_auth_attempts: 5
   ban_time: 300
-  max_sessions_per_user: 10
-  idle_timeout: 3600
 ```
+
+The number of connections after the login has no limit then, and nobody is disconnected for being idle. If several people use the container, set `max_connections`, `max_sessions_per_user` and `idle_timeout`, see [Session Limits](./security.md#session-limits).
 
 ### Build and Run
 
@@ -98,7 +98,7 @@ security:
 docker build -t bssh-server:latest .
 
 # Run with mounted authorized_keys
-docker run -d \
+docker run -d --init \
   --name bssh-server \
   -p 2222:22 \
   -v /path/to/authorized_keys:/etc/bssh/authorized_keys/myuser/authorized_keys:ro \
@@ -107,6 +107,10 @@ docker run -d \
 # Connect
 ssh -p 2222 myuser@localhost
 ```
+
+### Init Process
+
+A process that is still running when its shell or command ends, for example one started with `&`, belongs to the first process of the container from then on. That one has to clean up after it. bssh-server does this only for the programs that it has started itself, so do not run it as the first process: every other process would stay in the process table as a zombie, until the container reaches its limit of processes. Let the container have an init process, with `--init` for `docker run`, `init: true` for Docker Compose, or `shareProcessNamespace: true` for a Pod in Kubernetes. These examples do that. SIGTERM still reaches the server.
 
 ### Runtime Host Key Generation
 
@@ -137,6 +141,59 @@ fi
 exec bssh-server -c /etc/bssh/server.yaml "$@"
 ```
 
+## Many Connections of One User
+
+In a cluster of containers, for example for jobs with MPI or bssh, each container has a server, and all connect to all others as the same user. The server can run without root, as the user of the container, on a port above 1023. It stays in the foreground, writes its log to standard error, and needs no file but its host key:
+
+```bash
+bssh-server -p 2200 -k /etc/bssh/keys/ssh_host_ed25519_key
+```
+
+It takes the keys in `/home/{user}/.ssh/authorized_keys`. The host key may be on a read-only mount.
+
+There is no limit for connections with a login. Only those that have not logged in yet have one, 50 from one address, and a launcher may open more at once. This configuration has higher limits, and fits long jobs:
+
+```yaml
+# server.yaml for the containers of a cluster
+server:
+  port: 2200
+  host_keys:
+    - /etc/bssh/keys/ssh_host_ed25519_key
+  keepalive_interval: 15
+
+auth:
+  methods:
+    - publickey
+  publickey:
+    authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
+
+shell:
+  default: /bin/bash
+  command_timeout: 0    # Jobs may take longer than an hour
+
+security:
+  # A launcher opens many connections at once from one address
+  max_pending_logins: 1000
+  max_pending_logins_per_address: 500
+  # Only the network of the cluster. A client with a wrong key does not ban
+  # its container.
+  allowed_ips:
+    - "10.0.0.0/8"
+  whitelist_ips:
+    - "10.0.0.0/8"
+```
+
+Everything but the lists of addresses can also be set without a file, with the same command and these variables:
+
+```bash
+export BSSH_KEEPALIVE_INTERVAL=15 BSSH_COMMAND_TIMEOUT=0
+export BSSH_MAX_PENDING_LOGINS=1000 BSSH_MAX_PENDING_LOGINS_PER_ADDRESS=500
+```
+
+The limits of open files and processes of the container still hold, see [Limits of the System](./architecture/server-configuration.md#limits-of-the-system).
+
+If a connection is refused, see [Limits of the Number of Connections](./architecture/server-configuration.md#limits-of-the-number-of-connections) for the message of each limit. If the server does not take a key, its log names the reason, for example that `authorized_keys` or its directory belongs to somebody else, or that others can write to it.
+
 ## Docker Compose
 
 ### Basic Setup
@@ -148,6 +205,7 @@ version: '3.8'
 services:
   bssh-server:
     image: bssh-server:latest
+    init: true
     build:
       context: .
       dockerfile: Dockerfile
@@ -179,6 +237,7 @@ version: '3.8'
 services:
   bssh-server:
     image: bssh-server:latest
+    init: true
     ports:
       - "2222:22"
     volumes:
@@ -207,6 +266,7 @@ volumes:
 services:
   bssh-server:
     image: bssh-server:latest
+    init: true
     environment:
       - BSSH_PORT=22
       - BSSH_BIND_ADDRESS=0.0.0.0
@@ -290,9 +350,11 @@ spec:
       labels:
         app: bssh-server
     spec:
+      shareProcessNamespace: true
       containers:
       - name: bssh-server
         image: bssh-server:latest
+    init: true
         ports:
         - containerPort: 22
           name: ssh

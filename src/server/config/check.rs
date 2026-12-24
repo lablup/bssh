@@ -141,12 +141,15 @@ impl ServerConfig {
                 report.error(format!("server.host_keys: {error:#}"));
             }
         }
-        report.at_least_one("server.max_connections", self.max_connections);
         report.at_least_one(
             "security.max_auth_attempts",
             self.max_auth_attempts as usize,
         );
-        report.at_least_one("security.max_sessions_per_user", self.max_sessions_per_user);
+        report.at_least_one("security.max_pending_logins", self.max_pending_logins);
+        report.at_least_one(
+            "security.max_pending_logins_per_address",
+            self.max_pending_logins_per_address,
+        );
         let (packet, window) = (self.effective_packet_size(), self.effective_window_size());
         for (name, configured, effective) in [
             (

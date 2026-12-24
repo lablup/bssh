@@ -171,7 +171,7 @@ Bind address (default: 0.0.0.0)
 Comma-separated list of host key paths
 .TP
 .B BSSH_MAX_CONNECTIONS
-Maximum concurrent connections (default: 100)
+Maximum connections with a login (default: 0, no limit)
 .TP
 .B BSSH_KEEPALIVE_INTERVAL
 Seconds after which a silent client is asked for an answer (default: 60, 0: never)
@@ -201,6 +201,21 @@ Shell of users without one of their own (default: /bin/sh)
 .TP
 .B BSSH_COMMAND_TIMEOUT
 Command timeout in seconds (default: 3600)
+.TP
+.B BSSH_MAX_SESSIONS_PER_USER
+Maximum connections with a login of one user (default: 0, no limit)
+.TP
+.B BSSH_MAX_PENDING_LOGINS
+Maximum connections without a login (default: 100)
+.TP
+.B BSSH_MAX_PENDING_LOGINS_PER_ADDRESS
+Maximum connections without a login from one address (default: 50)
+.TP
+.B BSSH_IDLE_TIMEOUT
+Idle timeout in seconds (default: 0, no limit)
+.TP
+.B BSSH_SESSION_TIMEOUT
+Session timeout in seconds (default: 0, no limit)
 
 .SS Configuration Sections
 Unknown settings in the configuration file and in \fBusers_file\fR are errors.
@@ -287,7 +302,7 @@ whitelist_ips, etc.). Connections from addresses that are not allowed or are ban
 are closed before authentication. \fBwhitelist_ips\fR takes addresses and networks
 that are never banned.
 .IP
-\fBidle_timeout\fR (default 3600) ends a connection after this many seconds without a
+\fBidle_timeout\fR (default 0) ends a connection after this many seconds without a
 request, input or output. Packets that only keep the connection open do not count.
 A command or shell without a terminal, an SFTP session and an SCP transfer keep the
 connection while they run, even if they are silent. A silent shell or command on a
@@ -295,10 +310,19 @@ terminal does not, and neither does a connection without channels.
 \fBsession_timeout\fR (default 0) ends it this many seconds after the login, with its
 programs: they get SIGHUP, and SIGKILL 5 seconds later. 0 means no limit for both.
 .IP
-At most 100 connections without a login exist at
-a time, and at most 50 of them from one address, for example of a jump host. More are
-closed at once with a line that says so. They do not count for
-\fBmax_connections\fR.
+At most \fBmax_pending_logins\fR (default 100) connections without a login exist at
+a time, and at most \fBmax_pending_logins_per_address\fR (default 50) of them from one
+address, for example of a jump host. More are closed at once with a line that says so.
+.IP
+After the login, there is no limit by default, as with OpenSSH. If several people share
+a server, set \fBmax_connections\fR of the \fBserver\fR section, the most connections
+with a login, \fBmax_sessions_per_user\fR, those of one user, and \fBidle_timeout\fR.
+A client that is refused gets a message. One connection can have at most 10 shells,
+commands and subsystems at a time.
+.IP
+The server raises its limit of open files to the hard limit of the system. Programs get
+the limit that the server was started with. When the system has no files or processes
+left, the server refuses new connections, and the others go on.
 
 .SH EXAMPLES
 .SS Generate Configuration Template

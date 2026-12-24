@@ -107,8 +107,8 @@ pub struct ServerConfig {
     #[serde(default = "default_listen_address")]
     pub listen_address: String,
 
-    /// Maximum number of concurrent connections.
-    #[serde(default = "default_max_connections")]
+    /// Maximum number of concurrent connections with a login. 0 means no limit.
+    #[serde(default)]
     pub max_connections: usize,
 
     /// Maximum number of authentication attempts per connection.
@@ -122,7 +122,7 @@ pub struct ServerConfig {
     /// The time in seconds after which a connection without requests, input
     /// and output ends, unless it runs something without a terminal. 0 means no
     /// limit.
-    #[serde(default = "default_idle_timeout_secs")]
+    #[serde(default)]
     pub idle_timeout_secs: u64,
 
     /// The time in seconds after which a silent client is asked for an answer.
@@ -221,11 +221,23 @@ pub struct ServerConfig {
     #[serde(default)]
     pub blocked_ips: Vec<String>,
 
-    /// Maximum number of concurrent sessions per user.
+    /// Maximum number of concurrent connections with a login per user.
     ///
-    /// Default: 10
-    #[serde(default = "default_max_sessions_per_user")]
+    /// Default: 0 (no limit)
+    #[serde(default)]
     pub max_sessions_per_user: usize,
+
+    /// Maximum number of connections that have not logged in yet.
+    ///
+    /// Default: 100
+    #[serde(default = "types::default_max_pending_logins")]
+    pub max_pending_logins: usize,
+
+    /// The same for the connections from one address.
+    ///
+    /// Default: 50
+    #[serde(default = "types::default_max_pending_logins_per_address")]
+    pub max_pending_logins_per_address: usize,
 
     /// Maximum session duration in seconds (optional).
     ///
@@ -271,10 +283,6 @@ pub struct ServerConfig {
     /// it is enabled.
     #[serde(default)]
     pub audit: AuditConfig,
-}
-
-fn default_max_sessions_per_user() -> usize {
-    10
 }
 
 /// Serializable configuration for public key authentication.
@@ -323,20 +331,12 @@ fn default_listen_address() -> String {
     "0.0.0.0:2222".to_string()
 }
 
-fn default_max_connections() -> usize {
-    100
-}
-
 fn default_max_auth_attempts() -> u32 {
     5
 }
 
 fn default_auth_timeout_secs() -> u64 {
     120
-}
-
-fn default_idle_timeout_secs() -> u64 {
-    0 // 0 means no timeout
 }
 
 fn default_keepalive_interval_secs() -> u64 {
@@ -371,10 +371,10 @@ impl Default for ServerConfig {
         Self {
             host_keys: Vec::new(),
             listen_address: default_listen_address(),
-            max_connections: default_max_connections(),
+            max_connections: 0,
             max_auth_attempts: default_max_auth_attempts(),
             auth_timeout_secs: default_auth_timeout_secs(),
-            idle_timeout_secs: default_idle_timeout_secs(),
+            idle_timeout_secs: 0,
             keepalive_interval_secs: default_keepalive_interval_secs(),
             allow_password_auth: false,
             allow_publickey_auth: true,
@@ -392,7 +392,9 @@ impl Default for ServerConfig {
             whitelist_ips: Vec::new(),
             allowed_ips: Vec::new(),
             blocked_ips: Vec::new(),
-            max_sessions_per_user: default_max_sessions_per_user(),
+            max_sessions_per_user: 0,
+            max_pending_logins: types::default_max_pending_logins(),
+            max_pending_logins_per_address: types::default_max_pending_logins_per_address(),
             session_timeout_secs: 0,
             compression: false,
             maximum_packet_size: default_maximum_packet_size(),
@@ -471,11 +473,8 @@ impl ServerConfig {
     pub fn session_config(&self) -> super::session::SessionConfig {
         let mut config = super::session::SessionConfig::new()
             .with_max_sessions_per_user(self.max_sessions_per_user)
-            .with_max_total_sessions(self.max_connections);
-
-        if let Some(limit) = self.idle_timeout() {
-            config = config.with_idle_timeout(limit);
-        }
+            .with_max_total_sessions(self.max_connections)
+            .with_idle_timeout(Duration::from_secs(self.idle_timeout_secs));
 
         if let Some(limit) = self.session_timeout() {
             config = config.with_session_timeout(limit);
@@ -670,9 +669,18 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Set the maximum sessions per user.
+    /// Set the maximum number of connections with a login per user. 0 means no
+    /// limit.
     pub fn max_sessions_per_user(mut self, max: usize) -> Self {
         self.config.max_sessions_per_user = max;
+        self
+    }
+
+    /// Set the maximum number of connections that have not logged in yet, of
+    /// all addresses and of each one.
+    pub fn max_pending_logins(mut self, all: usize, per_address: usize) -> Self {
+        self.config.max_pending_logins = all;
+        self.config.max_pending_logins_per_address = per_address;
         self
     }
 
@@ -781,6 +789,8 @@ impl ServerFileConfig {
             allowed_ips: self.security.allowed_ips,
             blocked_ips: self.security.blocked_ips,
             max_sessions_per_user: self.security.max_sessions_per_user,
+            max_pending_logins: self.security.max_pending_logins,
+            max_pending_logins_per_address: self.security.max_pending_logins_per_address,
             session_timeout_secs: self.security.session_timeout,
             compression: self.server.compression,
             maximum_packet_size: self.server.maximum_packet_size,
@@ -800,7 +810,9 @@ mod tests {
         let config = ServerConfig::default();
         assert!(config.host_keys.is_empty());
         assert_eq!(config.listen_address, "0.0.0.0:2222");
-        assert_eq!(config.max_connections, 100);
+        assert_eq!(config.max_connections, 0);
+        assert_eq!(config.max_sessions_per_user, 0);
+        assert_eq!(config.idle_timeout(), None);
         assert_eq!(config.max_auth_attempts, 5);
         assert!(!config.allow_password_auth);
         assert!(config.allow_publickey_auth);

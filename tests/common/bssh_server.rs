@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bssh::server::auth::hash_password;
-use russh::keys::{Algorithm, PrivateKey};
+use russh::client;
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde_json::{Value, json};
 
 use crate::unused_port::unused_port;
@@ -363,4 +364,34 @@ impl Server {
             text(&output.stderr),
         )
     }
+}
+
+/// Trusts each server.
+pub struct AnyKey;
+
+impl client::Handler for AnyKey {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// A connection of the russh client.
+pub type Client = client::Handle<AnyKey>;
+
+/// Log in with the key of the test.
+pub async fn connect(server: &Server, user: &str) -> Client {
+    let key = PrivateKey::read_openssh_file(server.files.path("id")).unwrap();
+    let config = Arc::new(client::Config::default());
+    let mut client = client::connect(config, server.address, AnyKey)
+        .await
+        .unwrap();
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+    let login = client.authenticate_publickey(user, key).await.unwrap();
+    assert!(login.success(), "{user}: {}", server.log());
+    client
 }

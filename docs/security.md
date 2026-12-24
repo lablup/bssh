@@ -115,7 +115,7 @@ security:
     - "10.0.0.0/8"  # Internal network
 ```
 
-A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address.
+A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address (`max_pending_logins` and `max_pending_logins_per_address`).
 
 The server does not start if `users_file` is missing or invalid.
 
@@ -180,22 +180,26 @@ server:
 
 ### Session Limits
 
-Prevent resource exhaustion and detect compromised accounts:
+After the login, bssh-server has no limits by default, as OpenSSH. Set them on a server that several people share, so that one user, a mistake in a script, or a stolen account cannot take all processes and memory, and forgotten shells do not stay open forever:
 
 ```yaml
 security:
-  # Maximum sessions per user
+  # Maximum connections with a login per user (default: no limit)
   max_sessions_per_user: 10
 
-  # Time without a request, input or output (1 hour). Commands without a
-  # terminal, SFTP and SCP may be silent for longer.
+  # Maximum connections without a login, and those of one address
+  max_pending_logins: 100
+  max_pending_logins_per_address: 50
+
+  # Time without a request, input or output (1 hour, default: no limit).
+  # Commands without a terminal, SFTP and SCP may be silent for longer.
   idle_timeout: 3600
 
-  # Maximum session duration (24 hours, 0 = disabled)
+  # Maximum session duration (24 hours, default: no limit)
   session_timeout: 86400
 
 server:
-  # Maximum total connections with a login
+  # Maximum total connections with a login (default: no limit)
   max_connections: 100
 
   # Time to log in (2 minutes)

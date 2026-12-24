@@ -52,6 +52,7 @@ use russh::keys::ssh_key::PublicKey;
 use super::provider::AuthProvider;
 use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::validation::validate_username;
+use crate::utils::descriptors::is_from_shortage;
 
 /// Configuration for public key authentication.
 ///
@@ -555,21 +556,25 @@ impl PublicKeyVerifier {
     }
 }
 
+/// The answer for a client. An error that has nothing to do with the user or
+/// the key stays one, because it says nothing about the client.
+fn answer(username: &str, is_authorized: Result<bool>) -> Result<AuthResult> {
+    match is_authorized {
+        Ok(true) => Ok(AuthResult::Accept),
+        Ok(false) => Ok(AuthResult::Reject),
+        Err(error) if is_from_shortage(&error) => Err(error),
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(user = %username, %error, "Error during public key verification");
+            Ok(AuthResult::Reject)
+        }
+    }
+}
+
 #[async_trait]
 impl AuthProvider for PublicKeyVerifier {
     async fn verify_publickey(&self, username: &str, key: &PublicKey) -> Result<AuthResult> {
-        match self.verify(username, key).await {
-            Ok(true) => Ok(AuthResult::Accept),
-            Ok(false) => Ok(AuthResult::Reject),
-            Err(e) => {
-                tracing::error!(
-                    user = %username,
-                    error = %e,
-                    "Error during public key verification"
-                );
-                Ok(AuthResult::Reject)
-            }
-        }
+        answer(username, self.verify(username, key).await)
     }
 
     async fn verify_password(&self, _username: &str, _password: &str) -> Result<AuthResult> {
@@ -694,6 +699,16 @@ fn parse_public_key(key_str: &str) -> Result<PublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shortage_of_the_system_stays_an_error() {
+        let error =
+            |error: std::io::Error| Err(error).context("Failed to read authorized_keys file");
+        let shortage = error(std::io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(answer("user", shortage).is_err());
+        let is_denied = error(std::io::ErrorKind::PermissionDenied.into());
+        assert!(!answer("user", is_denied).unwrap().is_accepted());
+    }
 
     #[test]
     fn test_is_key_type() {

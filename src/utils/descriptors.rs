@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Programs get standard input, output and error, and no other descriptor.
+//! The descriptors of this process, and what programs get of them: standard
+//! input, output and error, and no other.
 //!
 //! Descriptors are opened with the close-on-exec flag where the system can do
 //! that in one step. Some calls need a second step for it, such as `openpty`,
@@ -20,7 +21,12 @@
 //! between would get them, and could then use the terminals, connections and
 //! files of others, or keep them open. So the new process sets the flag for all
 //! of its descriptors, right before it becomes the program.
+//!
+//! A server needs many descriptors, and can raise the limit for itself. Some
+//! programs cannot deal with numbers above the usual limit, so they get the
+//! limit back that this process was started with.
 
+use std::io;
 use std::process::Command;
 
 /// Start the program of `command` with its three standard streams only.
@@ -31,17 +37,138 @@ use std::process::Command;
 pub(crate) fn only_standard_streams(command: &mut Command) {
     use std::os::unix::process::CommandExt as _;
 
-    // SAFETY: between fork and exec, the function makes system calls and uses
-    // its stack. It neither allocates nor takes a lock.
-    unsafe { command.pre_exec(close_others_on_exec) };
+    let limit = limit::original();
+    // SAFETY: between fork and exec, the functions make system calls and use
+    // the stack. They neither allocate nor take a lock.
+    unsafe {
+        command.pre_exec(move || {
+            // This needs the limit up to which there may be descriptors.
+            close_others_on_exec()?;
+            limit.map_or(Ok(()), limit::set)
+        });
+    }
 }
 
 /// Nothing is inherited without a request on other systems.
 #[cfg(not(unix))]
 pub(crate) fn only_standard_streams(_command: &mut Command) {}
 
+/// Raise the limit of open files of this process as far as the system allows.
+/// Programs that start with [`only_standard_streams`] do not get it.
+#[cfg(unix)]
+pub(crate) fn raise_limit() -> io::Result<()> {
+    limit::raise()
+}
+
+/// There is no such limit on other systems.
+#[cfg(not(unix))]
+pub(crate) fn raise_limit() -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether the system had no descriptor, process or memory left, which may be
+/// different a moment later.
+pub(crate) fn is_from_shortage(error: &anyhow::Error) -> bool {
+    let mut errors = error.chain().filter_map(|cause| cause.downcast_ref());
+    errors.any(is_shortage)
+}
+
+fn is_shortage(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EAGAIN,
+            libc::ENOMEM,
+            libc::ENOBUFS,
+        ]
+        .contains(&code);
+    }
+    error.kind() == io::ErrorKind::OutOfMemory
+}
+
 #[cfg(unix)]
 use of_unix::close_others_on_exec;
+
+/// The limit of open files. Only the part that a process may change itself is
+/// ever changed.
+#[cfg(unix)]
+mod limit {
+    use std::io;
+    use std::sync::OnceLock;
+
+    /// The limit before [`raise`] has changed it.
+    static ORIGINAL: OnceLock<libc::rlim_t> = OnceLock::new();
+
+    pub(super) fn original() -> Option<libc::rlim_t> {
+        ORIGINAL.get().copied()
+    }
+
+    pub(super) fn get() -> io::Result<libc::rlimit> {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the call only writes the structure.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(limit)
+    }
+
+    /// This only makes system calls.
+    pub(super) fn set(limit: libc::rlim_t) -> io::Result<()> {
+        let highest = get()?.rlim_max;
+        let limit = libc::rlimit {
+            rlim_cur: limit.min(highest),
+            rlim_max: highest,
+        };
+        // SAFETY: the call only reads the structure.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn raise() -> io::Result<()> {
+        let limit = get()?;
+        let highest = highest(limit.rlim_max)?;
+        if limit.rlim_cur >= highest {
+            return Ok(());
+        }
+        ORIGINAL.get_or_init(|| limit.rlim_cur);
+        set(highest)
+    }
+
+    /// macOS has a second limit, and refuses to set the first one above it.
+    #[cfg(target_os = "macos")]
+    fn highest(limit: libc::rlim_t) -> io::Result<libc::rlim_t> {
+        let mut most: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&most);
+        // SAFETY: the name ends with a null character, and the call writes at
+        // most `size` bytes.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut most).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(limit.min(libc::rlim_t::try_from(most).unwrap_or(limit)))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[expect(clippy::unnecessary_wraps, reason = "it can fail on macOS")]
+    fn highest(limit: libc::rlim_t) -> io::Result<libc::rlim_t> {
+        Ok(limit)
+    }
+}
 
 #[cfg(unix)]
 mod of_unix {
@@ -198,14 +325,7 @@ mod of_unix {
 
     /// Do it for every number that a descriptor can have.
     pub(super) fn one_by_one() -> io::Result<()> {
-        // SAFETY: all-zero is a valid value, which the call replaces.
-        let limit = unsafe {
-            let mut limit: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            limit.rlim_cur
-        };
+        let limit = super::limit::get()?.rlim_cur;
         let limit = libc::c_int::try_from(limit).unwrap_or(libc::c_int::MAX);
         // macOS has a second limit, which the first one may be far above.
         #[cfg(target_os = "macos")]

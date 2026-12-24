@@ -23,6 +23,7 @@
 use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -62,6 +63,7 @@ pub struct ChannelOutput {
     writer: Arc<ChannelWriteHalf<Msg>>,
     closed: CancellationToken,
     connection: ConnectionState,
+    closing_mark: Arc<AtomicBool>,
 }
 
 impl ChannelOutput {
@@ -76,7 +78,14 @@ impl ChannelOutput {
             writer: Arc::new(writer),
             closed,
             connection,
+            closing_mark: Arc::default(),
         }
+    }
+
+    /// Set `mark` right before the channel closes.
+    pub(super) fn with_closing_mark(mut self, mark: Arc<AtomicBool>) -> Self {
+        self.closing_mark = mark;
+        self
     }
 
     /// The channel of the program.
@@ -172,6 +181,7 @@ impl ChannelOutput {
     pub async fn finish(&self, exit_code: i32) {
         let _ = self.writer.exit_status(exit_code as u32).await;
         let _ = self.writer.eof().await;
+        self.closing_mark.store(true, Ordering::Release);
         let _ = self.writer.close().await;
     }
 }

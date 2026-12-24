@@ -25,8 +25,7 @@ use nix::libc;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getsid};
 use russh::ChannelMsg;
-use russh::client::{self, Msg};
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::client::Msg;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -35,32 +34,9 @@ use tokio::time::timeout;
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Files, LIMIT, PASSWORD, Running, Server, USER, has_openssh, run};
-
-struct Client;
-
-impl client::Handler for Client {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        _key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-}
-
-async fn connect(server: &Server, user: &str) -> client::Handle<Client> {
-    let key = PrivateKey::read_openssh_file(server.files.path("id")).unwrap();
-    let config = Arc::new(client::Config::default());
-    let mut client = client::connect(config, server.address, Client)
-        .await
-        .unwrap();
-    let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-    let login = client.authenticate_publickey(user, key).await.unwrap();
-    assert!(login.success(), "{user}: {}", server.log());
-    client
-}
+use bssh_server::{
+    Client, Files, LIMIT, PASSWORD, Running, Server, USER, connect, has_openssh, run,
+};
 
 /// Add a user with the key of the first one.
 fn second_user(files: &Files, name: &str) -> Value {
@@ -432,7 +408,7 @@ async fn a_connection_is_idle_after_its_work() {
     server
         .files
         .script("home/left", "echo $$ >../left\nexec sleep 300");
-    let closed = async |client: &client::Handle<Client>| {
+    let closed = async |client: &Client| {
         let start = Instant::now();
         while !client.is_closed() {
             assert!(start.elapsed() < LIMIT, "{}", server.log());

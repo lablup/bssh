@@ -103,11 +103,8 @@ pub struct ServerSettings {
 
     /// Maximum number of concurrent connections with a login.
     ///
-    /// Default: 100
-    #[serde(
-        default = "default_max_connections",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub max_connections: usize,
 
     /// The time to log in, in seconds.
@@ -633,14 +630,29 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub whitelist_ips: Vec<String>,
 
-    /// Maximum number of concurrent sessions per user.
+    /// Maximum number of concurrent connections with a login per user.
     ///
-    /// Default: 10
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
+    pub max_sessions_per_user: usize,
+
+    /// Maximum number of connections that have not logged in yet.
+    ///
+    /// Default: 100
     #[serde(
-        default = "default_max_sessions_per_user",
+        default = "default_max_pending_logins",
         deserialize_with = "crate::utils::yaml_scalar::lenient"
     )]
-    pub max_sessions_per_user: usize,
+    pub max_pending_logins: usize,
+
+    /// The same for the connections from one address.
+    ///
+    /// Default: 50
+    #[serde(
+        default = "default_max_pending_logins_per_address",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
+    pub max_pending_logins_per_address: usize,
 
     /// Idle session timeout in seconds.
     ///
@@ -649,11 +661,8 @@ pub struct SecurityConfig {
     /// without a terminal, SFTP and SCP may be silent for longer. Set to 0 to
     /// disable.
     ///
-    /// Default: 3600 (1 hour)
-    #[serde(
-        default = "default_idle_timeout",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (disabled)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub idle_timeout: u64,
 
     /// Maximum session duration in seconds (optional).
@@ -691,10 +700,6 @@ fn default_bind_address() -> String {
 
 fn default_port() -> u16 {
     2222
-}
-
-fn default_max_connections() -> usize {
-    100
 }
 
 fn default_timeout() -> u64 {
@@ -747,12 +752,13 @@ fn default_ban_time() -> u64 {
     300
 }
 
-fn default_max_sessions_per_user() -> usize {
-    10
+pub(super) fn default_max_pending_logins() -> usize {
+    100
 }
 
-fn default_idle_timeout() -> u64 {
-    3600
+/// One address cannot keep all others out.
+pub(super) fn default_max_pending_logins_per_address() -> usize {
+    50
 }
 
 // Default implementations
@@ -763,7 +769,7 @@ impl Default for ServerSettings {
             bind_address: default_bind_address(),
             port: default_port(),
             host_keys: Vec::new(),
-            max_connections: default_max_connections(),
+            max_connections: 0,
             timeout: default_timeout(),
             keepalive_interval: default_keepalive(),
             compression: false,
@@ -818,8 +824,10 @@ impl Default for SecurityConfig {
             auth_window: default_auth_window(),
             ban_time: default_ban_time(),
             whitelist_ips: Vec::new(),
-            max_sessions_per_user: default_max_sessions_per_user(),
-            idle_timeout: default_idle_timeout(),
+            max_sessions_per_user: 0,
+            max_pending_logins: default_max_pending_logins(),
+            max_pending_logins_per_address: default_max_pending_logins_per_address(),
+            idle_timeout: 0,
             session_timeout: 0,
             allowed_ips: Vec::new(),
             blocked_ips: Vec::new(),
@@ -898,7 +906,9 @@ security:
         let config = ServerFileConfig::default();
         assert_eq!(config.server.bind_address, "0.0.0.0");
         assert_eq!(config.server.port, 2222);
-        assert_eq!(config.server.max_connections, 100);
+        assert_eq!(config.server.max_connections, 0);
+        assert_eq!(config.security.max_sessions_per_user, 0);
+        assert_eq!(config.security.idle_timeout, 0);
         assert!(config.sftp.enabled);
         assert!(config.scp.enabled);
         assert!(!config.filter.enabled);

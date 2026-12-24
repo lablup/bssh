@@ -36,7 +36,7 @@ use bssh::server::config::{ServerConfig, ServerConfigBuilder};
 let config = ServerConfig::builder()
     .host_key("/etc/ssh/ssh_host_ed25519_key")
     .listen_address("0.0.0.0:2222")
-    .max_connections(100)
+    .max_connections(100)  // Without this, there is no limit
     .build();
 ```
 
@@ -86,8 +86,8 @@ server:
     - /etc/bssh/ssh_host_ed25519_key
     - /etc/bssh/ssh_host_rsa_key
 
-  # Maximum concurrent connections with a login
-  max_connections: 100         # Default: 100
+  # Maximum concurrent connections with a login (0 for no limit)
+  max_connections: 100         # Default: 0 (no limit)
 
   # Seconds from the connection to the login (0 for no limit)
   timeout: 120                 # Default: 120 (2 minutes)
@@ -267,12 +267,16 @@ security:
     - "::1"
     - "10.0.0.0/8"
 
-  # Max concurrent sessions per user
-  max_sessions_per_user: 10    # Default: 10
+  # Max concurrent connections with a login per user (0 for no limit)
+  max_sessions_per_user: 10    # Default: 0 (no limit)
+
+  # Max connections without a login, and those of one address
+  max_pending_logins: 100               # Default: 100
+  max_pending_logins_per_address: 50    # Default: 50
 
   # Seconds without a request, input or output (0 to disable). Commands without
   # a terminal, SFTP and SCP may be silent for longer.
-  idle_timeout: 3600           # Default: 3600 (1 hour)
+  idle_timeout: 3600           # Default: 0 (disabled)
 
   # Seconds from the login after which a connection ends with its programs,
   # regardless of activity (0 to disable)
@@ -324,11 +328,36 @@ The IP access control supports dynamic updates at runtime through the `SharedIpA
 A client that has not logged in yet is limited, as with `LoginGraceTime` and `MaxStartups` of OpenSSH:
 
 - It has `server.timeout` seconds to log in, 120 by default. Then the server closes the connection.
-- At most 100 connections without a login exist at a time, and at most 50 of them from one address. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
+- At most `security.max_pending_logins` connections without a login exist at a time, 100 by default, and at most `security.max_pending_logins_per_address` of them from one address, 50 by default. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
 
-Many clients behind one address, for example a jump host, share the limit of 50. If they reach it, let fewer of them connect at a time, with bssh by a lower `--parallel`.
+Many clients behind one address, for example a jump host, share the limit for one address. If they reach it, raise it, or let fewer of them connect at a time, with bssh by a lower `--parallel`.
 
-These connections do not count for `max_connections`. The numbers 100 and 50 are fixed.
+These connections do not count for `max_connections`.
+
+Failed logins from one address are limited to 100 at once and then 10 per second, whatever `max_auth_attempts` and `whitelist_ips` say. Logins that succeed do not count.
+
+### Limits of the Number of Connections
+
+After the login, there is no limit by default, neither of all connections nor of those of one user, and nobody is disconnected for being idle. OpenSSH does the same. If several people share a server, set `server.max_connections`, `security.max_sessions_per_user` and `security.idle_timeout`, so that nobody can take all its processes and memory, not even by mistake. [Session Limits](../security.md#session-limits) has an example.
+
+One connection can have at most 10 sessions at a time, that is shells, commands and subsystems, as with the default of `MaxSessions` of OpenSSH. This is fixed. A further one is refused, and the connection and its other sessions go on. This matters only for clients that share a connection (`ControlMaster`). `ssh` and `bssh` then open another connection by themselves.
+
+| Limit | What the user sees | The log says |
+|-------|--------------------|--------------|
+| `server.max_connections` | `The server has too many connections` | `Session limit reached` |
+| `security.max_sessions_per_user` | `Too many connections of this user`, after a login with valid credentials | `Per-user session limit reached` |
+| 10 sessions of a connection | the session is refused | `Refusing more sessions`, once per connection |
+| `security.max_pending_logins`, `security.max_pending_logins_per_address` | `Too many connections without a login` instead of the version. `ssh` shows it with `-v` | `Refusing connections, because too many have no login yet` |
+| `security.max_auth_attempts` | a failed login, and then closed connections until the end of the ban | `Banning IP` |
+| files or processes of the system | `The server has no resources left` instead of the version | `Refusing connections, because the system has no resources` |
+
+The log has these messages also without `-v`. See [Many Connections of One User](../container-deployment.md#many-connections-of-one-user) for an example with higher limits.
+
+### Limits of the System
+
+Each connection needs an open file, and each program a process and a few more files. When it starts, `bssh-server` raises its own limit of open files (`ulimit -n`) to the highest value that the system allows, the hard limit. Shells and commands get the limit back that the server was started with, because some old programs cannot deal with a high one.
+
+If fewer than 10 more files can be opened, or no more process or thread can be started (`ulimit -u`, or the limit of a container), the server refuses new connections with a line that says so. The log has the reason, at most once per minute. A program that does not start fails with a message to its client. Everything that runs goes on, and new clients are served as soon as there is room again. A login that fails for this reason does not count for a ban.
 
 ### Limits after the Login
 
@@ -393,7 +422,7 @@ The following environment variables can override configuration file settings:
 | `BSSH_PORT` | Server port | `2222` |
 | `BSSH_BIND_ADDRESS` | Bind address | `0.0.0.0` |
 | `BSSH_HOST_KEY` | Comma-separated host key paths | `/etc/ssh/key1,/etc/ssh/key2` |
-| `BSSH_MAX_CONNECTIONS` | Maximum concurrent connections | `100` |
+| `BSSH_MAX_CONNECTIONS` | Maximum connections with a login, 0 for no limit | `100` |
 | `BSSH_KEEPALIVE_INTERVAL` | Keepalive interval in seconds | `60` |
 | `BSSH_COMPRESSION` | Offer transport compression | `false` |
 | `BSSH_MAX_PACKET_SIZE` | Maximum packet size of channels in bytes | `65535` |
@@ -403,6 +432,11 @@ The following environment variables can override configuration file settings:
 | `BSSH_AUTHORIZED_KEYS_PATTERN` | Pattern for authorized_keys paths | `/home/{user}/.ssh/authorized_keys` |
 | `BSSH_SHELL` | Default shell path | `/bin/bash` |
 | `BSSH_COMMAND_TIMEOUT` | Command timeout in seconds | `3600` |
+| `BSSH_MAX_SESSIONS_PER_USER` | Maximum connections with a login of one user, 0 for no limit | `10` |
+| `BSSH_MAX_PENDING_LOGINS` | Maximum connections without a login | `100` |
+| `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` | The same for one address | `50` |
+| `BSSH_IDLE_TIMEOUT` | Idle timeout in seconds, 0 for no limit | `3600` |
+| `BSSH_SESSION_TIMEOUT` | Session timeout in seconds, 0 for no limit | `0` |
 
 ## Configuration Validation
 
@@ -423,7 +457,7 @@ Required settings:
 Connections:
 - `bind_address` must be a valid IP address (IPv4 or IPv6)
 - `port` cannot be 0
-- `max_connections`, `max_auth_attempts` and `max_sessions_per_user` must be greater than 0
+- `max_auth_attempts`, `max_pending_logins` and `max_pending_logins_per_address` must be greater than 0
 - The entries of `allowed_ips`, `blocked_ips` and `whitelist_ips` must be addresses or networks in CIDR notation
 
 Users and files:
@@ -1064,19 +1098,19 @@ let config = SessionConfig::new()
 **Per-User Session Limits:**
 - Each authenticated user has a configurable maximum number of concurrent sessions
 - When a user exceeds their limit, authentication is rejected with an error
-- Default: 10 sessions per user
+- Default: 0, no limit
 
 **Total Session Limits:**
 - The server enforces a global maximum number of concurrent sessions
 - Logins are rejected when the limit is reached. Connections without a login do not count
-- Default: 1000 total sessions. bssh-server uses `max_connections`
+- Default: 0, no limit. bssh-server uses `max_connections`
 
 ### Session Timeouts
 
 **Idle Timeout:**
 - Sessions with no activity for the configured duration, and no work without a terminal, are counted as idle
 - The connections end themselves, see [Limits after the Login](#limits-after-the-login)
-- Default: 1 hour (3600 seconds)
+- Default: 0, no session counts as idle
 
 **Session Timeout:**
 - Optional maximum session duration regardless of activity
@@ -1128,8 +1162,7 @@ let count = manager.kill_user_sessions("username");
 
 The `SessionConfig::validate()` method checks for potentially problematic settings and returns warnings:
 
-- Warning if `max_sessions_per_user` > `max_total_sessions` (per-user limit will never be reached)
-- Warning if `idle_timeout` is 0 (sessions immediately considered idle)
+- Warning if `max_sessions_per_user` > `max_total_sessions`, unless that is 0 (per-user limit will never be reached)
 - Warning if `session_timeout` < `idle_timeout` (sessions may be terminated before idle check)
 
 ---

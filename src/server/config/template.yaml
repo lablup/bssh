@@ -16,8 +16,8 @@ server:
   # Private host keys. At least one is required. Generate one with:
   # bssh-server gen-host-key -o /etc/bssh/ssh_host_ed25519_key
   host_keys: []
-  # The most connections with a login.
-  max_connections: 100
+  # The most connections with a login. 0: no limit.
+  max_connections: 0
   # Seconds from the connection to the login. 0: no limit.
   timeout: 120
   # After the login, a client that is silent for this many seconds is asked for
@@ -93,12 +93,15 @@ security:
   ban_time: 300
   # Addresses and networks that are never banned.
   whitelist_ips: []
-  # The most connections with a login of one user.
-  max_sessions_per_user: 10
+  # The most connections with a login of one user. 0: no limit.
+  max_sessions_per_user: 0
+  # The most connections without a login, and those of one address.
+  max_pending_logins: 100
+  max_pending_logins_per_address: 50
   # Seconds without a request, input or output, after which a connection ends.
   # Commands without a terminal, SFTP and SCP may be silent for longer.
   # 0: no limit.
-  idle_timeout: 3600
+  idle_timeout: 0
   # Seconds from the login after which a connection ends, with its programs.
   # 0: no limit.
   session_timeout: 0

@@ -20,11 +20,12 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt;
 use russh::keys::ssh_key;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
-use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +44,7 @@ use super::sftp::SftpHandler;
 use super::shell::{ShellSession, run_shell_io, spawn_without_terminal};
 use crate::shared::auth_types::UserInfo;
 use crate::shared::rate_limit::RateLimiter;
+use crate::utils::descriptors::is_from_shortage;
 
 /// SSH handler for a single client connection.
 ///
@@ -75,6 +77,12 @@ pub struct SshHandler {
 
     /// Counts this connection as one without a login.
     pending_login: Option<PendingLogin>,
+
+    /// Why the connection ends right after a login with valid credentials.
+    refusal: Option<&'static str>,
+
+    /// The log has told that the connection has too many sessions.
+    has_refused_session: bool,
 
     /// Number of attempts to log in.
     auth_attempts: u32,
@@ -124,6 +132,8 @@ impl SshHandler {
             session_info: None,
             channels: HashMap::new(),
             pending_login: None,
+            refusal: None,
+            has_refused_session: false,
             auth_attempts: 0,
             state: ConnectionState::default(),
         }
@@ -202,12 +212,22 @@ impl SshHandler {
             tracing::warn!(%user, ?peer, "Max authentication attempts exceeded");
             return false;
         }
-        let key = peer.map_or_else(|| "unknown".to_string(), |peer| peer.ip().to_string());
-        if self.rate_limiter.try_acquire(&key).await.is_err() {
+        if self
+            .rate_limiter
+            .try_acquire(&self.rate_key())
+            .await
+            .is_err()
+        {
             tracing::warn!(%user, ?peer, "Rate limited authentication attempt");
             return false;
         }
         true
+    }
+
+    /// Whose attempts to log in are counted together.
+    fn rate_key(&self) -> String {
+        self.peer_addr
+            .map_or_else(|| "unknown".to_string(), |peer| peer.ip().to_string())
     }
 
     /// Log `user` in with `credential`, or refuse that.
@@ -239,12 +259,20 @@ impl SshHandler {
         let ip = peer.map(|peer| peer.ip());
         match result {
             Ok(result) if result.is_accepted() => {
+                // The rate is for guesses, not for many connections at once.
+                self.rate_limiter.give_back(&self.rate_key()).await;
                 if !has_usable_account(&*self.auth_provider, user).await {
                     return reject(MethodSet::empty());
                 }
                 let activity = self.state.activity.clone();
-                let Some(info) = register_login(&self.sessions, peer, user, activity).await else {
-                    return reject(MethodSet::empty());
+                let info = match register_login(&self.sessions, peer, user, activity).await {
+                    Ok(info) => info,
+                    Err(reason) => {
+                        // A refused login has no text. The connection ends with
+                        // the reason instead, and has no user until then.
+                        self.refusal = Some(reason);
+                        return Auth::Accept;
+                    }
                 };
                 tracing::info!(%user, ?peer, ?method, "Authentication successful");
                 self.session_info = Some(info);
@@ -253,9 +281,15 @@ impl SshHandler {
                 }
                 return Auth::Accept;
             }
-            Ok(_) => tracing::debug!(%user, ?peer, ?method, "Authentication rejected"),
+            Ok(_) => tracing::info!(%user, ?peer, ?method, "Authentication rejected"),
             Err(error) => {
+                let is_shortage = is_from_shortage(&error);
+                let error = format!("{error:#}");
                 tracing::error!(%user, ?peer, ?method, %error, "Error during authentication");
+                // The client may have the right key, so this counts for no ban.
+                if is_shortage {
+                    return reject(methods);
+                }
             }
         }
         if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, ip) {
@@ -291,6 +325,13 @@ impl Credential<'_> {
         }
     }
 }
+
+/// Shells, commands and subsystems that one connection can have at a time, as
+/// with `MaxSessions` of OpenSSH.
+const MAX_SESSIONS: usize = 10;
+
+/// What a client is told, which cannot log in at all then.
+const TOO_MANY_CONNECTIONS: &str = "The server has too many connections";
 
 /// What a client is told. The reason may contain paths of the server.
 const CANNOT_START: &str = "The server cannot start the shell of this user";
@@ -337,9 +378,15 @@ async fn has_usable_account(auth_provider: &dyn AuthProvider, username: &str) ->
 
 /// Report the end of the SFTP subsystem and close its channel. Clients such as
 /// `scp` report a failure without a status.
-async fn finish_sftp(handle: &Handle, channel_id: ChannelId, exit_code: u32) {
+async fn finish_sftp(
+    handle: &Handle,
+    channel_id: ChannelId,
+    exit_code: u32,
+    closing_mark: &AtomicBool,
+) {
     let _ = handle.exit_status_request(channel_id, exit_code).await;
     let _ = handle.eof(channel_id).await;
+    closing_mark.store(true, Ordering::Release);
     let _ = handle.close(channel_id).await;
 }
 
@@ -378,7 +425,8 @@ impl SshHandler {
         let output = self
             .start_program(channel_id)
             .and_then(|(state, closed, _)| {
-                Some(ChannelOutput::new(state.take_writer()?, closed, connection))
+                let output = ChannelOutput::new(state.take_writer()?, closed, connection);
+                Some(output.with_closing_mark(state.closing_mark()))
             });
         let Some(output) = output else {
             return self.refuse(channel_id, session);
@@ -427,30 +475,32 @@ impl SshHandler {
             return None;
         };
         let (reader, writer) = channel.split();
-        let output = ChannelOutput::new(writer, closed, connection);
+        let output =
+            ChannelOutput::new(writer, closed, connection).with_closing_mark(state.closing_mark());
         Some((state, ClientInput::new(reader), output, username))
     }
 }
 
-/// Register a login. `None` if there are too many of all users or of this one.
+/// Register a login. The error is for the client, if there are too many of all
+/// users or of this one.
 async fn register_login(
     sessions: &RwLock<SessionManager>,
     peer_addr: Option<SocketAddr>,
     user: &str,
     activity: Activity,
-) -> Option<SessionInfo> {
+) -> Result<SessionInfo, &'static str> {
     let mut sessions = sessions.write().await;
     let Some(mut info) = sessions.create_session_with(peer_addr, activity) else {
         tracing::warn!(peer = ?peer_addr, "Session limit reached, rejecting authentication");
-        return None;
+        return Err(TOO_MANY_CONNECTIONS);
     };
     if let Err(error) = sessions.authenticate_session(info.id, user) {
         sessions.remove(info.id);
         tracing::warn!(user = %user, peer = ?peer_addr, %error, "Rejecting authentication");
-        return None;
+        return Err("Too many connections of this user");
     }
     info.authenticate(user);
-    Some(info)
+    Ok(info)
 }
 
 impl russh::server::Handler for SshHandler {
@@ -475,11 +525,25 @@ impl russh::server::Handler for SshHandler {
         // russh reports no close for a channel that this side closed first, as
         // it does at the end of every program.
         self.channels.retain(|_, state| !state.is_finished());
-        // Kept until a request starts a program, which reads or drops it.
-        self.channels
-            .insert(channel_id, ChannelState::with_channel(channel));
+        let has_room = self.channels.len() < MAX_SESSIONS;
+        if has_room {
+            // Kept until a request starts a program, which reads or drops it.
+            self.channels
+                .insert(channel_id, ChannelState::with_channel(channel));
+        } else if !self.has_refused_session {
+            // The client may go on trying, and one line is enough.
+            self.has_refused_session = true;
+            tracing::warn!(
+                peer = ?self.peer_addr,
+                "Refusing more sessions, because this connection has {MAX_SESSIONS} already"
+            );
+        }
         async move {
-            reply.accept().await;
+            if has_room {
+                reply.accept().await;
+            } else {
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            }
             Ok(())
         }
     }
@@ -508,7 +572,15 @@ impl russh::server::Handler for SshHandler {
 
     /// The message that clients show before the login.
     async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
-        Ok(self.config.banner.clone())
+        let banner = self.config.banner.clone();
+        if !self.sessions.read().await.is_at_capacity() {
+            return Ok(banner);
+        }
+        // `auth_none` refuses the client, which then only shows that.
+        Ok(Some(format!(
+            "{}{TOO_MANY_CONNECTIONS}\r\n",
+            banner.unwrap_or_default()
+        )))
     }
 
     /// Handle 'none' authentication.
@@ -548,7 +620,11 @@ impl russh::server::Handler for SshHandler {
     }
 
     /// The connection has a login, and no longer counts as one without.
-    async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(reason) = self.refusal {
+            session.disconnect(russh::Disconnect::TooManyConnections, reason, "")?;
+            return Ok(());
+        }
         self.pending_login = None;
         Ok(())
     }
@@ -667,7 +743,8 @@ impl russh::server::Handler for SshHandler {
             None => self
                 .start_program(channel_id)
                 .and_then(|(state, closed, username)| {
-                    let output = ChannelOutput::new(state.take_writer()?, closed, connection);
+                    let output = ChannelOutput::new(state.take_writer()?, closed, connection)
+                        .with_closing_mark(state.closing_mark());
                     Some((state, None, output, username))
                 }),
         };
@@ -877,9 +954,14 @@ impl russh::server::Handler for SshHandler {
                 .start_program(channel_id)
                 .and_then(|(state, closed, username)| {
                     state.set_sftp();
-                    Some((state.take_channel()?, closed, username))
+                    Some((
+                        state.take_channel()?,
+                        closed,
+                        username,
+                        state.closing_mark(),
+                    ))
                 });
-            let Some((channel, closed, username)) = program else {
+            let Some((channel, closed, username, closing_mark)) = program else {
                 self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             };
@@ -899,7 +981,7 @@ impl russh::server::Handler for SshHandler {
             let program = async move {
                 let Some(user_info) = lookup_user(&*auth_provider, &username).await else {
                     drop(channel);
-                    finish_sftp(&handle, channel_id, 1).await;
+                    finish_sftp(&handle, channel_id, 1, &closing_mark).await;
                     return;
                 };
                 tracing::info!(
@@ -924,7 +1006,7 @@ impl russh::server::Handler for SshHandler {
                             super::sftp_loop::End::Client => 0,
                             super::sftp_loop::End::Failure => 255,
                         };
-                        finish_sftp(&handle, channel_id, exit_code).await;
+                        finish_sftp(&handle, channel_id, exit_code, &closing_mark).await;
                     },
                 );
                 tokio::select! {
@@ -1211,6 +1293,61 @@ pub(super) mod tests {
                 let answer = handler.log_in("user", credential).await;
                 assert!(matches!(answer, Auth::Reject { .. }), "{answer:?}");
             }
+        }
+    }
+
+    /// The system had no descriptor for the keys. That says nothing about the
+    /// client, which may not be banned for it.
+    #[tokio::test]
+    async fn a_shortage_of_the_system_counts_for_no_ban() {
+        struct Failing(fn() -> anyhow::Error);
+
+        #[async_trait]
+        impl AuthProvider for Failing {
+            async fn verify_publickey(
+                &self,
+                _username: &str,
+                _key: &ssh_key::PublicKey,
+            ) -> anyhow::Result<AuthResult> {
+                Err((self.0)())
+            }
+
+            async fn verify_password(
+                &self,
+                _username: &str,
+                _password: &str,
+            ) -> anyhow::Result<AuthResult> {
+                Err((self.0)())
+            }
+
+            async fn get_user_info(&self, username: &str) -> anyhow::Result<Option<UserInfo>> {
+                Ok(Some(UserInfo::new(username)))
+            }
+
+            async fn user_exists(&self, _username: &str) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let shortage: fn() -> anyhow::Error = || {
+            let error = std::io::Error::from_raw_os_error(nix::libc::EMFILE);
+            anyhow::Error::new(error).context("Failed to read authorized_keys file")
+        };
+        for (error, is_banned) in [
+            (shortage, false),
+            (|| anyhow::anyhow!("Invalid username"), true),
+        ] {
+            let limiter = AuthRateLimiter::new(AuthRateLimitConfig::new(1, 300, 300));
+            let mut handler = SshHandler::with_auth_provider(
+                Some(test_addr()),
+                test_config(),
+                test_sessions(),
+                Arc::new(Failing(error)),
+            )
+            .with_rate_limiters(RateLimiter::new(), limiter.clone());
+            let answer = handler.log_in("user", Credential::Password("password"));
+            assert!(matches!(answer.await, Auth::Reject { .. }));
+            assert_eq!(limiter.is_banned(&test_addr().ip()).await, is_banned);
         }
     }
 
