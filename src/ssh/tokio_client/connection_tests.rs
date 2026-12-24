@@ -33,6 +33,7 @@ use super::connection::{
     resolve_interface_address,
 };
 use super::proxy_command::{ProxyCommandConfig, ProxyMode};
+use crate::node::{ConfiguredJumpHost, Node};
 use crate::ssh::ssh_config::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit};
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -608,6 +609,11 @@ Host original-host
     );
 }
 
+fn node_with_jump_host() -> Node {
+    Node::new("target".to_string(), 22, "user".to_string())
+        .with_jump_host(Some(ConfiguredJumpHost::new("yaml-bastion.example.com")))
+}
+
 #[test]
 fn test_proxy_none_disables_yaml_jump_fallback() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
@@ -621,18 +627,62 @@ fn test_proxy_none_disables_yaml_jump_fallback() {
             SshConfig::parse(&format!("Host target\n    {directive}\n")).expect("valid ssh_config");
         let config = SshConnectionConfigResolver::new()
             .with_ssh_config(Some(ssh_config))
-            .with_yaml_proxy_jump(Some("yaml-bastion.example.com".to_string()))
-            .resolve_for_host("target");
+            .resolve_for_node(&node_with_jump_host());
         assert_eq!(config.proxy_mode, Some(ProxyMode::Direct));
+    }
+}
+
+#[test]
+fn tokens_name_the_selected_jump_hosts() {
+    let config = |mode| SshConnectionConfig::new().with_proxy_mode(mode);
+    for (mode, expected) in [
+        (
+            Some(ProxyMode::Jump("bastion".to_string())),
+            Some("bastion"),
+        ),
+        (Some(ProxyMode::Direct), Some("")),
+        (None, None),
+    ] {
+        assert_eq!(config(mode).jump_hosts_for_tokens(), expected);
+    }
+}
+
+/// The key belongs to the jump host of the configuration file and to no other.
+#[test]
+fn the_key_of_a_jump_host_is_not_used_for_others() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let node = Node::new("target".to_string(), 22, "user".to_string()).with_jump_host(Some(
+        ConfiguredJumpHost {
+            hosts: "bastion".to_string(),
+            ssh_key: Some("~/key".to_string()),
+        },
+    ));
+    let key = |config: SshConnectionConfig, requested| {
+        let hops = config.jump_hosts(requested).unwrap();
+        hops.into_iter().next().unwrap().ssh_key
+    };
+    let resolver = SshConnectionConfigResolver::new();
+    let config = resolver.resolve_for_node(&node);
+    assert_eq!(key(config.clone(), None).as_deref(), Some("~/key"));
+    assert_eq!(
+        key(config.clone(), Some("bastion")).as_deref(),
+        Some("~/key")
+    );
+    assert_eq!(key(config, Some("other")), None);
+
+    let ssh_config = SshConfig::parse("Host target\n ProxyJump bastion\n").unwrap();
+    for resolver in [
+        resolver.clone().with_ssh_config(Some(ssh_config)),
+        resolver.with_cli_proxy_jump(Some("bastion".to_string())),
+    ] {
+        assert_eq!(key(resolver.resolve_for_node(&node), None), None);
     }
 }
 
 #[test]
 fn test_yaml_jump_is_used_only_as_proxy_fallback() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-    let config = SshConnectionConfigResolver::new()
-        .with_yaml_proxy_jump(Some("yaml-bastion.example.com".to_string()))
-        .resolve_for_host("target");
+    let config = SshConnectionConfigResolver::new().resolve_for_node(&node_with_jump_host());
 
     assert_eq!(
         config.proxy_mode,

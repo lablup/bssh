@@ -199,14 +199,8 @@ impl Config {
             return Ok(None);
         };
         let structure = Structure::parse(&text).ok();
-        if structure
-            .as_ref()
-            .is_some_and(|structure| !structure.belongs_to_bssh())
-        {
-            tracing::info!(
-                "Skipping {CURRENT_DIRECTORY_FILE}, which has none of the keys of bssh: \
-                 defaults, clusters, interactive"
-            );
+        if let Some(reason) = structure.as_ref().and_then(Structure::why_foreign) {
+            tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}, which is no file of bssh: {reason}");
             return Ok(None);
         }
         tracing::debug!("Using configuration file {CURRENT_DIRECTORY_FILE}");

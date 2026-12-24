@@ -234,8 +234,8 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     if nodes.is_empty() {
         anyhow::bail!(
             "No hosts specified. Please use one of the following options:\n  \
-             -H <hosts>    Specify comma-separated hosts (e.g., -H user@host1,user@host2)\n  \
-             -c <cluster>  Use a cluster from your configuration file"
+             -H <hosts>           Specify comma-separated hosts (e.g., -H user@host1,user@host2)\n  \
+             --cluster <cluster>  Use a cluster from your configuration file"
         );
     }
 

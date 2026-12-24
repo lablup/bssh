@@ -16,7 +16,7 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::Cli,
+    cli::{Cli, Commands},
     config::Config,
     hostlist,
     node::{Node, parse_node_spec},
@@ -174,6 +174,39 @@ mod ipv6_tests {
     }
 }
 
+/// Add the jump host of the configuration file to each node. A value that cannot
+/// be used is an error, unless something else is used in its place.
+fn with_configured_jump_hosts(
+    cli: &Cli,
+    config: &Config,
+    ssh_config: &SshConfig,
+    cluster_name: &Option<String>,
+    nodes: Vec<Node>,
+) -> Result<Vec<Node>> {
+    if cli.jump_hosts.is_some() {
+        return Ok(nodes);
+    }
+    let is_unused = |node: &Node| {
+        let is_direct = matches!(cli.command, Some(Commands::NetworkPing { .. }));
+        is_direct || {
+            let options =
+                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
+            options.proxy_jump.is_some() || options.proxy_command.is_some()
+        }
+    };
+    nodes
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, node)| match config.configured_jump_host(cluster_name.as_deref(), index) {
+                Ok(jump_host) => Ok(node.with_jump_host(jump_host)),
+                Err(_) if is_unused(&node) => Ok(node),
+                Err(error) => Err(error),
+            },
+        )
+        .collect()
+}
+
 /// Resolve nodes from CLI arguments and configuration
 pub async fn resolve_nodes(
     cli: &Cli,
@@ -228,9 +261,6 @@ pub async fn resolve_nodes(
     } else if let Some(cli_cluster_name) = &cli.cluster {
         // Get nodes from cluster configuration
         nodes = config.resolve_nodes(cli_cluster_name)?;
-        if cli.jump_hosts.is_none() {
-            config.check_jump_host_variables(cli_cluster_name)?;
-        }
         cluster_name = Some(cli_cluster_name.clone());
     } else {
         // Check if Backend.AI environment is detected (automatic cluster)
@@ -240,6 +270,9 @@ pub async fn resolve_nodes(
             cluster_name = Some("bai_auto".to_string());
         }
     }
+
+    // Before nodes are left out, while their positions are those in the cluster
+    let mut nodes = with_configured_jump_hosts(cli, config, ssh_config, &cluster_name, nodes)?;
 
     // Apply host filter if destination is used as a filter pattern
     if let Some(filter) = cli.get_host_filter() {

@@ -17,6 +17,7 @@
 //! This module handles the low-level SSH connection establishment,
 //! including address resolution, connection attempts, and initial handshake.
 
+use anyhow::Context as _;
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -35,11 +36,13 @@ use super::authentication::{AuthMethod, ServerCheckMethod};
 use super::jump_host_key::JumpHostKeyCheck;
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
-    ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
+    ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, select_proxy_jump,
+    spawn_proxy_command,
 };
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
+use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::{
@@ -189,6 +192,9 @@ pub struct SshConnectionConfig {
     pub update_host_keys: String,
     /// Effective proxy selection for this target.
     pub proxy_mode: Option<ProxyMode>,
+    /// The private key for the jump host in `proxy_mode`, if the configuration
+    /// file of bssh gives one.
+    pub proxy_jump_key: Option<String>,
     pub cipher_preferences: Option<Vec<russh::cipher::Name>>,
     pub mac_preferences: Option<Vec<russh::mac::Name>>,
     pub kex_preferences: Option<Vec<russh::kex::Name>>,
@@ -244,6 +250,7 @@ impl Default for SshConnectionConfig {
             verify_host_key_dns: "no".to_string(),
             update_host_keys: "no".to_string(),
             proxy_mode: None,
+            proxy_jump_key: None,
             cipher_preferences: None,
             mac_preferences: None,
             kex_preferences: None,
@@ -289,7 +296,6 @@ pub struct SshConnectionConfigResolver {
     cli_host_key_alias: Option<String>,
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
     cli_proxy_jump: Option<String>,
-    yaml_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
     cli_local_forwards: Vec<String>,
     cli_remote_forwards: Vec<String>,
@@ -417,12 +423,6 @@ impl SshConnectionConfigResolver {
     }
 
     #[must_use]
-    pub fn with_yaml_proxy_jump(mut self, jump: Option<String>) -> Self {
-        self.yaml_proxy_jump = jump;
-        self
-    }
-
-    #[must_use]
     pub fn with_cli_forwarding_order(mut self, order: Vec<ForwardingDirective>) -> Self {
         self.cli_forwarding_order = order;
         self
@@ -455,9 +455,17 @@ impl SshConnectionConfigResolver {
         self.resolve_for_destination(hostname, None)
     }
 
-    /// Resolve the settings of a node, by the name and user it was given.
+    /// Resolve the settings of a node, by the name and user it was given. Its own
+    /// [jump host](Node::jump_host) is used if nothing else selects a proxy.
     pub fn resolve_for_node(&self, node: &Node) -> SshConnectionConfig {
-        self.resolve_for_destination(node.config_host(), node.config_user())
+        let mut config = self.resolve_for_destination(node.config_host(), node.config_user());
+        if config.proxy_mode.is_none()
+            && let Some(jump_host) = node.jump_host()
+        {
+            config.proxy_mode = Some(proxy_jump_mode(&jump_host.hosts));
+            config.proxy_jump_key.clone_from(&jump_host.ssh_key);
+        }
+        config
     }
 
     fn resolve_for_destination(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
@@ -884,8 +892,10 @@ impl SshConnectionConfigResolver {
             let host = node.config_host();
             let host_config = ssh_config.find_host_config_with_user(host, node.config_user());
             crate::ssh::ssh_config::warn_unsupported_options(&host_config);
-            if let Some(ProxyMode::Jump(spec)) =
-                self.resolve_proxy_mode(host, Some(&host_config), None)
+            let of_node = || Some(proxy_jump_mode(&node.jump_host()?.hosts));
+            if let Some(ProxyMode::Jump(spec)) = self
+                .resolve_proxy_mode(host, Some(&host_config), None)
+                .or_else(of_node)
             {
                 // An invalid specification is reported by the connection itself.
                 let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
@@ -924,7 +934,7 @@ impl SshConnectionConfigResolver {
             }
         }
 
-        self.yaml_proxy_jump.as_deref().map(proxy_jump_mode)
+        None
     }
 }
 
@@ -978,6 +988,28 @@ impl SshConnectionConfig {
     /// Create a new configuration with default values.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The jump hosts on the way to this host, with their keys. `requested` wins
+    /// over `proxy_mode`. An empty list is a direct connection.
+    pub(crate) fn jump_hosts(&self, requested: Option<&str>) -> anyhow::Result<Vec<JumpHost>> {
+        let Some(hosts) = select_proxy_jump(requested, self.proxy_mode.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        // Callers may also request the hosts of `proxy_mode`.
+        let is_own = matches!(&self.proxy_mode, Some(ProxyMode::Jump(own)) if own == hosts);
+        let key = self.proxy_jump_key.clone().filter(|_| is_own);
+        parse_jump_hosts_with_key(hosts, key)
+            .with_context(|| format!("Failed to parse jump host specification: '{hosts}'"))
+    }
+
+    /// The jump hosts for `%j`, or an empty text if there are none. `None` says
+    /// that nothing selects a proxy.
+    pub fn jump_hosts_for_tokens(&self) -> Option<&str> {
+        match self.proxy_mode.as_ref()? {
+            ProxyMode::Jump(hosts) => Some(hosts),
+            ProxyMode::Direct | ProxyMode::Command(_) => Some(""),
+        }
     }
 
     /// Set how the host key is checked.

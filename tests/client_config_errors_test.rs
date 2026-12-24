@@ -308,6 +308,12 @@ async fn a_file_of_another_program_in_the_current_directory_is_skipped() {
         "",
         "# defaults:\n",
         "1: one\n? [a, b]\n: two\n",
+        // Keys of bssh with a type that bssh never has there.
+        "clusters:\n- name: x\n  cluster: {server: y}\n",
+        "defaults: [a, b]\n",
+        "interactive: true\n",
+        "defaults: {region: x}\nclusters: none\n",
+        "a: 1\n---\nclusters: {}\n",
     ] {
         write(&setup.path("config.yaml"), content);
         for (args, _) in NEEDS_CONFIG.iter().chain(&NAMES_HOSTS) {
@@ -330,6 +336,25 @@ async fn a_file_of_another_program_in_the_current_directory_is_skipped() {
     command.args(["-v", "a", "true"]);
     let (succeeded, output) = setup.work.run_command_on_tty(command, Vec::new()).await;
     assert!(succeeded && output.contains("./config.yaml"), "{output}");
+}
+
+/// Such sections remain when all of their settings are commented out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_section_without_a_value_counts_as_missing() {
+    let setup = Setup::new().await;
+    let rest = "defaults:\n  # user: x\ninteractive:\n  colors:\n  keybindings:\n";
+    for file in [HOME_FILE, "config.yaml"] {
+        write(&setup.path(file), &format!("{rest}{}", setup.valid));
+        for (args, _) in NEEDS_CONFIG.iter().chain(&NAMES_HOSTS) {
+            let outcome = setup.run(args).await;
+            assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""), "{outcome}");
+        }
+        write(&setup.path(file), "defaults: ~\nclusters:\ninteractive:\n");
+        let outcome = setup.run(&["list"]).await;
+        assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""), "{outcome}");
+        assert!(outcome.stdout.contains("No clusters configured"));
+        fs::remove_file(setup.path(file)).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -429,7 +454,7 @@ clusters:
         prot: 22
         jump_host:
           ssh_config_host: a
-          ueser: x
+          user: x
     interactive:
       keybindings:
         nonsense_key: 1
@@ -452,7 +477,8 @@ clusters:
         "clusters.web.parallell (line 3), did you mean 'parallel'?",
         "clusters.web.jump_hosts (line 20), did you mean 'jump_host'?",
         "clusters.web.nodes[1].prot (line 26), did you mean 'port'?",
-        "clusters.web.nodes[1].jump_host.ueser (line 29), did you mean 'user'?",
+        // All settings of this jump host are in ssh_config.
+        "clusters.web.nodes[1].jump_host.user (line 29)",
         "clusters.web.interactive.keybindings.nonsense_key (line 32)",
     ];
     let path = setup.path(HOME_FILE);
@@ -540,6 +566,17 @@ async fn documented_examples_have_no_unknown_keys() {
             .await;
         if outcome.code != Some(0) || !outcome.stderr.is_empty() {
             wrong.push(format!("{}:\n{example}\n{outcome}", file.display()));
+        }
+        // The names in the examples do not exist, so nothing is contacted.
+        let config = bssh::config::Config::load(&path).await.unwrap();
+        for (name, cluster) in &config.clusters {
+            for index in 0..cluster.nodes.len() {
+                if let Err(error) = config.configured_jump_host(Some(name), index)
+                    && !error.to_string().contains("is not set")
+                {
+                    wrong.push(format!("{}:\n{example}\n{error}", file.display()));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
@@ -651,7 +688,7 @@ clusters:
         ("detailed", "node 1"),
         ("user", "node 1"),
         ("inherited_user", "node 1"),
-        ("node_jump", "node 1"),
+        ("node_jump", "node 1, jump_host"),
         ("jump", "jump_host"),
     ] {
         let expected = format!(

@@ -14,20 +14,20 @@
 
 //! Configuration type definitions.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Main configuration structure.
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub defaults: Defaults,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub clusters: HashMap<String, Cluster>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub interactive: InteractiveConfig,
 
     /// The file this was loaded from, for messages.
@@ -124,10 +124,10 @@ pub struct InteractiveConfig {
     #[serde(default)]
     pub history_file: Option<String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub colors: HashMap<String, String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub keybindings: KeyBindings,
 
     #[serde(default)]
@@ -242,6 +242,16 @@ pub enum NodeConfig {
         #[serde(default)]
         jump_host: Option<JumpHostConfig>,
     },
+}
+
+/// Read a section without a value, which is left when all of its settings are
+/// commented out, like a missing one.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 // Default value functions for serde

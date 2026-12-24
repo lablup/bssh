@@ -16,10 +16,11 @@
 
 use anyhow::Result;
 
-use crate::jump::parser::bracket_ipv6;
-use crate::node::{Node, parse_node_spec};
+use crate::jump::parser::{bracket_ipv6, parse_jump_hosts};
+use crate::node::{ConfiguredJumpHost, Node, parse_node_spec};
 use crate::ssh::ssh_config::SshConfig;
-use crate::ssh::ssh_config::diagnostic::escape_path;
+use crate::ssh::ssh_config::diagnostic::{escape_error, escape_field, escape_path};
+use crate::ssh::tokio_client::is_direct_proxy_jump;
 
 use super::types::{Cluster, Config, JumpHostConfig, NodeConfig};
 use super::utils::{expand_env_vars, expand_set_env_vars, get_current_username};
@@ -30,6 +31,86 @@ fn new_node(host: String, port: u16, user: Option<String>) -> Node {
     Node::new(host, port, user.unwrap_or_else(get_current_username)).with_default_user(is_default)
 }
 
+/// Expand the variables of a jump host and check that it can be used. The error
+/// is the reason why not, without the values of variables.
+fn check_jump_host(value: &JumpHostConfig) -> Result<ConfiguredJumpHost, String> {
+    let mut has_variables = false;
+    let mut expand = |text: &str| {
+        let expanded = expand_set_env_vars(text)
+            .map_err(|name| format!("environment variable {name} is not set"))?;
+        has_variables |= expanded != text;
+        Ok::<_, String>(expanded)
+    };
+    // A name in ssh_config has no variables. Every connection looks up its jump
+    // hosts there.
+    let alias = |name: &str| bracket_ipv6(name.trim()).into_owned();
+    let (written, hosts, ssh_key) = match value {
+        JumpHostConfig::SshConfigHostRef { ssh_config_host } => {
+            (ssh_config_host, alias(ssh_config_host), None)
+        }
+        JumpHostConfig::Simple(text) if text.starts_with('@') => (text, alias(&text[1..]), None),
+        JumpHostConfig::Simple(text) => {
+            for hop in text.split(',').map(str::trim) {
+                if !hop.is_empty() && expand(hop)?.trim().is_empty() {
+                    let hop = escape_field(hop);
+                    return Err(format!(
+                        "'{hop}' is empty. Use 'none' for a direct connection"
+                    ));
+                }
+            }
+            let hosts = expand(text)?;
+            if is_direct_proxy_jump(&hosts) {
+                return Ok(ConfiguredJumpHost::new(""));
+            }
+            (text, hosts, None)
+        }
+        JumpHostConfig::Detailed {
+            host,
+            user,
+            port,
+            ssh_key,
+        } => {
+            let mut hosts = bracket_ipv6(expand(host)?.trim()).into_owned();
+            if hosts.contains(',') && (user.is_some() || port.is_some()) {
+                return Err("with 'user' or 'port', 'host' has to be one host".to_string());
+            }
+            if !hosts.is_empty() {
+                if let Some(user) = user {
+                    hosts = format!("{}@{hosts}", expand(user)?);
+                }
+                if let Some(port) = port {
+                    hosts = format!("{hosts}:{port}");
+                }
+            }
+            if let Some(ssh_key) = ssh_key {
+                // The login expands it, together with `~`.
+                expand(ssh_key)?;
+            }
+            (host, hosts, ssh_key.clone())
+        }
+    };
+
+    let written = escape_field(written);
+    if hosts.is_empty() {
+        return Err("the name of the host is empty".to_string());
+    }
+    // A connection would take `none` for no jump host.
+    if is_direct_proxy_jump(&hosts) {
+        return Err(format!(
+            "'{written}' is no host. Use 'jump_host: none' for a direct connection"
+        ));
+    }
+    if let Err(error) = parse_jump_hosts(&hosts) {
+        return Err(if has_variables {
+            format!("'{written}' is no valid host after its variables are replaced")
+        } else {
+            let error = escape_error(error);
+            format!("'{written}' is no valid host: {}", error.root_cause())
+        });
+    }
+    Ok(ConfiguredJumpHost { hosts, ssh_key })
+}
+
 impl Config {
     /// Get a cluster by name.
     pub fn get_cluster(&self, name: &str) -> Option<&Cluster> {
@@ -38,9 +119,15 @@ impl Config {
 
     /// Resolve nodes for a cluster.
     pub fn resolve_nodes(&self, cluster_name: &str) -> Result<Vec<Node>> {
-        let cluster = self
-            .get_cluster(cluster_name)
-            .ok_or_else(|| anyhow::anyhow!("Cluster '{}' not found in configuration.\nAvailable clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.", cluster_name, self.clusters.keys().cloned().collect::<Vec<_>>().join(", ")))?;
+        let cluster = self.get_cluster(cluster_name).ok_or_else(|| {
+            let mut names: Vec<_> = self.clusters.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            anyhow::anyhow!(
+                "Cluster '{cluster_name}' not found in configuration{}.\nAvailable clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.",
+                self.source(),
+                names.join(", ")
+            )
+        })?;
 
         let default_user = cluster
             .defaults
@@ -96,49 +183,63 @@ impl Config {
     /// used. An unset one is an error.
     fn expand_in_cluster(&self, cluster_name: &str, place: &str, text: &str) -> Result<String> {
         expand_set_env_vars(text).map_err(|name| {
-            let file = self.path.as_deref().map(escape_path);
-            let file = file.map(|path| format!(" ({path})")).unwrap_or_default();
             anyhow::anyhow!(
-                "Cluster '{cluster_name}', {place}: environment variable {name} is not set{file}"
+                "Cluster '{cluster_name}', {place}: environment variable {name} is not set{}",
+                self.source()
             )
         })
     }
 
-    /// Check that all variables in the jump hosts of a cluster are set.
+    /// The jump host for node number `node_index` of a cluster or, without a
+    /// cluster, for a host of the command line.
     ///
-    /// This is no part of [`Self::resolve_nodes`], because the command line can
-    /// give another jump host.
-    pub fn check_jump_host_variables(&self, cluster_name: &str) -> Result<()> {
-        let Some(cluster) = self.get_cluster(cluster_name) else {
-            return Ok(());
+    /// The one of the node wins over the one of the cluster, which wins over
+    /// `defaults`. A value that cannot be used is an error. This is no part of
+    /// [`Self::resolve_nodes`], because the command line and ssh_config can give
+    /// another jump host.
+    pub fn configured_jump_host(
+        &self,
+        cluster_name: Option<&str>,
+        node_index: usize,
+    ) -> Result<Option<ConfiguredJumpHost>> {
+        let Some((value, place)) = self.select_jump_host(cluster_name, Some(node_index)) else {
+            return Ok(None);
         };
-        let of_nodes = cluster
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let NodeConfig::Detailed { jump_host, .. } = node else {
-                    return None;
-                };
-                Some((format!("node {}", index + 1), jump_host.as_ref()?))
-            });
-        let of_cluster = cluster.defaults.jump_host.as_ref();
-        let of_cluster = of_cluster.or(self.defaults.jump_host.as_ref());
-        let of_cluster = of_cluster.map(|jump_host| ("jump_host".to_string(), jump_host));
+        check_jump_host(value)
+            .map(Some)
+            .map_err(|reason| anyhow::anyhow!("{place}, jump_host: {reason}{}", self.source()))
+    }
 
-        for (place, jump_host) in of_nodes.chain(of_cluster) {
-            let texts = match jump_host {
-                // A reference to ssh_config has no variables.
-                JumpHostConfig::Simple(text) if text.starts_with('@') => [None, None],
-                JumpHostConfig::SshConfigHostRef { .. } => [None, None],
-                JumpHostConfig::Simple(text) => [Some(text), None],
-                JumpHostConfig::Detailed { host, user, .. } => [Some(host), user.as_ref()],
-            };
-            for text in texts.into_iter().flatten() {
-                self.expand_in_cluster(cluster_name, &place, text)?;
+    /// The jump host with the highest priority, and where it is: the one of the
+    /// node, else the one of the cluster, else the one of `defaults`.
+    fn select_jump_host(
+        &self,
+        cluster_name: Option<&str>,
+        node_index: Option<usize>,
+    ) -> Option<(&JumpHostConfig, String)> {
+        if let Some(name) = cluster_name
+            && let Some(cluster) = self.get_cluster(name)
+        {
+            if let Some(index) = node_index
+                && let Some(NodeConfig::Detailed {
+                    jump_host: Some(value),
+                    ..
+                }) = cluster.nodes.get(index)
+            {
+                return Some((value, format!("Cluster '{name}', node {}", index + 1)));
+            }
+            if let Some(value) = &cluster.defaults.jump_host {
+                return Some((value, format!("Cluster '{name}'")));
             }
         }
-        Ok(())
+        let value = self.defaults.jump_host.as_ref()?;
+        Some((value, "'defaults'".to_string()))
+    }
+
+    /// The file of this configuration, to be added to a message.
+    fn source(&self) -> String {
+        let file = self.path.as_deref().map(escape_path);
+        file.map(|path| format!(" ({path})")).unwrap_or_default()
     }
 
     /// Get SSH key for a cluster.
@@ -187,7 +288,8 @@ impl Config {
     /// Empty string (`""`) explicitly disables jump host inheritance.
     ///
     /// Note: This method does not resolve SSH config references (`@alias`).
-    /// Use `get_jump_host_with_key_and_ssh_config` for full resolution.
+    /// Use `get_jump_host_with_key_and_ssh_config` for full resolution. Neither
+    /// checks the value; the program uses [`Self::configured_jump_host`].
     pub fn get_jump_host(&self, cluster_name: &str, node_index: usize) -> Option<String> {
         self.get_jump_host_with_key(cluster_name, node_index)
             .map(|(conn_str, _)| conn_str)
@@ -231,25 +333,8 @@ impl Config {
         node_index: usize,
         ssh_config: Option<&SshConfig>,
     ) -> Option<(String, Option<String>)> {
-        if let Some(cluster) = self.get_cluster(cluster_name) {
-            // Check node-level first
-            if let Some(NodeConfig::Detailed {
-                jump_host: Some(jh),
-                ..
-            }) = cluster.nodes.get(node_index)
-            {
-                return self.process_jump_host_config(jh, ssh_config);
-            }
-            // Check cluster-level
-            if let Some(jh) = &cluster.defaults.jump_host {
-                return self.process_jump_host_config(jh, ssh_config);
-            }
-        }
-        // Fall back to global default
-        self.defaults
-            .jump_host
-            .as_ref()
-            .and_then(|jh| self.process_jump_host_config(jh, ssh_config))
+        self.select_jump_host(Some(cluster_name), Some(node_index))
+            .and_then(|(value, _)| self.process_jump_host_config(value, ssh_config))
     }
 
     /// Process a JumpHostConfig and return (connection_string, optional_ssh_key_path)
@@ -367,17 +452,8 @@ impl Config {
         cluster_name: Option<&str>,
         ssh_config: Option<&SshConfig>,
     ) -> Option<(String, Option<String>)> {
-        if let Some(cluster_name) = cluster_name
-            && let Some(cluster) = self.get_cluster(cluster_name)
-            && let Some(jh) = &cluster.defaults.jump_host
-        {
-            return self.process_jump_host_config(jh, ssh_config);
-        }
-        // Fall back to global default
-        self.defaults
-            .jump_host
-            .as_ref()
-            .and_then(|jh| self.process_jump_host_config(jh, ssh_config))
+        self.select_jump_host(cluster_name, None)
+            .and_then(|(value, _)| self.process_jump_host_config(value, ssh_config))
     }
 
     /// Get SSH keepalive interval for a cluster.

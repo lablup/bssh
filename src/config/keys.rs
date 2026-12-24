@@ -43,7 +43,10 @@ const CLUSTER_ONLY: &[&str] = &["nodes", "interactive"];
 
 const NODE: &[&str] = &["host", "port", "user", "jump_host"];
 
-const JUMP_HOST: &[&str] = &["host", "user", "port", "ssh_key", "ssh_config_host"];
+const JUMP_HOST: &[&str] = &["host", "user", "port", "ssh_key"];
+
+/// Such a jump host has all of its settings in ssh_config.
+const JUMP_HOST_OF_SSH_CONFIG: &[&str] = &["ssh_config_host"];
 
 const INTERACTIVE: &[&str] = &[
     "default_mode",
@@ -63,6 +66,8 @@ const KEYBINDINGS: &[&str] = &["switch_node", "broadcast_toggle", "quit", "clear
 pub(super) enum Structure {
     Map(Vec<(Key, Structure)>),
     List(Vec<Structure>),
+    /// A key without a value.
+    Null,
     Scalar,
 }
 
@@ -76,15 +81,33 @@ pub(super) struct Key {
 const MAX_LISTED: usize = 20;
 
 impl Structure {
+    /// Parse the first document of `text`. Files of bssh have only one, but other
+    /// programs use more.
     pub(super) fn parse(text: &str) -> Result<Self, serde_saphyr::Error> {
-        serde_saphyr::from_str(text)
+        let documents: Vec<Self> = serde_saphyr::from_multiple(text)?;
+        Ok(documents.into_iter().next().unwrap_or(Self::Null))
     }
 
-    /// Whether this is a mapping with one of the top-level keys of bssh.
-    pub(super) fn belongs_to_bssh(&self) -> bool {
-        self.entries()
+    /// Why this is the file of another program, or `None` if it is one of bssh:
+    /// a mapping with a top-level key of bssh, where each of these keys has
+    /// another mapping or no value.
+    pub(super) fn why_foreign(&self) -> Option<String> {
+        let mut known = self
+            .entries()
             .iter()
-            .any(|(key, _)| TOP_LEVEL.contains(&key.name.as_str()))
+            .filter(|(key, _)| TOP_LEVEL.contains(&key.name.as_str()))
+            .peekable();
+        if known.peek().is_none() {
+            return Some(format!("it has none of the keys {}", TOP_LEVEL.join(", ")));
+        }
+        known.find_map(|(key, value)| {
+            let kind = match value {
+                Self::Map(_) | Self::Null => return None,
+                Self::List(_) => "a list",
+                Self::Scalar => "a single value",
+            };
+            Some(format!("its '{}' is {kind}", key.name))
+        })
     }
 
     /// A list of all unknown keys with their paths and lines, if there are any.
@@ -138,7 +161,7 @@ impl Unknown {
             let is_known = DEFAULTS.iter().chain(more).any(|known| *known == key.name);
             match key.name.as_str() {
                 _ if !is_known => self.add(path, key, DEFAULTS.iter().chain(more)),
-                "jump_host" => self.check_plain(&format!("{path}.jump_host"), value, JUMP_HOST),
+                "jump_host" => self.check_jump_host(path, value),
                 "interactive" => self.check_interactive(&format!("{path}.interactive"), value),
                 "nodes" => {
                     let Structure::List(nodes) = value else {
@@ -149,7 +172,7 @@ impl Unknown {
                         self.check_plain(&path, node, NODE);
                         for (key, value) in node.entries() {
                             if key.name == "jump_host" {
-                                self.check_plain(&format!("{path}.jump_host"), value, JUMP_HOST);
+                                self.check_jump_host(&path, value);
                             }
                         }
                     }
@@ -157,6 +180,17 @@ impl Unknown {
                 _ => {}
             }
         }
+    }
+
+    /// Check the `jump_host` in `path`.
+    fn check_jump_host(&mut self, path: &str, value: &Structure) {
+        let is_reference = |(key, _): &(Key, Structure)| key.name == JUMP_HOST_OF_SSH_CONFIG[0];
+        let known = if value.entries().iter().any(is_reference) {
+            JUMP_HOST_OF_SSH_CONFIG
+        } else {
+            JUMP_HOST
+        };
+        self.check_plain(&format!("{path}.jump_host"), value, known);
     }
 
     fn check_interactive(&mut self, path: &str, value: &Structure) {
@@ -245,11 +279,11 @@ impl<'de> Visitor<'de> for StructureVisitor {
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Structure, E> {
-        Ok(Structure::Scalar)
+        Ok(Structure::Null)
     }
 
     fn visit_none<E: de::Error>(self) -> Result<Structure, E> {
-        Ok(Structure::Scalar)
+        Ok(Structure::Null)
     }
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Structure, D::Error> {
@@ -386,9 +420,8 @@ mod tests {
             | JumpHostConfig::SshConfigHostRef { .. }
             | JumpHostConfig::Detailed { .. } => {}
         }
-        let mut keys = keys_of(reference);
-        keys.extend(keys_of(detailed));
-        assert_eq!(keys, set(&[JUMP_HOST]));
+        assert_eq!(keys_of(reference), set(&[JUMP_HOST_OF_SSH_CONFIG]));
+        assert_eq!(keys_of(detailed), set(&[JUMP_HOST]));
     }
 
     fn describe(text: &str) -> Option<String> {

@@ -85,7 +85,11 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
                 (!command.is_empty()).then_some(command),
                 config.tty_mode,
                 std::io::stdin().is_terminal(),
-                effective_jump_hosts.as_deref(),
+                effective_jump_hosts.as_deref().or_else(|| {
+                    config
+                        .ssh_connection_config
+                        .and_then(SshConnectionConfig::jump_hosts_for_tokens)
+                }),
             )
         })
         .transpose()?;
@@ -326,7 +330,7 @@ fn normalize_jump_hosts(jump_hosts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::tokio_client::select_proxy_jump;
+    use crate::node::ConfiguredJumpHost;
 
     fn node(host: &str) -> Node {
         Node::new(host.to_string(), 22, "user".to_string()).with_default_user(true)
@@ -339,12 +343,13 @@ mod tests {
     ) -> Option<String> {
         let resolver = SshConnectionConfigResolver::new()
             .with_ssh_config(Some(ssh_config.clone()))
-            .with_cli_proxy_jump(cli_jump.map(str::to_owned))
-            .with_yaml_proxy_jump(Some(yaml_jump.to_string()));
-        let target_config = resolver.resolve_for_host("target-alias");
-        let explicit =
-            resolve_effective_jump_hosts(cli_jump, Some(ssh_config), &node("target-alias"));
-        select_proxy_jump(explicit.as_deref(), target_config.proxy_mode.as_ref()).map(str::to_owned)
+            .with_cli_proxy_jump(cli_jump.map(str::to_owned));
+        let node = node("target-alias").with_jump_host(Some(ConfiguredJumpHost::new(yaml_jump)));
+        let target_config = resolver.resolve_for_node(&node);
+        let explicit = resolve_effective_jump_hosts(cli_jump, Some(ssh_config), &node);
+        let hops = target_config.jump_hosts(explicit.as_deref()).unwrap();
+        assert!(hops.len() < 2, "{hops:?}");
+        hops.first().map(ToString::to_string)
     }
 
     #[test]
@@ -705,11 +710,10 @@ Host direct-target
 "#,
         )
         .unwrap();
-        let resolver = SshConnectionConfigResolver::new()
-            .with_ssh_config(Some(ssh_config.clone()))
-            .with_yaml_proxy_jump(Some("127.0.0.3:1".to_string()));
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config.clone()));
         let node = Node::new("127.0.0.1".to_string(), port, "user".to_string())
-            .with_original_host("direct-target".to_string());
+            .with_original_host("direct-target".to_string())
+            .with_jump_host(Some(ConfiguredJumpHost::new("127.0.0.3:1")));
 
         for (path, error) in all_connection_path_errors(node, None, &ssh_config, &resolver).await {
             let message = format!("{error:#}");
@@ -735,11 +739,9 @@ Host target-alias
         )
         .unwrap();
         let node = Node::new("127.0.0.1".to_string(), 1, "user".to_string())
-            .with_original_host("target-alias".to_string());
-        let yaml_jump = "yaml-bastion:not-a-port";
-        let resolver = SshConnectionConfigResolver::new()
-            .with_ssh_config(Some(ssh_config.clone()))
-            .with_yaml_proxy_jump(Some(yaml_jump.to_string()));
+            .with_original_host("target-alias".to_string())
+            .with_jump_host(Some(ConfiguredJumpHost::new("yaml-bastion:not-a-port")));
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config.clone()));
         for (path, error) in
             all_connection_path_errors(node.clone(), None, &ssh_config, &resolver).await
         {
