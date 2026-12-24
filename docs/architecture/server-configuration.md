@@ -803,7 +803,7 @@ scp user@server:/home/user/file.txt ./
 
 - Without `-p`, a file that is replaced keeps its permissions, and a new one gets those of the source less the umask of the server, as with OpenSSH. With `-p`, both get those of the source. A new file never has more permissions than that while it is received
 - A download has the name that the client asks for, also if that is a link: `scp -O host:current .` makes a file `current`, not one with the name of the target
-- Names may be any bytes. A line break in a name arrives as `\^J`, as with OpenSSH. A command that is not UTF-8 is refused, so such a file can be copied with its directory, or with SFTP
+- Names may be any bytes. A line break in a name arrives as `\^J`, as with OpenSSH. A command that is not UTF-8 is refused, so a file with such a name can only be copied with its directory. SFTP does not support these names
 
 ### Errors
 
