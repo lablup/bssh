@@ -414,11 +414,11 @@ async fn a_download_does_not_write_through_links() {
         assert!(shown.contains(&message), "{message}: {shown}");
         assert_eq!(std::fs::read_to_string(other.join("file")).unwrap(), "keep");
         assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1, "{args:?}");
-        std::fs::remove_file(&link).unwrap();
+        // Other files may have arrived first: the order of a directory differs.
+        std::fs::remove_dir_all(setup.path("output")).unwrap();
     }
 
     // The directory that the user names may be a link.
-    std::fs::remove_dir_all(setup.path("output")).unwrap();
     symlink(&other, setup.path("output")).unwrap();
     setup.succeed(&["download", "-r", "/", "output"]).await;
     let copy = setup.output_directory(0).join("dir/sub/file");
