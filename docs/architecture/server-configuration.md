@@ -309,10 +309,12 @@ The IP access control supports dynamic updates at runtime through the `SharedIpA
 
 ### Limits before the Login
 
-A client that has not logged in yet is limited as with the default settings of OpenSSH (`LoginGraceTime` and `MaxStartups`):
+A client that has not logged in yet is limited, as with `LoginGraceTime` and `MaxStartups` of OpenSSH:
 
 - It has 120 seconds to log in. Then the server closes the connection.
-- At most 100 connections without a login exist at a time, and at most 50 of them from one address. More are closed at once, and the log says so once per period.
+- At most 100 connections without a login exist at a time, and at most 50 of them from one address. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
+
+Many clients behind one address, for example a jump host, share the limit of 50. If they reach it, let fewer of them connect at a time, with bssh by a lower `--parallel`.
 
 These connections do not count for `max_connections`.
 

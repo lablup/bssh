@@ -2359,10 +2359,11 @@ impl Client {
             host,
             port,
         )
-        .await?
+        .await
         {
-            Ok(handle) => handle,
-            Err(error) => {
+            Ok(Ok(handle)) => handle,
+            // The command may say more about it.
+            Ok(Err(error)) | Err(error @ super::Error::ClosedBeforeKeyExchange { .. }) => {
                 if let Some(failure) = process.wait_for_failure(Duration::from_millis(250)).await {
                     return Err(super::Error::ProxyCommandFailed {
                         command: failure.command,
@@ -2376,6 +2377,7 @@ impl Client {
                     error,
                 ));
             }
+            Err(error) => return Err(error),
         };
 
         let username = username.to_string();

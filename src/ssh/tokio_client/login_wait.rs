@@ -23,11 +23,11 @@
 //! kept. An answer therefore never reaches another connection than the one that
 //! asked for it. What a server or the agent has refused is not tried again.
 //!
-//! russh 0.67.1 does not read the connection between a request of the
-//! server for answers or a signature and the reply to it. For
-//! keyboard-interactive answers, a security key PIN or touch, and
-//! `AddKeysToAgent ask`, the end of the connection therefore shows only after
-//! the answer. The wait is then named as a possible cause.
+//! russh 0.67.1 does not read the connection between a request of the server for
+//! answers or a signature and the reply to it. For keyboard-interactive answers,
+//! a security key PIN or touch, and `AddKeysToAgent ask`, the end of the
+//! connection therefore shows only after the answer. The wait is then named as a
+//! possible cause.
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher as _, RandomState};
@@ -456,15 +456,16 @@ impl ConnectError for super::Error {
 
 impl ConnectError for anyhow::Error {
     fn after_second_connection(self, waited: Duration) -> Self {
-        let mut causes = self
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<super::Error>());
-        let lost = causes.any(|cause| cause.is_connection_failure() && !cause.names_wait());
-        if !lost {
+        let causes = || {
+            let causes = self.chain();
+            causes.filter_map(|cause| cause.downcast_ref::<super::Error>())
+        };
+        if !causes().any(|cause| cause.is_connection_failure() && !cause.names_wait()) {
             return self;
         }
-        let seconds = waited.as_secs();
-        self.context(super::error::second_connection_failed(seconds))
+        let has_advice = causes().any(super::Error::advises_lower_parallel);
+        let text = super::error::second_connection_failed(waited.as_secs(), has_advice);
+        self.context(text)
     }
 }
 

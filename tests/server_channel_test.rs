@@ -1151,14 +1151,18 @@ async fn connections_without_a_login_are_limited() {
         loop {
             let mut stream = TcpStream::connect(server.address).await.unwrap();
             let mut greeting = [0; 4];
-            match stream.read_exact(&mut greeting).await {
-                Ok(_) => streams.push(stream),
-                Err(error) => break error,
+            stream.read_exact(&mut greeting).await.unwrap();
+            if greeting != *b"SSH-" {
+                let mut text = greeting.to_vec();
+                stream.read_to_end(&mut text).await.unwrap();
+                break String::from_utf8(text).unwrap();
             }
+            streams.push(stream);
         }
     })
     .await;
-    assert_eq!(waiting.len() + streams.len(), MAX_PENDING, "{refused}");
+    assert_eq!(refused, "Too many connections without a login\r\n");
+    assert_eq!(waiting.len() + streams.len(), MAX_PENDING);
     for handle in [&first, &second] {
         assert_eq!(run(handle, "echo hello").await, (Some(0), 6));
     }

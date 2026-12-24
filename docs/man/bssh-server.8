@@ -253,7 +253,8 @@ are closed before authentication. \fBwhitelist_ips\fR takes addresses and networ
 that are never banned.
 .IP
 A client has 120 seconds to log in. At most 100 connections without a login exist at
-a time, and at most 50 of them from one address. They do not count for
+a time, and at most 50 of them from one address, for example of a jump host. More are
+closed at once with a line that says so. They do not count for
 \fBmax_connections\fR.
 
 .SH EXAMPLES

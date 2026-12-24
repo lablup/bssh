@@ -2745,6 +2745,15 @@ For keyboard-interactive questions, security key PINs and touches, and
 .BR "AddKeysToAgent ask" ,
 bssh notices the end of the connection only after the answer, because the SSH library russh 0.67.1 does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
 
+.SS Too Many Connections at a Time
+Servers limit how many connections may exist without a login, all together
+.RB ( MaxStartups
+in OpenSSH, which refuses some from 10 on by default) or from one address (50 with bssh-server). A server that refuses a connection for this reason closes it before the key exchange, and the error says so. This can happen with many hosts behind one address, and with
+.BR \-J ,
+because each host has its own connection to the jump host. Use a lower
+.B \-\-parallel
+then.
+
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.
 Most SSH servers have SFTP enabled by default with a configuration line like:

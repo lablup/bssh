@@ -232,6 +232,33 @@ impl Server {
         output(command)
     }
 
+    /// Run bssh with a configuration for the hosts `h1`, `h2` and so on, which all
+    /// are this server.
+    fn bssh(&self, arguments: &[&str]) -> Output {
+        let path = self.files.0.path().display();
+        let port = self.address.port();
+        self.files.write(
+            "ssh_config",
+            &format!(
+                "Host h*\n  HostName 127.0.0.1\n  Port {port}\n  User {USER}\n  \
+                 IdentityFile {path}/id\n  IdentitiesOnly yes\n  \
+                 UserKnownHostsFile {path}/known_hosts\n  StrictHostKeyChecking no\n"
+            ),
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bssh"));
+        command
+            .args(["-F", "ssh_config"])
+            .args(arguments)
+            .current_dir(self.files.0.path())
+            .env_clear()
+            .env("HOME", self.files.path("home"))
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        output(command)
+    }
+
     fn with_key(&self) -> Output {
         self.ssh(&["-o", "PreferredAuthentications=publickey"], "")
     }
@@ -406,5 +433,50 @@ fn an_invalid_default_configuration_ends_the_start() {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{content}: {errors}");
         assert!(errors.contains("bssh-server.yaml"), "{errors}");
+    }
+}
+
+/// Many hosts behind one address, or behind one jump host, reach the limit of
+/// connections without a login. The user learns what to do.
+#[test]
+fn a_client_beyond_the_limit_says_so() {
+    const LIMIT_OF_ADDRESS: usize = 50;
+    const REFUSED: &str = "Connection closed by the server before the key exchange";
+    let server = Server::start("");
+    let mut waiting = Vec::new();
+    for _ in 0..LIMIT_OF_ADDRESS {
+        let mut stream = TcpStream::connect(server.address).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut greeting = [0; 4];
+        std::io::Read::read_exact(&mut stream, &mut greeting).unwrap();
+        assert_eq!(&greeting, b"SSH-");
+        waiting.push(stream);
+    }
+    for (arguments, code) in [
+        (&["h1", "echo in"][..], 255),
+        (&["-H", "h1,h2", "echo in"], 1),
+        (&["-J", "h1", "h2", "echo in"], 255),
+        (&["-o", "ConnectTimeout=0", "h1", "echo in"], 255),
+        (&["-o", "ProxyCommand=echo Too many", "h1", "echo in"], 255),
+    ] {
+        let output = server.bssh(arguments);
+        let shown = [&output.stdout[..], &output.stderr].concat();
+        let shown = String::from_utf8_lossy(&shown);
+        assert_eq!(output.status.code(), Some(code), "{arguments:?}: {shown}");
+        assert!(shown.contains(REFUSED), "{arguments:?}: {shown}");
+        assert!(
+            shown.contains("a lower --parallel"),
+            "{arguments:?}: {shown}"
+        );
+    }
+
+    drop(waiting);
+    let end = Instant::now() + LIMIT;
+    loop {
+        let output = server.bssh(&["-H", "h[1-8]", "--parallel", "8", "echo in"]);
+        if output.status.success() {
+            break;
+        }
+        assert!(Instant::now() < end, "{output:?}");
     }
 }

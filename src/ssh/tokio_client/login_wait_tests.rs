@@ -394,3 +394,30 @@ async fn refusals_count_for_the_same_server_and_stage_of_the_login() {
     note_refused(0, &password);
     assert!(!was_refused(0, &password));
 }
+
+/// A refused second connection has its own advice, also behind a jump host.
+#[test]
+fn a_failed_second_connection_gives_one_advice() {
+    let refused = || Error::ClosedBeforeKeyExchange {
+        host: "host".to_string(),
+        port: 22,
+        text: "Too many".to_string(),
+    };
+    let lost = || Error::from(russh::Error::Disconnect);
+    let waited = Duration::from_secs(130);
+    for (failure, expected) in [(refused(), "Too many\n"), (lost(), "fewer of them wait")] {
+        let jump = anyhow::Error::from(match &failure {
+            Error::ClosedBeforeKeyExchange { .. } => refused(),
+            _ => lost(),
+        })
+        .context("Failed to connect to first jump host");
+        for text in [
+            failure.after_second_connection(waited).to_string(),
+            format!("{:#}", jump.after_second_connection(waited)),
+        ] {
+            assert_eq!(text.matches("lower --parallel").count(), 1, "{text}");
+            assert!(text.contains("waited 130 seconds"), "{text}");
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+}

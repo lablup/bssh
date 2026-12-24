@@ -19,6 +19,7 @@
 //! `MaxStartups` have in OpenSSH. Neither limits a connection with a login.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -153,6 +154,7 @@ impl Connections {
                 continue;
             }
             let Some(login) = pending.add(peer.ip()) else {
+                refuse(stream);
                 continue;
             };
             tracing::info!(%peer, "New client connection");
@@ -214,6 +216,14 @@ impl Connections {
                 tracing::info!(%peer, "Closing a connection without a login");
             }
         }
+    }
+}
+
+/// Say why the connection ends, as OpenSSH does, in a line before the version.
+fn refuse(stream: TcpStream) {
+    // The buffer of a new connection has room, and nothing waits if it has not.
+    if let Ok(mut stream) = stream.into_std() {
+        let _ = stream.write_all(b"Too many connections without a login\r\n");
     }
 }
 
