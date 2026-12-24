@@ -274,11 +274,6 @@ forwarding:
  buffer_size: 65536
 ```
 
-3. **Environment variables** (planned):
- - `BSSH_FORWARD_TIMEOUT`: Connection timeout
- - `BSSH_FORWARD_RETRIES`: Retry attempts
- - `BSSH_FORWARD_BUFFER`: Buffer size
-
 
 ---
 

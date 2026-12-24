@@ -737,8 +737,11 @@ XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
 A file that cannot be read or parsed is an error, and no later file is used
 instead. Unknown keys give one warning, except top-level keys that begin with x-.
 .PP
+A key without a value counts as missing. parallel: 0 is an error if the value is used.
+.PP
 \&./config.yaml belongs to another program if it has none of the keys defaults,
-clusters and interactive. It is then skipped, which \-v shows. If it cannot be read
+clusters and interactive, if one of them has a list or a single value, or if the
+file has several documents. It is then skipped, which \-v shows with the reason. If it cannot be read
 or parsed, a run that names its hosts prints a warning and uses no configuration
 file, so the settings of defaults and interactive do not apply. For list and
 \-\-cluster it is an error.
@@ -791,24 +794,44 @@ clusters:
 .fi
 
 .SS Jump Host Configuration in YAML
-Jump hosts can be configured at three levels with the following priority:
+Jump hosts can be configured at three levels with the following priority. They
+apply to commands, interactive mode, ping, upload and download:
 
 .IP 1. 4
 \fBNode-level\fR (highest priority) - applies to specific node only
 .IP 2. 4
 \fBCluster-level\fR - applies to all nodes in the cluster
 .IP 3. 4
-\fBGlobal defaults\fR - applies to all clusters without explicit jump_host
+\fBGlobal defaults\fR - applies to all clusters without explicit jump_host, and to hosts of the command line
 
 .PP
-The CLI \fB-J\fR option always takes precedence over configuration file settings.
+The \fB-J\fR option takes precedence over the configuration file, and so does a
+.B ProxyJump
+or
+.B ProxyCommand
+that ssh_config or \fB-o\fR gives the node. \fB-J none\fR and \fBProxyJump none\fR
+select a direct connection.
 
 .PP
-Special values:
+Values:
 .IP \[bu] 2
-Empty string (\fB""\fR) - explicitly disables jump host inheritance
+\fB[user@]host[:port]\fR, or several with commas for a chain
+.IP \[bu] 2
+\fB"@alias"\fR or \fB{ssh_config_host: alias}\fR - a Host of ssh_config with its
+address, user, port and key
+.IP \[bu] 2
+\fB{host: bastion, user: me, port: 2222, ssh_key: ~/.ssh/bastion_key}\fR - only host
+is required, and the key is used for this jump host only
+.IP \[bu] 2
+Empty string (\fB""\fR) or \fBnone\fR - explicitly disables jump host inheritance. A
+jump_host without a value inherits
 .IP \[bu] 2
 Environment variables supported: \fB${VAR}\fR or \fB$VAR\fR syntax
+
+.PP
+A jump_host that cannot be used, for example because its variable is not set or empty,
+is an error, and bssh connects to no host. It does not count if \fB-J\fR or ssh_config
+replaces it.
 
 .PP
 Example with all levels:

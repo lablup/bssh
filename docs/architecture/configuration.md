@@ -42,8 +42,10 @@ A file that cannot be read or parsed is an error that names it, and no later fil
 
 `config.yaml` is a common name, so other rules apply to `./config.yaml`:
 
-- A file without any of the keys `defaults`, `clusters` and `interactive` belongs to another program. It is skipped, which `-v` shows.
+- A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.
 
 Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
@@ -95,7 +97,7 @@ pub struct Defaults {
     pub ssh_key: Option<PathBuf>,
     pub parallel: Option<usize>,
     pub timeout: Option<u64>,
-    pub jump_host: Option<String>,  // Global default jump host
+    pub jump_host: Option<JumpHostConfig>,  // Global default jump host
     pub server_alive_interval: Option<u64>,  // SSH keepalive interval
     pub server_alive_count_max: Option<usize>,  // Max keepalive attempts
 }
@@ -112,7 +114,7 @@ pub struct ClusterDefaults {
     pub ssh_key: Option<PathBuf>,
     pub parallel: Option<usize>,
     pub timeout: Option<u64>,
-    pub jump_host: Option<String>,  // Cluster-level jump host
+    pub jump_host: Option<JumpHostConfig>,  // Cluster-level jump host
     pub server_alive_interval: Option<u64>,  // SSH keepalive interval
     pub server_alive_count_max: Option<usize>,  // Max keepalive attempts
 }
@@ -124,7 +126,7 @@ pub enum NodeConfig {
         host: String,
         port: Option<u16>,
         user: Option<String>,
-        jump_host: Option<String>,  // Node-level jump host
+        jump_host: Option<JumpHostConfig>,  // Node-level jump host
     },
 }
 ```
@@ -132,13 +134,13 @@ pub enum NodeConfig {
 ### Jump Host Resolution
 
 Jump hosts are resolved with the following priority (highest to lowest):
-1. **CLI `-J` option** - Always takes precedence
-2. **SSH config `ProxyJump`** - From `~/.ssh/config`
+1. **CLI `-J` option** - Always takes precedence, also `-J none`
+2. **SSH config `ProxyJump` or `ProxyCommand`** - From `~/.ssh/config` or `-o`, also `ProxyJump none`
 3. **Node-level config** - Per-node `jump_host` field
 4. **Cluster-level config** - Cluster `defaults.jump_host`
 5. **Global defaults** - Top-level `defaults.jump_host`
 
-An empty string (`""`) explicitly disables jump host inheritance.
+An empty string (`""`) or `none` explicitly disables jump host inheritance. `Config::configured_jump_host` selects and checks the value of the file when the nodes of a run are resolved, and `Node::jump_host` carries it to every mode. A value that cannot be used is an error before the first connection, unless `-J` or ssh_config replaces it.
 
 ### Configuration File Example
 

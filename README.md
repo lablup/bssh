@@ -859,8 +859,10 @@ A file that cannot be read or parsed is an error that names it, and no later fil
 
 `config.yaml` is a common name, so other rules apply to `./config.yaml`:
 
-- A file without any of the keys `defaults`, `clusters` and `interactive` belongs to another program. It is skipped, which `-v` shows.
+- A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.
 
 Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
@@ -876,7 +878,7 @@ Backend.AI environment variables used:
 Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured.
 
 **Automatic Detection:**
-When these environment variables are set, bssh automatically creates a "backendai" cluster and uses it by default when no `-c` or `-H` options are specified.
+When these environment variables are set, bssh automatically creates a "backendai" cluster and uses it by default when no `--cluster` or `-H` options are specified.
 
 Example:
 ```bash
@@ -959,13 +961,24 @@ clusters:
 
 ### Jump Host Configuration in config.yaml
 
-bssh supports configuring jump hosts at three levels in your configuration file, with environment variable support:
+The configuration file can give jump hosts at three levels. They apply to commands, interactive mode, `ping`, `upload` and `download`.
 
 **Priority Order** (highest to lowest):
-1. **CLI `-J` option** - Always takes precedence
-2. **Node-level** - Per-node `jump_host` in detailed node config
-3. **Cluster-level** - `jump_host` in cluster defaults
-4. **Global default** - `jump_host` in top-level defaults
+1. **CLI `-J` option**, also `-J none` for direct connections
+2. **`ProxyJump` or `ProxyCommand`** that ssh_config or `-o` gives the node, also `ProxyJump none`
+3. **Node-level** - Per-node `jump_host` in detailed node config
+4. **Cluster-level** - `jump_host` in cluster defaults
+5. **Global default** - `jump_host` in top-level defaults, also for hosts given with `-H` or as `bssh host`
+
+**Forms:**
+
+| Value | Meaning |
+|-------|---------|
+| `bastion`, `user@bastion:2222`, `"user@[2001:db8::22]:22"` | One jump host |
+| `first,second` | A chain of jump hosts |
+| `"@alias"` or `{ssh_config_host: alias}` | A `Host` of ssh_config with its address, user, port and key |
+| `{host: bastion, user: me, port: 2222, ssh_key: ~/.ssh/bastion_key}` | One jump host. Only `host` is required. The key is used for this jump host only |
+| `""` or `none` | Direct connection |
 
 **Example:**
 ```yaml
@@ -987,9 +1000,10 @@ clusters:
 ```
 
 **Notes:**
-- Empty string (`""`) explicitly disables jump host inheritance at any level
+- An empty string (`""`) or `none` disables jump host inheritance at any level. A `jump_host:` without a value inherits
+- Environment variables (`${VAR}` or `$VAR`) are expanded in jump_host values, but not in a name of ssh_config
 - An environment variable that is not set is an error if the cluster is used, also in `nodes` and `user`
-- Environment variables (`${VAR}` or `$VAR`) are expanded in jump_host values
+- A `jump_host` that cannot be used, for example because its variable is empty or its port is invalid, is an error that names the node or cluster. bssh connects to no host then. It does not count if `-J` or ssh_config replaces it
 - Node-level jump_host requires detailed node syntax (not simple hostname strings)
 
 **Important: Username Handling**
