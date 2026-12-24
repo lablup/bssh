@@ -14,7 +14,7 @@
 
 //! Node resolution and cluster management.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::jump::parser::{bracket_ipv6, parse_jump_hosts};
 use crate::node::{ConfiguredJumpHost, Node, parse_node_spec};
@@ -22,7 +22,8 @@ use crate::ssh::ssh_config::SshConfig;
 use crate::ssh::ssh_config::diagnostic::{escape_error, escape_field, escape_path};
 use crate::ssh::tokio_client::is_direct_proxy_jump;
 
-use super::types::{Cluster, Config, JumpHostConfig, NodeConfig};
+use super::loader::CURRENT_DIRECTORY_FILE;
+use super::types::{Cluster, Config, JumpHostConfig, NodeConfig, SkippedFile};
 use super::utils::{expand_env_vars, expand_set_env_vars, get_current_username};
 
 /// A node with the `user` of the configuration, or else the local user.
@@ -123,8 +124,9 @@ impl Config {
             let mut names: Vec<_> = self.clusters.keys().map(String::as_str).collect();
             names.sort_unstable();
             anyhow::anyhow!(
-                "Cluster '{cluster_name}' not found in configuration{}.\nAvailable clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.",
+                "Cluster '{cluster_name}' not found in configuration{}.\n{}Available clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.",
                 self.source(),
+                self.hint_at_skipped_file(cluster_name),
                 names.join(", ")
             )
         })?;
@@ -142,10 +144,20 @@ impl Config {
             let expand = |text: &String| {
                 self.expand_in_cluster(cluster_name, &format!("node {}", index + 1), text)
             };
+            // The reason does not repeat the text, which may come from a variable.
+            let parse = |host| {
+                parse_node_spec(host).with_context(|| {
+                    format!(
+                        "Cluster '{cluster_name}', node {}: the host is not usable{}",
+                        index + 1,
+                        self.source()
+                    )
+                })
+            };
             let node = match node_config {
                 NodeConfig::Simple(host) => {
                     let expanded_host = expand(host)?;
-                    let spec = parse_node_spec(&expanded_host)?;
+                    let spec = parse(&expanded_host)?;
                     let user = match spec.user {
                         Some(user) => Some(user.to_string()),
                         None => default_user.map(expand).transpose()?,
@@ -164,7 +176,7 @@ impl Config {
                     let user = user.as_ref().or(default_user).map(expand).transpose()?;
 
                     let normalized_host = if expanded_host.starts_with('[') {
-                        parse_node_spec(&expanded_host)?.host.to_string()
+                        parse(&expanded_host)?.host.to_string()
                     } else {
                         expanded_host
                     };
@@ -234,6 +246,22 @@ impl Config {
         }
         let value = self.defaults.jump_host.as_ref()?;
         Some((value, "'defaults'".to_string()))
+    }
+
+    /// A line about `./config.yaml` if it was skipped and may have the cluster.
+    fn hint_at_skipped_file(&self, cluster_name: &str) -> String {
+        let Some(SkippedFile { reason, clusters }) = &self.skipped else {
+            return String::new();
+        };
+        let verb = match clusters {
+            Some(names) if names.iter().any(|name| name == cluster_name) => "has",
+            Some(_) => return String::new(),
+            None => "may have",
+        };
+        format!(
+            "{CURRENT_DIRECTORY_FILE} {verb} this cluster, but bssh skipped the file: {reason}. \
+             Use --config {CURRENT_DIRECTORY_FILE} to use it anyway.\n"
+        )
     }
 
     /// The file of this configuration, to be added to a message.

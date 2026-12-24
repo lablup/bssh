@@ -467,7 +467,8 @@ Examples:
 .BR \-\-exclude " " \fIHOSTS\fR
 Exclude hosts from target list (comma-separated).
 Supports wildcards, glob patterns, and hostlist expressions.
-Applied after --filter option.
+Applied after --filter option. A host is meant by the name that you gave, and by the
+address that ssh_config has for this name.
 .RS
 .PP
 Glob patterns:
@@ -729,13 +730,14 @@ The file of \-\-config, which has to exist, and then no other
 .IP 2. 4
 Backend.AI environment variables (automatic detection)
 .IP 3. 4
-Current directory (./config.yaml), unless the file belongs to another program
+Current directory (./config.yaml), unless the file belongs to another program, or to
+another user
 .IP 4. 4
 XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
 ~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)
 .PP
 A file that cannot be read or parsed is an error, and no later file is used
-instead. Unknown keys give one warning, except top-level keys that begin with x-.
+instead. A file can have at most 16 MiB. Unknown keys give one warning, except top-level keys that begin with x-.
 .PP
 A key without a value counts as missing. parallel: 0 is an error if the value is used.
 .PP
@@ -746,6 +748,18 @@ Without access to the current directory, the file does not count. If it cannot b
 or parsed, a run that names its hosts prints a warning and uses no configuration
 file, so the settings of defaults and interactive do not apply. For list and
 \-\-cluster it is an error.
+.PP
+bssh uses ./config.yaml without being asked, so the file has to belong to you or to
+root, and must not be writable for everybody. For a symbolic link, the owner of the
+link and the owner and mode of its target count. Any other file is skipped with a
+warning that names the reason, and the next source is used.
+.B \-\-config ./config.yaml
+uses it regardless. This is needed with sudo in the directory of a user, and where
+files have other owners or modes, as in some containers and on network or Windows
+drives.
+.PP
+The file in the home or XDG directory is always used. If another user owns it, or
+everybody can write to it, a warning says so.
 .PP
 An environment variable in a host, user or jump_host that is not set is an error
 if the cluster is used.

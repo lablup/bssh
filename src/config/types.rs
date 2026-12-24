@@ -33,6 +33,20 @@ pub struct Config {
     /// The file this was loaded from, for messages.
     #[serde(skip)]
     pub path: Option<PathBuf>,
+
+    /// A `./config.yaml` that was left out, for messages.
+    #[serde(skip)]
+    pub skipped: Option<SkippedFile>,
+}
+
+/// A configuration file that is not used, because somebody other than the user
+/// and root may have made or changed it.
+#[derive(Debug, Clone)]
+pub struct SkippedFile {
+    /// Why, as in "it belongs to ...".
+    pub reason: String,
+    /// The names of its clusters, if it can be parsed.
+    pub clusters: Option<Vec<String>>,
 }
 
 /// Jump host configuration format.

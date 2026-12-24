@@ -14,19 +14,20 @@
 
 //! Configuration loading and priority management.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use std::env;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+use super::file::ConfigFile;
 use super::keys::Structure;
-use super::types::{Cluster, ClusterDefaults, Config, NodeConfig};
+use super::types::{Cluster, ClusterDefaults, Config, NodeConfig, SkippedFile};
 use super::utils::{expand_tilde, get_current_username};
 use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path};
 
 /// The file that is searched first. Other programs use this name, too.
-const CURRENT_DIRECTORY_FILE: &str = "./config.yaml";
+pub(super) const CURRENT_DIRECTORY_FILE: &str = "./config.yaml";
 
 /// What a run without a cluster takes from the configuration.
 const SETTINGS_WITHOUT_CLUSTER: &str = "jump_host, ssh_key, timeout, parallel, \
@@ -39,13 +40,22 @@ enum LoadError {
     Other(anyhow::Error),
 }
 
+/// What the current directory has for bssh.
+enum InCurrentDirectory {
+    Config(Box<Config>),
+    /// A file that others may have made or changed.
+    Skipped(SkippedFile),
+    Nothing,
+}
+
 impl Config {
     /// Load configuration from a file, which has to exist.
     pub async fn load(path: &Path) -> Result<Self> {
         let path = expand_tilde(path);
-        let text = read(&path)
-            .await?
-            .ok_or_else(|| anyhow!("Configuration file not found: {}", escape_path(&path)))?;
+        let text = ConfigFile::read(&path, true)
+            .await
+            .ok_or_else(|| anyhow!("Configuration file not found: {}", escape_path(&path)))?
+            .text?;
         Self::parse(&path, &text, Structure::parse(&text).ok())
     }
 
@@ -120,7 +130,8 @@ impl Config {
     /// With `explicit`, the path of `--config`, only this file is used.
     /// Otherwise the first of these that exists:
     /// 1. Backend.AI environment variables
-    /// 2. `./config.yaml`, unless it belongs to another program
+    /// 2. `./config.yaml`, unless it belongs to another program, or somebody other
+    ///    than the user and root may have made or changed it
     /// 3. `$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if
     ///    the variable is not set
     ///
@@ -173,27 +184,44 @@ impl Config {
             return Ok(config);
         }
 
-        if let Some(config) = Self::load_from_current_directory()
+        let skipped = match Self::load_from_current_directory()
             .await
             .map_err(LoadError::InCurrentDirectory)?
         {
-            return Ok(config);
-        }
-
-        if let Some(path) = user_config_path()
-            && let Some(text) = read(&path).await.map_err(LoadError::Other)?
-        {
-            tracing::debug!("Using configuration file {path:?}");
-            return Self::parse(&path, &text, Structure::parse(&text).ok())
-                .map_err(LoadError::Other);
-        }
-
-        tracing::debug!("No config file found, using default empty configuration");
-        Ok(Self::default())
+            InCurrentDirectory::Config(config) => return Ok(*config),
+            InCurrentDirectory::Skipped(file) => Some(file),
+            InCurrentDirectory::Nothing => None,
+        };
+        let config = Self::load_from_user_directory().await;
+        config
+            .map(|config| Self { skipped, ..config })
+            .map_err(LoadError::Other)
     }
 
-    /// Load `./config.yaml` if it exists and is one of bssh.
-    async fn load_from_current_directory() -> Result<Option<Self>> {
+    /// Load the file in the directory of the user, or return an empty
+    /// configuration if there is none.
+    async fn load_from_user_directory() -> Result<Self> {
+        let Some(path) = user_config_path() else {
+            return Ok(Self::default());
+        };
+        let Some(file) = ConfigFile::read(&path, true).await else {
+            tracing::debug!("No config file found, using default empty configuration");
+            return Ok(Self::default());
+        };
+        let text = file.text?;
+        tracing::debug!("Using configuration file {path:?}");
+        if let Some(reason) = file.doubt {
+            crate::warningln!(
+                "Other users may be able to change {}: {reason}. bssh uses it anyway.",
+                escape_path(&path)
+            );
+        }
+        Self::parse(&path, &text, Structure::parse(&text).ok())
+    }
+
+    /// Load `./config.yaml` if it exists, is one of bssh, and belongs to the user
+    /// or root. Nobody named this file, so bssh does not use those of others.
+    async fn load_from_current_directory() -> Result<InCurrentDirectory> {
         let path = Path::new(CURRENT_DIRECTORY_FILE);
         // Without access to the directory, as after `sudo -u somebody` in a home,
         // nobody knows whether there is such a file.
@@ -201,18 +229,32 @@ impl Config {
             && error.kind() == ErrorKind::PermissionDenied
         {
             tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}: no access to the current directory");
-            return Ok(None);
+            return Ok(InCurrentDirectory::Nothing);
         }
-        let Some(text) = read(path).await? else {
-            return Ok(None);
+        let Some(file) = ConfigFile::read(path, false).await else {
+            return Ok(InCurrentDirectory::Nothing);
         };
-        let structure = Structure::parse(&text).ok();
+        let structure = file.text.as_ref().ok();
+        let structure = structure.and_then(|text| Structure::parse(text).ok());
         if let Some(reason) = structure.as_ref().and_then(Structure::why_foreign) {
             tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}, which is no file of bssh: {reason}");
-            return Ok(None);
+            return Ok(InCurrentDirectory::Nothing);
         }
+        if let Some(reason) = file.doubt {
+            crate::warningln!(
+                "Skipping {CURRENT_DIRECTORY_FILE} in the current directory: {reason}. Use \
+                 --config {CURRENT_DIRECTORY_FILE} to use it anyway."
+            );
+            let clusters = structure.map(|structure| structure.cluster_names());
+            return Ok(InCurrentDirectory::Skipped(SkippedFile {
+                reason,
+                clusters,
+            }));
+        }
+        let text = file.text?;
         tracing::debug!("Using configuration file {CURRENT_DIRECTORY_FILE}");
-        Self::parse(path, &text, structure).map(Some)
+        let config = Self::parse(path, &text, structure)?;
+        Ok(InCurrentDirectory::Config(Box::new(config)))
     }
 }
 
@@ -229,31 +271,4 @@ fn user_config_path() -> Option<PathBuf> {
     let directory =
         absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))?;
     Some(directory.join("bssh").join("config.yaml"))
-}
-
-/// Read a file, or return `None` if it does not exist.
-async fn read(path: &Path) -> Result<Option<String>> {
-    let error = match fs::read_to_string(path).await {
-        Ok(text) => return Ok(Some(text)),
-        Err(error) => error,
-    };
-    let failed = || format!("Failed to read configuration file {}", escape_path(path));
-    if error.kind() == ErrorKind::NotFound {
-        // A link to a missing file gives the same error, but somebody made it.
-        return match fs::symlink_metadata(path).await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(failed),
-            Ok(_) => Err(anyhow!("it is a symbolic link to a missing file")).with_context(failed),
-        };
-    }
-    // Service accounts can have `/dev/null` as their home, which has no files.
-    #[cfg(unix)]
-    if error.kind() == ErrorKind::NotADirectory
-        && path
-            .ancestors()
-            .any(|parent| parent == Path::new("/dev/null"))
-    {
-        return Ok(None);
-    }
-    Err(error).with_context(failed)
 }

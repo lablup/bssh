@@ -18,6 +18,7 @@
 //! several versions of bssh. This finds them, for a warning. Serde cannot do it,
 //! because some of the types are flattened or untagged.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -110,14 +111,21 @@ impl Structure {
         })
     }
 
+    pub(super) fn cluster_names(&self) -> Vec<String> {
+        let clusters = self
+            .entries()
+            .iter()
+            .filter(|(key, _)| key.name == "clusters");
+        let names = clusters.flat_map(|(_, clusters)| clusters.entries());
+        names.map(|(name, _)| name.name.clone()).collect()
+    }
+
     /// A list of all unknown keys with their paths and lines, if there are any.
     pub(super) fn describe_unknown_keys(&self) -> Option<String> {
         let mut unknown = Unknown::default();
         unknown.check_top_level(self);
-        let count = unknown.0.len();
-        let mut listed = unknown.0;
-        listed.truncate(MAX_LISTED);
-        let mut listed: Vec<_> = listed.into_iter().map(|(text, _)| text).collect();
+        let count = unknown.found.len();
+        let mut listed = unknown.listed;
         if count > MAX_LISTED {
             listed.push(format!("and {} more", count - MAX_LISTED));
         }
@@ -132,9 +140,13 @@ impl Structure {
     }
 }
 
-/// Descriptions of unknown keys, each with the name and the line of the key.
 #[derive(Default)]
-struct Unknown(Vec<(String, (String, u64))>);
+struct Unknown {
+    /// The names and lines of all unknown keys.
+    found: HashSet<(String, u64)>,
+    /// Descriptions of the first ones.
+    listed: Vec<String>,
+}
 
 impl Unknown {
     fn check_top_level(&mut self, document: &Structure) {
@@ -213,8 +225,8 @@ impl Unknown {
 
     fn add<'a>(&mut self, path: &str, key: &Key, known: impl Iterator<Item = &'a &'static str>) {
         // An anchor that several clusters use would repeat its keys.
-        let origin = (key.name.clone(), key.line);
-        if self.0.iter().any(|(_, other)| *other == origin) {
+        let is_new = self.found.insert((key.name.clone(), key.line));
+        if !is_new || self.listed.len() == MAX_LISTED {
             return;
         }
         let separator = if path.is_empty() { "" } else { "." };
@@ -223,7 +235,7 @@ impl Unknown {
         if let Some(similar) = most_similar(&key.name, known) {
             text.push_str(&format!(", did you mean '{similar}'?"));
         }
-        self.0.push((text, origin));
+        self.listed.push(text);
     }
 }
 
@@ -444,6 +456,10 @@ mod tests {
         let text: String = (0..25).map(|i| format!("unknown{i}: 1\n")).collect();
         let description = describe(&text).unwrap();
         assert!(description.ends_with("; unknown19 (line 20); and 5 more"));
+        // Quick only if the keys are not compared with each other.
+        let text: String = (0..50_000).map(|i| format!("unknown{i}: 1\n")).collect();
+        let description = describe(&text).unwrap();
+        assert!(description.ends_with("; unknown19 (line 20); and 49980 more"));
     }
 
     #[test]

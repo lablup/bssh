@@ -29,6 +29,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 
 /// Expand environment variables in a string.
 /// Supports ${VAR} and $VAR syntax. An unset variable stays as it is written.
+/// The values are used as they are, also if they look like variables.
 pub fn expand_env_vars(input: &str) -> String {
     expand(input, &mut |_| {})
 }
@@ -37,71 +38,53 @@ pub fn expand_env_vars(input: &str) -> String {
 pub(super) fn expand_set_env_vars(input: &str) -> Result<String, String> {
     let mut unset = None;
     let expanded = expand(input, &mut |name| {
-        // A value can look like it has a variable, too, but is just a value.
-        let is_written = |text: String| input.contains(&text);
-        if unset.is_none() && (is_written(format!("${{{name}}}")) || is_written(format!("${name}")))
-        {
-            unset = Some(name.to_string());
-        }
+        unset.get_or_insert_with(|| name.to_string());
     });
     unset.map_or(Ok(expanded), Err)
 }
 
 /// Expand variables, and call `on_unset` with the name of each unset one.
 fn expand(input: &str, on_unset: &mut dyn FnMut(&str)) -> String {
-    let mut result = input.to_string();
-    let mut processed = 0;
-
-    // Handle ${VAR} syntax
-    while processed < result.len() {
-        if let Some(start) = result[processed..].find("${") {
-            let abs_start = processed + start;
-            if let Some(end) = result[abs_start..].find('}') {
-                let var_name = &result[abs_start + 2..abs_start + end];
-                if !var_name.is_empty() && var_name.chars().all(|c| c.is_alphanumeric() || c == '_')
-                {
-                    let replacement = std::env::var(var_name).unwrap_or_else(|_| {
-                        tracing::debug!("Environment variable {} not found", var_name);
-                        on_unset(var_name);
-                        format!("${{{var_name}}}")
-                    });
-                    result.replace_range(abs_start..abs_start + end + 1, &replacement);
-                    processed = abs_start + replacement.len();
-                } else {
-                    processed = abs_start + end + 1;
-                }
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Handle $VAR syntax (but be careful not to expand ${} again)
-    let mut expanded = String::with_capacity(result.len());
-    let mut rest = result.as_str();
+    let mut expanded = String::with_capacity(input.len());
+    let mut rest = input;
     while let Some(start) = rest.find('$') {
         let (before, variable) = rest.split_at(start);
         expanded.push_str(before);
-        let length = variable[1..]
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(variable.len() - 1);
-        let (variable, after) = variable.split_at(length + 1);
-        let name = &variable[1..];
+        let (name, length) = variable_at_start(variable);
+        let (written, after) = variable.split_at(length);
+        rest = after;
+        if name.is_empty() {
+            expanded.push_str(written);
+            continue;
+        }
         match std::env::var(name) {
-            _ if name.is_empty() => expanded.push('$'),
             Ok(value) => expanded.push_str(&value),
             Err(_) => {
                 tracing::debug!("Environment variable {} not found", name);
                 on_unset(name);
-                expanded.push_str(variable);
+                expanded.push_str(written);
             }
         }
-        rest = after;
     }
     expanded.push_str(rest);
     expanded
+}
+
+/// The name of the variable that `text` begins with, after its `$`, and how many
+/// bytes `${name}` or `$name` has. Without a name, these bytes are plain text.
+fn variable_at_start(text: &str) -> (&str, usize) {
+    if let Some(braced) = text.strip_prefix("${") {
+        let name = braced.split_once('}').map_or("", |(name, _)| name);
+        return if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            (name, name.len() + "${}".len())
+        } else {
+            ("", "${".len())
+        };
+    }
+    let name = &text[1..];
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let end = end.unwrap_or(name.len());
+    (&name[..end], 1 + end)
 }
 
 /// Get current username from environment or system.

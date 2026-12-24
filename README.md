@@ -546,7 +546,7 @@ alias pdsh='bssh --pdsh-compat'
 | pdsh option | bssh equivalent | Description |
 |-------------|-----------------|-------------|
 | `-w hosts` | `-H hosts` | Target hosts (comma-separated) |
-| `-x hosts` | `--exclude hosts` | Exclude hosts from target list |
+| `-x hosts` | `--exclude hosts` | Exclude hosts from target list, by their names or their addresses in ssh_config |
 | `-f N` | `--parallel N` | Fanout (parallel connections, default: 32) |
 | `-l user` | `-l user` | Remote username |
 | `-t N` | `--connect-timeout N` | Connection timeout in seconds |
@@ -856,16 +856,20 @@ bssh uses the first of these sources:
 
 1. **CLI specified path** (via `--config` flag). The file has to exist, and no other is used
 2. **Backend.AI Environment Variables** (automatic detection)
-3. **Current directory** (`./config.yaml`), unless the file belongs to another program
+3. **Current directory** (`./config.yaml`), unless the file belongs to another program, or to another user
 4. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if the variable is not set)
 
-A file that cannot be read or parsed is an error that names it, and no later file is used instead. No file at all and an empty file are valid.
+A file that cannot be read or parsed is an error that names it, and no later file is used instead. A file can have at most 16 MiB. No file at all and an empty file are valid.
 
 `config.yaml` is a common name, so other rules apply to `./config.yaml`:
 
 - A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
 - If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+bssh uses `./config.yaml` without being asked, so it checks which file that is. The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file is skipped with a warning that names the reason, and the next source is used. If the cluster of `--cluster` is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
+
+The file in the home or XDG directory is always used. If another user owns it, or everybody can write to it, a warning says so. A file that its group can write to is fine in both places.
 
 A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.
 
@@ -904,7 +908,7 @@ bssh -H specific-host "command"   # Use specific host
 ### Manual Configuration File
 
 Create a configuration file at any of these locations:
-- `./config.yaml` (current directory)
+- `./config.yaml` (current directory), if the file is yours or that of root, and not writable for everybody
 - `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`)
 
 Or select a file elsewhere with `--config`.
@@ -1416,7 +1420,7 @@ Options:
   -f                                      Go to background after authentication; the output still appears
   --cluster <CLUSTER>                     Cluster name from configuration file
   --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
-  --exclude <HOSTS>                       Exclude hosts from target list (comma-separated, supports wildcards)
+  --exclude <HOSTS>                       Exclude hosts from target list by name or address (comma-separated, supports wildcards)
   --config <FILE>                         Configuration file to use, and no other
   -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
   -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)

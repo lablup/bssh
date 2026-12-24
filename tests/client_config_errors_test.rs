@@ -912,6 +912,152 @@ async fn no_parallel_hosts_is_an_error_where_the_value_is_used() {
     }
 }
 
+/// Write a file with this mode, whatever the umask is.
+fn write_with_mode(path: &Path, content: &str, mode: u32) {
+    write(path, content);
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The only line of standard error.
+fn only_message(outcome: &Outcome) -> &str {
+    let lines: Vec<_> = outcome.stderr.lines().collect();
+    let [line] = lines[..] else {
+        panic!("not one message: {outcome}");
+    };
+    line
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_the_current_directory_that_everybody_can_change_is_used_only_on_request() {
+    let setup = Setup::new().await;
+    let path = setup.path("config.yaml");
+    write(
+        &setup.path(HOME_FILE),
+        &setup.valid.replace("web:", "home:"),
+    );
+    // Nobody listens at this jump host, so its use would fail.
+    let with_jump_host = format!("defaults:\n  jump_host: 127.0.0.1:1\n{}", setup.valid);
+
+    for is_link in [false, true] {
+        let file = if is_link {
+            std::os::unix::fs::symlink("target.yaml", &path).unwrap();
+            setup.path("target.yaml")
+        } else {
+            path.clone()
+        };
+        write_with_mode(&file, &with_jump_host, 0o666);
+        for args in [
+            &["a", "true"][..],
+            &["-H", "a", "true"],
+            &["-H", "a", "ping"],
+            &["--pdsh-compat", "-w", "a", "true"],
+            &["--cluster", "home", "true"],
+        ] {
+            let outcome = setup.run(args).await;
+            assert_eq!(outcome.code, Some(0), "{args:?}: {outcome}");
+            assert_eq!(setup.connections(), 1, "{args:?}: {outcome}");
+            let warning = only_message(&outcome);
+            for part in ["./config.yaml", "mode 666", "--config ./config.yaml"] {
+                assert!(warning.contains(part), "{args:?}: {outcome}");
+            }
+        }
+        let outcome = setup.run(&["list"]).await;
+        assert!(outcome.stdout.contains("home"), "{outcome}");
+        assert!(!outcome.stdout.contains("web"), "{outcome}");
+        only_message(&outcome);
+
+        // The warning may be off, so the error explains it, too.
+        for (args, code) in [
+            (&["-q", "--cluster", "web", "true"][..], 1),
+            (&["-q", "--cluster", "web", "ping"], 255),
+        ] {
+            let outcome = setup.run(args).await;
+            assert_eq!(outcome.code, Some(code), "{args:?}: {outcome}");
+            assert!(
+                outcome.stderr.contains("./config.yaml has this cluster"),
+                "{args:?}: {outcome}"
+            );
+        }
+        let outcome = setup.run(&["-q", "--cluster", "other", "true"]).await;
+        assert!(!outcome.stderr.contains("./config.yaml"), "{outcome}");
+
+        write_with_mode(&file, &setup.valid, 0o666);
+        let args = ["--config", "./config.yaml", "--cluster", "web", "true"];
+        let requested = setup.run(&args).await;
+        // The group may be that of the user alone.
+        write_with_mode(&file, &setup.valid, 0o664);
+        let of_user = setup.run(&["--cluster", "web", "true"]).await;
+        for outcome in [requested, of_user] {
+            assert_eq!(outcome.code, Some(0), "{outcome}");
+            assert_eq!(outcome.stderr, "", "{outcome}");
+        }
+        setup.connections();
+        remove(&path);
+    }
+
+    // A file that cannot be parsed may be the one with the cluster.
+    write_with_mode(&path, "clusters:\n  web: [\n", 0o666);
+    let outcome = setup.run(&["--cluster", "web", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    assert!(
+        outcome.stderr.contains("may have this cluster"),
+        "{outcome}"
+    );
+    // One of another program is nobody's business.
+    write_with_mode(&path, "server:\n  port: 80\n", 0o666);
+    let outcome = setup.run(&["--cluster", "home", "true"]).await;
+    assert_eq!(outcome.code, Some(0), "{outcome}");
+    assert_eq!(outcome.stderr, "", "{outcome}");
+}
+
+/// Only root can give files away. Others have the unit test.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_does_not_use_the_file_of_a_user_in_the_current_directory() {
+    let setup = Setup::new().await;
+    let path = setup.path("config.yaml");
+    write(&path, &setup.valid);
+    if std::os::unix::fs::chown(&path, Some(12345), None).is_err() {
+        return;
+    }
+    let outcome = setup.run(&["--cluster", "web", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    assert!(outcome.stderr.contains("the ID 12345"), "{outcome}");
+    remove(&path);
+
+    write(&setup.path("target.yaml"), &setup.valid);
+    std::os::unix::fs::symlink("target.yaml", &path).unwrap();
+    std::os::unix::fs::lchown(&path, Some(12345), None).unwrap();
+    let outcome = setup.run(&["--cluster", "web", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    assert!(outcome.stderr.contains("the link belongs to"), "{outcome}");
+}
+
+/// The files of a user must work even if a tool made them with a wide mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_the_user_that_everybody_can_change_gives_a_warning() {
+    let setup = Setup::new().await;
+    let path = setup.path(HOME_FILE);
+    write_with_mode(&path, &setup.valid, 0o666);
+    let outcome = setup.run(&["--cluster", "web", "true"]).await;
+    assert_eq!(outcome.code, Some(0), "{outcome}");
+    let warning = only_message(&outcome);
+    assert!(warning.contains(path.to_str().unwrap()), "{outcome}");
+    assert!(warning.contains("mode 666"), "{outcome}");
+}
+
+/// Opening a pipe would wait for its writer in every run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pipe_in_the_current_directory_stops_no_run() {
+    let setup = Setup::new().await;
+    let path = setup.path("config.yaml");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let outcome = setup.run(&["a", "true"]).await;
+    assert_eq!(outcome.code, Some(0), "{outcome}");
+    assert!(only_message(&outcome).contains("named pipe"), "{outcome}");
+    let outcome = setup.run(&["list"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+}
+
 /// The commas in brackets belong to the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_in_brackets_work_in_every_mode() {
@@ -982,4 +1128,26 @@ async fn hosts_are_left_out_by_their_names_in_ssh_config() {
         outcome.stderr.contains("All 2 hosts were excluded"),
         "{outcome}"
     );
+}
+
+/// The value may be a secret that is in the wrong variable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_host_of_a_cluster_is_named_by_its_place() {
+    let setup = Setup::new().await;
+    write(
+        &setup.path(HOME_FILE),
+        "clusters:\n  web:\n    nodes: [a, '${ADDRESS}']\n",
+    );
+    for value in ["a:secret", "[secret]", "::1"] {
+        let outcome = setup
+            .run_with(&[("ADDRESS", value)], &["--cluster", "web", "true"])
+            .await;
+        assert_eq!(outcome.code, Some(1), "{outcome}");
+        assert!(
+            outcome.stderr.contains("Cluster 'web', node 2"),
+            "{outcome}"
+        );
+        assert!(outcome.stderr.contains(HOME_FILE), "{outcome}");
+        assert!(!outcome.stderr.contains("secret"), "{outcome}");
+    }
 }

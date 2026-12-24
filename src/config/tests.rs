@@ -54,6 +54,26 @@ fn test_expand_env_vars() {
     assert_eq!(expand_env_vars("josé$TEST_VARé한"), "josétest_valueé한");
     assert_eq!(expand_env_vars("$é$$TEST_USER$"), "$é$testuser$");
     assert_eq!(expand_env_vars("${é"), "${é");
+
+    // Braces without a name in them
+    assert_eq!(expand_env_vars("${a-$TEST_USER}${}"), "${a-testuser}${}");
+}
+
+/// A value is no text of the file, so its dollar signs name no variables.
+#[test]
+#[serial]
+fn values_are_not_expanded_again() {
+    let _other = EnvGuard::set("TEST_USER", "testuser");
+    for value in ["a$TEST_USER", "a${TEST_USER}", "$", "${"] {
+        let _value = EnvGuard::set("TEST_VAR", value);
+        for text in ["$TEST_VAR", "${TEST_VAR}"] {
+            assert_eq!(expand_env_vars(text), value);
+        }
+        assert_eq!(
+            expand_env_vars("${TEST_VAR}TEST_USER}"),
+            format!("{value}TEST_USER}}")
+        );
+    }
 }
 
 #[test]

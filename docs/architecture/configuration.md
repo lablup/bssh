@@ -35,16 +35,22 @@ The first of these is used:
 
 1. The file of `--config`, and then no other. It has to exist.
 2. Backend.AI environment variables (auto-detection)
-3. Current directory (`./config.yaml`), unless the file belongs to another program
+3. Current directory (`./config.yaml`), unless the file belongs to another program, or to another user
 4. `$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if `XDG_CONFIG_HOME` is not set, empty or a relative path
 
-A file that cannot be read or parsed is an error that names it, and no later file is used instead. No file at all and an empty file are valid.
+A file that cannot be read or parsed is an error that names it, and no later file is used instead. A file can have at most 16 MiB, and the parser limits its depth, anchors and number of values. No file at all and an empty file are valid.
 
 `config.yaml` is a common name, so other rules apply to `./config.yaml`:
 
 - A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
 - If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+bssh uses `./config.yaml` without being asked, so it checks which file that is. The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file is skipped with a warning that names the reason, and the next source is used. If the cluster of `--cluster` is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
+
+The file in the home or XDG directory is always used. If another user owns it, or everybody can write to it, a warning says so. A file that its group can write to is fine in both places, because with the umask 002, which is common where every user has a group of their own, all files are like that. This is the difference to the check of ssh_config files.
+
+`ConfigFile` in `src/config/file.rs` checks the open file and not its path, so a file that replaces it meanwhile has no effect. Only the owner of a link comes from the path. `./config.yaml` is opened without waiting, and a named pipe there is an error, because reading one would stop every run in this directory.
 
 A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.
 
