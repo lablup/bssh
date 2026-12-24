@@ -172,7 +172,8 @@ fn map_hard_failure(
         std::process::exit(interruption::exit_code(PING_SSH_LEVEL_FAILURE));
     }
 
-    if ssh_mode && is_ssh_client_failure(&error) {
+    let is_session = ssh_mode || matches!(command, Some(Commands::Interactive { .. }));
+    if is_session && is_ssh_client_failure(&error) {
         bssh::diagnosticln!("{}", printable(&format!("{error:#}")));
         std::process::exit(interruption::exit_code(255));
     }

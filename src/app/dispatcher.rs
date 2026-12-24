@@ -1074,8 +1074,7 @@ pub async fn dispatch_command_with_background(
                 work_dir.as_deref(),
                 ssh_password.clone(),
             )
-            .await?;
-            Ok(EXIT_SUCCESS)
+            .await
         }
         Some(Commands::CacheStats { .. }) => {
             // This is handled in main.rs before node resolution
@@ -1109,7 +1108,7 @@ async fn handle_interactive_command(
     history_file: &Path,
     work_dir: Option<&str>,
     ssh_password: Option<Arc<Password>>,
-) -> Result<()> {
+) -> Result<i32> {
     // Get interactive config from configuration file (with cluster-specific overrides)
     let cluster_name = cli.cluster.as_deref();
     let interactive_config = ctx.config.get_interactive_config(cluster_name);
@@ -1218,7 +1217,7 @@ async fn handle_interactive_command(
     println!("Duration: {}", format_duration(result.duration));
     println!("Commands executed: {}", result.commands_executed);
     println!("Nodes connected: {}", result.nodes_connected);
-    Ok(())
+    Ok(result.status)
 }
 
 fn cli_tty_mode(cli: &Cli) -> CliTtyMode {

@@ -27,6 +27,12 @@ use super::super::interactive_signal::{
 };
 use super::types::{InteractiveCommand, InteractiveResult};
 
+/// The first error has the type and the reason, all have been shown.
+fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
+    let message = "Failed to connect to any nodes";
+    first_error.map_or_else(|| anyhow::anyhow!(message), |error| error.context(message))
+}
+
 impl InteractiveCommand {
     /// Main entry point for interactive session execution
     pub async fn execute(mut self) -> Result<InteractiveResult> {
@@ -35,8 +41,8 @@ impl InteractiveCommand {
         // The keys can go to one remote shell only, so several hosts always get
         // whole lines.
         let has_one_host = self.single_node || self.nodes.len() == 1;
+        self.single_node = has_one_host;
         if has_one_host && self.should_use_raw_session()? {
-            self.single_node = true;
             self.execute_with_pty().await
         } else {
             // Use traditional rustyline-based interactive mode (existing implementation)
@@ -62,6 +68,8 @@ impl InteractiveCommand {
         let mut agent_forwarding_leases = Vec::new();
         let mut connected_nodes = Vec::new();
 
+        let is_only_node = nodes_to_connect.len() == 1;
+        let mut first_error = None;
         for node in nodes_to_connect {
             match self.connect_to_node_pty(node.clone()).await {
                 Ok((client, channel, agent_forwarding_lease)) => {
@@ -73,18 +81,21 @@ impl InteractiveCommand {
                     agent_forwarding_leases.extend(agent_forwarding_lease);
                     connected_nodes.push(node);
                 }
+                // The caller reports it.
+                Err(e) if is_only_node => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "✗ Failed to connect to {}: {}",
                         node.to_string().red_stderr(),
                         format_connection_error(&e)
                     );
+                    first_error.get_or_insert(e);
                 }
             }
         }
 
         if channels.is_empty() {
-            anyhow::bail!("Failed to connect to any nodes");
+            return Err(no_connection(first_error));
         }
 
         let nodes_connected = channels.len();
@@ -142,6 +153,7 @@ impl InteractiveCommand {
         }
 
         Ok(InteractiveResult {
+            status: 0,
             duration: start_time.elapsed(),
             commands_executed: 0, // PTY mode doesn't count discrete commands
             nodes_connected,
@@ -180,30 +192,35 @@ impl InteractiveCommand {
         println!("Connecting to {} node(s)...", nodes_to_connect.len());
         let mut sessions = Vec::new();
 
+        let is_only_node = nodes_to_connect.len() == 1;
+        let mut first_error = None;
         for node in nodes_to_connect {
             match self.connect_to_node(node.clone()).await {
                 Ok(session) => {
                     println!("✓ Connected to {}", session.node.to_string().green());
                     sessions.push(session);
                 }
+                // The caller reports it.
+                Err(e) if is_only_node => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "✗ Failed to connect to {}: {}",
                         node.to_string().red_stderr(),
                         format_connection_error(&e)
                     );
+                    first_error.get_or_insert(e);
                 }
             }
         }
 
         if sessions.is_empty() {
-            anyhow::bail!("Failed to connect to any nodes");
+            return Err(no_connection(first_error));
         }
 
         let nodes_connected = sessions.len();
 
         // Enter interactive mode
-        let commands_executed = if self.single_node {
+        let (commands_executed, status) = if self.single_node {
             self.run_single_node_mode(sessions.into_iter().next().unwrap())
                 .await?
         } else {
@@ -211,6 +228,7 @@ impl InteractiveCommand {
         };
 
         Ok(InteractiveResult {
+            status,
             duration: start_time.elapsed(),
             commands_executed,
             nodes_connected,

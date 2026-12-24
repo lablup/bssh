@@ -79,9 +79,18 @@ pub struct InteractiveCommand {
     pub connect_timeout: Option<u64>,
 }
 
+/// What `ssh` and `bssh` end with if the connection fails.
+pub(super) const SSH_FAILURE: i32 = 255;
+
+/// How long a shell may take to end when the user leaves.
+const END_LIMIT: Duration = Duration::from_secs(5);
+
 /// Result of an interactive session
 #[derive(Debug)]
 pub struct InteractiveResult {
+    /// The exit code of a session that reads whole lines, 0 for
+    /// one that has a remote terminal of its own
+    pub status: i32,
     pub duration: Duration,
     pub commands_executed: usize,
     pub nodes_connected: usize,
@@ -97,6 +106,8 @@ pub(super) struct NodeSession {
     pub working_dir: String,
     pub is_connected: bool,
     pub is_active: bool, // Whether this node is currently active for commands
+    /// What the remote shell ended with. A signal or a lost connection leaves none.
+    exit_status: Option<u32>,
 }
 
 impl NodeSession {
@@ -116,6 +127,7 @@ impl NodeSession {
             working_dir,
             is_connected: true,
             is_active: true,
+            exit_status: None,
         }
     }
 
@@ -141,8 +153,12 @@ impl NodeSession {
                         russh::ChannelMsg::Data { data }
                         | russh::ChannelMsg::ExtendedData { data, ext: 1 },
                     ) => return Some(String::from_utf8_lossy(&data).to_string()),
-                    // The connection may also end without any of them.
-                    None | Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) => return None,
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        self.exit_status = Some(exit_status);
+                    }
+                    // The connection may also end without a close.
+                    None | Some(russh::ChannelMsg::Close) => return None,
+                    // The status may follow the end of the output.
                     Some(_) => {}
                 }
             }
@@ -153,5 +169,44 @@ impl NodeSession {
         };
         self.is_connected = output.is_some();
         Ok(output)
+    }
+
+    /// Whether the user can go on with this node.
+    pub fn is_usable(&self) -> bool {
+        self.is_connected && !self.client.is_closed()
+    }
+
+    /// Whether the connection ended without the shell.
+    pub fn has_lost_connection(&self) -> bool {
+        self.exit_status.is_none() && self.client.is_closed()
+    }
+
+    /// The exit code for a shell that has ended, 255 if it has none.
+    pub fn status(&self) -> i32 {
+        self.exit_status.map_or(SSH_FAILURE, |status| {
+            i32::try_from(status).unwrap_or(SSH_FAILURE)
+        })
+    }
+
+    /// The user leaves. Give the shell the time to end, and pass what it still
+    /// prints to `show`. Returns the exit code for the session.
+    pub async fn end(&mut self, mut show: impl FnMut(&str)) -> i32 {
+        // The remote shell always has a terminal, where this is the end of the
+        // input.
+        let _ = self.channel.data(&b"\x04"[..]).await;
+        let end = async {
+            while self.is_connected {
+                if let Ok(Some(output)) = self.read_output().await {
+                    show(&output);
+                }
+            }
+        };
+        if tokio::time::timeout(END_LIMIT, end).await.is_ok() {
+            return self.status();
+        }
+        // Something still runs there, and the user has left it.
+        let _ = self.channel.close().await;
+        self.is_connected = false;
+        0
     }
 }

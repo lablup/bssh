@@ -25,13 +25,20 @@ use crate::diagnosticln as eprintln;
 
 use super::super::interactive_signal::is_interrupted;
 use super::types::{
-    InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_OUTPUT_POLL_INTERVAL_MS,
+    InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE,
+    SSH_OUTPUT_POLL_INTERVAL_MS,
 };
+use crate::executor::rank_detector::RankDetector;
+use crate::utils::interruption::INTERRUPTED;
 
 impl InteractiveCommand {
     /// Run interactive mode with multiple nodes (multiplex)
-    pub(super) async fn run_multiplex_mode(&self, mut sessions: Vec<NodeSession>) -> Result<usize> {
+    pub(super) async fn run_multiplex_mode(
+        &self,
+        mut sessions: Vec<NodeSession>,
+    ) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
+        let mut status = None;
 
         // Set up rustyline editor
         let history_path = self.expand_path(&self.history_file)?;
@@ -55,6 +62,7 @@ impl InteractiveCommand {
             // Check for interrupt signal
             if is_interrupted() {
                 println!("\nInterrupted by user. Exiting...");
+                status = Some(INTERRUPTED);
                 break;
             }
             // Build prompt with node status
@@ -231,7 +239,7 @@ impl InteractiveCommand {
 
                     if command_sent {
                         commands_executed += 1;
-                    } else {
+                    } else if sessions.iter().any(|session| session.is_connected) {
                         eprintln!(
                             "No active nodes to send command to. Use !list to see nodes or !all to activate all."
                         );
@@ -312,6 +320,7 @@ impl InteractiveCommand {
                 }
                 Err(err) => {
                     eprintln!("Error: {err}");
+                    status = Some(1);
                     break;
                 }
             }
@@ -326,6 +335,23 @@ impl InteractiveCommand {
         // Clean up
         let _ = rl.save_history(&history_path);
 
-        Ok(commands_executed)
+        let status = status.unwrap_or_else(|| {
+            if sessions.iter().any(NodeSession::is_usable) {
+                // The user has left, and has seen how each command ended.
+                0
+            } else {
+                status_of_main_rank(&sessions)
+            }
+        });
+        Ok((commands_executed, status))
     }
+}
+
+/// All shells have ended, so the main rank decides, as for commands.
+fn status_of_main_rank(sessions: &[NodeSession]) -> i32 {
+    let nodes: Vec<_> = sessions
+        .iter()
+        .map(|session| session.node.clone())
+        .collect();
+    RankDetector::identify_main_rank(&nodes).map_or(SSH_FAILURE, |main| sessions[main].status())
 }

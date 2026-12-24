@@ -29,11 +29,13 @@ use crate::diagnosticln as eprintln;
 
 use super::super::interactive_signal::is_interrupted;
 use super::types::{InteractiveCommand, NodeSession, SSH_OUTPUT_POLL_INTERVAL_MS};
+use crate::utils::interruption::INTERRUPTED;
 
 impl InteractiveCommand {
     /// Run interactive mode with a single node
-    pub(super) async fn run_single_node_mode(&self, session: NodeSession) -> Result<usize> {
+    pub(super) async fn run_single_node_mode(&self, session: NodeSession) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
+        let mut is_interrupted_by_user = false;
 
         // Set up rustyline editor
         let history_path = self.expand_path(&self.history_file)?;
@@ -118,6 +120,7 @@ impl InteractiveCommand {
             // Check for interrupt signal
             if is_interrupted() {
                 println!("\nInterrupted by user. Exiting...");
+                is_interrupted_by_user = true;
                 shutdown.store(true, Ordering::Relaxed);
                 break;
             }
@@ -135,7 +138,6 @@ impl InteractiveCommand {
             drop(session_guard);
 
             if !is_connected {
-                eprintln!("Connection lost. Exiting.");
                 break;
             }
 
@@ -149,11 +151,8 @@ impl InteractiveCommand {
                             io::stdout().flush()?;
                             continue; // Continue without reading input to process more output
                         }
-                        None => {
-                            // Output channel closed, session likely ended
-                            eprintln!("Session output channel closed. Exiting.");
-                            break;
-                        }
+                        // The shell or the connection has ended.
+                        None => break,
                     }
                 }
 
@@ -170,14 +169,6 @@ impl InteractiveCommand {
                                 // Send exit command to remote server before breaking
                                 let mut session_guard = session_arc.lock().await;
                                 session_guard.send_command("exit").await?;
-                                drop(session_guard);
-                                // Give the SSH session a moment to process the exit
-                                // SSH exit command processing delay:
-                                // - 100ms allows remote shell to process exit command
-                                // - Prevents premature connection termination
-                                // - Ensures clean session shutdown
-                                const SSH_EXIT_DELAY_MS: u64 = 100;
-                                tokio::time::sleep(Duration::from_millis(SSH_EXIT_DELAY_MS)).await;
                                 break;
                             }
 
@@ -212,19 +203,29 @@ impl InteractiveCommand {
 
         // Clean up
         shutdown.store(true, Ordering::Relaxed);
-        output_reader.abort();
-
-        // Properly close the SSH session
-        let mut session_guard = session_arc.lock().await;
-        if session_guard.is_connected {
-            // Close the SSH channel properly
-            let _ = session_guard.channel.close().await;
-            session_guard.is_connected = false;
+        // It may hold output that it has read.
+        let _ = output_reader.await;
+        while let Some(output) = output_rx.recv().await {
+            print!("{output}");
         }
-        drop(session_guard);
+
+        let mut session = session_arc.lock().await;
+        let status = if is_interrupted_by_user {
+            let _ = session.channel.close().await;
+            INTERRUPTED
+        } else if session.is_connected {
+            session.end(|output| print!("{output}")).await
+        } else {
+            session.status()
+        };
+        io::stdout().flush()?;
+        if session.has_lost_connection() {
+            eprintln!("Connection lost.");
+        }
+        drop(session);
 
         let _ = rl.save_history(&history_path);
 
-        Ok(commands_executed)
+        Ok((commands_executed, status))
     }
 }
