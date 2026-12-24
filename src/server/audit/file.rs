@@ -15,125 +15,243 @@
 //! File-based audit exporter implementation.
 //!
 //! This module provides a file-based audit exporter that writes audit events
-//! in JSON Lines format. It supports log rotation and optional gzip compression.
+//! in JSON Lines format.
+//!
+//! The file is opened again when it was moved or removed, so programs such as
+//! `logrotate` can rotate it without a signal. Several servers can write to one
+//! file: each record is appended as a whole, and what is left of one that the
+//! disk had no room for is removed, or ended with a line break.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use async_trait::async_trait;
+use tokio::sync::oneshot;
 
 use super::event::AuditEvent;
-use super::exporter::AuditExporter;
-use anyhow::Result;
-use async_trait::async_trait;
-use std::path::{Path, PathBuf};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::Mutex;
+use super::exporter::{AuditExporter, Unsent};
 
+/// How long another server may keep the file locked. It needs far less, and the
+/// lock only helps to clean up after an error.
+const LOCK_TIME: Duration = Duration::from_secs(1);
+
+/// Why the audit log cannot be at `path`, as far as that can be told without
+/// creating anything.
+pub fn problem(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return Some("is empty".into());
+    }
+    let error = match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_symlink() => return Some("is a symbolic link".into()),
+        Ok(metadata) if !metadata.is_file() => return Some("is not a regular file".into()),
+        Ok(_) => access(path, true).err(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The missing directories are created.
+            let mut parents =
+                path.ancestors()
+                    .skip(1)
+                    .map(|parent| match parent.as_os_str().is_empty() {
+                        true => Path::new("."),
+                        false => parent,
+                    });
+            let parent = parents.find(|parent| parent.symlink_metadata().is_ok())?;
+            if !parent.is_dir() {
+                return Some(format!(
+                    "is below {}, which is no directory",
+                    parent.display()
+                ));
+            }
+            access(parent, false).err()
+        }
+        Err(error) => Some(error),
+    };
+    error.map(|error| format!("cannot be opened: {error}"))
+}
+
+/// Whether this program can write to a file, or create one in a directory.
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-/// Configuration for file rotation.
-#[derive(Debug, Clone)]
-pub struct RotateConfig {
-    /// Maximum file size in bytes before rotation
-    pub max_size: u64,
-    /// Maximum number of backup files to keep
-    pub max_backups: usize,
-    /// Compress rotated files with gzip
-    pub compress: bool,
+fn access(path: &Path, is_file: bool) -> io::Result<()> {
+    use nix::unistd::AccessFlags;
+    let flags = match is_file {
+        true => AccessFlags::R_OK | AccessFlags::W_OK,
+        false => AccessFlags::W_OK | AccessFlags::X_OK,
+    };
+    Ok(nix::unistd::access(path, flags)?)
 }
 
-impl Default for RotateConfig {
-    fn default() -> Self {
-        Self {
-            max_size: 100 * 1024 * 1024, // 100 MB
-            max_backups: 5,
-            compress: true,
+#[cfg(not(unix))]
+fn access(_path: &Path, _is_file: bool) -> io::Result<()> {
+    Ok(())
+}
+
+/// Open the file at `path` to append to it. A new one is private from its start,
+/// with the directories that it needs. A symbolic link is not followed, because
+/// somebody else may have made it.
+fn open(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    // The end of the last record is read.
+    options.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A pipe would wait for its reader.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => io::Error::other("it is a symbolic link"),
+            _ => error,
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Whether `path` still leads to `file`.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+    match (file.metadata(), path.symlink_metadata()) {
+        (Ok(own), Ok(there)) => id(own) == id(there),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_at(_file: &File, path: &Path) -> bool {
+    path.exists()
+}
+
+/// The open file, for one thread.
+struct Log {
+    path: PathBuf,
+    file: File,
+}
+
+/// Unlocks when it is dropped.
+struct Lock<'a>(&'a File);
+
+impl<'a> Lock<'a> {
+    /// `None` if another server keeps it, or if the file system has no locks.
+    fn of(file: &'a File) -> Option<Self> {
+        let end = Instant::now() + LOCK_TIME;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self(file)),
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
         }
     }
 }
 
-impl RotateConfig {
-    /// Validate the configuration values.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - max_size is 0
-    /// - max_backups is 0
-    pub fn validate(&self) -> Result<()> {
-        if self.max_size == 0 {
-            anyhow::bail!("max_size must be greater than 0");
-        }
-        if self.max_backups == 0 {
-            anyhow::bail!("max_backups must be greater than 0");
-        }
-        Ok(())
+impl Drop for Lock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
-impl RotateConfig {
-    /// Create a new rotation configuration.
-    pub fn new() -> Self {
-        Self::default()
+/// The last byte of a file, or `None` if it is empty.
+fn last_byte(file: &File, length: u64) -> io::Result<Option<u8>> {
+    let Some(last) = length.checked_sub(1) else {
+        return Ok(None);
+    };
+    let mut byte = [0];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut byte, last)?;
+    #[cfg(windows)]
+    std::os::windows::fs::FileExt::seek_read(file, &mut byte, last)?;
+    Ok(Some(byte[0]))
+}
+
+impl Log {
+    /// Append `data`. `ends` are the positions behind each record.
+    fn append(&mut self, data: &[u8], ends: &[usize]) -> Result<(), Unsent> {
+        if !is_at(&self.file, &self.path) {
+            self.file = open(&self.path).with_context(|| self.cannot("open"))?;
+        }
+        let lock = Lock::of(&self.file);
+        let begin = self.file.metadata().map_err(anyhow::Error::from)?.len();
+        // A server may have ended in the middle of a record.
+        let is_open =
+            last_byte(&self.file, begin).is_ok_and(|last| last.is_some_and(|b| b != b'\n'));
+        if is_open {
+            (&self.file).write_all(b"\n").map_err(anyhow::Error::from)?;
+        }
+        let begin = begin + u64::from(is_open);
+
+        let mut done = 0;
+        let error = loop {
+            match (&self.file).write(&data[done..]) {
+                Ok(0) => break io::ErrorKind::WriteZero.into(),
+                Ok(count) => done += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break error,
+            }
+            if done == data.len() {
+                return Ok(());
+            }
+        };
+        let written = ends.iter().take_while(|end| **end <= done).count();
+        let whole = written.checked_sub(1).map_or(0, |last| ends[last]);
+        // Without the lock, the end may belong to another server.
+        if done > whole && lock.is_some() {
+            let end = begin + whole as u64;
+            // Otherwise the next write ends the line.
+            let _ = self.file.set_len(end);
+        }
+        let error = anyhow::Error::from(error).context(self.cannot("write to"));
+        Err(Unsent { written, error })
     }
 
-    /// Set the maximum file size before rotation.
-    #[must_use]
-    pub fn with_max_size(mut self, max_size: u64) -> Self {
-        self.max_size = max_size;
-        self
-    }
-
-    /// Set the maximum number of backup files to keep.
-    #[must_use]
-    pub fn with_max_backups(mut self, max_backups: usize) -> Self {
-        self.max_backups = max_backups;
-        self
-    }
-
-    /// Enable or disable gzip compression for rotated files.
-    #[must_use]
-    pub fn with_compress(mut self, compress: bool) -> Self {
-        self.compress = compress;
-        self
+    fn cannot(&self, what: &str) -> String {
+        format!("Cannot {what} {}", self.path.display())
     }
 }
+
+type Job = Box<dyn FnOnce(&mut Log) + Send>;
 
 /// File-based audit exporter that writes events in JSON Lines format.
 ///
 /// Each event is written as a single JSON object on its own line, making it
 /// easy to parse and process with standard tools.
 ///
-/// # Features
-///
-/// - Append mode to preserve existing data
-/// - Optional log rotation based on file size
-/// - Optional gzip compression for rotated files
-/// - Thread-safe using async Mutex
-/// - Async I/O using tokio
+/// The writes are made by a thread of its own. A disk that does not answer stops
+/// neither the sessions nor the end of the server.
 ///
 /// # Example
 ///
 /// ```no_run
-/// use bssh::server::audit::file::{FileExporter, RotateConfig};
+/// use bssh::server::audit::file::FileExporter;
 /// use std::path::Path;
 ///
-/// # async fn example() -> anyhow::Result<()> {
-/// let exporter = FileExporter::new(Path::new("/var/log/audit.log"))?;
-///
-/// // With rotation
-/// let rotate_config = RotateConfig::new()
-///     .with_max_size(50 * 1024 * 1024)
-///     .with_max_backups(10)
-///     .with_compress(true);
-///
-/// let exporter = FileExporter::new(Path::new("/var/log/audit.log"))?
-///     .with_rotation(rotate_config);
+/// # fn example() -> anyhow::Result<()> {
+/// let exporter = FileExporter::new(Path::new("/var/log/bssh/audit.log"))?;
 /// # Ok(())
 /// # }
 /// ```
 pub struct FileExporter {
-    path: PathBuf,
-    writer: Mutex<BufWriter<File>>,
-    rotate_config: Option<RotateConfig>,
+    jobs: mpsc::Sender<Job>,
 }
 
 impl FileExporter {
@@ -143,589 +261,203 @@ impl FileExporter {
     /// On Unix systems, files are created with mode 0o600 (owner read/write only)
     /// and directories with mode 0o700 (owner read/write/execute only).
     ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the audit log file
-    ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened or created.
+    /// Returns an error if the file cannot be opened or created, or if `path` is
+    /// a symbolic link or no regular file.
     pub fn new(path: &Path) -> Result<Self> {
-        // Create parent directory if it doesn't exist with restrictive permissions
-        if let Some(parent) = path.parent() {
-            #[cfg(unix)]
-            {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        // Create file with restrictive permissions (0o600 on Unix)
-        #[cfg(unix)]
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
-
-        #[cfg(not(unix))]
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-
-        Ok(Self {
+        let file =
+            open(path).with_context(|| format!("Cannot open the audit log {}", path.display()))?;
+        let mut log = Log {
             path: path.to_path_buf(),
-            writer: Mutex::new(BufWriter::new(File::from_std(file))),
-            rotate_config: None,
-        })
-    }
-
-    /// Enable log rotation with the given configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the configuration is invalid (e.g., max_size or max_backups is 0).
-    pub fn with_rotation(mut self, config: RotateConfig) -> Self {
-        config.validate().expect("invalid rotation configuration");
-        self.rotate_config = Some(config);
-        self
-    }
-
-    /// Check if the file should be rotated and perform rotation if needed.
-    ///
-    /// This method holds the mutex lock during the entire size check and rotation
-    /// to prevent TOCTOU (time-of-check to time-of-use) race conditions.
-    async fn check_rotation(&self) -> Result<()> {
-        if let Some(ref config) = self.rotate_config {
-            // Hold mutex lock during entire size check and rotation to prevent TOCTOU race
-            let mut writer = self.writer.lock().await;
-            writer.flush().await?;
-
-            let metadata = tokio::fs::metadata(&self.path).await?;
-            if metadata.len() >= config.max_size {
-                // Perform rotation while holding the lock
-                self.rotate_with_lock(config, &mut writer).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Rotate the log file while holding the writer lock.
-    ///
-    /// This method:
-    /// 1. Flushes the current writer (caller should have already flushed)
-    /// 2. Shifts existing backup files (file.log.N -> file.log.N+1)
-    /// 3. Renames current file to file.log.1
-    /// 4. Optionally compresses the renamed file
-    /// 5. Deletes the oldest backup if exceeding max_backups
-    /// 6. Reopens the file for writing
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Rotation configuration
-    /// * `writer` - Mutable reference to the locked writer (ensures we hold the lock)
-    async fn rotate_with_lock(
-        &self,
-        config: &RotateConfig,
-        writer: &mut BufWriter<File>,
-    ) -> Result<()> {
-        // Flush current writer
-        writer.flush().await?;
-
-        // Rotate existing backup files: file.log.N -> file.log.N+1
-        for i in (1..config.max_backups).rev() {
-            let old_path = if config.compress {
-                format!("{}.{}.gz", self.path.display(), i)
-            } else {
-                format!("{}.{}", self.path.display(), i)
-            };
-
-            let new_path = if config.compress {
-                format!("{}.{}.gz", self.path.display(), i + 1)
-            } else {
-                format!("{}.{}", self.path.display(), i + 1)
-            };
-
-            if tokio::fs::metadata(&old_path).await.is_ok() {
-                tokio::fs::rename(&old_path, &new_path).await?;
-            }
-        }
-
-        // Move current file to .1
-        let backup_path = format!("{}.1", self.path.display());
-        tokio::fs::rename(&self.path, &backup_path).await?;
-
-        // Compress if configured
-        if config.compress {
-            self.compress_file(&backup_path).await?;
-        }
-
-        // Delete oldest backup if it exceeds max_backups
-        let oldest = if config.compress {
-            format!("{}.{}.gz", self.path.display(), config.max_backups + 1)
-        } else {
-            format!("{}.{}", self.path.display(), config.max_backups + 1)
+            file,
         };
-        let _ = tokio::fs::remove_file(&oldest).await;
-
-        // Reopen file for writing with restrictive permissions
-        #[cfg(unix)]
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&self.path)
-            .await?;
-
-        #[cfg(not(unix))]
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await?;
-
-        *writer = BufWriter::new(file);
-
-        Ok(())
+        let (jobs, receiver) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("audit-log".into())
+            .spawn(move || {
+                for job in receiver {
+                    job(&mut log);
+                }
+            })
+            .context("Cannot start the thread for the audit log")?;
+        Ok(Self { jobs })
     }
 
-    /// Compress a file using gzip and delete the original.
-    ///
-    /// Uses streaming compression to avoid loading the entire file into memory.
-    async fn compress_file(&self, path: &str) -> Result<()> {
-        use async_compression::tokio::write::GzipEncoder;
-        use tokio::io::AsyncReadExt;
-
-        let compressed_path = format!("{}.gz", path);
-
-        // Open input file for streaming
-        let mut input_file = tokio::fs::File::open(path).await?;
-
-        // Create output file with restrictive permissions
-        #[cfg(unix)]
-        let output_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&compressed_path)
-            .await?;
-
-        #[cfg(not(unix))]
-        let output_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&compressed_path)
-            .await?;
-
-        let mut encoder = GzipEncoder::new(output_file);
-
-        // Stream data through the encoder in chunks
-        let mut buffer = vec![0u8; 8192]; // 8KB buffer
-        loop {
-            let n = input_file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            encoder.write_all(&buffer[..n]).await?;
-        }
-
-        encoder.shutdown().await?;
-
-        tokio::fs::remove_file(path).await?;
-        Ok(())
+    /// Run `work` in the thread.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Log) -> T + Send + 'static,
+    ) -> Result<T> {
+        let (reply, result) = oneshot::channel();
+        let job = move |log: &mut Log| drop(reply.send(work(log)));
+        let _ = self.jobs.send(Box::new(job));
+        result
+            .await
+            .context("The thread for the audit log has ended")
     }
 }
 
 #[async_trait]
 impl AuditExporter for FileExporter {
-    async fn export(&self, event: AuditEvent) -> Result<()> {
-        self.check_rotation().await?;
-
-        let json = serde_json::to_string(&event)?;
-
-        let mut writer = self.writer.lock().await;
-        writer.write_all(json.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-
-        Ok(())
-    }
-
-    async fn export_batch(&self, events: &[AuditEvent]) -> Result<()> {
-        self.check_rotation().await?;
-
-        let mut writer = self.writer.lock().await;
-
+    async fn export_batch(&self, events: &[AuditEvent]) -> Result<usize, Unsent> {
+        let mut data = Vec::new();
+        let mut ends = Vec::with_capacity(events.len());
         for event in events {
-            let json = serde_json::to_string(event)?;
-            writer.write_all(json.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
+            serde_json::to_writer(&mut data, event).map_err(anyhow::Error::from)?;
+            data.push(b'\n');
+            ends.push(data.len());
         }
-
-        Ok(())
-    }
-
-    async fn flush(&self) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer.flush().await?;
-        Ok(())
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.run(move |log| log.append(&data, &ends)).await??;
+        Ok(0)
     }
 
     async fn close(&self) -> Result<()> {
-        self.flush().await
+        let sync = |log: &mut Log| log.file.sync_all();
+        Ok(self.run(sync).await??)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
     use super::*;
     use crate::server::audit::event::{EventResult, EventType};
-    use std::net::IpAddr;
     use tempfile::TempDir;
 
-    async fn create_test_exporter() -> (FileExporter, TempDir, PathBuf) {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-        let exporter = FileExporter::new(&log_path).unwrap();
-        (exporter, temp_dir, log_path)
+    fn event(user: &str) -> AuditEvent {
+        AuditEvent::new(EventType::FileUploaded, user, "session").with_result(EventResult::Success)
+    }
+
+    fn users(path: &Path) -> Vec<String> {
+        let content = std::fs::read_to_string(path).unwrap();
+        let user = |line: &str| {
+            let event: AuditEvent = serde_json::from_str(line).unwrap();
+            event.user
+        };
+        content.lines().map(user).collect()
     }
 
     #[tokio::test]
-    async fn test_file_exporter_creation() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-        let result = FileExporter::new(&log_path);
-        assert!(result.is_ok());
+    async fn files_are_private_and_appended_to() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("new/logs/audit.log");
+        for user in ["first", "second"] {
+            let exporter = FileExporter::new(&path).unwrap();
+            let events = [event(user), event("other")];
+            assert_eq!(exporter.export_batch(&events).await.unwrap(), 0);
+            exporter.close().await.unwrap();
+        }
+        assert_eq!(users(&path), ["first", "other", "second", "other"]);
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
     }
 
     #[tokio::test]
-    async fn test_file_exporter_write_event() {
-        let (exporter, _temp_dir, log_path) = create_test_exporter().await;
-
-        let event = AuditEvent::new(
-            EventType::AuthSuccess,
-            "test_user".to_string(),
-            "session-123".to_string(),
+    async fn a_moved_file_is_replaced() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("audit.log");
+        let moved = directory.path().join("audit.log.1");
+        let exporter = FileExporter::new(&path).unwrap();
+        exporter.export_batch(&[event("1")]).await.unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        exporter.export_batch(&[event("2")]).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        exporter.export_batch(&[event("3")]).await.unwrap();
+        // As with `copytruncate`
+        std::fs::File::create(&path).unwrap();
+        exporter.export_batch(&[event("4")]).await.unwrap();
+        assert_eq!(
+            (users(&moved), users(&path)),
+            (vec!["1".into()], vec!["4".into()])
         );
 
-        let result = exporter.export(event).await;
-        assert!(result.is_ok());
-
-        exporter.flush().await.unwrap();
-
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap();
-        assert!(content.contains("test_user"));
-        assert!(content.contains("session-123"));
-        assert!(content.contains("auth_success"));
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_json_lines_format() {
-        let (exporter, _temp_dir, log_path) = create_test_exporter().await;
-
-        let event1 = AuditEvent::new(
-            EventType::FileUploaded,
-            "alice".to_string(),
-            "sess-001".to_string(),
-        )
-        .with_bytes(1024);
-
-        let event2 = AuditEvent::new(
-            EventType::AuthFailure,
-            "bob".to_string(),
-            "sess-002".to_string(),
-        )
-        .with_result(EventResult::Failure);
-
-        exporter.export(event1).await.unwrap();
-        exporter.export(event2).await.unwrap();
-        exporter.flush().await.unwrap();
-
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-
-        assert_eq!(lines.len(), 2);
-
-        // Verify each line is valid JSON
-        let json1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        let json2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-
-        assert_eq!(json1["user"], "alice");
-        assert_eq!(json2["user"], "bob");
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_batch() {
-        let (exporter, _temp_dir, log_path) = create_test_exporter().await;
-
-        let events = vec![
-            AuditEvent::new(
-                EventType::SessionStart,
-                "user1".to_string(),
-                "session-1".to_string(),
-            ),
-            AuditEvent::new(
-                EventType::SessionEnd,
-                "user2".to_string(),
-                "session-2".to_string(),
-            ),
-        ];
-
-        exporter.export_batch(&events).await.unwrap();
-        exporter.flush().await.unwrap();
-
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_append_mode() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        {
-            let exporter = FileExporter::new(&log_path).unwrap();
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                "user1".to_string(),
-                "session-1".to_string(),
-            );
-            exporter.export(event).await.unwrap();
-            exporter.flush().await.unwrap();
-        }
-
-        {
-            let exporter = FileExporter::new(&log_path).unwrap();
-            let event = AuditEvent::new(
-                EventType::FileDownloaded,
-                "user2".to_string(),
-                "session-2".to_string(),
-            );
-            exporter.export(event).await.unwrap();
-            exporter.flush().await.unwrap();
-        }
-
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_rotation() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        let rotate_config = RotateConfig::new()
-            .with_max_size(100) // Small size to trigger rotation
-            .with_max_backups(3)
-            .with_compress(false);
-
-        let exporter = FileExporter::new(&log_path)
-            .unwrap()
-            .with_rotation(rotate_config);
-
-        // Write enough events to trigger rotation
-        for i in 0..10 {
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                format!("user{}", i),
-                format!("session-{}", i),
-            )
-            .with_client_ip("192.168.1.100".parse::<IpAddr>().unwrap())
-            .with_bytes(1024);
-
-            exporter.export(event).await.unwrap();
-        }
-
-        exporter.flush().await.unwrap();
-
-        // Check that rotation happened
-        let backup_path = format!("{}.1", log_path.display());
-        assert!(tokio::fs::metadata(&backup_path).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_rotation_with_compression() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        let rotate_config = RotateConfig::new()
-            .with_max_size(100)
-            .with_max_backups(3)
-            .with_compress(true);
-
-        let exporter = FileExporter::new(&log_path)
-            .unwrap()
-            .with_rotation(rotate_config);
-
-        // Write enough events to trigger rotation
-        for i in 0..10 {
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                format!("user{}", i),
-                format!("session-{}", i),
-            )
-            .with_bytes(1024);
-
-            exporter.export(event).await.unwrap();
-        }
-
-        exporter.flush().await.unwrap();
-
-        // Check that compressed backup exists
-        let backup_path = format!("{}.1.gz", log_path.display());
-        assert!(tokio::fs::metadata(&backup_path).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_max_backups() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        let rotate_config = RotateConfig::new()
-            .with_max_size(50)
-            .with_max_backups(2)
-            .with_compress(false);
-
-        let exporter = FileExporter::new(&log_path)
-            .unwrap()
-            .with_rotation(rotate_config);
-
-        // Write enough to trigger multiple rotations
-        for i in 0..30 {
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                format!("user{}", i),
-                format!("session-{}", i),
-            )
-            .with_bytes(1024);
-
-            exporter.export(event).await.unwrap();
-        }
-
-        exporter.flush().await.unwrap();
-
-        // Should have backups .1 and .2 only
-        let backup1 = format!("{}.1", log_path.display());
-        let backup2 = format!("{}.2", log_path.display());
-        let backup3 = format!("{}.3", log_path.display());
-
-        assert!(tokio::fs::metadata(&backup1).await.is_ok());
-        assert!(tokio::fs::metadata(&backup2).await.is_ok());
-        assert!(tokio::fs::metadata(&backup3).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_rotate_config_builder() {
-        let config = RotateConfig::new()
-            .with_max_size(50 * 1024 * 1024)
-            .with_max_backups(10)
-            .with_compress(true);
-
-        assert_eq!(config.max_size, 50 * 1024 * 1024);
-        assert_eq!(config.max_backups, 10);
-        assert!(config.compress);
-    }
-
-    #[tokio::test]
-    async fn test_file_exporter_creates_parent_dir() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("subdir").join("audit.log");
-
-        let result = FileExporter::new(&log_path);
-        assert!(result.is_ok());
-        assert!(log_path.parent().unwrap().exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_file_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        let _exporter = FileExporter::new(&log_path).unwrap();
-
-        let metadata = std::fs::metadata(&log_path).unwrap();
-        let mode = metadata.permissions().mode();
-        // Check that only owner has read/write permissions (0o600)
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_directory_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("subdir").join("audit.log");
-
-        let _exporter = FileExporter::new(&log_path).unwrap();
-
-        let dir_metadata = std::fs::metadata(log_path.parent().unwrap()).unwrap();
-        let mode = dir_metadata.permissions().mode();
-        // Check that only owner has read/write/execute permissions (0o700)
-        assert_eq!(mode & 0o777, 0o700);
+        // Nobody can lead it to another file.
+        let other = directory.path().join("other");
+        std::fs::write(&other, "content").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        let error = exporter.export_batch(&[event("5")]).await.unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "content");
+        std::fs::remove_file(&path).unwrap();
+        exporter.export_batch(&[event("5")]).await.unwrap();
+        assert_eq!(users(&path), ["5"]);
     }
 
     #[test]
-    fn test_rotate_config_validation() {
-        // Valid config
-        let config = RotateConfig::new();
-        assert!(config.validate().is_ok());
-
-        // Invalid max_size
-        let config = RotateConfig {
-            max_size: 0,
-            max_backups: 5,
-            compress: true,
-        };
-        assert!(config.validate().is_err());
-
-        // Invalid max_backups
-        let config = RotateConfig {
-            max_size: 1024,
-            max_backups: 0,
-            compress: true,
-        };
-        assert!(config.validate().is_err());
+    fn only_a_regular_file_can_be_the_log() {
+        let directory = TempDir::new().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        std::fs::write(path("file"), "").unwrap();
+        symlink(path("file"), path("link")).unwrap();
+        nix::unistd::mkfifo(&path("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for (name, expected) in [
+            ("file", None),
+            ("new/directory/file", None),
+            ("link", Some("symbolic link")),
+            ("pipe", Some("not a regular file")),
+            (".", Some("not a regular file")),
+            ("file/below", Some("directory")),
+        ] {
+            let problem = problem(&path(name));
+            let error = FileExporter::new(&path(name)).err();
+            match expected {
+                None => assert!(problem.is_none() && error.is_none(), "{name}: {problem:?}"),
+                Some(text) => {
+                    let problem = problem.unwrap().to_lowercase();
+                    assert!(
+                        problem.contains(text) || problem.contains("cannot"),
+                        "{problem}"
+                    );
+                    assert!(error.is_some(), "{name}");
+                }
+            }
+        }
+        assert!(problem(Path::new("")).is_some());
     }
 
-    #[test]
-    #[should_panic(expected = "invalid rotation configuration")]
-    fn test_with_rotation_panics_on_invalid_config() {
-        let temp_dir = TempDir::new().unwrap();
-        let log_path = temp_dir.path().join("audit.log");
-
-        let invalid_config = RotateConfig {
-            max_size: 0,
-            max_backups: 5,
-            compress: true,
-        };
-
-        let _exporter = FileExporter::new(&log_path)
-            .unwrap()
-            .with_rotation(invalid_config);
+    /// What is left of a server that was killed.
+    #[tokio::test]
+    async fn a_record_that_was_cut_off_stays_alone() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("audit.log");
+        std::fs::write(&path, "{\"id\":").unwrap();
+        let exporter = FileExporter::new(&path).unwrap();
+        exporter.export_batch(&[event("next")]).await.unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let (cut, rest) = content.split_once('\n').unwrap();
+        assert_eq!(cut, "{\"id\":");
+        assert_eq!(
+            serde_json::from_str::<AuditEvent>(rest).unwrap().user,
+            "next"
+        );
     }
 
-    #[test]
-    fn test_rotate_config_must_use_attributes() {
-        let _config = RotateConfig::new()
-            .with_max_size(1024)
-            .with_max_backups(3)
-            .with_compress(false);
-        // If #[must_use] is not present, compiler won't warn about unused builder methods
+    /// Two servers with one file, each with its own descriptor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn servers_can_share_a_file() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("audit.log");
+        let write = |user: &'static str| {
+            let exporter = FileExporter::new(&path).unwrap();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    let long = "x".repeat(3000);
+                    let events = [event(user).with_details(&long), event(user)];
+                    exporter.export_batch(&events).await.unwrap();
+                }
+            })
+        };
+        let (first, second) = tokio::join!(write("first"), write("second"));
+        first.and(second).unwrap();
+        let users = users(&path);
+        let count = |user: &str| users.iter().filter(|name| *name == user).count();
+        assert_eq!((count("first"), count("second")), (400, 400));
     }
 }

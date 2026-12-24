@@ -18,74 +18,66 @@
 //! Logstash server using TCP with JSON Lines protocol. Each event is
 //! serialized as JSON and sent with a newline delimiter.
 //!
-//! # Features
-//!
-//! - TCP connection with automatic reconnection on failure
-//! - Optional TLS encryption for secure transmission
-//! - JSON Lines protocol (newline-delimited JSON)
-//! - Batch support for efficient event transmission
-//! - Connection timeout handling
+//! The protocol has no answers. Events that the system has accepted for a
+//! connection are lost when that connection breaks before the server has them.
 //!
 //! # Security
 //!
-//! **WARNING**: By default, connections are unencrypted. For production use,
-//! it is strongly recommended to enable TLS encryption using `with_tls(true)`
-//! to protect sensitive audit data in transit.
+//! Without TLS, everybody on the way can read and change the events. With it, the
+//! certificate of the server has to be valid for its name, and one of the
+//! authorities of the system must have signed it.
 //!
 //! # Example
 //!
 //! ```no_run
 //! use bssh::server::audit::logstash::LogstashExporter;
-//! use bssh::server::audit::exporter::AuditExporter;
-//! use bssh::server::audit::event::{AuditEvent, EventType};
 //!
-//! # async fn example() -> anyhow::Result<()> {
-//! let exporter = LogstashExporter::new("logstash.example.com", 5044)?
-//!     .with_tls(true);  // Enable TLS for secure transmission
-//!
-//! let event = AuditEvent::new(
-//!     EventType::AuthSuccess,
-//!     "alice".to_string(),
-//!     "session-123".to_string(),
-//! );
-//!
-//! exporter.export(event).await?;
+//! # fn example() -> anyhow::Result<()> {
+//! let exporter = LogstashExporter::new("logstash.example.com", 5044)?.with_tls()?;
 //! # Ok(())
 //! # }
 //! ```
 
-use super::event::AuditEvent;
-use super::exporter::AuditExporter;
-use anyhow::{Context, Result};
-use async_trait::async_trait;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use futures::FutureExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
-/// Represents a connection to the Logstash server, either plain TCP or TLS-encrypted.
-enum Connection {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-}
+use super::event::AuditEvent;
+use super::exporter::{AuditExporter, Unsent};
 
-impl Connection {
-    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        match self {
-            Connection::Plain(stream) => stream.write_all(data).await,
-            Connection::Tls(stream) => stream.write_all(data).await,
-        }
-    }
+/// How long the connection, with TLS, and each batch may take.
+const LIMIT: Duration = Duration::from_secs(10);
 
-    async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Connection::Plain(stream) => stream.flush().await,
-            Connection::Tls(stream) => stream.flush().await,
+/// How long the end of the connection may take.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The system asks a silent server so often whether it is still there.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> Stream for S {}
+
+/// Whether the server has closed the connection. Data after that would seem to
+/// be sent, and be lost.
+fn is_closed(stream: &mut dyn Stream) -> bool {
+    let mut buffer = [0; 1024];
+    loop {
+        match stream.read(&mut buffer).now_or_never() {
+            None => return false,
+            // Nothing that the server says matters.
+            Some(Ok(1..)) => {}
+            Some(Ok(0) | Err(_)) => return true,
         }
     }
 }
@@ -93,23 +85,7 @@ impl Connection {
 /// Logstash audit exporter.
 ///
 /// Sends audit events to a Logstash server via TCP using JSON Lines protocol.
-/// The exporter automatically handles connection failures and reconnects
-/// as needed.
-///
-/// # Security
-///
-/// By default, connections are unencrypted. Use `with_tls(true)` to enable
-/// TLS encryption for production environments.
-///
-/// # Batch Size Considerations
-///
-/// When using `export_batch()`, be aware that the entire batch is buffered
-/// in memory before transmission. Large batches can consume significant memory.
-/// Consider the following guidelines:
-///
-/// - For typical audit events (~1KB each), batches of 100-1000 events are reasonable
-/// - Monitor memory usage if processing larger events or higher batch sizes
-/// - Adjust batch sizes based on your memory constraints and network latency requirements
+/// The connection is made for the first event, and again after an error.
 pub struct LogstashExporter {
     /// Logstash server hostname or IP address
     host: String,
@@ -117,117 +93,54 @@ pub struct LogstashExporter {
     /// Logstash server port
     port: u16,
 
-    /// TCP connection (wrapped in Mutex for interior mutability)
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<Option<Box<dyn Stream>>>,
 
-    /// Delay before attempting to reconnect after failure
-    reconnect_delay: Duration,
+    limit: Duration,
 
-    /// Connection timeout
-    connect_timeout: Duration,
-
-    /// Whether to use TLS encryption
-    use_tls: bool,
-
-    /// TLS connector (only initialized if use_tls is true)
-    tls_connector: Option<TlsConnector>,
+    /// Encrypts the connection.
+    tls: Option<TlsConnector>,
 }
 
 impl LogstashExporter {
-    /// Create a new Logstash exporter.
-    ///
-    /// **WARNING**: By default, connections are unencrypted. For production use,
-    /// call `with_tls(true)` to enable TLS encryption.
-    ///
-    /// # Arguments
-    ///
-    /// * `host` - Logstash server hostname or IP address
-    /// * `port` - Logstash server port
+    /// Create a new Logstash exporter without encryption.
     ///
     /// # Errors
     ///
     /// Returns an error if the host is invalid (empty, or not a valid hostname/IP).
     pub fn new(host: &str, port: u16) -> Result<Self> {
-        if host.is_empty() {
-            anyhow::bail!("Logstash host cannot be empty");
-        }
-
-        // Validate host format (must be a valid hostname or IP address)
         if !Self::is_valid_host(host) {
-            anyhow::bail!("Invalid host format: must be a valid hostname or IP address");
+            anyhow::bail!("{host:?} is not a host name or an IP address");
         }
-
-        tracing::warn!(
-            "Logstash exporter created without TLS encryption. \
-             For production use, enable TLS with with_tls(true) to protect audit data in transit."
-        );
-
         Ok(Self {
             host: host.to_string(),
             port,
-            connection: Mutex::new(None),
-            reconnect_delay: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(10),
-            use_tls: false,
-            tls_connector: None,
+            connection: Mutex::default(),
+            limit: LIMIT,
+            tls: None,
         })
     }
 
-    /// Enable or disable TLS encryption for the connection.
+    /// Encrypt the connection, and check the certificate of the server with the
+    /// root certificates of the system.
     ///
-    /// When TLS is enabled, the exporter will use the system's root certificates
-    /// to validate the server's certificate.
+    /// # Errors
     ///
-    /// # Arguments
-    ///
-    /// * `enable` - Whether to enable TLS encryption
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use bssh::server::audit::logstash::LogstashExporter;
-    /// # fn example() -> anyhow::Result<()> {
-    /// let exporter = LogstashExporter::new("logstash.example.com", 5044)?
-    ///     .with_tls(true);
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn with_tls(mut self, enable: bool) -> Self {
-        self.use_tls = enable;
-        if enable {
-            // Initialize TLS connector with system root certificates
-            let mut root_store = RootCertStore::empty();
-            let cert_result = rustls_native_certs::load_native_certs();
-
-            for cert in cert_result.certs {
-                root_store.add(cert).ok();
-            }
-
-            if !cert_result.errors.is_empty() {
-                tracing::warn!(
-                    "Some errors occurred while loading native certificates: {:?}",
-                    cert_result.errors
-                );
-            }
-
-            let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
-            let config = ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .expect("this provider supports the default versions")
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            self.tls_connector = Some(TlsConnector::from(Arc::new(config)));
-            tracing::info!("TLS encryption enabled for Logstash exporter");
-        } else {
-            self.tls_connector = None;
-            tracing::warn!(
-                "TLS encryption disabled for Logstash exporter. \
-                 Audit data will be transmitted unencrypted."
-            );
+    /// The system has no root certificates.
+    pub fn with_tls(mut self) -> Result<Self> {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(found.certs);
+        if added == 0 {
+            anyhow::bail!("The system has no root certificates: {:?}", found.errors);
         }
-        self
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .context("Cannot use TLS")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        self.tls = Some(TlsConnector::from(Arc::new(config)));
+        Ok(self)
     }
 
     /// Validate that the host string is a valid hostname or IP address.
@@ -248,7 +161,7 @@ impl LogstashExporter {
         // Validate as hostname (RFC 1123)
         // - Must be 1-253 characters
         // - Each label must be 1-63 characters
-        // - Labels can contain alphanumeric characters and hyphens
+        // - Labels can contain alphanumeric characters, hyphens and underscores
         // - Labels cannot start or end with a hyphen
         // - Labels are separated by dots
         if host.len() > 253 {
@@ -271,8 +184,11 @@ impl LogstashExporter {
                 return false;
             }
 
-            // Check that all characters are alphanumeric or hyphen
-            if !chars.iter().all(|c| c.is_ascii_alphanumeric() || *c == '-') {
+            // Containers can have names with an underscore.
+            if !chars
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
                 return false;
             }
         }
@@ -280,168 +196,69 @@ impl LogstashExporter {
         true
     }
 
-    /// Ensure a connection to the Logstash server exists.
-    ///
-    /// If no connection exists, attempts to establish one.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the connection cannot be established.
-    async fn ensure_connected(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-
-        if conn.is_none() {
-            match self.connect().await {
-                Ok(stream) => {
-                    *conn = Some(stream);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to connect to Logstash: {}", e);
-                    return Err(e);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Establish a connection to the Logstash server (TCP or TLS).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the connection times out or fails.
-    async fn connect(&self) -> Result<Connection> {
-        let addr = format!("{}:{}", self.host, self.port);
-
-        let tcp_stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&addr))
-            .await
-            .context("Connection timeout")?
-            .context("Failed to connect")?;
-
-        let connection = if self.use_tls {
-            let connector = self
-                .tls_connector
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("TLS enabled but connector not initialized"))?
-                .clone();
-
-            let server_name =
-                ServerName::try_from(self.host.clone()).context("Invalid server name for TLS")?;
-
-            let tls_stream = connector
-                .connect(server_name, tcp_stream)
+    async fn open(&self) -> Result<Box<dyn Stream>> {
+        let connect = async {
+            let stream = TcpStream::connect((&*self.host, self.port))
                 .await
-                .context("TLS handshake failed")?;
-
-            tracing::info!("Connected to Logstash at {} with TLS", addr);
-            Connection::Tls(Box::new(tls_stream))
-        } else {
-            tracing::info!("Connected to Logstash at {} (unencrypted)", addr);
-            Connection::Plain(tcp_stream)
+                .context("Cannot connect")?;
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(KEEPALIVE)
+                .with_interval(KEEPALIVE);
+            let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+            let Some(tls) = &self.tls else {
+                return Ok(Box::new(stream) as Box<dyn Stream>);
+            };
+            let name = ServerName::try_from(self.host.clone())
+                .context("The name cannot be that of a certificate")?;
+            let stream = tls.connect(name, stream).await.context("TLS failed")?;
+            Ok(Box::new(stream) as Box<dyn Stream>)
         };
-
-        Ok(connection)
-    }
-
-    /// Send data to the Logstash server.
-    ///
-    /// If the connection is lost, attempts to reconnect once before failing.
-    /// The mutex is released during the reconnection delay to avoid blocking
-    /// other operations.
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - Byte data to send
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the send fails or reconnection fails.
-    async fn send(&self, data: &[u8]) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-
-        // Try to send with existing connection
-        if let Some(ref mut stream) = *conn {
-            match stream.write_all(data).await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!("Logstash write failed, reconnecting: {}", e);
-                    *conn = None;
-                }
-            }
-        }
-
-        // Connection lost or didn't exist, drop the lock before sleeping
-        drop(conn);
-
-        // Wait before reconnecting (without holding the lock)
-        tokio::time::sleep(self.reconnect_delay).await;
-
-        // Reconnect and retry
-        let mut stream = self.connect().await?;
-        stream
-            .write_all(data)
-            .await
-            .context("Failed to write after reconnection")?;
-
-        // Reacquire lock and store the connection
-        let mut conn = self.connection.lock().await;
-        *conn = Some(stream);
-
-        Ok(())
-    }
-
-    /// Format an audit event as JSON with newline delimiter.
-    ///
-    /// # Arguments
-    ///
-    /// * `event` - The audit event to format
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the event cannot be serialized to JSON.
-    fn format_event(&self, event: &AuditEvent) -> Result<String> {
-        let mut json = serde_json::to_string(event).context("Failed to serialize event")?;
-        json.push('\n');
-        Ok(json)
+        let connection = tokio::time::timeout(self.limit, connect);
+        connection.await.context("No connection in time")?
     }
 }
 
 #[async_trait]
 impl AuditExporter for LogstashExporter {
-    async fn export(&self, event: AuditEvent) -> Result<()> {
-        self.ensure_connected().await?;
-        let data = self.format_event(&event)?;
-        self.send(data.as_bytes()).await
-    }
-
-    async fn export_batch(&self, events: &[AuditEvent]) -> Result<()> {
-        self.ensure_connected().await?;
-
-        // Format all events into a single buffer
-        let mut batch = String::new();
-        for event in events {
-            batch.push_str(&self.format_event(event)?);
-        }
-
-        self.send(batch.as_bytes()).await
-    }
-
-    async fn flush(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-        if let Some(ref mut stream) = *conn {
-            stream
-                .flush()
-                .await
-                .context("Failed to flush Logstash connection")?;
-        }
+    async fn connect(&self) -> Result<()> {
+        *self.connection.lock().await = Some(self.open().await?);
         Ok(())
     }
 
+    async fn export_batch(&self, events: &[AuditEvent]) -> Result<usize, Unsent> {
+        let mut data = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut data, event).map_err(anyhow::Error::from)?;
+            data.push(b'\n');
+        }
+        let mut connection = self.connection.lock().await;
+        // Without an error, it is put back.
+        let open = connection.take();
+        let open = open.and_then(|mut stream| (!is_closed(&mut *stream)).then_some(stream));
+        let mut stream = match open {
+            Some(stream) => stream,
+            None => self.open().await?,
+        };
+        let write = async {
+            stream.write_all(&data).await?;
+            stream.flush().await
+        };
+        match tokio::time::timeout(self.limit, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(anyhow::Error::from(error).context("Cannot send").into());
+            }
+            Err(_) => return Err(anyhow::anyhow!("The server does not read").into()),
+        }
+        *connection = Some(stream);
+        Ok(0)
+    }
+
     async fn close(&self) -> Result<()> {
-        let mut conn = self.connection.lock().await;
-        if let Some(stream) = conn.take() {
-            drop(stream);
-            tracing::info!("Closed Logstash connection");
+        if let Some(mut stream) = self.connection.lock().await.take() {
+            let end = tokio::time::timeout(CLOSE_LIMIT, stream.shutdown());
+            end.await.context("The server does not read")??;
         }
         Ok(())
     }
@@ -450,253 +267,118 @@ impl AuditExporter for LogstashExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::audit::event::{EventResult, EventType};
-    use std::net::{IpAddr, SocketAddr};
-    use tokio::io::AsyncReadExt;
+    use crate::server::audit::event::EventType;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
     use tokio::net::TcpListener;
 
-    /// Helper to create a mock Logstash server for testing
-    async fn mock_logstash_server() -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+    const WAIT: Duration = Duration::from_secs(60);
+
+    async fn listen() -> (TcpListener, LogstashExporter) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, LogstashExporter::new("127.0.0.1", port).unwrap())
+    }
 
-        let handle = tokio::spawn(async move {
-            let mut received_lines = Vec::new();
-            let (mut socket, _) = listener.accept().await.unwrap();
+    fn event(user: &str) -> AuditEvent {
+        AuditEvent::new(EventType::SessionStart, user, "session")
+    }
 
-            let mut buffer = String::new();
+    /// The users of the next `count` events.
+    async fn users(stream: &mut BufReader<TcpStream>, count: usize) -> Vec<String> {
+        let mut users = Vec::new();
+        for _ in 0..count {
+            let mut line = String::new();
+            let read = tokio::time::timeout(WAIT, stream.read_line(&mut line));
+            read.await.unwrap().unwrap();
+            users.push(serde_json::from_str::<AuditEvent>(&line).unwrap().user);
+        }
+        users
+    }
+
+    #[test]
+    fn hosts_are_names_or_addresses() {
+        for host in [
+            "localhost",
+            "logstash.example.com",
+            "my-server-01.internal.example.com",
+            "my_container",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::1",
+        ] {
+            assert!(LogstashExporter::new(host, 5044).is_ok(), "{host}");
+        }
+        for host in ["", "-invalid", "invalid-", "a..b", "a b", "a@b", "a:1"] {
+            assert!(LogstashExporter::new(host, 5044).is_err(), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn events_are_lines_on_one_connection() {
+        let (listener, exporter) = listen().await;
+        exporter.connect().await.unwrap();
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        exporter
+            .export_batch(&[event("1"), event("2")])
+            .await
+            .unwrap();
+        exporter.export_batch(&[event("3")]).await.unwrap();
+        assert_eq!(users(&mut server, 3).await, ["1", "2", "3"]);
+        exporter.close().await.unwrap();
+        exporter.close().await.unwrap();
+        assert_eq!(server.read_line(&mut String::new()).await.unwrap(), 0);
+    }
+
+    /// The first write after the end of the server would have no error.
+    #[tokio::test]
+    async fn a_closed_connection_is_made_again() {
+        let (listener, exporter) = listen().await;
+        exporter.export_batch(&[event("1")]).await.unwrap();
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        assert_eq!(users(&mut server, 1).await, ["1"]);
+        drop(server);
+        let closed = async {
             loop {
-                let mut chunk = [0u8; 1024];
-                match socket.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                        // Process complete lines
-                        while let Some(pos) = buffer.find('\n') {
-                            let line = buffer[..pos].to_string();
-                            buffer.drain(..=pos);
-                            received_lines.push(line);
-                        }
-                    }
-                    Err(_) => break,
+                let mut connection = exporter.connection.lock().await;
+                if is_closed(&mut **connection.as_mut().unwrap()) {
+                    return;
+                }
+                drop(connection);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, closed).await.unwrap();
+        exporter.export_batch(&[event("2")]).await.unwrap();
+        let mut server = BufReader::new(listener.accept().await.unwrap().0);
+        assert_eq!(users(&mut server, 1).await, ["2"]);
+
+        drop((server, listener));
+        let error = async {
+            loop {
+                if let Err(error) = exporter.export_batch(&[event("3")]).await {
+                    return error;
                 }
             }
-            received_lines
-        });
-
-        (addr, handle)
+        };
+        let error = tokio::time::timeout(WAIT, error).await.unwrap();
+        assert_eq!(error.written, 0);
     }
 
     #[tokio::test]
-    async fn test_logstash_exporter_creation() {
-        let exporter = LogstashExporter::new("localhost", 5044);
-        assert!(exporter.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_logstash_exporter_invalid_host() {
-        let exporter = LogstashExporter::new("", 5044);
-        assert!(exporter.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_host_validation() {
-        // Valid hostnames
-        assert!(LogstashExporter::new("localhost", 5044).is_ok());
-        assert!(LogstashExporter::new("logstash.example.com", 5044).is_ok());
-        assert!(LogstashExporter::new("my-server-01.internal.example.com", 5044).is_ok());
-
-        // Valid IP addresses
-        assert!(LogstashExporter::new("127.0.0.1", 5044).is_ok());
-        assert!(LogstashExporter::new("192.168.1.100", 5044).is_ok());
-        assert!(LogstashExporter::new("::1", 5044).is_ok());
-        assert!(LogstashExporter::new("2001:db8::1", 5044).is_ok());
-
-        // Invalid hostnames
-        assert!(LogstashExporter::new("", 5044).is_err());
-        assert!(LogstashExporter::new("-invalid", 5044).is_err());
-        assert!(LogstashExporter::new("invalid-", 5044).is_err());
-        assert!(LogstashExporter::new("invalid..host", 5044).is_err());
-        assert!(LogstashExporter::new("invalid host with spaces", 5044).is_err());
-        assert!(LogstashExporter::new("invalid@host", 5044).is_err());
-    }
-
-    #[tokio::test]
-    async fn test_with_tls() {
-        let exporter = LogstashExporter::new("localhost", 5044)
-            .unwrap()
-            .with_tls(true);
-        assert!(exporter.use_tls);
-        assert!(exporter.tls_connector.is_some());
-
-        let exporter = LogstashExporter::new("localhost", 5044)
-            .unwrap()
-            .with_tls(false);
-        assert!(!exporter.use_tls);
-        assert!(exporter.tls_connector.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_format_event() {
-        let exporter = LogstashExporter::new("localhost", 5044).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::AuthSuccess,
-            "alice".to_string(),
-            "session-123".to_string(),
-        );
-
-        let formatted = exporter.format_event(&event).unwrap();
-
-        // Should be valid JSON ending with newline
-        assert!(formatted.ends_with('\n'));
-        let json_part = formatted.trim_end();
-        assert!(serde_json::from_str::<serde_json::Value>(json_part).is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_export_single_event() {
-        let (addr, server_handle) = mock_logstash_server().await;
-
-        let exporter = LogstashExporter::new(&addr.ip().to_string(), addr.port()).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::SessionStart,
-            "bob".to_string(),
-            "session-456".to_string(),
-        );
-
-        let result = exporter.export(event).await;
-        assert!(result.is_ok());
-
-        // Close connection to trigger server to finish
-        exporter.close().await.unwrap();
-
-        let received = server_handle.await.unwrap();
-        assert_eq!(received.len(), 1);
-        assert!(received[0].contains("session-456"));
-        assert!(received[0].contains("bob"));
-    }
-
-    #[tokio::test]
-    async fn test_export_batch() {
-        let (addr, server_handle) = mock_logstash_server().await;
-
-        let exporter = LogstashExporter::new(&addr.ip().to_string(), addr.port()).unwrap();
-
-        let events = vec![
-            AuditEvent::new(
-                EventType::AuthSuccess,
-                "user1".to_string(),
-                "session-1".to_string(),
-            ),
-            AuditEvent::new(
-                EventType::FileUploaded,
-                "user2".to_string(),
-                "session-2".to_string(),
-            )
-            .with_result(EventResult::Success),
-            AuditEvent::new(
-                EventType::SessionEnd,
-                "user3".to_string(),
-                "session-3".to_string(),
-            ),
-        ];
-
-        let result = exporter.export_batch(&events).await;
-        assert!(result.is_ok());
-
-        exporter.close().await.unwrap();
-
-        let received = server_handle.await.unwrap();
-        assert_eq!(received.len(), 3);
-        assert!(received[0].contains("session-1"));
-        assert!(received[1].contains("session-2"));
-        assert!(received[2].contains("session-3"));
-    }
-
-    #[tokio::test]
-    async fn test_connection_timeout() {
-        // Use a non-routable IP to trigger timeout
-        let exporter = LogstashExporter::new("192.0.2.1", 5044).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::AuthSuccess,
-            "test".to_string(),
-            "session-test".to_string(),
-        );
-
-        let result = exporter.export(event).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_flush() {
-        let (addr, server_handle) = mock_logstash_server().await;
-
-        let exporter = LogstashExporter::new(&addr.ip().to_string(), addr.port()).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::CommandExecuted,
-            "charlie".to_string(),
-            "session-789".to_string(),
-        );
-
-        exporter.export(event).await.unwrap();
-        let result = exporter.flush().await;
-        assert!(result.is_ok());
-
-        exporter.close().await.unwrap();
-        server_handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_close() {
-        let (addr, _server_handle) = mock_logstash_server().await;
-
-        let exporter = LogstashExporter::new(&addr.ip().to_string(), addr.port()).unwrap();
-
-        // Connect by sending an event
-        let event = AuditEvent::new(
-            EventType::SessionStart,
-            "dave".to_string(),
-            "session-101".to_string(),
-        );
-        exporter.export(event).await.unwrap();
-
-        // Close should succeed
-        let result = exporter.close().await;
-        assert!(result.is_ok());
-
-        // Close again should also succeed (idempotent)
-        let result = exporter.close().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_json_lines_format() {
-        let exporter = LogstashExporter::new("localhost", 5044).unwrap();
-
-        let ip: IpAddr = "192.168.1.100".parse().unwrap();
-        let event = AuditEvent::new(
-            EventType::FileDownloaded,
-            "eve".to_string(),
-            "session-202".to_string(),
-        )
-        .with_client_ip(ip)
-        .with_bytes(2048);
-
-        let formatted = exporter.format_event(&event).unwrap();
-
-        // Verify JSON Lines format
-        assert!(formatted.ends_with('\n'));
-        let lines: Vec<&str> = formatted.lines().collect();
-        assert_eq!(lines.len(), 1);
-
-        // Parse and verify content
-        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(parsed["user"], "eve");
-        assert_eq!(parsed["session_id"], "session-202");
-        assert_eq!(parsed["bytes"], 2048);
+    async fn a_server_that_does_not_read_is_an_error() {
+        let (listener, mut exporter) = listen().await;
+        exporter.limit = Duration::from_millis(200);
+        let events = vec![event("1").with_details(&"x".repeat(1000)); 1000];
+        exporter.connect().await.unwrap();
+        let _server = listener.accept().await.unwrap();
+        let fill = async {
+            loop {
+                if let Err(error) = exporter.export_batch(&events).await {
+                    return error.to_string();
+                }
+            }
+        };
+        let error = tokio::time::timeout(WAIT, fill).await.unwrap();
+        assert_eq!(error, "The server does not read");
     }
 }

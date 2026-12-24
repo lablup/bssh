@@ -204,7 +204,7 @@ fn display_paragraph(text: &str) -> String {
 /// Characters that are not control characters but are invisible or change the
 /// order of the text around them, so what is shown is not what was sent.
 /// Joiners are not listed, because some scripts and emoji need them.
-fn is_deceptive(character: char) -> bool {
+pub(crate) fn is_deceptive(character: char) -> bool {
     matches!(
         character,
         '\u{ad}'
