@@ -38,7 +38,10 @@ use tokio::time::timeout;
 
 #[path = "common/always_reading.rs"]
 mod always_reading;
+#[path = "common/unused_port.rs"]
+mod unused_port;
 use always_reading::always_reading;
+use unused_port::unused_port;
 
 /// Far more than everything here takes, for busy machines.
 const LIMIT: Duration = Duration::from_secs(120);
@@ -71,13 +74,6 @@ impl Drop for TestServer {
 fn write_private(path: &Path, content: &[u8]) {
     std::fs::write(path, content).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-}
-
-fn free_address() -> SocketAddr {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 
 impl TestServer {
@@ -118,7 +114,7 @@ impl TestServer {
                 env: Default::default(),
             }]);
         let config = change(config).build();
-        let address = free_address();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
         let task = tokio::spawn(async move {
             BsshServer::new(config).run_at(address).await.unwrap();
         });
@@ -871,7 +867,7 @@ async fn the_server_survives_a_lack_of_file_descriptors() {
     let config = directory.path().join("config.yaml");
     let content = format!("server:\n  host_keys: [\"{}\"]\n", key.display());
     write_private(&config, content.as_bytes());
-    let address = free_address();
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
     let mut server = tokio::process::Command::new("/bin/sh")
         .args(["-c", "ulimit -n 40 && exec \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_bssh-server"))

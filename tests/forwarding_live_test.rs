@@ -28,7 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "common/always_reading.rs"]
 mod always_reading;
+#[path = "common/unused_port.rs"]
+mod unused_port;
 use always_reading::always_reading;
+use unused_port::unused_port;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -525,15 +528,6 @@ impl EchoServer {
     }
 }
 
-async fn unused_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("reserve test port")
-        .local_addr()
-        .expect("reserved port")
-        .port()
-}
-
 async fn echo_round_trip(stream: &mut TcpStream, payload: &[u8]) {
     stream
         .write_all(payload)
@@ -611,8 +605,8 @@ fn connection_config(
 async fn local_remote_dynamic_share_one_auth_and_teardown_without_leaks() {
     let ssh = TestSshServer::start().await;
     let echo = EchoServer::start().await;
-    let local_port = unused_port().await;
-    let dynamic_port = unused_port().await;
+    let local_port = unused_port();
+    let dynamic_port = unused_port();
     let config = SshConfig::parse(&format!(
         "Host target\n    LocalForward {local_port} 127.0.0.1:{}\n    DynamicForward {dynamic_port}\n    RemoteForward 127.0.0.1:0 127.0.0.1:{}\n    ExitOnForwardFailure yes\n",
         echo.address.port(),
@@ -711,8 +705,8 @@ async fn local_remote_dynamic_share_one_auth_and_teardown_without_leaks() {
 async fn combined_cli_and_config_plan_carries_live_data() {
     let ssh = TestSshServer::start().await;
     let echo = EchoServer::start().await;
-    let local_port = unused_port().await;
-    let dynamic_port = unused_port().await;
+    let local_port = unused_port();
+    let dynamic_port = unused_port();
     let config = SshConfig::parse(&format!(
         "Host target\n    LocalForward {local_port} 127.0.0.1:{}\n    ExitOnForwardFailure yes\n",
         echo.address.port()
@@ -909,7 +903,7 @@ async fn exit_on_forward_failure_controls_session_start_without_reauthentication
 async fn pty_session_keeps_forwarding_alive_until_client_disconnect() {
     let ssh = TestSshServer::start().await;
     let echo = EchoServer::start().await;
-    let local_port = unused_port().await;
+    let local_port = unused_port();
     let config = connection_config(
         vec![ForwardingDirective::Local(format!(
             "{local_port}:127.0.0.1:{}",
@@ -961,7 +955,7 @@ async fn high_level_command_paths_disconnect_and_release_forwarding() {
     let echo = EchoServer::start().await;
     let password = Arc::new(Password::new("test".to_string()).expect("test SSH password"));
 
-    let normal_port = unused_port().await;
+    let normal_port = unused_port();
     let normal_connection = connection_config(
         vec![ForwardingDirective::Local(format!(
             "{normal_port}:127.0.0.1:{}",
@@ -977,7 +971,7 @@ async fn high_level_command_paths_disconnect_and_release_forwarding() {
         .expect("normal command execution");
     assert_listener_released(normal_port).await;
 
-    let streaming_port = unused_port().await;
+    let streaming_port = unused_port();
     let streaming_connection = connection_config(
         vec![ForwardingDirective::Local(format!(
             "{streaming_port}:127.0.0.1:{}",
@@ -994,7 +988,7 @@ async fn high_level_command_paths_disconnect_and_release_forwarding() {
         .expect("streaming command execution");
     assert_listener_released(streaming_port).await;
 
-    let sudo_port = unused_port().await;
+    let sudo_port = unused_port();
     let sudo_connection = connection_config(
         vec![ForwardingDirective::Local(format!(
             "{sudo_port}:127.0.0.1:{}",
@@ -1093,7 +1087,7 @@ async fn carry_large_data(server_always_reads: bool) {
     };
     let echo = EchoServer::start().await;
     let target = format!("127.0.0.1:{}", echo.address.port());
-    let local_port = unused_port().await;
+    let local_port = unused_port();
     let config = connection_config(
         vec![
             ForwardingDirective::Local(format!("{local_port}:{target}")),
