@@ -31,7 +31,7 @@ pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
     }
     let patterns = tokenize(value, 0)?;
     // OpenSSH accepts a line with only a comment after the keyword.
-    if value.is_empty() {
+    if value.is_empty() || patterns.iter().any(String::is_empty) {
         anyhow::bail!("Include directive requires at least one path");
     }
     Ok(Some(patterns))

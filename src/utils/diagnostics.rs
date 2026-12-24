@@ -24,13 +24,18 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use tracing_subscriber::fmt::MakeWriter;
 
-static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+mod queue;
+
+use queue::Wait;
+pub(crate) use queue::{abandon_rest, hold_writers, release_writers};
+
+static LOG_FILE: Mutex<Option<Arc<File>>> = Mutex::new(None);
 static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
 static MAY_LEAVE_WORKER: AtomicBool = AtomicBool::new(false);
 
@@ -46,11 +51,33 @@ pub fn set_quiet_warnings(quiet: bool) {
 /// Let a diagnostic that waits for its reader hand the other tasks of its
 /// runtime thread to another thread.
 ///
+/// Such diagnostics are then written by a thread of their own, and Ctrl+C ends
+/// the wait for them while hosts are processed. An exit writes the lines that
+/// Ctrl+C left, and gives others that still wait only a short time.
+///
 /// Only for programs that run bssh on a multi-threaded runtime and never in a
 /// `LocalSet`, where handing tasks over panics. Nothing tells the two apart
 /// beforehand, so this is off unless the program asks for it.
 pub fn allow_leaving_workers() {
+    queue::finish_at_exit();
     MAY_LEAVE_WORKER.store(true, Ordering::Relaxed);
+}
+
+/// Give Ctrl+C its default action back, unless it is ignored.
+///
+/// A handler that tokio installed stays for the rest of the process. When nothing
+/// listens anymore, bssh would not react to Ctrl+C while a last message waits
+/// for its reader.
+#[cfg(unix)]
+pub fn restore_ctrl_c() {
+    use nix::sys::signal::{SigHandler, Signal, signal};
+
+    // SAFETY: neither action runs code of this process.
+    unsafe {
+        if let Ok(SigHandler::SigIgn) = signal(Signal::SIGINT, SigHandler::SigDfl) {
+            let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+        }
+    }
 }
 
 /// Open `path` as the destination for subsequent bssh diagnostics.
@@ -71,8 +98,20 @@ pub fn set_log_file(path: &Path) -> Result<()> {
     let mut destination = LOG_FILE
         .lock()
         .map_err(|_| anyhow::anyhow!("diagnostic log lock is poisoned"))?;
-    *destination = Some(file);
+    *destination = Some(Arc::new(file));
     Ok(())
+}
+
+/// Write no more diagnostics, except to the file of [`set_log_file`].
+///
+/// For a process in the background, whose standard error may still belong to a
+/// remote command or to a reader that waits for its end.
+#[cfg(unix)]
+pub fn discard_unless_in_file() -> Result<()> {
+    if has_log_file() {
+        return Ok(());
+    }
+    set_log_file(Path::new("/dev/null"))
 }
 
 /// Return whether diagnostics currently target an explicitly selected file.
@@ -84,14 +123,21 @@ pub fn has_log_file() -> bool {
 }
 
 /// Nobody may read standard error, and then this never returns. The caller waits,
-/// but with [`allow_leaving_workers`] no other task of the runtime does, such as
-/// the one that hears Ctrl+C.
-fn write(bytes: &[u8]) -> io::Result<()> {
-    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) && may_block() {
-        leaving_the_worker(|| write_now(bytes))
-    } else {
-        write_now(bytes)
+/// but with [`allow_leaving_workers`] no other task of the runtime does, and
+/// [`release_writers`] ends the wait.
+fn write(bytes: &[u8], wait: Wait) -> io::Result<()> {
+    if MAY_LEAVE_WORKER.load(Ordering::Relaxed) {
+        let destination = LOG_FILE
+            .lock()
+            .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?
+            .clone();
+        if may_block(destination.as_deref())
+            && let Some(is_written) = queue::add(destination, bytes, wait)
+        {
+            return leaving_the_worker(|| is_written.recv().unwrap_or(Ok(())));
+        }
     }
+    write_now(bytes)
 }
 
 fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
@@ -111,15 +157,12 @@ fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
 /// That is so for everything but a file on disk. Asking a pipe whether it is
 /// ready does not help: other tasks may fill it before the write, and a named
 /// pipe on macOS says yes although the write then waits.
-fn may_block() -> bool {
-    let Ok(destination) = LOG_FILE.try_lock() else {
-        return true;
-    };
+fn may_block(log_file: Option<&File>) -> bool {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd as _;
 
-        let is_on_disk = match destination.as_ref() {
+        let is_on_disk = match log_file {
             Some(file) => is_regular_file(file.as_fd()),
             None => is_regular_file(io::stderr().as_fd()),
         };
@@ -127,7 +170,7 @@ fn may_block() -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = destination;
+        let _ = log_file;
         true
     }
 }
@@ -142,10 +185,10 @@ fn is_regular_file(descriptor: std::os::fd::BorrowedFd<'_>) -> bool {
 }
 
 fn write_now(bytes: &[u8]) -> io::Result<()> {
-    let mut destination = LOG_FILE
+    let destination = LOG_FILE
         .lock()
         .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?;
-    if let Some(file) = destination.as_mut() {
+    if let Some(mut file) = destination.as_deref() {
         file.write_all(bytes)?;
         file.flush()
     } else {
@@ -157,10 +200,20 @@ fn write_now(bytes: &[u8]) -> io::Result<()> {
 
 /// Write one human-facing diagnostic line to the configured destination.
 pub fn write_line(arguments: fmt::Arguments<'_>) {
+    write_line_and_wait(arguments, Wait::UntilReleased);
+}
+
+/// Write a message and return when it is written, also after
+/// [`release_writers`].
+pub(crate) fn write_message(arguments: fmt::Arguments<'_>) {
+    write_line_and_wait(arguments, Wait::UntilWritten);
+}
+
+fn write_line_and_wait(arguments: fmt::Arguments<'_>, wait: Wait) {
     let mut line = String::new();
     if fmt::write(&mut line, arguments).is_ok() {
         line.push('\n');
-        let _ = write(line.as_bytes());
+        let _ = write(line.as_bytes(), wait);
     }
 }
 
@@ -187,7 +240,7 @@ impl Write for DiagnosticWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let result = write(&self.buffer);
+        let result = write(&self.buffer, Wait::UntilReleased);
         if result.is_ok() {
             self.buffer.clear();
         }

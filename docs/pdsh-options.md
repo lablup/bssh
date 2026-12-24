@@ -234,8 +234,8 @@ pdsh -w production -k "apply-security-patch.sh"
 # Database schema migration (must succeed on all)
 pdsh -w db-cluster -k "migrate-schema.sql"
 
-# Combined with --require-all-success
-pdsh -w hosts -k --require-all-success "health-check.sh"
+# Combined with --require-all-success (not in pdsh mode)
+bssh -H hosts --fail-fast --require-all-success "health-check.sh"
 ```
 
 ## Timeout Options
@@ -629,6 +629,8 @@ pdsh --help
 - Returns the **largest** exit code from any host
 - If all succeed (exit 0), returns 0
 - If any fail, returns the highest failure code
+- A host that cannot be reached counts as 1
+- Cannot be combined with `--require-all-success` or `--check-all-nodes`
 
 **Syntax**:
 ```bash
@@ -656,7 +658,7 @@ fi
 
 **bssh Native**: `--require-all-success`
 
-**pdsh Compat**: `--require-all-success`
+**pdsh Compat**: not available, use `-S`
 
 **Behavior**:
 - Returns 0 only if **all** hosts succeed
@@ -665,16 +667,16 @@ fi
 
 **Syntax**:
 ```bash
-pdsh -w hosts --require-all-success "command"
+bssh -H hosts --require-all-success "command"
 ```
 
 **Examples**:
 ```bash
 # Health check requiring all to pass
-pdsh -w production --require-all-success "health-check.sh"
+bssh -H production --require-all-success "health-check.sh"
 
 # Combined with fail-fast
-pdsh -w hosts -k --require-all-success "critical-operation.sh"
+bssh -H hosts --fail-fast --require-all-success "critical-operation.sh"
 ```
 
 ### `--check-all-nodes` [bssh Extension]
@@ -683,7 +685,7 @@ pdsh -w hosts -k --require-all-success "critical-operation.sh"
 
 **bssh Native**: `--check-all-nodes`
 
-**pdsh Compat**: `--check-all-nodes`
+**pdsh Compat**: not available
 
 **Behavior**:
 - Returns main rank's exit code if main rank fails
@@ -692,7 +694,7 @@ pdsh -w hosts -k --require-all-success "critical-operation.sh"
 
 **Syntax**:
 ```bash
-pdsh -w hosts --check-all-nodes "mpirun ./simulation"
+bssh -H hosts --check-all-nodes "mpirun ./simulation"
 ```
 
 ## Options Not Supported

@@ -18,8 +18,10 @@
 
 #![cfg(unix)]
 
+use std::io::Read as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -33,7 +35,8 @@ mod ssh_server;
 mod terminal;
 
 use client::{Client, kinds, pause, saved_files, two_hosts, wait_until};
-use ssh_server::{TestServer, closed_port, has_received, numbered_lines, workspace};
+use ssh_server::{TestServer, closed_port, has_received, new_key, numbered_lines, workspace};
+use terminal::Workspace;
 
 // ------------------------------------------------------------- blocked output
 
@@ -148,6 +151,84 @@ async fn ctrl_c_ends_a_run_whose_log_is_a_pipe_that_fills_up() {
     assert!(status.code() == Some(130) || status.signal() == Some(libc::SIGINT));
 }
 
+/// How many threads `process` has.
+fn thread_count(process: u32) -> usize {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_dir(format!("/proc/{process}/task"))
+            .map_or(0, |threads| threads.count());
+    }
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-M", "-p", &process.to_string()])
+        .output()
+        .unwrap();
+    // The first line names the columns.
+    output.stdout.iter().filter(|byte| **byte == b'\n').count() - 1
+}
+
+/// Every task that waits for the reader takes a thread, and the runtime has only
+/// 512 for that. Nothing of it runs anymore once they are used up.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_run_with_more_waiting_tasks_than_threads() {
+    let to_log = &["-E", "log"][..];
+    for options in [&[][..], to_log] {
+        let server = TestServer::default();
+        let work = Workspace::new();
+        work.write_key("id", &new_key());
+        work.config(
+            &[("h*", server.start().await)],
+            "    IdentityFile ~/id\n    IdentitiesOnly yes",
+        );
+        let path = work.root.join("log");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Opening both ends at once does not wait for the other.
+        let _log = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let hosts = [
+            "-vvv",
+            "-H",
+            "h[1-600]",
+            "--parallel",
+            "600",
+            "--stream",
+            "run",
+        ];
+        let mut client = Client::start(&work, &[options, &hosts].concat());
+        let process = client.child.id();
+        wait_until(|| thread_count(process) > 500).await;
+        pause(500).await;
+        let status = client.wait_and(Client::interrupt).await;
+        assert_eq!(status.code(), Some(130), "{options:?}");
+    }
+}
+
+/// Ctrl+C lets the waiting tasks go on without their lines being written yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_press_drops_no_line_of_the_log() {
+    let server = TestServer::default();
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    work.config(
+        &[("h*", server.start().await)],
+        "    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
+    let args = ["-vvv", "-H", "h[1-40]", "--parallel", "40", "true"];
+    let mut client = Client::start(&work, &args);
+    let process = client.child.id();
+    wait_until(|| thread_count(process) > 40).await;
+    pause(500).await;
+    client.interrupt();
+    pause(500).await;
+    let (code, log) = client.exit_code_and_errors().await;
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("Press Ctrl+C again"), "{log}");
+    for line in ["kex: algorithm:", "userauth_success"] {
+        assert_eq!(log.matches(line).count(), 40, "{line}: {log}");
+    }
+}
+
 /// The task of the host then blocks the only thread of the runtime while it
 /// writes the note about the new key.
 #[tokio::test(flavor = "multi_thread")]
@@ -230,6 +311,29 @@ async fn a_closed_pipe_ends_the_hosts_without_a_message() {
         let end = client.exit_code_and_errors().await;
         assert_eq!(end, (Some(expected), String::new()), "{mode:?}");
         wait_until(has_received(&logs, "disconnected", hosts)).await;
+    }
+}
+
+/// A line that waits for the reader of the messages must not keep the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
+    for (mode, expected) in [(STREAM, 141), (SSH, 255)] {
+        let (work, _) = two_hosts(TestServer::default()).await;
+        let mut client = Client::start(&work, &[&["-vvv"], mode, &["flood"]].concat());
+        let mut messages = client.stderr.take().unwrap();
+        let has_output = Arc::new(AtomicBool::new(false));
+        let is_enough = has_output.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            while !is_enough.load(Ordering::Relaxed) && messages.read(&mut [0; 512]).unwrap() > 0 {}
+            messages
+        });
+        client.read_until("x").await;
+        has_output.store(true, Ordering::Relaxed);
+        let _unread = reader.await.unwrap();
+        pause(500).await;
+        assert!(client.child.try_wait().unwrap().is_none(), "{mode:?}");
+        drop(client.stdout.take());
+        assert_eq!(client.exit_code().await, Some(expected), "{mode:?}");
     }
 }
 

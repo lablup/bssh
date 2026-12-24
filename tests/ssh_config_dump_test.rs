@@ -383,7 +383,7 @@ fn raw_dump_errors_use_status_255_and_post_destination_log_sink() {
 
 #[test]
 fn stdio_forward_validates_ipv6_ports_and_services_without_dns() {
-    for target in ["[::1]:22", "host:ssh", "host:22"] {
+    for target in ["[::1]:22", "[fe80::1%eth0]:22", "host:ssh", "host:22"] {
         let output = run(&["-GF", "none", "-W", target, "host"]);
         assert!(
             output.status.success(),
@@ -391,7 +391,12 @@ fn stdio_forward_validates_ipv6_ports_and_services_without_dns() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    for target in ["::1:22", "host:0", "host:definitely-not-a-service"] {
+    for target in [
+        "::1:22",
+        "[fe80::1%a b]:22",
+        "host:0",
+        "host:definitely-not-a-service",
+    ] {
         let output = run(&["-GF", "none", "-W", target, "host"]);
         assert_eq!(output.status.code(), Some(255), "{target}");
     }
@@ -429,6 +434,41 @@ fn direct_algorithm_and_inverse_flags_have_openssh_priority() {
         assert!(
             String::from_utf8_lossy(&output.stdout).contains(&format!("requesttty {expected}\n"))
         );
+    }
+}
+
+/// All of them separate the keyword from its values, in every kind of line.
+#[test]
+fn tabs_and_spaces_around_an_equals_sign_change_nothing() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("config");
+    let included = directory.path().join("included");
+    for sep in [" ", "\t", "=", " = ", "\t=\t"] {
+        fs::write(&included, format!("Port{sep}77\n")).unwrap();
+        let include = format!(
+            "  Include{sep}{}\nHost{sep}*\n  Port{sep}22",
+            path(&included)
+        );
+        for (lines, port) in [
+            (format!("Host{sep}node\n{include}"), 77),
+            (format!("Host{sep}other\n{include}"), 22),
+            (format!("Match{sep}host node\n{include}"), 77),
+            (format!("Match{sep}host other\n{include}"), 22),
+            (format!("Match{sep}all\n{include}"), 77),
+            // In effect in the second pass only, when the port is known.
+            (format!("Match{sep}final\n{include}"), 22),
+            (
+                format!("HostName{sep}a.b\nUser{sep}u\nMatch{sep}host a.b user u\n{include}"),
+                77,
+            ),
+        ] {
+            fs::write(&config, &lines).unwrap();
+            let output = run(&["-G", "-F", path(&config), "node"]);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let errors = String::from_utf8(output.stderr).unwrap();
+            let expected = format!("\nport {port}\n");
+            assert!(stdout.contains(&expected), "{lines:?}: {stdout}{errors}");
+        }
     }
 }
 
@@ -598,6 +638,88 @@ fn cli_hostname_and_user_drive_streaming_include_and_match_selection() {
     assert!(stdout.contains("port 2202\n"));
 }
 
+/// `files_of_common_systems_apply_to_all_hosts` covers the default files. These
+/// keywords of the same systems are not in them.
+#[test]
+fn keywords_of_distributions_do_not_end_the_dump() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        "Host *
+    ProtocolKeepAlives 5
+    SetupTimeOut 5
+    UseBlacklistedKeys no
+    AppleMultiPath no
+    RSAMinSize 3072
+",
+    )
+    .unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    assert!(!errors.contains("Unknown"), "{errors}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "protocolkeepalives 5\n",
+        "setuptimeout 5\n",
+        // The current name.
+        "requiredrsasize 3072\n",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+
+    // Nobody knows this one.
+    fs::write(&config, "Host *\n    GSSAPINonsense yes\n").unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    assert_eq!(output.status.code(), Some(255));
+}
+
+/// A script may pass a variable that is not set.
+#[test]
+fn an_empty_address_or_identity_on_the_command_line_is_ignored() {
+    let output = run(&["-GF", "none", "-b", "", "-i", "", "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("bindaddress"), "{stdout}");
+    for option in ["-l", "-S", "-c"] {
+        let output = run(&["-GF", "none", option, "", "host"]);
+        assert_eq!(output.status.code(), Some(255), "{option}");
+    }
+}
+
+/// ssh_config needs two values where these options have one.
+#[test]
+fn forwards_of_the_command_line_are_dumped_with_their_targets() {
+    for (option, spec, expected) in [
+        (
+            "-L",
+            "8080:localhost:80",
+            "localforward 8080 localhost:80\n",
+        ),
+        (
+            "-L",
+            "[::1]:8080:[::1]:80",
+            "localforward [::1]:8080 [::1]:80\n",
+        ),
+        ("-L", "/run/a:/run/b", "localforward /run/a /run/b\n"),
+        (
+            "-R",
+            "8080:localhost:80",
+            "remoteforward 8080 localhost:80\n",
+        ),
+        ("-R", "8080", "remoteforward 8080\n"),
+    ] {
+        let output = run(&["-GF", "none", option, spec, "host"]);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(expected), "{spec}: {stdout} {errors}");
+    }
+    let output = run(&["-GF", "none", "-L", "8080", "host"]);
+    assert_eq!(output.status.code(), Some(255));
+}
+
 #[test]
 fn stdio_forward_clear_removes_rendered_explicit_forwards() {
     let directory = tempdir().unwrap();
@@ -681,4 +803,41 @@ fn the_large_groups_of_openssh_are_shown_and_others_can_be_added() {
     expected.push("diffie-hellman-group15-sha512".to_string());
     let option = "KexAlgorithms=+diffie-hellman-group15-sha512";
     assert_eq!(kex(&["-o", option]), expected);
+}
+
+/// An error prints parts of the line, which must not control the terminal.
+#[test]
+fn errors_escape_the_control_characters_of_a_line() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    let included = directory.path().join("included");
+    for line in [
+        "Bad\u{1b}[31mKeyword yes",
+        "Port \u{1b}[31m22",
+        "StrictHostKeyChecking \u{1b}[31myes",
+        "LocalForward \u{1b}[31m",
+        "Match \u{1b}[31mall",
+        "Host \"\u{1b}[31m",
+        "Include \"\u{1b}[31m",
+        "Include ${\u{1b}[31m}",
+    ] {
+        for (main, rest) in [
+            (line.to_string(), ""),
+            (format!("Include {}", path(&included)), line),
+        ] {
+            fs::write(&config, main).unwrap();
+            fs::write(&included, rest).unwrap();
+            for arguments in [
+                &["-GF", path(&config), "host"][..],
+                &["-F", path(&config), "-H", "127.0.0.1:1", "true"],
+            ] {
+                let output = run(arguments);
+                assert!(!output.status.success(), "{line:?}");
+                let errors = String::from_utf8_lossy(&output.stderr);
+                let is_control = |character: char| character.is_control() && character != '\n';
+                assert!(!errors.contains(is_control), "{line:?}: {errors:?}");
+                assert!(!output.stdout.contains(&0x1b), "{line:?}");
+            }
+        }
+    }
 }

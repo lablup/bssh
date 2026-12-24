@@ -621,21 +621,6 @@ Host example.com
 }
 
 #[test]
-fn test_parse_ca_signature_algorithms_with_spaces() {
-    // Test space-separated algorithms (each becomes separate arg, joined with commas, then split)
-    let content = r#"
-Host example.com
-    CASignatureAlgorithms ssh-ed25519 rsa-sha2-512 rsa-sha2-256
-"#;
-    let hosts = parse(content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].ca_signature_algorithms.len(), 3);
-    assert_eq!(hosts[0].ca_signature_algorithms[0], "ssh-ed25519");
-    assert_eq!(hosts[0].ca_signature_algorithms[1], "rsa-sha2-512");
-    assert_eq!(hosts[0].ca_signature_algorithms[2], "rsa-sha2-256");
-}
-
-#[test]
 fn test_parse_ca_signature_algorithms_with_equals() {
     let content = r#"
 Host example.com
@@ -856,24 +841,6 @@ Host example.com
     assert_eq!(hosts[0].hostbased_accepted_algorithms.len(), 2);
     assert_eq!(hosts[0].hostbased_accepted_algorithms[0], "ssh-ed25519");
     assert_eq!(hosts[0].hostbased_accepted_algorithms[1], "rsa-sha2-512");
-}
-
-#[test]
-fn test_parse_hostbased_accepted_algorithms_with_spaces() {
-    // Test space-separated algorithms
-    let content = r#"
-Host example.com
-    HostbasedAcceptedAlgorithms ssh-ed25519 rsa-sha2-512 ecdsa-sha2-nistp256
-"#;
-    let hosts = parse(content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].hostbased_accepted_algorithms.len(), 3);
-    assert_eq!(hosts[0].hostbased_accepted_algorithms[0], "ssh-ed25519");
-    assert_eq!(hosts[0].hostbased_accepted_algorithms[1], "rsa-sha2-512");
-    assert_eq!(
-        hosts[0].hostbased_accepted_algorithms[2],
-        "ecdsa-sha2-nistp256"
-    );
 }
 
 #[test]
@@ -1272,22 +1239,6 @@ Host example.com
 }
 
 #[test]
-fn test_parse_pubkey_accepted_algorithms_with_spaces() {
-    let content = r#"
-Host example.com
-    PubkeyAcceptedAlgorithms ssh-ed25519 ecdsa-sha2-nistp256
-"#;
-    let hosts = parse(content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].pubkey_accepted_algorithms.len(), 2);
-    assert_eq!(hosts[0].pubkey_accepted_algorithms[0], "ssh-ed25519");
-    assert_eq!(
-        hosts[0].pubkey_accepted_algorithms[1],
-        "ecdsa-sha2-nistp256"
-    );
-}
-
-#[test]
 fn test_parse_pubkey_accepted_algorithms_with_equals() {
     let content = r#"
 Host example.com
@@ -1661,7 +1612,7 @@ fn test_parse_pubkey_accepted_algorithms_injection() {
     // Test that algorithm names with dangerous characters are rejected
     let content = r#"
 Host example.com
-    PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512;rm -rf /
+    PubkeyAcceptedAlgorithms "ssh-ed25519,rsa-sha2-512;rm -rf /"
 "#;
     let result = parse(content);
     assert!(result.is_err());

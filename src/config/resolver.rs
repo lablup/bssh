@@ -16,6 +16,7 @@
 
 use anyhow::Result;
 
+use crate::jump::parser::bracket_ipv6;
 use crate::node::{Node, parse_node_spec};
 use crate::ssh::ssh_config::SshConfig;
 
@@ -241,7 +242,7 @@ impl Config {
                     conn_str.push_str(&expand_env_vars(u));
                     conn_str.push('@');
                 }
-                conn_str.push_str(&expand_env_vars(host));
+                conn_str.push_str(&bracket_ipv6(&expand_env_vars(host)));
                 if let Some(p) = port {
                     conn_str.push(':');
                     conn_str.push_str(&p.to_string());
@@ -282,7 +283,7 @@ impl Config {
             "SSH config reference '{}' could not be resolved, using as hostname",
             alias
         );
-        Some((alias.to_string(), None))
+        Some((bracket_ipv6(alias).into_owned(), None))
     }
 
     /// Get jump host for a cluster (cluster-level default).

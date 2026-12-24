@@ -86,6 +86,25 @@ pub fn parse_progress(text: &str) -> Option<f32> {
     None
 }
 
+/// The end of `output`, as much as the last lines take that are looked at here.
+///
+/// The summary does this for every host at each redraw, and a buffer has up to
+/// 10 MB.
+fn end_of(output: &[u8]) -> std::borrow::Cow<'_, str> {
+    const MAX_END: usize = 64 * 1024;
+
+    let end = match output.len().checked_sub(MAX_END) {
+        None | Some(0) => output,
+        // The first line is not complete.
+        Some(start) => {
+            let end = &output[start..];
+            let first = end.iter().position(|byte| *byte == b'\n');
+            &end[first.map_or(end.len(), |index| index + 1)..]
+        }
+    };
+    String::from_utf8_lossy(end)
+}
+
 /// Parse progress from command output buffer
 ///
 /// Looks for progress in the last few lines of output (most recent progress is usually
@@ -100,7 +119,7 @@ pub fn parse_progress(text: &str) -> Option<f32> {
 /// assert_eq!(parse_progress_from_output(output), Some(75.0));
 /// ```
 pub fn parse_progress_from_output(output: &[u8]) -> Option<f32> {
-    let text = String::from_utf8_lossy(output);
+    let text = end_of(output);
 
     // Look for progress in last 20 lines (performance optimization)
     // Take the maximum progress value found
@@ -116,7 +135,7 @@ pub fn parse_progress_from_output(output: &[u8]) -> Option<f32> {
 /// This tries to find meaningful status text near progress indicators,
 /// like "Unpacking packages..." or "Configuring postgresql..."
 pub fn extract_status_message(output: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(output);
+    let text = end_of(output);
 
     // Look for the last non-empty line that contains useful info
     text.lines()
@@ -163,6 +182,21 @@ mod tests {
         assert_eq!(parse_progress("No progress here"), None);
         assert_eq!(parse_progress("Starting..."), None);
         assert_eq!(parse_progress(""), None);
+    }
+
+    #[test]
+    fn only_the_end_of_a_large_output_is_read() {
+        let long = "x".repeat(200_000);
+        for (output, progress, message) in [
+            (format!("{long}\nstep 50%\n"), Some(50.0), Some("step 50%")),
+            // The start of the last line is far away, and it may say anything.
+            (format!("step 50%\n{long}10%"), None, None),
+            (format!("a 7%\n{}", "\n".repeat(9)), Some(7.0), Some("a 7%")),
+        ] {
+            assert_eq!(parse_progress_from_output(output.as_bytes()), progress);
+            let found = extract_status_message(output.as_bytes());
+            assert_eq!(found.as_deref(), message);
+        }
     }
 
     #[test]
