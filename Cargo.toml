@@ -61,7 +61,7 @@ crossterm = "0.29"
 ratatui = "0.30"
 regex = "1.13.2"
 signal-hook = "0.4"
-nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "term"] }
+nix = { version = "0.32", features = ["dir", "fs", "poll", "process", "signal", "term"] }
 smallvec = "1.16.7"
 lru = "0.19.2"
 uuid = { version = "1.30.0", features = ["v4"] }
@@ -114,6 +114,8 @@ surge-ping = "0.9.1"
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The filter of bssh-server compares names as the file system does.
+unicode-normalization = "0.1.25"
 security-framework = "3.7.0"
 # `macos-shared-device` opens devices non-exclusively, as libfido2 does, so a
 # browser can still use the key while bssh has it open.

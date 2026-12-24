@@ -989,10 +989,11 @@ async fn scp_and_sftp_stay_inside_their_root() {
     let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
         .await
         .unwrap();
-    // These links are made with the server itself.
-    sftp.symlink("/dir/top", "/").await.unwrap();
-    let _ = sftp.symlink("/out", "dir/top/../other").await;
-    sftp.symlink("/twice", "/out/new").await.unwrap();
+    // These links are made with the server itself. The target comes first, as
+    // OpenSSH sends it.
+    sftp.symlink("/", "/dir/top").await.unwrap();
+    let _ = sftp.symlink("dir/top/../other", "/out").await;
+    sftp.symlink("/out/new", "/twice").await.unwrap();
     for name in [
         "dir/link/new",
         "dir/new",

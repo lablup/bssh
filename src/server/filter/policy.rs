@@ -21,16 +21,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use super::{FilterResult, Operation, TransferFilter};
-use crate::server::config::{
-    CompositeLogicType, FilterAction, FilterConfig, FilterRule as FilterRuleConfig, MatcherConfig,
-};
-use crate::server::filter::path::{
-    ComponentMatcher, MultiExtensionMatcher, PrefixMatcher, normalize_path,
-};
-use crate::server::filter::pattern::{AllMatcher, CombinedMatcher, GlobMatcher, NotMatcher};
+use super::{FilterResult, Operation, SizeAwareFilter, TransferFilter, compile, spelling};
+use crate::server::config::{FilterAction, FilterConfig};
+use crate::server::filter::path::{SizeMatcher, normalize_path};
 
 /// Trait for path matchers.
 ///
@@ -82,6 +77,9 @@ pub struct FilterRule {
     /// Users this rule applies to.
     /// If `None`, the rule applies to all users.
     pub users: Option<Vec<String>>,
+
+    /// Sizes this rule applies to. It then matches only regular files.
+    pub size: Option<SizeMatcher>,
 }
 
 impl FilterRule {
@@ -93,6 +91,7 @@ impl FilterRule {
             action,
             operations: None,
             users: None,
+            size: None,
         }
     }
 
@@ -114,6 +113,12 @@ impl FilterRule {
         self
     }
 
+    /// Limit the rule to regular files of these sizes.
+    pub fn with_size(mut self, size: SizeMatcher) -> Self {
+        self.size = Some(size);
+        self
+    }
+
     /// Check if this rule applies to the given operation.
     fn applies_to_operation(&self, operation: Operation) -> bool {
         match &self.operations {
@@ -130,12 +135,37 @@ impl FilterRule {
         }
     }
 
-    /// Check if this rule matches the given path, operation, and user.
+    /// Check if this rule matches the given path, operation, and user. The path
+    /// is not a regular file, or its size is not known.
     pub fn matches(&self, path: &Path, operation: Operation, user: &str) -> bool {
+        self.matches_with_size(path, None, operation, user)
+    }
+
+    /// Like [`Self::matches`], for a regular file if there is a `size`.
+    pub fn matches_with_size(
+        &self,
+        path: &Path,
+        size: Option<u64>,
+        operation: Operation,
+        user: &str,
+    ) -> bool {
         self.applies_to_operation(operation)
             && self.applies_to_user(user)
+            && self
+                .size
+                .as_ref()
+                .is_none_or(|rule| size.is_some_and(|size| rule.matches_size(size)))
             && self.matcher.matches(path)
     }
+}
+
+/// What a policy says about one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict<'a> {
+    /// The action.
+    pub result: FilterResult,
+    /// The name of the rule, or `None` for the default action.
+    pub rule: Option<&'a str>,
 }
 
 /// Filter policy engine.
@@ -147,6 +177,10 @@ impl FilterRule {
 pub struct FilterPolicy {
     /// Ordered list of filter rules.
     rules: Vec<FilterRule>,
+
+    /// The same rules for names in the form of [`spelling::same`], where the
+    /// file system takes several spellings for one name. Otherwise empty.
+    respelled: Vec<FilterRule>,
 
     /// Default action when no rules match.
     default_action: FilterResult,
@@ -166,6 +200,7 @@ impl FilterPolicy {
     pub fn new() -> Self {
         Self {
             rules: Vec::new(),
+            respelled: Vec::new(),
             default_action: FilterResult::Allow,
             enabled: true,
         }
@@ -187,14 +222,16 @@ impl FilterPolicy {
     ///
     /// Rules are evaluated in the order they are added.
     pub fn add_rule(mut self, rule: FilterRule) -> Self {
+        if spelling::MATTERS {
+            self.respelled.push(rule.clone());
+        }
         self.rules.push(rule);
         self
     }
 
     /// Add multiple rules to the policy.
-    pub fn add_rules(mut self, rules: impl IntoIterator<Item = FilterRule>) -> Self {
-        self.rules.extend(rules);
-        self
+    pub fn add_rules(self, rules: impl IntoIterator<Item = FilterRule>) -> Self {
+        rules.into_iter().fold(self, Self::add_rule)
     }
 
     /// Get the number of rules in this policy.
@@ -207,190 +244,127 @@ impl FilterPolicy {
         self.default_action
     }
 
-    /// Create a policy from configuration.
-    ///
-    /// Parses the filter configuration and creates matchers for each rule.
-    pub fn from_config(config: &FilterConfig) -> Result<Self> {
-        let mut policy = Self::new().with_enabled(config.enabled);
-
-        if let Some(ref default) = config.default_action {
-            policy.default_action = match default {
-                FilterAction::Allow => FilterResult::Allow,
-                FilterAction::Deny => FilterResult::Deny,
-                FilterAction::Log => FilterResult::Log,
-            };
-        }
-
-        for rule_config in &config.rules {
-            let rule = Self::rule_from_config(rule_config)?;
-            policy.rules.push(rule);
-        }
-
-        Ok(policy)
+    /// Whether a rule depends on the size of the file.
+    pub fn uses_sizes(&self) -> bool {
+        self.rules.iter().any(|rule| rule.size.is_some())
     }
 
-    /// Create a rule from configuration.
-    fn rule_from_config(config: &FilterRuleConfig) -> Result<FilterRule> {
-        // Create matcher based on config - try each type in order
-        let matcher: Box<dyn Matcher> = if let Some(ref composite) = config.composite {
-            Self::matcher_from_composite(composite)?
-        } else if let Some(pattern) = config.pattern.as_ref() {
-            Box::new(
-                GlobMatcher::new(pattern)
-                    .with_context(|| format!("Invalid glob pattern: {}", pattern))?,
-            )
-        } else if let Some(prefix) = config.path_prefix.as_ref() {
-            Box::new(PrefixMatcher::new(prefix.as_str()))
-        } else if let Some(extensions) = config.extensions.as_ref() {
-            Box::new(MultiExtensionMatcher::case_insensitive(extensions.clone()))
-        } else if let Some(directory) = config.directory.as_ref() {
-            Box::new(ComponentMatcher::new(directory.as_str()))
-        } else {
-            anyhow::bail!(
-                "Filter rule must have one of: 'pattern', 'path_prefix', 'extensions', 'directory', or 'composite'"
-            );
-        };
+    /// Create a policy from configuration.
+    ///
+    /// The links in each `path_prefix` are resolved now.
+    ///
+    /// # Errors
+    ///
+    /// All rules that are wrong or could never match, with their settings.
+    pub fn from_config(config: &FilterConfig) -> Result<Self> {
+        Self::compile(config).map_err(|problems| anyhow::anyhow!(problems.join("\n")))
+    }
 
-        // Convert action
-        let action = match config.action {
-            FilterAction::Allow => FilterResult::Allow,
-            FilterAction::Deny => FilterResult::Deny,
-            FilterAction::Log => FilterResult::Log,
-        };
-
-        // Parse operations if specified
-        let operations: Option<Vec<Operation>> =
-            config.operations.as_ref().map(|ops: &Vec<String>| {
-                ops.iter()
-                    .filter_map(|op: &String| {
-                        op.parse::<Operation>()
-                            .map_err(|e| {
-                                tracing::warn!(
-                                    "Unknown operation '{}' in filter config: {}",
-                                    op,
-                                    e
-                                );
-                                e
-                            })
-                            .ok()
-                    })
-                    .collect()
-            });
-
-        Ok(FilterRule {
-            name: config.name.clone(),
-            matcher,
-            action,
-            operations,
-            users: config.users.clone(),
+    /// Like [`Self::from_config`], with each problem on its own.
+    pub(crate) fn compile(config: &FilterConfig) -> Result<Self, Vec<String>> {
+        let mut problems = Vec::new();
+        let rules = compile::rules(&config.rules, str::to_owned, &mut problems);
+        let mut respelled = Vec::new();
+        if spelling::MATTERS && problems.is_empty() {
+            // Rarely a pattern such as `[Z-a]` has a problem only here.
+            respelled = compile::rules(&config.rules, spelling::same, &mut problems);
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        Ok(Self {
+            rules,
+            respelled,
+            default_action: config
+                .default_action
+                .as_ref()
+                .map_or(FilterResult::Allow, FilterResult::from),
+            enabled: config.enabled,
         })
     }
 
-    /// Create a matcher from composite rule configuration.
-    fn matcher_from_composite(
-        config: &crate::server::config::CompositeRuleConfig,
-    ) -> Result<Box<dyn Matcher>> {
-        match config.logic_type {
-            CompositeLogicType::And => {
-                let matchers: Result<Vec<Box<dyn Matcher>>> = config
-                    .matchers
-                    .iter()
-                    .map(Self::matcher_from_config)
-                    .collect();
-                Ok(Box::new(AllMatcher::new(matchers?)))
+    /// What the first rule that matches says, or the default action. `size` is
+    /// that of a regular file.
+    pub fn evaluate(
+        &self,
+        path: &Path,
+        size: Option<u64>,
+        operation: Operation,
+        user: &str,
+    ) -> Verdict<'_> {
+        if !self.enabled {
+            return Verdict {
+                result: FilterResult::Allow,
+                rule: None,
+            };
+        }
+        // Callers resolve the path before. This only makes sure that no rule
+        // sees a path with `..`.
+        let path = normalize_path(path);
+        let first = |rules: &'_ [FilterRule], path: &Path| {
+            let position = rules
+                .iter()
+                .position(|rule| rule.matches_with_size(path, size, operation, user));
+            match position.map(|position| &self.rules[position]) {
+                Some(rule) => Verdict {
+                    result: rule.action,
+                    rule: Some(rule.name.as_deref().unwrap_or("without a name")),
+                },
+                None => Verdict {
+                    result: self.default_action,
+                    rule: None,
+                },
             }
-            CompositeLogicType::Or => {
-                let matchers: Result<Vec<Box<dyn Matcher>>> = config
-                    .matchers
-                    .iter()
-                    .map(Self::matcher_from_config)
-                    .collect();
-                Ok(Box::new(CombinedMatcher::new(matchers?)))
-            }
-            CompositeLogicType::Not => {
-                if let Some(ref matcher_config) = config.matcher {
-                    let inner = Self::matcher_from_config(matcher_config)?;
-                    Ok(Box::new(NotMatcher::new(inner)))
-                } else if let Some(first) = config.matchers.first() {
-                    let inner = Self::matcher_from_config(first)?;
-                    Ok(Box::new(NotMatcher::new(inner)))
-                } else {
-                    anyhow::bail!("NOT composite rule requires a matcher")
-                }
-            }
+        };
+        let verdict = first(&self.rules, &path);
+        if !spelling::MATTERS {
+            return verdict;
+        }
+        let path = spelling::same(&path.to_string_lossy());
+        verdict.stricter(first(&self.respelled, Path::new(&path)))
+    }
+}
+
+impl Verdict<'_> {
+    /// The stricter one, or this one if both are the same.
+    pub fn stricter(self, other: Self) -> Self {
+        if self.result.stricter(other.result) == self.result {
+            self
+        } else {
+            other
         }
     }
+}
 
-    /// Create a matcher from a MatcherConfig.
-    fn matcher_from_config(config: &MatcherConfig) -> Result<Box<dyn Matcher>> {
-        // Handle nested NOT first
-        if let Some(ref not_config) = config.not {
-            let inner = Self::matcher_from_config(not_config)?;
-            return Ok(Box::new(NotMatcher::new(inner)));
-        }
-
-        // Try each matcher type
-        if let Some(ref pattern) = config.pattern {
-            Ok(Box::new(GlobMatcher::new(pattern).with_context(|| {
-                format!("Invalid glob pattern: {}", pattern)
-            })?))
-        } else if let Some(ref prefix) = config.path_prefix {
-            Ok(Box::new(PrefixMatcher::new(prefix.as_str())))
-        } else if let Some(ref extensions) = config.extensions {
-            Ok(Box::new(MultiExtensionMatcher::case_insensitive(
-                extensions.clone(),
-            )))
-        } else if let Some(ref directory) = config.directory {
-            Ok(Box::new(ComponentMatcher::new(directory.as_str())))
-        } else {
-            anyhow::bail!(
-                "Matcher config must have one of: 'pattern', 'path_prefix', 'extensions', 'directory', or 'not'"
-            )
+impl From<&FilterAction> for FilterResult {
+    fn from(action: &FilterAction) -> Self {
+        match action {
+            FilterAction::Allow => Self::Allow,
+            FilterAction::Deny => Self::Deny,
+            FilterAction::Log => Self::Log,
         }
     }
 }
 
 impl TransferFilter for FilterPolicy {
     fn check(&self, path: &Path, operation: Operation, user: &str) -> FilterResult {
-        if !self.enabled {
-            return FilterResult::Allow;
-        }
-
-        // Normalize path to prevent path traversal attacks (e.g., /var/../etc/passwd -> /etc/passwd)
-        // This is a defense-in-depth measure - callers should also validate paths,
-        // but we normalize here to ensure consistent security behavior.
-        let normalized = normalize_path(path);
-        let check_path = normalized.as_path();
-
-        for rule in &self.rules {
-            if rule.matches(check_path, operation, user) {
-                tracing::debug!(
-                    rule_name = ?rule.name,
-                    path = %check_path.display(),
-                    original_path = %path.display(),
-                    operation = %operation,
-                    user = %user,
-                    action = %rule.action,
-                    pattern = %rule.matcher.pattern_description(),
-                    "Filter rule matched"
-                );
-                return rule.action;
-            }
-        }
-
-        tracing::trace!(
-            path = %check_path.display(),
-            operation = %operation,
-            user = %user,
-            action = %self.default_action,
-            "No filter rule matched, using default action"
-        );
-
-        self.default_action
+        self.evaluate(path, None, operation, user).result
     }
 
     fn is_enabled(&self) -> bool {
         self.enabled
+    }
+}
+
+impl SizeAwareFilter for FilterPolicy {
+    fn check_with_size(
+        &self,
+        path: &Path,
+        size: u64,
+        operation: Operation,
+        user: &str,
+    ) -> FilterResult {
+        self.evaluate(path, Some(size), operation, user).result
     }
 }
 
@@ -445,7 +419,8 @@ impl From<FilterPolicy> for SharedFilterPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::filter::path::ExactMatcher;
+    use crate::server::filter::path::{ExactMatcher, PrefixMatcher};
+    use crate::server::filter::pattern::GlobMatcher;
 
     #[test]
     fn test_filter_rule_creation() {

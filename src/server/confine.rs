@@ -23,7 +23,7 @@ const MAX_LINKS: usize = 40;
 /// The place that opening `path` reaches, which need not exist. Unlike
 /// [`std::fs::canonicalize`], this also follows a symbolic link to a place that
 /// does not exist, because creating a file does the same.
-fn real_path(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn real_path(path: &Path) -> io::Result<PathBuf> {
     fn follow(path: &Path, links: &mut usize) -> io::Result<PathBuf> {
         match std::fs::canonicalize(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

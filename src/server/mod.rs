@@ -54,6 +54,7 @@ pub mod exec;
 pub mod filter;
 pub mod handler;
 pub mod limits;
+mod place;
 mod program;
 pub mod program_io;
 pub mod pty;
@@ -78,6 +79,7 @@ use crate::shared::rate_limit::RateLimiter;
 pub use self::config::{ServerConfig, ServerConfigBuilder};
 use self::connections::Connections;
 pub use self::exec::{CommandExecutor, ExecConfig};
+use self::filter::FilterPolicy;
 pub use self::handler::SshHandler;
 pub use self::pty::{PtyConfig as PtyMasterConfig, PtyMaster};
 pub use self::security::{
@@ -296,6 +298,11 @@ impl BsshServer {
         tracing::info!(address = ?addr, "Starting SSH server");
         let russh_config = Arc::new(self.build_russh_config()?);
         let auth_provider = self.config.create_auth_provider()?;
+        let filter = &self.config.filter;
+        let filter = filter
+            .enabled
+            .then(|| FilterPolicy::from_config(filter).map(Arc::new))
+            .transpose()?;
         let socket = TcpListener::bind(addr)
             .await
             .context("Failed to bind to address")?;
@@ -358,6 +365,7 @@ impl BsshServer {
             russh_config,
             sessions: Arc::clone(&self.sessions),
             auth_provider,
+            filter,
             rate_limiter,
             auth_rate_limiter,
             ip_access_control: shared_ip_access,

@@ -292,8 +292,24 @@ boundary for users who may run commands. Give users a shell such as \fBnologin\f
 they should only transfer files.
 .TP
 .B filter
-File transfer filtering (enabled, default_action, rules). This version has no filter:
-the server does not start if \fBenabled\fR is true.
+File transfer filtering (\fBenabled\fR, \fBdefault_action\fR, \fBrules\fR). Each rule has
+an \fBaction\fR (\fBallow\fR, \fBdeny\fR or \fBlog\fR) and conditions, which must all
+match: \fBpattern\fR, \fBpath_prefix\fR, \fBextensions\fR, \fBdirectory\fR,
+\fBcomposite\fR, \fBmin_size\fR, \fBmax_size\fR, \fBoperations\fR and \fBusers\fR.
+The first rule that matches decides, and otherwise \fBdefault_action\fR (default
+\fBallow\fR). The operations are \fBupload\fR, \fBdownload\fR, \fBdelete\fR,
+\fBrename\fR, \fBcreatedir\fR, \fBlistdir\fR, \fBstat\fR, \fBsetstat\fR,
+\fBsymlink\fR and \fBreadlink\fR. Paths are those on the host, after links and
+\fBroot\fR. A client gets "Permission denied" for what is refused, and the log of the
+server names the rule. The server does not start with a rule that is wrong or could
+never match.
+.IP
+The filter covers the built-in SFTP subsystem and the built-in SCP. The server cannot
+look into programs that it starts: \fBscp\fR called by its path or inside a longer
+command, \fBsftp-server\fR started as a command, \fBrsync\fR, \fBcat\fR, and
+everything in a shell. Those have the rights of the account that runs the server. For
+rules that must hold for commands and shells too, use the file permissions of the
+operating system.
 .TP
 .B audit
 Audit logging settings (enabled, exporters). This version writes no audit log: the

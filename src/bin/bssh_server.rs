@@ -19,6 +19,7 @@
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
 use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
+use bssh::server::filter::FilterResult;
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
@@ -366,6 +367,14 @@ fn describe(config: &ServerFileConfig) -> String {
     let mut variables: Vec<_> = config.shell.env.keys().cloned().collect();
     variables.sort_unstable();
     let scp_root = config.scp.root.clone().or_else(|| config.sftp.root.clone());
+    let filter = match (config.filter.enabled, &config.filter.default_action) {
+        (false, _) => state(false).to_string(),
+        (true, action) => format!(
+            "enabled, {} rules, otherwise {}",
+            config.filter.rules.len(),
+            FilterResult::from(&action.clone().unwrap_or_default())
+        ),
+    };
 
     let sections = [
         (
@@ -409,7 +418,7 @@ fn describe(config: &ServerFileConfig) -> String {
                 ("SFTP root", path(&config.sftp.root)),
                 ("SCP", state(config.scp.enabled).to_string()),
                 ("SCP root", path(&scp_root)),
-                ("Filter", state(config.filter.enabled).to_string()),
+                ("Filter", filter),
                 ("Audit log", state(config.audit.enabled).to_string()),
             ],
         ),

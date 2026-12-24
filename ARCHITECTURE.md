@@ -225,10 +225,13 @@ Security features for the SSH server (`src/server/security/`):
 
 ### File Transfer Filter Module
 
-Policy-based filtering infrastructure for SFTP and SCP file transfer operations (`src/server/filter/`). The transfers do not use it yet, so the server does not start with `filter.enabled: true`:
+Policy-based filter for the built-in SFTP and SCP (`src/server/filter/`). Commands and shells are not filtered:
 
 **Structure**:
 - `mod.rs` - `TransferFilter` trait, `Operation` enum, `FilterResult` enum, `NoOpFilter`
+- `compile.rs` - Makes the rules from the configuration, and lists those that are wrong or could never match
+- `gate.rs` - `TransferGate`, which the handlers ask, and `DecisionLog`, which is told each decision
+- `spelling.rs` - Names that macOS takes as the same
 - `policy.rs` - `FilterPolicy` engine, `FilterRule`, `Matcher` trait, `SharedFilterPolicy`
 - `path.rs` - Path-based matchers: `PrefixMatcher`, `ExactMatcher`, `ComponentMatcher`, `ExtensionMatcher`
 - `pattern.rs` - Pattern-based matchers: `GlobMatcher`, `RegexMatcher`, `CombinedMatcher`, `NotMatcher`
@@ -261,6 +264,13 @@ Policy-based filtering infrastructure for SFTP and SCP file transfer operations 
   - Per-operation restrictions
   - Per-user restrictions
   - Named rules for debugging
+
+- **TransferGate**: The policy and the user, as plain data without a reference to the server
+  - Built from the policy that `BsshServer` makes once at the start
+  - `Decision` has the operation, path, target, user, result and rule. `ServerLog` writes refusals and the action `log` to the log of the server
+  - An error during the check refuses the operation
+
+**Paths** (`src/server/place.rs`): with a root or a filter, a path is walked with `openat` and `O_NOFOLLOW`, and links are read and followed by the server. The result is an open directory and a name in it. The filter is asked for all names that the walk found, and the operation uses the same open directory with `openat`, `unlinkat`, `renameat` and so on, so nothing can be exchanged between check and use. Requests with a handle use the open file. Without a root and a filter, the system resolves paths.
 
 **Built-in Matchers**:
 
@@ -311,12 +321,12 @@ filter:
   default_action: allow
   rules:
     - name: block-sensitive-keys
-      pattern: "*.{key,pem}"
+      extensions: ["key", "pem"]
       action: deny
       operations:
         - download
         - upload
-    - name: block-hidden-dirs
+    - name: block-hidden-files
       path_prefix: "/home"
       pattern: ".*"
       action: deny

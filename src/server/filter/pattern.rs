@@ -15,7 +15,7 @@
 //! Pattern-based matchers for file transfer filtering.
 //!
 //! This module provides matchers that use pattern matching:
-//! - [`GlobMatcher`] - Matches paths using glob patterns (e.g., "*.key", "*.{tar,zip}")
+//! - [`GlobMatcher`] - Matches paths using glob patterns (e.g., "*.key")
 //! - [`RegexMatcher`] - Matches paths using regular expressions
 
 use std::path::Path;
@@ -108,7 +108,7 @@ impl GlobMatcher {
     /// ```rust
     /// use bssh::server::filter::pattern::GlobMatcher;
     ///
-    /// let matcher = GlobMatcher::new("*.{key,pem}").unwrap();
+    /// let matcher = GlobMatcher::new("*.key").unwrap();
     /// ```
     pub fn new(pattern: &str) -> Result<Self> {
         Self::with_mode(pattern, GlobMatchMode::default())
@@ -156,12 +156,13 @@ impl GlobMatcher {
 
     /// Check if the filename matches the pattern.
     fn matches_filename(&self, path: &Path) -> bool {
-        if let Some(filename) = path.file_name()
-            && let Some(filename_str) = filename.to_str()
-        {
-            return self.pattern.matches(filename_str);
-        }
-        false
+        path.file_name()
+            .is_some_and(|name| self.pattern.matches(&name.to_string_lossy()))
+    }
+
+    /// Check if the full path matches the pattern, also if it is not UTF-8.
+    fn matches_full_path(&self, path: &Path) -> bool {
+        self.pattern.matches(&path.to_string_lossy())
     }
 }
 
@@ -170,13 +171,13 @@ impl Matcher for GlobMatcher {
         match self.mode {
             GlobMatchMode::PathOrFilename => {
                 // Try matching the full path first
-                if self.pattern.matches_path(path) {
+                if self.matches_full_path(path) {
                     return true;
                 }
                 // Also try matching just the filename for patterns like "*.key"
                 self.matches_filename(path)
             }
-            GlobMatchMode::FullPathOnly => self.pattern.matches_path(path),
+            GlobMatchMode::FullPathOnly => self.matches_full_path(path),
             GlobMatchMode::FilenameOnly => self.matches_filename(path),
         }
     }
@@ -826,8 +827,8 @@ mod tests {
 
     #[test]
     fn test_glob_matcher_pattern_accessor() {
-        let matcher = GlobMatcher::new("*.{key,pem}").unwrap();
-        assert_eq!(matcher.pattern(), "*.{key,pem}");
+        let matcher = GlobMatcher::new("*.key").unwrap();
+        assert_eq!(matcher.pattern(), "*.key");
     }
 
     #[test]

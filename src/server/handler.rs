@@ -33,6 +33,7 @@ use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
 use super::exec::CommandExecutor;
+use super::filter::{FilterPolicy, FilterResult, ServerLog, TransferGate};
 use super::limits::{Activity, ConnectionState, as_work};
 use super::program::shell_problem;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream, run_with_pipes};
@@ -62,6 +63,9 @@ pub struct SshHandler {
 
     /// Authentication provider for verifying credentials.
     auth_provider: Arc<dyn AuthProvider>,
+
+    /// The filter for file transfers, if it was made before.
+    filter: Option<Arc<FilterPolicy>>,
 
     /// Rate limiter for authentication attempts.
     rate_limiter: RateLimiter<String>,
@@ -126,6 +130,7 @@ impl SshHandler {
             config,
             sessions,
             auth_provider,
+            filter: None,
             // A burst of 5 attempts, and then 1 for each second.
             rate_limiter: RateLimiter::with_simple_config(5, 1.0),
             auth_rate_limiter: None,
@@ -405,6 +410,29 @@ impl SshHandler {
             state.drop_reader();
         }
         let _ = session.channel_failure(channel_id);
+    }
+
+    /// Use a filter that was made at the start for all connections. Without
+    /// this, the one of the configuration is made for each transfer.
+    pub(super) fn with_filter(mut self, filter: Option<Arc<FilterPolicy>>) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// What the SFTP and SCP handlers of `user` ask before each operation.
+    fn transfer_gate(&self, user: &str) -> TransferGate {
+        let config = &self.config.filter;
+        if !config.enabled {
+            return TransferGate::default();
+        }
+        let policy = self.filter.clone().unwrap_or_else(|| {
+            let policy = FilterPolicy::from_config(config).unwrap_or_else(|error| {
+                tracing::error!("Refusing all file transfers: {error:#}");
+                FilterPolicy::new().with_default(FilterResult::Deny)
+            });
+            Arc::new(policy)
+        });
+        TransferGate::new(policy, user, Arc::new(ServerLog))
     }
 
     /// The transfer that `command` asks for, or `None` if it is another command.
@@ -769,6 +797,7 @@ impl russh::server::Handler for SshHandler {
         // Honor the configured chroot. When None, no chroot is applied,
         // matching OpenSSH semantics.
         let scp_root = self.config.effective_scp_root().cloned();
+        let gate = self.transfer_gate(&username);
         let peer_addr = self.peer_addr;
 
         // Signal channel success before executing
@@ -791,7 +820,8 @@ impl russh::server::Handler for SshHandler {
                         "Executing SCP command"
                     );
                     let home = user_info.home_dir.clone();
-                    let scp = ScpHandler::from_command(&scp_command, user_info, scp_root, home);
+                    let scp = ScpHandler::from_command(&scp_command, user_info, scp_root, home)
+                        .with_filter(gate);
                     return tokio::select! {
                         status = scp.run(input, &output) => Some(status),
                         () = output.stopped() => None,
@@ -977,6 +1007,7 @@ impl russh::server::Handler for SshHandler {
             // Honor the configured chroot. When `sftp_root` is None, run
             // without chroot, matching OpenSSH `sftp-server` defaults.
             let sftp_root = self.config.sftp_root.clone();
+            let gate = self.transfer_gate(&username);
             let peer_addr = self.peer_addr;
             let handle = session.handle();
             let connection = self.state.clone();
@@ -998,7 +1029,8 @@ impl russh::server::Handler for SshHandler {
                     "Starting SFTP session"
                 );
                 let home = user_info.home_dir.clone();
-                let mut sftp_handler = SftpHandler::new(user_info, sftp_root, home);
+                let mut sftp_handler =
+                    SftpHandler::new(user_info, sftp_root, home).with_filter(gate);
                 let config = super::sftp_loop::Config::default();
                 // The stream closes the channel when it is dropped, so the
                 // status is sent before. Clients such as `scp` report a

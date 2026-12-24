@@ -275,8 +275,7 @@ pub struct ServerConfig {
     #[serde(default = "default_window_size")]
     pub window_size: u32,
 
-    /// The filter for file transfers. This version has none, so the server
-    /// does not start if it is enabled.
+    /// The filter for file transfers of the built-in SFTP and SCP.
     #[serde(default)]
     pub filter: FilterConfig,
 

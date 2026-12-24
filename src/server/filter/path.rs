@@ -275,12 +275,9 @@ impl ComponentMatcher {
 
 impl Matcher for ComponentMatcher {
     fn matches(&self, path: &Path) -> bool {
-        path.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .map(|s| s == self.component)
-                .unwrap_or(false)
-        })
+        // A name that is not UTF-8 is compared as well.
+        path.components()
+            .any(|component| component.as_os_str().to_string_lossy() == self.component)
     }
 
     fn clone_box(&self) -> Box<dyn Matcher> {
@@ -338,9 +335,7 @@ impl ExtensionMatcher {
 impl Matcher for ExtensionMatcher {
     fn matches(&self, path: &Path) -> bool {
         path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.to_lowercase() == self.extension)
-            .unwrap_or(false)
+            .is_some_and(|ext| ext.to_string_lossy().to_lowercase() == self.extension)
     }
 
     fn clone_box(&self) -> Box<dyn Matcher> {
@@ -417,17 +412,14 @@ impl MultiExtensionMatcher {
 
 impl Matcher for MultiExtensionMatcher {
     fn matches(&self, path: &Path) -> bool {
-        if let Some(ext) = path.extension()
-            && let Some(ext_str) = ext.to_str()
-        {
-            let ext_cmp = if self.case_sensitive {
-                ext_str.to_string()
-            } else {
-                ext_str.to_lowercase()
-            };
-            return self.extensions.contains(&ext_cmp);
+        let Some(extension) = path.extension() else {
+            return false;
+        };
+        let mut extension = extension.to_string_lossy().into_owned();
+        if !self.case_sensitive {
+            extension = extension.to_lowercase();
         }
-        false
+        self.extensions.contains(&extension)
     }
 
     fn clone_box(&self) -> Box<dyn Matcher> {
