@@ -291,6 +291,7 @@ async fn login(
             &"user".to_string(),
             AuthMethod::with_methods(plan),
             prompter,
+            0,
         ),
     )
     .await
@@ -730,10 +731,15 @@ async fn nothing_is_sent_when_nobody_can_be_asked() {
     }
     for method in [asking(3), AuthMethod::with_password_prompt(3, "host")] {
         let (mut handle, log) = connect(Script::default()).await;
-        let error =
-            authenticate_with_prompter(&mut handle, &"user".to_string(), method, Arc::new(Nobody))
-                .await
-                .unwrap_err();
+        let error = authenticate_with_prompter(
+            &mut handle,
+            &"user".to_string(),
+            method,
+            Arc::new(Nobody),
+            0,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::AuthenticationPolicy(_)), "{error:?}");
         assert!(log.lock().unwrap().is_empty());
     }
@@ -1068,7 +1074,7 @@ async fn an_abandoned_prompt_stops_reading_and_frees_the_terminal() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let prompter = Arc::new(Absent(Mutex::new(Some(sender))));
     let login = tokio::spawn(async move {
-        authenticate_with_prompter(&mut handle, &"user".to_string(), asking(3), prompter).await
+        authenticate_with_prompter(&mut handle, &"user".to_string(), asking(3), prompter, 0).await
     });
     tokio::task::spawn_blocking(move || receiver.recv_timeout(LOGIN_TIMEOUT))
         .await
@@ -1100,7 +1106,7 @@ async fn an_unanswered_prompt_ends_the_plan() {
     let (mut handle, log) = connect(Script::default()).await;
     let plan = AuthMethod::with_methods(vec![asking(3), AuthMethod::with_password("pw")]);
     let error =
-        authenticate_with_prompter(&mut handle, &"user".to_string(), plan, Arc::new(Asleep))
+        authenticate_with_prompter(&mut handle, &"user".to_string(), plan, Arc::new(Asleep), 0)
             .await
             .unwrap_err();
     assert!(matches!(

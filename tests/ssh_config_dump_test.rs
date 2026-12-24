@@ -715,6 +715,48 @@ fn keywords_of_distributions_do_not_end_the_dump() {
     assert_eq!(output.status.code(), Some(255));
 }
 
+/// As in OpenSSH, a value below 1024 is no error, and is shown as it was given.
+#[test]
+fn a_required_rsa_size_is_shown_as_given() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    fs::write(&config, "Host *\n    Compression no\n").unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("requiredrsasize 1024\n"), "{stdout}");
+
+    for value in ["0", "512", "2048", "99999", "2147483647"] {
+        fs::write(
+            &config,
+            format!("Host *\n    RequiredRSASize {value}\n    RequiredRSASize 4096\n"),
+        )
+        .unwrap();
+        let option = format!("RequiredRSASize={value}");
+        for args in [
+            &["-GF", path(&config), "host"][..],
+            &["-GF", "none", "-o", &option, "host"],
+        ] {
+            let output = run(args);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {errors}");
+            assert_eq!(errors, "", "{args:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let expected = format!("requiredrsasize {value}\n");
+            assert!(stdout.contains(&expected), "{args:?}: {stdout}");
+        }
+    }
+
+    for value in ["-1", "2147483648", "abc", "2048bits", ""] {
+        fs::write(&config, format!("Host *\n    RequiredRSASize {value}\n")).unwrap();
+        let output = run(&["-GF", path(&config), "host"]);
+        assert_eq!(output.status.code(), Some(255), "{value:?}");
+        let errors = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        for part in ["requiredrsasize", "line 2"] {
+            assert!(errors.contains(part), "{value:?}: {errors}");
+        }
+    }
+}
+
 /// A script may pass a variable that is not set.
 #[test]
 fn an_empty_address_or_identity_on_the_command_line_is_ignored() {

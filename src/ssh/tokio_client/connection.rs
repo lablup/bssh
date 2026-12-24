@@ -45,6 +45,7 @@ use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, select_proxy_jump,
     spawn_proxy_command,
 };
+use super::rsa_size::MIN_RSA_BITS;
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
@@ -131,6 +132,10 @@ pub struct SshConnectionConfig {
     /// [`to_russh_config`](Self::to_russh_config) for why `zlib@openssh.com`
     /// is never advertised regardless of this flag.
     pub compression: bool,
+
+    /// `RequiredRSASize`: the smallest RSA key in bits for the host and the user.
+    /// Less than [`MIN_RSA_BITS`](super::MIN_RSA_BITS), the default, has no effect.
+    pub required_rsa_size: u32,
 
     /// Which IP address family the connection may use.
     ///
@@ -246,6 +251,7 @@ impl Default for SshConnectionConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             connect_timeout: None,
             compression: false,
+            required_rsa_size: MIN_RSA_BITS,
             address_family: AddressFamily::Any,
             connection_attempts: 1,
             tcp_keep_alive: true,
@@ -594,6 +600,11 @@ impl SshConnectionConfigResolver {
             .and_then(|config| config.compression)
             .unwrap_or(false);
 
+        let required_rsa_size = host_config
+            .as_ref()
+            .and_then(|config| config.required_rsa_size)
+            .unwrap_or(MIN_RSA_BITS);
+
         let config_address_family = host_config
             .as_ref()
             .and_then(|config| config.address_family.as_deref());
@@ -848,6 +859,7 @@ impl SshConnectionConfigResolver {
             .with_keepalive_max(keepalive_max)
             .with_connect_timeout(connect_timeout)
             .with_compression(compression)
+            .with_required_rsa_size(required_rsa_size)
             .with_address_family(address_family)
             .with_connection_attempts(connection_attempts)
             .with_tcp_keep_alive(tcp_keep_alive)
@@ -1294,6 +1306,13 @@ impl SshConnectionConfig {
     #[must_use]
     pub fn with_compression(mut self, enabled: bool) -> Self {
         self.compression = enabled;
+        self
+    }
+
+    /// Accept no RSA key with fewer bits, neither from the host nor of the user.
+    #[must_use]
+    pub fn with_required_rsa_size(mut self, bits: u32) -> Self {
+        self.required_rsa_size = bits;
         self
     }
 
@@ -2540,6 +2559,7 @@ impl Client {
         suppress_auth_banner: bool,
         emit_kex_diagnostics: bool,
     ) -> Result<Self, super::Error> {
+        let required_rsa_size = policy.required_rsa_size;
         let proxy_session = spawn_proxy_command(proxy, host, port, username)?;
         let process = Arc::clone(&proxy_session.process);
         let address = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
@@ -2605,9 +2625,15 @@ impl Client {
         let username = username.to_string();
         let end = fatal_transport.connection_end();
         let has_changed_key = connection_info.has_changed_key();
-        if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
-                .await
+        if let Err(error) = super::authentication::authenticate(
+            &mut handle,
+            &username,
+            auth,
+            end,
+            has_changed_key,
+            required_rsa_size,
+        )
+        .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2706,6 +2732,7 @@ impl Client {
             suppress_auth_banner,
             emit_kex_diagnostics,
         } = carrier;
+        let required_rsa_size = policy.required_rsa_size;
         let connection_attempts = connection_attempts.max(1);
         let target_host = addr.hostname();
         let (_, target_port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
@@ -2845,9 +2872,15 @@ impl Client {
 
         let end = fatal_transport.connection_end();
         let has_changed_key = connection_info.has_changed_key();
-        if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
-                .await
+        if let Err(error) = super::authentication::authenticate(
+            &mut handle,
+            &username,
+            auth,
+            end,
+            has_changed_key,
+            required_rsa_size,
+        )
+        .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -3249,6 +3282,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     fails_without_forwarding: bool,
     /// The jump host as the user names it, if this is one.
     jump_host_name: Option<String>,
+    /// `RequiredRSASize`
+    pub(crate) required_rsa_size: u32,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3341,6 +3376,7 @@ impl KnownHostRuntimePolicy {
             connect_timeout: None,
             fails_without_forwarding: false,
             jump_host_name: None,
+            required_rsa_size: MIN_RSA_BITS,
         }
     }
 
@@ -3397,6 +3433,7 @@ impl KnownHostRuntimePolicy {
             batch_mode: config.auth_policy.batch_mode,
             connect_timeout: config.effective_connect_timeout(None),
             fails_without_forwarding: config.forwarding_plan.exit_on_failure,
+            required_rsa_size: config.required_rsa_size,
             jump_host_name: config
                 .destination_host_key_options
                 .as_ref()
@@ -4284,6 +4321,14 @@ impl Handler for ClientHandler {
             .filter(|key| {
                 host_key_algorithm_permitted(&self.policy.host_key_algorithms, &key.algorithm())
             })
+            // The next connection would refuse such a key.
+            .filter(|key| {
+                super::rsa_size::check_key(key.key_data(), self.policy.required_rsa_size)
+                    .inspect_err(|problem| {
+                        tracing::debug!("Ignoring an announced host key: {problem}");
+                    })
+                    .is_ok()
+            })
             .collect::<Vec<_>>();
         if !self.rotation_allowed.load(Ordering::Acquire) || keys.is_empty() {
             return std::future::ready(Ok(()));
@@ -4463,6 +4508,7 @@ impl ClientHandler {
         server_key: &russh::keys::PublicKeyOrCertificate,
         trust: &mut super::host_verification::HostKeyTrust,
     ) -> Result<bool, super::Error> {
+        self.ensure_large_enough(server_key)?;
         let result = self.preflight_with_own_settings(server_key, trust).await;
         let Some(check) = &self.policy.jump_host_key_check else {
             return result;
@@ -4497,6 +4543,22 @@ impl ClientHandler {
             Err(_) => {}
         }
         result
+    }
+
+    /// `RequiredRSASize`. As in OpenSSH, this comes before everything that could
+    /// know or trust the key, and applies also if nothing else is checked.
+    fn ensure_large_enough(
+        &self,
+        server_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<(), super::Error> {
+        super::rsa_size::check_host_key(server_key, self.policy.required_rsa_size).map_err(
+            |problem| super::Error::HostKeyTooSmall {
+                host: self.policy.target_host.clone(),
+                port: self.policy.target_port,
+                jump_host: self.policy.jump_host_name.clone(),
+                problem,
+            },
+        )
     }
 
     /// [`Self::preflight_server_key`] without the files that only the

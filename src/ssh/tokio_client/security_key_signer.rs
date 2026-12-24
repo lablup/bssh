@@ -871,7 +871,9 @@ mod tests {
     /// Run the test `name` again in `directory` with an askpass program that
     /// logs its calls. The program is chosen by the environment.
     fn with_askpass(name: &str, directory: &Path) -> std::process::Child {
+        use nix::sys::signal::{self, SigHandler, Signal};
         use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::process::CommandExt as _;
 
         let program = directory.join("askpass");
         // A notice stays until it is ended, which takes a moment.
@@ -886,7 +888,18 @@ for _ in 1 2 3 4 5 6; do sleep 10 & wait; done
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let module = module_path!().split_once("::").unwrap().1;
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        // A shell that starts the tests with `&` makes them ignore some signals.
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGTERM] {
+                    signal::signal(signal, SigHandler::SigDfl)?;
+                }
+                Ok(())
+            });
+        }
+        command
             .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

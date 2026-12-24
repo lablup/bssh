@@ -595,6 +595,8 @@ pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
     match error.login_failure() {
         // Explicit authentication failures
         SshError::KeyAuthFailed
+        | SshError::RsaKeyTooSmall { .. }
+        | SshError::KeyEncryptionUnsupported { .. }
         | SshError::AgentAuthenticationFailed
         | SshError::AgentNoIdentities
         | SshError::AgentConnectionFailed
@@ -979,6 +981,19 @@ Host effective-alpha
         let manual_target = fixed_chain.destination_connection_config();
         assert_eq!(manual_target.bind_address.as_deref(), Some("127.0.0.4"));
         assert_eq!(manual_target.selected_ip_qos(), IpQosValue::Class(0x60));
+    }
+
+    #[test]
+    fn a_key_that_is_too_small_leaves_the_password() {
+        let error = SshError::RsaKeyTooSmall {
+            key: "\"/key\"".into(),
+            problem: crate::ssh::tokio_client::RsaSizeProblem {
+                bits: 1024,
+                limit: 2048,
+                is_authority: false,
+            },
+        };
+        assert!(is_auth_error_for_password_fallback(&error));
     }
 
     #[test]

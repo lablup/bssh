@@ -477,6 +477,13 @@ pub(crate) fn write_line_once(message: &str) {
     }
 }
 
+/// [`write_line_once`] unless OpenSSH-compatible quiet mode is active.
+pub(crate) fn write_warning_line_once(message: &str) {
+    if !QUIET_WARNINGS.load(Ordering::Relaxed) {
+        write_line_once(message);
+    }
+}
+
 /// Write one warning unless OpenSSH-compatible quiet mode is active.
 pub fn write_warning_line(arguments: fmt::Arguments<'_>) {
     if !QUIET_WARNINGS.load(Ordering::Relaxed) {
