@@ -348,3 +348,44 @@ async fn a_certificate_of_a_trusted_authority_is_accepted() {
         }
     }
 }
+
+/// The mode that ssh_config gives a host also applies to its later exchanges.
+#[tokio::test]
+async fn each_host_keeps_its_own_mode() {
+    let config = SshConfig::parse(
+        "Host strict\n StrictHostKeyChecking yes\nHost open\n StrictHostKeyChecking no\n",
+    )
+    .unwrap();
+    let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
+    for (host, is_accepted, is_saved) in [
+        ("strict", false, false),
+        ("other", true, true),
+        ("open", true, false),
+    ] {
+        let mut config = resolver.resolve_for_node(&Node::new(host.into(), 22, "user".into()));
+        let mut connection = Connection::start_with(&ed25519(), |_, known_hosts| {
+            config.user_known_hosts_files = Some(vec![known_hosts]);
+            config.global_known_hosts_files = Some(Vec::new());
+            crate::ssh::known_hosts::get_check_method_for_target(
+                config.strict_host_key_checking,
+                &config,
+                "rekey.example",
+                22,
+                "user",
+            )
+        })
+        .await;
+        connection.write("known_hosts", "");
+        let path = connection.directory.path().join("known_hosts");
+        let second = ed25519();
+        connection.change_key(&second, Vec::new());
+        let result = connection.rekey().await;
+        assert_eq!(result.is_ok(), is_accepted, "{host}: {result:?}");
+        let expected = if is_saved {
+            known(&second)
+        } else {
+            String::new()
+        };
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected, "{host}");
+    }
+}
