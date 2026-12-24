@@ -82,6 +82,8 @@ pub struct Node {
     /// Whether nothing named the user, so that ssh_config or the environment
     /// supplied it.
     has_default_user: bool,
+    /// Whether nothing named the port, as for the user.
+    has_default_port: bool,
 }
 
 impl Node {
@@ -93,6 +95,7 @@ impl Node {
             port,
             username,
             has_default_user: false,
+            has_default_port: false,
         }
     }
 
@@ -100,6 +103,13 @@ impl Node {
     #[must_use]
     pub fn with_default_user(mut self, is_default: bool) -> Self {
         self.has_default_user = is_default;
+        self
+    }
+
+    /// Say whether ssh_config or the default supplied the port.
+    #[must_use]
+    pub fn with_default_port(mut self, is_default: bool) -> Self {
+        self.has_default_port = is_default;
         self
     }
 
@@ -118,6 +128,12 @@ impl Node {
     /// Without one, the `User` of ssh_config or the local user selects them.
     pub fn config_user(&self) -> Option<&str> {
         (!self.has_default_user).then_some(self.username.as_str())
+    }
+
+    /// Port for the `%p` of `Match exec` and `Include` from the start, as with
+    /// `ssh -p`. Without one, it is the `Port` of ssh_config or 22.
+    pub fn config_port(&self) -> Option<u16> {
+        (!self.has_default_port).then_some(self.port)
     }
 
     pub fn parse(node_str: &str, default_user: Option<&str>) -> Result<Self> {
@@ -143,6 +159,8 @@ impl Node {
             port: spec.port.unwrap_or(22),
             username,
             has_default_user: given_user.is_none(),
+            // The connection does not take one from ssh_config.
+            has_default_port: false,
         })
     }
 

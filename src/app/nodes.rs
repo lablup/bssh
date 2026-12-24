@@ -20,12 +20,37 @@ use bssh::{
     config::Config,
     hostlist,
     node::{Node, parse_node_spec},
-    ssh::SshConfig,
+    ssh::{SshConfig, ssh_config::HostToEvaluate},
 };
 use glob::Pattern;
 
 /// Parse a node string with SSH config integration
 pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Result<Node> {
+    let (host, user, port) = parse_host(node_str)?;
+
+    // Now resolve using SSH config with CLI taking precedence
+    let (effective_hostname, effective_user, effective_port) =
+        ssh_config.resolve_destination(&host, user.as_deref(), port)?;
+    let effective_user = effective_user.unwrap_or_else(|| {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| {
+                // Try to get current user from system
+                whoami::username().unwrap_or_else(|_| "user".to_string())
+            })
+    });
+
+    Ok(
+        Node::new(effective_hostname, effective_port, effective_user)
+            .with_original_host(host)
+            .with_default_user(user.is_none())
+            .with_default_port(port.is_none()),
+    )
+}
+
+/// The host, user and port that a node string names.
+fn parse_host(node_str: &str) -> Result<(String, Option<String>, Option<u16>)> {
     // Security: Validate the node string to prevent injection attacks
     if node_str.is_empty() {
         anyhow::bail!("Node string cannot be empty");
@@ -58,24 +83,7 @@ pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Res
             .with_context(|| format!("Invalid username in node: {user}"))?;
     }
 
-    // Now resolve using SSH config with CLI taking precedence
-    let (effective_hostname, user, effective_port) =
-        ssh_config.resolve_destination(&validated_host, user_part, cli_port);
-    let effective_user = user.unwrap_or_else(|| {
-        std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| {
-                // Try to get current user from system
-                whoami::username().unwrap_or_else(|_| "user".to_string())
-            })
-    });
-
-    Ok(
-        Node::new(effective_hostname, effective_port, effective_user)
-            .with_original_host(validated_host)
-            .with_default_user(user_part.is_none()),
-    )
+    Ok((validated_host, user_part.map(str::to_string), cli_port))
 }
 
 #[cfg(test)]
@@ -210,20 +218,30 @@ pub async fn resolve_nodes(
 
         let node = Node::new(effective_hostname, effective_port, effective_user)
             .with_original_host(host.to_string())
-            // The user of the command line is part of `ssh_config` here.
-            .with_default_user(true);
+            // The user and port of the command line are part of `ssh_config` here.
+            .with_default_user(true)
+            .with_default_port(true);
         nodes.push(node);
     } else if let Some(hosts) = &cli.hosts {
         // Parse hosts from CLI with hostlist expression expansion
+        let mut expanded_hosts = Vec::new();
         for host_str in hosts {
             // Expand hostlist expressions (e.g., node[1-5], rack[1-2]-node[1-3])
-            let expanded_hosts = hostlist::expander::expand_host_specs(host_str)
+            let expanded = hostlist::expander::expand_host_specs(host_str)
                 .with_context(|| format!("Failed to expand host expression: {host_str}"))?;
-
-            for single_host in expanded_hosts {
-                let node = parse_node_with_ssh_config(&single_host, ssh_config)?;
-                nodes.push(node);
-            }
+            expanded_hosts.extend(expanded);
+        }
+        // All at once, because each host may wait for its `Match exec`.
+        let to_evaluate = expanded_hosts
+            .iter()
+            .map(|host| {
+                let (host, user, port) = parse_host(host)?;
+                Ok(HostToEvaluate::Destination(host, user, port))
+            })
+            .collect::<Result<_>>()?;
+        ssh_config.evaluate_hosts(to_evaluate).await?;
+        for host in expanded_hosts {
+            nodes.push(parse_node_with_ssh_config(&host, ssh_config)?);
         }
     } else if let Some(cli_cluster_name) = &cli.cluster {
         // Get nodes from cluster configuration

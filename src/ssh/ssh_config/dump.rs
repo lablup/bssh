@@ -232,6 +232,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     output.optional_command("localcommand", config.local_command.as_deref())?;
     output.percent_expanded_command("remotecommand", config.remote_command.as_deref(), &tokens)?;
     output.optional_command("knownhostscommand", config.known_hosts_command.as_deref())?;
+    output.optional("tag", config.tag.as_deref())?;
     if let Some(proxy_jump) = config
         .proxy_jump
         .as_deref()

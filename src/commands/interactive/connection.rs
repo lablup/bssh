@@ -60,18 +60,14 @@ fn default_interactive_jump_timeout(hop_count: usize) -> Duration {
 /// (command line, the destination's ssh_config, or a hop's ssh_config).
 fn jump_connect_timeout_configured(
     chain: &JumpHostChain,
-    jump_hosts: &[JumpHost],
     target_config: &SshConnectionConfig,
     cli_connect_timeout: Option<u64>,
 ) -> bool {
     cli_connect_timeout.is_some()
         || target_config.connect_timeout.is_some()
-        || jump_hosts.iter().any(|hop| {
-            chain
-                .connection_config_for_jump_host(&hop.host, hop.user.as_deref())
-                .connect_timeout
-                .is_some()
-        })
+        || chain
+            .jump_host_configs()
+            .any(|config| config.connect_timeout.is_some())
 }
 
 fn build_interactive_jump_chain(
@@ -244,12 +240,8 @@ impl InteractiveCommand {
         // Also pass the dispatcher's pre-collected password so jump-host
         // authentication consumes it instead of re-prompting per call. See #200.
         let chain = self.build_jump_chain(jump_hosts.clone(), target_config);
-        let configured = jump_connect_timeout_configured(
-            &chain,
-            &jump_hosts,
-            target_config,
-            self.connect_timeout,
-        );
+        let configured =
+            jump_connect_timeout_configured(&chain, target_config, self.connect_timeout);
         // A second connection gets the whole time again.
         let connection = connect_again_once(&node.host, || async {
             let connect = chain.connect(
@@ -1368,32 +1360,27 @@ Host effective-alpha
 
         assert!(!jump_connect_timeout_configured(
             &chain(&plain),
-            &plain,
             &target,
             None
         ));
         assert!(jump_connect_timeout_configured(
             &chain(&plain),
-            &plain,
             &target,
             Some(9)
         ));
         assert!(jump_connect_timeout_configured(
             &chain(&bastion),
-            &bastion,
             &target,
             None
         ));
         assert!(jump_connect_timeout_configured(
             &chain(&slow),
-            &slow,
             &target,
             None
         ));
         let configured_target = target.clone().with_connect_timeout(Some(0));
         assert!(jump_connect_timeout_configured(
             &chain(&plain),
-            &plain,
             &configured_target,
             None
         ));

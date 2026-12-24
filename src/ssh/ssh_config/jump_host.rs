@@ -19,9 +19,10 @@
 //! settings from ssh_config. This is the rule here too, also for options that
 //! are added later. [`options_for_jump_host`] lists the exceptions.
 
-use std::borrow::Cow;
+use anyhow::Result;
 
-use super::resolver;
+use super::SshConfig;
+use super::evaluation::Target;
 use super::types::SshHostConfig;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 
@@ -41,7 +42,6 @@ fn options_for_jump_host(options: &SshHostConfig) -> SshHostConfig {
     let options = options.clone();
     SshHostConfig {
         // The block itself.
-        pass: options.pass,
         from_command_line: options.from_command_line,
         block_type: options.block_type,
         host_patterns: options.host_patterns,
@@ -77,37 +77,19 @@ fn options_for_jump_host(options: &SshHostConfig) -> SshHostConfig {
     }
 }
 
-/// Find the configuration of `hostname` as a jump host. `user` is the one of the
-/// jump specification.
+/// Find the configuration of `target`, which is a jump host.
 ///
 /// All settings of a jump host come from here.
-pub(super) fn find_config(
-    blocks: &[SshHostConfig],
-    hostname: &str,
-    user: Option<&str>,
-) -> SshHostConfig {
-    let for_jump_host: Vec<_> = blocks
-        .iter()
-        .map(|block| {
-            if block.from_command_line {
-                Cow::Owned(options_for_jump_host(block))
-            } else {
-                Cow::Borrowed(block)
-            }
-        })
-        .collect();
-    let mut config = resolver::find_host_config_with_user(
-        for_jump_host.iter().map(AsRef::as_ref),
-        hostname,
-        user,
-    );
-    let given = command_line(blocks, |block| {
+pub(super) fn find_config(config: &SshConfig, target: &Target) -> Result<SshHostConfig> {
+    let options: Vec<_> = config.command_line().map(options_for_jump_host).collect();
+    let mut found = config.evaluate_with(target, &options)?;
+    let given = command_line(config, |block| {
         Some(&block.revoked_host_keys).filter(|files| !files.is_empty())
     });
     if let Some(given) = given {
-        revoke_also(&mut config.revoked_host_keys, given);
+        revoke_also(&mut found.revoked_host_keys, given);
     }
-    config
+    Ok(found)
 }
 
 /// Add the files of `RevokedHostKeys` on the command line, `given`, to the ones
@@ -132,13 +114,10 @@ fn revoke_also(own: &mut Vec<String>, given: &[String]) {
 
 /// The first value of an option on the command line.
 fn command_line<'a, T>(
-    blocks: &'a [SshHostConfig],
+    config: &'a SshConfig,
     value: impl Fn(&'a SshHostConfig) -> Option<T>,
 ) -> Option<T> {
-    blocks
-        .iter()
-        .filter(|block| block.from_command_line)
-        .find_map(value)
+    config.command_line().find_map(value)
 }
 
 /// Settings for the host key of the destination that a jump host does not use.
@@ -166,20 +145,20 @@ pub struct DestinationHostKeyOptions {
 
 /// What [`find_config`] leaves out for `hostname`.
 pub(super) fn destination_host_key_options(
-    blocks: &[SshHostConfig],
+    config: &SshConfig,
     hostname: &str,
 ) -> DestinationHostKeyOptions {
     DestinationHostKeyOptions {
         jump_host: hostname.to_owned(),
-        user_known_hosts_file: command_line(blocks, |block| block.user_known_hosts_file.clone())
+        user_known_hosts_file: command_line(config, |block| block.user_known_hosts_file.clone())
             .unwrap_or_default(),
-        global_known_hosts_file: command_line(blocks, |block| {
+        global_known_hosts_file: command_line(config, |block| {
             block.global_known_hosts_file.clone()
         })
         .unwrap_or_default(),
-        known_hosts_command: command_line(blocks, |block| block.known_hosts_command.as_ref())
+        known_hosts_command: command_line(config, |block| block.known_hosts_command.as_ref())
             .is_some_and(|command| !command.eq_ignore_ascii_case("none")),
-        weaker_mode: command_line(blocks, |block| block.strict_host_key_checking.as_deref())
+        weaker_mode: command_line(config, |block| block.strict_host_key_checking.as_deref())
             .is_some_and(|value| {
                 StrictHostKeyChecking::from_config_value(value) != Ok(StrictHostKeyChecking::Yes)
             }),

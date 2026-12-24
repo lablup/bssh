@@ -14,191 +14,349 @@
 
 //! Core SSH configuration parsing functionality
 //!
-//! This module contains the main parsing logic for SSH configurations,
-//! including the 2-pass parsing strategy for Include and Match directives.
+//! A file is parsed once for all hosts. Which of its blocks apply to a host is
+//! decided later.
 
+use crate::ssh::ssh_config::diagnostic::{escape_error, escape_field, escape_path, invalid_line};
 use crate::ssh::ssh_config::include::{
-    IncludeContext, IncludedFile, Scope, resolve_includes_for_all_hosts,
-    resolve_includes_for_host_at_pass,
+    FileStore, IncludeSource, MAX_INCLUDE_DEPTH, MAX_INCLUDED_FILES, parse_include_line,
+    resolve_include_pattern,
 };
-use crate::ssh::ssh_config::match_directive::{ExecResults, MatchBlock, MatchCondition};
-use crate::ssh::ssh_config::pattern::matches_host_pattern;
+use crate::ssh::ssh_config::match_directive::{MatchCondition, requests_final_pass};
+use crate::ssh::ssh_config::pattern::{Case, matches_pattern_list};
 use crate::ssh::ssh_config::resolver::merge_host_config;
-use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, ScopeId, SshHostConfig};
+use crate::ssh::ssh_config::tokens::expand_common_path;
+use crate::ssh::ssh_config::types::{ConfigBlock, SshHostConfig};
 use crate::ssh::ssh_config::value::{split_keyword, takes_command_line, tokenize};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::diagnostic::DiagnosticSource;
 use super::options;
-use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path, invalid_line};
 
-/// Parse SSH configuration content with Include and Match support
-#[cfg(test)]
-pub fn parse(content: &str) -> Result<Vec<SshHostConfig>> {
-    let mut reported_diagnostics = HashSet::new();
-    parse_with_diagnostics(content, &mut reported_diagnostics)
-}
-
-pub(crate) fn parse_with_diagnostics(
-    content: &str,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    // For synchronous parsing without file path, we can't resolve includes
-    // This maintains backward compatibility for tests and simple usage
-    parse_without_includes(content, reported_diagnostics).map(add_final_pass_configs)
-}
-
-/// Parse SSH configuration from a file with full Include support.
-pub(crate) async fn parse_from_file_with_diagnostics(
-    path: &Path,
-    content: &str,
-    context: IncludeContext,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    parse_first_pass_from_file_with_diagnostics(path, content, context, reported_diagnostics)
-        .await
-        .map(add_final_pass_configs)
-}
-
-/// Parse one of several files for any number of hosts. The caller adds the
-/// final pass for all of them with [`add_final_pass_configs`].
-pub(crate) async fn parse_first_pass_from_file_with_diagnostics(
-    path: &Path,
-    content: &str,
-    context: IncludeContext,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    let included_files = resolve_includes_for_all_hosts(path, content, context)
-        .await
-        .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
-    parse_included_files(&included_files, reported_diagnostics)
-}
-
-pub(crate) fn add_final_pass_configs(mut configs: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
-    let canonicalization_present = configs.iter().any(|config| {
-        config
-            .unimplemented_options
-            .get("canonicalizehostname")
-            .and_then(|values| values.first())
-            .is_some_and(|value| {
-                matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "yes" | "true" | "always"
-                )
-            })
-    });
-    if !super::super::resolver::requests_final_pass(&configs) && !canonicalization_present {
-        return configs;
-    }
-    let mut final_pass = configs.clone();
-    for config in &mut final_pass {
-        config.pass = ConfigPass::FinalOnly;
-    }
-    configs.extend(final_pass);
-    configs
-}
-
-/// Parse a config file while resolving host-dependent Include paths.
-#[cfg(test)]
-pub(crate) async fn parse_from_file_for_host_at_with_diagnostics(
-    path: &Path,
-    content: &str,
-    hostname: &str,
-    initial_hostname: Option<&str>,
-    initial_user: Option<&str>,
-    anchor: std::path::PathBuf,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    let initial_config = SshHostConfig {
-        hostname: initial_hostname.map(str::to_string),
-        user: initial_user.map(str::to_string),
-        ..Default::default()
-    };
-    let first_pass = parse_from_file_for_host_pass_at_with_diagnostics(
-        path,
-        content,
-        hostname,
-        &initial_config,
-        anchor.clone(),
-        false,
-        true,
-        reported_diagnostics,
-    )
-    .await?;
-    if !super::super::resolver::requests_final_pass_for_host(&first_pass, hostname) {
-        return Ok(first_pass);
-    }
-    let preliminary = super::super::resolver::find_host_config(&first_pass, hostname);
-    let final_pass = parse_from_file_for_host_pass_at_with_diagnostics(
-        path,
-        content,
-        hostname,
-        &preliminary,
-        anchor,
-        true,
-        true,
-        reported_diagnostics,
-    )
-    .await?;
-    let mut combined = first_pass;
-    combined.extend(final_pass);
-    Ok(combined)
-}
-
-/// Parse one OpenSSH configuration pass for a single top-level source.
+/// One configuration file with the files that it includes for every host.
 ///
-/// Callers that combine user and system files must run every source for pass
-/// one before invoking this function for the final pass on any source.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn parse_from_file_for_host_pass_at_with_diagnostics(
-    path: &Path,
-    content: &str,
-    hostname: &str,
-    initial_config: &SshHostConfig,
-    anchor: std::path::PathBuf,
-    final_pass: bool,
-    allow_tilde: bool,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    let included_files = resolve_includes_for_host_at_pass(
-        path,
-        content,
-        Some(hostname),
-        anchor,
-        initial_config,
-        final_pass,
-        allow_tilde,
-    )
-    .await
-    .with_context(|| {
-        let pass = if final_pass { "final-pass " } else { "" };
-        format!("Failed to resolve {pass}includes for {}", escape_path(path))
-    })?;
-    let mut configs = parse_included_files(&included_files, reported_diagnostics)?;
-    if final_pass {
-        for config in &mut configs {
-            config.pass = ConfigPass::FinalOnly;
+/// Which parts apply depends on the host, see [`crate::ssh::ssh_config::evaluation`].
+#[derive(Debug, Default)]
+pub(in crate::ssh::ssh_config) struct ParsedFile {
+    pub(in crate::ssh::ssh_config) path: Option<PathBuf>,
+    pub(in crate::ssh::ssh_config) items: Vec<Item>,
+    /// Whether a line here or in an included file requests the final pass.
+    pub(in crate::ssh::ssh_config) requests_final: bool,
+    /// Whether this or an included file includes different files for each host.
+    pub(in crate::ssh::ssh_config) has_files_per_host: bool,
+}
+
+#[derive(Debug)]
+pub(in crate::ssh::ssh_config) enum Item {
+    /// A `Host` or `Match` line with the options up to the next such line or
+    /// Include.
+    Block {
+        config: Arc<SshHostConfig>,
+        line: usize,
+    },
+    /// Options after an Include, or before the first `Host` or `Match` line of
+    /// the file. They belong to the line before, which may be in another file.
+    Options(Arc<SshHostConfig>),
+    /// One path of an Include, with its files.
+    Include {
+        files: Vec<Arc<ParsedFile>>,
+        line: usize,
+    },
+    /// One path of an Include with a token that depends on the host.
+    IncludePerHost(IncludePerHost),
+}
+
+#[derive(Debug)]
+pub(in crate::ssh::ssh_config) struct IncludePerHost {
+    pub(in crate::ssh::ssh_config) pattern: String,
+    pub(in crate::ssh::ssh_config) line: usize,
+    depth: usize,
+    ignored_unknown: IgnoredUnknown,
+}
+
+impl IncludePerHost {
+    /// What the result of [`Parser::parse_for_host`] depends on, in addition to
+    /// the path.
+    pub(in crate::ssh::ssh_config) fn key(&self) -> (usize, Vec<String>) {
+        (self.depth, self.ignored_unknown.patterns.clone())
+    }
+}
+
+impl ParsedFile {
+    /// All blocks that are known without a host, in the order of the source.
+    pub(in crate::ssh::ssh_config) fn collect_blocks(&self, blocks: &mut Vec<Arc<SshHostConfig>>) {
+        for item in &self.items {
+            match item {
+                Item::Block { config, .. } | Item::Options(config) => {
+                    blocks.push(Arc::clone(config));
+                }
+                Item::Include { files, .. } => {
+                    files.iter().for_each(|file| file.collect_blocks(blocks));
+                }
+                Item::IncludePerHost(_) => {}
+            }
         }
     }
-    Ok(configs)
+
+    fn push(&mut self, item: Item) {
+        match &item {
+            Item::Block { config, .. } => {
+                if let Some(ConfigBlock::Match(conditions)) = &config.block_type {
+                    self.requests_final |= requests_final_pass(conditions);
+                }
+            }
+            Item::Options(_) => {}
+            Item::Include { files, .. } => {
+                self.requests_final |= files.iter().any(|file| file.requests_final);
+                self.has_files_per_host |= files.iter().any(|file| file.has_files_per_host);
+            }
+            Item::IncludePerHost(_) => self.has_files_per_host = true,
+        }
+        self.items.push(item);
+    }
 }
 
-/// Parse SSH configuration content without Include resolution
-pub(super) fn parse_without_includes(
-    content: &str,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    parse_lines(
-        content.lines().enumerate().map(|(index, line)| SourceLine {
-            number: index + 1,
-            text: line,
+/// Reads the files of one configuration source.
+pub(in crate::ssh::ssh_config) struct Parser<'a> {
+    /// Where Includes start. Without it, Include lines are skipped.
+    include: Option<&'a IncludeSource>,
+    files: &'a FileStore,
+    reported_diagnostics: &'a Mutex<HashSet<String>>,
+    ignored_unknown: IgnoredUnknown,
+    depth: usize,
+    file_count: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub(in crate::ssh::ssh_config) fn new(
+        include: Option<&'a IncludeSource>,
+        files: &'a FileStore,
+        reported_diagnostics: &'a Mutex<HashSet<String>>,
+    ) -> Self {
+        Self {
+            include,
+            files,
+            reported_diagnostics,
+            ignored_unknown: IgnoredUnknown::default(),
+            depth: 0,
+            file_count: 0,
+        }
+    }
+
+    /// Parse the content of a file, or of a string without a `path`.
+    pub(in crate::ssh::ssh_config) fn parse(
+        mut self,
+        path: Option<&Path>,
+        content: &str,
+    ) -> Result<ParsedFile> {
+        self.parse_file(path, content).map_err(escape_error)
+    }
+
+    /// Parse a file that `include` names for one host.
+    pub(in crate::ssh::ssh_config) fn parse_for_host(
+        mut self,
+        include: &IncludePerHost,
+        path: &Path,
+    ) -> Result<Option<Arc<ParsedFile>>> {
+        self.depth = include.depth;
+        self.ignored_unknown = include.ignored_unknown.clone();
+        self.included_file(path).map_err(escape_error)
+    }
+
+    fn parse_file(&mut self, path: Option<&Path>, content: &str) -> Result<ParsedFile> {
+        let mut file = FileBuilder::new(path);
+        for (index, line) in content.lines().enumerate() {
+            let number = index + 1;
+            let result = self.parse_line(&mut file, line, number);
+            match path {
+                Some(path) => result.with_context(|| invalid_line(path, number))?,
+                None => result?,
+            }
+        }
+        Ok(file.finish())
+    }
+
+    fn parse_line(&mut self, file: &mut FileBuilder<'_>, line: &str, number: usize) -> Result<()> {
+        // Enough for a `Host` line with thousands of names.
+        const MAX_LINE_LENGTH: usize = 1024 * 1024;
+
+        // Security: Check line length to prevent DoS
+        if line.len() > MAX_LINE_LENGTH {
+            anyhow::bail!("Line {number} exceeds maximum length of {MAX_LINE_LENGTH} bytes");
+        }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        if let Some(patterns) = parse_include_line(line)? {
+            file.end_block();
+            for pattern in patterns {
+                if let Some(item) = self.include(file.parsed.path.as_deref(), &pattern, number)? {
+                    file.parsed.push(item);
+                }
+            }
+            return Ok(());
+        }
+        // The name must be exact: "host", not "hostname".
+        match split_keyword(line).0.as_str() {
+            "match" => {
+                let conditions = MatchCondition::parse_match_line(line, number)?;
+                file.start_block(ConfigBlock::Match(conditions), number);
+                return Ok(());
+            }
+            "host" => {
+                file.start_block(ConfigBlock::Host(parse_host_line(line, number)?), number);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let (keyword, args) = parse_option_line(line, number)?;
+        if keyword.is_empty() || self.ignored_unknown.ignores(&keyword) {
+            return Ok(());
+        }
+        self.ignored_unknown.note(&keyword, &args);
+        let source = DiagnosticSource::Config {
+            path: file.path,
+            line_number: number,
+        };
+        let mut reported = self
+            .reported_diagnostics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        parse_option_first(file.block(), &keyword, &args, source, &mut reported)
+            .with_context(|| format!("Error at line {number}: {line}"))
+    }
+
+    fn include(&mut self, path: Option<&Path>, pattern: &str, line: usize) -> Result<Option<Item>> {
+        let (Some(source), Some(path)) = (self.include, path) else {
+            tracing::debug!("Skipping Include directive at line {line} (not in file mode)");
+            return Ok(None);
+        };
+        let Some(expanded) = expand_common_path(pattern)? else {
+            return Ok(Some(Item::IncludePerHost(IncludePerHost {
+                pattern: pattern.to_string(),
+                line,
+                depth: self.depth,
+                ignored_unknown: self.ignored_unknown.clone(),
+            })));
+        };
+        let paths = resolve_include_pattern(&expanded, source)
+            .with_context(|| format!("Failed to resolve Include '{}'", escape_field(pattern)))?;
+        if paths.is_empty() {
+            source.warn_about_former_match(&expanded, path, line);
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            files.extend(self.included_file(&path)?);
+        }
+        Ok(Some(Item::Include { files, line }))
+    }
+
+    /// Read and parse an included file, unless it was removed meanwhile.
+    fn included_file(&mut self, path: &Path) -> Result<Option<Arc<ParsedFile>>> {
+        self.file_count += 1;
+        check_include_limits(self.depth + 1, self.file_count)
+            .with_context(|| format!("Failed to include file: {}", escape_path(path)))?;
+        let Some(content) = self.files.read_included(path)? else {
+            return Ok(None);
+        };
+        self.depth += 1;
+        let file = self.parse_file(Some(path), &content)?;
+        self.depth -= 1;
+        Ok(Some(Arc::new(file)))
+    }
+}
+
+/// Check the depth of an included file, from 1, and the number of files so far.
+pub(in crate::ssh::ssh_config) fn check_include_limits(depth: usize, files: usize) -> Result<()> {
+    if depth > MAX_INCLUDE_DEPTH {
+        anyhow::bail!(
+            "Maximum include depth ({MAX_INCLUDE_DEPTH}) exceeded. This may indicate an include cycle or misconfiguration."
+        );
+    }
+    if files > MAX_INCLUDED_FILES {
+        anyhow::bail!(
+            "Maximum number of included files ({MAX_INCLUDED_FILES}) exceeded. This limit exists to prevent DoS attacks."
+        );
+    }
+    Ok(())
+}
+
+struct FileBuilder<'a> {
+    path: Option<&'a Path>,
+    parsed: ParsedFile,
+    /// The `Host` or `Match` line that applies.
+    scope: ConfigBlock,
+    /// The options so far, and the line that starts the block, if it is new.
+    current: Option<(SshHostConfig, Option<usize>)>,
+}
+
+impl<'a> FileBuilder<'a> {
+    fn new(path: Option<&'a Path>) -> Self {
+        Self {
+            path,
+            parsed: ParsedFile {
+                path: path.map(Path::to_path_buf),
+                ..Default::default()
+            },
+            scope: ConfigBlock::Host(vec!["*".to_string()]),
+            current: None,
+        }
+    }
+
+    fn start_block(&mut self, scope: ConfigBlock, line: usize) {
+        self.end_block();
+        self.scope = scope;
+        self.current = Some((self.new_config(), Some(line)));
+    }
+
+    /// The block that the next option belongs to.
+    fn block(&mut self) -> &mut SshHostConfig {
+        if self.current.is_none() {
+            self.current = Some((self.new_config(), None));
+        }
+        &mut self.current.as_mut().expect("it was set").0
+    }
+
+    fn new_config(&self) -> SshHostConfig {
+        SshHostConfig {
+            host_patterns: match &self.scope {
+                ConfigBlock::Host(patterns) => patterns.clone(),
+                ConfigBlock::Match(_) => Vec::new(),
+            },
+            block_type: Some(self.scope.clone()),
             ..Default::default()
-        }),
-        reported_diagnostics,
-    )
-    .map_err(escape_error)
+        }
+    }
+
+    fn end_block(&mut self) {
+        if let Some((config, line)) = self.current.take() {
+            let config = Arc::new(config);
+            self.parsed.push(match line {
+                Some(line) => Item::Block { config, line },
+                None => Item::Options(config),
+            });
+        }
+    }
+
+    fn finish(mut self) -> ParsedFile {
+        self.end_block();
+        self.parsed
+    }
+}
+
+/// Parse SSH configuration content without Includes.
+#[cfg(test)]
+pub fn parse(content: &str) -> Result<Vec<Arc<SshHostConfig>>> {
+    let mut blocks = Vec::new();
+    Parser::new(None, &FileStore::default(), &Mutex::default())
+        .parse(None, content)?
+        .collect_blocks(&mut blocks);
+    Ok(blocks)
 }
 
 /// Parse raw `-o Key=Value` arguments into a leading `Host *` overlay.
@@ -294,7 +452,7 @@ fn parse_cli_options_with_emission(
 /// Unlike OpenSSH, which only takes the list from blocks that apply to the
 /// destination, every `IgnoreUnknown` line contributes here because blocks are
 /// parsed before the destination is known; the result is never stricter.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct IgnoredUnknown {
     patterns: Vec<String>,
 }
@@ -316,262 +474,8 @@ impl IgnoredUnknown {
     fn ignores(&self, keyword: &str) -> bool {
         !self.patterns.is_empty()
             && !options::is_known_keyword(keyword)
-            && matches_host_pattern(keyword, &self.patterns)
+            && matches_pattern_list(keyword, &self.patterns, Case::Ignored)
     }
-}
-
-fn parse_included_files(
-    files: &[IncludedFile],
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    // Lines are parsed one by one, so an error belongs to the last one.
-    let position = std::cell::Cell::new(None);
-    let lines = files
-        .iter()
-        .flat_map(|file| {
-            file.content
-                .lines()
-                .enumerate()
-                .map(move |(index, line)| SourceLine {
-                    path: Some(file.path.as_path()),
-                    number: file.source_lines.get(index).copied().unwrap_or(index + 1),
-                    text: line,
-                    scope_guards: file.scope_guards.as_slice(),
-                    scope_id: file.scope_ids.get(index).copied().flatten(),
-                    precomputed_scope_active: file.precomputed_scope_active,
-                    precomputed_match: file.precomputed_matches.get(index).copied().flatten(),
-                    precomputed_requests_final: file
-                        .precomputed_final_requests
-                        .get(index)
-                        .copied()
-                        .flatten(),
-                })
-        })
-        .inspect(|line| position.set(line.path.map(|path| (path, line.number))));
-    parse_lines(lines, reported_diagnostics).map_err(|error| {
-        let error = escape_error(error);
-        match position.get() {
-            Some((path, line_number)) => error.context(invalid_line(path, line_number)),
-            None => error,
-        }
-    })
-}
-
-/// One line, and what is known about it from resolving the Includes.
-#[derive(Default)]
-struct SourceLine<'a> {
-    path: Option<&'a Path>,
-    number: usize,
-    text: &'a str,
-    scope_guards: &'a [Scope],
-    scope_id: Option<ScopeId>,
-    precomputed_scope_active: Option<bool>,
-    precomputed_match: Option<bool>,
-    precomputed_requests_final: Option<bool>,
-}
-
-fn parse_lines<'a>(
-    lines: impl IntoIterator<Item = SourceLine<'a>>,
-    reported_diagnostics: &mut HashSet<String>,
-) -> Result<Vec<SshHostConfig>> {
-    // Enough for a `Host` line with thousands of names.
-    const MAX_LINE_LENGTH: usize = 1024 * 1024;
-
-    let mut configs = Vec::new();
-    let mut ignored_unknown = IgnoredUnknown::default();
-    let mut current_config: Option<SshHostConfig> = None;
-    let mut current_match: Option<MatchBlock> = None;
-    let mut in_match_block = false;
-    for SourceLine {
-        path: source_path,
-        number: line_number,
-        text: line,
-        scope_guards,
-        scope_id,
-        precomputed_scope_active,
-        precomputed_match,
-        precomputed_requests_final,
-    } in lines
-    {
-        // Security: Check line length to prevent DoS
-        if line.len() > MAX_LINE_LENGTH {
-            anyhow::bail!("Line {line_number} exceeds maximum length of {MAX_LINE_LENGTH} bytes");
-        }
-
-        let line = line.trim();
-
-        // Skip empty lines and comments
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let keyword = split_keyword(line).0;
-
-        // Check for exact Include directive (should have been resolved in pass 1).
-        if super::super::include::parse_include_line(line)?.is_some() {
-            // In direct parsing mode, we skip Include directives
-            tracing::debug!(
-                "Skipping Include directive at line {} (not in file mode)",
-                line_number
-            );
-            continue;
-        }
-
-        // Check for Match directive
-        if keyword == "match" {
-            // Save previous config if any
-            if let Some(config) = current_config.take() {
-                configs.push(config);
-            }
-            if let Some(match_block) = current_match.take() {
-                configs.push(match_block.config);
-            }
-
-            // Parse Match conditions
-            let conditions = MatchCondition::parse_match_line(line, line_number)?;
-
-            // Create new Match block
-            let mut match_block = MatchBlock::new(line_number);
-            match_block.conditions = conditions.clone();
-
-            // Create config for this Match block
-            let config = SshHostConfig {
-                block_type: Some(ConfigBlock::Match(conditions)),
-                precomputed_match,
-                precomputed_requests_final,
-                precomputed_scope_active,
-                scope_guards: parse_scope_guards(scope_guards, line_number)?,
-                scope_id,
-                ..Default::default()
-            };
-            match_block.config = config;
-
-            current_match = Some(match_block);
-            current_config = None;
-            in_match_block = true;
-            continue;
-        }
-
-        // Check for Host directive (must be "host" not "hostname" etc.)
-        if keyword == "host" {
-            // Save previous config if any
-            if let Some(config) = current_config.take() {
-                configs.push(config);
-            }
-            if let Some(match_block) = current_match.take() {
-                configs.push(match_block.config);
-            }
-
-            // Parse Host patterns
-            let patterns = parse_host_line(line, line_number)?;
-
-            // Create new Host config
-            let config = SshHostConfig {
-                host_patterns: patterns.clone(),
-                block_type: Some(ConfigBlock::Host(patterns)),
-                precomputed_scope_active,
-                scope_guards: parse_scope_guards(scope_guards, line_number)?,
-                scope_id,
-                ..Default::default()
-            };
-
-            current_config = Some(config);
-            current_match = None;
-            in_match_block = false;
-            continue;
-        }
-
-        // Parse configuration option
-        let (keyword, args) = parse_option_line(line, line_number)?;
-
-        if keyword.is_empty() || ignored_unknown.ignores(&keyword) {
-            continue;
-        }
-        ignored_unknown.note(&keyword, &args);
-
-        // Apply option to current config block
-        if in_match_block {
-            if let Some(ref mut match_block) = current_match {
-                parse_option_first(
-                    &mut match_block.config,
-                    &keyword,
-                    &args,
-                    DiagnosticSource::Config {
-                        path: source_path,
-                        line_number,
-                    },
-                    reported_diagnostics,
-                )
-                .with_context(|| format!("Error at line {line_number}: {line}"))?;
-            }
-        } else if let Some(ref mut config) = current_config {
-            parse_option_first(
-                config,
-                &keyword,
-                &args,
-                DiagnosticSource::Config {
-                    path: source_path,
-                    line_number,
-                },
-                reported_diagnostics,
-            )
-            .with_context(|| format!("Error at line {line_number}: {line}"))?;
-        } else {
-            // OpenSSH treats options before the first Host/Match directive as
-            // global defaults. Model that region as the first `Host *` block
-            // so the resolver's first-obtained merge semantics apply without
-            // losing the original directive order.
-            if current_config.is_none() {
-                current_config = Some(SshHostConfig {
-                    host_patterns: vec!["*".to_string()],
-                    block_type: Some(ConfigBlock::Host(vec!["*".to_string()])),
-                    precomputed_scope_active,
-                    scope_guards: parse_scope_guards(scope_guards, line_number)?,
-                    ..Default::default()
-                });
-            }
-            let config = current_config.as_mut().expect("config was initialized");
-            parse_option_first(
-                config,
-                &keyword,
-                &args,
-                DiagnosticSource::Config {
-                    path: source_path,
-                    line_number,
-                },
-                reported_diagnostics,
-            )
-            .with_context(|| format!("Error at line {line_number}: {line}"))?;
-        }
-    }
-
-    // Don't forget the last config
-    if let Some(config) = current_config {
-        configs.push(config);
-    }
-    if let Some(match_block) = current_match {
-        configs.push(match_block.config);
-    }
-
-    let exec_results = ExecResults::default();
-    for config in &mut configs {
-        config.exec_results = exec_results.clone();
-    }
-    Ok(configs)
-}
-
-fn parse_scope_guards(scopes: &[Scope], line_number: usize) -> Result<Vec<(ScopeId, ConfigBlock)>> {
-    scopes
-        .iter()
-        .map(|scope| {
-            let block = if split_keyword(&scope.line).0 == "host" {
-                parse_host_line(&scope.line, line_number).map(ConfigBlock::Host)
-            } else {
-                MatchCondition::parse_match_line(&scope.line, line_number).map(ConfigBlock::Match)
-            };
-            Ok((scope.id, block?))
-        })
-        .collect()
 }
 
 /// Parse one directive independently, then merge it into its surrounding
@@ -605,7 +509,7 @@ fn parse_option_first_with_emission(
         reported_diagnostics,
         emit_diagnostics,
     )?;
-    merge_host_config(target, &parsed);
+    merge_host_config(target, &parsed, false);
     Ok(())
 }
 

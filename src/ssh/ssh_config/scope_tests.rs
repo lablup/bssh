@@ -127,7 +127,7 @@ fn write(path: &Path, content: &str) {
 
 /// The settings of `host`, from both ways to load the file.
 async fn load(path: &Path, host: &str) -> [anyhow::Result<SshHostConfig>; 2] {
-    let one = SshConfig::load_from_file_for_host_with_options(path, host, &[], &[]).await;
+    let one = SshConfig::load_from_file_for_host(path, host).await;
     let several = SshConfig::load_from_file(path).await;
     [one, several].map(|config| config.map(|config| config.find_host_config(host)))
 }
@@ -232,8 +232,8 @@ async fn a_line_that_may_be_a_block_is_an_error() {
         "Host =",
         "Match",
         "Match other",
-        "Match originalhost other tagged one",
-        "Match originalhost other version one",
+        "Match originalhost other tagged",
+        "Match originalhost other bogus one",
         "Match originalhost",
     ] {
         write(&path, &format!("Host one\n User a\n{block}\n Port 7\n"));

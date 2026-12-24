@@ -789,7 +789,7 @@ async fn a_jump_host_that_ends_the_connection_is_connected_again() {
     assert_eq!(events(&hosts.second), ["password fallback", "exec"]);
 }
 
-/// Here the second of two jump hosts waits.
+/// Here the second of two jump hosts waits. `Match exec` does not run again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_host_hung_up_on_while_it_waits_connects_the_chain_again() {
     const HOP: &str = "tester@inner's password: ";
@@ -799,10 +799,12 @@ async fn a_jump_host_hung_up_on_while_it_waits_connects_the_chain_again() {
     let (inner, inner_log) = start_server(Mode::Code).await;
     let (port, log) = start_server(Mode::AcceptKey).await;
     let door = Door::new(inner, &[Fate::HangUpWhenQuiet]).await;
+    let evaluated = work.root.join("evaluated");
     let key = "    IdentityFile ~/id\n    IdentitiesOnly yes";
     let extra = format!(
-        "{key}\n    ProxyJump outer,inner\nHost outer\n    Port {outer}\n{key}\nHost inner\n    Port {}\n    HostKeyAlias inner\n    IdentitiesOnly yes\n{ONLY_PASSWORD}",
-        door.port
+        "{key}\n    ProxyJump outer,inner\nHost outer\n    Port {outer}\n{key}\nHost inner\n    Port {}\n    HostKeyAlias inner\n    IdentitiesOnly yes\n{ONLY_PASSWORD}\nMatch exec \"echo %n >> {}\"\n    LogLevel INFO",
+        door.port,
+        evaluated.display()
     );
     let hosts = Hosts::with_port(work, door, port, log, &extra).await;
     let replies = vec![
@@ -817,6 +819,11 @@ async fn a_jump_host_hung_up_on_while_it_waits_connects_the_chain_again() {
     assert_eq!(events(&outer_log), expected, "{terminal}");
     assert_eq!(events(&inner_log), ["password fallback", "jump"]);
     assert_eq!(events(&hosts.second), ["key", "exec"], "{terminal}");
+    // The second connection uses the settings that are known.
+    let evaluated = std::fs::read_to_string(evaluated).unwrap();
+    let mut evaluated: Vec<_> = evaluated.lines().collect();
+    evaluated.sort_unstable();
+    assert_eq!(evaluated, ["a", "b", "inner", "outer"], "{terminal}");
 }
 
 /// Everything that logs in to several hosts does the same.

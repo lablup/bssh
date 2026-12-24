@@ -18,12 +18,10 @@
 //! configurations, and provide a clean API for SSH connection setup.
 
 use crate::jump::JumpHost;
+use crate::node::Node;
 use anyhow::{Context, Result};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Internal modules
 mod add_keys_to_agent;
@@ -32,12 +30,18 @@ mod dump;
 #[cfg(test)]
 mod dump_tests;
 mod env_cache;
+mod evaluation;
+#[cfg(test)]
+mod evaluation_tests;
 mod include;
 #[cfg(test)]
 mod integration_tests;
 mod ip_qos;
 mod jump_host;
 mod match_directive;
+mod once_map;
+#[cfg(test)]
+mod openssh_comparison_tests;
 mod parser;
 mod path;
 mod pattern;
@@ -50,9 +54,14 @@ mod scope_tests;
 mod security;
 #[cfg(test)]
 mod security_fix_tests;
+mod tokens;
 mod types;
 mod unsupported;
 mod value;
+
+use evaluation::{ConfigSource, RunResults, Target, evaluate_each};
+use include::{IncludeSource, read_config_file};
+use once_map::{OnceMap, SharedError};
 
 pub(crate) use value::{encode as encode_config_value, split_keyword};
 
@@ -122,6 +131,7 @@ pub(crate) fn validate_trusted_shell_remote_user(user: &str) -> Result<()> {
 // Re-export public types
 pub use add_keys_to_agent::{AddKeysMode, AddKeysToAgent};
 pub use dump::render_resolved_config;
+pub use evaluation::SessionContext;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
 pub use jump_host::DestinationHostKeyOptions;
 pub use rekey::{
@@ -130,12 +140,32 @@ pub use rekey::{
 pub use types::SshHostConfig;
 pub use unsupported::warn_unsupported_options;
 
+/// The settings of the hosts that were evaluated so far.
+type EvaluatedHosts = OnceMap<Target, Result<Arc<SshHostConfig>, SharedError>>;
+
 /// SSH configuration parser and resolver
+///
+/// The files are parsed once. The settings of a host are evaluated when they are
+/// first asked for, as [`evaluation`] describes. All clones share the results,
+/// so a host is evaluated once in a run, and a `Match exec` command runs once.
 #[derive(Debug, Clone, Default)]
 pub struct SshConfig {
-    /// Shared by all clones, because each host of a run has one.
-    pub hosts: Arc<Vec<SshHostConfig>>,
-    reported_diagnostics: HashSet<String>,
+    /// All blocks, applicable or not, in the order of the files. A block of a
+    /// file that `Include` names with a token such as `%h` is missing.
+    pub hosts: Arc<Vec<Arc<SshHostConfig>>>,
+    sources: Arc<Vec<ConfigSource>>,
+    session: SessionContext,
+    run: Arc<RunResults>,
+    evaluated: Arc<EvaluatedHosts>,
+}
+
+/// A host of a run, whose settings [`SshConfig::evaluate_hosts`] evaluates.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HostToEvaluate {
+    /// The name, user and port as given for a destination.
+    Destination(String, Option<String>, Option<u16>),
+    /// The jump hosts of a connection, in their order.
+    JumpHosts(Vec<JumpHost>),
 }
 
 impl SshConfig {
@@ -144,33 +174,26 @@ impl SshConfig {
         Self::default()
     }
 
-    fn hosts_mut(&mut self) -> &mut Vec<SshHostConfig> {
-        Arc::make_mut(&mut self.hosts)
-    }
-
     /// Load SSH configuration from a file with Include support, for any number
     /// of hosts.
     ///
     /// As in OpenSSH, relative `Include` paths start at `~/.ssh`, wherever the
     /// file is.
     pub async fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let content = tokio::fs::read(path).await.with_context(|| {
-            format!(
-                "Failed to read SSH config file: {}",
-                diagnostic::escape_path(path)
-            )
-        })?;
-        let content = include::decode_config(path, content)?;
+        let path = path.as_ref().to_path_buf();
+        run_blocking(move || Self::read_file(&path)).await
+    }
 
-        Self::parse_from_file_with_content(path, &content)
-            .await
-            .with_context(|| {
+    fn read_file(path: &Path) -> Result<Self> {
+        let content = read_config_file(path, false, false)?.unwrap_or_default();
+        Self::from_sources(vec![(path.to_path_buf(), content, user_includes(path))]).with_context(
+            || {
                 format!(
                     "Failed to parse SSH config file: {}",
                     diagnostic::escape_path(path)
                 )
-            })
+            },
+        )
     }
 
     /// Load SSH configuration from a file with caching
@@ -182,26 +205,20 @@ impl SshConfig {
     /// Load the user's file and then the system-wide one, for any number of hosts.
     ///
     /// Only a file that does not exist is skipped. The user's file needs the
-    /// same owner and permissions as for a single destination.
+    /// same owner and permissions as in OpenSSH.
     pub async fn load_default() -> Result<Self> {
-        let mut config = Self::new();
-        let mut first_pass = Vec::new();
-        for source in default_sources().await? {
-            let content = include::read_config_file(&source.path, source.is_user, false)
-                .await?
+        run_blocking(Self::read_default_files).await
+    }
+
+    fn read_default_files() -> Result<Self> {
+        let mut sources = Vec::new();
+        for source in default_sources()? {
+            let content = read_config_file(&source.path, source.is_user, false)?
                 .context("Top-level SSH config disappeared after selection")?;
-            let hosts = parser::parse_first_pass_from_file_with_diagnostics(
-                &source.path,
-                &content,
-                include::IncludeContext::with_anchor(source.anchor, source.is_user),
-                &mut config.reported_diagnostics,
-            )
-            .await?;
-            first_pass.extend(hosts);
+            let include = IncludeSource::with_anchor(source.anchor, source.is_user);
+            sources.push((source.path, content, include));
         }
-        // A final pass that one file asks for covers both.
-        config.hosts = Arc::new(parser::add_final_pass_configs(first_pass));
-        Ok(config)
+        Self::from_sources(sources)
     }
 
     /// Like [`Self::load_default`], through the global cache. It reads the
@@ -213,25 +230,74 @@ impl SshConfig {
 
     /// Parse SSH configuration from a string (without Include support)
     pub fn parse(content: &str) -> Result<Self> {
-        let mut reported_diagnostics = HashSet::new();
-        let hosts = parser::parse_with_diagnostics(content, &mut reported_diagnostics)?;
-        Ok(Self {
+        let run = RunResults::default();
+        let file = run.parser(None).parse(None, content)?;
+        let source = ConfigSource {
+            include: None,
+            file,
+        };
+        Ok(Self::from_parsed(vec![source], run))
+    }
+
+    /// Parse the content of the file `path`, as [`Self::load_from_file`] does.
+    pub async fn parse_from_file_with_content(path: &Path, content: &str) -> Result<Self> {
+        let source = (path.to_path_buf(), content.to_string(), user_includes(path));
+        run_blocking(move || Self::from_sources(vec![source])).await
+    }
+
+    fn from_sources(sources: Vec<(PathBuf, String, IncludeSource)>) -> Result<Self> {
+        let run = RunResults::default();
+        let sources = sources
+            .into_iter()
+            .map(|(path, content, include)| {
+                let file = run.parser(Some(&include)).parse(Some(&path), &content)?;
+                Ok(ConfigSource {
+                    include: Some(include),
+                    file,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::from_parsed(sources, run))
+    }
+
+    fn from_parsed(sources: Vec<ConfigSource>, run: RunResults) -> Self {
+        let mut hosts = Vec::new();
+        for source in &sources {
+            source.file.collect_blocks(&mut hosts);
+        }
+        Self {
             hosts: Arc::new(hosts),
-            reported_diagnostics,
-        })
+            sources: Arc::new(sources),
+            run: Arc::new(run),
+            ..Default::default()
+        }
+    }
+
+    /// The same files for another run, which evaluates its hosts again.
+    pub(crate) fn for_new_run(&self) -> Self {
+        Self {
+            run: Arc::new(self.run.for_new_run()),
+            evaluated: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Set what `Match command` and `Match sessiontype` compare for the
+    /// destinations.
+    pub fn set_session(&mut self, session: SessionContext) {
+        self.session = session;
+        self.evaluated = Arc::default();
     }
 
     /// Prepend command-line `-o` options as a structured `Host *` block.
     ///
-    /// The resolver visits this block before configuration-file blocks, so
-    /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules. They mean the
-    /// destination. Jump hosts use only some of them, which the man page lists
-    /// under `-J`.
+    /// The evaluation starts with this block, so accepted command-line options
+    /// have CLI precedence without bypassing the parser's validation or
+    /// first-obtained merge rules. They mean the destination. Jump hosts use
+    /// only some of them, which the man page lists under `-J`.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
-        if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
-            self.hosts_mut().insert(0, overlay);
-        }
+        let overlay = parser::parse_cli_options(options, &mut self.run.reported_diagnostics())?;
+        self.prepend(overlay);
         Ok(())
     }
 
@@ -244,304 +310,242 @@ impl SshConfig {
         options: &[String],
         diagnostic_options: &[String],
     ) -> Result<()> {
-        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            self.hosts_mut().insert(0, overlay);
-        }
-        self.report_cli_options(diagnostic_options)
-    }
-
-    /// Report unknown `-o` options and record the user's option numbers on the
-    /// already inserted command-line overlay. No dedicated flag produces an
-    /// unimplemented option, so both lists agree on which entry supplies one.
-    fn report_cli_options(&mut self, diagnostic_options: &[String]) -> Result<()> {
+        let mut overlay = parser::parse_command_line(options, diagnostic_options)?;
+        // Report unknown options, and record the user's option numbers. No
+        // dedicated flag produces an unimplemented option, so both lists agree
+        // on which entry supplies one.
         let reported =
-            parser::parse_cli_options(diagnostic_options, &mut self.reported_diagnostics)?;
-        if let (Some(reported), Some(overlay)) = (reported, self.hosts_mut().first_mut()) {
+            parser::parse_cli_options(diagnostic_options, &mut self.run.reported_diagnostics())?;
+        if let (Some(reported), Some(overlay)) = (reported, overlay.as_mut()) {
             overlay.unimplemented_option_sources = reported.unimplemented_option_sources;
         }
+        self.prepend(overlay);
         Ok(())
     }
 
-    /// Whether any block, applicable or not, sets an unimplemented option.
-    pub(crate) fn has_unimplemented_options(&self) -> bool {
+    fn prepend(&mut self, overlay: Option<SshHostConfig>) {
+        if let Some(overlay) = overlay {
+            Arc::make_mut(&mut self.hosts).insert(0, Arc::new(overlay));
+            self.evaluated = Arc::default();
+        }
+    }
+
+    /// The blocks of the command line.
+    fn command_line(&self) -> impl Iterator<Item = &SshHostConfig> {
         self.hosts
             .iter()
-            .any(|host| !host.unimplemented_option_sources.is_empty())
+            .map(AsRef::as_ref)
+            .take_while(|block| block.from_command_line)
     }
 
-    /// Whether any block, applicable or not, has a `Match exec` that works only
-    /// with a shell.
-    pub(crate) fn has_match_that_needs_shell(&self) -> bool {
-        resolver::has_match_condition(&self.hosts, match_directive::MatchCondition::needs_shell)
-    }
-
-    /// Parse the content of the file `path`, as [`Self::load_from_file`] does.
-    pub async fn parse_from_file_with_content(path: &Path, content: &str) -> Result<Self> {
-        let mut reported_diagnostics = HashSet::new();
-        let mut context = include::IncludeContext::with_anchor(user_include_anchor(path), true);
-        if let Some(directory) = std::path::absolute(path)
-            .ok()
-            .as_deref()
-            .and_then(Path::parent)
-        {
-            context = context.with_former_anchor(directory.to_path_buf());
-        }
-        let hosts = parser::parse_from_file_with_diagnostics(
-            path,
-            content,
-            context,
-            &mut reported_diagnostics,
-        )
-        .await?;
-        Ok(Self {
-            hosts: Arc::new(hosts),
-            reported_diagnostics,
-        })
-    }
-
-    /// Load an explicit file for resolved-config output.
+    /// Load an explicit file for resolved-config output of one host.
     ///
-    /// This intentionally enables OpenSSH-compatible `Match exec` shell
-    /// evaluation for trusted configuration. General library callers should
-    /// use [`Self::load_from_file`] instead.
-    ///
-    /// The lower-level host-aware loader is deliberately crate-private:
-    ///
-    /// ```compile_fail
-    /// use bssh::ssh::ssh_config::SshConfig;
-    ///
-    /// # async fn check() -> anyhow::Result<()> {
-    /// let _ = SshConfig::load_from_file_for_host_with_options("config", "host", &[]).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// The host is evaluated here, so a line that cannot be evaluated is an
+    /// error. This runs the `Match exec` commands for it.
     pub async fn load_explicit_for_config_dump_with_options<P: AsRef<Path>>(
         path: P,
         hostname: &str,
         options: &[String],
     ) -> Result<Self> {
-        Self::load_explicit_for_config_dump_with_option_sources(path, hostname, options, options)
-            .await
+        let session = SessionContext::default();
+        Self::load_for_destination(Some(path.as_ref()), hostname, options, options, session).await
     }
 
-    #[doc(hidden)]
-    pub async fn load_explicit_for_config_dump_with_option_sources<P: AsRef<Path>>(
-        path: P,
-        hostname: &str,
-        options: &[String],
-        diagnostic_options: &[String],
-    ) -> Result<Self> {
-        Self::load_from_file_for_host_with_options(path, hostname, options, diagnostic_options)
-            .await
-    }
-
-    /// Load default user and system files for resolved-config output.
-    ///
-    /// This is the explicit public boundary that enables trusted `Match exec`
-    /// shell evaluation while producing `ssh -G` compatible output.
+    /// Load default user and system files for resolved-config output of one host,
+    /// as [`Self::load_explicit_for_config_dump_with_options`] does.
     pub async fn load_default_for_config_dump_with_options(
         hostname: &str,
         options: &[String],
     ) -> Result<Self> {
-        Self::load_default_for_config_dump_with_option_sources(hostname, options, options).await
+        let session = SessionContext::default();
+        Self::load_for_destination(None, hostname, options, options, session).await
     }
 
+    /// Load the configuration for a single destination, and evaluate it. Without
+    /// a `path`, these are the default files. `none` stands for no file.
     #[doc(hidden)]
-    pub async fn load_default_for_config_dump_with_option_sources(
+    pub async fn load_for_destination(
+        path: Option<&Path>,
         hostname: &str,
         options: &[String],
         diagnostic_options: &[String],
+        session: SessionContext,
     ) -> Result<Self> {
-        Self::load_default_for_host_with_options(hostname, options, diagnostic_options).await
+        validate_command_line_hostname(hostname)?;
+        let options = options.to_vec();
+        let mut overlay = Self::new();
+        // Before a file is read.
+        overlay.prepend(parser::parse_command_line(&options, diagnostic_options)?);
+        if let Some(user) = overlay
+            .command_line()
+            .find_map(|block| block.user.as_deref())
+        {
+            validate_trusted_shell_remote_user(user)?;
+        }
+        let path = path.map(Path::to_path_buf);
+        let hostname = hostname.to_string();
+        let diagnostic_options = diagnostic_options.to_vec();
+        run_blocking(move || {
+            let mut config = match path.as_deref() {
+                None => Self::read_default_files()?,
+                Some(path) if path.as_os_str() == "none" => Self::new(),
+                Some(path) => Self::read_file(path)
+                    .with_context(|| format!("Failed to load SSH config from {path:?}"))?,
+            };
+            config
+                .apply_cli_options_with_sources(&options, &diagnostic_options)
+                .context("Failed to apply command-line SSH options")?;
+            config.set_session(session);
+            config.evaluate_destination(&hostname, None, None)?;
+            Ok(config)
+        })
+        .await
     }
 
-    /// Load a file with host-dependent Include tokens resolved for `hostname`.
+    /// Load a file and evaluate `hostname`.
     #[cfg(test)]
     pub(crate) async fn load_from_file_for_host<P: AsRef<Path>>(
         path: P,
         hostname: &str,
     ) -> Result<Self> {
-        Self::load_from_file_for_host_with_options(path, hostname, &[], &[]).await
+        Self::load_explicit_for_config_dump_with_options(path, hostname, &[]).await
     }
 
-    pub(crate) async fn load_from_file_for_host_with_options<P: AsRef<Path>>(
-        path: P,
-        hostname: &str,
-        options: &[String],
-        diagnostic_options: &[String],
-    ) -> Result<Self> {
-        validate_command_line_hostname(hostname)?;
-        let original_path = path.as_ref();
-        // Preflight existence through the same canonicalization boundary as
-        // cached loads, but preserve the caller's spelling in diagnostics.
-        // The subsequent open still validates the opened file descriptor.
-        let _canonical_path = tokio::fs::canonicalize(original_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to canonicalize path: {}",
-                    diagnostic::escape_path(original_path)
-                )
-            })?;
-        let anchor = user_include_anchor(original_path);
-        let mut config = Self::new();
-        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            config.hosts_mut().insert(0, overlay);
-        }
-        let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
-        if let Some(user) = initial.user.as_deref() {
-            validate_trusted_shell_remote_user(user)?;
-        }
-        config
-            .append_file_for_host(original_path, hostname, &initial, anchor, false)
-            .await?;
-        config.report_cli_options(diagnostic_options)?;
-        Ok(config)
+    /// Evaluate all `hosts` of a run before the first connection. The first error
+    /// names its host.
+    ///
+    /// Later lookups with the same user and port find these results.
+    pub async fn evaluate_hosts(&self, hosts: Vec<HostToEvaluate>) -> Result<()> {
+        let config = self.clone();
+        run_blocking(move || {
+            evaluate_each(&hosts, config.may_wait(), |host| {
+                match host {
+                    HostToEvaluate::Destination(host, user, port) => {
+                        config.evaluate_destination(host, user.as_deref(), *port)?;
+                    }
+                    HostToEvaluate::JumpHosts(hops) => {
+                        for (hop, previous) in with_previous(hops) {
+                            config.evaluate_jump_host(hop, previous)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
-    /// Load user and system configuration, in OpenSSH precedence order.
-    async fn load_default_for_host_with_options(
-        hostname: &str,
-        options: &[String],
-        diagnostic_options: &[String],
-    ) -> Result<Self> {
-        validate_command_line_hostname(hostname)?;
-        let mut config = Self::new();
-        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            config.hosts_mut().insert(0, overlay);
-        }
-        let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
-        if let Some(user) = initial.user.as_deref() {
-            validate_trusted_shell_remote_user(user)?;
-        }
-        let sources = default_sources().await?;
-        for source in &sources {
-            // Without a file before it, this is `initial` again.
-            let accumulated = resolver::find_host_config_first_pass(&config.hosts, hostname);
+    /// Whether the evaluation of a host may run a command or read a file.
+    fn may_wait(&self) -> bool {
+        let has_command = |block: &Arc<SshHostConfig>| match &block.block_type {
+            Some(types::ConfigBlock::Match(conditions)) => match_directive::has_command(conditions),
+            _ => false,
+        };
+        self.sources
+            .iter()
+            .any(|source| source.file.has_files_per_host)
+            || self.hosts.iter().any(has_command)
+    }
+
+    fn evaluate(&self, target: Target) -> Result<Arc<SshHostConfig>> {
+        let result = self.evaluated.get_or_compute(target.clone(), || {
+            let config = if target.is_jump_host {
+                jump_host::find_config(self, &target)
+            } else {
+                let options: Vec<_> = self.command_line().cloned().collect();
+                self.evaluate_with(&target, &options)
+            };
+            let host = diagnostic::escape_field(&target.host);
+            let kind = match target.is_jump_host {
+                true => "the jump host",
+                false => "the host",
+            };
             config
-                .append_file_for_host_pass(
-                    &source.path,
-                    hostname,
-                    &accumulated,
-                    source.anchor.clone(),
-                    source.is_user,
-                    false,
-                    source.is_user,
-                )
-                .await?;
-        }
-
-        if resolver::requests_final_pass_for_host(&config.hosts, hostname) {
-            for source in &sources {
-                let accumulated = config.find_host_config(hostname);
-                config
-                    .append_file_for_host_pass(
-                        &source.path,
-                        hostname,
-                        &accumulated,
-                        source.anchor.clone(),
-                        source.is_user,
-                        true,
-                        source.is_user,
-                    )
-                    .await?;
-            }
-        }
-        config.report_cli_options(diagnostic_options)?;
-        Ok(config)
+                .with_context(|| format!("Cannot evaluate the SSH config for {kind} '{host}'"))
+                .map(Arc::new)
+                .map_err(|error| diagnostic::escape_error(error).into())
+        });
+        Ok(result?)
     }
 
-    async fn append_file_for_host(
-        &mut self,
-        path: &Path,
-        hostname: &str,
-        initial_config: &SshHostConfig,
-        anchor: PathBuf,
-        check_top_permissions: bool,
-    ) -> Result<()> {
-        self.append_file_for_host_pass(
-            path,
-            hostname,
-            initial_config,
-            anchor.clone(),
-            check_top_permissions,
-            false,
-            true,
-        )
-        .await?;
-        if resolver::requests_final_pass_for_host(&self.hosts, hostname) {
-            let preliminary = self.find_host_config(hostname);
-            self.append_file_for_host_pass(
-                path,
-                hostname,
-                &preliminary,
-                anchor,
-                check_top_permissions,
-                true,
-                true,
-            )
-            .await?;
-        }
-        Ok(())
+    /// Evaluate a host with these `options` of the command line.
+    fn evaluate_with(&self, target: &Target, options: &[SshHostConfig]) -> Result<SshHostConfig> {
+        evaluation::evaluate(target, options, &self.sources, &self.session, &self.run)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn append_file_for_host_pass(
-        &mut self,
-        path: &Path,
+    /// The settings of a destination, with the user and port that were given for
+    /// it. They select blocks from the start, and do not replace the `User` and
+    /// `Port` of the result.
+    pub fn evaluate_destination(
+        &self,
         hostname: &str,
-        initial_config: &SshHostConfig,
-        anchor: PathBuf,
-        check_top_permissions: bool,
-        final_pass: bool,
-        allow_tilde: bool,
-    ) -> Result<()> {
-        let content = include::read_config_file(path, check_top_permissions, false)
-            .await?
-            .context("Top-level SSH config disappeared after selection")?;
-        let hosts = parser::parse_from_file_for_host_pass_at_with_diagnostics(
-            path,
-            &content,
-            hostname,
-            initial_config,
-            anchor,
-            final_pass,
-            allow_tilde,
-            &mut self.reported_diagnostics,
-        )
-        .await?;
-        self.hosts_mut().extend(hosts);
-        Ok(())
+        user: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<Arc<SshHostConfig>> {
+        self.evaluate(Target {
+            host: hostname.to_string(),
+            user: user.map(str::to_string),
+            port,
+            ..Default::default()
+        })
+    }
+
+    fn evaluate_jump_host(
+        &self,
+        hop: &JumpHost,
+        previous: Option<&JumpHost>,
+    ) -> Result<Arc<SshHostConfig>> {
+        self.evaluate(Target::jump_host(hop, previous))
+    }
+
+    /// Like [`Self::evaluate_destination`]. In place of an error, the result has
+    /// one, and a connection with it fails.
+    pub fn find_destination_config(
+        &self,
+        hostname: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+    ) -> SshHostConfig {
+        or_unusable(self.evaluate_destination(hostname, user, port))
     }
 
     /// Find configuration for a specific hostname
     pub fn find_host_config(&self, hostname: &str) -> SshHostConfig {
-        resolver::find_host_config(&self.hosts, hostname)
+        self.find_destination_config(hostname, None, None)
     }
 
-    /// Find configuration for a host that is used as a jump host.
-    ///
-    /// The options of the command line mean the destination. Only the ones in
-    /// [`jump_host`] count here.
-    /// `user` is the one of the jump specification. As with `ssh -l`, it selects
-    /// `Match user` blocks. It does not replace the `User` of the result.
-    pub(crate) fn find_host_config_for_jump_host(
+    /// Find configuration for a destination with an explicit remote user.
+    pub fn find_host_config_with_user(
         &self,
         hostname: &str,
-        user: Option<&str>,
+        remote_user: Option<&str>,
     ) -> SshHostConfig {
-        jump_host::find_config(&self.hosts, hostname, user)
+        self.find_destination_config(hostname, remote_user, None)
     }
 
-    /// The host key options of the command line that a jump host does not use.
-    pub(crate) fn destination_host_key_options(&self, hostname: &str) -> DestinationHostKeyOptions {
-        jump_host::destination_host_key_options(&self.hosts, hostname)
+    /// The settings of a node. Every step of a run asks with this, so all of them
+    /// get the same evaluation.
+    pub fn find_node_config(&self, node: &Node) -> SshHostConfig {
+        self.find_destination_config(node.config_host(), node.config_user(), node.config_port())
+    }
+
+    /// The name to connect to for a node.
+    pub(crate) fn get_effective_hostname_of_node(&self, node: &Node) -> String {
+        resolver::effective_hostname(&self.find_node_config(node), node.config_host())
     }
 
     /// The configuration of a jump host, and the address, user and port to connect
     /// to. What the specification `hop` names wins over the configuration files.
-    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshHostConfig, JumpHost) {
-        let config = self.find_host_config_for_jump_host(&hop.host, hop.user.as_deref());
+    /// `previous` is the jump host before this one.
+    ///
+    /// The options of the command line mean the destination. Only the ones in
+    /// [`jump_host`] count here.
+    pub(crate) fn resolve_hop(
+        &self,
+        hop: &JumpHost,
+        previous: Option<&JumpHost>,
+    ) -> (SshHostConfig, JumpHost) {
+        let config = or_unusable(self.evaluate_jump_host(hop, previous));
         let endpoint = JumpHost::with_ssh_key(
             resolver::effective_hostname(&config, &hop.host),
             hop.user.clone().or_else(|| config.user.clone()),
@@ -551,60 +555,67 @@ impl SshConfig {
         (config, endpoint)
     }
 
-    /// Find configuration for a destination with an explicit remote user.
-    pub fn find_host_config_with_user(
-        &self,
-        hostname: &str,
-        remote_user: Option<&str>,
-    ) -> SshHostConfig {
-        resolver::find_host_config_with_user(self.hosts.iter(), hostname, remote_user)
+    /// The settings of a first jump host with this `user` in its specification.
+    #[cfg(test)]
+    pub(crate) fn find_jump_host_config(&self, host: &str, user: Option<&str>) -> SshHostConfig {
+        let hop = JumpHost::new(host.to_string(), user.map(str::to_string), None);
+        self.resolve_hop(&hop, None).0
+    }
+
+    /// The host key options of the command line that a jump host does not use.
+    pub(crate) fn destination_host_key_options(&self, hostname: &str) -> DestinationHostKeyOptions {
+        jump_host::destination_host_key_options(self, hostname)
     }
 
     /// The address, user and port of a destination, from one lookup. `user` and
-    /// `port` are what was given for this destination. They win, and `user` also
-    /// selects `Match user` blocks.
+    /// `port` are what was given for this destination. They win, and also select
+    /// `Match` blocks.
     pub fn resolve_destination(
         &self,
         hostname: &str,
         user: Option<&str>,
         port: Option<u16>,
-    ) -> (String, Option<String>, u16) {
-        let config = self.find_host_config_with_user(hostname, user);
-        (
+    ) -> Result<(String, Option<String>, u16)> {
+        let config = self.evaluate_destination(hostname, user, port)?;
+        Ok((
             resolver::effective_hostname(&config, hostname),
-            user.map(str::to_string).or(config.user),
+            user.map(str::to_string).or_else(|| config.user.clone()),
             port.or(config.port).unwrap_or(22),
-        )
+        ))
     }
 
     /// Get the effective hostname (resolves HostName directive)
     pub fn get_effective_hostname(&self, hostname: &str) -> String {
-        resolver::get_effective_hostname(&self.hosts, hostname)
+        resolver::effective_hostname(&self.find_host_config(hostname), hostname)
     }
 
     /// Get the effective username
     pub fn get_effective_user(&self, hostname: &str, cli_user: Option<&str>) -> Option<String> {
-        resolver::get_effective_user(&self.hosts, hostname, cli_user)
+        cli_user
+            .map(str::to_string)
+            .or_else(|| self.find_host_config(hostname).user)
     }
 
     /// Get the effective port
     pub fn get_effective_port(&self, hostname: &str, cli_port: Option<u16>) -> u16 {
-        resolver::get_effective_port(&self.hosts, hostname, cli_port)
+        cli_port
+            .or_else(|| self.find_host_config(hostname).port)
+            .unwrap_or(22)
     }
 
     /// Get identity files for a hostname
     pub fn get_identity_files(&self, hostname: &str) -> Vec<PathBuf> {
-        resolver::get_identity_files(&self.hosts, hostname)
+        self.find_host_config(hostname).identity_files
     }
 
     /// Get the effective StrictHostKeyChecking value
     pub fn get_strict_host_key_checking(&self, hostname: &str) -> Option<String> {
-        resolver::get_strict_host_key_checking(&self.hosts, hostname)
+        self.find_host_config(hostname).strict_host_key_checking
     }
 
     /// Get ProxyJump configuration
     pub fn get_proxy_jump(&self, hostname: &str) -> Option<String> {
-        resolver::get_proxy_jump(&self.hosts, hostname)
+        self.find_host_config(hostname).proxy_jump
     }
 
     /// Get the effective `Compression` value (`yes`/`no`) for a hostname.
@@ -612,7 +623,7 @@ impl SshConfig {
     /// Returns `None` when the directive is unset for the resolved host,
     /// which callers should treat the same as `Compression no`.
     pub fn get_compression(&self, hostname: &str) -> Option<bool> {
-        resolver::get_compression(&self.hosts, hostname)
+        self.find_host_config(hostname).compression
     }
 
     /// Get the raw `AddressFamily` value (`any`/`inet`/`inet6`) for a hostname.
@@ -623,7 +634,7 @@ impl SshConfig {
     /// which is case-insensitive and warns rather than failing on an
     /// unrecognized value.
     pub fn get_address_family(&self, hostname: &str) -> Option<String> {
-        resolver::get_address_family(&self.hosts, hostname)
+        self.find_host_config(hostname).address_family
     }
 
     /// Get an integer option value for a hostname.
@@ -645,7 +656,7 @@ impl SshConfig {
     }
 
     /// Get all host configurations (for debugging)
-    pub fn get_all_configs(&self) -> &[SshHostConfig] {
+    pub fn get_all_configs(&self) -> &[Arc<SshHostConfig>] {
         &self.hosts
     }
 
@@ -680,10 +691,9 @@ impl SshConfig {
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
-        let config = self.find_host_config_for_jump_host(host_alias, None);
-
-        // Get the effective hostname (HostName directive or the alias itself)
-        let hostname = resolver::effective_hostname(&config, host_alias);
+        let hop = JumpHost::new(host_alias.to_string(), None, None);
+        let (config, endpoint) = self.resolve_hop(&hop, None);
+        let hostname = endpoint.host;
 
         // If no configuration was found (empty config), return None
         // This happens when the alias doesn't match any Host pattern
@@ -739,13 +749,53 @@ impl SshConfig {
     }
 }
 
-/// Where relative Includes of `path` start if it is not the system-wide default
-/// file. OpenSSH takes `~/.ssh`, and so also for a file given with `-F`.
-fn user_include_anchor(path: &Path) -> PathBuf {
-    dirs::home_dir()
+/// The settings of a host, or an empty configuration that no connection accepts.
+fn or_unusable(config: Result<Arc<SshHostConfig>>) -> SshHostConfig {
+    match config {
+        Ok(config) => Arc::unwrap_or_clone(config),
+        Err(error) => {
+            tracing::debug!("{error:#}");
+            SshHostConfig {
+                evaluation_error: Some(format!("{error:#}")),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// Each jump host with the one before it.
+pub(crate) fn with_previous(
+    hops: &[JumpHost],
+) -> impl Iterator<Item = (&JumpHost, Option<&JumpHost>)> {
+    let previous = std::iter::once(None).chain(hops.iter().map(Some));
+    hops.iter().zip(previous)
+}
+
+/// Read files and run commands without stopping the other tasks.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("Reading the SSH configuration was interrupted")?
+}
+
+/// The Includes of `path` if it is not the system-wide default file. As in
+/// OpenSSH, relative ones start at `~/.ssh`, also for a file given with `-F`.
+fn user_includes(path: &Path) -> IncludeSource {
+    let anchor = dirs::home_dir()
         .map(|home| home.join(".ssh"))
         .or_else(|| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let includes = IncludeSource::with_anchor(anchor, true);
+    match std::path::absolute(path)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        Some(directory) => includes.with_former_anchor(directory.to_path_buf()),
+        None => includes,
+    }
 }
 
 /// A default configuration file that exists.
@@ -759,17 +809,17 @@ struct DefaultSource {
 }
 
 /// The default files that exist, in the order in which OpenSSH reads them.
-async fn default_sources() -> Result<Vec<DefaultSource>> {
+fn default_sources() -> Result<Vec<DefaultSource>> {
     let mut sources = Vec::new();
     if let Some(home_dir) = dirs::home_dir() {
         sources.push((home_dir.join(".ssh").join("config"), true));
     }
     let (system, vendor) = system_config_paths();
-    sources.push((system_config(system, vendor).await?, false));
+    sources.push((system_config(system, vendor)?, false));
 
     let mut existing = Vec::new();
     for (path, is_user) in sources {
-        if path_exists(&path).await? {
+        if path_exists(&path)? {
             let anchor = if path == Path::new(VENDOR_SYSTEM_CONFIG) {
                 PathBuf::from("/etc/ssh")
             } else {
@@ -786,9 +836,9 @@ async fn default_sources() -> Result<Vec<DefaultSource>> {
 }
 
 /// OpenSSH of openSUSE reads the file of the vendor in place of a missing one.
-async fn system_config(system: PathBuf, vendor: Option<PathBuf>) -> Result<PathBuf> {
+fn system_config(system: PathBuf, vendor: Option<PathBuf>) -> Result<PathBuf> {
     Ok(match vendor {
-        Some(vendor) if !path_exists(&system).await? => vendor,
+        Some(vendor) if !path_exists(&system)? => vendor,
         _ => system,
     })
 }
@@ -808,8 +858,8 @@ fn system_config_paths() -> (PathBuf, Option<PathBuf>) {
     )
 }
 
-async fn path_exists(path: &Path) -> Result<bool> {
-    match tokio::fs::metadata(path).await {
+fn path_exists(path: &Path) -> Result<bool> {
+    match std::fs::metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| {
@@ -836,18 +886,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_file_of_the_vendor_is_read_in_place_of_a_missing_one() {
+    /// Load these files in this order, each with the start of its Includes.
+    fn load_files(files: &[(&Path, &Path)]) -> SshConfig {
+        let files = files.iter().map(|(path, anchor)| {
+            let content = std::fs::read_to_string(path).unwrap();
+            let include = IncludeSource::with_anchor(anchor.to_path_buf(), true);
+            (path.to_path_buf(), content, include)
+        });
+        SshConfig::from_sources(files.collect()).unwrap()
+    }
+
+    #[test]
+    fn the_file_of_the_vendor_is_read_in_place_of_a_missing_one() {
         let directory = TempDir::new().unwrap();
         let system = directory.path().join("system");
         let vendor = directory.path().join("vendor");
         let chosen = |vendor: Option<&PathBuf>| system_config(system.clone(), vendor.cloned());
 
         write_config(&vendor, "");
-        assert_eq!(chosen(Some(&vendor)).await.unwrap(), vendor);
-        assert_eq!(chosen(None).await.unwrap(), system);
+        assert_eq!(chosen(Some(&vendor)).unwrap(), vendor);
+        assert_eq!(chosen(None).unwrap(), system);
         write_config(&system, "");
-        assert_eq!(chosen(Some(&vendor)).await.unwrap(), system);
+        assert_eq!(chosen(Some(&vendor)).unwrap(), system);
     }
 
     #[test]
@@ -953,17 +1013,7 @@ mod tests {
             "ServerAliveInterval 9\n",
         );
 
-        let mut config = SshConfig::new();
-        let initial = SshHostConfig::default();
-        config
-            .append_file_for_host(&user, "alias", &initial, user_anchor, false)
-            .await
-            .unwrap();
-        let accumulated = config.find_host_config("alias");
-        config
-            .append_file_for_host(&system, "alias", &accumulated, system_anchor, false)
-            .await
-            .unwrap();
+        let config = load_files(&[(&user, &user_anchor), (&system, &system_anchor)]);
 
         let resolved = config.find_host_config("alias");
         assert_eq!(resolved.hostname.as_deref(), Some("effective.example"));
@@ -974,7 +1024,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn file_match_exec_runs_once_per_pass_and_is_cached_for_resolution() {
+    async fn file_match_exec_runs_once_and_is_cached_for_resolution() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let temp_dir = TempDir::new().unwrap();
         let marker = temp_dir.path().join("match-exec-marker");
@@ -1010,10 +1060,9 @@ mod tests {
         );
         write_config(temp_dir.path().join("2202.conf"), "ServerAliveInterval 9\n");
 
-        let config = SshConfig::load_from_file_for_host_with_options(
+        let config = SshConfig::load_explicit_for_config_dump_with_options(
             &config_path,
             "target",
-            &["Port=2202".to_string()],
             &["Port=2202".to_string()],
         )
         .await
@@ -1039,7 +1088,7 @@ mod tests {
             "effective.example",
             "2207",
             "deploy",
-            "jump@proxy.example:2200",
+            "proxy.example",
         ] {
             digest.update(value.as_bytes());
         }
@@ -1055,7 +1104,7 @@ mod tests {
                     "Host *\n",
                     "    HostName effective.example\n",
                     "Match exec=\"test %h = effective.example && test %p = 2207 && ",
-                    "test %k = cli-key && test %j = jump@proxy.example:2200 && test %C = {}\"\n",
+                    "test %k = cli-key && test %j = proxy.example && test %C = {}\"\n",
                     "    Include {}/%h-%p-%k-%j-%C.conf\n"
                 ),
                 connection_hash,
@@ -1064,7 +1113,7 @@ mod tests {
         );
         write_config(
             temp_dir.path().join(format!(
-                "effective.example-2207-cli-key-jump@proxy.example:2200-{connection_hash}.conf"
+                "effective.example-2207-cli-key-proxy.example-{connection_hash}.conf"
             )),
             "ServerAliveInterval 17\n",
         );
@@ -1144,25 +1193,7 @@ mod tests {
             "ServerAliveInterval 11\n",
         );
 
-        let mut config = SshConfig::new();
-        let initial = SshHostConfig::default();
-        config
-            .append_file_for_host(&user, "alias", &initial, user_anchor, false)
-            .await
-            .unwrap();
-        let accumulated = config.find_host_config("alias");
-        config
-            .append_file_for_host_pass(
-                &system,
-                "alias",
-                &accumulated,
-                system_anchor,
-                false,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
+        let config = load_files(&[(&user, &user_anchor), (&system, &system_anchor)]);
 
         assert_eq!(
             config.find_host_config("alias").server_alive_interval,
@@ -1301,14 +1332,14 @@ mod tests {
         assert_eq!(resolved.port, Some(2201));
         assert_eq!(resolved.user.as_deref(), Some("final-user"));
         assert_eq!(resolved.server_alive_interval, None);
-        assert_eq!(std::fs::read_to_string(before).unwrap(), "aa");
+        assert_eq!(std::fs::read_to_string(before).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(after).unwrap(), "b");
-        assert_eq!(std::fs::read_to_string(false_before).unwrap(), "cc");
+        assert_eq!(std::fs::read_to_string(false_before).unwrap(), "c");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn generic_runtime_does_not_inherit_config_dump_shell_policy() {
+    async fn match_exec_uses_the_shell_for_several_hosts_too() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config");
@@ -1318,7 +1349,8 @@ mod tests {
         );
 
         let config = SshConfig::load_from_file(&config_path).await.unwrap();
-        assert_eq!(config.find_host_config("target").user, None);
+        let resolved = config.find_host_config("target");
+        assert_eq!(resolved.user.as_deref(), Some("shell-only"));
     }
 
     #[tokio::test]
@@ -1335,22 +1367,9 @@ mod tests {
         write_config(&system, "Include %h.conf\n");
         write_config(system_anchor.join("alias.example.conf"), "Port 2201\n");
 
-        let mut config = SshConfig::new();
-        let initial = SshHostConfig::default();
-        config
-            .append_file_for_host(&user, "alias", &initial, user_anchor, false)
-            .await
-            .unwrap();
-        let accumulated = config.find_host_config("alias");
-        config
-            .append_file_for_host(&system, "alias", &accumulated, system_anchor, false)
-            .await
-            .unwrap();
+        let config = load_files(&[(&user, &user_anchor), (&system, &system_anchor)]);
 
-        assert_eq!(
-            resolver::get_effective_hostname(&config.hosts, "alias"),
-            "alias.example"
-        );
+        assert_eq!(config.get_effective_hostname("alias"), "alias.example");
         assert_eq!(config.find_host_config("alias").port, Some(2201));
     }
 
@@ -1372,28 +1391,14 @@ mod tests {
         std::fs::set_permissions(&first_include, std::fs::Permissions::from_mode(0o600)).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&final_include, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut diagnostics = HashSet::new();
-
-        let hosts = parser::parse_from_file_for_host_at_with_diagnostics(
-            &main,
-            content,
-            "alias",
-            None,
-            None,
-            temp_dir.path().to_path_buf(),
-            &mut diagnostics,
-        )
-        .await
-        .unwrap();
-        let resolved = resolver::find_host_config(&hosts, "alias");
+        let config = load_files(&[(&main, temp_dir.path())]);
+        let resolved = config.find_host_config("alias");
 
         assert_eq!(resolved.user.as_deref(), Some("first"));
         assert_eq!(resolved.hostname.as_deref(), Some("alias"));
-        assert_eq!(resolved.port, None, "{hosts:#?}");
+        assert_eq!(resolved.port, None);
     }
 
-    /// `Include` and a second pass copy blocks. Only the one with the options is
-    /// marked, whether they are applied before or after the files are read.
     #[cfg(unix)]
     #[tokio::test]
     async fn only_an_alias_from_a_file_applies_to_a_jump_host() {
@@ -1411,14 +1416,10 @@ mod tests {
         write_config(&hosts_path, "Host bastion\n    HostKeyAlias own\n");
         let options = ["HostKeyAlias=destination".to_string()];
 
-        let for_one_host = SshConfig::load_from_file_for_host_with_options(
-            &config_path,
-            "target",
-            &options,
-            &options,
-        )
-        .await
-        .unwrap();
+        let for_one_host =
+            SshConfig::load_explicit_for_config_dump_with_options(&config_path, "target", &options)
+                .await
+                .unwrap();
         let mut for_all_hosts = SshConfig::load_from_file(&config_path).await.unwrap();
         for_all_hosts
             .apply_cli_options_with_sources(&options, &options)
@@ -1433,9 +1434,9 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(marked(true), ["destination"]);
-            assert_eq!(marked(false), ["own", "own"], "one for each pass");
+            assert_eq!(marked(false), ["own"]);
             for (host, own) in [("bastion", Some("own")), ("target", None)] {
-                let hop = config.find_host_config_for_jump_host(host, None);
+                let hop = config.find_jump_host_config(host, None);
                 assert_eq!(hop.host_key_alias.as_deref(), own, "{host}");
                 assert_eq!(hop.server_alive_interval, Some(5), "{host}");
                 assert!(!hop.from_command_line);
@@ -1459,8 +1460,9 @@ mod tests {
         assert_eq!(resolved.user.as_deref(), Some("final-user"));
     }
 
+    /// OpenSSH parses the file and sees the criterion, although nothing applies.
     #[tokio::test]
-    async fn final_inside_inactive_include_scope_does_not_request_second_pass() {
+    async fn final_inside_inactive_include_scope_requests_second_pass() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let directory = TempDir::new().unwrap();
         let main = directory.path().join("config");
@@ -1469,21 +1471,9 @@ mod tests {
         let content =
             "Host other\n    Include child.conf\nHost *\nMatch canonical\n    Port 2201\n";
         write_config(&main, content);
-        let mut diagnostics = HashSet::new();
+        let config = load_files(&[(&main, directory.path())]);
 
-        let hosts = parser::parse_from_file_for_host_at_with_diagnostics(
-            &main,
-            content,
-            "alias",
-            None,
-            None,
-            directory.path().to_path_buf(),
-            &mut diagnostics,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resolver::find_host_config(&hosts, "alias").port, None);
+        assert_eq!(config.find_host_config("alias").port, Some(2201));
     }
 
     #[test]
@@ -1511,46 +1501,7 @@ mod tests {
         write_config(&user, "Match final\n    Port 2201\n");
         write_config(&system, "Host *\n    Port 2202\n");
 
-        let mut config = SshConfig::new();
-        let initial = SshHostConfig::default();
-        config
-            .append_file_for_host_pass(
-                &user,
-                "alias",
-                &initial,
-                directory.path().to_path_buf(),
-                false,
-                false,
-                true,
-            )
-            .await
-            .unwrap();
-        let after_user = config.find_host_config("alias");
-        config
-            .append_file_for_host_pass(
-                &system,
-                "alias",
-                &after_user,
-                directory.path().to_path_buf(),
-                false,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-        let first = config.find_host_config("alias");
-        config
-            .append_file_for_host_pass(
-                &user,
-                "alias",
-                &first,
-                directory.path().to_path_buf(),
-                false,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+        let config = load_files(&[(&user, directory.path()), (&system, directory.path())]);
 
         assert_eq!(config.find_host_config("alias").port, Some(2202));
     }
@@ -1580,68 +1531,7 @@ mod tests {
             "Port 2205\n",
         );
 
-        let mut config = SshConfig::new();
-        let initial = SshHostConfig::default();
-        config
-            .append_file_for_host_pass(
-                &user,
-                "alias",
-                &initial,
-                directory.path().to_path_buf(),
-                false,
-                false,
-                true,
-            )
-            .await
-            .unwrap();
-
-        let boundary = resolver::find_host_config_first_pass(&config.hosts, "alias");
-        assert_eq!(boundary.hostname, None);
-        assert_eq!(
-            config.find_host_config("alias").hostname.as_deref(),
-            Some("alias")
-        );
-        config
-            .append_file_for_host_pass(
-                &system,
-                "alias",
-                &boundary,
-                directory.path().to_path_buf(),
-                false,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-
-        let first_pass = resolver::find_host_config_first_pass(&config.hosts, "alias");
-        assert_eq!(first_pass.hostname.as_deref(), Some("effective.example"));
-        assert_eq!(first_pass.port, Some(2205));
-        config
-            .append_file_for_host_pass(
-                &user,
-                "alias",
-                &first_pass,
-                directory.path().to_path_buf(),
-                false,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
-        let after_final_user = config.find_host_config("alias");
-        config
-            .append_file_for_host_pass(
-                &system,
-                "alias",
-                &after_final_user,
-                directory.path().to_path_buf(),
-                false,
-                true,
-                false,
-            )
-            .await
-            .unwrap();
+        let config = load_files(&[(&user, directory.path()), (&system, directory.path())]);
 
         let resolved = config.find_host_config("alias");
         assert_eq!(resolved.hostname.as_deref(), Some("effective.example"));

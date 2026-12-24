@@ -12,179 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Configuration resolution and merging logic for SSH configuration with Match support
-//!
-//! This module handles finding matching host configurations and merging them
-//! according to SSH configuration precedence rules, including Match blocks.
+//! How the settings of matching blocks are combined.
 
-use super::match_directive::{
-    MatchCondition, MatchContext, MatchEvaluation, evaluate_conditions, local_identity,
-};
-use super::pattern::matches_host_pattern;
-use super::types::{ConfigBlock, ConfigPass, ScopeId, SshHostConfig};
-use std::cell::OnceCell;
-use std::collections::HashMap;
+use super::types::SshHostConfig;
 use std::path::PathBuf;
-
-/// The results of the `Match` lines in one pass, for one host.
-///
-/// As in OpenSSH, a line is evaluated once, where it stands. The lines of its
-/// block, for example a `HostName`, do not change whether the block applies.
-type ScopeResults = HashMap<ScopeId, MatchEvaluation>;
-
-/// Find configuration for a specific hostname
-pub(super) fn find_host_config(hosts: &[SshHostConfig], hostname: &str) -> SshHostConfig {
-    find_host_config_with_user(hosts.iter(), hostname, None)
-}
-
-/// Find configuration for a specific hostname with optional user
-pub(super) fn find_host_config_with_user<'a>(
-    hosts: impl Iterator<Item = &'a SshHostConfig> + Clone,
-    hostname: &str,
-    remote_user: Option<&str>,
-) -> SshHostConfig {
-    let (mut merged_config, requests_final) =
-        resolve_first_pass_with_user(hosts.clone(), hostname, remote_user);
-
-    if requests_final || canonicalization_requested(&merged_config) {
-        // OpenSSH fixes HostName to the first-pass effective destination before
-        // reparsing. A Match final block therefore cannot obtain HostName when
-        // it was otherwise unset during pass one.
-        merged_config.hostname = Some(effective_hostname(&merged_config, hostname));
-        let mut scopes = ScopeResults::new();
-        for host_config in hosts.filter(|config| config.pass == ConfigPass::FinalOnly) {
-            apply_source_block(
-                &mut merged_config,
-                host_config,
-                hostname,
-                remote_user,
-                true,
-                &mut scopes,
-            );
-        }
-    }
-
-    merged_config
-}
-
-/// Resolve only pass-one blocks without fixing an unset HostName or replaying
-/// final-pass blocks. Source loaders use this between user and system files so
-/// a later first-pass HostName can still be obtained in OpenSSH source order.
-pub(super) fn find_host_config_first_pass(
-    hosts: &[SshHostConfig],
-    hostname: &str,
-) -> SshHostConfig {
-    resolve_first_pass_with_user(hosts.iter(), hostname, None).0
-}
-
-fn resolve_first_pass_with_user<'a>(
-    hosts: impl Iterator<Item = &'a SshHostConfig>,
-    hostname: &str,
-    remote_user: Option<&str>,
-) -> (SshHostConfig, bool) {
-    let mut merged_config = SshHostConfig::default();
-    let mut requests_final = false;
-    let mut scopes = ScopeResults::new();
-    for host_config in hosts.filter(|config| config.pass == ConfigPass::Any) {
-        requests_final |= apply_source_block(
-            &mut merged_config,
-            host_config,
-            hostname,
-            remote_user,
-            false,
-            &mut scopes,
-        );
-    }
-    (merged_config, requests_final)
-}
-
-fn apply_source_block(
-    merged: &mut SshHostConfig,
-    source: &SshHostConfig,
-    original_hostname: &str,
-    remote_user: Option<&str>,
-    final_pass: bool,
-    scopes: &mut ScopeResults,
-) -> bool {
-    // Most blocks need no context, and it takes much longer than their patterns.
-    let context = OnceCell::new();
-    let mut evaluate = |scope: Option<ScopeId>, conditions: &[MatchCondition]| {
-        if let Some(known) = scope.and_then(|scope| scopes.get(&scope)) {
-            return *known;
-        }
-        let context = context.get_or_init(|| {
-            block_context(merged, source, original_hostname, remote_user, final_pass)
-        });
-        let evaluation = context
-            .as_ref()
-            .and_then(|context| evaluate_conditions(conditions, context).ok())
-            .unwrap_or(MatchEvaluation {
-                matched: false,
-                requests_final: false,
-            });
-        if let Some(scope) = scope {
-            scopes.insert(scope, evaluation);
-        }
-        evaluation
-    };
-    let is_active = source.precomputed_scope_active.unwrap_or_else(|| {
-        source
-            .scope_guards
-            .iter()
-            .all(|(scope, guard)| match guard {
-                ConfigBlock::Host(patterns) => matches_host_pattern(original_hostname, patterns),
-                ConfigBlock::Match(conditions) => evaluate(Some(*scope), conditions).matched,
-            })
-    });
-    if !is_active {
-        return false;
-    }
-    let host_evaluation = |patterns: &[String]| MatchEvaluation {
-        matched: matches_host_pattern(original_hostname, patterns),
-        requests_final: false,
-    };
-    let evaluation = match &source.block_type {
-        Some(ConfigBlock::Host(patterns)) => host_evaluation(patterns),
-        Some(ConfigBlock::Match(conditions)) => match source.precomputed_match {
-            Some(matched) => MatchEvaluation {
-                matched,
-                requests_final: source.precomputed_requests_final.unwrap_or(false),
-            },
-            None => evaluate(source.scope_id, conditions),
-        },
-        None => host_evaluation(&source.host_patterns),
-    };
-    if evaluation.matched {
-        merge_host_config(merged, source);
-    }
-    evaluation.requests_final
-}
-
-/// The values that the conditions of `source` see after the blocks before it.
-fn block_context(
-    merged: &SshHostConfig,
-    source: &SshHostConfig,
-    original_hostname: &str,
-    remote_user: Option<&str>,
-    final_pass: bool,
-) -> Option<MatchContext> {
-    let user = remote_user
-        .map(str::to_string)
-        .or_else(|| merged.user.clone())
-        .or_else(|| local_identity().user.clone());
-    let context = MatchContext::with_original_hostname(
-        effective_hostname(merged, original_hostname),
-        original_hostname.to_string(),
-        user,
-    )
-    .ok()?;
-    Some(
-        context
-            .with_config(merged)
-            .with_final_pass(final_pass)
-            .with_exec_results(source.exec_results.clone()),
-    )
-}
 
 pub(super) fn effective_hostname(config: &SshHostConfig, original_hostname: &str) -> String {
     config.hostname.as_deref().map_or_else(
@@ -214,33 +45,7 @@ pub(super) fn expand_hostname_value(value: &str, original_hostname: &str) -> Str
     output
 }
 
-pub(super) fn requests_final_pass(hosts: &[SshHostConfig]) -> bool {
-    has_match_condition(hosts, MatchCondition::requests_final_pass)
-}
-
-/// Whether `test` is true for a condition of any block, applicable or not.
-pub(super) fn has_match_condition(
-    hosts: &[SshHostConfig],
-    test: impl Fn(&MatchCondition) -> bool,
-) -> bool {
-    hosts
-        .iter()
-        .flat_map(|config| {
-            let guards = config.scope_guards.iter().map(|(_, block)| block);
-            config.block_type.iter().chain(guards)
-        })
-        .any(|block| match block {
-            ConfigBlock::Match(conditions) => conditions.iter().any(&test),
-            ConfigBlock::Host(_) => false,
-        })
-}
-
-pub(super) fn requests_final_pass_for_host(hosts: &[SshHostConfig], hostname: &str) -> bool {
-    let (merged, requests_final) = resolve_first_pass_with_user(hosts.iter(), hostname, None);
-    requests_final || canonicalization_requested(&merged)
-}
-
-fn canonicalization_requested(config: &SshHostConfig) -> bool {
+pub(super) fn canonicalization_requested(config: &SshHostConfig) -> bool {
     config
         .unimplemented_options
         .get("canonicalizehostname")
@@ -254,7 +59,14 @@ fn canonicalization_requested(config: &SshHostConfig) -> bool {
 }
 
 /// Merge a matching block using OpenSSH's first-obtained-value rule.
-pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfig) {
+///
+/// The final pass reads the same lines again. It does not add what a list has
+/// already.
+pub(super) fn merge_host_config(
+    base: &mut SshHostConfig,
+    overlay: &SshHostConfig,
+    final_pass: bool,
+) {
     // The location must stay the one that supplies the retained value, so a
     // valued directive also replaces the location of an earlier valueless one.
     for (keyword, location) in &overlay.unimplemented_option_sources {
@@ -288,13 +100,16 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
     if base.port.is_none() && overlay.port.is_some() {
         base.port = overlay.port;
     }
+    if base.tag.is_none() && overlay.tag.is_some() {
+        base.tag = overlay.tag.clone();
+    }
     if !overlay.identity_files.is_empty() {
         extend_paths_for_pass(
             &mut base.identity_files,
             &mut base.identity_file_args,
             &overlay.identity_files,
             &overlay.identity_file_args,
-            overlay.pass,
+            final_pass,
         );
     }
     // OpenSSH keeps the first obtained proxy directive. ProxyCommand and
@@ -385,7 +200,7 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
         base.resolved_macs = overlay.resolved_macs.clone();
     }
     if !overlay.send_env.is_empty() {
-        extend_for_pass(&mut base.send_env, &overlay.send_env, overlay.pass);
+        extend_for_pass(&mut base.send_env, &overlay.send_env, final_pass);
     }
     for (name, value) in &overlay.set_env {
         base.set_env
@@ -398,7 +213,7 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
             &mut base.local_forward_args,
             &overlay.local_forward,
             &overlay.local_forward_args,
-            overlay.pass,
+            final_pass,
         );
     }
     if !overlay.remote_forward.is_empty() {
@@ -407,7 +222,7 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
             &mut base.remote_forward_args,
             &overlay.remote_forward,
             &overlay.remote_forward_args,
-            overlay.pass,
+            final_pass,
         );
     }
     if !overlay.dynamic_forward.is_empty() {
@@ -416,14 +231,14 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
             &mut base.dynamic_forward_args,
             &overlay.dynamic_forward,
             &overlay.dynamic_forward_args,
-            overlay.pass,
+            final_pass,
         );
     }
     if !overlay.forwarding_directives.is_empty() {
         extend_for_pass(
             &mut base.forwarding_directives,
             &overlay.forwarding_directives,
-            overlay.pass,
+            final_pass,
         );
     }
     if base.request_tty.is_none() && overlay.request_tty.is_some() {
@@ -620,8 +435,8 @@ pub(super) fn merge_host_config(base: &mut SshHostConfig, overlay: &SshHostConfi
     }
 }
 
-fn extend_for_pass<T: Clone + PartialEq>(base: &mut Vec<T>, values: &[T], pass: ConfigPass) {
-    if pass == ConfigPass::FinalOnly {
+fn extend_for_pass<T: Clone + PartialEq>(base: &mut Vec<T>, values: &[T], final_pass: bool) {
+    if final_pass {
         let new_values = values
             .iter()
             .filter(|value| !base.contains(value))
@@ -638,14 +453,14 @@ fn extend_paths_for_pass(
     base_arguments: &mut Vec<String>,
     paths: &[PathBuf],
     arguments: &[String],
-    pass: ConfigPass,
+    final_pass: bool,
 ) {
     if base_arguments.len() != base_paths.len() || arguments.len() != paths.len() {
-        extend_for_pass(base_paths, paths, pass);
+        extend_for_pass(base_paths, paths, final_pass);
         base_arguments.clear();
         return;
     }
-    if pass == ConfigPass::Any {
+    if !final_pass {
         base_paths.extend_from_slice(paths);
         base_arguments.extend_from_slice(arguments);
         return;
@@ -663,14 +478,14 @@ fn extend_forwardings_for_pass(
     base_arguments: &mut Vec<Vec<String>>,
     values: &[String],
     arguments: &[Vec<String>],
-    pass: ConfigPass,
+    final_pass: bool,
 ) {
     if arguments.len() != values.len() || base_arguments.len() != base_values.len() {
-        extend_for_pass(base_values, values, pass);
+        extend_for_pass(base_values, values, final_pass);
         base_arguments.clear();
         return;
     }
-    if pass == ConfigPass::Any {
+    if !final_pass {
         base_values.extend_from_slice(values);
         base_arguments.extend_from_slice(arguments);
         return;
@@ -681,78 +496,4 @@ fn extend_forwardings_for_pass(
             base_arguments.push(arguments.clone());
         }
     }
-}
-
-/// Get the effective hostname (resolves HostName directive)
-pub(super) fn get_effective_hostname(hosts: &[SshHostConfig], hostname: &str) -> String {
-    let config = find_host_config(hosts, hostname);
-    effective_hostname(&config, hostname)
-}
-
-/// Get the effective username
-pub(super) fn get_effective_user(
-    hosts: &[SshHostConfig],
-    hostname: &str,
-    cli_user: Option<&str>,
-) -> Option<String> {
-    // CLI user takes precedence over SSH config
-    if let Some(user) = cli_user {
-        return Some(user.to_string());
-    }
-
-    let config = find_host_config(hosts, hostname);
-    config.user
-}
-
-/// Get the effective port
-pub(super) fn get_effective_port(
-    hosts: &[SshHostConfig],
-    hostname: &str,
-    cli_port: Option<u16>,
-) -> u16 {
-    // CLI port takes precedence over SSH config
-    if let Some(port) = cli_port {
-        return port;
-    }
-
-    let config = find_host_config(hosts, hostname);
-    config.port.unwrap_or(22)
-}
-
-/// Get identity files for a hostname
-pub(super) fn get_identity_files(hosts: &[SshHostConfig], hostname: &str) -> Vec<PathBuf> {
-    let config = find_host_config(hosts, hostname);
-    config.identity_files
-}
-
-/// Get the effective StrictHostKeyChecking value
-pub(super) fn get_strict_host_key_checking(
-    hosts: &[SshHostConfig],
-    hostname: &str,
-) -> Option<String> {
-    let config = find_host_config(hosts, hostname);
-    config.strict_host_key_checking
-}
-
-/// Get the effective Compression value
-pub(super) fn get_compression(hosts: &[SshHostConfig], hostname: &str) -> Option<bool> {
-    let config = find_host_config(hosts, hostname);
-    config.compression
-}
-
-/// Get the raw `AddressFamily` value for a hostname.
-///
-/// The value is returned unparsed; interpretation (and the warn-and-fall-back
-/// handling of an unrecognized value) lives in
-/// [`AddressFamily::from_config_value`](crate::ssh::tokio_client::AddressFamily::from_config_value)
-/// so the CLI flag and the config keyword share one parser.
-pub(super) fn get_address_family(hosts: &[SshHostConfig], hostname: &str) -> Option<String> {
-    let config = find_host_config(hosts, hostname);
-    config.address_family
-}
-
-/// Get ProxyJump configuration
-pub(super) fn get_proxy_jump(hosts: &[SshHostConfig], hostname: &str) -> Option<String> {
-    let config = find_host_config(hosts, hostname);
-    config.proxy_jump
 }

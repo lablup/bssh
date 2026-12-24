@@ -48,6 +48,12 @@ pub(super) fn parse_basic_option(
             })?;
             host.port = Some(port);
         }
+        "tag" => {
+            if args.is_empty() {
+                anyhow::bail!("Tag requires a value at line {line_number}");
+            }
+            host.tag = Some(args[0].clone());
+        }
         _ => unreachable!("Unexpected keyword in parse_basic_option: {}", keyword),
     }
 

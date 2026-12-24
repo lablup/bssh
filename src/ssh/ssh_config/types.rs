@@ -17,24 +17,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::forwarding::ForwardingDirective;
 
-use super::match_directive::ExecResults;
 use super::{AddKeysToAgent, IpQosPolicy, RekeyLimit};
-
-/// Identifies one `Host` or `Match` line in the files of a process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ScopeId(u64);
-
-impl ScopeId {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
 
 /// Configuration block type
 #[derive(Debug, Clone, PartialEq)]
@@ -45,43 +31,13 @@ pub enum ConfigBlock {
     Match(Vec<crate::ssh::ssh_config::match_directive::MatchCondition>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ConfigPass {
-    #[default]
-    Any,
-    FinalOnly,
-}
-
 /// SSH configuration for a specific host or match block
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SshHostConfig {
-    /// Parsing pass in which this source block is eligible.
-    pub(crate) pass: ConfigPass,
-    /// Match result already evaluated while expanding Includes for this pass.
-    ///
-    /// File-backed parsing must evaluate `Match exec` while streaming so it
-    /// can decide which Includes and context-changing directives are active.
-    /// Reusing that result prevents the resolver from executing the command a
-    /// second time for the same pass. In-memory parsing leaves this unset.
-    pub(crate) precomputed_match: Option<bool>,
-    /// Whether this Match block contains a positive `final` criterion.
-    ///
-    /// This differs from `precomputed_match`: during pass one, `final` is
-    /// false but parsing a positive `final` requests the second pass even when
-    /// an earlier runtime predicate does not match.
-    pub(crate) precomputed_requests_final: Option<bool>,
-    /// Whether all parent scopes at an Include site were active when the file
-    /// was expanded. This similarly prevents re-evaluating an outer
-    /// `Match exec` when the included blocks are resolved.
-    pub(crate) precomputed_scope_active: Option<bool>,
     /// Whether this block holds the command-line `-o` options.
     pub(crate) from_command_line: bool,
-    /// Results of `Match exec`, shared by all blocks of one parse.
-    pub(crate) exec_results: ExecResults,
-    /// Parent Host/Match scopes active at an Include directive.
-    pub(crate) scope_guards: Vec<(ScopeId, ConfigBlock)>,
-    /// The line of the source that this block belongs to.
-    pub(crate) scope_id: Option<ScopeId>,
+    /// Why the settings of a host are not known. No connection may use this.
+    pub(crate) evaluation_error: Option<String>,
     /// Block type (Host patterns or Match conditions)
     pub block_type: Option<ConfigBlock>,
     /// Host patterns (for backward compatibility and Host blocks)
@@ -89,6 +45,8 @@ pub struct SshHostConfig {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    /// `Tag`, or `-P` on the command line, for `Match tagged`.
+    pub tag: Option<String>,
     pub identity_files: Vec<PathBuf>,
     /// Original IdentityFile arguments retained for OpenSSH-shaped `-G` output.
     pub(crate) identity_file_args: Vec<String>,

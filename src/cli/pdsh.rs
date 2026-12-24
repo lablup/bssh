@@ -330,6 +330,7 @@ impl PdshCli {
             control_master: 0,
             control_command: None,
             control_path: None,
+            tag: None,
             cipher: None,
             macs: None,
             subsystem: false,

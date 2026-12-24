@@ -16,7 +16,11 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::Cli, config::Config, jump::parse_jump_hosts, node::Node, ssh::SshConfig,
+    cli::{Cli, Commands},
+    config::Config,
+    jump::parse_jump_hosts,
+    node::Node,
+    ssh::{SshConfig, ssh_config::SessionContext},
     utils::init_logging,
 };
 use std::path::PathBuf;
@@ -189,51 +193,35 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     };
     let ssh_config_overrides = cli.ssh_config_overrides()?;
 
-    // A single OpenSSH-style destination is an explicit trust boundary for
-    // on-disk ssh_config. Resolve it through the host-aware loader so Match
-    // exec runs exactly once during preprocessing and the generic resolver
-    // never gains shell authority. Cluster/library config remains on the
-    // cached direct-exec path.
     let ssh_config_disabled = cli
         .ssh_config
         .as_deref()
         .is_some_and(|path| path.as_os_str() == "none");
-    let (mut ssh_config, overrides_preprocessed) = if ssh_config_disabled {
-        (SshConfig::new(), false)
-    } else if let Some(hostname) = ssh_destination.as_deref() {
-        let config = if let Some(ref ssh_config_path) = cli.ssh_config {
-            SshConfig::load_explicit_for_config_dump_with_option_sources(
-                ssh_config_path,
-                hostname,
-                &ssh_config_overrides,
-                &cli.ssh_options,
-            )
-            .await
-            .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
-        } else {
-            SshConfig::load_default_for_config_dump_with_option_sources(
-                hostname,
-                &ssh_config_overrides,
-                &cli.ssh_options,
-            )
-            .await?
-        };
-        (config, true)
+    let ssh_config = if let Some(hostname) = ssh_destination.as_deref() {
+        SshConfig::load_for_destination(
+            cli.ssh_config.as_deref(),
+            hostname,
+            &ssh_config_overrides,
+            &cli.ssh_options,
+            session_context(cli),
+        )
+        .await?
     } else {
-        let config = if let Some(ref ssh_config_path) = cli.ssh_config {
+        let mut config = if ssh_config_disabled {
+            SshConfig::new()
+        } else if let Some(ref ssh_config_path) = cli.ssh_config {
             SshConfig::load_from_file_cached(ssh_config_path)
                 .await
                 .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
         } else {
             SshConfig::load_default_cached().await?
         };
-        (config, false)
-    };
-    if !overrides_preprocessed {
-        ssh_config
+        config
             .apply_cli_options_with_sources(&ssh_config_overrides, &cli.ssh_options)
             .context("Failed to apply command-line SSH options")?;
-    }
+        config.set_session(session_context(cli));
+        config
+    };
 
     // Determine nodes to execute on
     let (nodes, actual_cluster_name) =
@@ -285,14 +273,48 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
             .unwrap_or(cli.parallel) // Fall back to CLI default (10)
     };
 
-    Ok(AppContext {
+    let context = AppContext {
         config,
         ssh_config,
         nodes,
         cluster_name: actual_cluster_name,
         jump_hosts,
         max_parallel,
-    })
+    };
+    // This one makes no login, so jump hosts do not matter to it.
+    if !matches!(cli.command, Some(Commands::NetworkPing { .. })) {
+        super::dispatcher::evaluate_ssh_config(cli, &context).await?;
+    }
+    Ok(context)
+}
+
+/// What this run starts on the destinations, as `Match` lines see it. The
+/// options that set `SessionType` are part of the ssh_config.
+fn session_context(cli: &Cli) -> SessionContext {
+    let exec = |command: String| SessionContext {
+        command,
+        fixed_type: None,
+    };
+    if cli.stdio_forward.is_some() {
+        return SessionContext {
+            fixed_type: Some("none"),
+            ..exec(cli.get_command())
+        };
+    }
+    match cli.command {
+        // As `sftp`, which starts `ssh -s host sftp`.
+        Some(Commands::Upload { .. } | Commands::Download { .. }) => SessionContext {
+            command: "sftp".to_string(),
+            fixed_type: Some("subsystem"),
+        },
+        Some(Commands::Ping) => exec("true".to_string()),
+        Some(Commands::NetworkPing { .. }) => SessionContext {
+            fixed_type: Some("none"),
+            ..Default::default()
+        },
+        Some(_) => SessionContext::default(),
+        None => exec(cli.get_command()),
+    }
 }
 
 /// Determine SSH key path with integration of SSH config

@@ -19,7 +19,7 @@
 
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
@@ -43,7 +43,8 @@ use crate::jump::JumpHost;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::{
-    AddKeysToAgent, DestinationHostKeyOptions, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig,
+    AddKeysToAgent, DestinationHostKeyOptions, HostToEvaluate, IpQosPolicy, IpQosValue, RekeyLimit,
+    SshHostConfig, with_previous,
 };
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -214,6 +215,9 @@ pub struct SshConnectionConfig {
     /// For a jump host, host key settings that only the destination uses. A key
     /// that is new to the files of the jump host must not contradict them.
     pub destination_host_key_options: Option<DestinationHostKeyOptions>,
+
+    /// Why the settings are not known. A connection with this fails.
+    pub(crate) evaluation_error: Option<String>,
 }
 
 impl Default for SshConnectionConfig {
@@ -257,12 +261,10 @@ impl Default for SshConnectionConfig {
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
             destination_host_key_options: None,
+            evaluation_error: None,
         }
     }
 }
-
-/// Settings by host and user.
-type ResolvedDestinations = HashMap<(String, Option<String>), SshHostConfig>;
 
 /// Resolves SSH connection settings for a concrete target host.
 ///
@@ -277,9 +279,6 @@ type ResolvedDestinations = HashMap<(String, Option<String>), SshHostConfig>;
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
     ssh_config: Option<SshConfig>,
-    /// The ssh_config settings of the destinations so far.
-    /// Clones share them, so that every step of a run uses the same ones.
-    resolved: Arc<Mutex<ResolvedDestinations>>,
     cli_keepalive_interval: Option<u64>,
     cli_keepalive_max: Option<usize>,
     yaml_keepalive_interval: Option<u64>,
@@ -312,22 +311,21 @@ impl SshConnectionConfigResolver {
         }
     }
 
-    /// Resolve the destination name selected by ssh_config `HostName`.
+    /// Resolve the name of a node selected by ssh_config `HostName`.
     ///
     /// Callers that do not open an SSH connection can use this alongside
-    /// [`Self::resolve_for_host`] while preserving the original alias for
+    /// [`Self::resolve_for_node`] while preserving the original alias for
     /// per-host option matching.
-    pub fn effective_hostname(&self, hostname: &str) -> String {
+    pub fn effective_hostname(&self, node: &Node) -> String {
         self.ssh_config.as_ref().map_or_else(
-            || hostname.to_string(),
-            |config| config.get_effective_hostname(hostname),
+            || node.config_host().to_string(),
+            |config| config.get_effective_hostname_of_node(node),
         )
     }
 
     #[must_use]
     pub fn with_ssh_config(mut self, ssh_config: Option<SshConfig>) -> Self {
         self.ssh_config = ssh_config;
-        self.resolved = Arc::default();
         self
     }
 
@@ -452,15 +450,20 @@ impl SshConnectionConfigResolver {
 
     /// Resolve the settings of a destination whose user is not known.
     pub fn resolve_for_host(&self, hostname: &str) -> SshConnectionConfig {
-        self.resolve_for_destination(hostname, None)
+        self.resolve_for_destination(hostname, None, None)
     }
 
-    /// Resolve the settings of a node, by the name and user it was given.
+    /// Resolve the settings of a node, by the name, user and port it was given.
     pub fn resolve_for_node(&self, node: &Node) -> SshConnectionConfig {
-        self.resolve_for_destination(node.config_host(), node.config_user())
+        self.resolve_for_destination(node.config_host(), node.config_user(), node.config_port())
     }
 
-    fn resolve_for_destination(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
+    fn resolve_for_destination(
+        &self,
+        hostname: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+    ) -> SshConnectionConfig {
         if let Some(config) = &self.fixed_config {
             let mut config = config.clone();
             config
@@ -469,45 +472,29 @@ impl SshConnectionConfigResolver {
             return config;
         }
 
-        let host_config = self.ssh_config.as_ref().map(|config| {
-            let destination = (hostname.to_string(), user.map(str::to_string));
-            let resolved = || {
-                self.resolved
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            };
-            if let Some(known) = resolved().get(&destination) {
-                return known.clone();
-            }
-            // Not locked meanwhile: a slow `Match exec` of one destination must
-            // not stop the others.
-            let found = config.find_host_config_with_user(hostname, user);
-            resolved().entry(destination).or_insert(found).clone()
-        });
+        let host_config = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.find_destination_config(hostname, user, port));
         self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
     }
 
-    /// Resolve the settings of a jump host. `user` is the one of the jump
-    /// specification, if any. As in OpenSSH, it selects `Match user` blocks, and
-    /// the options of the command line mean the destination. The man page lists
-    /// the ones that are used here too, under `-J`.
+    /// The settings of a jump host, and the address, user and port to connect to.
+    /// `previous` is the jump host before this one.
     ///
-    /// `Match` blocks that were already evaluated for a single destination while
-    /// the ssh_config was loaded keep that result.
-    pub fn resolve_for_jump_host(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
-        let hop = JumpHost::new(hostname.to_string(), user.map(str::to_string), None);
-        self.resolve_hop(&hop).0
-    }
-
-    /// The settings of a jump host, as in [`Self::resolve_for_jump_host`], and the
-    /// address, user and port to connect to. Both come from one lookup, so
-    /// `Match exec` runs once and selects the same blocks for both. Without an
+    /// As in OpenSSH, the user and port of the jump specification select the
+    /// blocks, and the options of the command line mean the destination. The man
+    /// page lists the ones that are used here too, under `-J`. Without an
     /// ssh_config, the specification `hop` is returned unchanged.
-    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshConnectionConfig, JumpHost) {
+    pub(crate) fn resolve_hop(
+        &self,
+        hop: &JumpHost,
+        previous: Option<&JumpHost>,
+    ) -> (SshConnectionConfig, JumpHost) {
         let (host_config, endpoint) = self
             .ssh_config
             .as_ref()
-            .map(|config| config.resolve_hop(hop))
+            .map(|config| config.resolve_hop(hop, previous))
             .unzip();
         let settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
@@ -516,7 +503,12 @@ impl SshConnectionConfigResolver {
                     || host_config
                         .as_ref()
                         .is_some_and(|config| config.strict_host_key_checking.is_some());
+                // The jumps of `-J` and YAML mean the destination.
+                let proxy_command = host_config
+                    .as_ref()
+                    .and_then(|config| proxy_command_mode(&hop.host, config, None));
                 let mut settings = self.resolve(&hop.host, host_config, None);
+                settings.proxy_mode = proxy_command;
                 settings.destination_host_key_options = self.ssh_config.as_ref().map(|config| {
                     let mut options = config.destination_host_key_options(&hop.host);
                     options.jump_host_has_default_mode = !has_mode;
@@ -535,6 +527,9 @@ impl SshConnectionConfigResolver {
         host_config: Option<SshHostConfig>,
         cli_host_key_alias: Option<String>,
     ) -> SshConnectionConfig {
+        let evaluation_error = host_config
+            .as_ref()
+            .and_then(|config| config.evaluation_error.clone());
         let keepalive_interval = self
             .cli_keepalive_interval
             .or_else(|| {
@@ -821,7 +816,11 @@ impl SshConnectionConfigResolver {
             .as_ref()
             .and_then(|config| config.rekey_limit)
             .unwrap_or_default();
-        SshConnectionConfig::new()
+        let connection_config = SshConnectionConfig {
+            evaluation_error,
+            ..SshConnectionConfig::new()
+        };
+        connection_config
             .with_keepalive_interval(if keepalive_interval == 0 {
                 None
             } else {
@@ -874,28 +873,58 @@ impl SshConnectionConfigResolver {
         let Some(ssh_config) = self.ssh_config.as_ref() else {
             return;
         };
-        // Resolving a host may run `Match exec`, so do it only when needed. The
-        // lookup itself reports a `Match exec` that needs a shell.
-        if !ssh_config.has_unimplemented_options() && !ssh_config.has_match_that_needs_shell() {
-            return;
-        }
-        let mut jump_hosts = std::collections::BTreeSet::new();
         for node in nodes {
-            let host = node.config_host();
-            let host_config = ssh_config.find_host_config_with_user(host, node.config_user());
-            crate::ssh::ssh_config::warn_unsupported_options(&host_config);
-            if let Some(ProxyMode::Jump(spec)) =
-                self.resolve_proxy_mode(host, Some(&host_config), None)
-            {
-                // An invalid specification is reported by the connection itself.
-                let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
-                jump_hosts.extend(hops.into_iter().map(|hop| (hop.host, hop.user)));
+            crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_node_config(node));
+            // An invalid specification is reported by the connection itself.
+            let hops = self.jump_hosts(node).unwrap_or_default();
+            for (hop, previous) in with_previous(&hops) {
+                let (host_config, _) = ssh_config.resolve_hop(hop, previous);
+                crate::ssh::ssh_config::warn_unsupported_options(&host_config);
             }
         }
-        for (host, user) in jump_hosts {
-            let host_config = ssh_config.find_host_config_for_jump_host(&host, user.as_deref());
-            crate::ssh::ssh_config::warn_unsupported_options(&host_config);
+    }
+
+    /// Resolve the settings of the jump hosts of one connection.
+    pub fn resolve_for_jump_hosts(
+        &self,
+        hops: &[JumpHost],
+    ) -> impl Iterator<Item = SshConnectionConfig> {
+        with_previous(hops).map(|(hop, previous)| self.resolve_hop(hop, previous).0)
+    }
+
+    /// The jump hosts of a node, from the command line, ssh_config or YAML.
+    pub fn jump_hosts(&self, node: &Node) -> anyhow::Result<Vec<JumpHost>> {
+        match self.resolve_for_node(node).proxy_mode {
+            Some(ProxyMode::Jump(specification)) => crate::jump::parse_jump_hosts(&specification),
+            // A `ProxyCommand` is not a login of bssh.
+            _ => Ok(Vec::new()),
         }
+    }
+
+    /// Evaluate the ssh_config of `nodes` and of their jump hosts. Everything that
+    /// can fail does so here, before the first connection.
+    pub async fn evaluate_hosts(&self, nodes: &[Node]) -> anyhow::Result<()> {
+        let Some(ssh_config) = self.ssh_config.as_ref() else {
+            return Ok(());
+        };
+        let destination = |node: &Node| {
+            let user = node.config_user().map(str::to_string);
+            HostToEvaluate::Destination(node.config_host().to_string(), user, node.config_port())
+        };
+        ssh_config
+            .evaluate_hosts(nodes.iter().map(destination).collect())
+            .await?;
+        // Most destinations share their jump hosts.
+        let mut chains = HashSet::new();
+        let mut jump_hosts = Vec::new();
+        for node in nodes {
+            // An invalid specification is reported by the connection itself.
+            let hops = self.jump_hosts(node).unwrap_or_default();
+            if !hops.is_empty() && chains.insert(hops.clone()) {
+                jump_hosts.push(HostToEvaluate::JumpHosts(hops));
+            }
+        }
+        ssh_config.evaluate_hosts(jump_hosts).await
     }
 
     fn resolve_proxy_mode(
@@ -909,15 +938,8 @@ impl SshConnectionConfigResolver {
         }
 
         if let Some(host_config) = host_config {
-            if let Some(command) = host_config.proxy_command.as_deref() {
-                if command.eq_ignore_ascii_case("none") {
-                    return Some(ProxyMode::Direct);
-                }
-                return Some(ProxyMode::Command(
-                    ProxyCommandConfig::new(command, hostname)
-                        .with_host_key_alias(host_key_alias)
-                        .with_fdpass(host_config.proxy_use_fdpass.unwrap_or(false)),
-                ));
+            if let Some(mode) = proxy_command_mode(hostname, host_config, host_key_alias) {
+                return Some(mode);
             }
             if let Some(jump) = host_config.proxy_jump.as_deref() {
                 return Some(proxy_jump_mode(jump));
@@ -937,6 +959,24 @@ fn names_environment_agent(identity_agent: &str) -> bool {
     let expanded = crate::config::expand_env_vars(identity_agent);
     let path = crate::config::expand_tilde(std::path::Path::new(&expanded));
     std::env::var_os("SSH_AUTH_SOCK").is_some_and(|socket| path.as_os_str() == socket)
+}
+
+/// The `ProxyCommand` of a host. An alias of the command line wins over the one
+/// in its settings.
+fn proxy_command_mode(
+    hostname: &str,
+    host_config: &SshHostConfig,
+    host_key_alias: Option<String>,
+) -> Option<ProxyMode> {
+    let command = host_config.proxy_command.as_deref()?;
+    if command.eq_ignore_ascii_case("none") {
+        return Some(ProxyMode::Direct);
+    }
+    Some(ProxyMode::Command(
+        ProxyCommandConfig::new(command, hostname)
+            .with_host_key_alias(host_key_alias.or_else(|| host_config.host_key_alias.clone()))
+            .with_fdpass(host_config.proxy_use_fdpass.unwrap_or(false)),
+    ))
 }
 
 fn proxy_jump_mode(jump: &str) -> ProxyMode {
@@ -1004,6 +1044,14 @@ impl SshConnectionConfig {
     pub fn with_host_key_alias(mut self, alias: Option<String>) -> Self {
         self.host_key_alias = alias;
         self
+    }
+
+    /// Refuse a connection if the ssh_config of the host has an error.
+    pub(crate) fn check_evaluation(&self) -> Result<(), super::Error> {
+        match &self.evaluation_error {
+            Some(error) => Err(super::Error::ConfigEvaluation(error.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Use a configuration that describes the destination for the jump host
@@ -2178,6 +2226,7 @@ impl Client {
         server_check: ServerCheckMethod,
         ssh_config: &SshConnectionConfig,
     ) -> Result<Self, super::Error> {
+        ssh_config.check_evaluation()?;
         connect_again_once(&addr.hostname(), || {
             Self::connect_once(
                 &addr,
@@ -2798,6 +2847,16 @@ impl Client {
     /// A debugging function to get the address this client is connected to.
     pub fn get_connection_address(&self) -> &SocketAddr {
         &self.address
+    }
+
+    /// Keep the `ProxyCommand` of the first jump host running, because this
+    /// connection goes through `previous`.
+    #[must_use]
+    pub(crate) fn with_carrier_of(mut self, previous: &Self) -> Self {
+        if self.proxy_process.is_none() {
+            self.proxy_process.clone_from(&previous.proxy_process);
+        }
+        self
     }
 
     /// Disconnect from the remote host.
@@ -5984,8 +6043,8 @@ mod strict_host_key_checking_tests {
         assert_eq!(modes(&resolver), [Yes, No, Yes, AcceptNew]);
         let hops = |resolver: &SshConnectionConfigResolver| {
             ["strict", "open", "other"].map(|host| {
-                let hop = resolver.resolve_for_jump_host(host, None);
-                hop.strict_host_key_checking
+                let hop = JumpHost::new(host.into(), None, None);
+                resolver.resolve_hop(&hop, None).0.strict_host_key_checking
             })
         };
         assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);

@@ -12,851 +12,421 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Match directive support for SSH configuration
+//! `Match` lines: their criteria, and whether they apply to a host.
 //!
-//! This module handles the Match directive which provides conditional configuration
-//! based on various criteria like hostname, username, and command execution results.
+//! The rules are the ones of `match_cfg_line` in readconf.c of OpenSSH 10.3p1.
 
 use anyhow::{Context, Result};
-use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, PoisonError};
 
-use super::diagnostic::escape_field;
-use super::pattern::matches_host_pattern;
+use super::pattern::{Case, matches_pattern_list};
+use super::tokens::{check_command, local_user};
 use super::value::{split_keyword, tokenize};
 
 mod exec;
+mod network;
 
-pub(crate) use exec::ExecResults;
-// Re-export exec functions
-#[allow(unused_imports)]
-pub use exec::{execute_match_command, expand_variables, validate_exec_command};
+pub(super) use exec::execute_match_command;
+use network::Network;
 
-/// Match condition types supported by SSH
+/// What `Match version` compares: the version whose rules bssh follows.
+const OPENSSH_VERSION: &str = "OpenSSH_10.3p1";
+
+/// One criterion of a `Match` line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchCondition {
-    /// Match by hostname pattern
+    /// The name to connect to, after `HostName`.
     Host(Vec<String>),
-    /// Match by the destination name as written on the command line.
+    /// The name as written on the command line.
     OriginalHost(Vec<String>),
-    /// Match by remote username
+    /// The user of the login.
     User(Vec<String>),
-    /// Match by local username
+    /// The user of this machine.
     LocalUser(Vec<String>),
-    /// Match by command execution result
+    /// A network that an address of this machine belongs to.
+    LocalNetwork(Vec<Network>),
+    /// The version of OpenSSH.
+    Version(Vec<String>),
+    /// The tag from `Tag` or `-P`. Empty for no tag.
+    Tagged(Vec<String>),
+    /// The command of the command line. Empty for no command.
+    Command(Vec<String>),
+    /// `shell`, `exec`, `subsystem` or `none`.
+    SessionType(Vec<String>),
+    /// The result of a command.
     Exec(String),
-    /// Match all connections (always true)
+    /// Every host.
     All,
-    /// Match the explicit final configuration pass.
+    /// The final pass, which this also requests.
     Final,
-    /// Match the canonical/final pass without requesting it.
+    /// The final pass, which something else requested.
     Canonical,
-    /// Negation of one Match attribute.
+    /// The opposite of a criterion.
     Negated(Box<MatchCondition>),
 }
 
-/// A Match block with its conditions and configuration
+/// What the criteria of a line compare.
 #[derive(Debug, Clone)]
-pub struct MatchBlock {
-    /// Conditions that must all be satisfied (AND logic)
-    pub conditions: Vec<MatchCondition>,
-    /// Configuration options within this Match block
-    pub config: super::types::SshHostConfig,
-    /// Line number where this Match block starts (for debugging)
-    #[allow(dead_code)]
-    pub line_number: usize,
+pub(super) struct MatchContext<'a> {
+    pub(super) host: &'a str,
+    pub(super) original_host: &'a str,
+    pub(super) user: &'a str,
+    pub(super) tag: &'a str,
+    pub(super) command: &'a str,
+    pub(super) session_type: &'a str,
+    pub(super) final_pass: bool,
 }
 
-impl MatchBlock {
-    /// Create a new Match block
-    pub fn new(line_number: usize) -> Self {
-        Self {
-            conditions: Vec::new(),
-            config: super::types::SshHostConfig::default(),
-            line_number,
-        }
-    }
-
-    /// Check if all conditions match for the given context
-    #[cfg(test)]
-    pub fn matches(&self, context: &MatchContext) -> Result<bool> {
-        Ok(self.evaluate(context)?.matched)
-    }
-
-    pub(crate) fn evaluate(&self, context: &MatchContext) -> Result<MatchEvaluation> {
-        evaluate_conditions(&self.conditions, context)
-    }
+/// Whether a positive `final` is among the criteria. Reading the line is enough
+/// to request the final pass, also if another criterion does not match.
+pub(super) fn requests_final_pass(conditions: &[MatchCondition]) -> bool {
+    conditions.contains(&MatchCondition::Final)
 }
 
-/// Evaluate conditions in source order and carry the separately parsed
-/// positive-`final` request bit.
-pub(super) fn evaluate_conditions(
-    conditions: &[MatchCondition],
-    context: &MatchContext,
-) -> Result<MatchEvaluation> {
-    // OpenSSH records a positive `final` attribute while parsing the whole
-    // Match line, even when an earlier runtime predicate is false. A
-    // negated `!final` never requests the extra pass.
-    let requests_final = conditions.iter().any(MatchCondition::requests_final_pass);
-    for condition in conditions {
-        if !condition.matches(context)? {
-            return Ok(MatchEvaluation {
-                matched: false,
-                requests_final,
-            });
-        }
-    }
-    Ok(MatchEvaluation {
-        matched: true,
-        requests_final,
+/// Whether an `exec` is among the criteria.
+pub(super) fn has_command(conditions: &[MatchCondition]) -> bool {
+    conditions.iter().any(|condition| match condition {
+        MatchCondition::Negated(condition) => matches!(**condition, MatchCondition::Exec(_)),
+        condition => matches!(condition, MatchCondition::Exec(_)),
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MatchEvaluation {
-    pub(crate) matched: bool,
-    pub(crate) requests_final: bool,
-}
-
-/// Context for evaluating Match conditions
-#[derive(Debug, Clone)]
-pub struct MatchContext {
-    /// The hostname being connected to
-    pub hostname: String,
-    /// The destination name before applying `HostName`.
-    pub original_hostname: String,
-    /// The remote username (if specified)
-    pub remote_user: Option<String>,
-    /// The local username
-    pub local_user: String,
-    /// Additional context variables for exec commands
-    pub variables: HashMap<String, String>,
-    /// Whether this is OpenSSH's requested final configuration pass.
-    pub final_pass: bool,
-    /// Host-aware `-G` preprocessing is the only path authorized to use
-    /// OpenSSH-compatible shell evaluation for trusted configuration.
-    exec_policy: ExecPolicy,
-    exec_results: ExecResults,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ExecPolicy {
-    #[default]
-    Direct,
-    TrustedShell,
-}
-
-/// Names of this machine and its user. They are the same for all blocks and
-/// hosts, and asking for them can take longer than everything else.
-pub(super) struct LocalIdentity {
-    pub(super) user: Option<String>,
-    host: String,
-}
-
-pub(super) fn local_identity() -> &'static LocalIdentity {
-    static IDENTITY: LazyLock<LocalIdentity> = LazyLock::new(|| LocalIdentity {
-        user: whoami::username().ok(),
-        host: whoami::hostname().unwrap_or_else(|_| "localhost".to_string()),
-    });
-    &IDENTITY
-}
-
-impl MatchContext {
-    /// Create a new match context
-    pub fn new(hostname: String, remote_user: Option<String>) -> Result<Self> {
-        Self::with_original_hostname(hostname.clone(), hostname, remote_user)
-    }
-
-    /// Create a context whose effective and original host names differ.
-    pub fn with_original_hostname(
-        hostname: String,
-        original_hostname: String,
-        remote_user: Option<String>,
-    ) -> Result<Self> {
-        let LocalIdentity { user, host } = local_identity();
-        let local_user = user.clone().unwrap_or_else(|| "user".to_string());
-        let remote_user = remote_user.or_else(|| Some(local_user.clone()));
-        let local_host = host.clone();
-        let local_host_short = local_host
-            .split('.')
-            .next()
-            .unwrap_or(&local_host)
-            .to_string();
-        let local_home = dirs::home_dir()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-
-        let mut variables = HashMap::new();
-        variables.insert("h".to_string(), hostname.clone());
-        variables.insert("host".to_string(), hostname.clone());
-        variables.insert("n".to_string(), original_hostname.clone());
-        variables.insert("u".to_string(), local_user.clone());
-        variables.insert("l".to_string(), local_host.clone());
-        variables.insert("L".to_string(), local_host_short);
-        variables.insert("d".to_string(), local_home);
-        variables.insert("i".to_string(), local_uid());
-        variables.insert("p".to_string(), "22".to_string());
-        variables.insert("k".to_string(), original_hostname.clone());
-        variables.insert("j".to_string(), String::new());
-        variables.insert("localuser".to_string(), local_user.clone());
-
-        if let Some(ref user) = remote_user {
-            variables.insert("r".to_string(), user.clone());
-            variables.insert("user".to_string(), user.clone());
+/// Whether all criteria match. `run` gives the result of an `exec` command. As
+/// in OpenSSH, it is not called after a criterion that does not match.
+pub(super) fn matches_all(
+    conditions: &[MatchCondition],
+    context: &MatchContext<'_>,
+    mut run: impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    for condition in conditions {
+        let (condition, expected) = match condition {
+            MatchCondition::Negated(condition) => (condition.as_ref(), false),
+            condition => (condition, true),
+        };
+        if condition.matches(context, &mut run)? != expected {
+            return Ok(false);
         }
-
-        Ok(Self {
-            hostname,
-            original_hostname,
-            remote_user,
-            local_user,
-            variables,
-            final_pass: false,
-            exec_policy: ExecPolicy::Direct,
-            exec_results: ExecResults::default(),
-        })
     }
-
-    pub fn with_final_pass(mut self, final_pass: bool) -> Self {
-        self.final_pass = final_pass;
-        self
-    }
-
-    /// Use the results of earlier lookups, and store new ones there.
-    pub(super) fn with_exec_results(mut self, results: ExecResults) -> Self {
-        self.exec_results = results;
-        self
-    }
-
-    pub(super) fn with_trusted_shell_exec(mut self) -> Self {
-        self.exec_policy = ExecPolicy::TrustedShell;
-        self
-    }
-
-    pub(super) fn with_config(mut self, config: &super::types::SshHostConfig) -> Self {
-        let port = config.port.unwrap_or(22).to_string();
-        let key_alias = config
-            .host_key_alias
-            .clone()
-            .unwrap_or_else(|| self.original_hostname.clone());
-        let jump = config.proxy_jump.clone().unwrap_or_default();
-        self.variables.insert("p".to_string(), port.clone());
-        self.variables.insert("k".to_string(), key_alias);
-        self.variables.insert("j".to_string(), jump.clone());
-
-        let mut digest = Sha1::new();
-        digest.update(self.variables["l"].as_bytes());
-        digest.update(self.hostname.as_bytes());
-        digest.update(port.as_bytes());
-        digest.update(self.variables["r"].as_bytes());
-        digest.update(jump.as_bytes());
-        self.variables.insert(
-            "C".to_string(),
-            digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        );
-        self
-    }
-}
-
-#[cfg(unix)]
-fn local_uid() -> String {
-    // SAFETY: getuid has no arguments, dereferences no pointers, and cannot fail.
-    unsafe { libc::getuid() }.to_string()
-}
-
-#[cfg(not(unix))]
-fn local_uid() -> String {
-    "0".to_string()
+    Ok(true)
 }
 
 impl MatchCondition {
-    /// Parse a Match directive line into conditions
-    pub fn parse_match_line(line: &str, line_number: usize) -> Result<Vec<MatchCondition>> {
+    /// Parse a `Match` line. Every criterion except `all`, `final` and
+    /// `canonical` takes one argument, which may be a list with commas.
+    pub(super) fn parse_match_line(line: &str, line_number: usize) -> Result<Vec<Self>> {
         let (keyword, value) = split_keyword(line);
         if keyword != "match" {
             anyhow::bail!("Invalid Match directive at line {line_number}");
         }
-        let tokens = tokenize(value, line_number)?;
-        if tokens.is_empty() {
-            anyhow::bail!("Match directive requires conditions at line {line_number}");
-        }
-        let mut conditions = Vec::new();
-        let mut position = 0usize;
-        while position < tokens.len() {
-            let token = tokens[position].as_str();
-            position += 1;
-            let (keyword, attached_pattern) = token
-                .split_once('=')
-                .map_or((token, None), |(keyword, value)| (keyword, Some(value)));
-            let (negated, keyword) = keyword
-                .strip_prefix('!')
-                .map_or((false, keyword), |keyword| (true, keyword));
-            let keyword_lower = keyword.to_lowercase();
+        parse_conditions(&tokenize(value, line_number)?)
+            .with_context(|| format!("Invalid Match directive at line {line_number}"))
+    }
 
-            match keyword_lower.as_str() {
-                "host" => {
-                    let patterns = collect_patterns(attached_pattern, &tokens, &mut position);
-                    if patterns.is_empty() {
-                        anyhow::bail!("Match host requires patterns at line {line_number}");
-                    }
-                    push_condition(&mut conditions, MatchCondition::Host(patterns), negated);
-                }
-                "originalhost" => {
-                    let patterns = collect_patterns(attached_pattern, &tokens, &mut position);
-                    if patterns.is_empty() {
-                        anyhow::bail!("Match originalhost requires patterns at line {line_number}");
-                    }
-                    push_condition(
-                        &mut conditions,
-                        MatchCondition::OriginalHost(patterns),
-                        negated,
-                    );
-                }
-                "user" => {
-                    let patterns = collect_patterns(attached_pattern, &tokens, &mut position);
-                    if patterns.is_empty() {
-                        anyhow::bail!("Match user requires patterns at line {line_number}");
-                    }
-                    push_condition(&mut conditions, MatchCondition::User(patterns), negated);
-                }
-                "localuser" => {
-                    let patterns = collect_patterns(attached_pattern, &tokens, &mut position);
-                    if patterns.is_empty() {
-                        anyhow::bail!("Match localuser requires patterns at line {line_number}");
-                    }
-                    push_condition(
-                        &mut conditions,
-                        MatchCondition::LocalUser(patterns),
-                        negated,
-                    );
-                }
-                "exec" => {
-                    let command = attached_pattern
-                        .filter(|command| !command.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            let command = tokens.get(position).cloned();
-                            position += usize::from(command.is_some());
-                            command
-                        })
-                        .with_context(|| {
-                            format!("Match exec requires a command at line {line_number}")
-                        })?;
-                    push_condition(&mut conditions, MatchCondition::Exec(command), negated);
-                }
-                "all" => {
-                    push_condition(&mut conditions, MatchCondition::All, negated);
-                }
-                "final" => {
-                    push_condition(&mut conditions, MatchCondition::Final, negated);
-                }
-                "canonical" => {
-                    push_condition(&mut conditions, MatchCondition::Canonical, negated);
-                }
-                _ => {
-                    anyhow::bail!("Unknown Match condition '{keyword}' at line {line_number}");
-                }
+    fn matches(
+        &self,
+        context: &MatchContext<'_>,
+        run: &mut impl FnMut(&str) -> Result<bool>,
+    ) -> Result<bool> {
+        let is_in =
+            |text: &str, patterns: &[String]| matches_pattern_list(text, patterns, Case::Sensitive);
+        // Without a value, only an empty argument matches.
+        let is_in_or_both_empty = |text: &str, patterns: &[String]| {
+            if text.is_empty() {
+                patterns.is_empty()
+            } else {
+                is_in(text, patterns)
             }
-        }
-
-        if conditions.is_empty() {
-            anyhow::bail!("Match directive requires at least one condition at line {line_number}");
-        }
-        if conditions
-            .iter()
-            .any(|condition| matches!(condition.attribute(), MatchCondition::All))
-        {
-            // OpenSSH accepts one other condition, and only before `all`.
-            let (last, others) = conditions.split_last().expect("not empty");
-            let is_valid = matches!(last.attribute(), MatchCondition::All)
-                && others.len() <= 1
-                && !others
-                    .iter()
-                    .any(|condition| matches!(condition.attribute(), MatchCondition::All));
-            anyhow::ensure!(
-                is_valid,
-                "Match all must be alone or after one other condition at line {line_number}"
-            );
-        }
-
-        Ok(conditions)
-    }
-
-    /// The condition without its negation.
-    fn attribute(&self) -> &Self {
-        match self {
-            Self::Negated(condition) => condition,
-            condition => condition,
-        }
-    }
-
-    /// Check if this condition matches the given context
-    pub fn matches(&self, context: &MatchContext) -> Result<bool> {
-        match self {
-            MatchCondition::Host(patterns) => Ok(matches_host_pattern(&context.hostname, patterns)),
-            MatchCondition::OriginalHost(patterns) => {
-                Ok(matches_host_pattern(&context.original_hostname, patterns))
+        };
+        Ok(match self {
+            Self::Host(patterns) => matches_pattern_list(context.host, patterns, Case::Ignored),
+            Self::OriginalHost(patterns) => {
+                matches_pattern_list(context.original_host, patterns, Case::Ignored)
             }
-            MatchCondition::User(patterns) => {
-                // Check if remote username matches any of the patterns
-                if let Some(ref user) = context.remote_user {
-                    return Ok(matches_host_pattern(user, patterns));
-                }
-                Ok(false)
-            }
-            MatchCondition::LocalUser(patterns) => {
-                // Check if local username matches any of the patterns
-                Ok(matches_host_pattern(&context.local_user, patterns))
-            }
-            MatchCondition::Exec(command) => match context.exec_policy {
-                ExecPolicy::Direct => {
-                    warn_about_direct_exec(command);
-                    exec::execute_match_command_direct(command, context)
-                }
-                ExecPolicy::TrustedShell => execute_match_command(command, context),
-            },
-            MatchCondition::All => {
-                // Always matches
-                Ok(true)
-            }
-            MatchCondition::Final | MatchCondition::Canonical => Ok(context.final_pass),
-            MatchCondition::Negated(condition) => Ok(!condition.matches(context)?),
-        }
-    }
-
-    /// Whether this is a command that works only with a shell.
-    pub(crate) fn needs_shell(&self) -> bool {
-        matches!(self.attribute(), Self::Exec(command) if exec::direct_exec_problem(command).is_some())
-    }
-
-    pub(crate) fn requests_final_pass(&self) -> bool {
-        matches!(self, MatchCondition::Final)
-    }
-}
-
-/// Say once if a block may be missing because `command` runs without a shell.
-fn warn_about_direct_exec(command: &str) {
-    static REPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-
-    let Some(problem) = exec::direct_exec_problem(command) else {
-        return;
-    };
-    let is_new = REPORTED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(command.to_string());
-    if is_new {
-        crate::warningln!(
-            "Warning: Match exec '{}' does not work with several hosts: {problem}. The settings of its block may not apply",
-            escape_field(command)
-        );
-    }
-}
-
-fn push_condition(conditions: &mut Vec<MatchCondition>, condition: MatchCondition, negated: bool) {
-    conditions.push(if negated {
-        MatchCondition::Negated(Box::new(condition))
-    } else {
-        condition
-    });
-}
-
-/// Conditions of OpenSSH that are errors in bssh. After patterns, they must not
-/// be taken for more patterns, because the block would apply to more hosts.
-const UNSUPPORTED_CONDITIONS: &[&str] = &[
-    "command",
-    "localnetwork",
-    "sessiontype",
-    "tagged",
-    "version",
-];
-
-/// Collect patterns until the next keyword
-fn collect_patterns(
-    attached: Option<&str>,
-    tokens: &[String],
-    position: &mut usize,
-) -> Vec<String> {
-    let mut patterns: Vec<String> = attached
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .split(',')
-                .filter(|part| !part.is_empty())
-                .map(str::to_string)
-                .collect()
+            Self::User(patterns) => is_in(context.user, patterns),
+            Self::LocalUser(patterns) => is_in(local_user(), patterns),
+            Self::LocalNetwork(networks) => network::has_local_address(networks),
+            Self::Version(patterns) => is_in(OPENSSH_VERSION, patterns),
+            Self::Tagged(patterns) => is_in_or_both_empty(context.tag, patterns),
+            Self::Command(patterns) => is_in_or_both_empty(context.command, patterns),
+            Self::SessionType(patterns) => is_in(context.session_type, patterns),
+            Self::Exec(command) => run(command)?,
+            Self::All => true,
+            Self::Final | Self::Canonical => context.final_pass,
+            Self::Negated(condition) => !condition.matches(context, run)?,
         })
-        .unwrap_or_default();
+    }
+}
 
-    while let Some(part) = tokens.get(*position) {
-        let lower = part
-            .as_str()
-            .split_once('=')
-            .map_or(part.as_str(), |(keyword, _)| keyword)
-            .trim_start_matches('!')
-            .to_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "originalhost" | "user" | "localuser" | "exec" | "all" | "final" | "canonical"
-        ) || UNSUPPORTED_CONDITIONS.contains(&lower.as_str())
-        {
+fn parse_conditions(words: &[String]) -> Result<Vec<MatchCondition>> {
+    let mut conditions = Vec::new();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        // A `#` in quotes also starts a comment here.
+        if word.starts_with('#') {
             break;
         }
-
-        patterns.extend(
-            part.split(',')
-                .filter(|pattern| !pattern.is_empty())
-                .map(str::to_string),
-        );
-        *position += 1;
+        let (is_negated, criterion) = word
+            .strip_prefix('!')
+            .map_or((false, word), |criterion| (true, criterion));
+        let mut push = |condition| {
+            conditions.push(if is_negated {
+                MatchCondition::Negated(Box::new(condition))
+            } else {
+                condition
+            });
+        };
+        if criterion.eq_ignore_ascii_case("all") {
+            push(MatchCondition::All);
+            let next = words.next().unwrap_or_default();
+            anyhow::ensure!(
+                conditions.len() <= 2
+                    && (next.starts_with('#') || (next.is_empty() && words.next().is_none())),
+                "'{word}' must be alone or after one other criterion"
+            );
+            return Ok(conditions);
+        }
+        match criterion.to_ascii_lowercase().as_str() {
+            "final" => push(MatchCondition::Final),
+            "canonical" => push(MatchCondition::Canonical),
+            _ => {
+                let (name, argument) = match criterion.split_once('=') {
+                    Some((name, argument)) if allows_equals_sign(name) => (name, argument),
+                    _ => (
+                        criterion,
+                        words
+                            .next()
+                            .with_context(|| format!("missing argument for '{word}'"))?,
+                    ),
+                };
+                push(parse_condition(&name.to_ascii_lowercase(), argument)?);
+            }
+        }
     }
-    patterns
+    anyhow::ensure!(!conditions.is_empty(), "it needs at least one criterion");
+    Ok(conditions)
+}
+
+/// OpenSSH has `sessiontype` not in this list.
+fn allows_equals_sign(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "host",
+        "originalhost",
+        "user",
+        "localuser",
+        "localnetwork",
+        "version",
+        "tagged",
+        "command",
+        "exec",
+    ];
+    NAMES.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+fn parse_condition(name: &str, argument: &str) -> Result<MatchCondition> {
+    let may_be_empty = matches!(name, "tagged" | "command");
+    if argument.starts_with('#') || (argument.is_empty() && !may_be_empty) {
+        anyhow::bail!("missing argument for '{name}'");
+    }
+    let patterns = || match argument {
+        "" => Vec::new(),
+        _ => argument.split(',').map(str::to_string).collect(),
+    };
+    Ok(match name {
+        "host" => MatchCondition::Host(patterns()),
+        "originalhost" => MatchCondition::OriginalHost(patterns()),
+        "user" => MatchCondition::User(patterns()),
+        "localuser" => MatchCondition::LocalUser(patterns()),
+        "localnetwork" => MatchCondition::LocalNetwork(network::parse_list(argument)?),
+        "version" => MatchCondition::Version(patterns()),
+        "tagged" => MatchCondition::Tagged(patterns()),
+        "command" => MatchCondition::Command(patterns()),
+        "sessiontype" => MatchCondition::SessionType(patterns()),
+        "exec" => {
+            check_command(argument)?;
+            MatchCondition::Exec(argument.to_string())
+        }
+        _ => anyhow::bail!("Unknown Match condition '{name}'"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const CONTEXT: MatchContext<'static> = MatchContext {
+        host: "web.example.com",
+        original_host: "web",
+        user: "admin",
+        tag: "",
+        command: "",
+        session_type: "shell",
+        final_pass: false,
+    };
+
+    fn parse(line: &str) -> Result<Vec<MatchCondition>> {
+        MatchCondition::parse_match_line(line, 1)
+    }
+
+    fn matches(line: &str, context: &MatchContext<'_>) -> bool {
+        matches_all(&parse(line).unwrap(), context, |command| {
+            Ok(command == "true")
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn test_parse_match_conditions() {
-        // Test host condition
-        let conditions = MatchCondition::parse_match_line("Match host *.example.com", 1).unwrap();
-        assert_eq!(conditions.len(), 1);
-        match &conditions[0] {
-            MatchCondition::Host(patterns) => assert_eq!(patterns, &["*.example.com"]),
-            _ => panic!("Expected Host condition"),
-        }
-
-        // Test multiple conditions
-        let conditions =
-            MatchCondition::parse_match_line("Match host *.example.com user admin", 1).unwrap();
-        assert_eq!(conditions.len(), 2);
-
-        // `all` may follow `final` and `canonical`
-        for (line, pass) in [
-            ("Match final all", MatchCondition::Final),
-            ("Match canonical all", MatchCondition::Canonical),
+    fn lines_are_parsed_as_in_openssh() {
+        let patterns = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (line, expected) in [
             (
-                "Match !final all",
-                MatchCondition::Negated(Box::new(MatchCondition::Final)),
+                "Match host *.example.com,!db* user admin",
+                vec![
+                    MatchCondition::Host(patterns(&["*.example.com", "!db*"])),
+                    MatchCondition::User(patterns(&["admin"])),
+                ],
+            ),
+            ("Match all\t# comment", vec![MatchCondition::All]),
+            ("Match all \"# comment\" x", vec![MatchCondition::All]),
+            ("Match all \"\"", vec![MatchCondition::All]),
+            (
+                "Match final all",
+                vec![MatchCondition::Final, MatchCondition::All],
             ),
             (
-                "Match user u all",
-                MatchCondition::User(vec!["u".to_string()]),
+                "Match canonical !all",
+                vec![
+                    MatchCondition::Canonical,
+                    MatchCondition::Negated(Box::new(MatchCondition::All)),
+                ],
+            ),
+            (
+                "Match exec=\"test x = x\" \"#x\" y",
+                vec![MatchCondition::Exec("test x = x".into())],
+            ),
+            ("Match tagged \"\"", vec![MatchCondition::Tagged(vec![])]),
+            ("Match command=", vec![MatchCondition::Command(vec![])]),
+            (
+                "Match tagged a,",
+                vec![MatchCondition::Tagged(patterns(&["a", ""]))],
+            ),
+            // The next word is the argument, whatever it is.
+            (
+                "Match user host",
+                vec![MatchCondition::User(patterns(&["host"]))],
             ),
         ] {
-            let conditions = MatchCondition::parse_match_line(line, 1).unwrap();
-            assert_eq!(conditions, [pass, MatchCondition::All], "{line}");
+            assert_eq!(parse(line).unwrap(), expected, "{line}");
         }
         for line in [
-            "Match all final",
+            "Match",
+            "Match # x",
+            "Match \"#x\" host a",
+            "Match host",
+            "Match host=",
+            "Match host \"\"",
+            "Match host \"#a\"",
+            "Match host a b",
+            "Match tagged",
+            "Match sessiontype=shell",
+            "Match final=1",
+            "Match bogus a",
+            "Match ! host a",
             "Match all all",
+            "Match all host a",
+            "Match all \"\" x",
+            "Match host a user b all",
             "Match final canonical all",
-            "Match final all host x",
+            "Match localnetwork 10/8",
+            "Match host a localnetwork !10.0.0.0/8",
+            "Match exec \"test %q\"",
+            "Match host a exec \"test %\"",
         ] {
-            assert!(MatchCondition::parse_match_line(line, 1).is_err(), "{line}");
-        }
-        for line in ["Match !all", "Match final !all"] {
-            let conditions = MatchCondition::parse_match_line(line, 1).unwrap();
-            let never = MatchCondition::Negated(Box::new(MatchCondition::All));
-            assert_eq!(conditions.last(), Some(&never), "{line}");
-        }
-
-        // Conditions that bssh does not have are no patterns of the one before
-        for condition in UNSUPPORTED_CONDITIONS {
-            for line in [
-                format!("Match host a {condition} b"),
-                format!("Match host a !{condition} b"),
-                format!("Match host a {condition}=b"),
-                format!("Match {condition} b"),
-            ] {
-                let error = MatchCondition::parse_match_line(&line, 1).unwrap_err();
-                assert!(error.to_string().contains(condition), "{line}: {error}");
-            }
-        }
-
-        // Test all condition
-        let conditions = MatchCondition::parse_match_line("Match all", 1).unwrap();
-        assert_eq!(conditions.len(), 1);
-        assert_eq!(conditions[0], MatchCondition::All);
-
-        let conditions = MatchCondition::parse_match_line("Match all\t# comment", 1).unwrap();
-        assert_eq!(conditions, [MatchCondition::All]);
-
-        let conditions = MatchCondition::parse_match_line("Match exec=\"test x = x\"", 1).unwrap();
-        assert_eq!(conditions, [MatchCondition::Exec("test x = x".to_string())]);
-
-        // Test exec condition
-        let conditions =
-            MatchCondition::parse_match_line("Match exec \"test -f /tmp/vpn\"", 1).unwrap();
-        assert_eq!(conditions.len(), 1);
-        match &conditions[0] {
-            MatchCondition::Exec(cmd) => assert_eq!(cmd, "test -f /tmp/vpn"),
-            _ => panic!("Expected Exec condition"),
+            assert!(parse(line).is_err(), "{line}");
         }
     }
 
     #[test]
-    fn test_match_host_condition() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context =
-            MatchContext::new("web1.example.com".to_string(), Some("testuser".to_string()))
-                .unwrap();
-
-        let condition = MatchCondition::Host(vec!["*.example.com".to_string()]);
-        assert!(condition.matches(&context).unwrap());
-
-        let condition = MatchCondition::Host(vec!["*.test.com".to_string()]);
-        assert!(!condition.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn test_match_user_condition() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context =
-            MatchContext::new("example.com".to_string(), Some("admin".to_string())).unwrap();
-
-        let condition = MatchCondition::User(vec!["admin".to_string()]);
-        assert!(condition.matches(&context).unwrap());
-
-        let condition = MatchCondition::User(vec!["root".to_string()]);
-        assert!(!condition.matches(&context).unwrap());
-
-        // Test with no remote user
-        let context_no_user = MatchContext::new("example.com".to_string(), None).unwrap();
-
-        let condition = MatchCondition::User(vec!["admin".to_string()]);
-        assert!(!condition.matches(&context_no_user).unwrap());
-    }
-
-    #[test]
-    fn test_match_localuser_condition() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context = MatchContext::new("example.com".to_string(), None).unwrap();
-
-        let local_user = whoami::username().unwrap();
-        let condition = MatchCondition::LocalUser(vec![local_user.clone()]);
-        assert!(condition.matches(&context).unwrap());
-
-        let condition = MatchCondition::LocalUser(vec!["nonexistentuser12345".to_string()]);
-        assert!(!condition.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn test_match_all_condition() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context = MatchContext::new("example.com".to_string(), None).unwrap();
-
-        let condition = MatchCondition::All;
-        assert!(condition.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn match_all_must_be_alone_or_after_one_condition() {
-        for (line, is_valid) in [
+    fn criteria_compare_the_values_of_the_host() {
+        for (line, expected) in [
+            ("Match host *.EXAMPLE.com", true),
+            ("Match host web", false),
+            ("Match originalhost WEB", true),
+            ("Match user admin,root", true),
+            ("Match user ADMIN", false),
+            ("Match !user root", true),
+            ("Match user *,!admin", false),
+            ("Match user ,", false),
+            ("Match localuser *", true),
+            ("Match version OpenSSH_10.3*", true),
+            ("Match version OpenSSH_9*", false),
+            ("Match localnetwork 192.0.2.0/24", false),
+            ("Match !localnetwork 192.0.2.0/24", true),
+            ("Match tagged \"\"", true),
+            ("Match tagged *", false),
+            ("Match command \"\"", true),
+            ("Match command *", false),
+            ("Match sessiontype shell,exec", true),
+            ("Match sessiontype none", false),
             ("Match all", true),
-            ("Match !all", true),
-            ("Match user deploy all", true),
-            ("Match all user deploy", false),
-            ("Match user deploy host a all", false),
+            ("Match !all", false),
+            ("Match user admin all", true),
+            ("Match user root all", false),
+            ("Match final", false),
+            ("Match !final", true),
+            ("Match exec true", true),
+            ("Match !exec true", false),
+            ("Match exec other", false),
         ] {
-            let result = MatchCondition::parse_match_line(line, 1);
-            assert_eq!(result.is_ok(), is_valid, "{line}");
+            assert_eq!(matches(line, &CONTEXT), expected, "{line}");
         }
-    }
-
-    #[test]
-    fn test_match_block() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let mut block = MatchBlock::new(10);
-        block
-            .conditions
-            .push(MatchCondition::Host(vec!["*.example.com".to_string()]));
-        block
-            .conditions
-            .push(MatchCondition::User(vec!["admin".to_string()]));
-
-        // Test matching context
-        let context =
-            MatchContext::new("web.example.com".to_string(), Some("admin".to_string())).unwrap();
-        assert!(block.matches(&context).unwrap());
-
-        // Test non-matching context (wrong user)
-        let context =
-            MatchContext::new("web.example.com".to_string(), Some("guest".to_string())).unwrap();
-        assert!(!block.matches(&context).unwrap());
-
-        // Test non-matching context (wrong host)
-        let context =
-            MatchContext::new("web.test.com".to_string(), Some("admin".to_string())).unwrap();
-        assert!(!block.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn test_match_host_with_negation() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        // A negated pattern vetoes a positive wildcard match.
-        let context_internal =
-            MatchContext::new("web.internal.com".to_string(), Some("testuser".to_string()))
-                .unwrap();
-        let context_external = MatchContext::new("web.example.com".to_string(), None).unwrap();
-
-        // Negation pattern should NOT match internal hosts
-        let condition = MatchCondition::Host(vec!["*".to_string(), "!*.internal.com".to_string()]);
-        assert!(!condition.matches(&context_internal).unwrap());
-        // But SHOULD match external hosts
-        assert!(condition.matches(&context_external).unwrap());
-
-        // Test wildcard negation
-        let condition = MatchCondition::Host(vec!["*".to_string(), "!db*.example.com".to_string()]);
-        let context_db = MatchContext::new("db1.example.com".to_string(), None).unwrap();
-        let context_web = MatchContext::new("web.example.com".to_string(), None).unwrap();
-
-        assert!(!condition.matches(&context_db).unwrap());
-        assert!(condition.matches(&context_web).unwrap());
-
-        // Test exact negation
-        let condition =
-            MatchCondition::Host(vec!["*".to_string(), "!production.example.com".to_string()]);
-        let context_prod = MatchContext::new("production.example.com".to_string(), None).unwrap();
-        let context_staging = MatchContext::new("staging.example.com".to_string(), None).unwrap();
-
-        assert!(!condition.matches(&context_prod).unwrap());
-        assert!(condition.matches(&context_staging).unwrap());
-    }
-
-    #[test]
-    fn test_match_user_multiple_patterns() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context =
-            MatchContext::new("example.com".to_string(), Some("admin".to_string())).unwrap();
-
-        // Test multiple user patterns (comma or space separated)
-        let condition = MatchCondition::User(vec!["admin".to_string(), "root".to_string()]);
-        assert!(condition.matches(&context).unwrap());
-
-        let condition = MatchCondition::User(vec!["root".to_string(), "operator".to_string()]);
-        assert!(!condition.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn test_match_localuser_with_wildcards() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context = MatchContext::new("example.com".to_string(), None).unwrap();
-
-        let local_user = whoami::username().unwrap();
-
-        // Test wildcard pattern
-        if local_user.len() > 2 {
-            let pattern = format!("{}*", &local_user[..2]);
-            let condition = MatchCondition::LocalUser(vec![pattern]);
-            assert!(condition.matches(&context).unwrap());
-        }
-
-        // Test negation
-        let condition =
-            MatchCondition::LocalUser(vec!["*".to_string(), "!nonexistent*".to_string()]);
-        assert!(condition.matches(&context).unwrap());
-    }
-
-    #[test]
-    fn test_parse_match_complex_conditions() {
-        // Test parsing with multiple complex conditions
-        let conditions = MatchCondition::parse_match_line(
-            "Match host *.example.com,!db*.example.com user admin,root",
-            1,
-        )
-        .unwrap();
-        assert_eq!(conditions.len(), 2);
-
-        // Test exec with variables
-        let conditions =
-            MatchCondition::parse_match_line("Match exec \"test -f /tmp/%h.lock\"", 1).unwrap();
-        assert_eq!(conditions.len(), 1);
-        match &conditions[0] {
-            MatchCondition::Exec(cmd) => assert!(cmd.contains("%h")),
-            _ => panic!("Expected Exec condition"),
-        }
-    }
-
-    #[test]
-    fn test_match_block_all_conditions() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        // Test Match all alone (should match everything)
-        let mut block = MatchBlock::new(10);
-        block.conditions.push(MatchCondition::All);
-
-        let context1 = MatchContext::new("anything.com".to_string(), None).unwrap();
-        let context2 =
-            MatchContext::new("example.com".to_string(), Some("admin".to_string())).unwrap();
-
-        // All condition should match any context
-        assert!(block.matches(&context1).unwrap());
-        assert!(block.matches(&context2).unwrap());
-
-        // Test that All with other conditions uses AND logic
-        // (Per SSH spec, 'all' should typically be alone, but if combined, all conditions must match)
-        let mut block2 = MatchBlock::new(10);
-        block2.conditions.push(MatchCondition::All);
-        block2
-            .conditions
-            .push(MatchCondition::Host(vec!["*.example.com".to_string()]));
-
-        let context_match = MatchContext::new("web.example.com".to_string(), None).unwrap();
-        let context_nomatch = MatchContext::new("web.other.com".to_string(), None).unwrap();
-
-        // Should match only if both All (always true) AND Host pattern match
-        assert!(block2.matches(&context_match).unwrap());
-        assert!(!block2.matches(&context_nomatch).unwrap());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn trusted_shell_policy_is_explicit_and_negated_exec_is_preserved() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let direct = MatchContext::new("example.com".to_string(), None).unwrap();
-        let shell = direct.clone().with_trusted_shell_exec();
-        let shell_expression = MatchCondition::Exec("false || true".to_string());
-        assert!(shell_expression.matches(&direct).is_err());
-        assert!(shell_expression.matches(&shell).unwrap());
-
-        let negated_false =
-            MatchCondition::Negated(Box::new(MatchCondition::Exec("false".to_string())));
-        let negated_true =
-            MatchCondition::Negated(Box::new(MatchCondition::Exec("true".to_string())));
-        assert!(negated_false.matches(&shell).unwrap());
-        assert!(!negated_true.matches(&shell).unwrap());
-    }
-
-    #[test]
-    fn only_positive_final_requests_the_second_pass() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let context = MatchContext::new("example.com".to_string(), None).unwrap();
-        let positive_after_false = MatchBlock {
-            conditions: vec![
-                MatchCondition::Host(vec!["no-match".to_string()]),
-                MatchCondition::Final,
-            ],
-            config: super::super::types::SshHostConfig::default(),
-            line_number: 1,
+        let other = MatchContext {
+            tag: "work",
+            command: "uname -a",
+            session_type: "exec",
+            final_pass: true,
+            ..CONTEXT
         };
-        let evaluation = positive_after_false.evaluate(&context).unwrap();
-        assert!(!evaluation.matched);
-        assert!(evaluation.requests_final);
+        for (line, expected) in [
+            ("Match tagged \"\"", false),
+            ("Match tagged home,w*", true),
+            ("Match command \"\"", false),
+            ("Match command \"uname *\"", true),
+            ("Match command uname", false),
+            ("Match sessiontype exec", true),
+            ("Match final", true),
+            ("Match canonical", true),
+            ("Match !canonical", false),
+        ] {
+            assert_eq!(matches(line, &other), expected, "{line}");
+        }
+    }
 
-        let negated = MatchBlock {
-            conditions: vec![MatchCondition::Negated(Box::new(MatchCondition::Final))],
-            config: super::super::types::SshHostConfig::default(),
-            line_number: 1,
-        };
-        let evaluation = negated.evaluate(&context).unwrap();
-        assert!(evaluation.matched);
-        assert!(!evaluation.requests_final);
+    #[test]
+    fn a_command_runs_only_if_the_criteria_before_it_match() {
+        for (line, runs) in [
+            ("Match user root exec x", 0),
+            ("Match exec x user root", 1),
+            ("Match user admin exec x exec y", 1),
+        ] {
+            let mut count = 0;
+            let result = matches_all(&parse(line).unwrap(), &CONTEXT, |_| {
+                count += 1;
+                Ok(false)
+            });
+            assert!(!result.unwrap(), "{line}");
+            assert_eq!(count, runs, "{line}");
+        }
+        let conditions = parse("Match !exec x").unwrap();
+        assert!(matches_all(&conditions, &CONTEXT, |_| anyhow::bail!("failed")).is_err());
+    }
+
+    #[test]
+    fn only_a_positive_final_requests_the_final_pass() {
+        for (line, expected) in [
+            ("Match host x final", true),
+            ("Match !final", false),
+            ("Match canonical", false),
+        ] {
+            assert_eq!(requests_final_pass(&parse(line).unwrap()), expected);
+        }
     }
 }
