@@ -29,6 +29,7 @@ use bssh::{
     config::InteractiveMode,
     diagnosticln as eprintln,
     jump::{JumpHost, parse_jump_hosts},
+    node::Node,
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
     ssh::{
@@ -79,6 +80,8 @@ fn build_ssh_connection_config_resolver(
         .with_yaml_keepalive_max(ctx.config.get_server_alive_count_max(cluster_name))
         .with_cli_address_family(AddressFamily::from_flags(cli.ipv4, cli.ipv6))
         .with_cli_quiet(cli.quiet)
+        .with_cli_strict_host_key_checking(cli.strict_host_key_checking)
+        .with_jump_hosts_always_checked(!cli.is_ssh_mode())
         .with_cli_proxy_jump(cli.jump_hosts.clone())
         .with_yaml_proxy_jump(ctx.config.get_cluster_jump_host(cluster_name))
         .with_cli_forwarding_order(cli.forwarding_order.clone())
@@ -102,7 +105,7 @@ pub fn warn_unsupported_ssh_options(cli: &Cli, ctx: &AppContext) {
         ctx,
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     )
-    .warn_unsupported_options(ctx.nodes.iter().map(|node| node.config_host()));
+    .warn_unsupported_options(ctx.nodes.iter());
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +144,7 @@ fn resolve_direct_session(
         ctx,
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
-    let resolved_connection = resolver.resolve_for_host(node.config_host());
+    let resolved_connection = resolver.resolve_for_node(node);
     let jump_spec =
         session_policy_jump_spec(resolved_connection.proxy_mode.as_ref()).map(str::to_string);
     let mut policy = SessionPolicy::resolve_with_jump_spec(
@@ -208,7 +211,7 @@ fn resolve_control_invocation(
         ctx,
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
-    let resolved_connection = resolver.resolve_for_host(node.config_host());
+    let resolved_connection = resolver.resolve_for_node(node);
     let jump_spec =
         session_policy_jump_spec(resolved_connection.proxy_mode.as_ref()).map(str::to_string);
     let local_host = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
@@ -449,7 +452,7 @@ async fn handle_control_master(
         .context("Connection multiplexing requires an SSH destination")?;
     let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
     let resolver = build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
-    let resolved_connection = resolver.resolve_for_host(node.config_host());
+    let resolved_connection = resolver.resolve_for_node(node);
     let key_path = determine_ssh_key_path(
         cli,
         &ctx.config,
@@ -461,7 +464,7 @@ async fn handle_control_master(
     let use_keychain = determine_use_keychain(&ctx.ssh_config, Some(node.config_host()));
     let connection = ConnectionConfig {
         key_path: key_path.as_deref(),
-        strict_mode: Some(ctx.strict_mode),
+        strict_mode: None,
         use_agent: cli.use_agent,
         use_password: cli.password,
         #[cfg(target_os = "macos")]
@@ -559,7 +562,7 @@ async fn handle_direct_single_session(
         .context("SSH session requires a destination node")?;
     let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
     let resolver = build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
-    let resolved_connection = resolver.resolve_for_host(node.config_host());
+    let resolved_connection = resolver.resolve_for_node(node);
     let key_path = determine_ssh_key_path(
         cli,
         &ctx.config,
@@ -571,7 +574,7 @@ async fn handle_direct_single_session(
     let use_keychain = determine_use_keychain(&ctx.ssh_config, Some(node.config_host()));
     let connection = ConnectionConfig {
         key_path: key_path.as_deref(),
-        strict_mode: Some(ctx.strict_mode),
+        strict_mode: None,
         use_agent: cli.use_agent,
         use_password: cli.password,
         #[cfg(target_os = "macos")]
@@ -678,11 +681,11 @@ fn ssh_password_is_applicable(command: &Option<Commands>) -> bool {
     )
 }
 
-fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, hosts: &[&str]) -> bool {
-    !hosts.is_empty()
-        && hosts
+fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, nodes: &[Node]) -> bool {
+    !nodes.is_empty()
+        && nodes
             .iter()
-            .all(|host| resolver.resolve_for_host(host).auth_policy.batch_mode)
+            .all(|node| resolver.resolve_for_node(node).auth_policy.batch_mode)
 }
 
 /// Whether a destination or one of its jump hosts may use a password.
@@ -691,12 +694,12 @@ fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, hosts: &[&
 /// also a jump host that many destinations share.
 fn any_login_may_use_password(
     resolver: &SshConnectionConfigResolver,
-    destinations: &[String],
+    destinations: &[Node],
 ) -> Result<bool> {
     let mut may_use_password = destinations.is_empty();
     let mut jump_hosts = HashSet::new();
     for destination in destinations {
-        let config = resolver.resolve_for_host(destination);
+        let config = resolver.resolve_for_node(destination);
         may_use_password |= !config.auth_policy.batch_mode;
         // ProxyCommand is an external carrier, not an SSH authentication
         // hop owned by bssh, and Direct adds no target.
@@ -847,18 +850,8 @@ pub async fn dispatch_command_with_background(
         ctx,
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
-    let mut password_destinations = ctx
-        .nodes
-        .iter()
-        .map(|node| node.config_host().to_string())
-        .collect::<Vec<_>>();
-    if password_destinations.is_empty()
-        && let Some(host) = hostname_for_ssh_config.as_ref()
-    {
-        password_destinations.push(host.clone());
-    }
     let collect_password = if cli.password && ssh_password_is_applicable(&cli.command) {
-        any_login_may_use_password(&password_policy_resolver, &password_destinations)?
+        any_login_may_use_password(&password_policy_resolver, &ctx.nodes)?
     } else {
         false
     };
@@ -915,7 +908,6 @@ pub async fn dispatch_command_with_background(
                 ctx.nodes.clone(),
                 ctx.max_parallel,
                 key_path.as_deref(),
-                ctx.strict_mode,
                 cli.use_agent,
                 cli.password,
                 #[cfg(target_os = "macos")]
@@ -970,7 +962,6 @@ pub async fn dispatch_command_with_background(
                 nodes: ctx.nodes.clone(),
                 max_parallel: ctx.max_parallel,
                 key_path: key_path.as_deref(),
-                strict_mode: ctx.strict_mode,
                 use_agent: cli.use_agent,
                 use_password: cli.password,
                 ssh_password: ssh_password.clone(),
@@ -1007,7 +998,6 @@ pub async fn dispatch_command_with_background(
                 nodes: ctx.nodes.clone(),
                 max_parallel: ctx.max_parallel,
                 key_path: key_path.as_deref(),
-                strict_mode: ctx.strict_mode,
                 use_agent: cli.use_agent,
                 use_password: cli.password,
                 ssh_password: ssh_password.clone(),
@@ -1175,7 +1165,6 @@ async fn handle_interactive_command(
         ssh_password,
         #[cfg(target_os = "macos")]
         use_keychain,
-        strict_mode: ctx.strict_mode,
         jump_hosts: cli_jump_hosts,
         pty_config,
         use_pty,
@@ -1205,7 +1194,7 @@ fn cli_tty_mode(cli: &Cli) -> CliTtyMode {
 
 fn resolve_ssh_mode_interactive_policy(
     config: &bssh::ssh::ssh_config::SshHostConfig,
-    node: &bssh::node::Node,
+    node: &Node,
     tty_mode: CliTtyMode,
     stdin_is_terminal: bool,
     jump_spec: Option<&str>,
@@ -1249,7 +1238,7 @@ async fn handle_exec_command(
             .context("-W requires an SSH destination node")?;
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let resolver = build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
-        let resolved = resolver.resolve_for_host(node.config_host());
+        let resolved = resolver.resolve_for_node(node);
         let key_path = determine_ssh_key_path(
             cli,
             &ctx.config,
@@ -1261,7 +1250,7 @@ async fn handle_exec_command(
         let use_keychain = determine_use_keychain(&ctx.ssh_config, Some(node.config_host()));
         let config = ConnectionConfig {
             key_path: key_path.as_deref(),
-            strict_mode: Some(ctx.strict_mode),
+            strict_mode: None,
             use_agent: cli.use_agent,
             use_password: cli.password,
             #[cfg(target_os = "macos")]
@@ -1292,7 +1281,7 @@ async fn handle_exec_command(
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let connection_config =
             build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name)
-                .resolve_for_host(node.config_host());
+                .resolve_for_node(node);
         let jump_spec = session_policy_jump_spec(connection_config.proxy_mode.as_ref());
         resolve_ssh_mode_interactive_policy(
             &effective,
@@ -1357,7 +1346,6 @@ async fn handle_exec_command(
             ssh_password,
             #[cfg(target_os = "macos")]
             use_keychain,
-            strict_mode: ctx.strict_mode,
             jump_hosts: cli_jump_hosts,
             pty_config,
             use_pty,
@@ -1430,10 +1418,9 @@ async fn handle_exec_command(
 
         // Get sudo password if flag is set
         let sudo_password = if cli.sudo_password {
-            let hosts: Vec<_> = ctx.nodes.iter().map(|node| node.config_host()).collect();
             anyhow::ensure!(
                 std::env::var("BSSH_SUDO_PASSWORD").is_ok()
-                    || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &hosts),
+                    || !all_targets_use_batch_mode(&ssh_connection_config_resolver, &ctx.nodes),
                 "BatchMode does not allow to ask for the sudo password; set BSSH_SUDO_PASSWORD"
             );
             Some(Arc::new(get_sudo_password(true)?))
@@ -1447,7 +1434,6 @@ async fn handle_exec_command(
             max_parallel: ctx.max_parallel,
             key_path: key_path.as_deref(),
             verbose: cli.verbose > 0,
-            strict_mode: ctx.strict_mode,
             use_agent: cli.use_agent,
             use_password: cli.password,
             ssh_password,
@@ -1478,6 +1464,10 @@ async fn handle_exec_command(
 mod tests {
     use super::*;
 
+    fn node(host: &str) -> Node {
+        Node::new(host.to_string(), 22, "user".to_string()).with_default_user(true)
+    }
+
     fn interactive_command() -> Option<Commands> {
         Some(Commands::Interactive {
             single_node: false,
@@ -1501,8 +1491,8 @@ mod tests {
 
     #[test]
     fn plain_ssh_shell_always_consumes_the_resolved_session_policy() {
-        let node = bssh::node::Node::new("127.0.0.1".into(), 2222, "remote".into())
-            .with_original_host("alias".into());
+        let node =
+            Node::new("127.0.0.1".into(), 2222, "remote".into()).with_original_host("alias".into());
 
         let plain = resolve_ssh_mode_interactive_policy(
             &bssh::ssh::ssh_config::SshHostConfig::default(),
@@ -1623,7 +1613,7 @@ mod tests {
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(all_batch));
         assert!(all_targets_use_batch_mode(
             &resolver,
-            &["one", "two", "jump"]
+            &["one", "two", "jump"].map(node)
         ));
         let calls = std::cell::Cell::new(0);
         let password = collect_ssh_password_with(false, || {
@@ -1641,7 +1631,7 @@ mod tests {
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(mixed));
         assert!(!all_targets_use_batch_mode(
             &resolver,
-            &["batch", "interactive"]
+            &["batch", "interactive"].map(node)
         ));
         let password = collect_ssh_password_with(true, || {
             calls.set(calls.get() + 1);
@@ -1654,7 +1644,7 @@ mod tests {
 
     #[test]
     fn effective_proxy_jump_hops_participate_in_batch_mode_prompt_policy() {
-        let target = ["target".to_string()];
+        let target = ["target"].map(node);
         let mixed = bssh::ssh::SshConfig::parse(
             "Host target\n    BatchMode yes\n    ProxyJump jump\nHost jump\n    BatchMode no\n",
         )
@@ -1689,7 +1679,7 @@ mod tests {
         ))
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
-        let targets = ["one".to_string(), "two".to_string()];
+        let targets = ["one", "two"].map(node);
         assert!(!any_login_may_use_password(&resolver, &targets).unwrap());
         for host in ["one", "two", "jump"] {
             assert!(directory.path().join(host).is_dir(), "{host}");
@@ -1707,7 +1697,7 @@ mod tests {
             config.apply_cli_options(&["User=cliuser".into()]).unwrap();
             let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
             assert_eq!(
-                any_login_may_use_password(&resolver, &["target".into()]).unwrap(),
+                any_login_may_use_password(&resolver, &["target"].map(node)).unwrap(),
                 may_use_password,
                 "{user}"
             );
@@ -1725,7 +1715,7 @@ mod tests {
                 .with_ssh_config(Some(config.clone()))
                 .with_cli_proxy_jump(Some(jump.into()));
             assert_eq!(
-                any_login_may_use_password(&resolver, &["target".into()]).unwrap(),
+                any_login_may_use_password(&resolver, &["target"].map(node)).unwrap(),
                 may_use_password,
                 "{jump}"
             );

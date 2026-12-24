@@ -33,12 +33,20 @@ pub fn warn_unsupported_options(resolved: &SshHostConfig) {
         let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
         new_warnings(resolved, &mut reported)
     };
-    for warning in warnings {
-        crate::warningln!("{warning}");
+    for (keyword, warning) in warnings {
+        if keyword == "gssapiauthentication" {
+            // The system-wide file of most Linux distributions sets it, and
+            // the other authentication methods remain. OpenSSH without GSSAPI
+            // reports it with -v only, too.
+            tracing::info!("{warning}");
+        } else {
+            crate::warningln!("{warning}");
+        }
     }
 }
 
-fn new_warnings(resolved: &SshHostConfig, reported: &mut HashSet<String>) -> Vec<String> {
+/// The keyword and the text of each warning.
+fn new_warnings(resolved: &SshHostConfig, reported: &mut HashSet<String>) -> Vec<(String, String)> {
     resolved
         .unimplemented_option_sources
         .iter()
@@ -47,20 +55,46 @@ fn new_warnings(resolved: &SshHostConfig, reported: &mut HashSet<String>) -> Vec
         .filter(|(keyword, _)| !matches_builtin_behavior(resolved, keyword))
         .filter(|(keyword, _)| reported.insert((*keyword).clone()))
         .map(|(keyword, location)| {
-            format!(
+            let warning = format!(
                 "Unsupported SSH config option '{keyword}' at {location}; bssh parses this value for inspection but does not implement its runtime behavior"
-            )
+            );
+            (keyword.clone(), warning)
         })
         .collect()
 }
 
-/// Whether the effective value asks for what bssh does anyway.
+/// Whether the effective value asks for what bssh does anyway, or only
+/// modifies a feature that is not enabled.
 ///
 /// This reads the merged typed fields: a `GSSAPIDelegateCredentials no` is
 /// never retained as unimplemented, so a later block's `yes` would otherwise
 /// look like the effective value.
 fn matches_builtin_behavior(resolved: &SshHostConfig, keyword: &str) -> bool {
-    keyword == "gssapidelegatecredentials" && resolved.gssapi_delegate_credentials == Some(false)
+    let is_retained_no = || {
+        resolved
+            .unimplemented_options
+            .get(keyword)
+            .and_then(|args| args.first())
+            .is_some_and(|value| value.eq_ignore_ascii_case("no"))
+    };
+    match keyword {
+        "gssapiauthentication" => resolved.gssapi_authentication == Some(false),
+        "gssapidelegatecredentials" => resolved.gssapi_delegate_credentials == Some(false),
+        "applemultipath" | "gssapikeyexchange" => is_retained_no(),
+        // The systems that have it ignore it, too.
+        "useblacklistedkeys" => true,
+        // These belong to `GSSAPIAuthentication` or `GSSAPIKeyExchange`.
+        "gssapiclientidentity"
+        | "gssapikexalgorithms"
+        | "gssapirenewalforcesrekey"
+        | "gssapiserveridentity"
+        | "gssapitrustdns" => true,
+        "hostbasedauthentication" => resolved.hostbased_authentication == Some(false),
+        "hostbasedacceptedalgorithms" => resolved.hostbased_authentication != Some(true),
+        "forwardx11" => resolved.forward_x11 == Some(false),
+        "forwardx11timeout" | "forwardx11trusted" => resolved.forward_x11 != Some(true),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -79,7 +113,7 @@ Match host other.example
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         new_warnings(&config.find_host_config(host), reported)
             .into_iter()
-            .map(|line| {
+            .map(|(_, line)| {
                 let (head, _) = line.split_once(';').unwrap();
                 head.replace("Unsupported SSH config option ", "")
             })
@@ -156,6 +190,37 @@ Match host other.example
         assert_eq!(
             warnings(&config, "on", &mut reported),
             ["'gssapidelegatecredentials' at line 4"]
+        );
+    }
+
+    /// Files of Linux distributions set these for every host.
+    #[test]
+    fn a_modifier_of_a_feature_that_is_off_is_silent() {
+        let modifiers = "    GSSAPIKexAlgorithms gss-group16-sha512-
+    GSSAPIKeyExchange no
+    GSSAPIAuthentication no
+    ForwardX11Trusted yes
+    HostbasedAcceptedAlgorithms ssh-ed25519
+    AppleMultiPath no
+    UseBlacklistedKeys yes
+";
+        let of = |first: &str| {
+            let config = SshConfig::parse(&format!("Host *\n{first}{modifiers}")).unwrap();
+            warnings(&config, "a", &mut HashSet::new())
+        };
+        assert!(of("    ForwardX11 no\n    HostbasedAuthentication no\n").is_empty());
+        assert_eq!(
+            of(
+                "    ForwardX11 yes\n    HostbasedAuthentication yes\n    GSSAPIKeyExchange yes\n    GSSAPIAuthentication yes\n"
+            ),
+            [
+                "'forwardx11' at line 2",
+                "'forwardx11trusted' at line 9",
+                "'gssapiauthentication' at line 5",
+                "'gssapikeyexchange' at line 4",
+                "'hostbasedacceptedalgorithms' at line 10",
+                "'hostbasedauthentication' at line 3"
+            ]
         );
     }
 

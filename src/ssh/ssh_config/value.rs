@@ -111,6 +111,15 @@ pub(crate) fn encode(value: &str) -> Result<String> {
     Ok(encoded)
 }
 
+/// Whether the value of `keyword` is the rest of the line, with its quotes and
+/// `#` characters.
+pub(crate) fn takes_command_line(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "proxycommand" | "localcommand" | "remotecommand" | "knownhostscommand"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{encode, split_keyword, tokenize};

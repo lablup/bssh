@@ -68,7 +68,7 @@ pub async fn resolve_include_pattern(
     validate_glob_pattern(pattern_str)?;
 
     // Limit glob results to prevent resource exhaustion
-    const MAX_GLOB_RESULTS: usize = 100;
+    const MAX_GLOB_RESULTS: usize = 10_000;
     let mut files = Vec::new();
 
     // Use glob with options to control behavior
@@ -167,6 +167,17 @@ mod tests {
         assert_eq!(parse_include_line("Included yes").unwrap(), None);
         assert_eq!(parse_include_line("Included=yes").unwrap(), None);
         assert!(parse_include_line("Include").is_err());
+        assert_eq!(
+            parse_include_line("Include # comment").unwrap(),
+            Some(vec![])
+        );
+        for line in ["Include = a", "INCLUDE\ta", "Include =a", "\"Include\" a"] {
+            assert_eq!(
+                parse_include_line(line).unwrap(),
+                Some(vec!["a".to_string()]),
+                "{line:?}"
+            );
+        }
     }
 
     #[tokio::test]

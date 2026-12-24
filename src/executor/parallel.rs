@@ -49,7 +49,8 @@ pub struct ParallelExecutor {
     pub(crate) nodes: Vec<Node>,
     pub(crate) max_parallel: usize,
     pub(crate) key_path: Option<String>,
-    pub(crate) strict_mode: StrictHostKeyChecking,
+    /// Overrides the mode that the resolver finds for each node.
+    pub(crate) strict_mode: Option<StrictHostKeyChecking>,
     pub(crate) use_agent: bool,
     pub(crate) use_password: bool,
     #[cfg(target_os = "macos")]
@@ -82,28 +83,25 @@ async fn report_stream_exit_status(
 }
 
 impl ParallelExecutor {
-    /// Create a new parallel executor with default strict mode.
+    /// Create a new parallel executor that checks host keys as the connection
+    /// configuration of each node says, by default `accept-new`.
     pub fn new(nodes: Vec<Node>, max_parallel: usize, key_path: Option<String>) -> Self {
-        Self::new_with_strict_mode(
-            nodes,
-            max_parallel,
-            key_path,
-            StrictHostKeyChecking::AcceptNew,
-        )
+        Self::new_with_strict_mode(nodes, max_parallel, key_path, None)
     }
 
-    /// Create a new parallel executor with specified strict mode.
+    /// Create a new parallel executor with one strict mode for all nodes. `None`
+    /// leaves it to the connection configuration of each node.
     pub fn new_with_strict_mode(
         nodes: Vec<Node>,
         max_parallel: usize,
         key_path: Option<String>,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: impl Into<Option<StrictHostKeyChecking>>,
     ) -> Self {
         Self {
             nodes,
             max_parallel,
             key_path,
-            strict_mode,
+            strict_mode: strict_mode.into(),
             use_agent: false,
             use_password: false,
             #[cfg(target_os = "macos")]
@@ -126,14 +124,14 @@ impl ParallelExecutor {
         nodes: Vec<Node>,
         max_parallel: usize,
         key_path: Option<String>,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: impl Into<Option<StrictHostKeyChecking>>,
         use_agent: bool,
     ) -> Self {
         Self {
             nodes,
             max_parallel,
             key_path,
-            strict_mode,
+            strict_mode: strict_mode.into(),
             use_agent,
             use_password: false,
             #[cfg(target_os = "macos")]
@@ -156,7 +154,7 @@ impl ParallelExecutor {
         nodes: Vec<Node>,
         max_parallel: usize,
         key_path: Option<String>,
-        strict_mode: StrictHostKeyChecking,
+        strict_mode: impl Into<Option<StrictHostKeyChecking>>,
         use_agent: bool,
         use_password: bool,
     ) -> Self {
@@ -164,7 +162,7 @@ impl ParallelExecutor {
             nodes,
             max_parallel,
             key_path,
-            strict_mode,
+            strict_mode: strict_mode.into(),
             use_agent,
             use_password,
             #[cfg(target_os = "macos")]
@@ -200,7 +198,11 @@ impl ParallelExecutor {
         self
     }
 
-    /// Set SSH config for ProxyJump directive resolution.
+    /// Set the SSH config that gives each node its ProxyJump and its session
+    /// settings, such as `RequestTTY`.
+    ///
+    /// `StrictHostKeyChecking` and the other settings of the connection itself
+    /// come only from [`Self::with_ssh_connection_config_resolver`].
     pub fn with_ssh_config(mut self, ssh_config: Option<SshConfig>) -> Self {
         self.ssh_config = ssh_config;
         self
@@ -309,8 +311,7 @@ impl ParallelExecutor {
     }
 
     pub(crate) fn connection_config_for_node(&self, node: &Node) -> SshConnectionConfig {
-        self.ssh_connection_config_resolver
-            .resolve_for_host(node.config_host())
+        self.ssh_connection_config_resolver.resolve_for_node(node)
     }
 
     /// Execute a command on all nodes in parallel.
@@ -1053,7 +1054,10 @@ impl ParallelExecutor {
                 let session_policy = match ssh_config
                     .as_ref()
                     .map(|ssh_config| {
-                        let effective = ssh_config.find_host_config(node_clone.config_host());
+                        let effective = ssh_config.find_host_config_with_user(
+                            node_clone.config_host(),
+                            node_clone.config_user(),
+                        );
                         SessionPolicy::resolve_with_jump_spec(
                             &effective,
                             &node_clone,
@@ -1071,7 +1075,7 @@ impl ParallelExecutor {
 
                 let config = ConnectionConfig {
                     key_path: key_path.as_deref().map(Path::new),
-                    strict_mode: Some(strict_mode),
+                    strict_mode,
                     use_agent,
                     use_password,
                     #[cfg(target_os = "macos")]

@@ -21,7 +21,6 @@ use crate::commands::error_format::format_connection_error;
 use crate::executor::{ExecutionResult, ParallelExecutor};
 use crate::node::Node;
 use crate::security::Password;
-use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::SshConnectionConfigResolver;
 use crate::ui::OutputFormatter;
 
@@ -101,7 +100,6 @@ pub async fn ping_nodes(
     nodes: Vec<Node>,
     max_parallel: usize,
     key_path: Option<&Path>,
-    strict_mode: StrictHostKeyChecking,
     use_agent: bool,
     use_password: bool,
     #[cfg(target_os = "macos")] use_keychain: bool,
@@ -115,7 +113,6 @@ pub async fn ping_nodes(
         nodes,
         max_parallel,
         key_path,
-        strict_mode,
         use_agent,
         use_password,
         #[cfg(target_os = "macos")]
@@ -146,7 +143,6 @@ pub async fn ping_nodes_with_batch_mode(
     nodes: Vec<Node>,
     max_parallel: usize,
     key_path: Option<&Path>,
-    strict_mode: StrictHostKeyChecking,
     use_agent: bool,
     use_password: bool,
     #[cfg(target_os = "macos")] use_keychain: bool,
@@ -172,7 +168,7 @@ pub async fn ping_nodes_with_batch_mode(
         nodes.clone(),
         max_parallel,
         key_path,
-        strict_mode,
+        None,
         use_agent,
         use_password,
     )

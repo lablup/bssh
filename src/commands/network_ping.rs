@@ -380,7 +380,7 @@ async fn run_network_ping<P: NetworkProbe>(
     let mut results = stream::iter(nodes.into_iter().enumerate().map(|(index, node)| {
         let probe = Arc::clone(&probe);
         let config_host = node.config_host();
-        let family = resolver.resolve_for_host(config_host).address_family;
+        let family = resolver.resolve_for_node(&node).address_family;
         let target_host = resolver.effective_hostname(config_host);
         async move {
             let result = probe_node(probe.as_ref(), node, &target_host, family, settings).await;
@@ -424,7 +424,7 @@ pub async fn network_ping_nodes(
     );
     if nodes.iter().any(|node| {
         !matches!(
-            resolver.resolve_for_host(node.config_host()).proxy_mode,
+            resolver.resolve_for_node(node).proxy_mode,
             None | Some(ProxyMode::Direct)
         )
     }) {

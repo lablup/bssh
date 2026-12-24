@@ -23,6 +23,12 @@ use crate::ssh::ssh_config::SshConfig;
 use super::types::{Cluster, Config, JumpHostConfig, NodeConfig};
 use super::utils::{expand_env_vars, get_current_username};
 
+/// A node with the `user` of the configuration, or else the local user.
+fn new_node(host: String, port: u16, user: Option<String>) -> Node {
+    let is_default = user.is_none();
+    Node::new(host, port, user.unwrap_or_else(get_current_username)).with_default_user(is_default)
+}
+
 impl Config {
     /// Get a cluster by name.
     pub fn get_cluster(&self, name: &str) -> Option<&Cluster> {
@@ -53,16 +59,12 @@ impl Config {
                     let default_port = cluster.defaults.port.or(self.defaults.port).unwrap_or(22);
 
                     let spec = parse_node_spec(&expanded_host)?;
-                    let username = spec
-                        .user
-                        .map(str::to_string)
-                        .or(default_user)
-                        .unwrap_or_else(get_current_username);
+                    let user = spec.user.map(str::to_string).or(default_user);
 
-                    Node::new(
+                    new_node(
                         spec.host.to_string(),
                         spec.port.unwrap_or(default_port),
-                        username,
+                        user,
                     )
                 }
                 NodeConfig::Detailed {
@@ -71,12 +73,11 @@ impl Config {
                     // Expand environment variables
                     let expanded_host = expand_env_vars(host);
 
-                    let username = user
+                    let user = user
                         .as_ref()
                         .map(|u| expand_env_vars(u))
                         .or_else(|| cluster.defaults.user.as_ref().map(|u| expand_env_vars(u)))
-                        .or_else(|| self.defaults.user.as_ref().map(|u| expand_env_vars(u)))
-                        .unwrap_or_else(get_current_username);
+                        .or_else(|| self.defaults.user.as_ref().map(|u| expand_env_vars(u)));
 
                     let port = port
                         .or(cluster.defaults.port)
@@ -89,7 +90,7 @@ impl Config {
                         expanded_host
                     };
 
-                    Node::new(normalized_host, port, username)
+                    new_node(normalized_host, port, user)
                 }
             };
 

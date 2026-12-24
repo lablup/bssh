@@ -18,7 +18,6 @@ use bssh::commands::interactive::InteractiveCommand;
 use bssh::config::{Config, InteractiveConfig};
 use bssh::node::Node;
 use bssh::pty::PtyConfig;
-use bssh::ssh::known_hosts::StrictHostKeyChecking;
 use bssh::ssh::tokio_client::SshConnectionConfig;
 use std::path::PathBuf;
 
@@ -57,7 +56,6 @@ async fn main() -> anyhow::Result<()> {
         ssh_password: None,
         #[cfg(target_os = "macos")]
         use_keychain: false,
-        strict_mode: StrictHostKeyChecking::AcceptNew,
         jump_hosts: None,
         pty_config: PtyConfig::default(),
         use_pty: None,

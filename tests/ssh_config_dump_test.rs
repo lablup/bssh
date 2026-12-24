@@ -638,59 +638,36 @@ fn cli_hostname_and_user_drive_streaming_include_and_match_selection() {
     assert!(stdout.contains("port 2202\n"));
 }
 
-/// As in the default files of RHEL and Fedora. `GSSAPIKexAlgorithms` is only in the
-/// OpenSSH of distributions.
+/// `files_of_common_systems_apply_to_all_hosts` covers the default files. These
+/// keywords of the same systems are not in them.
 #[test]
 fn keywords_of_distributions_do_not_end_the_dump() {
     let directory = tempdir().unwrap();
     let config = directory.path().join("config");
-    let policy = directory.path().join("openssh.config");
     fs::write(
-        &policy,
-        "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr
-MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com
-GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
-RequiredRSASize 2048
-",
-    )
-    .unwrap();
-    let vendor = "    GSSAPIAuthentication yes
-    ForwardX11Trusted yes
-    GSSAPIKeyExchange no
-    GSSAPIClientIdentity a
-    GSSAPIServerIdentity b
-    GSSAPITrustDNS no
-    GSSAPIRenewalForcesRekey no
+        &config,
+        "Host *
     ProtocolKeepAlives 5
     SetupTimeOut 5
     UseBlacklistedKeys no
     AppleMultiPath no
-";
-    fs::write(
-        &config,
-        format!("Match final\n    Include {}\n{vendor}", path(&policy)),
+    RSAMinSize 3072
+",
     )
     .unwrap();
-
     let output = run(&["-GF", path(&config), "host"]);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{errors}");
     assert!(!errors.contains("Unknown"), "{errors}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in [
-        "gssapikexalgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n",
-        "requiredrsasize 2048\n",
-        "gssapitrustdns no\n",
+        "protocolkeepalives 5\n",
+        "setuptimeout 5\n",
+        // The current name.
+        "requiredrsasize 3072\n",
     ] {
         assert!(stdout.contains(line), "{line}: {stdout}");
     }
-
-    // RHEL had this name first.
-    fs::write(&config, "Host *\n    RSAMinSize 3072\n").unwrap();
-    let output = run(&["-GF", path(&config), "host"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("requiredrsasize 3072\n"), "{stdout}");
 
     // Nobody knows this one.
     fs::write(&config, "Host *\n    GSSAPINonsense yes\n").unwrap();

@@ -60,6 +60,14 @@ pub(crate) fn escape_error(error: anyhow::Error) -> anyhow::Error {
         .fold(anyhow::Error::msg(cause), anyhow::Error::context)
 }
 
+/// Where an error in a configuration file is.
+pub(crate) fn invalid_line(path: &Path, line_number: usize) -> String {
+    format!(
+        "Invalid SSH config: {}, line {line_number}",
+        escape_path(path)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

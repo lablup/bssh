@@ -367,18 +367,34 @@ impl StrictHostKeyChecking {
     pub fn to_bool(&self) -> bool {
         matches!(self, Self::Yes)
     }
+
+    /// Parse a value of the ssh_config keyword `StrictHostKeyChecking`.
+    ///
+    /// bssh does not ask about host keys, so `ask` means `accept-new`.
+    pub fn from_config_value(value: &str) -> Result<Self, UnknownStrictHostKeyChecking> {
+        match value.to_ascii_lowercase().as_str() {
+            "yes" | "true" => Ok(Self::Yes),
+            "no" | "off" | "false" => Ok(Self::No),
+            "accept-new" | "ask" => Ok(Self::AcceptNew),
+            _ => Err(UnknownStrictHostKeyChecking(value.to_string())),
+        }
+    }
 }
 
-impl FromStr for StrictHostKeyChecking {
-    type Err = ();
+/// A word that is not a mode of host key checking.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown mode {0:?}, use yes, true, no, off, false, accept-new or ask")]
+pub struct UnknownStrictHostKeyChecking(String);
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "yes" | "true" => Self::Yes,
-            "no" | "false" => Self::No,
-            "accept-new" | "tofu" => Self::AcceptNew,
-            _ => Self::AcceptNew, // Default
-        })
+/// The values of `--strict-host-key-checking`: those of ssh_config and `tofu`.
+impl FromStr for StrictHostKeyChecking {
+    type Err = UnknownStrictHostKeyChecking;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("tofu") {
+            return Ok(Self::AcceptNew);
+        }
+        Self::from_config_value(value)
     }
 }
 
@@ -467,10 +483,19 @@ mod tests {
             StrictHostKeyChecking::from_str("tofu").unwrap(),
             StrictHostKeyChecking::AcceptNew
         );
+        for value in ["off", "OFF"] {
+            let mode = StrictHostKeyChecking::from_str(value).unwrap();
+            assert_eq!(mode, StrictHostKeyChecking::No);
+        }
         assert_eq!(
-            StrictHostKeyChecking::from_str("invalid").unwrap(),
+            StrictHostKeyChecking::from_str("ask").unwrap(),
             StrictHostKeyChecking::AcceptNew
         );
+        for value in ["invalid", "", "yes "] {
+            let error = StrictHostKeyChecking::from_str(value).unwrap_err();
+            assert!(error.to_string().contains(&format!("{value:?}")), "{error}");
+        }
+        assert!(StrictHostKeyChecking::from_config_value("tofu").is_err());
     }
 
     #[test]

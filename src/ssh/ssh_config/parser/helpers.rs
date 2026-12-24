@@ -110,3 +110,44 @@ pub fn validate_hostname_chars(keyword: &str, value: &str, line_number: usize) -
 
     Ok(())
 }
+
+/// The names of an algorithm list, with the `+`, `-` or `^` of the first one.
+///
+/// A list that is too long is an error. Names that are left out would stay
+/// allowed by a `-` list.
+pub fn algorithm_names(keyword: &str, args: &[String], line_number: usize) -> Result<Vec<String>> {
+    const MAX_NAMES: usize = 256;
+    const MAX_NAME_LENGTH: usize = 256;
+
+    let names: Vec<String> = args
+        .iter()
+        .flat_map(|arg| arg.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        anyhow::bail!("{keyword} at line {line_number} must contain at least one valid algorithm");
+    }
+    if names.len() > MAX_NAMES {
+        anyhow::bail!("{keyword} at line {line_number} has more than {MAX_NAMES} names");
+    }
+    for name in &names {
+        if name.len() > MAX_NAME_LENGTH {
+            anyhow::bail!(
+                "{keyword} at line {line_number} has a name of more than {MAX_NAME_LENGTH} characters"
+            );
+        }
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-._@+^*?".contains(ch))
+        {
+            anyhow::bail!(
+                "{keyword} at line {line_number} contains invalid characters in algorithm name '{}'. \
+                 Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed",
+                name.escape_debug()
+            );
+        }
+    }
+    Ok(names)
+}

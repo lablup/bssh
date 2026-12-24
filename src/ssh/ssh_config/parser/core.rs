@@ -18,20 +18,21 @@
 //! including the 2-pass parsing strategy for Include and Match directives.
 
 use crate::ssh::ssh_config::include::{
-    IncludedFile, resolve_includes, resolve_includes_for_host_at_pass,
+    IncludeContext, IncludedFile, Scope, resolve_includes_for_all_hosts,
+    resolve_includes_for_host_at_pass,
 };
-use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
+use crate::ssh::ssh_config::match_directive::{ExecResults, MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
-use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, SshHostConfig};
-use crate::ssh::ssh_config::value::{split_keyword, tokenize};
+use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, ScopeId, SshHostConfig};
+use crate::ssh::ssh_config::value::{split_keyword, takes_command_line, tokenize};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
 
 use super::diagnostic::DiagnosticSource;
 use super::options;
-use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path};
+use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path, invalid_line};
 
 /// Parse SSH configuration content with Include and Match support
 #[cfg(test)]
@@ -53,16 +54,29 @@ pub(crate) fn parse_with_diagnostics(
 pub(crate) async fn parse_from_file_with_diagnostics(
     path: &Path,
     content: &str,
+    context: IncludeContext,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    // Pass 1: Resolve all Include directives
-    let included_files = resolve_includes(path, content)
+    parse_first_pass_from_file_with_diagnostics(path, content, context, reported_diagnostics)
         .await
-        .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
-    parse_included_files(&included_files, reported_diagnostics).map(add_final_pass_configs)
+        .map(add_final_pass_configs)
 }
 
-fn add_final_pass_configs(mut configs: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
+/// Parse one of several files for any number of hosts. The caller adds the
+/// final pass for all of them with [`add_final_pass_configs`].
+pub(crate) async fn parse_first_pass_from_file_with_diagnostics(
+    path: &Path,
+    content: &str,
+    context: IncludeContext,
+    reported_diagnostics: &mut HashSet<String>,
+) -> Result<Vec<SshHostConfig>> {
+    let included_files = resolve_includes_for_all_hosts(path, content, context)
+        .await
+        .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
+    parse_included_files(&included_files, reported_diagnostics)
+}
+
+pub(crate) fn add_final_pass_configs(mut configs: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
     let canonicalization_present = configs.iter().any(|config| {
         config
             .unimplemented_options
@@ -177,10 +191,11 @@ pub(super) fn parse_without_includes(
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
     parse_lines(
-        content
-            .lines()
-            .enumerate()
-            .map(|(index, line)| (None, index + 1, line, &[][..], None, None, None)),
+        content.lines().enumerate().map(|(index, line)| SourceLine {
+            number: index + 1,
+            text: line,
+            ..Default::default()
+        }),
         reported_diagnostics,
     )
     .map_err(escape_error)
@@ -195,25 +210,41 @@ pub(crate) fn parse_cli_options(
     options: &[String],
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Option<SshHostConfig>> {
-    parse_cli_options_with_emission(options, reported_diagnostics, true)
+    parse_cli_options_with_emission(options, reported_diagnostics, true, false)
 }
 
-pub(crate) fn parse_cli_options_silently(options: &[String]) -> Result<Option<SshHostConfig>> {
-    parse_cli_options_with_emission(options, &mut HashSet::new(), false)
+/// Parse `options`, which also contain entries built from dedicated flags.
+/// `typed_options` are the `-o` arguments among them. Errors in those are found
+/// first and have the number that the user counts.
+pub(crate) fn parse_command_line(
+    options: &[String],
+    typed_options: &[String],
+) -> Result<Option<SshHostConfig>> {
+    let mut reported = HashSet::new();
+    parse_cli_options_with_emission(typed_options, &mut reported, false, false)?;
+    parse_cli_options_with_emission(options, &mut reported, false, true)
 }
 
 fn parse_cli_options_with_emission(
     options: &[String],
     reported_diagnostics: &mut HashSet<String>,
     emit_diagnostics: bool,
+    from_flags: bool,
 ) -> Result<Option<SshHostConfig>> {
     const MAX_LINE_LENGTH: usize = 8192;
-    const MAX_VALUE_LENGTH: usize = 4096;
 
     if options.is_empty() {
         return Ok(None);
     }
 
+    // The user did not type an option that comes from a flag.
+    let name = |option_number: usize| {
+        if from_flags {
+            "command-line option".to_string()
+        } else {
+            format!("-o option #{option_number}")
+        }
+    };
     let mut overlay = SshHostConfig {
         host_patterns: vec!["*".to_string()],
         block_type: Some(ConfigBlock::Host(vec!["*".to_string()])),
@@ -224,16 +255,19 @@ fn parse_cli_options_with_emission(
     for (index, option) in options.iter().enumerate() {
         let option_number = index + 1;
         if option.contains(['\r', '\n']) {
-            anyhow::bail!("-o option #{option_number} must be a single configuration line");
+            anyhow::bail!(
+                "{} must be a single configuration line",
+                name(option_number)
+            );
         }
         if option.len() > MAX_LINE_LENGTH {
-            anyhow::bail!("-o option #{option_number} exceeds {MAX_LINE_LENGTH} bytes");
+            anyhow::bail!("{} exceeds {MAX_LINE_LENGTH} bytes", name(option_number));
         }
 
-        let (keyword, args) = parse_option_line(option, option_number, MAX_VALUE_LENGTH)
-            .with_context(|| format!("Invalid -o option #{option_number}"))?;
+        let (keyword, args) = parse_option_line(option, option_number)
+            .with_context(|| format!("Invalid {}", name(option_number)))?;
         if keyword.is_empty() {
-            anyhow::bail!("-o option #{option_number} has no keyword");
+            anyhow::bail!("{} has no keyword", name(option_number));
         }
         if ignored_unknown.ignores(&keyword) {
             continue;
@@ -247,7 +281,7 @@ fn parse_cli_options_with_emission(
             reported_diagnostics,
             emit_diagnostics,
         )
-        .with_context(|| format!("Invalid -o option #{option_number} ({keyword})"))?;
+        .with_context(|| format!("Invalid {} ({keyword})", name(option_number)))?;
     }
 
     Ok(Some(overlay))
@@ -290,60 +324,74 @@ fn parse_included_files(
     files: &[IncludedFile],
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    parse_lines(
-        files.iter().flat_map(|file| {
-            file.content.lines().enumerate().map(move |(index, line)| {
-                (
-                    Some(file.path.as_path()),
-                    file.source_lines.get(index).copied().unwrap_or(index + 1),
-                    line,
-                    file.scope_guards.as_slice(),
-                    file.precomputed_scope_active,
-                    file.precomputed_matches.get(index).copied().flatten(),
-                    file.precomputed_final_requests
+    // Lines are parsed one by one, so an error belongs to the last one.
+    let position = std::cell::Cell::new(None);
+    let lines = files
+        .iter()
+        .flat_map(|file| {
+            file.content
+                .lines()
+                .enumerate()
+                .map(move |(index, line)| SourceLine {
+                    path: Some(file.path.as_path()),
+                    number: file.source_lines.get(index).copied().unwrap_or(index + 1),
+                    text: line,
+                    scope_guards: file.scope_guards.as_slice(),
+                    scope_id: file.scope_ids.get(index).copied().flatten(),
+                    precomputed_scope_active: file.precomputed_scope_active,
+                    precomputed_match: file.precomputed_matches.get(index).copied().flatten(),
+                    precomputed_requests_final: file
+                        .precomputed_final_requests
                         .get(index)
                         .copied()
                         .flatten(),
-                )
-            })
-        }),
-        reported_diagnostics,
-    )
-    .map_err(escape_error)
+                })
+        })
+        .inspect(|line| position.set(line.path.map(|path| (path, line.number))));
+    parse_lines(lines, reported_diagnostics).map_err(|error| {
+        let error = escape_error(error);
+        match position.get() {
+            Some((path, line_number)) => error.context(invalid_line(path, line_number)),
+            None => error,
+        }
+    })
+}
+
+/// One line, and what is known about it from resolving the Includes.
+#[derive(Default)]
+struct SourceLine<'a> {
+    path: Option<&'a Path>,
+    number: usize,
+    text: &'a str,
+    scope_guards: &'a [Scope],
+    scope_id: Option<ScopeId>,
+    precomputed_scope_active: Option<bool>,
+    precomputed_match: Option<bool>,
+    precomputed_requests_final: Option<bool>,
 }
 
 fn parse_lines<'a>(
-    lines: impl IntoIterator<
-        Item = (
-            Option<&'a Path>,
-            usize,
-            &'a str,
-            &'a [String],
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
-    >,
+    lines: impl IntoIterator<Item = SourceLine<'a>>,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    // Security: Set reasonable limits to prevent DoS attacks
-    const MAX_LINE_LENGTH: usize = 8192; // 8KB per line should be more than enough
-    const MAX_VALUE_LENGTH: usize = 4096; // 4KB for individual values
+    // Enough for a `Host` line with thousands of names.
+    const MAX_LINE_LENGTH: usize = 1024 * 1024;
 
     let mut configs = Vec::new();
     let mut ignored_unknown = IgnoredUnknown::default();
     let mut current_config: Option<SshHostConfig> = None;
     let mut current_match: Option<MatchBlock> = None;
     let mut in_match_block = false;
-    for (
-        source_path,
-        line_number,
-        line,
+    for SourceLine {
+        path: source_path,
+        number: line_number,
+        text: line,
         scope_guards,
+        scope_id,
         precomputed_scope_active,
         precomputed_match,
         precomputed_requests_final,
-    ) in lines
+    } in lines
     {
         // Security: Check line length to prevent DoS
         if line.len() > MAX_LINE_LENGTH {
@@ -393,6 +441,7 @@ fn parse_lines<'a>(
                 precomputed_requests_final,
                 precomputed_scope_active,
                 scope_guards: parse_scope_guards(scope_guards, line_number)?,
+                scope_id,
                 ..Default::default()
             };
             match_block.config = config;
@@ -422,6 +471,7 @@ fn parse_lines<'a>(
                 block_type: Some(ConfigBlock::Host(patterns)),
                 precomputed_scope_active,
                 scope_guards: parse_scope_guards(scope_guards, line_number)?,
+                scope_id,
                 ..Default::default()
             };
 
@@ -432,7 +482,7 @@ fn parse_lines<'a>(
         }
 
         // Parse configuration option
-        let (keyword, args) = parse_option_line(line, line_number, MAX_VALUE_LENGTH)?;
+        let (keyword, args) = parse_option_line(line, line_number)?;
 
         if keyword.is_empty() || ignored_unknown.ignores(&keyword) {
             continue;
@@ -503,18 +553,23 @@ fn parse_lines<'a>(
         configs.push(match_block.config);
     }
 
+    let exec_results = ExecResults::default();
+    for config in &mut configs {
+        config.exec_results = exec_results.clone();
+    }
     Ok(configs)
 }
 
-fn parse_scope_guards(scopes: &[String], line_number: usize) -> Result<Vec<ConfigBlock>> {
+fn parse_scope_guards(scopes: &[Scope], line_number: usize) -> Result<Vec<(ScopeId, ConfigBlock)>> {
     scopes
         .iter()
         .map(|scope| {
-            if split_keyword(scope).0 == "host" {
-                parse_host_line(scope, line_number).map(ConfigBlock::Host)
+            let block = if split_keyword(&scope.line).0 == "host" {
+                parse_host_line(&scope.line, line_number).map(ConfigBlock::Host)
             } else {
-                MatchCondition::parse_match_line(scope, line_number).map(ConfigBlock::Match)
-            }
+                MatchCondition::parse_match_line(&scope.line, line_number).map(ConfigBlock::Match)
+            };
+            Ok((scope.id, block?))
         })
         .collect()
 }
@@ -557,17 +612,9 @@ fn parse_option_first_with_emission(
 /// Parse an option while retaining the shell grammar of command-valued
 /// directives. OpenSSH passes these remainders to a shell later, so removing
 /// quotes here can turn protected metacharacters into live operators.
-fn parse_option_line(
-    line: &str,
-    line_number: usize,
-    max_value_length: usize,
-) -> Result<(String, Vec<String>)> {
-    let (keyword, args) = parse_config_line(line, line_number, max_value_length)?;
-    if !matches!(
-        keyword.as_str(),
-        "proxycommand" | "localcommand" | "remotecommand" | "knownhostscommand"
-    ) || args.is_empty()
-    {
+fn parse_option_line(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
+    let (keyword, args) = parse_config_line(line, line_number)?;
+    if !takes_command_line(&keyword) || args.is_empty() {
         return Ok((keyword, args));
     }
 
@@ -633,19 +680,10 @@ pub(super) fn parse_host_line(line: &str, line_number: usize) -> Result<Vec<Stri
 }
 
 /// Parse a configuration line into keyword and arguments
-pub(super) fn parse_config_line(
-    line: &str,
-    line_number: usize,
-    max_value_length: usize,
-) -> Result<(String, Vec<String>)> {
+pub(super) fn parse_config_line(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
     let (keyword, value) = split_keyword(line);
     if keyword.is_empty() {
         return Ok((keyword, Vec::new()));
-    }
-    if value.len() > max_value_length {
-        anyhow::bail!(
-            "Value at line {line_number} exceeds maximum length of {max_value_length} bytes"
-        );
     }
     let args = tokenize(value, line_number)?;
     Ok((keyword, args))
