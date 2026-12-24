@@ -217,6 +217,9 @@ other values apply to the destination only. The flag
 .B \-\-strict\-host\-key\-checking
 applies to all hosts with every value.
 .IP \(bu 2
+.BR RequiredRSASize ,
+if it is larger than the value that ssh_config gives the jump host, or than 1024 without one.
+.IP \(bu 2
 .BR RevokedHostKeys .
 The files of a jump host in ssh_config are used too. The value none applies to the destination only.
 .IP \(bu 2
@@ -1819,12 +1822,31 @@ Example:
 
 .TP
 .B RequiredRSASize
-Specifies the minimum RSA key size in bits that will be accepted. bssh parses this option and shows it with
-.B -G
-but does not enforce it yet.
-Valid range is 1024-16384 bits.
-OpenSSH 9.0+ default is 2048 bits. Using values below 2048 will generate a warning.
-Added in OpenSSH 8.7 (2021).
+Specifies the smallest RSA key in bits that is accepted from a host and offered for a login.
+The default is 1024, and a lower value has no effect. Many Linux distributions set 2048 for all hosts.
+Other key types have no limit.
+.IP
+A smaller host key is refused with every value of
+.BR StrictHostKeyChecking ,
+also if known_hosts has it. The same applies to the key in a host certificate.
+.B UpdateHostKeys
+does not add such a key, and removes one that is stored.
+If the server has another key already, but known_hosts has only the small one, bssh still asks for an RSA key, as OpenSSH does. Remove the old line then, and check the new key as for a new host.
+bssh can only check host keys from 1024 to 8192 bits, and reports others as a wrong server signature.
+.IP
+A smaller user key is not offered, whether it comes from a file, a certificate or the agent. For a file, bssh prints one message for the whole run, and goes on with the other keys and methods. Keys of the agent are named only if the login fails, or with
+.BR \-vv .
+.IP
+The key of a certificate authority needs 1024 bits, whatever the value is.
+.IP
+Each host and jump host has its own value. With
+.BR \-o ,
+it means the destination, and a jump host uses it only if it is larger than its own.
+To reach a host with an old key, set 1024 in its
+.B Host
+block in
+.IR ~/.ssh/config ,
+which is read before the files of the system.
 .br
 Example:
 .I RequiredRSASize 2048
@@ -2868,6 +2890,14 @@ Files with the keys of known hosts. New keys go to the first one.
 .I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa
 Default SSH private keys (checked in order of preference). If a key is
 encrypted, bssh will prompt for the passphrase.
+.IP
+PKCS#8 files
+.RB ( "BEGIN ENCRYPTED PRIVATE KEY" )
+can be encrypted with AES-CBC or 3DES, with a key from PBKDF2 (up to 10,000,000 iterations) or scrypt (up to 32 MiB). In the older PEM formats
+.RB ( "BEGIN RSA PRIVATE KEY" )
+only RSA keys with AES-128-CBC can be read. A key with another encryption is named and not used.
+.B ssh\-keygen \-p \-f FILE
+converts it to the OpenSSH format.
 
 .TP
 .I $SSH_AUTH_SOCK

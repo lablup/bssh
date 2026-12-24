@@ -30,7 +30,7 @@ use super::types::SshHostConfig;
 use crate::jump::parser::get_max_jump_hosts;
 use crate::jump::{JumpHost, parse_jump_hosts};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::tokio_client::is_direct_proxy_jump;
+use crate::ssh::tokio_client::{MIN_RSA_BITS, is_direct_proxy_jump};
 
 /// A jump host with the one before it in the same specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +98,8 @@ pub(super) fn route(config: &SshConfig, jump_hosts: &[JumpHost]) -> Result<Vec<H
 /// The options of the command line that apply to a jump host.
 ///
 /// `options` is the block that holds them, and `RevokedHostKeys` is added in
-/// [`find_config`]. A new option needs a line here only if a jump host has to
-/// get it. The reasons for the exceptions:
+/// [`find_config`], as is a larger `RequiredRSASize`. A new option needs a line
+/// here only if a jump host has to get it. The reasons for the exceptions:
 ///
 /// - Without `BatchMode yes`, a script would wait for an answer.
 /// - Without `StrictHostKeyChecking yes` or `ask`, a jump host would be checked less.
@@ -157,6 +157,11 @@ pub(super) fn find_config(config: &SshConfig, target: &Target) -> Result<SshHost
     });
     if let Some(given) = given {
         revoke_also(&mut found.revoked_host_keys, given);
+    }
+    // Only a larger value is stricter than what the files say.
+    let given = command_line(config, |block| block.required_rsa_size);
+    if given > found.required_rsa_size.or(Some(MIN_RSA_BITS)) {
+        found.required_rsa_size = given;
     }
     // `ask` is stricter than all other values but `yes`.
     let mode = |value: Option<&str>| {

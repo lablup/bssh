@@ -1,4 +1,5 @@
 use super::AddressFamily;
+use super::rsa_size::RsaSizeProblem;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 use std::io;
 
@@ -79,6 +80,21 @@ fn said(text: &str) -> String {
         String::new()
     } else {
         format!(": {text}")
+    }
+}
+
+/// The text of an error of russh.
+///
+/// russh checks the signature before bssh sees the host key, and takes RSA keys
+/// only in this range. Others look like a wrong signature, although OpenSSH also
+/// takes up to 16384 bits. The text ends with that of the source, which is then
+/// not printed again.
+fn explained(error: &russh::Error) -> String {
+    match error {
+        russh::Error::WrongServerSig => format!(
+            "The signature of the host key is not valid, or it is an RSA key with less than 1024 or more than 8192 bits, which bssh cannot check: {error}"
+        ),
+        _ => error.to_string(),
     }
 }
 
@@ -196,6 +212,17 @@ pub enum Error {
     SecondConnectionFailed { failure: Box<Error>, seconds: u64 },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
+    /// A key was not offered, because it is smaller than `RequiredRSASize` or the
+    /// fixed minimum. `key` is its file or its fingerprint.
+    #[error("The key {key} is not used: {problem}")]
+    RsaKeyTooSmall {
+        key: String,
+        problem: RsaSizeProblem,
+    },
+    /// bssh cannot decrypt a private key, whatever the passphrase is. `key` is its
+    /// file.
+    #[error("The key {key} is not used: {reason}. This converts it: ssh-keygen -p -f FILE")]
+    KeyEncryptionUnsupported { key: String, reason: String },
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
     #[error("SSH authentication policy rejected the configured credential: {0}")]
@@ -308,7 +335,10 @@ pub enum Error {
         port: u16,
         text: String,
     },
-    #[error("SSH protocol or version negotiation failed for {host} port {port}: {source}")]
+    #[error(
+        "SSH protocol or version negotiation failed for {host} port {port}: {}",
+        explained(.source)
+    )]
     ProtocolNegotiation {
         host: String,
         port: u16,
@@ -480,6 +510,22 @@ bssh: Password and keyboard-interactive authentication are not used, because the
         port: u16,
         place: KnownHostsPlace,
     },
+    /// The RSA key of the server, of its certificate or of the authority is
+    /// smaller than `RequiredRSASize` or the fixed minimum.
+    #[error(
+        "Bad server host key of {name}: {problem}",
+        name = match .jump_host {
+            Some(name) => format!("jump host '{}'", escape_field(name)),
+            None => format!("'{}'", super::known_hosts_file::known_hosts_entry_name(.host, *.port)),
+        }
+    )]
+    HostKeyTooSmall {
+        host: String,
+        port: u16,
+        /// The name of the jump host, if this is one.
+        jump_host: Option<String>,
+        problem: RsaSizeProblem,
+    },
     /// A known_hosts file that `option` gives the destination speaks against the
     /// key of a jump host.
     #[error(
@@ -494,7 +540,7 @@ bssh: Password and keyboard-interactive authentication are not used, because the
         line: Option<usize>,
         reason: JumpHostKeyRefusal,
     },
-    #[error("SSH protocol error: {0}")]
+    #[error("SSH protocol error: {}", explained(.0))]
     SshError(#[from] russh::Error),
     #[error("SSH channel send failed: {0}")]
     SendError(#[from] russh::SendError),
@@ -585,6 +631,8 @@ impl Error {
                 | Self::DisconnectedAfterWait { .. }
                 | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
+                | Self::RsaKeyTooSmall { .. }
+                | Self::KeyEncryptionUnsupported { .. }
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
@@ -627,6 +675,7 @@ impl Error {
                 | Self::HostKeyUnusable { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }
+                | Self::HostKeyTooSmall { .. }
                 | Self::JumpHostKeyRefused { .. }
                 | Self::SshError(_)
                 | Self::SendError(_)
@@ -893,6 +942,24 @@ mod tests {
             }
             other => panic!("unexpected retry error: {other:?}"),
         }
+    }
+
+    /// russh checks the signature before bssh sees the key.
+    #[test]
+    fn a_wrong_signature_names_the_sizes_that_cannot_be_checked() {
+        let wrong = || Error::SshError(russh::Error::WrongServerSig);
+        let direct = Error::during_protocol_negotiation("host.example".to_string(), 22, wrong());
+        for error in [direct, wrong()] {
+            let text = error.to_string();
+            assert!(
+                text.ends_with(
+                    " or it is an RSA key with less than 1024 or more than 8192 bits, which bssh cannot check: Wrong server signature"
+                ),
+                "{text}"
+            );
+        }
+        let other = Error::SshError(russh::Error::KexInit).to_string();
+        assert!(!other.contains("RSA"), "{other}");
     }
 
     #[test]

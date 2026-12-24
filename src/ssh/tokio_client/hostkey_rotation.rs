@@ -48,6 +48,12 @@ pub(crate) fn validate_announced_keys(keys: &[PublicKey]) -> Result<(), String> 
     }
     let mut seen = HashSet::new();
     for key in keys {
+        // The proof is for all keys, so it would fail without a hint at this one.
+        if let Some(bits) = super::rsa_size::bits_above_maximum(key.key_data()) {
+            return Err(format!(
+                "bssh cannot verify an RSA key of {bits} bits, so known_hosts is not updated"
+            ));
+        }
         let key_blob = key
             .to_bytes()
             .map_err(|error| format!("could not encode announced key: {error}"))?;
@@ -444,6 +450,19 @@ mod tests {
             .map(|_| private_key().public_key().clone())
             .collect::<Vec<_>>();
         assert!(validate_announced_keys(&oversized).is_err());
+    }
+
+    #[test]
+    fn an_announced_key_that_cannot_be_verified_is_named() {
+        use super::super::rsa_size::tests::rsa_key;
+
+        let announce =
+            |bits| validate_announced_keys(&[private_key().public_key().clone(), rsa_key(bits)]);
+        assert_eq!(announce(8192), Ok(()));
+        assert_eq!(
+            announce(8193).unwrap_err(),
+            "bssh cannot verify an RSA key of 8193 bits, so known_hosts is not updated"
+        );
     }
 
     #[tokio::test]

@@ -28,11 +28,16 @@ use std::sync::{Arc, Mutex};
 
 #[path = "common/login_server.rs"]
 mod login_server;
+#[path = "common/system_config.rs"]
+#[cfg(debug_assertions)]
+mod system_config;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use login_server::{Mode as Login, events, new_key, start_server_with_key};
 use russh::keys::PrivateKey;
+#[cfg(debug_assertions)]
+use system_config::install_system;
 use terminal::{Reply, Workspace};
 
 /// Where the tests find a system-wide file. Only debug builds read the variable.
@@ -759,38 +764,6 @@ const SYSTEMS: [&str; 12] = [
     "ubuntu-26.04",
 ];
 
-/// Copy the files of `system` into `root`, where their `Include` lines then
-/// look for each other. Returns the main file.
-fn install_system(work: &Workspace, system: &str) -> std::path::PathBuf {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/ssh_config")
-        .join(system);
-    let root = work.root.join(system);
-    let mut directories = vec![source.clone()];
-    while let Some(directory) = directories.pop() {
-        let target = root.join(directory.strip_prefix(&source).unwrap());
-        fs::create_dir_all(&target).unwrap();
-        for entry in fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                directories.push(path);
-                continue;
-            }
-            let include = format!("Include {}/", root.display());
-            let content = fs::read_to_string(&path)
-                .unwrap()
-                .replace("Include /", &include);
-            let file = target.join(path.file_name().unwrap());
-            work.write_private(file.to_str().unwrap(), &content);
-        }
-    }
-    ["etc/ssh/ssh_config", "usr/etc/ssh/ssh_config"]
-        .map(|name| root.join(name))
-        .into_iter()
-        .find(|path| path.exists())
-        .unwrap()
-}
-
 /// The files that systems install must neither stop a run nor lose their
 /// settings, and an unchanged system must not print a warning on each run.
 #[cfg(debug_assertions)]
@@ -853,8 +826,6 @@ async fn files_of_common_systems_apply_to_all_hosts() {
                             .iter()
                             .any(|word| line.contains(word))
                     })
-                    // bssh does not check the size, and must say so.
-                    .filter(|line| !line.contains("'requiredrsasize'"))
                     .collect();
                 failures.extend(compare(warnings, vec![], &output));
             }
