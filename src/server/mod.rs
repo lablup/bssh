@@ -54,6 +54,7 @@ mod environment;
 pub mod exec;
 pub mod filter;
 pub mod handler;
+mod input;
 pub mod limits;
 mod program;
 pub mod program_io;
@@ -269,7 +270,7 @@ impl BsshServer {
         // SFTP write into 8 CHANNEL_DATA packets, multiplying per-packet
         // cipher and copy overhead. Advertise larger, configurable values.
         let mut config = russh::server::Config::default();
-        config.channel_buffer_size = CHANNEL_MESSAGES;
+        config.channel_buffer_size = input::CHANNEL_MESSAGES;
         config.keys = keys;
         config.preferred = preferred;
         config.auth_rejection_time = Duration::from_secs(3);
@@ -412,16 +413,6 @@ fn rsa_size_problem(key: &russh::keys::PublicKey, required: u32) -> Option<Strin
         problem.bits, problem.limit
     ))
 }
-
-/// How many messages of a client may wait for a program that reads no input.
-///
-/// The window limits their bytes. Data that arrive together are one message, but
-/// each adjustment of the window of the client is another one, and separates
-/// them. When there is no room, the session reads nothing more, also not the
-/// adjustment that lets the output of the same program go on. With the default
-/// of russh, 100, a command that reads and prints much at once stops forever.
-/// The memory for them is taken only as they arrive.
-const CHANNEL_MESSAGES: usize = 65_536;
 
 /// The key exchange algorithms of the server: those of russh, and ECDH with the
 /// NIST curves where OpenSSH has it, for clients that know nothing newer. The

@@ -27,13 +27,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::FutureExt as _;
 use russh::server::{Handle, Msg};
-use russh::{ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use russh::{ChannelId, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
+pub use super::input::ClientInput;
 use super::limits::{ConnectionState, as_work, end_program};
 
 /// The size of one read from a program.
@@ -273,50 +273,6 @@ impl ChannelOutput {
     }
 }
 
-/// What the client sends to a program. It is read from the channel as the
-/// program takes it, so the client cannot send more than one window ahead.
-pub struct ClientInput {
-    reader: ChannelReadHalf,
-    has_ended: bool,
-}
-
-impl ClientInput {
-    /// Read from `reader`.
-    pub fn new(reader: ChannelReadHalf) -> Self {
-        Self {
-            reader,
-            has_ended: false,
-        }
-    }
-
-    /// The next part, or `None` when the client sends no more. Its length says
-    /// nothing: parts that arrive before they are read become one.
-    pub async fn next(&mut self) -> Option<Bytes> {
-        while !self.has_ended {
-            match self.reader.wait().await {
-                Some(ChannelMsg::Data { data }) => return Some(data),
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => self.has_ended = true,
-                Some(_) => {}
-            }
-        }
-        None
-    }
-}
-
-impl Drop for ClientInput {
-    /// russh drops what arrives from now on. What is there already would stay
-    /// in its memory until the end of the connection, up to one window for each
-    /// program, if the server closes the channel first.
-    fn drop(&mut self) {
-        // There can be no more without new data.
-        for _ in 0..super::CHANNEL_MESSAGES {
-            if !matches!(self.reader.wait().now_or_never(), Some(Some(_))) {
-                break;
-            }
-        }
-    }
-}
-
 /// Wait for a program that has pipes, until it has ended and nothing holds its
 /// output open anymore, as OpenSSH does.
 ///
@@ -344,7 +300,7 @@ pub async fn run_with_pipes(
         if let (Some(mut input), Some(mut stdin)) = (input, stdin) {
             while let Some(data) = input.next().await {
                 // The program may take no more input and still go on.
-                if stdin.write_all(&data).await.is_err() {
+                if input.during(stdin.write_all(&data)).await.is_err() {
                     break;
                 }
             }

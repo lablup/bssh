@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::FutureExt;
 use russh::keys::ssh_key;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
-use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, Sig};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,7 @@ use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
 use super::exec::CommandExecutor;
+use super::input::Backlog;
 use super::limits::{Activity, ConnectionState, as_work};
 use super::program::shell_problem;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream, ProgramEnd, run_with_pipes};
@@ -449,6 +450,22 @@ async fn finish_sftp(
 }
 
 impl SshHandler {
+    fn backlog(&self, channel_id: ChannelId) -> Option<&Backlog> {
+        self.channels.get(&channel_id).map(ChannelState::backlog)
+    }
+
+    /// Count a request that has `length` bytes of strings.
+    ///
+    /// # Errors
+    ///
+    /// These are too many for one channel, which ends the connection.
+    fn count_request(&self, channel_id: ChannelId, length: usize) -> anyhow::Result<()> {
+        let Some(backlog) = self.backlog(channel_id) else {
+            return Ok(());
+        };
+        backlog.add_request(length)
+    }
+
     /// Refuse a request. The channel gets no program, so nothing would read
     /// what the client sends to it.
     fn refuse(&mut self, channel_id: ChannelId, session: &mut Session) {
@@ -613,23 +630,83 @@ impl russh::server::Handler for SshHandler {
     /// The client sends input, or a request to a program such as SFTP.
     async fn data(
         &mut self,
-        _channel_id: ChannelId,
-        _data: &[u8],
+        channel_id: ChannelId,
+        data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_data(data.len());
+        }
         Ok(())
+    }
+
+    /// Nothing reads this, but russh keeps it like input.
+    async fn extended_data(
+        &mut self,
+        channel_id: ChannelId,
+        _code: u32,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.data(channel_id, data, session).await?;
+        self.count_request(channel_id, 0)
     }
 
     /// The client has taken output.
     async fn window_adjusted(
         &mut self,
-        _channel_id: ChannelId,
+        channel_id: ChannelId,
         _new_size: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_message();
+        }
         Ok(())
+    }
+
+    /// Variables of the client are not used. OpenSSH ignores this answer, and
+    /// other clients may wait for it.
+    async fn env_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, name.len() + value.len())?;
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+
+    /// The server forwards no graphical programs.
+    async fn x11_request(
+        &mut self,
+        channel_id: ChannelId,
+        _single_connection: bool,
+        protocol: &str,
+        cookie: &str,
+        _screen: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, protocol.len() + cookie.len())?;
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+
+    /// Signals of the client are ignored. There is no answer to this request.
+    async fn signal(
+        &mut self,
+        channel_id: ChannelId,
+        signal: Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match signal {
+            Sig::Custom(name) => self.count_request(channel_id, name.len()),
+            _ => self.count_request(channel_id, 0),
+        }
     }
 
     /// The message that clients show before the login.
@@ -735,7 +812,7 @@ impl russh::server::Handler for SshHandler {
         row_height: u32,
         pix_width: u32,
         pix_height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(
@@ -744,6 +821,7 @@ impl russh::server::Handler for SshHandler {
             rows = %row_height,
             "PTY request"
         );
+        let counted = self.count_request(channel_id, term.len() + size_of_val(modes));
 
         if let Some(channel_state) = self.channels.get_mut(&channel_id) {
             let pty_config = PtyConfig::new(
@@ -760,7 +838,7 @@ impl russh::server::Handler for SshHandler {
             let _ = session.channel_failure(channel_id);
         }
 
-        async { Ok(()) }
+        async { counted }
     }
 
     /// Handle exec request.
@@ -777,6 +855,7 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, data.len())?;
         // Parse command from data
         let command = match std::str::from_utf8(data) {
             Ok(cmd) => cmd.to_string(),
@@ -1008,6 +1087,9 @@ impl russh::server::Handler for SshHandler {
             peer = ?self.peer_addr,
             "Subsystem request"
         );
+        if let Err(error) = self.count_request(channel_id, name.len()) {
+            return async { Err(error) }.boxed();
+        }
 
         // Handle SFTP subsystem
         if name == "sftp" && !self.config.sftp_enabled {
@@ -1115,6 +1197,9 @@ impl russh::server::Handler for SshHandler {
         );
 
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_message();
+        }
         if let Some(state) = self.channels.get_mut(&channel_id)
             && let Some(ref mut pty) = state.pty
         {

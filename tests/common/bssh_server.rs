@@ -286,6 +286,19 @@ impl Running {
     }
 }
 
+/// How much memory a process uses, in bytes.
+pub fn memory(pid: u32) -> usize {
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-o", "rss=", "-p", &pid.to_string()]);
+    let output = ps.output().unwrap();
+    let kilobytes: usize = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kilobytes * 1024
+}
+
 /// The status and both outputs of a program that ends by itself.
 pub fn run(command: Command) -> (Option<i32>, String, String) {
     let output = Running::start(command).finish();

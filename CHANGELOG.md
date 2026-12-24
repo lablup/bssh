@@ -98,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scp -O` to bssh-server without `-p` keeps the permissions of a file that it replaces, and gives new files those of the source less the umask, as OpenSSH does. A new file has these permissions from its start (#411).
 - `scp -O` from bssh-server names the copy of a link like the link, not like its target, and names that are not UTF-8 stay as they are in both directions (#411).
 - `scp -O -r directory host:name` to bssh-server creates `name` if it does not exist. It used to fail (#411).
+- `scp -O` to bssh-server takes files of more than 10 GB, as OpenSSH does (#411).
+- bssh-server answers requests for X11 forwarding and for variables of the client, which it does not support, so that no client waits for the answer (#411).
+- A program on bssh-server that prints much before it reads its input could stop its connection. A connection that sends more than 1 MiB of requests in one channel ends (#411).
 - bssh names the signal that ended a command, and shows why a server closes the connection, for example `Too many sessions for user NAME (limit N)` (#411).
 - `bssh interactive` at a terminal without `--single-node` reacts to the keys, and ends with the remote shells. It used to hang after it had connected (#411).
 - `bssh interactive` with several hosts, or with redirected input, ends with a status that describes the session: that of the shell or of the main rank, or 255 without a connection. It was 0, or 1 without a connection. The session also ends when the last connection is lost (#411).

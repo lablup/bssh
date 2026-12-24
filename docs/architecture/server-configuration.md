@@ -416,6 +416,7 @@ A command runs as `<shell> -c <command>`, which is not a login shell. The shell 
 - If a signal ends a program, the client gets the name of the signal instead of a status (`exit-signal`), as with OpenSSH: `ssh` and `bssh` end with 255. A shell that stays between, as in `sh -c 'program; exit $?'`, reports 128 plus the number as an ordinary status. The time limit still gives 124, and a refused command 126.
 - The environment has a default `PATH`, and `TERM` with a terminal. Then come the variables of `shell.env`, then those of the `env` of the user. `HOME`, `USER`, `LOGNAME` and `SHELL` always describe the user. Nothing comes from the environment of the server, or from the client (`SendEnv`). `SSH_CLIENT`, `SSH_CONNECTION` and `SSH_TTY` are not set, unlike with OpenSSH.
 - Each program leads a session of its own, without the terminal that the server was started from. It gets its own three descriptors only (standard input, output and error), and signals have their default action, also if the server was started with `nohup`.
+- Requests of a client to send a signal to its program (`signal`) are ignored, unlike with OpenSSH. `ssh` and `bssh` do not send them. With a terminal, keys such as Ctrl+C work as usual. When the client leaves, its shell ends, and a command that goes on reading or printing ends as well.
 - `LD_PRELOAD`, `LD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `PERL5LIB`, `PYTHONPATH` and `RUBYLIB` cannot be set. The server does not start with them.
 
 Unlike OpenSSH, the server refuses a command with status 126 if its text has one of `;`, `&`, `||`, `<`, a backquote, a line break, a variable such as `$HOME`, `$(...)`, or `>` together with `/dev/`, also inside of quotes. The message names the character. A single `|` and other uses of `>` are allowed. Put such commands into a script on the server, or give them to a shell as its input, as in `ssh host < script`. This check prevents mistakes. It does not confine anybody, because a shell without a command takes everything.
@@ -721,7 +722,7 @@ Every program (shell, command, SCP, SFTP) runs in its own task and reads its cha
 
 A shell without a `pty-request` (`ssh -T host`, `ssh host < script`) gets pipes instead of a PTY. Its output is unchanged, standard error is separate, and it ends with its input. When the client leaves, its pipes close. It gets no SIGHUP, so a program that neither reads nor prints runs to its end, like that of an exec request.
 
-The input of a program stays in the channel until the program reads it, limited by `server.window_size`. Each window adjustment of the client takes a place in the same queue (`CHANNEL_MESSAGES` in `src/server/mod.rs`). When that is full, russh reads nothing more from the connection, also not the adjustment that lets the output of the program go on.
+The input of a program stays in the queue of its channel until the program reads it, limited by `server.window_size` (`ClientInput` in `src/server/input.rs`). Requests and the window adjustments of the client take places in the same queue. If none is left, russh reads nothing more from the connection, also not the adjustment that lets the output of the program go on. So the server empties the queue from time to time also while the program does not read, and keeps up to 8 MiB of input for it. A channel can thus hold two windows of input. The strings of all requests in one channel, such as variables (`SendEnv`), may have 1 MiB together. More of them end the connection.
 
 **Platform Support:**
 - Unix/Linux: Full support using POSIX PTY APIs
@@ -827,7 +828,7 @@ The SCP handler implements multiple security measures:
 
 **Input Validation:**
 - Filenames cannot contain `/`, `..`, or `.`
-- File size is limited to 10 GB maximum. OpenSSH has no limit. SFTP, which `scp` uses by default, has none either
+- The size and the mode in a header have only digits. A size that no file can have (more than 63 bits) ends the transfer. There is no other limit for the size of a file. If the client sends fewer bytes than it announced, the transfer fails
 - Permission mode bits are masked to strip setuid/setgid/sticky bits (only 0o777 allowed)
 - Protocol line length is limited to prevent DoS via buffer exhaustion
 

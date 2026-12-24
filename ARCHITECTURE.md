@@ -596,7 +596,7 @@ SSH server implementation using the russh library for accepting incoming connect
 
 - **Program I/O Module** (`src/server/program_io.rs`): Input and output of shells, commands and SCP on their channel
   - `ChannelOutput` waits for the window of the client, so that a client that does not read holds up only its own channel
-  - `ClientInput` reads the channel as fast as the program takes its input
+  - `ClientInput` (`src/server/input.rs`) reads the channel as fast as the program takes its input, and limits what waits for it
   - `run_with_pipes` runs commands, and shells for which the client requested no terminal
 
 - **CommandExecutor**: Executes commands requested by SSH clients

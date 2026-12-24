@@ -273,7 +273,7 @@ pub async fn run_shell_io(
 
     let input = async {
         while let Some(data) = input.next().await {
-            if let Err(error) = pty.write_all(&data).await {
+            if let Err(error) = input.during(pty.write_all(&data)).await {
                 tracing::debug!(channel = ?channel_id, %error, "Cannot write to the terminal");
                 break;
             }

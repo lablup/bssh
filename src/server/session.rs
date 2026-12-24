@@ -60,14 +60,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use russh::server::Msg;
-use russh::{Channel, ChannelId, ChannelWriteHalf};
+use russh::{Channel, ChannelId, ChannelReadHalf, ChannelWriteHalf};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::input::{Backlog, ClientInput};
 use super::limits::Activity;
-use super::program_io::ClientInput;
 use super::pty::PtyMaster;
 
 /// Configuration for session management.
@@ -429,6 +429,9 @@ pub struct ChannelState {
 
     /// Whether EOF has been received from the client.
     pub eof_received: bool,
+
+    /// Counts what the client sends.
+    backlog: Arc<Backlog>,
 }
 
 impl std::fmt::Debug for ChannelState {
@@ -460,6 +463,7 @@ impl ChannelState {
             task: None,
             is_closing: Arc::default(),
             eof_received: false,
+            backlog: Arc::default(),
         }
     }
 
@@ -478,6 +482,15 @@ impl ChannelState {
         self.channel.take()
     }
 
+    fn input(&self, reader: ChannelReadHalf) -> ClientInput {
+        ClientInput::new(reader, Arc::clone(&self.backlog))
+    }
+
+    /// Counts what the client sends.
+    pub(super) fn backlog(&self) -> &Backlog {
+        &self.backlog
+    }
+
     /// Take the channel for a program that gets no input. What the client sends
     /// is dropped from now on.
     pub fn take_writer(&mut self) -> Option<ChannelWriteHalf<Msg>> {
@@ -490,7 +503,7 @@ impl ChannelState {
     pub(super) async fn take_input(&mut self) -> Option<(ClientInput, ChannelWriteHalf<Msg>)> {
         if let Some(channel) = self.channel.take() {
             let (reader, writer) = channel.split();
-            return Some((ClientInput::new(reader), writer));
+            return Some((self.input(reader), writer));
         }
         let input = self.unused_input.take()?.stop().await?;
         Some((input, self.writer.take()?))
@@ -502,7 +515,7 @@ impl ChannelState {
         if let Some(channel) = self.channel.take() {
             let (reader, writer) = channel.split();
             // This also frees what has arrived already.
-            drop(ClientInput::new(reader));
+            drop(self.input(reader));
             self.writer = Some(writer);
         }
     }
@@ -512,7 +525,7 @@ impl ChannelState {
     pub(super) fn drop_input_until_use(&mut self) {
         if let Some(channel) = self.channel.take() {
             let (reader, writer) = channel.split();
-            self.unused_input = Some(UnusedInput::new(ClientInput::new(reader)));
+            self.unused_input = Some(UnusedInput::new(self.input(reader)));
             self.writer = Some(writer);
         }
     }
