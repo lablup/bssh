@@ -948,8 +948,7 @@ fn the_other_settings_take_effect() {
         errors.contains("Too many connections of this user"),
         "{errors}"
     );
-    let log = server.log();
-    assert!(log.contains("Per-user session limit reached"), "{log}");
+    server.log_with("Per-user session limit reached");
     drop(first.process.stdin.take());
     assert_eq!(first.finish().status.code(), Some(0));
 }

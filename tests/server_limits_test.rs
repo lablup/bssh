@@ -127,6 +127,13 @@ fn count(text: &str, part: &str) -> usize {
     text.matches(part).count()
 }
 
+#[track_caller]
+fn assert_logins(server: &Server, expected: usize) {
+    let is_login = "Authentication successful";
+    let log = server.log_until(|log| count(log, is_login) >= expected);
+    assert_eq!(count(&log, is_login), expected, "{log}");
+}
+
 /// The most files that the server may open: the limit that it is started with,
 /// and the one up to which it can raise that.
 fn limit_files(command: &mut Command, soft: libc::rlim_t, hard: libc::rlim_t) {
@@ -177,15 +184,7 @@ async fn clients_without_a_login_write_short_lines_to_the_log() {
     let login = client.authenticate_password(user, "password");
     assert!(!within(login).await.unwrap().success());
 
-    let start = Instant::now();
-    let log = loop {
-        let log = server.log();
-        if log.contains("No common") && log.contains("bbb") {
-            break log;
-        }
-        assert!(start.elapsed() < LIMIT, "{log}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let log = server.log_until(|log| log.contains("No common") && log.contains("bbb"));
     let longest = log.lines().map(str::len).max();
     assert!(longest < Some(1500), "{longest:?}");
     let line = log.lines().find(|line| line.contains("No common"));
@@ -210,8 +209,7 @@ fn a_full_server_says_so() {
     assert_eq!((status, &*output), (Some(255), ""), "{errors}");
     let reason = "The server has too many connections";
     assert!(errors.contains(reason), "{errors}");
-    let log = server.log();
-    assert!(log.contains("Session limit reached"), "{log}");
+    server.log_with("Session limit reached");
 }
 
 /// Many connections at once from one address and of one user, as between the
@@ -328,7 +326,7 @@ async fn a_connection_has_ten_sessions_at_most() {
     for cat in &mut cats {
         assert_runs(cat, "still here").await;
     }
-    let log = server.log();
+    let log = server.log_with("Refusing more sessions");
     assert_eq!(count(&log, "Refusing more sessions"), 1, "{log}");
 
     // Each end makes room for the next one at once.
@@ -368,12 +366,12 @@ fn a_shared_connection_of_openssh_goes_on() {
         cat.wait_for("the first line", |cat| cat.stdout.text() == "in\n");
         cats.push(cat);
     }
-    assert_eq!(count(&server.log(), "Authentication successful"), 1);
+    assert_logins(&server, 1);
 
     let (status, output, errors) = run(server.ssh(&["-o", &socket], "echo in"));
     assert_eq!((status, &*output), (Some(0), "in\n"), "{errors}");
     assert!(errors.contains("refused"), "{errors}");
-    assert_eq!(count(&server.log(), "Authentication successful"), 2);
+    assert_logins(&server, 2);
     for mut cat in cats {
         write(&mut cat, b"out\n");
         cat.wait_for("the second line", |cat| cat.stdout.text() == "in\nout\n");
@@ -481,7 +479,7 @@ async fn clients_that_leave_a_shared_connection_free_their_sessions() {
             }
         }
     }
-    assert_eq!(count(&server.log(), "Authentication successful"), 1);
+    assert_logins(&server, 1);
     let (status, _, errors) = run(bssh(&["-O", "exit", "shared"]));
     assert_eq!(status, Some(0), "{errors}");
 }
@@ -496,7 +494,6 @@ fn a_shared_connection_of_bssh_goes_on() {
     );
     let directory = socket_directory();
     let bssh = |arguments: &[&str]| shared_bssh(&server, directory.path(), arguments);
-    let logins = || count(&server.log(), "Authentication successful");
     let local_commands = || std::fs::read_to_string(files.path("local")).unwrap();
 
     let (status, output, errors) = run(bssh(&["shared", "echo in"]));
@@ -507,14 +504,14 @@ fn a_shared_connection_of_bssh_goes_on() {
         command.wait_for("the start", |command| command.stdout.text() == "in\n");
         waiting.push(command);
     }
-    assert_eq!(logins(), 1);
+    assert_logins(&server, 1);
     std::fs::remove_file(files.path("local")).unwrap();
 
     let (status, output, errors) = run(bssh(&["shared", "echo in"]));
     assert_eq!((status, &*output), (Some(0), "in\n"), "{errors}");
     assert!(errors.contains("Opening another one"), "{errors}");
     assert_eq!(local_commands(), "ran\n");
-    assert_eq!(logins(), 2);
+    assert_logins(&server, 2);
 
     files.write("go", "");
     for command in waiting {
@@ -524,7 +521,7 @@ fn a_shared_connection_of_bssh_goes_on() {
     // The first connection is there as before.
     let (status, output, errors) = run(bssh(&["shared", "echo in"]));
     assert_eq!((status, &*output), (Some(0), "in\n"), "{errors}");
-    assert_eq!(logins(), 2);
+    assert_logins(&server, 2);
     let (status, _, errors) = run(bssh(&["-O", "exit", "shared"]));
     assert_eq!(status, Some(0), "{errors}");
 }
@@ -589,7 +586,7 @@ async fn a_server_without_free_descriptors_goes_on() {
         assert_runs(cat, "still here").await;
     }
     assert!(!first.is_closed() && !second.is_closed());
-    let log = server.log();
+    let log = server.log_with("Refusing connections");
     assert_eq!(count(&log, "Refusing connections"), 1, "{log}");
     // The text depends on the C library.
     let reason = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
@@ -635,7 +632,7 @@ async fn a_server_without_free_processes_goes_on() {
         assert_eq!(greet(&server).await.1, NO_RESOURCES, "{}", server.log());
     }
     assert_runs(&mut cat, "still here").await;
-    let log = server.log();
+    let log = server.log_with("Refusing connections");
     assert_eq!(count(&log, "Refusing connections"), 1, "{log}");
 
     limit_processes(before);

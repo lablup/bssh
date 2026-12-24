@@ -327,9 +327,8 @@ async fn each_sftp_request_has_its_operations() {
     assert_eq!(name.files[0].filename, path("no-stat"));
     assert_eq!(name.files[0].attrs.size, None);
 
-    let log = server.log();
     for rule in ["rule-upload", "rule-delete", "rule-stat", "rule-readlink"] {
-        assert!(log.contains(rule), "no {rule} in {log}");
+        server.log_with(rule);
     }
 }
 
@@ -585,8 +584,7 @@ async fn a_rule_applies_when_all_its_conditions_match() {
     refused("read", sftp.file(&path("limited/a.bin"), read).await);
     refused("default", sftp.file(&path("other"), NEW).await);
     refused("limited", sftp.file(&path("limited/a.dat"), NEW).await);
-    let log = server.log();
-    assert!(log.contains("seen"), "{log}");
+    server.log_with("seen");
 
     works("read", sftp.file(&path("small.dat"), read).await);
     refused("read", sftp.file(&path("large.dat"), read).await);
@@ -830,7 +828,7 @@ fn scp_has_the_rules_of_sftp() {
         );
         assert_eq!(content(files, "real/b.txt").unwrap(), "text");
         assert!(!files.path("got").exists());
-        assert!(server.log().contains("too-large"));
+        server.log_with("too-large");
     }
 }
 
@@ -1282,7 +1280,7 @@ fn commands_are_not_filtered() {
     let server = Server::start_with(files, filter(rules));
     let (status, output, _) = run(server.ssh(&[], "cat data/a.key"));
     assert_eq!((status, &*output), (Some(0), "secret"));
-    assert!(server.log().contains(LIMITS), "{}", server.log());
+    server.log_with(LIMITS);
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for document in [
