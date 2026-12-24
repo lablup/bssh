@@ -911,3 +911,75 @@ async fn no_parallel_hosts_is_an_error_where_the_value_is_used() {
         assert_eq!(setup.connections(), 1, "{args:?}");
     }
 }
+
+/// The commas in brackets belong to the name.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_in_brackets_work_in_every_mode() {
+    let setup = Setup::new().await;
+    let port = |index: usize| setup.nodes[index].rsplit(':').next().unwrap();
+    let hosts: String = (0..3)
+        .map(|index| {
+            let port = port(index % 2);
+            format!("Host node{index}\n    HostName 127.0.0.1\n    Port {port}\n")
+        })
+        .collect();
+    let path = setup.path(".ssh/config");
+    let ssh_config = fs::read_to_string(&path).unwrap();
+    write(&path, &format!("{hosts}{ssh_config}"));
+    for (args, connections) in [
+        (&["--pdsh-compat", "-w", "node[0,2]", "true"][..], 2),
+        (
+            &[
+                "--pdsh-compat",
+                "-w",
+                "node[0-2]",
+                "-x",
+                "node[0,2]",
+                "true",
+            ],
+            1,
+        ),
+        (&["-H", "node[0,2],node1", "true"], 3),
+        (&["-H", "node[0-2]", "--exclude", "node[0,2]", "true"], 1),
+        (&["-H", "node[0-2]", "--exclude", "node[0,2", "true"], 0),
+    ] {
+        let outcome = setup.run(args).await;
+        let expected = i32::from(connections == 0);
+        assert_eq!(outcome.code, Some(expected), "{args:?}: {outcome}");
+        assert_eq!(setup.connections(), connections, "{args:?}: {outcome}");
+    }
+    let args = ["--pdsh-compat", "-w", "node[0-2]", "-x", "node[0,2]", "-q"];
+    let outcome = setup.run(&args).await;
+    assert_eq!(outcome.stdout, "node1\n", "{outcome}");
+}
+
+/// ssh_config has other addresses for the names that the user types.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_are_left_out_by_their_names_in_ssh_config() {
+    let setup = Setup::new().await;
+    for options in [
+        &["--exclude", "a"][..],
+        &["--exclude", "[a]"],
+        &["--exclude", "tester@a:*"],
+        &["--filter", "b"],
+        &["--filter", "[b]"],
+    ] {
+        let args = [&["-H", "a,b"][..], options, &["true"]].concat();
+        let outcome = setup.run(&args).await;
+        assert_eq!(outcome.code, Some(0), "{args:?}: {outcome}");
+        let events = [0, 1].map(|index| setup.logs[index].lock().unwrap().len());
+        assert!(events[0] == 0 && events[1] > 0, "{args:?}: {outcome}");
+        setup.connections();
+    }
+    let outcome = setup.run(&["--pdsh-compat", "-w", "a,b", "-x", "a", "true"]);
+    let outcome = outcome.await;
+    assert_eq!(outcome.code, Some(0), "{outcome}");
+    assert!(setup.logs[0].lock().unwrap().is_empty(), "{outcome}");
+    // The address still counts.
+    let outcome = setup.run(&["-H", "a,b", "--exclude", "127.0.0.1", "true"]);
+    let outcome = outcome.await;
+    assert!(
+        outcome.stderr.contains("All 2 hosts were excluded"),
+        "{outcome}"
+    );
+}

@@ -251,7 +251,9 @@ async fn handle_pdsh_query_mode(pdsh_cli: &PdshCli) -> Result<()> {
             let mut expanded = Vec::new();
             let mut globs = Vec::new();
 
-            for pattern in exclude_str.split(',').map(|s| s.trim()) {
+            let parts: Vec<_> = exclude_str.split(',').map(str::to_string).collect();
+            for pattern in &hostlist::rejoin_brackets(&parts) {
+                let pattern = pattern.trim();
                 // Security: Validate pattern length
                 const MAX_PATTERN_LENGTH: usize = 256;
                 if pattern.len() > MAX_PATTERN_LENGTH {
