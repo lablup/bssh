@@ -233,43 +233,19 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("RequiredRSASize requires a value at line {line_number}");
             }
-            let size: u32 = args[0].parse().with_context(|| {
-                format!(
-                    "Invalid RequiredRSASize value '{}' at line {}",
-                    args[0], line_number
-                )
-            })?;
-
-            // Security: Enforce reasonable limits to prevent issues
-            // OpenSSH minimum is 1024, maximum practical is 16384
-            const MIN_RSA_SIZE: u32 = 1024;
-            const MAX_RSA_SIZE: u32 = 16384;
-            const RECOMMENDED_MIN: u32 = 2048;
-
-            if size < MIN_RSA_SIZE {
+            // As in OpenSSH, a value below the fixed minimum is no error. It
+            // only has no effect, and `-G` shows it.
+            let size = args[0]
+                .parse::<u32>()
+                .ok()
+                .filter(|size| i32::try_from(*size).is_ok());
+            let Some(size) = size else {
                 anyhow::bail!(
-                    "RequiredRSASize {size} at line {line_number} is below minimum allowed value of {MIN_RSA_SIZE}"
+                    "Invalid RequiredRSASize value '{}' at line {line_number}: use a number of bits from 0 to {}",
+                    args[0],
+                    i32::MAX
                 );
-            }
-
-            if size > MAX_RSA_SIZE {
-                anyhow::bail!(
-                    "RequiredRSASize {size} at line {line_number} exceeds maximum allowed value of {MAX_RSA_SIZE}"
-                );
-            }
-
-            // Warn if below recommended minimum (OpenSSH 9.0+ default is 2048)
-            if size < RECOMMENDED_MIN {
-                tracing::warn!(
-                    "RequiredRSASize {} at line {} is below recommended minimum {} (OpenSSH 9.0+ default). \
-                     RSA keys smaller than {} bits are considered weak and may be vulnerable to attacks",
-                    size,
-                    line_number,
-                    RECOMMENDED_MIN,
-                    RECOMMENDED_MIN
-                );
-            }
-
+            };
             host.required_rsa_size = Some(size);
         }
         "fingerprinthash" => {

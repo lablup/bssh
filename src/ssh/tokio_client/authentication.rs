@@ -392,6 +392,27 @@ impl AuthMethod {
         }
     }
 
+    /// The file with the key or certificate that this offers.
+    fn offered_file(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::PrivateKeyFile { key_file_path, .. }
+            | Self::PrivateKeyFileWithPolicy { key_file_path, .. } => Some(key_file_path),
+            #[cfg(not(target_os = "windows"))]
+            Self::PublicKeyFile { key_file_path }
+            | Self::AgentPublicKeyFile { key_file_path, .. } => Some(key_file_path),
+            Self::OpenSshCertificateFile {
+                certificate_file_path,
+                ..
+            } => Some(certificate_file_path),
+            #[cfg(not(target_os = "windows"))]
+            Self::AgentCertificateFile {
+                certificate_file_path,
+                ..
+            } => Some(certificate_file_path),
+            _ => None,
+        }
+    }
+
     fn identity_description(&self) -> Option<String> {
         match self {
             Self::PrivateKeyFile { key_file_path, .. }
@@ -1059,9 +1080,11 @@ pub(super) struct AgentHistory {
     pub(super) unresponsive: bool,
 }
 
-/// Refuse a key that the agent declined, or that already counted towards a
-/// partial success.
+/// Refuse a key that is too small, that the agent declined, or that already
+/// counted towards a partial success. Every key passes through here before it is
+/// offered, and before the user is asked for its passphrase if that is possible.
 fn ensure_usable(session: &AuthSession, key: &KeyData) -> Result<(), super::Error> {
+    session.check_size(key)?;
     if session.agent.declined.contains(key) {
         tracing::debug!("Skipping an identity whose key the agent declined to use");
         return Err(super::Error::KeyAuthFailed);
@@ -1071,6 +1094,15 @@ fn ensure_usable(session: &AuthSession, key: &KeyData) -> Result<(), super::Erro
         return Err(super::Error::KeyAuthFailed);
     }
     Ok(())
+}
+
+/// [`ensure_usable`] for a certificate.
+fn ensure_certificate_usable(
+    session: &AuthSession,
+    certificate: &russh::keys::ssh_key::Certificate,
+) -> Result<(), super::Error> {
+    session.check_certificate_size(certificate)?;
+    ensure_usable(session, certificate.public_key())
 }
 
 /// Record `key` when a failed agent signature was the agent's decision, or the
@@ -1328,7 +1360,7 @@ async fn authenticate_certificate_file<H: Handler>(
     if let Ok(certificate) = &certificate
         && certificate.cert_type() == russh::keys::ssh_key::certificate::CertType::User
     {
-        ensure_usable(session, certificate.public_key())?;
+        ensure_certificate_usable(session, certificate)?;
         if let Some(result) = authenticate_with_agent_copy(
             handle,
             username,
@@ -1488,6 +1520,7 @@ async fn authenticate_agent_public_key_file<H: Handler>(
             public_key.algorithm()
         )));
     }
+    ensure_usable(session, public_key.key_data())?;
     let mut agent = connect_bound_agent(handle).await?;
     let identities = bounded_agent_setup_operation("request identities", async {
         agent
@@ -1570,7 +1603,7 @@ where
     H: Handler,
     S: russh::Signer<Error = russh::AgentAuthError> + Send,
 {
-    ensure_usable(session, certificate.public_key())?;
+    ensure_certificate_usable(session, certificate)?;
     let hashes = if accepted.is_empty() {
         default_hashes(handle, &certificate.algorithm()).await?
     } else {
@@ -1597,6 +1630,39 @@ where
     outcome
 }
 
+/// The keys of the agent that are too small. It may hold them for other hosts, so
+/// this is no news for the user unless the login fails.
+#[cfg(not(target_os = "windows"))]
+struct SmallAgentKeys {
+    /// How many keys are not known to be too small.
+    others: usize,
+    first: Option<super::Error>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl SmallAgentKeys {
+    fn of(keys: usize) -> Self {
+        Self {
+            others: keys,
+            first: None,
+        }
+    }
+
+    fn note(&mut self, session: &mut AuthSession, error: super::Error) {
+        tracing::debug!("Ignoring a key of the agent. {error}");
+        session.note_unused_key(&error);
+        self.others -= 1;
+        self.first.get_or_insert(error);
+    }
+
+    /// Why no key of the agent worked. The server rejected none if it saw none.
+    fn reason(self) -> super::Error {
+        self.first
+            .filter(|_| self.others == 0)
+            .unwrap_or(super::Error::AgentAuthenticationFailed)
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 async fn authenticate_agent_with_policy<H: Handler>(
     handle: &mut Handle<H>,
@@ -1620,6 +1686,7 @@ async fn authenticate_agent_with_policy<H: Handler>(
     remember_listed(&identities);
 
     let mut last_answer = None;
+    let mut small_keys = SmallAgentKeys::of(identities.len());
     for identity in identities {
         let result = match &identity {
             AgentIdentity::PublicKey { key, .. } => {
@@ -1642,6 +1709,7 @@ async fn authenticate_agent_with_policy<H: Handler>(
             Ok(AttemptOutcome::Rejected { remaining, .. }) => last_answer = Some(remaining),
             Ok(outcome) => return Ok(outcome),
             Err(super::Error::KeyAuthFailed) => {}
+            Err(error @ super::Error::RsaKeyTooSmall { .. }) => small_keys.note(session, error),
             // The agent refused this key; its other identities may still work.
             // Any other failure ends the method: after a lost connection, a
             // timeout, or a malformed reply the stream is no longer in step.
@@ -1652,7 +1720,7 @@ async fn authenticate_agent_with_policy<H: Handler>(
         }
     }
 
-    let reason = super::Error::AgentAuthenticationFailed;
+    let reason = small_keys.reason();
     match last_answer {
         Some(remaining) => Ok(AttemptOutcome::Rejected { remaining, reason }),
         None => Err(reason),
@@ -1709,6 +1777,7 @@ async fn authenticate_agent_certificate_file<H: Handler>(
             certificate.algorithm().to_certificate_type()
         )));
     }
+    ensure_certificate_usable(session, &certificate)?;
 
     let mut agent = connect_bound_agent(handle).await?;
     let identities = bounded_agent_setup_operation("request identities", async {
@@ -1737,18 +1806,21 @@ async fn authenticate_agent_certificate_file<H: Handler>(
 }
 
 /// Try an ordered authentication plan on one established SSH transport, whose
-/// handler records its end in `end`.
+/// handler records its end in `end`. RSA keys with fewer bits than
+/// `required_rsa_size` are not offered.
 pub(crate) async fn authenticate<H: Handler>(
     handle: &mut Handle<H>,
     username: &String,
     auth: AuthMethod,
     end: ConnectionEnd,
     has_changed_key: bool,
+    required_rsa_size: u32,
 ) -> Result<(), super::Error> {
     super::login_wait::start_authentication(end);
     let prompter = Arc::new(UserPrompter);
     if !has_changed_key {
-        return authenticate_with_prompter(handle, username, auth, prompter).await;
+        return authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size)
+            .await;
     }
     let (auth, withheld) = without_secrets(auth);
     for method in &withheld {
@@ -1762,7 +1834,7 @@ pub(crate) async fn authenticate<H: Handler>(
             "no other method is left".to_string(),
         ))
     } else {
-        authenticate_with_prompter(handle, username, auth, prompter).await
+        authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size).await
     };
     result.map_err(|failure| super::Error::SecretsWithheld {
         failure: Box::new(failure),
@@ -1800,8 +1872,9 @@ pub(super) async fn authenticate_with_prompter<H: Handler>(
     username: &String,
     auth: AuthMethod,
     prompter: Arc<dyn LoginPrompter>,
+    required_rsa_size: u32,
 ) -> Result<(), super::Error> {
-    let mut session = AuthSession::new(prompter);
+    let mut session = AuthSession::new(prompter, required_rsa_size);
     session.agent.declined = super::login_wait::declined_keys();
     let (auth, skipped) = split_skipped(auth);
     let Err(error) = run_plan(handle, username, auth, &mut session).await else {
@@ -1918,6 +1991,19 @@ async fn run_plan<H: Handler>(
                     }
                     reason
                 }
+                Err(super::Error::RsaKeyTooSmall { mut key, problem }) => {
+                    if let Some(path) = plan[index].offered_file() {
+                        key = format!("\"{}\"", escape_path(path));
+                        crate::utils::diagnostics::write_warning_line_once(&format!(
+                            "load pubkey {key}: {problem}"
+                        ));
+                    }
+                    let identity = plan[index].identity_description();
+                    attempted_identities.retain(|attempted| Some(attempted) != identity.as_ref());
+                    let error = super::Error::RsaKeyTooSmall { key, problem };
+                    session.note_unused_key(&error);
+                    error
+                }
                 Err(error) => error,
             };
             if !is_retryable_rejection(&error) || (is_single && still_required.is_none()) {
@@ -1941,7 +2027,11 @@ async fn run_plan<H: Handler>(
     };
     unasked.sort();
     unasked.dedup();
-    for problem in unasked {
+    for problem in unasked
+        .iter()
+        .map(String::as_str)
+        .chain(session.unused_keys().iter().map(String::as_str))
+    {
         identity_status.push_str(&format!("; {problem}"));
     }
     if let Some(methods) = still_required {
@@ -1973,6 +2063,7 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
         super::Error::KeyboardInteractiveAuthFailed
             | super::Error::KeyboardInteractiveNotOffered
             | super::Error::KeyAuthFailed
+            | super::Error::RsaKeyTooSmall { .. }
             | super::Error::KeyInvalid(_)
             | super::Error::KeyPassphrasePromptDisabled { .. }
             | super::Error::KeyPassphraseUnavailable { .. }
@@ -2143,6 +2234,7 @@ async fn authenticate_single<H: Handler>(
         AuthMethod::PublicKeyFile { key_file_path } => {
             let cpubk =
                 russh::keys::load_public_key(key_file_path).map_err(super::Error::KeyInvalid)?;
+            ensure_usable(session, cpubk.key_data())?;
             let mut agent = connect_bound_agent(handle).await?;
             let mut auth_identity_found = false;
             for identity in agent
@@ -2160,7 +2252,6 @@ async fn authenticate_single<H: Handler>(
                 return Err(super::Error::KeyAuthFailed);
             }
 
-            ensure_usable(session, cpubk.key_data())?;
             let mut signer = BoundedAgentSigner {
                 signer: &mut agent,
                 action: "sign public key",
@@ -2190,10 +2281,16 @@ async fn authenticate_single<H: Handler>(
             }
 
             let mut last_answer = None;
+            let mut small_keys = SmallAgentKeys::of(identities.len());
             for identity in identities {
                 let public_key = identity.public_key().into_owned();
-                if ensure_usable(session, public_key.key_data()).is_err() {
-                    continue;
+                match ensure_usable(session, public_key.key_data()) {
+                    Ok(()) => {}
+                    Err(error @ super::Error::RsaKeyTooSmall { .. }) => {
+                        small_keys.note(session, error);
+                        continue;
+                    }
+                    Err(_) => continue,
                 }
                 let mut signer = BoundedAgentSigner {
                     signer: &mut agent,
@@ -2222,7 +2319,7 @@ async fn authenticate_single<H: Handler>(
                 }
             }
 
-            let reason = super::Error::AgentAuthenticationFailed;
+            let reason = small_keys.reason();
             match last_answer {
                 Some(remaining) => Ok(AttemptOutcome::Rejected { remaining, reason }),
                 None => Err(reason),
@@ -2454,6 +2551,7 @@ mod policy_execution_tests {
             methods,
             ConnectionEnd::default(),
             false,
+            0,
         )
         .await
         .unwrap();
@@ -2511,6 +2609,7 @@ mod policy_execution_tests {
             method,
             ConnectionEnd::default(),
             false,
+            0,
         )
         .await
         .unwrap();
@@ -2599,6 +2698,7 @@ mod policy_execution_tests {
                 methods,
                 ConnectionEnd::default(),
                 false,
+                0,
             )
             .await
         })
@@ -2762,7 +2862,7 @@ mod policy_execution_tests {
             &mut handle,
             &"user".to_string(),
             method,
-            &mut AuthSession::new(Arc::new(UserPrompter)),
+            &mut AuthSession::new(Arc::new(UserPrompter), 0),
         )
         .await
         .unwrap_err();
@@ -2831,7 +2931,7 @@ mod policy_execution_tests {
             let asked = connect_again_once("host", || async {
                 let mut handle = connect(address).await;
                 let (user, end) = ("user".to_string(), ConnectionEnd::default());
-                let result = authenticate(&mut handle, &user, method.clone(), end, false).await;
+                let result = authenticate(&mut handle, &user, method.clone(), end, false, 0).await;
                 assert!(result.is_err());
                 Ok::<_, super::super::Error>(has_asked())
             });
@@ -2891,6 +2991,7 @@ mod policy_execution_tests {
             methods,
             ConnectionEnd::default(),
             false,
+            0,
         )
         .await
         .unwrap();
@@ -2960,6 +3061,7 @@ mod policy_execution_tests {
             methods,
             ConnectionEnd::default(),
             false,
+            0,
         )
         .await
         .unwrap();
@@ -3394,6 +3496,7 @@ mod policy_execution_tests {
             methods,
             ConnectionEnd::default(),
             false,
+            0,
         )
         .await
         .unwrap_err();

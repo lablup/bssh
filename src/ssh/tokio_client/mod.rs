@@ -41,6 +41,7 @@ pub(crate) mod login_wait;
 mod process_stdin;
 mod proxy_command;
 mod read_ahead;
+pub(crate) mod rsa_size;
 mod security_key_signer;
 mod session;
 pub mod sftp_client;
@@ -65,6 +66,7 @@ pub use connection::{
 pub use error::{Error, JumpHostKeyRefusal, KnownHostsPlace, TransportIntegrityCause};
 pub(crate) use proxy_command::is_direct_proxy_jump;
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
+pub use rsa_size::{MIN_RSA_BITS, RsaSizeProblem};
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;
 
 // Re-export russh types commonly used with this module

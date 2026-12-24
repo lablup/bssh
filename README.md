@@ -245,6 +245,7 @@ OpenSSH gives no `-o` option to a jump host. bssh gives it only these, which dif
 |---------|----------------|
 | `BatchMode` | only `yes` |
 | `StrictHostKeyChecking` | only `yes`, and `ask` unless ssh_config has `yes` for the jump host. The flag `--strict-host-key-checking` applies to all hosts with every value |
+| `RequiredRSASize` | only if it is larger than the value that ssh_config gives the jump host, or than 1024 without one |
 | `RevokedHostKeys` | in addition to the files that ssh_config gives the jump host. `none` is for the destination only |
 | `-i`, `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | yes |
 | `Ciphers` (`-c`), `MACs` (`-m`), `KexAlgorithms`, `Compression` (`-C`), `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress` (`-b`), `RekeyLimit`, `LogLevel` | yes |
@@ -1188,6 +1189,28 @@ If known_hosts has another key for the host, bssh prints a warning and goes on, 
 
 Better remove the old line from known_hosts, if the change is right.
 
+#### Small RSA keys
+
+`RequiredRSASize` is the smallest RSA key in bits that bssh accepts from a host and offers for a login, as in OpenSSH. The default is 1024. A lower value has no effect. Many Linux distributions set 2048 for all hosts, in `/etc/ssh/ssh_config.d` or their crypto policy. Other key types have no limit.
+
+- **Host keys:** A smaller key is refused in every mode, also with `StrictHostKeyChecking no` and if known_hosts has it. The same applies to the key in a host certificate. The best remedy is a new host key on the server. `UpdateHostKeys` does not add a small key, and removes one that is stored, like any key that the host does not have anymore.
+- **User keys:** A smaller key is not offered, whether it comes from a file, a certificate or the agent. For a file, bssh prints one message for the whole run, and goes on with the other keys and methods. Keys of the agent are named only if the login fails, or with `-vv`.
+- **Certificate authorities:** Their keys need 1024 bits, whatever the setting is.
+
+```
+Bad server host key of '[10.0.0.5]:2222': Invalid key length (RSA, 1024 bits, RequiredRSASize is 2048)
+load pubkey "/home/user/.ssh/id_rsa": Invalid key length (RSA, 1024 bits, RequiredRSASize is 2048)
+```
+
+To reach an old host that cannot get a new key, lower the limit for this host only, in `~/.ssh/config`, which is read before the files of the system:
+
+```ssh-config
+Host old-switch
+    RequiredRSASize 1024
+```
+
+Each host and jump host has its own value. `-o RequiredRSASize=...` means the destination, and a jump host uses it only if it is stricter.
+
 #### How known_hosts files are read
 
 bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump hosts, `CheckHostIP`, `UpdateHostKeys` and the output of `KnownHostsCommand`:
@@ -1263,7 +1286,7 @@ These options provide essential authentication management, security enforcement,
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
 | **IdentityAgent** | Custom SSH agent socket path or "none" (parsed and shown by `-G`, not applied yet) | `IdentityAgent ~/.1password/agent.sock` |
 | **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 256) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
-| **RequiredRSASize** | Minimum RSA key size in bits (1024-16384, warns <2048; parsed and shown by `-G`, not enforced yet) | `RequiredRSASize 2048` |
+| **RequiredRSASize** | Smallest RSA key in bits for host keys and user keys (default: 1024, which is also the least that applies). See [Small RSA keys](#small-rsa-keys) | `RequiredRSASize 2048` |
 | **FingerprintHash** | Fingerprint hash algorithm (md5/sha256; parsed and shown by `-G`, not applied yet) | `FingerprintHash sha256` |
 
 **Key Benefits:**

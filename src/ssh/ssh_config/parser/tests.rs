@@ -1307,43 +1307,34 @@ Host example.com
     assert_eq!(hosts[0].required_rsa_size, Some(16384));
 }
 
+/// OpenSSH takes every number that fits. One below 1024 has no effect.
 #[test]
-fn test_parse_required_rsa_size_below_minimum() {
-    let content = r#"
-Host example.com
-    RequiredRSASize 512
-"#;
-    let result = parse(content);
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(err_msg.contains("RequiredRSASize"));
-    assert!(err_msg.contains("512"));
-}
-
-#[test]
-fn test_parse_required_rsa_size_above_maximum() {
-    let content = r#"
-Host example.com
-    RequiredRSASize 32768
-"#;
-    let result = parse(content);
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(err_msg.contains("RequiredRSASize"));
-    assert!(err_msg.contains("32768"));
+fn test_parse_required_rsa_size_accepts_the_range_of_openssh() {
+    for size in [0, 512, 1023, 1024, 2048, 16384, 32768, 2_147_483_647] {
+        for keyword in ["RequiredRSASize", "RSAMinSize"] {
+            let hosts = parse(&format!("Host example.com\n    {keyword} {size}\n")).unwrap();
+            assert_eq!(hosts[0].required_rsa_size, Some(size), "{keyword}");
+        }
+    }
 }
 
 #[test]
 fn test_parse_required_rsa_size_invalid() {
-    let content = r#"
-Host example.com
-    RequiredRSASize invalid
-"#;
-    let result = parse(content);
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err().to_string();
-    assert!(err_msg.contains("RequiredRSASize"));
-    assert!(err_msg.contains("invalid"));
+    for value in [
+        "invalid",
+        "-1",
+        "2048bits",
+        "2147483648",
+        "99999999999",
+        "1e3",
+    ] {
+        let error = parse(&format!("Host example.com\n    RequiredRSASize {value}\n"))
+            .unwrap_err()
+            .to_string();
+        for part in ["RequiredRSASize", value, "line 2"] {
+            assert!(error.contains(part), "{value}: {error}");
+        }
+    }
 }
 
 #[test]

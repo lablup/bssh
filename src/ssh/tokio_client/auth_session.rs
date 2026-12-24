@@ -19,10 +19,12 @@ use std::sync::Arc;
 
 use russh::client::AuthResult;
 use russh::keys::ssh_key::public::KeyData;
+use russh::keys::ssh_key::{Certificate, HashAlg};
 use russh::{MethodKind, MethodSet};
 
 use super::authentication::{AgentHistory, AuthMethod};
 use super::login_prompt::LoginPrompter;
+use super::rsa_size::{RsaSizeProblem, check_certificate, check_key};
 
 /// The server's answer to one authentication attempt.
 ///
@@ -66,10 +68,14 @@ pub(super) struct AuthSession {
     pub(super) keyboard_interactive_attempts: u32,
     /// How many attempts ended with partial success.
     accepted_methods: usize,
+    /// `RequiredRSASize` of this host.
+    required_rsa_size: u32,
+    /// Why keys were left out, for the error of a login that fails.
+    unused_keys: Vec<String>,
 }
 
 impl AuthSession {
-    pub(super) fn new(prompter: Arc<dyn LoginPrompter>) -> Self {
+    pub(super) fn new(prompter: Arc<dyn LoginPrompter>, required_rsa_size: u32) -> Self {
         Self {
             agent: AgentHistory::default(),
             prompter,
@@ -79,6 +85,8 @@ impl AuthSession {
             password_attempts: 0,
             keyboard_interactive_attempts: 0,
             accepted_methods: 0,
+            required_rsa_size,
+            unused_keys: Vec::new(),
         }
     }
 
@@ -121,6 +129,32 @@ impl AuthSession {
             self.accepted_keys.insert(key.clone());
         }
         outcome
+    }
+
+    /// Refuse an RSA key that is smaller than this host may use.
+    pub(super) fn check_size(&self, key: &KeyData) -> Result<(), super::Error> {
+        check_key(key, self.required_rsa_size).map_err(|problem| too_small(key, problem))
+    }
+
+    /// [`Self::check_size`] for a certificate, with the key of its authority.
+    pub(super) fn check_certificate_size(
+        &self,
+        certificate: &Certificate,
+    ) -> Result<(), super::Error> {
+        check_certificate(certificate, self.required_rsa_size)
+            .map_err(|problem| too_small(certificate.public_key(), problem))
+    }
+
+    /// Remember why a key was not offered.
+    pub(super) fn note_unused_key(&mut self, reason: &super::Error) {
+        let reason = reason.to_string();
+        if !self.unused_keys.contains(&reason) {
+            self.unused_keys.push(reason);
+        }
+    }
+
+    pub(super) fn unused_keys(&self) -> &[String] {
+        &self.unused_keys
     }
 
     pub(super) fn is_accepted(&self, key: &KeyData) -> bool {
@@ -173,5 +207,13 @@ impl AuthSession {
             ) if self.prompted => super::Error::DisconnectedAfterPrompt { source },
             error => error,
         }
+    }
+}
+
+/// Names the key by its fingerprint. The plan knows the file, if there is one.
+fn too_small(key: &KeyData, problem: RsaSizeProblem) -> super::Error {
+    super::Error::RsaKeyTooSmall {
+        key: key.fingerprint(HashAlg::Sha256).to_string(),
+        problem,
     }
 }

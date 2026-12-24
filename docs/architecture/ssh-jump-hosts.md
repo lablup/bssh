@@ -406,6 +406,7 @@ OpenSSH starts a jump host as another `ssh` without the `-o` options, so they me
 | Options that reach a hop | Rule |
 |--------------------------|------|
 | `BatchMode`, `StrictHostKeyChecking` | only `yes`, and `StrictHostKeyChecking=ask` unless the hop has `yes`, so the command line can make a hop stricter but not weaker |
+| `RequiredRSASize` | the larger value of the two, so the command line can make a hop stricter but not weaker |
 | `RevokedHostKeys` | the files of both places apply, and `none` on the command line has no effect on a hop |
 | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | as for the destination |
 | `Ciphers`, `MACs`, `KexAlgorithms`, `Compression`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress`, `RekeyLimit`, `LogLevel` | as for the destination |

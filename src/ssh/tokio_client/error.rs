@@ -1,4 +1,6 @@
 use super::AddressFamily;
+use super::rsa_size::RsaSizeProblem;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 use std::io;
 
 /// A fatal packet-integrity failure reported by the SSH transport.
@@ -195,6 +197,13 @@ pub enum Error {
     SecondConnectionFailed { failure: Box<Error>, seconds: u64 },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
+    /// A key was not offered, because it is smaller than `RequiredRSASize` or the
+    /// fixed minimum. `key` is its file or its fingerprint.
+    #[error("The key {key} is not used: {problem}")]
+    RsaKeyTooSmall {
+        key: String,
+        problem: RsaSizeProblem,
+    },
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
     #[error("SSH authentication policy rejected the configured credential: {0}")]
@@ -474,6 +483,22 @@ bssh: Password and keyboard-interactive authentication are not used, because the
         port: u16,
         place: KnownHostsPlace,
     },
+    /// The RSA key of the server, of its certificate or of the authority is
+    /// smaller than `RequiredRSASize` or the fixed minimum.
+    #[error(
+        "Bad server host key of {name}: {problem}",
+        name = match .jump_host {
+            Some(name) => format!("jump host '{}'", escape_field(name)),
+            None => format!("'{}'", super::known_hosts_file::known_hosts_entry_name(.host, *.port)),
+        }
+    )]
+    HostKeyTooSmall {
+        host: String,
+        port: u16,
+        /// The name of the jump host, if this is one.
+        jump_host: Option<String>,
+        problem: RsaSizeProblem,
+    },
     /// A known_hosts file that `option` gives the destination speaks against the
     /// key of a jump host.
     #[error(
@@ -564,6 +589,7 @@ impl Error {
                 | Self::DisconnectedAfterWait { .. }
                 | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
+                | Self::RsaKeyTooSmall { .. }
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
@@ -604,6 +630,7 @@ impl Error {
                 | Self::HostKeyUnusable { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }
+                | Self::HostKeyTooSmall { .. }
                 | Self::JumpHostKeyRefused { .. }
                 | Self::SshError(_)
                 | Self::SendError(_)

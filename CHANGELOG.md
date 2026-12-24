@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`RequiredRSASize` in ssh_config and `-o RequiredRSASize` now apply.** bssh only printed that it does not support the option, and used RSA keys of every size. A smaller host key is now refused, also if known_hosts has it and with `StrictHostKeyChecking no`, and a smaller user key is not offered. RHEL, Fedora and other distributions set 2048 for all hosts, so hosts and users with 1024-bit RSA keys cannot connect from there anymore. The remedy is a new key. For an old host that cannot get one, set `RequiredRSASize 1024` in its `Host` block in `~/.ssh/config`. Without a setting, the limit is 1024 bits, as in OpenSSH (#407).
+- `RequiredRSASize` accepts every number up to 2147483647, as OpenSSH does. Values below 1024 or above 16384 were errors, and those below 2048 gave a warning. A value below 1024 has no effect (#407).
+- `-o RequiredRSASize` applies to a jump host if it is larger than the value that ssh_config gives the jump host. It never lowers it (#407).
 - The client no longer offers the key exchange methods `diffie-hellman-group15-sha512` and `diffie-hellman-group17-sha512`, which OpenSSH does not have either. Add them with `KexAlgorithms` if a server needs them, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. `diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512` stay in the default list, now in the order of OpenSSH (#400).
 - **bssh-server no longer offers `diffie-hellman-group15-sha512` to `diffie-hellman-group18-sha512`**, because a client can make the server compute with these large groups before it logs in. A client that is configured to use only these cannot connect anymore. It needs a Curve25519, NIST curve or post-quantum method, the group exchange, or group 14 (#400).
 - bssh-server refuses more than 1024 open channels on one connection (#400).
@@ -43,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a new public field `batch`, which code that builds the struct has to set, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - `GSSAPIAuthentication yes`, which most Linux distributions set for all hosts, is reported only with `-v`. Options that only change a feature that is off, such as `ForwardX11Trusted` without `ForwardX11`, and `no` for a feature that bssh does not have, are not reported (#401).
-- The README and man page state that `IdentityAgent`, `RequiredRSASize`, and `FingerprintHash` are parsed but not applied yet (#384).
+- The README and man page state that `IdentityAgent` and `FingerprintHash` are parsed but not applied yet (#384).
+- Library: `Error` has the variants `HostKeyTooSmall` and `RsaKeyTooSmall`, and `SshConnectionConfig` has the public field `required_rsa_size`, which code that lists all fields has to set (#407).
 
 ### Bug Fixes
 
