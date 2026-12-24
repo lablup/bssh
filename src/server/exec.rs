@@ -52,6 +52,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -67,6 +68,18 @@ const EXIT_CODE_TIMEOUT: i32 = 124;
 
 /// Standard exit code for permission denied / command rejected
 const EXIT_CODE_REJECTED: i32 = 126;
+
+/// Compiled only once, because that takes longer than everything else that the
+/// check of a command does.
+static DANGEROUS_PATTERNS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
+    [
+        (r"(?i)\$\{[^}]*\}", "Variable expansion"),
+        (r"(?i)\$[A-Za-z_][A-Za-z0-9_]*", "Variable substitution"),
+        (r"(?i)<\([^)]*\)", "Process substitution"),
+        (r"(?i)>\([^)]*\)", "Process substitution"),
+    ]
+    .map(|(pattern, name)| (Regex::new(pattern).expect("a valid pattern"), name))
+});
 
 /// Configuration for command execution.
 ///
@@ -362,18 +375,8 @@ impl CommandExecutor {
             }
         }
 
-        // Check for dangerous patterns using regex
-        let dangerous_patterns = [
-            (r"(?i)\$\{[^}]*\}", "Variable expansion"),
-            (r"(?i)\$[A-Za-z_][A-Za-z0-9_]*", "Variable substitution"),
-            (r"(?i)<\([^)]*\)", "Process substitution"),
-            (r"(?i)>\([^)]*\)", "Process substitution"),
-        ];
-
-        for (pattern, description) in &dangerous_patterns {
-            if let Ok(re) = Regex::new(pattern)
-                && re.is_match(command)
-            {
+        for (pattern, description) in &*DANGEROUS_PATTERNS {
+            if pattern.is_match(command) {
                 anyhow::bail!("Command contains dangerous pattern ({})", description);
             }
         }

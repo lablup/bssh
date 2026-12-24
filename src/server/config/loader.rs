@@ -212,7 +212,7 @@ fn default_config_paths() -> Vec<PathBuf> {
 /// Apply environment variable overrides to configuration.
 fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig> {
     // BSSH_PORT
-    if let Ok(port_str) = std::env::var("BSSH_PORT") {
+    if let Some(port_str) = variable("BSSH_PORT")? {
         config.server.port = port_str
             .parse()
             .context(format!("Invalid BSSH_PORT value: {port_str}"))?;
@@ -220,13 +220,13 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_BIND_ADDRESS
-    if let Ok(addr) = std::env::var("BSSH_BIND_ADDRESS") {
+    if let Some(addr) = variable("BSSH_BIND_ADDRESS")? {
         config.server.bind_address = addr.clone();
         tracing::debug!(address = %addr, "Applied BSSH_BIND_ADDRESS override");
     }
 
     // BSSH_HOST_KEY (comma-separated list)
-    if let Ok(keys) = std::env::var("BSSH_HOST_KEY") {
+    if let Some(keys) = variable("BSSH_HOST_KEY")? {
         config.server.host_keys = keys.split(',').map(|s| PathBuf::from(s.trim())).collect();
         tracing::debug!(
             key_count = config.server.host_keys.len(),
@@ -235,7 +235,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_MAX_CONNECTIONS
-    if let Ok(max_str) = std::env::var("BSSH_MAX_CONNECTIONS") {
+    if let Some(max_str) = variable("BSSH_MAX_CONNECTIONS")? {
         config.server.max_connections = max_str
             .parse()
             .context(format!("Invalid BSSH_MAX_CONNECTIONS value: {max_str}"))?;
@@ -246,7 +246,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_KEEPALIVE_INTERVAL
-    if let Ok(interval_str) = std::env::var("BSSH_KEEPALIVE_INTERVAL") {
+    if let Some(interval_str) = variable("BSSH_KEEPALIVE_INTERVAL")? {
         config.server.keepalive_interval = interval_str.parse().context(format!(
             "Invalid BSSH_KEEPALIVE_INTERVAL value: {interval_str}"
         ))?;
@@ -257,7 +257,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_COMPRESSION
-    if let Ok(compression_str) = std::env::var("BSSH_COMPRESSION") {
+    if let Some(compression_str) = variable("BSSH_COMPRESSION")? {
         config.server.compression = compression_str.parse().context(format!(
             "Invalid BSSH_COMPRESSION value (expected \"true\" or \"false\"): {compression_str}"
         ))?;
@@ -268,7 +268,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_MAX_PACKET_SIZE
-    if let Ok(size_str) = std::env::var("BSSH_MAX_PACKET_SIZE") {
+    if let Some(size_str) = variable("BSSH_MAX_PACKET_SIZE")? {
         config.server.maximum_packet_size = size_str
             .parse()
             .context(format!("Invalid BSSH_MAX_PACKET_SIZE value: {size_str}"))?;
@@ -279,7 +279,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_WINDOW_SIZE
-    if let Ok(size_str) = std::env::var("BSSH_WINDOW_SIZE") {
+    if let Some(size_str) = variable("BSSH_WINDOW_SIZE")? {
         config.server.window_size = size_str
             .parse()
             .context(format!("Invalid BSSH_WINDOW_SIZE value: {size_str}"))?;
@@ -290,7 +290,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_AUTH_METHODS (comma-separated: "publickey,password")
-    if let Ok(methods_str) = std::env::var("BSSH_AUTH_METHODS") {
+    if let Some(methods_str) = variable("BSSH_AUTH_METHODS")? {
         use super::types::AuthMethod;
         let mut methods = Vec::new();
         for method in methods_str.split(',') {
@@ -311,14 +311,14 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_AUTHORIZED_KEYS_DIR
-    if let Ok(dir) = std::env::var("BSSH_AUTHORIZED_KEYS_DIR") {
+    if let Some(dir) = variable("BSSH_AUTHORIZED_KEYS_DIR")? {
         config.auth.publickey.authorized_keys_dir = Some(PathBuf::from(dir.clone()));
         config.auth.publickey.authorized_keys_pattern = None;
         tracing::debug!(dir = %dir, "Applied BSSH_AUTHORIZED_KEYS_DIR override");
     }
 
     // BSSH_AUTHORIZED_KEYS_PATTERN
-    if let Ok(pattern) = std::env::var("BSSH_AUTHORIZED_KEYS_PATTERN") {
+    if let Some(pattern) = variable("BSSH_AUTHORIZED_KEYS_PATTERN")? {
         config.auth.publickey.authorized_keys_pattern = Some(pattern.clone());
         config.auth.publickey.authorized_keys_dir = None;
         tracing::debug!(
@@ -328,13 +328,13 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_SHELL
-    if let Ok(shell) = std::env::var("BSSH_SHELL") {
+    if let Some(shell) = variable("BSSH_SHELL")? {
         config.shell.default = PathBuf::from(shell.clone());
         tracing::debug!(shell = %shell, "Applied BSSH_SHELL override");
     }
 
     // BSSH_COMMAND_TIMEOUT
-    if let Ok(timeout_str) = std::env::var("BSSH_COMMAND_TIMEOUT") {
+    if let Some(timeout_str) = variable("BSSH_COMMAND_TIMEOUT")? {
         config.shell.command_timeout = timeout_str
             .parse()
             .context(format!("Invalid BSSH_COMMAND_TIMEOUT value: {timeout_str}"))?;
@@ -366,13 +366,23 @@ fn override_number<T>(name: &str, setting: &mut T) -> Result<()>
 where
     T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display,
 {
-    if let Ok(value) = std::env::var(name) {
+    if let Some(value) = variable(name)? {
         *setting = value
             .parse()
             .with_context(|| format!("Invalid {name} value: {value}"))?;
         tracing::debug!(value = %setting, "Applied {name} override");
     }
     Ok(())
+}
+
+/// The value of the environment variable `name`, if there is one. It would have
+/// no effect if it is not text.
+fn variable(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("The value of {name} is not UTF-8"),
+    }
 }
 
 #[cfg(test)]
@@ -549,15 +559,15 @@ auth:
         assert!(result.is_err());
     }
 
-    /// The defaults with a host key.
-    fn valid_config() -> ServerFileConfig {
-        let key = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test_keys/ssh_host_ed25519_key"
-        );
+    /// The defaults with a host key, which is in the file as long as it exists.
+    fn valid_config() -> (ServerFileConfig, NamedTempFile) {
+        // Only the owner can read it.
+        let mut key = NamedTempFile::new().unwrap();
+        key.write_all(include_bytes!("../../../test_keys/ssh_host_ed25519_key"))
+            .unwrap();
         let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(key.into());
-        config
+        config.server.host_keys.push(key.path().into());
+        (config, key)
     }
 
     #[test]
@@ -580,7 +590,7 @@ auth:
             },
         ];
         for (index, change) in changes.into_iter().enumerate() {
-            let mut config = valid_config();
+            let (mut config, _key) = valid_config();
             change(&mut config);
             assert_eq!(config.check(), Default::default(), "{index}");
         }
@@ -641,7 +651,7 @@ auth:
             (|config| config.audit.enabled = true, "audit.enabled"),
         ];
         for (change, name) in changes {
-            let mut config = valid_config();
+            let (mut config, _key) = valid_config();
             change(&mut config);
             if name.is_empty() {
                 // `/keys` is what is left without the user.

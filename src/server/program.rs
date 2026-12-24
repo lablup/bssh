@@ -128,6 +128,16 @@ fn lead_session() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
     }
+    // The same for signals that are blocked.
+    // SAFETY: the set is filled before it is used, and both are on the stack.
+    let result = unsafe {
+        let mut none = std::mem::MaybeUninit::uninit();
+        libc::sigemptyset(none.as_mut_ptr());
+        libc::sigprocmask(libc::SIG_SETMASK, none.as_ptr(), std::ptr::null_mut())
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
     nix::unistd::setsid()?;
     Ok(())
 }

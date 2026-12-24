@@ -290,7 +290,7 @@ fn programs_get_nothing_from_the_start_of_the_server() {
     let files = Files::new();
     files.script("home/session", "echo $$ >../session\nexec sleep 300");
     let signals =
-        "for s in HUP INT QUIT TERM USR1; do sh -c 'kill -'$s' $$; echo ignored '$s; done";
+        "for s in HUP INT QUIT TERM USR1 USR2; do sh -c 'kill -'$s' $$; echo ignored '$s; done";
     files.script("home/signals", &format!("{signals}\ntrue"));
     let server = Server::start_prepared(files, json!({}), |command| {
         // As `nohup` and `&` in a script do.
@@ -300,6 +300,11 @@ fn programs_get_nothing_from_the_start_of_the_server() {
                 for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGUSR1] {
                     libc::signal(signal, libc::SIG_IGN);
                 }
+                // The server does not get this one, and programs should.
+                let mut blocked = std::mem::zeroed();
+                libc::sigemptyset(&mut blocked);
+                libc::sigaddset(&mut blocked, libc::SIGUSR2);
+                libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut());
                 Ok(())
             });
         }

@@ -18,6 +18,7 @@
 
 use std::io::Read as _;
 use std::net::TcpStream;
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -555,6 +556,51 @@ fn errors_of_the_configuration_do_not_show_secrets() {
     }
 }
 
+/// Without an error, the server would start as if the variable were not there.
+#[test]
+fn a_variable_that_is_not_text_ends_the_start() {
+    let files = Files::new();
+    files.configure(json!({}));
+    let port = unused_port::unused_port().to_string();
+    for name in ["BSSH_BIND_ADDRESS", "BSSH_IDLE_TIMEOUT"] {
+        for command in ["run", "check-config"] {
+            let mut program = files.program(&[command, "-c", "config", "-p", &port]);
+            program.env(name, std::ffi::OsStr::from_bytes(b"5\xff"));
+            let (status, _, errors) = run(program);
+            assert_eq!(status, Some(1), "{name}: {errors}");
+            assert!(errors.contains(name), "{name}: {errors}");
+        }
+    }
+}
+
+/// OpenSSH does not even use such a host key.
+#[test]
+fn secret_files_that_others_can_read_are_reported() {
+    let files = Files::new();
+    let user = format!("users: [{}]\n", files.user());
+    files.write("users", &user);
+    files.configure(json!({
+        "auth": { "password": { "users": null, "users_file": files.text("users") } },
+    }));
+    let check = || run(files.program(&["check-config", "-c", "config"]));
+    let (status, _, errors) = check();
+    assert_eq!((status, &*errors), (Some(0), ""));
+    for (name, setting) in [
+        ("host", "server.host_keys"),
+        ("users", "auth.password.users_file"),
+    ] {
+        files.set_mode(name, 0o640);
+        let (status, _, errors) = check();
+        files.set_mode(name, 0o600);
+        assert_eq!(status, Some(0), "{errors}");
+        assert!(
+            errors.starts_with(&format!("Warning: {setting}: ")),
+            "{errors}"
+        );
+        assert!(errors.contains(&files.text(name)), "{errors}");
+    }
+}
+
 /// What is valid and has no effect is on standard error without `-v`.
 #[test]
 fn settings_that_are_not_used_are_reported() {
@@ -751,6 +797,8 @@ fn the_examples_of_the_documentation_are_valid() {
         let text = std::fs::read_to_string(root.join(document)).unwrap();
         for example in text.split("```yaml\n").skip(1) {
             let example = example.split("```").next().unwrap();
+            serde_saphyr::from_multiple::<Value>(example)
+                .unwrap_or_else(|error| panic!("{document}: {error}"));
             let is_config = |line: &str| SECTIONS.iter().any(|name| line.starts_with(name));
             if !example.lines().any(is_config) {
                 continue;

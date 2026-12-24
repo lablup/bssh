@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The limits of bssh-server for connections without a login can be set with `security.max_pending_logins` and `security.max_pending_logins_per_address`. The defaults stay the same. The environment variables `BSSH_MAX_PENDING_LOGINS`, `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS`, `BSSH_MAX_SESSIONS_PER_USER`, `BSSH_IDLE_TIMEOUT` and `BSSH_SESSION_TIMEOUT` set the options with these names, and the container guide has an example for many connections of one user (#410).
 - bssh-server raises its limit of open files to the hard limit of the system, and gives programs the limit that it was started with (#410).
 - A client that bssh-server refuses because of `max_connections` or `max_sessions_per_user` gets the reason instead of a failed login (#410).
-- `bssh-server check-config` runs the check of the start, with the same options and environment variables. It reports everything that keeps the server from starting, and settings that have no effect. `bssh-server gen-config` describes every setting (#410).
+- `bssh-server check-config` runs the check of the start, with the same options and environment variables. It reports everything that keeps the server from starting, settings that have no effect, and host keys and a `users_file` that other users have access to. `bssh-server gen-config` describes every setting (#410).
 
 ### Changed
 
@@ -68,8 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
+- After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).
+- Log messages of bssh-server about clients without a login have a limited length, and those about failed connections have the address. A login with a user name of more than 255 bytes fails (#410).
+- Error messages for the configuration of bssh-server and for `users_file` have the position and the key without the text of the file. An environment variable such as `BSSH_PORT` whose value is not UTF-8 is an error instead of having no effect (#410).
+- bssh-server only reads an `authorized_keys` file that is a regular file of at most 4 MiB (#410).
+- When a client of a shared connection (`ControlMaster`) ends before its command, the connection closes the session on the server as soon as the command prints something. The session used to stay open, and took one of those that the server allows for a connection (#410).
 - bssh-server removes its PID file also when it ends with an error, and listens on IPv6 addresses of `server.bind_address` such as `::` (#410).
-- Programs that bssh-server starts only get their own three descriptors, lead a session of their own, and have the default action for all signals, also if the server was started with `nohup`. The programs that bssh starts, such as a `ProxyCommand`, get no other descriptors either (#410).
+- Programs that bssh-server starts only get their own three descriptors, lead a session of their own, and have the default action for all signals, also if the server was started with `nohup` or with blocked signals. The programs that bssh starts, such as a `ProxyCommand`, get no other descriptors either (#410).
 - If bssh-server cannot start the shell of a user, for example because the home does not exist, the client gets a message. It used to end with status 1 only (#410).
 - `scp -O` from bssh-server says that a file does not exist or cannot be read. It used to fail without a message (#410).
 - bssh-server no longer logs an error for each client that leaves before it says its version, as port checks do (#410).

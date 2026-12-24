@@ -59,6 +59,23 @@ impl ConfigReport {
         }
     }
 
+    /// Warn if others can read a file with secrets.
+    fn secret_file(&mut self, name: &str, path: &Path) {
+        #[cfg(unix)]
+        if let Ok(metadata) = path.metadata() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                self.warn(format!(
+                    "{name}: other users have access to {} (mode {mode:o}); use chmod 600",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (name, path);
+    }
+
     /// A root that is not there would let every transfer fail.
     fn root(&mut self, name: &str, root: Option<&Path>, is_used: bool) {
         let Some(root) = root else { return };
@@ -140,6 +157,7 @@ impl ServerConfig {
             if let Err(error) = crate::server::load_host_key(path) {
                 report.error(format!("server.host_keys: {error:#}"));
             }
+            report.secret_file("server.host_keys", path);
         }
         report.at_least_one(
             "security.max_auth_attempts",
@@ -228,6 +246,9 @@ impl ServerConfig {
             Ok(users) => users,
             Err(error) => return report.error(format!("auth.password: {error:#}")),
         };
+        if let Some(path) = &self.password_auth.users_file {
+            report.secret_file("auth.password.users_file", path);
+        }
         for (name, user) in sorted(&users) {
             let name = format!("auth.password: user {name}");
             if self.allow_password_auth && !is_supported_hash_format(&user.password_hash) {

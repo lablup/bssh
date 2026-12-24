@@ -354,7 +354,6 @@ spec:
       containers:
       - name: bssh-server
         image: bssh-server:latest
-    init: true
         ports:
         - containerPort: 22
           name: ssh

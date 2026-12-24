@@ -218,7 +218,9 @@ Idle timeout in seconds (default: 0, no limit)
 Session timeout in seconds (default: 0, no limit)
 
 .SS Configuration Sections
-Unknown settings in the configuration file and in \fBusers_file\fR are errors.
+Unknown settings in the configuration file and in \fBusers_file\fR are errors. The
+messages have the position and the key, but not the text of the file. A host key or
+\fBusers_file\fR that other users have access to is a warning.
 .TP
 .B server
 Network and connection settings (bind_address, port, host_keys,
@@ -248,7 +250,8 @@ Authentication methods and settings (methods, publickey, password). Only one of
 \fBauthorized_keys_dir\fR and \fBauthorized_keys_pattern\fR may be set. The users in
 \fBpassword\fR have a \fBname\fR, a \fBpassword_hash\fR, and optionally \fBshell\fR,
 \fBhome\fR and \fBenv\fR, which also hold for logins with a key. The server does not
-start without a valid \fBusers_file\fR, if one is set.
+start without a valid \fBusers_file\fR, if one is set. An \fBauthorized_keys\fR file
+has to be a regular file of at most 4 MiB.
 .TP
 .B shell
 Shell execution settings (default, command_timeout, env). Commands and shells run

@@ -330,6 +330,8 @@ A client that has not logged in yet is limited, as with `LoginGraceTime` and `Ma
 - It has `server.timeout` seconds to log in, 120 by default. Then the server closes the connection.
 - At most `security.max_pending_logins` connections without a login exist at a time, 100 by default, and at most `security.max_pending_logins_per_address` of them from one address, 50 by default. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
 
+Each IPv6 address counts for itself, as with the default of `PerSourceNetBlockSize` of OpenSSH. The same holds for bans. To keep a whole network out, use `blocked_ips`.
+
 Many clients behind one address, for example a jump host, share the limit for one address. If they reach it, raise it, or let fewer of them connect at a time, with bssh by a lower `--parallel`.
 
 These connections do not count for `max_connections`.
@@ -448,6 +450,9 @@ Settings that are valid and have no effect are warnings in the log. `bssh-server
 
 - A setting in the configuration file or in `users_file` that does not exist, for example because of a typing error
 - `filter.enabled: true` or `audit.enabled: true`, which this version does not implement
+- An environment variable of the server, such as `BSSH_PORT`, with a value that is wrong or not UTF-8
+
+An error in the YAML has the line, the column and the key, but not the text of the file, which may have a password hash or a token there.
 
 Required settings:
 - At least one host key must be configured
@@ -474,6 +479,7 @@ Users and files:
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
 - Channel sizes that are out of range, with the value that is used instead
+- A host key or `users_file` that other users can read or write. OpenSSH refuses such a host key
 - Users whose password hash has an unknown format, whose shell is not an executable file, or whose home is not a directory. Only these users are affected
 
 ## Data Model

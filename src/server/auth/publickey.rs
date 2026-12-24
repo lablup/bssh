@@ -259,6 +259,34 @@ pub struct PublicKeyVerifier {
     config: PublicKeyAuthConfig,
 }
 
+/// Far more than any list of keys has.
+const MAX_KEYS_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Read the `authorized_keys` file of a user, who may have put anything there:
+/// opening a pipe waits for its writer, and a file can be larger than the memory.
+fn read_keys(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read as _};
+
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::other("It is not a regular file"));
+    }
+    if metadata.len() > MAX_KEYS_SIZE {
+        return Err(Error::other("It is too large"));
+    }
+    let mut text = String::new();
+    file.take(MAX_KEYS_SIZE).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 impl PublicKeyVerifier {
     /// Create a new public key verifier.
     ///
@@ -348,7 +376,9 @@ impl PublicKeyVerifier {
         self.check_file_permissions(&path)?;
 
         // Read the file - handle NotFound case to return empty vector
-        let content = match tokio::fs::read_to_string(&path).await {
+        let file = path.clone();
+        let read = tokio::task::spawn_blocking(move || read_keys(&file));
+        let content = match read.await? {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!(
@@ -708,6 +738,45 @@ mod tests {
         assert!(answer("user", shortage).is_err());
         let is_denied = error(std::io::ErrorKind::PermissionDenied.into());
         assert!(!answer("user", is_denied).unwrap().is_accepted());
+    }
+
+    /// Users can put anything there, and a login may not wait for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_regular_file_of_a_usual_size_has_keys() {
+        use nix::sys::stat::Mode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("authorized_keys");
+        let pattern = path.display().to_string();
+        let verifier = PublicKeyVerifier::new(PublicKeyAuthConfig::with_pattern(pattern));
+
+        nix::unistd::mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let result = tokio::time::timeout(limit, verifier.load_authorized_keys("user")).await;
+        // Ends a read that waits for a writer, which would keep the test.
+        let mut writer = std::fs::OpenOptions::new();
+        drop(writer.read(true).write(true).open(&path));
+        let error = result.expect("it waits").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        assert!(
+            verifier
+                .load_authorized_keys("user")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        file.set_len(5 << 20).unwrap();
+        let error = verifier.load_authorized_keys("user").await.unwrap_err();
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
     }
 
     #[test]

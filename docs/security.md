@@ -52,7 +52,7 @@ auth:
 **Best Practices:**
 - Use elliptic curve keys: `bssh-keygen` generates ECDSA P-384 by default, and `bssh-keygen -t ed25519` generates Ed25519
 - Protect private keys with passphrases
-- Restrict authorized_keys file permissions to 0600
+- Restrict authorized_keys file permissions to 0600. The file has to be a regular file of at most 4 MiB
 - Regularly rotate keys (annually or when personnel changes)
 
 ### Security-key user authentication
@@ -115,9 +115,11 @@ security:
     - "10.0.0.0/8"  # Internal network
 ```
 
-A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address (`max_pending_logins` and `max_pending_logins_per_address`).
+A login clears the failed attempts of its own user from this address. Those for other users still count. A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address (`max_pending_logins` and `max_pending_logins_per_address`).
 
-The server does not start if `users_file` is missing or invalid.
+The server checks passwords on at most half of its processors at a time, so sessions go on while many clients try to log in. The log has at most the first 255 bytes of a user name.
+
+The server does not start if `users_file` is missing or invalid. YAML errors in the configuration and in this file name the position and the key, and do not show the text of the file.
 
 ## Network Security
 
