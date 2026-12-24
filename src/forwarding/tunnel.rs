@@ -25,6 +25,7 @@
 
 use crate::utils::buffer_pool::global;
 use anyhow::Result;
+use bytes::Bytes;
 use russh::{Channel, ChannelMsg};
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -122,7 +123,8 @@ impl Tunnel {
         let stats = TunnelStats::new();
         let (mut local_reader, mut local_writer) = tokio::io::split(tcp_stream);
         let (mut remote_reader, remote_writer) = ssh_channel.split();
-        let remote_has_ended = CancellationToken::new();
+        // Cancelled when the local side gets no more data.
+        let delivered = CancellationToken::new();
 
         debug!("Starting bidirectional tunnel");
 
@@ -150,7 +152,8 @@ impl Tunnel {
                         return Err(anyhow::anyhow!("TCP read error: {error}"));
                     }
                 };
-                if let Err(error) = remote_writer.data(&buffer.as_slice()[..count]).await {
+                let data = Bytes::copy_from_slice(&buffer.as_slice()[..count]);
+                if let Err(error) = remote_writer.data_bytes(data).await {
                     stats.error_count.fetch_add(1, Ordering::Relaxed);
                     error!("Failed to write to SSH channel: {error}");
                     return Err(anyhow::anyhow!("SSH channel write error: {error}"));
@@ -161,16 +164,21 @@ impl Tunnel {
                 trace!("Forwarded {count} bytes TCP→SSH");
             }
         };
-        // Ends when the channel or the local connection does.
+        // Ends when the channel does.
         let download = async {
             while let Some(message) = remote_reader.wait().await {
                 match message {
+                    // The local side may have closed after its last data, which
+                    // still has to reach the remote side. The rest from there is
+                    // dropped, as OpenSSH does.
+                    ChannelMsg::Data { .. } if delivered.is_cancelled() => {}
                     ChannelMsg::Data { data } => {
                         if let Err(error) = local_writer.write_all(&data).await {
                             stats.error_count.fetch_add(1, Ordering::Relaxed);
                             if is_closed(&error) {
                                 trace!("Local connection closed: {error}");
-                                break;
+                                delivered.cancel();
+                                continue;
                             }
                             error!("TCP write error: {error}");
                             return Err(anyhow::anyhow!("TCP write error: {error}"));
@@ -185,7 +193,7 @@ impl Tunnel {
                         if let Err(error) = local_writer.shutdown().await {
                             trace!("Failed to pass on the end: {error}");
                         }
-                        remote_has_ended.cancel();
+                        delivered.cancel();
                     }
                     ChannelMsg::Close => break,
                     other => trace!("Ignoring SSH channel message: {other:?}"),
@@ -205,7 +213,7 @@ impl Tunnel {
             tokio::select! {
                 biased;
                 result = &mut download => result,
-                () = remote_has_ended.cancelled() => Ok(()),
+                () = delivered.cancelled() => Ok(()),
             }
         };
         tokio::select! {

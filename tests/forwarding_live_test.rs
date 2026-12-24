@@ -26,6 +26,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+#[path = "common/always_reading.rs"]
+mod always_reading;
+use always_reading::always_reading;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -1068,43 +1072,6 @@ async fn large_echo(stream: TcpStream) {
     write.await.unwrap();
 }
 
-/// Pass one connection on to `target`, always reading from both sides.
-///
-/// While a russh session writes to its connection, it does not read from it, so
-/// two of them can block each other for good. OpenSSH goes on reading, and this
-/// gives the server of these tests the same behavior.
-async fn always_reading(target: SocketAddr) -> SocketAddr {
-    fn pass_on(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf) {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(async move {
-            let mut buffer = vec![0; 65536];
-            while let Ok(count @ 1..) = from.read(&mut buffer).await {
-                if sender.send(buffer[..count].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(data) = receiver.recv().await {
-                if to.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
-        let (client_read, client_write) = client.into_split();
-        let (server_read, server_write) = TcpStream::connect(target).await.unwrap().into_split();
-        pass_on(client_read, server_write);
-        pass_on(server_read, client_write);
-    });
-    address
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn forwardings_carry_large_data_in_both_directions_at_once() {
     carry_large_data(true).await;
@@ -1155,5 +1122,67 @@ async fn carry_large_data(server_always_reads: bool) {
     assert!(results.iter().all(|(_, passed)| *passed), "{results:?}");
     client.disconnect().await.unwrap();
     echo.shutdown().await;
+    ssh.shutdown().await;
+}
+
+/// A program that sends its data and closes, without reading the answer, loses
+/// nothing of it, although the answer can no longer be delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarding_delivers_everything_after_the_local_side_has_closed() {
+    let ssh = TestSshServer::start().await;
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    // Unlike TCP, a Unix-domain socket keeps what was sent before the close,
+    // and refuses the first answer after it.
+    let socket = directory.path().join("socket");
+    let config = connection_config(
+        vec![ForwardingDirective::Local(format!(
+            "{}:127.0.0.1:{}",
+            socket.display(),
+            target.local_addr().unwrap().port()
+        ))],
+        true,
+    );
+    let client = Client::connect_with_ssh_config(
+        ssh.address,
+        "test",
+        AuthMethod::with_password("test"),
+        ServerCheckMethod::NoCheck,
+        &config,
+    )
+    .await
+    .unwrap();
+
+    let mut local = timeout(TEST_TIMEOUT, async {
+        loop {
+            match tokio::net::UnixStream::connect(&socket).await {
+                Ok(stream) => break stream,
+                Err(_) => sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (mut remote, _) = timeout(TEST_TIMEOUT, target.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Nobody reads this yet, so every buffer on the way is full at the end.
+    let mut sent = 0;
+    while let Ok(written) = timeout(Duration::from_millis(500), local.write(&[b'x'; 65536])).await {
+        sent += written.unwrap();
+    }
+    drop(local);
+    remote.write_all(b"answer").await.unwrap();
+    // The time in which the client may notice that it cannot deliver this.
+    sleep(Duration::from_millis(500)).await;
+
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(120), remote.read_to_end(&mut received))
+        .await
+        .expect("the forwarding does not end")
+        .unwrap();
+    assert_eq!(received.len(), sent);
+    client.disconnect().await.unwrap();
     ssh.shutdown().await;
 }
