@@ -116,7 +116,8 @@ impl TerminalStateGuard {
         // Enter raw mode with global synchronization
         let _guard = TERMINAL_MUTEX.lock().unwrap();
         if !RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            enable_raw_mode().with_context(|| "Failed to enable raw mode")?;
+            crate::utils::diagnostics::between_lines(enable_raw_mode)
+                .with_context(|| "Failed to enable raw mode")?;
             RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
             is_raw_mode_active.store(true, Ordering::Relaxed);
         }
@@ -167,7 +168,8 @@ impl TerminalStateGuard {
     pub fn enter_raw_mode(&self) -> Result<()> {
         let _guard = TERMINAL_MUTEX.lock().unwrap();
         if !RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            enable_raw_mode().with_context(|| "Failed to enable raw mode")?;
+            crate::utils::diagnostics::between_lines(enable_raw_mode)
+                .with_context(|| "Failed to enable raw mode")?;
             RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
             self.is_raw_mode_active.store(true, Ordering::Relaxed);
         }

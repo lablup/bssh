@@ -18,7 +18,7 @@
 //! stderr is written through `executor::output_writer` and must remain visible
 //! to the caller even when `ssh -E` compatibility logging is enabled.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
@@ -275,6 +275,13 @@ fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
     stderr.flush()
 }
 
+/// Change the terminal while no line is written to it. A line that was prepared
+/// for the old mode would otherwise be written in the new one.
+pub(crate) fn between_lines<T>(change: impl FnOnce() -> T) -> T {
+    let _no_writer = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    change()
+}
+
 /// Whether the terminal of standard error starts no new line at a line feed, as
 /// during a remote shell.
 fn terminal_is_raw() -> bool {
@@ -346,6 +353,24 @@ fn write_line_and_wait(arguments: fmt::Arguments<'_>, wait: Wait) {
         line.push('\n');
         let _ = write(line.as_bytes(), wait);
     }
+}
+
+/// Log a warning only the first time in a run, for what every host repeats.
+macro_rules! log_warning_once {
+    ($($arg:tt)*) => {{
+        let message = format!($($arg)*);
+        if $crate::utils::diagnostics::is_new_warning(&message) {
+            tracing::warn!("{message}");
+        }
+    }};
+}
+pub(crate) use log_warning_once;
+
+/// Whether [`log_warning_once`] has not logged this message yet.
+pub(crate) fn is_new_warning(message: &str) -> bool {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    !logged.contains(message) && logged.insert(message.to_string())
 }
 
 /// Write one warning unless OpenSSH-compatible quiet mode is active.

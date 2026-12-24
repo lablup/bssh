@@ -27,6 +27,7 @@ mod terminal;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::process::Stdio;
 
 use client::two_hosts;
 use login_server::{Mode, new_key, start_recording_server};
@@ -165,5 +166,28 @@ async fn quiet_runs_show_no_warnings_of_the_log() {
         let (succeeded, output) = work.run_on_tty(args, &[]).await;
         assert!(succeeded, "{output}");
         assert_eq!(output.contains("WARN"), expected, "{args:?}: {output}");
+    }
+}
+
+/// What every host would repeat is logged once, and usual commands not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_without_v_show_no_noise() {
+    let work = hosts().await;
+    let config = fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    let pipes = ["true"; 13].join(" | ");
+    let command = format!("echo $(date) `date` ${{HOME}} > /dev/null; {pipes}");
+    let args = ["-H", "a,b", "--stream", &command];
+    let (succeeded, output) = work.run(&args).await;
+    assert!(succeeded && !output.contains("WARN"), "{output}");
+    let (_, output) = work.run(&[&["-vv"], &args[..]].concat()).await;
+    assert!(output.contains("command substitution"), "{output}");
+
+    work.write_private("ssh_config", &format!("{config}    AddressFamily foo\n"));
+    let args = [&["-i", "/missing"], &args[..]].concat();
+    let mut command = work.command(&args);
+    command.env("BSSH_MAX_JUMP_HOSTS", "0");
+    let (_, output) = work.run_without_tty(command, Stdio::null()).await;
+    for expected in ["'/missing' is not accessible", "AddressFamily value 'foo'"] {
+        assert_eq!(output.matches(expected).count(), 1, "{expected}: {output}");
     }
 }

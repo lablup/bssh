@@ -14,6 +14,8 @@
 
 //! Configuration constants and functions for jump host limits
 
+use crate::utils::diagnostics::log_warning_once;
+
 /// Default maximum number of jump hosts allowed in a chain
 /// SECURITY: Prevents resource exhaustion and excessive connection chains
 pub const DEFAULT_MAX_JUMP_HOSTS: usize = 10;
@@ -38,13 +40,13 @@ pub const ABSOLUTE_MAX_JUMP_HOSTS: usize = 30;
 pub fn get_max_jump_hosts() -> usize {
     let configured = configured_max_jump_hosts();
     if configured == 0 {
-        tracing::warn!(
+        log_warning_once!(
             "BSSH_MAX_JUMP_HOSTS cannot be 0, using default: {}",
             DEFAULT_MAX_JUMP_HOSTS
         );
         DEFAULT_MAX_JUMP_HOSTS
     } else if configured > ABSOLUTE_MAX_JUMP_HOSTS {
-        tracing::warn!(
+        log_warning_once!(
             "BSSH_MAX_JUMP_HOSTS={} exceeds absolute maximum {}, capping at {}",
             configured,
             ABSOLUTE_MAX_JUMP_HOSTS,
