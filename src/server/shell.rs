@@ -38,6 +38,7 @@
 //! time, because each may have to wait for the other side.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,8 +49,8 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use super::limits::{HANGUP_GRACE, end_program};
-use super::program;
-use super::program_io::{ChannelOutput, ClientInput, OutputStream};
+use super::program::{self, Use};
+use super::program_io::{ChannelOutput, ClientInput, OutputStream, ProgramEnd};
 use super::pty::{PtyConfig, PtyMaster};
 use crate::shared::auth_types::UserInfo;
 
@@ -62,18 +63,6 @@ const QUIET_AFTER_EXIT: Duration = Duration::from_millis(250);
 
 /// The most output of other programs that is sent after the end of the shell.
 const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
-
-/// The login shell of a user in its home directory, without its input and
-/// output. `env` is the environment of all users, `term` the type of the
-/// terminal.
-fn login_shell(
-    user_info: &UserInfo,
-    env: &HashMap<String, String>,
-    term: Option<&str>,
-) -> Result<Command> {
-    let home = &user_info.home_dir;
-    program::shell(user_info, env, term, home, program::Use::Login)
-}
 
 fn spawn(command: Command, user_info: &UserInfo) -> Result<Child> {
     let child = program::spawn(command).context("Failed to spawn shell process")?;
@@ -92,7 +81,8 @@ pub fn spawn_without_terminal(
     user_info: &UserInfo,
     env: &HashMap<String, String>,
 ) -> Result<Child> {
-    let mut command = login_shell(user_info, env, None)?;
+    let home = &user_info.home_dir;
+    let mut command = program::shell(user_info, env, None, home, Use::Login)?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -144,8 +134,11 @@ impl ShellSession {
         &self,
         user_info: &UserInfo,
         env: &HashMap<String, String>,
+        directory: &Path,
+        purpose: Use<'_>,
     ) -> Result<Child> {
-        let mut command = login_shell(user_info, env, Some(&self.pty.config().term))?;
+        let term = &self.pty.config().term;
+        let mut command = program::shell(user_info, env, Some(term), directory, purpose)?;
 
         // This function closes all copies, so that only the shell and its
         // programs hold the terminal.
@@ -197,7 +190,23 @@ impl ShellSession {
         user_info: &UserInfo,
         env: &HashMap<String, String>,
     ) -> Result<()> {
-        let child = self.spawn_shell(user_info, env).await?;
+        let home = &user_info.home_dir;
+        let child = self.spawn_shell(user_info, env, home, Use::Login).await?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// Like [`Self::spawn_shell_process`], for a shell that runs `command` in
+    /// `directory`.
+    pub(super) async fn spawn_command(
+        &mut self,
+        user_info: &UserInfo,
+        env: &HashMap<String, String>,
+        directory: &Path,
+        command: &str,
+    ) -> Result<()> {
+        let purpose = Use::Command(command);
+        let child = self.spawn_shell(user_info, env, directory, purpose).await?;
         self.child = Some(child);
         Ok(())
     }
@@ -215,16 +224,19 @@ impl ShellSession {
 /// * `pty` - The terminal of the shell
 /// * `child` - The shell
 /// * `client` - The channel of the client, for the output
+/// * `limit` - How long it may run
 ///
 /// # Returns
 ///
-/// Returns the exit code of the shell process.
+/// Returns how the shell has ended, or `None` if it ran for longer than `limit`.
+/// Its session is ended then.
 pub async fn run_shell_io(
     mut input: ClientInput,
     pty: Arc<PtyMaster>,
     mut child: Child,
     client: &ChannelOutput,
-) -> i32 {
+    limit: Option<Duration>,
+) -> Option<ProgramEnd> {
     let channel_id = client.id();
     let exited = CancellationToken::new();
 
@@ -270,8 +282,16 @@ pub async fn run_shell_io(
         drop(input);
     };
 
+    let limit = async {
+        match limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut is_late = false;
+
     let status = {
-        tokio::pin!(output, input);
+        tokio::pin!(output, input, limit);
         let (mut has_output, mut has_input) = (true, true);
         let status = loop {
             tokio::select! {
@@ -279,6 +299,10 @@ pub async fn run_shell_io(
                 () = &mut output, if has_output => has_output = false,
                 () = &mut input, if has_input => has_input = false,
                 () = client.closed() => break None,
+                () = &mut limit => {
+                    is_late = true;
+                    break None;
+                }
             }
         };
         exited.cancel();
@@ -293,7 +317,7 @@ pub async fn run_shell_io(
 
     let status = match status {
         Some(status) => status,
-        None if client.is_stopped() => {
+        None if is_late || client.is_stopped() => {
             // The program in the foreground has a group of its own.
             let foreground = pty.foreground_group();
             drop(pty);
@@ -314,10 +338,11 @@ pub async fn run_shell_io(
         }
     };
     match status {
-        Ok(status) => status.code().unwrap_or(1),
+        _ if is_late => None,
+        Ok(status) => Some(status.into()),
         Err(error) => {
             tracing::warn!(channel = ?channel_id, %error, "Cannot wait for the shell");
-            1
+            Some(ProgramEnd::Status(1))
         }
     }
 }

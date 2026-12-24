@@ -145,7 +145,7 @@ fn an_idle_session_ends() {
     let options = ["-tt", "-o", "ServerAliveInterval=1"];
     let (status, output, errors) = run(server.ssh(&options, "./idle"));
     let _ = kill(pid(files, "pid"), Signal::SIGKILL);
-    assert_eq!((status, &*output), (Some(255), "in\n"), "{errors}");
+    assert_eq!((status, &*output), (Some(255), "in\r\n"), "{errors}");
     assert!(errors.contains("Idle time limit reached"), "{errors}");
     assert!(start.elapsed() > Duration::from_secs(8));
 
@@ -921,7 +921,7 @@ fn the_other_settings_take_effect() {
     let (status, output, errors) = run(server.ssh(&[], "echo in"));
     assert_eq!((status, &*output), (Some(255), ""), "{errors}");
     assert!(
-        errors.contains("Too many connections of this user"),
+        errors.contains("Too many sessions for user tester (limit 1)"),
         "{errors}"
     );
     let log = server.log();

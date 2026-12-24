@@ -21,7 +21,8 @@
 //!
 //! - Command execution via the shell of the user with `-c` flag
 //! - Environment variable configuration, see `environment.rs`
-//! - Stdout/stderr streaming to SSH channel
+//! - Input from the SSH channel, and stdout/stderr to it, through pipes or a
+//!   terminal
 //! - Command timeout support
 //! - Command allow/block list validation
 //! - Exit code propagation
@@ -50,17 +51,21 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::process::Child;
 
 use super::program;
-use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
+use super::program_io::{
+    ChannelOutput, ClientInput, OUTPUT_GRACE, OutputStream, ProgramEnd, run_with_pipes,
+};
+use super::shell::{ShellSession, run_shell_io};
 use crate::shared::auth_types::UserInfo;
 
 /// Standard exit code for timeout
@@ -230,17 +235,19 @@ impl CommandExecutor {
         Self { config }
     }
 
-    /// Execute a command and stream output to the SSH channel.
+    /// Execute a command with the input and output of the SSH channel.
     ///
     /// # Arguments
     ///
     /// * `command` - The command string to execute
     /// * `user_info` - Information about the authenticated user
+    /// * `terminal` - The terminal of the command, if the client asked for one
+    /// * `input` - What the client sends
     /// * `output` - The SSH channel to send output to
     ///
     /// # Returns
     ///
-    /// Returns the command's exit code, or an error if execution failed.
+    /// Returns how the command has ended, or an error if execution failed.
     ///
     /// # Exit Codes
     ///
@@ -253,8 +260,10 @@ impl CommandExecutor {
         &self,
         command: &str,
         user_info: &UserInfo,
+        terminal: Option<ShellSession>,
+        input: ClientInput,
         output: &ChannelOutput,
-    ) -> Result<i32> {
+    ) -> Result<ProgramEnd> {
         // Validate command against blocked/allowed lists
         if let Err(e) = self.validate_command(command) {
             tracing::warn!(
@@ -266,7 +275,7 @@ impl CommandExecutor {
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
             let _ = output.send(OutputStream::Stderr, error_msg).await;
-            return Ok(EXIT_CODE_REJECTED);
+            return Ok(EXIT_CODE_REJECTED.into());
         }
 
         tracing::info!(
@@ -275,25 +284,21 @@ impl CommandExecutor {
             "Executing command"
         );
 
-        let directory = self.config.working_dir.as_ref();
-        let mut child = program::shell(
-            user_info,
-            &self.config.env,
-            None,
-            directory.unwrap_or(&user_info.home_dir),
-            program::Use::Command(command),
-        )
-        .and_then(|mut command| {
-            command.stdin(Stdio::null());
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            Ok(program::spawn(command)?)
-        })
-        .context("Failed to spawn command")?;
-
         let limit = self.config.timeout();
-        let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {
+        let end = match terminal {
+            Some(terminal) => {
+                self.run_on_terminal(command, user_info, terminal, input, output, limit)
+                    .await?
+            }
+            None => {
+                let mut child = self.spawn_with_pipes(command, user_info)?;
+                let status = run_with_pipes(&mut child, Some(input), output, limit).await?;
+                status.map(ProgramEnd::from)
+            }
+        };
+        let Some(end) = end else {
             if output.is_stopped() {
-                return Ok(EXIT_CODE_TIMEOUT);
+                return Ok(EXIT_CODE_TIMEOUT.into());
             }
             tracing::warn!(
                 user = %user_info.username,
@@ -307,18 +312,55 @@ impl CommandExecutor {
             );
             let send = output.send(OutputStream::Stderr, message);
             let _ = tokio::time::timeout(OUTPUT_GRACE, send).await;
-            return Ok(EXIT_CODE_TIMEOUT);
+            return Ok(EXIT_CODE_TIMEOUT.into());
         };
 
-        let exit_code = exit_status.code().unwrap_or(1);
-        tracing::debug!(
-            user = %user_info.username,
-            command = %command,
-            exit_code = %exit_code,
-            "Command completed"
-        );
+        tracing::debug!(user = %user_info.username, %command, ?end, "Command completed");
+        Ok(end)
+    }
 
-        Ok(exit_code)
+    /// Where commands of `user_info` start.
+    fn directory<'a>(&'a self, user_info: &'a UserInfo) -> &'a Path {
+        let configured = self.config.working_dir.as_deref();
+        configured.unwrap_or(&user_info.home_dir)
+    }
+
+    fn spawn_with_pipes(&self, command: &str, user_info: &UserInfo) -> Result<Child> {
+        let mut command = program::shell(
+            user_info,
+            &self.config.env,
+            None,
+            self.directory(user_info),
+            program::Use::Command(command),
+        )?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        program::spawn(command).context("Failed to spawn command")
+    }
+
+    /// `None` if the time is over.
+    async fn run_on_terminal(
+        &self,
+        command: &str,
+        user_info: &UserInfo,
+        mut terminal: ShellSession,
+        input: ClientInput,
+        output: &ChannelOutput,
+        limit: Option<Duration>,
+    ) -> Result<Option<ProgramEnd>> {
+        let directory = self.directory(user_info);
+        terminal
+            .spawn_command(user_info, &self.config.env, directory, command)
+            .await?;
+        let child = terminal
+            .take_child()
+            .context("The command has no process")?;
+        // This holds the terminal, which has to end with the client.
+        let pty = Arc::clone(terminal.pty());
+        drop(terminal);
+        Ok(run_shell_io(input, pty, child, output, limit).await)
     }
 
     /// Validate command against allowed/blocked lists.

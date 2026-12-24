@@ -56,16 +56,20 @@
 //! );
 //! ```
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use bytes::{Buf as _, Bytes};
+use nix::sys::time::TimeSpec;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::attributes::{Changes, Target, set_times};
 use super::confine::resolve_inside;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
+use super::reason::reason_of_system;
 use crate::shared::auth_types::UserInfo;
 
 /// The name of the command that a client sends.
@@ -147,14 +151,81 @@ impl Reader {
         anyhow::bail!("Client error: {message}")
     }
 
-    /// Wait until the client agrees.
-    async fn confirmation(&mut self) -> Result<()> {
-        match self.answer().await? {
-            None => Ok(()),
-            Some(message) => anyhow::bail!("Client error: {message}"),
+    /// Drop `count` bytes of a file.
+    async fn skip(&mut self, mut count: u64) -> Result<()> {
+        while count > 0 {
+            count -= self.part_of(count).await?.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// The next part of a file, of which `remaining` bytes are missing.
+    async fn part_of(&mut self, remaining: u64) -> Result<Bytes> {
+        let max = usize::try_from(remaining).unwrap_or(usize::MAX);
+        let part = self.take(max).await;
+        part.context("Connection closed while receiving file")
+    }
+}
+
+/// A file or directory of a transfer.
+#[derive(Clone, Debug)]
+struct Place {
+    /// On the server.
+    path: PathBuf,
+    /// As the client gave it. Only this one goes into messages for the client.
+    shown: PathBuf,
+}
+
+impl Place {
+    /// An entry of this directory.
+    fn join(&self, name: impl AsRef<Path>) -> Self {
+        Self {
+            path: self.path.join(&name),
+            shown: self.shown.join(&name),
         }
     }
 }
+
+/// A directory that is received.
+struct Directory {
+    place: Place,
+    /// Set after everything is in it.
+    mode: Option<u32>,
+    times: Option<Times>,
+}
+
+/// When a file was used and changed last.
+#[derive(Clone, Copy, Debug)]
+struct Times {
+    accessed: TimeSpec,
+    modified: TimeSpec,
+}
+
+/// The time preservation header of `metadata`. The protocol has no times before
+/// 1970.
+fn times_header(metadata: &std::fs::Metadata) -> String {
+    let (modified, accessed) = (metadata.mtime().max(0), metadata.atime().max(0));
+    format!("T{modified} 0 {accessed} 0\n")
+}
+
+/// Why something failed, for the client. An error that does not come from the
+/// system may contain paths of the server.
+fn reason(error: &anyhow::Error) -> String {
+    if let Some(ForClient(reason)) = error.downcast_ref() {
+        return (*reason).to_string();
+    }
+    let error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    error
+        .and_then(reason_of_system)
+        .unwrap_or_else(|| "Permission denied".to_string())
+}
+
+/// A reason of the server itself, without a path.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ForClient(&'static str);
 
 /// SCP operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,10 +480,10 @@ pub struct ScpHandler {
     /// Used by `receive_file` to decide whether to append the source filename
     /// to a single-file destination.
     target_is_directory: bool,
-    /// Stored times for the next file (mtime, atime).
-    stored_times: Option<(u64, u64)>,
-    /// The client could not read all of a file that it sent.
-    is_incomplete: bool,
+    /// The times of the next file.
+    stored_times: Option<Times>,
+    /// Something was not transferred, and one of both sides has told the other.
+    has_errors: bool,
 }
 
 impl ScpHandler {
@@ -454,7 +525,7 @@ impl ScpHandler {
             preserve_times: false,
             target_is_directory: false,
             stored_times: None,
-            is_incomplete: false,
+            has_errors: false,
         }
     }
 
@@ -580,29 +651,40 @@ impl ScpHandler {
 
     /// Run sink mode (receive files from client).
     async fn run_sink(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
-        // Resolve the target path
-        let target = match self.resolve_path(&self.target_path) {
-            Ok(target) => target,
+        let mut top = match self.resolve_path(&self.target_path) {
+            Ok(path) => Place {
+                path,
+                shown: self.target_path.clone(),
+            },
             Err(error) => return self.refuse_path(output, error).await,
         };
+        if !top.path.is_dir() {
+            if self.target_is_directory {
+                // The error for a missing one is that of the system.
+                let error = match fs::metadata(&top.path).await {
+                    Ok(_) => std::io::Error::from_raw_os_error(nix::libc::ENOTDIR),
+                    Err(error) => error,
+                };
+                return self.refuse_path(output, error.into()).await;
+            }
+            if self.target_path.as_os_str().as_bytes().ends_with(b"/") {
+                // `name/` is no name for a new file. The system says so.
+                top.path.push("");
+            }
+        }
 
         // Send initial ready signal
         self.send_ok(output).await?;
 
-        let mut current_dir = target.clone();
-
-        // Stack for tracking directory nesting
-        let mut dir_stack: Vec<PathBuf> = vec![target.clone()];
+        // The directories that the client is in, without the target.
+        let mut open: Vec<Directory> = Vec::new();
 
         loop {
             // Read until we have a complete line or command
             let line = match input.line().await {
                 Ok(Some(line)) => line,
                 Ok(None) => break, // EOF
-                Err(e) => {
-                    self.send_error(output, &e.to_string()).await?;
-                    return Err(e);
-                }
+                Err(e) => return self.end_with_error(output, e).await,
             };
 
             if line.is_empty() {
@@ -612,119 +694,182 @@ impl ScpHandler {
             let first_byte = line.as_bytes()[0];
 
             match first_byte {
-                b'C' => {
-                    // File: C<mode> <size> <filename>
-                    // At top level (dir_stack.len() == 1) we honor the
-                    // single-file vs. directory distinction. Inside a
-                    // recursively descended directory, the filename always
-                    // joins to the current directory.
-                    let at_top_level = dir_stack.len() == 1;
-                    if let Err(e) = self
-                        .receive_file(&line, &current_dir, at_top_level, output, input)
-                        .await
-                    {
-                        tracing::error!("Error receiving file: {}", e);
-                        self.send_error(output, &e.to_string()).await?;
-                        return Err(e);
+                b'C' | b'D' => {
+                    let (mode, size, name) = match self.parse_header(&line) {
+                        Ok(header) => header,
+                        Err(e) => return self.end_with_error(output, e).await,
+                    };
+                    // The target is a directory for the files, or the new name
+                    // of the only one.
+                    let place = match open.last() {
+                        Some(directory) => directory.place.join(name),
+                        None if top.path.is_dir() => top.join(name),
+                        None => top.clone(),
+                    };
+                    if first_byte == b'C' {
+                        self.receive_file(mode, size, place, output, input).await?;
+                        continue;
                     }
-                }
-                b'D' => {
-                    // Directory: D<mode> 0 <dirname>
                     if !self.recursive {
-                        self.send_error(output, "Recursive mode not enabled")
-                            .await?;
-                        anyhow::bail!("Recursive mode not enabled");
+                        let error = anyhow::anyhow!("Recursive mode not enabled");
+                        return self.end_with_error(output, error).await;
                     }
-
-                    match self.enter_directory(&line, &current_dir).await {
-                        Ok(new_dir) => {
-                            dir_stack.push(new_dir.clone());
-                            current_dir = new_dir;
+                    let times = self.stored_times.take();
+                    match self.enter_directory(mode, times, place.clone()).await {
+                        Ok(directory) => {
+                            open.push(directory);
                             self.send_ok(output).await?;
                         }
-                        Err(e) => {
-                            self.send_error(output, &e.to_string()).await?;
-                            return Err(e);
-                        }
+                        // The client leaves it out then.
+                        Err(e) => self.report(output, &place.shown, &e).await?,
                     }
                 }
                 b'E' => {
                     // End of directory
-                    if dir_stack.len() > 1 {
-                        dir_stack.pop();
-                        current_dir = dir_stack.last().cloned().unwrap_or(target.clone());
+                    if let Some(directory) = open.pop()
+                        && let Err(e) = self.leave_directory(&directory).await
+                    {
+                        self.report(output, &directory.place.shown, &e).await?;
+                        continue;
                     }
                     self.send_ok(output).await?;
                 }
                 b'T' => {
                     // Preserve times: T<mtime> 0 <atime> 0
-                    if self.preserve_times
-                        && let Err(e) = self.parse_times(&line)
-                    {
-                        tracing::warn!("Error parsing times: {}", e);
+                    if self.preserve_times {
+                        self.stored_times = match Self::parse_times(&line) {
+                            Ok(times) => Some(times),
+                            Err(e) => return self.end_with_error(output, e).await,
+                        };
                     }
                     self.send_ok(output).await?;
                 }
                 SCP_WARNING => {
                     // The client could not open a file and goes on with the next.
                     tracing::warn!("SCP client error: {}", &line[1..]);
-                    self.is_incomplete = true;
+                    self.has_errors = true;
                 }
                 SCP_ERROR => anyhow::bail!("Client error: {}", &line[1..]),
                 _ => {
                     tracing::warn!("Unknown SCP command: {:?}", line);
-                    self.send_error(output, "Unknown command").await?;
+                    let error = anyhow::anyhow!("Unknown command");
+                    return self.end_with_error(output, error).await;
                 }
             }
         }
 
-        if self.is_incomplete {
-            anyhow::bail!("The client could not read all files");
+        if !open.is_empty() {
+            anyhow::bail!("Connection closed inside a directory");
         }
+        self.result()
+    }
+
+    /// The end of a transfer that went on to its end.
+    fn result(&self) -> Result<()> {
+        anyhow::ensure!(!self.has_errors, "Not all files were transferred");
         Ok(())
+    }
+
+    /// The mode, the size and the name of a file or directory header:
+    /// `C<mode> <size> <name>`.
+    fn parse_header<'a>(&self, header: &'a str) -> Result<(u32, u64, &'a str)> {
+        let parts: Vec<&str> = header[1..].splitn(3, ' ').collect();
+        let [mode, size, name] = parts[..] else {
+            anyhow::bail!("Invalid header");
+        };
+        let mode = u32::from_str_radix(mode, 8).context("Invalid mode")?;
+        let size = size.parse().context("Invalid size")?;
+
+        // Security: validate the name
+        if name.is_empty() || name.contains('/') || name == ".." || name == "." {
+            anyhow::bail!("Invalid filename");
+        }
+        // Security: mask mode to only allow standard permission bits
+        // Prevents setuid (04000), setgid (02000), and sticky (01000) bits
+        Ok((mode & 0o777, size, name))
     }
 
     /// Receive a single file.
     ///
-    /// `at_top_level` indicates the C-record is for the top-level destination
-    /// supplied by the client, not a file inside a recursively descended
-    /// directory. At top level, the destination might be either a file
-    /// (e.g. `scp local.bin host:/tmp/dest.bin`) or a directory (e.g.
-    /// `scp local.bin host:/tmp/dest/`); the source filename should only be
-    /// appended in the directory case.
+    /// The client learns of an error of the file, and goes on with the next
+    /// one. Any other error ends the transfer.
     async fn receive_file(
         &mut self,
-        header: &str,
-        target_dir: &Path,
-        at_top_level: bool,
+        mode: u32,
+        size: u64,
+        place: Place,
         output: &ChannelOutput,
         input: &mut Reader,
     ) -> Result<()> {
-        // Parse header: C<mode> <size> <filename>
-        // Remove the 'C' prefix
-        let header = &header[1..];
-        let parts: Vec<&str> = header.splitn(3, ' ').collect();
+        let times = self.stored_times.take();
+        // The client sends the data only after it knows that there is a place
+        // for them.
+        let (mut file, path) = match self.create_file(mode, size, &place.path).await {
+            Ok(created) => created,
+            Err(e) => return self.report(output, &place.shown, &e).await,
+        };
+        self.send_ok(output).await?;
 
-        if parts.len() != 3 {
-            anyhow::bail!("Invalid file header: {}", header);
+        // Receive file data
+        let mut remaining = size;
+        let mut written = Ok(());
+        while remaining > 0 {
+            let data = input.part_of(remaining).await?;
+            remaining -= data.len() as u64;
+            if let Err(error) = file.write_all(&data).await {
+                written = Err(error);
+                break;
+            }
+        }
+        // The client sends the rest nevertheless.
+        input.skip(remaining).await?;
+        if written.is_ok() {
+            written = file.flush().await;
         }
 
-        let raw_mode = u32::from_str_radix(parts[0], 8)
-            .with_context(|| format!("Invalid mode: {}", parts[0]))?;
-        // Security: mask mode to only allow standard permission bits
-        // Prevents setuid (04000), setgid (02000), and sticky (01000) bits
-        let mode = raw_mode & 0o777;
+        let changes = Changes {
+            mode: Some(mode),
+            accessed: times.map(|times| times.accessed),
+            modified: times.map(|times| times.modified),
+            ..Changes::default()
+        };
+        let file = file.into_std().await;
+        let finished = tokio::task::spawn_blocking(move || {
+            written?;
+            let target = Target::File(file);
+            changes.apply(&target)?;
+            // Some file systems tell only now that there is no room.
+            match target {
+                Target::File(file) => Ok(nix::unistd::close(file)?),
+                Target::Path(_) => Ok::<_, std::io::Error>(()),
+            }
+        });
+        let finished = finished.await.context("Cannot finish the file")?;
 
-        let size: u64 = parts[1]
-            .parse()
-            .with_context(|| format!("Invalid size: {}", parts[1]))?;
-        let filename = parts[2].trim();
-
-        // Security: validate filename
-        if filename.contains('/') || filename == ".." || filename == "." {
-            anyhow::bail!("Invalid filename");
+        // After the data, the client tells whether it could read the whole file,
+        // and goes on with the next one.
+        if let Some(message) = input.answer().await? {
+            tracing::warn!(path = %path.display(), %message, "The client could not read all");
+            self.has_errors = true;
+        }
+        if let Err(error) = finished {
+            return self.report(output, &place.shown, &error.into()).await;
         }
 
+        // Send success
+        self.send_ok(output).await?;
+
+        tracing::info!(
+            user = %self.user_info.username,
+            path = %path.display(),
+            "File received successfully"
+        );
+
+        Ok(())
+    }
+
+    /// Open the file at `path` for new content of this `size`.
+    async fn create_file(&self, mode: u32, size: u64, path: &Path) -> Result<(File, PathBuf)> {
         // Check file size limit
         if size > MAX_FILE_SIZE {
             tracing::warn!(
@@ -734,27 +879,15 @@ impl ScpHandler {
                 max_size = %MAX_FILE_SIZE,
                 "Security: file size limit exceeded"
             );
-            anyhow::bail!("File too large");
+            return Err(ForClient("File too large").into());
         }
-
-        // Decide whether to treat the resolved target as a directory and
-        // append the source filename, or write directly to it as a single
-        // file. This is the fix for the "filename appended to single-file
-        // destination" bug.
-        let target_path =
-            if at_top_level && !self.target_is_directory && !self.recursive && !target_dir.is_dir()
-            {
-                // Single-file destination: write directly to the resolved path.
-                target_dir.to_path_buf()
-            } else {
-                // Directory destination (existing dir, `-d`/`-r` flag, or nested
-                // descent): append the source filename.
-                target_dir.join(filename)
-            };
 
         // The name may be that of a link. Without chroot, the OS handles access
         // checks.
-        let target_path = self.inside_root(target_path)?;
+        let mut target_path = self.inside_root(path.to_path_buf())?;
+        if path.as_os_str().as_bytes().ends_with(b"/") {
+            target_path.push("");
+        }
 
         tracing::info!(
             user = %self.user_info.username,
@@ -764,142 +897,101 @@ impl ScpHandler {
             "Receiving file"
         );
 
-        // Send ready signal
-        self.send_ok(output).await?;
-
-        // Create/open the file
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&target_path)
-            .await
-            .with_context(|| format!("Failed to create file: {}", target_path.display()))?;
-
-        // Receive file data
-        let mut remaining = size;
-        while remaining > 0 {
-            let max = usize::try_from(remaining).unwrap_or(usize::MAX);
-            let data = input
-                .take(max)
-                .await
-                .context("Connection closed while receiving file")?;
-            file.write_all(&data).await?;
-            remaining -= data.len() as u64;
-        }
-
-        file.flush().await?;
-        drop(file);
-
-        // Set permissions
-        #[cfg(unix)]
-        {
-            fs::set_permissions(&target_path, std::fs::Permissions::from_mode(mode)).await?;
-        }
-
-        // Set times if preserved
-        if let Some((mtime, atime)) = self.stored_times.take() {
-            // Note: Setting times requires the filetime crate or nix
-            // For now we just log the intention
-            tracing::debug!(
-                path = %target_path.display(),
-                mtime = mtime,
-                atime = atime,
-                "Would set file times (not implemented)"
-            );
-        }
-
-        // After the data, the client tells whether it could read the whole file,
-        // and goes on with the next one.
-        if let Some(message) = input.answer().await? {
-            tracing::warn!(path = %target_path.display(), %message, "The client could not read all");
-            self.is_incomplete = true;
-        }
-
-        // Send success
-        self.send_ok(output).await?;
-
-        tracing::info!(
-            user = %self.user_info.username,
-            path = %target_path.display(),
-            "File received successfully"
-        );
-
-        Ok(())
+            .await?;
+        Ok((file, target_path))
     }
 
     /// Enter a directory (create if needed).
-    async fn enter_directory(&self, header: &str, current_dir: &Path) -> Result<PathBuf> {
-        // Parse header: D<mode> 0 <dirname>
-        let header = &header[1..]; // Remove 'D'
-        let parts: Vec<&str> = header.splitn(3, ' ').collect();
-
-        if parts.len() != 3 {
-            anyhow::bail!("Invalid directory header: {}", header);
-        }
-
-        let mode = u32::from_str_radix(parts[0], 8)
-            .with_context(|| format!("Invalid mode: {}", parts[0]))?;
-        let dirname = parts[2].trim();
-
-        // Security: validate dirname
-        if dirname.contains('/') || dirname == ".." || dirname == "." {
-            anyhow::bail!("Invalid directory name: {}", dirname);
-        }
-
-        let new_dir = current_dir.join(dirname);
+    async fn enter_directory(
+        &self,
+        mode: u32,
+        times: Option<Times>,
+        place: Place,
+    ) -> Result<Directory> {
         // The name may be that of a link. Without chroot, the OS enforces access
         // via filesystem perms.
-        let new_dir = self.inside_root(new_dir)?;
-
-        // Mask mode to only allow standard permission bits (no setuid/setgid/sticky)
-        let safe_mode = mode & 0o777;
+        let path = self.inside_root(place.path)?;
+        let mut directory = Directory {
+            place: Place {
+                path,
+                shown: place.shown,
+            },
+            mode: None,
+            times,
+        };
+        let path = &directory.place.path;
 
         tracing::debug!(
             user = %self.user_info.username,
-            path = %new_dir.display(),
-            mode = format!("{:04o}", safe_mode),
+            path = %path.display(),
+            mode = format!("{:04o}", mode),
             "Entering directory"
         );
 
         // Create directory atomically - handles race conditions safely
         // If directory already exists, that's fine; we just continue
-        match fs::create_dir(&new_dir).await {
+        match fs::create_dir(path).await {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    fs::set_permissions(&new_dir, std::fs::Permissions::from_mode(safe_mode))
-                        .await?;
-                }
+                // Without these bits, nothing could be put into it.
+                let until_filled = mode | 0o700;
+                fs::set_permissions(path, std::fs::Permissions::from_mode(until_filled)).await?;
+                directory.mode = (mode != until_filled).then_some(mode);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Directory already exists, which is acceptable
+                if !fs::metadata(path).await?.is_dir() {
+                    return Err(std::io::Error::from_raw_os_error(nix::libc::ENOTDIR).into());
+                }
+                directory.mode = self.preserve_times.then_some(mode);
             }
             Err(e) => return Err(e.into()),
         }
 
-        Ok(new_dir)
+        Ok(directory)
+    }
+
+    /// Give a directory its times and mode, which its content would have
+    /// changed or needed.
+    async fn leave_directory(&self, directory: &Directory) -> Result<()> {
+        let path = &directory.place.path;
+        if let Some(times) = directory.times {
+            set_times(path, times.accessed, times.modified)?;
+        }
+        if let Some(mode) = directory.mode {
+            fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
+        }
+        Ok(())
     }
 
     /// Parse time preservation header.
-    fn parse_times(&mut self, header: &str) -> Result<()> {
-        // Format: T<mtime> 0 <atime> 0
-        let header = &header[1..]; // Remove 'T'
-        let parts: Vec<&str> = header.split_whitespace().collect();
-
-        if parts.len() >= 3 {
-            let mtime: u64 = parts[0].parse()?;
-            let atime: u64 = parts[2].parse()?;
-            self.stored_times = Some((mtime, atime));
-        }
-
-        Ok(())
+    fn parse_times(header: &str) -> Result<Times> {
+        // Format: T<mtime> <microseconds> <atime> <microseconds>
+        let parts = header[1..].split_whitespace().map(str::parse::<i64>);
+        let parts: Vec<i64> = parts.collect::<Result<_, _>>().context("Invalid times")?;
+        let time = |seconds: i64, microseconds: i64| {
+            let is_valid = seconds >= 0 && (0..1_000_000).contains(&microseconds);
+            is_valid.then(|| TimeSpec::new(seconds as _, (microseconds * 1000) as _))
+        };
+        let times = match parts[..] {
+            [modified, modified_micros, accessed, accessed_micros] => {
+                time(modified, modified_micros).zip(time(accessed, accessed_micros))
+            }
+            _ => None,
+        };
+        let (modified, accessed) = times.context("Invalid times")?;
+        Ok(Times { accessed, modified })
     }
 
     /// Run source mode (send files to client).
     async fn run_source(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
         // Wait for ready signal from client
-        input.confirmation().await?;
+        if let Some(message) = input.answer().await? {
+            anyhow::bail!("Client error: {message}");
+        }
 
         // Resolve the source path, and check if it exists
         let found = async {
@@ -907,42 +999,64 @@ impl ScpHandler {
             let metadata = fs::symlink_metadata(&source).await?;
             anyhow::Ok((source, metadata))
         };
-        let (source, metadata) = match found.await {
+        let (path, metadata) = match found.await {
             Ok(found) => found,
             Err(error) => return self.refuse_path(output, error).await,
+        };
+        let source = Place {
+            path,
+            shown: self.target_path.clone(),
         };
 
         if metadata.is_dir() {
             if self.recursive {
                 self.send_directory(output, &source, input).await?;
             } else {
-                self.send_error(output, "Is a directory").await?;
-                anyhow::bail!("Source is a directory but recursive mode not enabled");
+                let error = std::io::Error::from_raw_os_error(nix::libc::EISDIR);
+                return self.refuse_path(output, error.into()).await;
             }
         } else if metadata.is_file() {
             self.send_file(output, &source, input).await?;
         } else {
-            self.send_error(output, "Not a regular file").await?;
-            anyhow::bail!("Source is not a regular file");
+            let error = ForClient("Not a regular file");
+            return self.refuse_path(output, error.into()).await;
         }
 
-        Ok(())
+        self.result()
     }
 
-    /// Send a single file to the client.
+    /// Whether the client agrees to the last header. Otherwise it leaves out
+    /// this file or directory, and has said why.
+    async fn is_accepted(&mut self, place: &Place, input: &mut Reader) -> Result<bool> {
+        let Some(message) = input.answer().await? else {
+            return Ok(true);
+        };
+        tracing::warn!(path = %place.path.display(), %message, "The client refuses a file");
+        self.has_errors = true;
+        Ok(false)
+    }
+
+    /// Send a single file to the client. It learns of an error of the file. Any
+    /// other error ends the transfer.
     async fn send_file(
-        &self,
+        &mut self,
         output: &ChannelOutput,
-        path: &Path,
+        place: &Place,
         input: &mut Reader,
     ) -> Result<()> {
-        let metadata = fs::metadata(path).await?;
+        let path = &place.path;
+        // Before the header, so that the client creates no file in vain.
+        let opened = async {
+            let file = File::open(path).await?;
+            let metadata = file.metadata().await?;
+            anyhow::Ok((file, metadata))
+        };
+        let (mut file, metadata) = match opened.await {
+            Ok(opened) => opened,
+            Err(error) => return self.report(output, &place.shown, &error).await,
+        };
         let size = metadata.len();
-
-        #[cfg(unix)]
         let mode = metadata.permissions().mode() & 0o777;
-        #[cfg(not(unix))]
-        let mode = 0o644;
 
         let filename = path
             .file_name()
@@ -959,22 +1073,11 @@ impl ScpHandler {
 
         // Send time if preserving
         if self.preserve_times {
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let atime = metadata
-                .accessed()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(output, time_header.as_bytes()).await?;
-            input.confirmation().await?;
+            let times = times_header(&metadata);
+            self.send_data(output, times.as_bytes()).await?;
+            if !self.is_accepted(place, input).await? {
+                return Ok(());
+            }
         }
 
         // Send file header
@@ -982,49 +1085,75 @@ impl ScpHandler {
         self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        input.confirmation().await?;
-
-        // Exactly as many bytes as announced, also if the file changes meanwhile
-        let mut file = File::open(path).await?.take(size);
-        let mut buffer = vec![0u8; BUFFER_SIZE];
-        let mut remaining = size;
-        while remaining > 0 {
-            let n = file.read(&mut buffer).await?;
-            if n == 0 {
-                anyhow::bail!("The file became shorter while it was sent");
-            }
-            self.send_data(output, &buffer[..n]).await?;
-            remaining -= n as u64;
+        if !self.is_accepted(place, input).await? {
+            return Ok(());
         }
 
-        // Send trailing null byte
-        self.send_data(output, &[SCP_OK]).await?;
+        // Exactly as many bytes as announced, also if the file changes meanwhile
+        // or cannot be read: the client waits for all of them.
+        let mut buffer = vec![0u8; BUFFER_SIZE];
+        let mut remaining = size;
+        let mut failure = None;
+        while remaining > 0 {
+            let count = usize::try_from(remaining).unwrap_or(usize::MAX);
+            let part = &mut buffer[..count.min(BUFFER_SIZE)];
+            let count = if failure.is_some() {
+                part.len()
+            } else {
+                let read = file.read(part).await;
+                let error = match read {
+                    Ok(0) => ForClient("The file became shorter while it was sent").into(),
+                    Ok(count) => {
+                        self.send_data(output, &part[..count]).await?;
+                        remaining -= count as u64;
+                        continue;
+                    }
+                    Err(error) => anyhow::Error::from(error),
+                };
+                failure = Some(error);
+                part.fill(0);
+                part.len()
+            };
+            self.send_data(output, &part[..count]).await?;
+            remaining -= count as u64;
+        }
+
+        // Tell whether these were the bytes of the file
+        match &failure {
+            None => self.send_ok(output).await?,
+            Some(error) => self.report(output, &place.shown, error).await?,
+        }
 
         // Wait for final acknowledgment
-        input.confirmation().await?;
-
-        tracing::info!(
-            user = %self.user_info.username,
-            path = %path.display(),
-            "File sent successfully"
-        );
+        if self.is_accepted(place, input).await? && failure.is_none() {
+            tracing::info!(
+                user = %self.user_info.username,
+                path = %path.display(),
+                "File sent successfully"
+            );
+        }
 
         Ok(())
     }
 
-    /// Send a directory and its contents recursively.
+    /// Send a directory and its contents recursively. The client learns of an
+    /// entry that cannot be sent, and gets the others.
     async fn send_directory(
-        &self,
+        &mut self,
         output: &ChannelOutput,
-        path: &Path,
+        place: &Place,
         input: &mut Reader,
     ) -> Result<()> {
-        let metadata = fs::metadata(path).await?;
-
-        #[cfg(unix)]
+        let path = &place.path;
+        let opened = async {
+            let metadata = fs::metadata(path).await?;
+            anyhow::Ok((metadata, fs::read_dir(path).await?))
+        };
+        let (metadata, mut entries) = match opened.await {
+            Ok(opened) => opened,
+            Err(error) => return self.report(output, &place.shown, &error).await,
+        };
         let mode = metadata.permissions().mode() & 0o777;
-        #[cfg(not(unix))]
-        let mode = 0o755;
 
         let dirname = path
             .file_name()
@@ -1040,22 +1169,11 @@ impl ScpHandler {
 
         // Send time if preserving
         if self.preserve_times {
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let atime = metadata
-                .accessed()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(output, time_header.as_bytes()).await?;
-            input.confirmation().await?;
+            let times = times_header(&metadata);
+            self.send_data(output, times.as_bytes()).await?;
+            if !self.is_accepted(place, input).await? {
+                return Ok(());
+            }
         }
 
         // Send directory header
@@ -1063,18 +1181,34 @@ impl ScpHandler {
         self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        input.confirmation().await?;
+        if !self.is_accepted(place, input).await? {
+            return Ok(());
+        }
 
         // Send directory contents
-        let mut entries = fs::read_dir(path).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let entry_path = entry.path();
-            let entry_meta = fs::symlink_metadata(&entry_path).await?;
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    self.report(output, &place.shown, &error.into()).await?;
+                    break;
+                }
+            };
+            let entry_place = place.join(entry.file_name());
+            let entry_meta = match fs::symlink_metadata(&entry_place.path).await {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    self.report(output, &entry_place.shown, &error.into())
+                        .await?;
+                    continue;
+                }
+            };
 
             // Skip symlinks for security
             if entry_meta.is_symlink() {
                 tracing::debug!(
-                    path = %entry_path.display(),
+                    path = %entry_place.path.display(),
                     "Skipping symlink"
                 );
                 continue;
@@ -1083,15 +1217,18 @@ impl ScpHandler {
             if entry_meta.is_dir() {
                 // Recurse into subdirectory
                 // Use Box::pin to allow recursion
-                Box::pin(self.send_directory(output, &entry_path, input)).await?;
+                Box::pin(self.send_directory(output, &entry_place, input)).await?;
             } else if entry_meta.is_file() {
-                self.send_file(output, &entry_path, input).await?;
+                self.send_file(output, &entry_place, input).await?;
+            } else {
+                let error = ForClient("Not a regular file").into();
+                self.report(output, &entry_place.shown, &error).await?;
             }
         }
 
         // Send end of directory marker
         self.send_data(output, b"E\n").await?;
-        input.confirmation().await?;
+        self.is_accepted(place, input).await?;
 
         Ok(())
     }
@@ -1109,24 +1246,38 @@ impl ScpHandler {
         self.send_data(output, &[SCP_OK]).await
     }
 
-    /// Send error status with message.
-    async fn send_error(&self, output: &ChannelOutput, message: &str) -> Result<()> {
-        let error_msg = format!("{}{}\n", char::from(SCP_ERROR), message);
-        self.send_data(output, error_msg.as_bytes()).await
+    /// Tell the client why the transfer ends, which is an error of the protocol.
+    async fn end_with_error(&self, output: &ChannelOutput, error: anyhow::Error) -> Result<()> {
+        let message = format!("{}scp: {error}\n", char::from(SCP_ERROR));
+        self.send_data(output, message.as_bytes()).await?;
+        Err(error)
     }
 
-    /// Tell the client why the path that it asked for cannot be used, in the
-    /// words of OpenSSH. Otherwise its `scp` fails without a message.
-    async fn refuse_path(&self, output: &ChannelOutput, error: anyhow::Error) -> Result<()> {
-        use std::io::ErrorKind;
-        let reason = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
-            Some(ErrorKind::NotFound) => "No such file or directory",
-            // Other reasons may contain paths of the server.
-            _ => "Permission denied",
-        };
-        let path = name_for_header(&self.target_path.to_string_lossy());
-        let message = format!("scp: {path}: {reason}");
-        self.send_error(output, &message).await?;
+    /// Tell the client what is wrong with one file or directory. The transfer
+    /// goes on, and ends with a failure.
+    async fn report(
+        &mut self,
+        output: &ChannelOutput,
+        shown: &Path,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        self.has_errors = true;
+        tracing::warn!(
+            user = %self.user_info.username,
+            path = %shown.display(),
+            "SCP cannot transfer a file: {error:#}"
+        );
+        let path = name_for_header(&shown.to_string_lossy());
+        let reason = reason(error);
+        let message = format!("{}scp: {path}: {reason}\n", char::from(SCP_WARNING));
+        self.send_data(output, message.as_bytes()).await
+    }
+
+    /// Tell the client why the path that it asked for cannot be used, which
+    /// ends the transfer.
+    async fn refuse_path(&mut self, output: &ChannelOutput, error: anyhow::Error) -> Result<()> {
+        let path = self.target_path.clone();
+        self.report(output, &path, &error).await?;
         Err(error)
     }
 }
@@ -1394,17 +1545,12 @@ mod tests {
 
     #[test]
     fn test_handler_parse_times() {
-        let user = UserInfo::new("testuser");
-        let mut handler = ScpHandler::new(
-            ScpMode::Sink,
-            PathBuf::from("/tmp"),
-            user,
-            Some(PathBuf::from("/home/testuser")),
-            PathBuf::from("/home/testuser"),
-        );
-
-        handler.parse_times("T1234567890 0 1234567800 0").unwrap();
-        assert_eq!(handler.stored_times, Some((1234567890, 1234567800)));
+        let times = ScpHandler::parse_times("T1234567890 5 1234567800 0").unwrap();
+        assert_eq!(times.modified, TimeSpec::new(1_234_567_890, 5000));
+        assert_eq!(times.accessed, TimeSpec::new(1_234_567_800, 0));
+        for header in ["T", "T1 0 2", "T1 0 -2 0", "T1 1000000 2 0", "T1 0 2 0 3"] {
+            assert!(ScpHandler::parse_times(header).is_err(), "{header}");
+        }
     }
 
     // --- Filesystem-backed tests for receive_file destination semantics -----

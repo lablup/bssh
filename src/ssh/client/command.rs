@@ -71,6 +71,27 @@ impl SshClient {
         .await
     }
 
+    /// Name the command in `error`, unless the error is about its end.
+    fn command_error(
+        &self,
+        command: &str,
+        error: crate::ssh::tokio_client::Error,
+    ) -> anyhow::Error {
+        use crate::ssh::tokio_client::Error;
+        let has_started = matches!(
+            error,
+            Error::CommandEndedBySignal(_) | Error::ClosedByServer(_)
+        );
+        let error = anyhow::Error::new(error);
+        if has_started {
+            return error;
+        }
+        error.context(format!(
+            "Failed to execute command '{command}' on {}:{}. The SSH connection was successful but the command could not be executed.",
+            self.host, self.port
+        ))
+    }
+
     async fn finish_with_disconnect<T>(
         &self,
         client: &crate::ssh::tokio_client::Client,
@@ -262,7 +283,7 @@ impl SshClient {
                 tracing::debug!("Executing command with no timeout (unlimited)");
                 Self::execute_resolved_session(client, command, session_policy)
                     .await
-                    .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+                    .map_err(|error| self.command_error(command, error))
             } else {
                 // With timeout
                 let command_timeout = Duration::from_secs(timeout_secs);
@@ -273,7 +294,7 @@ impl SshClient {
                 )
                 .await
                 .with_context(|| format!("Command execution timeout: The command '{}' did not complete within {} seconds on {}:{}", command, timeout_secs, self.host, self.port))?
-                .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+                .map_err(|error| self.command_error(command, error))
             }
         } else {
             // Default timeout if not specified
@@ -285,7 +306,7 @@ impl SshClient {
             )
             .await
             .with_context(|| format!("Command execution timeout: The command '{}' did not complete within 5 minutes on {}:{}", command, self.host, self.port))?
-            .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+            .map_err(|error| self.command_error(command, error))
         }
     }
 
@@ -432,8 +453,8 @@ impl SshClient {
                     session_policy,
                     forward_stdin,
                 )
-                    .await
-                    .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+                .await
+                .map_err(|error| self.command_error(command, error))
             } else {
                 // With timeout
                 let command_timeout = Duration::from_secs(timeout_secs);
@@ -453,7 +474,7 @@ impl SshClient {
                 )
                 .await
                 .with_context(|| format!("Command execution timeout: The command '{}' did not complete within {} seconds on {}:{}", command, timeout_secs, self.host, self.port))?
-                .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+                .map_err(|error| self.command_error(command, error))
             }
         } else {
             // Default timeout if not specified
@@ -471,7 +492,7 @@ impl SshClient {
             )
             .await
             .with_context(|| format!("Command execution timeout: The command '{}' did not complete within 5 minutes on {}:{}", command, self.host, self.port))?
-            .with_context(|| format!("Failed to execute command '{}' on {}:{}. The SSH connection was successful but the command could not be executed.", command, self.host, self.port))
+            .map_err(|error| self.command_error(command, error))
         }
     }
 

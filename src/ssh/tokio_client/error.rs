@@ -380,6 +380,11 @@ pub enum Error {
     NoAddressForFamily { host: String, family: AddressFamily },
     #[error("Remote command failed: server did not send an exit status")]
     CommandDidntExit,
+    #[error("The command was ended by signal {0}")]
+    CommandEndedBySignal(String),
+    /// The text of the server, without control characters.
+    #[error("The server closed the connection: {0}")]
+    ClosedByServer(String),
     #[error("Host key verification failed")]
     ServerCheckFailed,
     /// The host key is refused for a reason that has no error of its own.
@@ -593,6 +598,8 @@ impl Error {
                 | Self::ProxyUseFdpassUnsupported { .. }
                 | Self::NoAddressForFamily { .. }
                 | Self::CommandDidntExit
+                | Self::CommandEndedBySignal(_)
+                | Self::ClosedByServer(_)
                 | Self::ServerCheckFailed
                 | Self::HostKeyRefused(_)
                 | Self::HostKeyTypeMismatch { .. }

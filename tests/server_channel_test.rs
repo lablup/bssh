@@ -637,10 +637,10 @@ async fn a_shell_delivers_its_last_output() {
     }
 }
 
-/// A command gets no input. What a client sends to it anyway is dropped, and
-/// neither blocks the client nor another channel.
+/// The input of a command that does not read waits in the client. It blocks no
+/// other channel, and the command can end.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
+async fn a_command_that_reads_nothing_blocks_no_other_channel() {
     let server = TestServer::start().await;
     server.script(
         "wait.sh",
@@ -651,13 +651,10 @@ async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
     writer.exec(true, "./wait.sh").await.unwrap();
     read_until(&mut reader, "started").await;
 
-    within(
-        "the unused input",
-        writer.data_bytes(vec![b'x'; 2 * MORE_THAN_A_WINDOW]),
-    )
-    .await
-    .unwrap();
+    let input = vec![b'x'; 2 * MORE_THAN_A_WINDOW];
+    let sent = tokio::spawn(async move { writer.data_bytes(input).await });
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
+    assert!(!sent.is_finished());
 
     std::fs::write(server.home().join("go"), "").unwrap();
     let status = within("the command", async {
@@ -671,6 +668,8 @@ async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
     })
     .await;
     assert_eq!(status, Some(3));
+    // This client goes on waiting for the window of the closed channel.
+    sent.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -729,8 +728,14 @@ async fn a_refused_request_blocks_no_input() {
     .unwrap();
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
 
-    // The channel can still run a program that needs no input.
-    writer.exec(true, "echo hello").await.unwrap();
+    // The channel can still run a program, which gets the input from then on.
+    writer.exec(true, "cat").await.unwrap();
+    within("the start", async {
+        while !matches!(reader.wait().await.unwrap(), ChannelMsg::Success) {}
+    })
+    .await;
+    writer.data_bytes(&b"hello\n"[..]).await.unwrap();
+    writer.eof().await.unwrap();
     let mut output = Vec::new();
     within("the command after the refusal", async {
         while let Some(message) = reader.wait().await {

@@ -266,7 +266,12 @@ impl Running {
             if let Some(status) = self.process.try_wait().unwrap() {
                 break status;
             }
-            assert!(Instant::now() < end, "it does not end: {}", self.shown());
+            assert!(
+                Instant::now() < end,
+                "it does not end after {} bytes: {}",
+                self.stdout.0.lock().unwrap().len(),
+                self.stderr.text()
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         for reader in self.readers.drain(..) {

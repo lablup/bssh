@@ -47,6 +47,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nix::sys::time::TimeSpec;
 use russh_sftp::{
     extensions::{self, LimitsExtension},
     protocol::{
@@ -58,6 +59,7 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use super::attributes::{Changes, Target};
 use super::confine::resolve_inside;
 use crate::shared::auth_types::UserInfo;
 
@@ -587,6 +589,23 @@ impl SftpHandler {
 
         format!("{file_type}{perm_str}  1 {uid:5} {gid:5} {size:10} Jan  1 00:00 {filename}")
     }
+}
+
+/// Set each attribute that the client has sent, or fail. SFTP has no way to
+/// say that only some of them were set.
+async fn change_attributes(target: Target, attrs: &FileAttributes) -> Result<(), SftpError> {
+    let time = |seconds: Option<u32>| seconds.map(|seconds| TimeSpec::new(seconds.into(), 0));
+    let changes = Changes {
+        size: attrs.size,
+        mode: attrs.permissions,
+        accessed: time(attrs.atime),
+        modified: time(attrs.mtime),
+        uid: attrs.uid,
+        gid: attrs.gid,
+    };
+    let result = tokio::task::spawn_blocking(move || changes.apply(&target)).await;
+    result.map_err(|error| SftpError::failure(error.to_string()))??;
+    Ok(())
 }
 
 impl russh_sftp::server::Handler for SftpHandler {
@@ -1273,11 +1292,7 @@ impl russh_sftp::server::Handler for SftpHandler {
 
         async move {
             let path = resolved?;
-
-            // Set permissions if specified
-            if let Some(perms) = attrs.permissions {
-                fs::set_permissions(&path, std::fs::Permissions::from_mode(perms)).await?;
-            }
+            change_attributes(Target::Path(path), &attrs).await?;
 
             Ok(Status {
                 id,
@@ -1298,21 +1313,14 @@ impl russh_sftp::server::Handler for SftpHandler {
         let handles = Arc::clone(&self.handles);
 
         async move {
-            let handles_guard = handles.lock().await;
-            let handle_entry = handles_guard.get(&handle);
-
-            let path = match handle_entry {
-                Some(OpenHandle::File { path, .. }) => path.clone(),
-                Some(OpenHandle::Dir { path, .. }) => path.clone(),
+            let target = match handles.lock().await.get(&handle) {
+                Some(OpenHandle::File { file, .. }) => {
+                    Target::File(file.try_clone().await?.into_std().await)
+                }
+                Some(OpenHandle::Dir { path, .. }) => Target::Path(path.clone()),
                 None => return Err(SftpError::invalid_handle()),
             };
-
-            drop(handles_guard); // Release lock before async I/O
-
-            // Set permissions if specified
-            if let Some(perms) = attrs.permissions {
-                fs::set_permissions(&path, std::fs::Permissions::from_mode(perms)).await?;
-            }
+            change_attributes(target, &attrs).await?;
 
             Ok(Status {
                 id,

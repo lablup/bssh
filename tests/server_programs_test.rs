@@ -633,38 +633,6 @@ fn a_shell_that_does_not_exist_concerns_its_user_only() {
     assert_eq!(status, Some(0), "{errors}");
 }
 
-/// The reason is in the log. The client learns that the server is the cause.
-#[test]
-fn a_client_learns_that_a_program_does_not_start() {
-    if !has_openssh() {
-        return;
-    }
-    let files = Files::new();
-    let mut user = files.user();
-    user["home"] = json!(files.text("nowhere"));
-    let server = Server::start_with(
-        files,
-        json!({ "auth": { "password": { "users": [user] } } }),
-    );
-    for (what, (status, output, errors)) in [
-        ("command", run(server.ssh(&[], "true"))),
-        ("pipes", server.shell(&["-T"], "")),
-        ("terminal", server.shell(&["-tt"], "")),
-    ] {
-        assert_eq!((status, &*output), (Some(1), ""), "{what}: {errors}");
-        assert!(
-            errors.contains("cannot start the shell"),
-            "{what}: {errors}"
-        );
-        assert!(!errors.contains("nowhere"), "{what}: {errors}");
-    }
-    assert!(
-        server.log().contains("There is no directory"),
-        "{}",
-        server.log()
-    );
-}
-
 /// The path is one word of a shell, as in the commands of other clients.
 #[test]
 fn the_path_of_a_transfer_may_have_quotes() {

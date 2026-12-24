@@ -98,6 +98,7 @@
 //! ```
 
 pub mod composite;
+mod home;
 pub mod password;
 pub mod provider;
 pub mod publickey;

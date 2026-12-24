@@ -43,6 +43,7 @@ mod proxy_command;
 mod read_ahead;
 mod security_key_signer;
 mod session;
+mod session_end;
 pub mod sftp_client;
 mod sshfp;
 // `pub(crate)` so the client-facing error message builders in `ssh::client` can

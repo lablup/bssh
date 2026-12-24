@@ -1,0 +1,1119 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The input, the end and the start of commands of bssh-server, with the real
+//! programs that use them.
+
+#![cfg(unix)]
+
+use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
+use russh::client::Msg;
+use russh::{Channel, ChannelMsg};
+use serde_json::json;
+
+#[allow(dead_code)]
+#[path = "common/bssh_server.rs"]
+mod bssh_server;
+#[path = "common/unused_port.rs"]
+mod unused_port;
+use bssh_server::{Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
+
+const LARGE: usize = 32 * 1024 * 1024;
+
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(LIMIT, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("{what} takes too long"),
+    }
+}
+
+/// Whether `name` is there. A test ends without it.
+fn has_program(name: &str) -> bool {
+    let is_there = Path::new("/usr/bin").join(name).exists();
+    if !is_there {
+        eprintln!("skipped: there is no /usr/bin/{name}");
+    }
+    is_there
+}
+
+/// Bytes that no program takes for text, and that differ everywhere.
+fn data(length: usize) -> Vec<u8> {
+    (0..length as u64 / 8 + 1)
+        .flat_map(|index| index.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
+        .take(length)
+        .collect()
+}
+
+/// Run `command` with `input`, which another thread writes meanwhile.
+fn run_with_input(
+    mut command: Command,
+    input: impl Into<Vec<u8>>,
+) -> (Option<i32>, Vec<u8>, String) {
+    command.stdin(Stdio::piped());
+    let mut running = Running::start(command);
+    let mut stdin = running.process.stdin.take().unwrap();
+    let input = input.into();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = running.finish();
+    writer.join().unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), output.stdout, errors)
+}
+
+/// The script `transport`, which is `ssh` for programs that start one.
+fn write_transport(server: &Server) -> String {
+    let ssh = server.files.client("ssh", server.address.port());
+    let words = ssh.get_args().map(|word| word.to_str().unwrap());
+    let words = shell_words::join(words);
+    let line = format!("exec /usr/bin/ssh {words} \"$@\"");
+    server.files.script("transport", &line);
+    server.files.text("transport")
+}
+
+fn local(files: &Files, program: &str, arguments: &[&str]) -> Command {
+    let mut command = Command::new(Path::new("/usr/bin").join(program));
+    files.isolate(&mut command);
+    command
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .args(arguments);
+    command
+}
+
+/// `bssh` with the key of the user.
+fn bssh(files: &Files, arguments: &[&str]) -> Command {
+    let mut bssh = Command::new(env!("CARGO_BIN_EXE_bssh"));
+    files.isolate(&mut bssh);
+    let known_hosts = format!("UserKnownHostsFile={}", files.text("known_hosts"));
+    bssh.args(["-F", "/dev/null", "-o", &known_hosts])
+        .args(["-o", "StrictHostKeyChecking=no", "-i", &files.text("id")])
+        .args(arguments);
+    bssh
+}
+
+fn succeed(command: Command) -> String {
+    let shown = format!("{command:?}");
+    let (status, output, errors) = run(command);
+    assert_eq!(status, Some(0), "{shown}: {output}{errors}");
+    output
+}
+
+#[test]
+fn a_command_reads_the_input_of_its_client() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let (status, output, errors) = run_with_input(server.ssh(&[], "cat"), "hello\n");
+    assert_eq!((status, &*output), (Some(0), &b"hello\n"[..]), "{errors}");
+
+    // More than a window in each direction at once.
+    let input = data(LARGE);
+    let (status, output, errors) = run_with_input(server.ssh(&[], "cat"), &*input);
+    assert_eq!(status, Some(0), "{errors}");
+    assert!(output == input, "{} bytes", output.len());
+
+    let (status, output, _) = run_with_input(server.ssh(&[], "wc -c"), &*input);
+    let count = String::from_utf8(output).unwrap();
+    assert_eq!((status, count.trim()), (Some(0), &*LARGE.to_string()));
+
+    let (status, ..) = run_with_input(server.ssh(&[], "cat > copy"), &*input);
+    assert_eq!(status, Some(0));
+    assert!(std::fs::read(server.files.path("home/copy")).unwrap() == input);
+
+    // The end of the input arrives also if there is none.
+    for options in [&["-n"][..], &[]] {
+        assert_eq!(succeed(server.ssh(options, "wc -c")).trim(), "0");
+    }
+}
+
+#[test]
+fn rsync_copies_in_both_directions() {
+    if !has_openssh() || !has_program("rsync") {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    let transport = write_transport(&server);
+    std::fs::create_dir_all(files.path("from/inner")).unwrap();
+    std::fs::write(files.path("from/a file"), data(3_000_000)).unwrap();
+    std::fs::write(files.path("from/inner/other"), "content").unwrap();
+    let remote = |path: &str| format!("{USER}@127.0.0.1:{path}");
+    let copy = |from: &str, to: &str| {
+        let arguments = ["-r", "-t", "-e", &transport, from, to];
+        succeed(local(files, "rsync", &arguments));
+    };
+    copy("from/", &remote("there/"));
+    copy(&remote("there/"), "back/");
+    // Only the difference this time.
+    std::fs::write(files.path("from/inner/other"), "changed content").unwrap();
+    copy("from/", &remote("there/"));
+    let read = |path: &str| std::fs::read(files.path(path)).unwrap();
+    assert!(read("home/there/a file") == data(3_000_000));
+    assert!(read("back/a file") == data(3_000_000));
+    assert_eq!(read("back/inner/other"), b"content");
+    assert_eq!(read("home/there/inner/other"), b"changed content");
+}
+
+#[test]
+fn git_can_clone_fetch_and_push() {
+    if !has_openssh() || !has_program("git") {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    let transport = write_transport(&server);
+    let git = |arguments: &[&str]| {
+        let mut command = local(files, "git", arguments);
+        command
+            .env("GIT_SSH_COMMAND", &transport)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for role in ["AUTHOR", "COMMITTER"] {
+            command
+                .env(format!("GIT_{role}_NAME"), "tester")
+                .env(format!("GIT_{role}_EMAIL"), "tester@example.com");
+        }
+        succeed(command)
+    };
+    let remote = format!("{USER}@127.0.0.1:origin.git");
+    git(&["init", "-q", "--bare", "home/origin.git"]);
+    git(&["init", "-q", "first"]);
+    std::fs::write(files.path("first/large"), data(2_000_000)).unwrap();
+    git(&["-C", "first", "add", "large"]);
+    git(&["-C", "first", "commit", "-q", "-m", "one"]);
+    git(&["-C", "first", "push", "-q", &remote, "HEAD:refs/heads/main"]);
+    git(&["clone", "-q", "-b", "main", &remote, "second"]);
+    assert!(std::fs::read(files.path("second/large")).unwrap() == data(2_000_000));
+    git(&["-C", "first", "commit", "-q", "--allow-empty", "-m", "two"]);
+    git(&["-C", "first", "push", "-q", &remote, "HEAD:refs/heads/main"]);
+    git(&["-C", "second", "fetch", "-q"]);
+    let subject = git(&["-C", "second", "log", "-1", "--format=%s", "origin/main"]);
+    assert_eq!(subject.trim(), "two");
+}
+
+#[test]
+fn archives_go_through_a_command() {
+    if !has_openssh() || !has_program("tar") {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    std::fs::create_dir_all(files.path("from/inner")).unwrap();
+    std::fs::write(files.path("from/inner/file"), data(3_000_000)).unwrap();
+    std::fs::create_dir(files.path("home/there")).unwrap();
+    std::fs::create_dir(files.path("back")).unwrap();
+    let archive = Running::start(local(files, "tar", &["-cf", "-", "-C", "from", "."])).finish();
+    let extract = server.ssh(&[], "tar -xf - -C there");
+    let (status, _, errors) = run_with_input(extract, archive.stdout);
+    assert_eq!(status, Some(0), "{errors}");
+
+    let archive = Running::start(server.ssh(&[], "tar -cf - -C there .")).finish();
+    let extract = local(files, "tar", &["-xf", "-", "-C", "back"]);
+    let (status, _, errors) = run_with_input(extract, archive.stdout);
+    assert_eq!(status, Some(0), "{errors}");
+    for copy in ["home/there/inner/file", "back/inner/file"] {
+        assert!(std::fs::read(files.path(copy)).unwrap() == data(3_000_000));
+    }
+}
+
+/// The rest of the input is dropped, and is no error of the client.
+#[test]
+fn a_command_may_leave_its_input() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    // It takes no more input, and goes on for a while.
+    files.script("home/closed", "exec <&-\nsleep 1\necho after\nexit 7");
+    let server = Server::start_with(files, json!({}));
+    for (command, status, output) in [
+        ("true", 0, ""),
+        ("exit 7", 7, ""),
+        ("head -c 1", 0, "y"),
+        ("./closed", 7, "after\n"),
+    ] {
+        // It ends with the client, which holds the only other end.
+        let mut yes = Command::new("/usr/bin/yes")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ssh = server.ssh(&[], command);
+        ssh.stdin(yes.stdout.take().unwrap());
+        let (real, shown, errors) = run(ssh);
+        let _ = yes.kill();
+        yes.wait().unwrap();
+        assert_eq!(
+            (real, &*shown),
+            (Some(status), output),
+            "{command}: {errors}"
+        );
+    }
+}
+
+/// How much memory a process uses, in bytes.
+fn memory(pid: u32) -> usize {
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-o", "rss=", "-p", &pid.to_string()]);
+    let output = ps.output().unwrap();
+    let kilobytes: usize = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kilobytes * 1024
+}
+
+async fn start(client: &Client, terminal: bool, command: &str) -> Channel<Msg> {
+    let channel = client.channel_open_session().await.unwrap();
+    if terminal {
+        channel
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+    }
+    channel.exec(true, command).await.unwrap();
+    channel
+}
+
+/// The output on each stream, and how the program has ended.
+async fn end_of(mut channel: Channel<Msg>) -> (Vec<u8>, String, Vec<ChannelMsg>) {
+    let (mut output, mut errors, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(message) = within("the next message", channel.wait()).await {
+        match message {
+            ChannelMsg::Data { data } => {
+                assert!(ends.is_empty(), "output after the end");
+                output.extend_from_slice(&data);
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                assert!(ends.is_empty(), "errors after the end");
+                errors.extend_from_slice(&data);
+            }
+            ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => ends.push(message),
+            _ => {}
+        }
+    }
+    (output, String::from_utf8_lossy(&errors).into_owned(), ends)
+}
+
+fn wait_until(what: &str, is_done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + LIMIT;
+    while !is_done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The client can only be one window ahead, and other channels go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_waits_in_the_client_for_a_slow_command() {
+    let files = Files::new();
+    files.script("home/slow", "while ! test -e go; do sleep 0.1; done\nwc -c");
+    let server = Server::start_with(files, json!({ "server": { "window_size": 1_000_000 } }));
+    let client = connect(&server, USER).await;
+    let echo = || async {
+        let (output, ..) = end_of(start(&client, false, "echo in").await).await;
+        assert_eq!(output, b"in\n");
+    };
+    echo().await;
+    let before = memory(server.program.process.id());
+
+    let (reader, writer) = start(&client, false, "./slow").await.split();
+    let sent = tokio::spawn(async move {
+        writer.data_bytes(data(LARGE)).await.unwrap();
+        writer.eof().await.unwrap();
+    });
+    // Time for a server that would take everything.
+    for _ in 0..10 {
+        echo().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!sent.is_finished());
+    let grown = memory(server.program.process.id()).saturating_sub(before);
+    assert!(grown < LARGE / 2, "{grown} bytes more");
+
+    server.files.write("home/go", "");
+    within("the input", sent).await.unwrap();
+    let mut reader = reader;
+    let mut output = Vec::new();
+    while let Some(message) = within("the count", reader.wait()).await {
+        if let ChannelMsg::Data { data } = message {
+            output.extend_from_slice(&data);
+        }
+    }
+    let count = String::from_utf8(output).unwrap();
+    assert_eq!(count.trim(), LARGE.to_string());
+}
+
+/// The program sees the end of its input when the client is gone.
+#[test]
+fn a_command_that_reads_ends_with_its_client() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    files.script("home/reader", "echo $$ >pid\nexec cat");
+    let server = Server::start_with(files, json!({}));
+    let mut ssh = server.ssh(&[], "./reader");
+    ssh.stdin(Stdio::piped());
+    let mut client = Running::start(ssh);
+    client
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"in\n")
+        .unwrap();
+    client.wait_for("the output", |client| client.stdout.text() == "in\n");
+    let pid = std::fs::read_to_string(server.files.path("home/pid")).unwrap();
+    let pid = Pid::from_raw(pid.trim().parse().unwrap());
+    assert!(kill(pid, None).is_ok());
+    // SIGKILL, so the client says nothing to the server.
+    drop(client);
+    wait_until("the program goes on", || kill(pid, None).is_err());
+}
+
+#[test]
+fn a_command_that_waits_for_input_has_a_time_limit() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({ "shell": { "command_timeout": 1 } }));
+    for options in [&[][..], &["-tt"]] {
+        let mut ssh = server.ssh(options, "cat");
+        ssh.stdin(Stdio::piped());
+        let mut client = Running::start(ssh);
+        let input = client.process.stdin.take();
+        let output = client.finish();
+        drop(input);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(124), "{errors}");
+        assert!(errors.contains("timed out after 1 seconds"), "{errors}");
+    }
+}
+
+/// Signals with a name in the protocol, one with the name that OpenSSH gives
+/// it, and one without a name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_ends_a_program_is_reported_after_the_output() {
+    let files = Files::new();
+    // Without an image of its memory.
+    files.script(
+        "home/end",
+        "ulimit -c 0\nhead -c 3000000 /dev/zero | tr '\\0' x\nkill -$1 $$\nsleep 300",
+    );
+    let server = Server::start_with(files, json!({}));
+    let client = connect(&server, USER).await;
+    for (signal, name) in [
+        ("TERM", "TERM"),
+        ("KILL", "KILL"),
+        ("SEGV", "SEGV"),
+        ("USR2", "USR2"),
+        ("BUS", "SIG@openssh.com"),
+    ] {
+        for (is_shell, terminal) in [(false, false), (true, false), (true, true), (false, true)] {
+            let what = format!("{signal} {is_shell} {terminal}");
+            let command = format!("exec ./end {signal}");
+            let channel = if is_shell {
+                let channel = client.channel_open_session().await.unwrap();
+                if terminal {
+                    let pty = channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]);
+                    pty.await.unwrap();
+                }
+                channel.request_shell(true).await.unwrap();
+                channel.data_bytes(format!("{command}\n")).await.unwrap();
+                channel
+            } else {
+                start(&client, terminal, &command).await
+            };
+            let (output, errors, ends) = end_of(channel).await;
+            let count = output.iter().filter(|byte| **byte == b'x').count();
+            assert!(count >= 3_000_000, "{what}: {count} {errors}");
+            let [
+                ChannelMsg::ExitSignal {
+                    signal_name,
+                    core_dumped,
+                    ..
+                },
+            ] = &ends[..]
+            else {
+                panic!("{what}: {ends:?} {errors}");
+            };
+            let shown = match signal_name {
+                russh::Sig::Custom(name) => name.clone(),
+                known => format!("{known:?}"),
+            };
+            assert_eq!((&*shown, *core_dumped), (name, false), "{what}");
+        }
+    }
+    // Without a signal, there is a status.
+    for (command, status) in [("true", 0), ("exit 7", 7), ("sh ./end-of-child", 143)] {
+        server
+            .files
+            .script("home/end-of-child", "(ulimit -c 0; exec ./child)\nexit $?");
+        server
+            .files
+            .script("home/child", "kill -TERM $$\nsleep 300");
+        let (_, _, ends) = end_of(start(&client, false, command).await).await;
+        let [ChannelMsg::ExitStatus { exit_status }] = ends[..] else {
+            panic!("{command}: {ends:?}");
+        };
+        assert_eq!(exit_status, status, "{command}");
+    }
+}
+
+#[test]
+fn clients_tell_that_a_signal_has_ended_the_command() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    files.script("home/end", "kill -TERM $$\nsleep 300");
+    let server = Server::start_with(files, json!({}));
+    let (status, ..) = run(server.ssh(&[], "exec ./end"));
+    assert_eq!(status, Some(255));
+
+    let port = server.address.port();
+    let bssh = |hosts: &[&str]| run(bssh(&server.files, &[hosts, &["exec ./end"]].concat()));
+    let host = format!("{USER}@127.0.0.1:{port}");
+    let (status, _, errors) = bssh(&[&host]);
+    assert_eq!(status, Some(255), "{errors}");
+    assert!(errors.contains("ended by signal TERM"), "{errors}");
+    let (status, output, errors) = bssh(&["-H", &format!("{host},{USER}@localhost:{port}")]);
+    assert_ne!(status, Some(0), "{output}{errors}");
+    let shown = output + &errors;
+    assert!(shown.contains("ended by signal TERM"), "{shown}");
+}
+
+/// As with OpenSSH, a command gets the terminal that its client asks for, with
+/// its size and its keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_can_have_a_terminal() {
+    let files = Files::new();
+    files.script(
+        "home/show",
+        "test -t 0 && test -t 1 && test -t 2 && echo $TERM && stty size\nexec sleep 300",
+    );
+    let server = Server::start_with(files, json!({}));
+    let client = connect(&server, USER).await;
+    let mut channel = start(&client, true, "./show").await;
+    let mut shown = String::new();
+    while !shown.contains("24 80") {
+        match within("the output", channel.wait()).await {
+            Some(ChannelMsg::Data { data }) => shown += &String::from_utf8_lossy(&data),
+            Some(_) => {}
+            None => panic!("{shown}"),
+        }
+    }
+    assert!(shown.starts_with("xterm\r\n"), "{shown}");
+    // Ctrl+C
+    channel.data_bytes(&b"\x03"[..]).await.unwrap();
+    let (_, _, ends) = end_of(channel).await;
+    assert!(
+        matches!(
+            ends[..],
+            [ChannelMsg::ExitSignal {
+                signal_name: russh::Sig::INT,
+                ..
+            }]
+        ),
+        "{ends:?}"
+    );
+
+    // Its size changes with that of the client.
+    server.files.script(
+        "home/size",
+        "trap 'stty size; exit 0' WINCH\necho ready\nwhile :; do sleep 0.1; done",
+    );
+    let mut channel = start(&client, true, "./size").await;
+    let mut shown = String::new();
+    while !shown.contains("ready") {
+        if let Some(ChannelMsg::Data { data }) = within("the start", channel.wait()).await {
+            shown += &String::from_utf8_lossy(&data);
+        }
+    }
+    channel.window_change(100, 50, 0, 0).await.unwrap();
+    let (output, ..) = end_of(channel).await;
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("50 100"), "{output}");
+}
+
+/// As with OpenSSH. The client is told, and `HOME` stays.
+#[test]
+fn users_without_a_home_start_in_the_root_directory() {
+    if !has_openssh() {
+        return;
+    }
+    let is_root = nix::unistd::geteuid().is_root();
+    for (home, reason) in [
+        ("nowhere", "No such file or directory"),
+        ("id", "Not a directory"),
+        ("closed", "Permission denied"),
+    ] {
+        if home == "closed" && is_root {
+            continue;
+        }
+        let files = Files::new();
+        let mut user = files.user();
+        let path = files.text(home);
+        if home == "closed" {
+            std::fs::create_dir(&path).unwrap();
+            files.set_mode(home, 0);
+        }
+        user["home"] = json!(path);
+        let users = json!({ "auth": { "password": { "users": [user] } } });
+        let server = Server::start_with(files, users);
+        let message = format!("Could not chdir to home directory {path}: {reason}");
+        let shown = |(status, output, errors): (Option<i32>, String, String)| {
+            assert_eq!(status, Some(0), "{home}: {output}{errors}");
+            (output, errors)
+        };
+        let (output, errors) = shown(run(server.ssh(&[], "pwd")));
+        assert_eq!(output, "/\n");
+        assert!(errors.trim_end().ends_with(&message), "{errors}");
+        let (output, errors) = shown(server.shell(&["-T"], "pwd\necho $HOME\n"));
+        assert_eq!(output, format!("/\n{path}\n"));
+        assert!(errors.contains(&message), "{errors}");
+        let (output, _) = shown(server.shell(&["-tt"], "pwd\nexit\n"));
+        assert!(output.contains(&format!("{message}\r\n")), "{output}");
+        assert!(output.contains("\r\n/\r\n"), "{output}");
+        // Transfers with whole paths go on.
+        server.files.write("file", "content");
+        for (option, name) in [("-O", "copy-scp"), ("-q", "copy-sftp")] {
+            let target = format!("{{host}}:{}", server.files.text(name));
+            shown(run(server.copy("scp", &[option, "file", &target])));
+            let copy = std::fs::read(server.files.path(name)).unwrap();
+            assert_eq!(copy, b"content");
+        }
+        if home == "closed" {
+            // It can be removed then.
+            server.files.set_mode(home, 0o700);
+        }
+    }
+}
+
+/// A user of the system starts at home, also if that is not `/home/NAME`.
+#[test]
+fn the_home_is_that_of_the_system_account() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .unwrap()
+        .unwrap();
+    let keys = format!("keys/{}", account.name);
+    std::fs::create_dir(files.path(&keys)).unwrap();
+    files.set_mode(&keys, 0o700);
+    let key = std::fs::read_to_string(files.path("keys/tester/authorized_keys")).unwrap();
+    files.write(&format!("{keys}/authorized_keys"), &key);
+    let server = Server::start_with(files, json!({}));
+    let mut ssh = server.files.client("ssh", server.address.port());
+    ssh.arg(format!("{}@127.0.0.1", account.name));
+    ssh.arg("/usr/bin/env");
+    let output = succeed(ssh);
+    let home = format!("HOME={}\n", account.dir.display());
+    assert!(output.contains(&home), "{output}");
+    let mut sftp = server.files.client("sftp", server.address.port());
+    sftp.args(["-b", "-"])
+        .arg(format!("{}@127.0.0.1", account.name));
+    let (status, output, errors) = run_with_input(sftp, "pwd\n");
+    assert_eq!(status, Some(0), "{errors}");
+    let output = String::from_utf8(output).unwrap();
+    let place = output.lines().last().unwrap().rsplit(' ').next().unwrap();
+    let real = std::fs::canonicalize(&account.dir).unwrap();
+    assert_eq!(std::fs::canonicalize(place).unwrap(), real, "{output}");
+}
+
+/// The program that a script names as its interpreter may be missing.
+#[test]
+fn a_client_learns_why_a_program_does_not_start() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    files.write("shell", "#!/nowhere/interpreter\n");
+    files.set_mode("shell", 0o700);
+    let mut user = files.user();
+    user["shell"] = json!(files.text("shell"));
+    let users = json!({ "auth": { "password": { "users": [user] } } });
+    let server = Server::start_with(files, users);
+    for (what, (status, output, errors)) in [
+        ("command", run(server.ssh(&[], "true"))),
+        ("terminal command", run(server.ssh(&["-tt"], "true"))),
+        ("pipes", server.shell(&["-T"], "")),
+        ("terminal", server.shell(&["-tt"], "")),
+    ] {
+        assert_eq!((status, &*output), (Some(1), ""), "{what}: {errors}");
+        let message = "cannot start the shell of this user: No such file or directory";
+        assert!(errors.contains(message), "{what}: {errors}");
+        assert!(!errors.contains("nowhere"), "{what}: {errors}");
+    }
+}
+
+#[test]
+fn clients_can_use_ecdh_with_the_nist_curves() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    for bits in [256, 384, 521] {
+        let option = format!("KexAlgorithms=ecdh-sha2-nistp{bits}");
+        succeed(server.ssh(&["-o", &option], "true"));
+    }
+    // Both still agree on the first algorithm that both know.
+    let (status, _, errors) = run(server.ssh(&["-v"], "true"));
+    assert_eq!(status, Some(0), "{errors}");
+    let mut names = Command::new("/usr/bin/ssh");
+    names.args(["-Q", "kex"]).stdout(Stdio::piped());
+    let has_mlkem = succeed(names).contains("mlkem768x25519-sha256");
+    let expected = if has_mlkem {
+        "kex: algorithm: mlkem768x25519-sha256"
+    } else {
+        "kex: algorithm: curve25519-sha256"
+    };
+    assert!(errors.contains(expected), "{errors}");
+}
+
+/// The server forwards nothing, as its documentation says.
+#[test]
+fn forwarding_is_refused() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let target = format!("127.0.0.1:{}", server.address.port());
+    let (status, output, errors) = run(server.ssh(&["-W", &target], ""));
+    assert_eq!((status, &*output), (Some(255), ""), "{errors}");
+    assert!(errors.contains("administratively prohibited"), "{errors}");
+    let forward = format!("0:{target}");
+    let options = ["-o", "ExitOnForwardFailure=yes", "-R", &forward];
+    let (status, _, errors) = run(server.ssh(&options, "true"));
+    assert_eq!(status, Some(255), "{errors}");
+    assert!(errors.contains("remote port forwarding failed"), "{errors}");
+}
+
+/// Everything in `directory`, by its path in it: the mode, the time and the
+/// content of files.
+fn listing(directory: &Path) -> Vec<(String, u32, i64, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    let mut open = vec![directory.to_path_buf()];
+    while let Some(path) = open.pop() {
+        let metadata = std::fs::metadata(&path).unwrap();
+        let name = path.strip_prefix(directory).unwrap();
+        let content = metadata.is_file().then(|| std::fs::read(&path).unwrap());
+        let name = name.display().to_string();
+        found.push((name, metadata.mode() & 0o777, metadata.mtime(), content));
+        if metadata.is_dir() {
+            open.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+    }
+    found.sort();
+    found
+}
+
+fn set_time(path: &Path, seconds: u64) {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    let times = std::fs::FileTimes::new()
+        .set_modified(time)
+        .set_accessed(time);
+    std::fs::File::open(path).unwrap().set_times(times).unwrap();
+}
+
+/// The two protocols of `scp`.
+const PROTOCOLS: [&str; 2] = ["-O", "-q"];
+
+#[test]
+fn copies_keep_times_and_modes() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    std::fs::create_dir_all(files.path("from/inner")).unwrap();
+    for (name, mode) in [
+        ("from/a", 0o640),
+        ("from/inner/b", 0o755),
+        ("from/inner/c", 0o400),
+    ] {
+        files.write(name, name);
+        files.set_mode(name, mode);
+    }
+    files.set_mode("from/inner", 0o750);
+    files.set_mode("from", 0o711);
+    let names = [
+        "from/a",
+        "from/inner/b",
+        "from/inner/c",
+        "from/inner",
+        "from",
+    ];
+    for (index, name) in names.into_iter().enumerate() {
+        set_time(&files.path(name), 978_307_200 + 86_400 * index as u64);
+    }
+    let expected = listing(&files.path("from"));
+    for protocol in PROTOCOLS {
+        let copy = |arguments: &[&str]| {
+            succeed(server.copy("scp", &[&[protocol, "-p"], arguments].concat()));
+        };
+        // The first gives the copy a new name, the second puts it into it.
+        copy(&["-r", "from", "{host}:up"]);
+        assert_eq!(listing(&files.path("home/up")), expected, "{protocol}");
+        copy(&["-r", "{host}:up", "down"]);
+        assert_eq!(listing(&files.path("down")), expected, "{protocol}");
+        std::fs::create_dir(files.path("home/into")).unwrap();
+        copy(&["-r", "from", "{host}:into"]);
+        assert_eq!(listing(&files.path("home/into/from")), expected);
+        // Files that are there already get them as well.
+        set_time(&files.path("home/up"), 1);
+        files.set_mode("home/up/a", 0o600);
+        copy(&["from/a", "{host}:up/a"]);
+        assert_eq!(
+            listing(&files.path("home/up/a")),
+            listing(&files.path("from/a"))
+        );
+        copy(&["{host}:up/a", "single"]);
+        assert_eq!(
+            listing(&files.path("single")),
+            listing(&files.path("from/a"))
+        );
+        for name in ["home/up", "home/into", "down"] {
+            std::fs::remove_dir_all(files.path(name)).unwrap();
+        }
+    }
+}
+
+/// The client reads which file it is and why, and nothing about the server.
+#[test]
+fn a_client_learns_why_a_file_is_not_copied() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    files.write("file", "content");
+    files.write("home/plain", "content");
+    let is_root = nix::unistd::geteuid().is_root();
+    files.write("home/closed", "secret");
+    files.set_mode("home/closed", 0);
+    std::fs::create_dir(files.path("home/dir")).unwrap();
+    for (arguments, message) in [
+        (
+            ["{host}:missing", "copy"],
+            "missing: No such file or directory",
+        ),
+        (["{host}:closed", "copy"], "closed: Permission denied"),
+        (["{host}:dir", "copy"], "dir: Is a directory"),
+        (
+            ["file", "{host}:nowhere/new"],
+            "nowhere/new: No such file or directory",
+        ),
+        (["file", "{host}:nowhere/"], "nowhere/: "),
+        (["file", "{host}:plain/new"], "plain/new: Not a directory"),
+        (["file", "{host}:closed"], "closed: Permission denied"),
+    ] {
+        if is_root && message.contains("Permission") {
+            continue;
+        }
+        let arguments = [&["-O"], &arguments[..]].concat();
+        let (status, output, errors) = run(server.copy("scp", &arguments));
+        assert_eq!((status, &*output), (Some(1), ""), "{arguments:?}: {errors}");
+        assert!(errors.contains(&format!("scp: {message}")), "{errors}");
+        let home = files.text("home");
+        assert!(!errors.contains(&home), "{errors}");
+        assert!(!errors.contains("lost connection"), "{errors}");
+    }
+    // Several files need a directory.
+    let (status, _, errors) = run(server.copy("scp", &["-O", "file", "id", "{host}:plain"]));
+    assert_eq!(status, Some(1));
+    assert!(errors.contains("scp: plain: Not a directory"), "{errors}");
+    assert_eq!(std::fs::read(files.path("home/plain")).unwrap(), b"content");
+}
+
+#[test]
+fn a_copy_goes_on_after_entries_that_fail() {
+    if !has_openssh() || nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    for tree in ["home/tree", "tree"] {
+        std::fs::create_dir_all(files.path(tree).join("dir")).unwrap();
+        for name in ["a", "b", "z", "dir/inner"] {
+            files.write(&format!("{tree}/{name}"), name);
+        }
+    }
+    files.set_mode("home/tree/b", 0);
+    files.set_mode("home/tree/dir", 0);
+    let (status, _, errors) = run(server.copy("scp", &["-O", "-r", "{host}:tree", "down"]));
+    assert_eq!(status, Some(1), "{errors}");
+    for name in ["b", "dir"] {
+        let message = format!("scp: tree/{name}: Permission denied");
+        assert!(errors.contains(&message), "{errors}");
+    }
+    for name in ["a", "z"] {
+        assert_eq!(
+            std::fs::read(files.path("down").join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
+
+    // The same in the other direction: neither can be written.
+    let (status, _, errors) = run(server.copy("scp", &["-O", "-r", "tree", "{host}:."]));
+    files.set_mode("home/tree/dir", 0o700);
+    assert_eq!(status, Some(1), "{errors}");
+    assert!(errors.contains("tree/b: Permission denied"), "{errors}");
+    assert!(errors.contains("dir/inner: Permission denied"), "{errors}");
+    assert!(server.log().contains("SCP"), "{}", server.log());
+}
+
+/// The rest of a file that has no room is dropped, and the next one goes on.
+#[test]
+fn a_full_disk_is_an_error_of_one_file() {
+    if !has_openssh() {
+        return;
+    }
+    let files = Files::new();
+    std::fs::create_dir(files.path("from")).unwrap();
+    std::fs::write(files.path("from/a-large"), data(20_000_000)).unwrap();
+    files.write("from/small", "content");
+    // A limit of the size of files fails at the same place as a full disk.
+    let server = Server::start_prepared(files, json!({}), |server| {
+        // SAFETY: both functions may be called after `fork`.
+        unsafe {
+            server.pre_exec(|| {
+                let limit = nix::libc::rlimit {
+                    rlim_cur: 4_000_000,
+                    rlim_max: 4_000_000,
+                };
+                nix::libc::signal(nix::libc::SIGXFSZ, nix::libc::SIG_IGN);
+                let result = nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &limit);
+                nix::errno::Errno::result(result)?;
+                Ok(())
+            });
+        }
+    });
+    let files = &server.files;
+    let (status, _, errors) = run(server.copy("scp", &["-O", "from/a-large", "{host}:large"]));
+    assert_eq!(status, Some(1), "{errors}");
+    assert!(errors.contains("scp: large: File too large"), "{errors}");
+    let written = std::fs::metadata(files.path("home/large")).unwrap().len();
+    assert!((1..20_000_000).contains(&written), "{written}");
+
+    let (status, _, errors) = run(server.copy("scp", &["-O", "-r", "from", "{host}:."]));
+    assert_eq!(status, Some(1), "{errors}");
+    assert!(errors.contains("from/a-large: File too large"), "{errors}");
+    assert_eq!(
+        std::fs::read(files.path("home/from/small")).unwrap(),
+        b"content"
+    );
+}
+
+/// Talk the protocol without `scp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_upload_is_a_failure() {
+    let server = Server::start(json!({}));
+    let client = connect(&server, USER).await;
+    for (sent, answer) in [
+        // The client goes away in the middle of a file.
+        (&b"C0600 10 file\n12345"[..], &b"\0\0"[..]),
+        (b"D0700 0 dir\n", b"\0\0"),
+        (b"\x02out of memory\n", b"\0"),
+        (b"C0600 1 ../file\n", b"\0\x02scp: Invalid filename\n"),
+        (b"Hello\n", b"\0\x02scp: Unknown command\n"),
+        (b"T1 0 x 0\n", b"\0\x02scp: Invalid times\n"),
+    ] {
+        let what = String::from_utf8_lossy(sent).into_owned();
+        let channel = start(&client, false, "scp -r -p -t .").await;
+        channel.data_bytes(sent.to_vec()).await.unwrap();
+        channel.eof().await.unwrap();
+        let (output, _, ends) = end_of(channel).await;
+        assert_eq!(
+            output,
+            answer,
+            "{what}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let [ChannelMsg::ExitStatus { exit_status }] = ends[..] else {
+            panic!("{what}: {ends:?}");
+        };
+        assert_eq!(exit_status, 1, "{what}");
+    }
+}
+
+/// Every attribute takes effect, or the client learns that it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_sets_all_attributes() {
+    use russh_sftp::protocol::FileAttributes;
+    let server = Server::start(json!({}));
+    let client = connect(&server, USER).await;
+    let channel = client.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream());
+    let sftp = within("sftp", sftp).await.unwrap();
+    server.files.write("home/file", "0123456789");
+    let path = server.files.path("home/file");
+    let attributes = |change: &dyn Fn(&mut FileAttributes)| {
+        let mut attributes = FileAttributes::empty();
+        change(&mut attributes);
+        attributes
+    };
+    let change = attributes(&|attributes| attributes.size = Some(4));
+    sftp.set_metadata("file", change).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+    let change = attributes(&|attributes| attributes.permissions = Some(0o640));
+    sftp.set_metadata("file", change).await.unwrap();
+    let change = attributes(&|attributes| {
+        attributes.atime = Some(1_000_000_000);
+        attributes.mtime = Some(1_100_000_000);
+    });
+    sftp.set_metadata("file", change).await.unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let times = (metadata.atime(), metadata.mtime());
+    assert_eq!(times, (1_000_000_000, 1_100_000_000));
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+
+    // The present owner may be set, and only root can give files away.
+    let mine = attributes(&|attributes| {
+        attributes.uid = Some(metadata.uid());
+        attributes.gid = Some(metadata.gid());
+    });
+    sftp.set_metadata("file", mine).await.unwrap();
+    if !nix::unistd::geteuid().is_root() {
+        let root = attributes(&|attributes| {
+            attributes.uid = Some(0);
+            attributes.gid = Some(0);
+        });
+        let error = sftp.set_metadata("file", root).await.unwrap_err();
+        assert!(error.to_string().contains("ermission"), "{error}");
+    }
+}
+
+/// The limit is no secret for somebody who has logged in, and nobody else
+/// learns of it.
+#[test]
+fn a_user_learns_of_the_limit_for_sessions() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({ "security": { "max_sessions_per_user": 1 } }));
+    let mut first = server.ssh(&["-T"], "cat");
+    first.stdin(Stdio::piped());
+    let mut first = Running::start(first);
+    first
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"in\n")
+        .unwrap();
+    first.wait_for("the first session", |first| first.stdout.text() == "in\n");
+
+    let limit = "Too many sessions for user tester (limit 1)";
+    let (status, _, errors) = run(server.ssh(&[], "true"));
+    assert_eq!(status, Some(255));
+    assert!(errors.contains(limit), "{errors}");
+    assert!(!errors.contains("Permission denied"), "{errors}");
+
+    let port = server.address.port();
+    let host = format!("{USER}@127.0.0.1:{port}");
+    let (status, _, errors) = run(bssh(&server.files, &[&host, "true"]));
+    assert_eq!(status, Some(255), "{errors}");
+    assert!(errors.contains(limit), "{errors}");
+    let hosts = format!("{host},{USER}@localhost:{port}");
+    let (status, output, errors) = run(bssh(&server.files, &["-H", &hosts, "true"]));
+    assert_ne!(status, Some(0), "{output}{errors}");
+    assert!((output + &errors).contains(limit));
+
+    // With a password as well, and nothing for a wrong one.
+    for (password, expected) in [
+        (bssh_server::PASSWORD, limit),
+        ("wrong", "Permission denied"),
+    ] {
+        server.files.script("askpass", &format!("echo {password}"));
+        // More failures would end with a ban.
+        let once = ["-o", "NumberOfPasswordPrompts=1"];
+        let method = ["-o", "PreferredAuthentications=password"];
+        let mut ssh = server.ssh(&[once, method].concat(), "true");
+        ssh.env("SSH_ASKPASS", server.files.path("askpass"));
+        let (status, _, errors) = run(ssh);
+        assert_eq!(status, Some(255));
+        assert!(errors.contains(expected), "{errors}");
+        assert_eq!(
+            errors.contains("Too many sess"),
+            expected == limit,
+            "{errors}"
+        );
+    }
+
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519);
+    let key = key.unwrap().to_openssh(Default::default()).unwrap();
+    server.files.write("other", &key);
+    let mut ssh = server.files.client("ssh", server.address.port());
+    let words: Vec<_> = ssh.get_args().map(ToOwned::to_owned).collect();
+    let id = server.files.text("id");
+    let other = server.files.text("other");
+    let words = words.into_iter().map(|word| {
+        if *word == *id {
+            other.clone().into()
+        } else {
+            word
+        }
+    });
+    let words: Vec<_> = words.collect();
+    ssh = local(&server.files, "ssh", &[]);
+    ssh.args(words)
+        .args(["-o", "PreferredAuthentications=publickey"])
+        .args([&format!("{USER}@127.0.0.1"), "true"]);
+    let (status, _, errors) = run(ssh);
+    assert_eq!(status, Some(255));
+    assert!(errors.contains("Permission denied"), "{errors}");
+    assert!(!errors.contains("Too many"), "{errors}");
+
+    drop(first.process.stdin.take());
+    assert_eq!(first.finish().status.code(), Some(0));
+    // The server may notice the end a bit later than the client.
+    wait_until("the limit stays", || {
+        run(server.ssh(&[], "true")).0 == Some(0)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_may_have_many_connections() {
+    let server = Server::start(json!({}));
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        clients.push(connect(&server, USER).await);
+    }
+    for client in &clients {
+        let (output, ..) = end_of(start(client, false, "echo in").await).await;
+        assert_eq!(output, b"in\n");
+    }
+}

@@ -44,6 +44,7 @@
 //! }
 //! ```
 
+mod attributes;
 pub mod audit;
 pub mod auth;
 pub mod config;
@@ -57,6 +58,7 @@ pub mod limits;
 mod program;
 pub mod program_io;
 pub mod pty;
+mod reason;
 pub mod scp;
 pub mod security;
 pub mod session;
@@ -241,6 +243,7 @@ impl BsshServer {
         // and https://github.com/lablup/bssh/issues/220.
         // Like the client, never offer SHA-1 `ssh-rsa` host-key signatures.
         let base_preferred = russh::Preferred {
+            kex: std::borrow::Cow::Owned(kex_algorithms()),
             key: std::borrow::Cow::Owned(advertised_host_key_algorithms(&keys)),
             ..russh::Preferred::DEFAULT
         };
@@ -265,6 +268,7 @@ impl BsshServer {
         // SFTP write into 8 CHANNEL_DATA packets, multiplying per-packet
         // cipher and copy overhead. Advertise larger, configurable values.
         let mut config = russh::server::Config::default();
+        config.channel_buffer_size = CHANNEL_MESSAGES;
         config.keys = keys;
         config.preferred = preferred;
         config.auth_rejection_time = Duration::from_secs(3);
@@ -397,6 +401,36 @@ fn load_host_key(path: impl AsRef<Path>) -> Result<russh::keys::PrivateKey> {
         .map_err(anyhow::Error::from)
         .and_then(|_| Ok(russh::keys::PrivateKey::read_openssh_file(path)?))
         .with_context(|| format!("Failed to load host key from {}", path.display()))
+}
+
+/// How many messages of a client may wait for a program that reads no input.
+///
+/// The window limits their bytes. Data that arrive together are one message, but
+/// each adjustment of the window of the client is another one, and separates
+/// them. When there is no room, the session reads nothing more, also not the
+/// adjustment that lets the output of the same program go on. With the default
+/// of russh, 100, a command that reads and prints much at once stops forever.
+/// The memory for them is taken only as they arrive.
+const CHANNEL_MESSAGES: usize = 65_536;
+
+/// The key exchange algorithms of the server: those of russh, and ECDH with the
+/// NIST curves where OpenSSH has it, for clients that know nothing newer. The
+/// larger groups of Diffie-Hellman stay out, because each exchange with one
+/// costs the server much time, and a client needs no login for it.
+fn kex_algorithms() -> Vec<russh::kex::Name> {
+    use russh::kex;
+
+    let mut names = russh::Preferred::DEFAULT.kex.to_vec();
+    let before = kex::CURVE25519_PRE_RFC_8731;
+    let position = names.iter().position(|name| *name == before);
+    let position = position.map_or(0, |position| position + 1);
+    let curves = [
+        kex::ECDH_SHA2_NISTP256,
+        kex::ECDH_SHA2_NISTP384,
+        kex::ECDH_SHA2_NISTP521,
+    ];
+    names.splice(position..position, curves);
+    names
 }
 
 /// Host-key algorithms the server advertises: the client defaults (OpenSSH's
@@ -608,10 +642,26 @@ mod tests {
         let config = ServerConfig::builder().host_key(key).build();
         let config = BsshServer::new(config).build_russh_config().unwrap();
         let names: Vec<_> = config.preferred.kex.iter().map(AsRef::as_ref).collect();
-        assert!(names.contains(&"curve25519-sha256"), "{names:?}");
         for group in ["group15", "group16", "group17", "group18"] {
             assert!(!names.iter().any(|name| name.contains(group)), "{names:?}");
         }
+        let expected = [
+            "mlkem768x25519-sha256",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+            "curve25519-sha256",
+            "curve25519-sha256@libssh.org",
+            "ecdh-sha2-nistp256",
+            "ecdh-sha2-nistp384",
+            "ecdh-sha2-nistp521",
+            "diffie-hellman-group-exchange-sha256",
+            "diffie-hellman-group14-sha256",
+            "ext-info-c",
+            "ext-info-s",
+            "kex-strict-c-v00@openssh.com",
+            "kex-strict-s-v00@openssh.com",
+        ];
+        assert_eq!(names, expected);
     }
 
     #[test]

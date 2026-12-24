@@ -61,7 +61,7 @@ crossterm = "0.29"
 ratatui = "0.30"
 regex = "1.13.2"
 signal-hook = "0.4"
-nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "term"] }
+nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "term", "user"] }
 smallvec = "1.16.7"
 lru = "0.19.2"
 uuid = { version = "1.30.0", features = ["v4"] }

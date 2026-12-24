@@ -62,7 +62,8 @@ use std::time::{Duration, Instant};
 use russh::server::Msg;
 use russh::{Channel, ChannelId, ChannelWriteHalf};
 use thiserror::Error;
-use tokio::task::AbortHandle;
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::limits::Activity;
@@ -362,6 +363,36 @@ impl PtyConfig {
     }
 }
 
+/// Input that nobody reads yet. It is dropped as it arrives, until this is
+/// stopped or dropped.
+struct UnusedInput {
+    stop: oneshot::Sender<()>,
+    reader: JoinHandle<ClientInput>,
+}
+
+impl UnusedInput {
+    fn new(mut input: ClientInput) -> Self {
+        let (stop, mut stopped) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    data = input.next() => if data.is_none() { break },
+                }
+            }
+            input
+        });
+        Self { stop, reader }
+    }
+
+    /// The input that comes from now on.
+    async fn stop(self) -> Option<ClientInput> {
+        let _ = self.stop.send(());
+        self.reader.await.ok()
+    }
+}
+
 /// State of an SSH channel.
 ///
 /// Tracks the current mode and configuration of a channel.
@@ -372,8 +403,9 @@ pub struct ChannelState {
     /// The underlying channel, until a program takes it.
     channel: Option<Channel<Msg>>,
 
-    /// What is left of the channel after a refused request.
+    /// The channel after a refused request.
     writer: Option<ChannelWriteHalf<Msg>>,
+    unused_input: Option<UnusedInput>,
 
     /// Current operation mode.
     pub mode: ChannelMode,
@@ -420,6 +452,7 @@ impl ChannelState {
             channel_id,
             channel: None,
             writer: None,
+            unused_input: None,
             mode: ChannelMode::Idle,
             pty: None,
             shell_pty: Weak::new(),
@@ -452,13 +485,34 @@ impl ChannelState {
         self.writer.take()
     }
 
-    /// Drop what the client sends, because no program reads it. A program
-    /// without input can still use the channel.
+    /// Take both directions of the channel, for a program that reads its input,
+    /// also after a refused request.
+    pub(super) async fn take_input(&mut self) -> Option<(ClientInput, ChannelWriteHalf<Msg>)> {
+        if let Some(channel) = self.channel.take() {
+            let (reader, writer) = channel.split();
+            return Some((ClientInput::new(reader), writer));
+        }
+        let input = self.unused_input.take()?.stop().await?;
+        Some((input, self.writer.take()?))
+    }
+
+    /// Drop what the client sends from now on, because no program reads it.
     pub fn drop_reader(&mut self) {
+        self.unused_input = None;
         if let Some(channel) = self.channel.take() {
             let (reader, writer) = channel.split();
             // This also frees what has arrived already.
             drop(ClientInput::new(reader));
+            self.writer = Some(writer);
+        }
+    }
+
+    /// Drop what the client sends until a program takes the input. A client may
+    /// try another request after one was refused.
+    pub(super) fn drop_input_until_use(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let (reader, writer) = channel.split();
+            self.unused_input = Some(UnusedInput::new(ClientInput::new(reader)));
             self.writer = Some(writer);
         }
     }
