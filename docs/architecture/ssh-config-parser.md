@@ -229,7 +229,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `PreferredAuthentications` - Authentication method priority
 
 **Security Options:**
-- `StrictHostKeyChecking` - Host key verification (yes/true, no/off/false, accept-new/ask; other values are an error)
+- `StrictHostKeyChecking` - Host key verification (yes/true, ask, accept-new, no/off/false; other values are an error)
 - `UserKnownHostsFile` - Known hosts file path
 - `HashKnownHosts` - Hash hostnames in known_hosts
 - `CASignatureAlgorithms` - CA signature algorithms (max 256)

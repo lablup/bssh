@@ -553,22 +553,15 @@ struct Slot {
 impl Slot {
     /// Read the file if it changed. `None` if there is no such file.
     fn refresh(&mut self, path: &Path) -> io::Result<Option<&KnownHostsFile>> {
-        let Some(stamp) = stamp(path)? else {
+        let Some((file, stamp)) = open(path)? else {
             self.loaded = None;
             return Ok(None);
         };
         if !self.loaded.as_ref().is_some_and(|copy| copy.shows(&stamp)) {
             self.loaded = None;
-            let mut file = File::open(path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(not_a_file());
-            }
             // A change while the file is read makes this stamp an old one.
-            let stamp = Stamp::new(&metadata);
             let is_uncertain = stamp.is_recent();
-            let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            file.read_to_end(&mut bytes)?;
+            let bytes = read_all(file)?;
             #[cfg(test)]
             {
                 self.reads += 1;
@@ -595,19 +588,67 @@ fn not_a_file() -> io::Error {
     io::Error::other("not a regular file")
 }
 
-/// `None` if there is no such file.
+/// The copy of a file stays in memory, so there has to be a limit. This is room
+/// for more than a million hosts.
+const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
+fn too_large() -> io::Error {
+    let limit = MAX_FILE_SIZE / (1024 * 1024);
+    io::Error::other(format!("it is larger than {limit} MiB"))
+}
+
+/// Open a file to read it. `None` if there is no such file.
 ///
-/// Only a regular file is ever opened. A named pipe can block forever, and a
-/// device may have no end.
-fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+/// The stamp is that of the open file. On NFS, opening a file is also what asks
+/// the server for its current state.
+///
+/// Only a regular file is used. A named pipe can block forever, and a device may
+/// have no end.
+fn open(path: &Path) -> io::Result<Option<(File, Stamp)>> {
     let is_symlink =
         || std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_symlink());
-    match std::fs::metadata(path) {
+    let open = || {
+        // Opening a device can have an effect, so look first.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(not_a_file());
+        }
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            // In case that a named pipe has taken its place meanwhile.
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(not_a_file());
+        }
+        if metadata.len() > MAX_FILE_SIZE {
+            return Err(too_large());
+        }
+        Ok((file, Stamp::new(&metadata)))
+    };
+    match open() {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !is_symlink() => Ok(None),
-        Err(error) => Err(error),
-        Ok(metadata) if !metadata.is_file() => Err(not_a_file()),
-        Ok(metadata) => Ok(Some(Stamp::new(&metadata))),
+        result => result.map(Some),
     }
+}
+
+/// Read a file that may grow meanwhile.
+fn read_all(file: File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_SIZE {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// The current state of a file. `None` if there is no such file.
+pub(super) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    Ok(open(path)?.map(|(_, stamp)| stamp))
 }
 
 /// Use the current content of a file. `None` if there is no such file.
@@ -625,36 +666,60 @@ fn with_file<T>(path: &Path, usage: impl FnOnce(&KnownHostsFile) -> T) -> io::Re
 
 /// Whether a file can be used, or does not exist.
 pub(crate) fn ensure_readable(path: &str) -> io::Result<bool> {
-    let path = Path::new(path);
-    let exists = stamp(path)?.is_some();
-    if exists {
-        File::open(path)?;
-    }
-    Ok(exists)
+    Ok(stamp(Path::new(path))?.is_some())
 }
 
-/// Add lines at the end of a file. The caller holds the locks for writing.
-pub(super) fn append_lines(path: &str, lines: &[u8]) -> Result<(), String> {
-    write(path, |mut file| {
+/// Add lines at the end of a file, and return whether that was done. Nothing is
+/// done if the file has changed since it had the stamp `since`, because the lines
+/// may not be right anymore. `ssh` changes it without the lock of bssh.
+///
+/// The caller holds the locks for writing.
+pub(super) fn append_lines(
+    path: &str,
+    lines: &[u8],
+    since: Option<&Stamp>,
+) -> Result<bool, String> {
+    write(path, |loaded| {
+        if loaded.as_ref().map(|copy| &copy.stamp) != since {
+            return None;
+        }
+        let mut file = loaded.map(|copy| copy.file).unwrap_or_default();
         file.append(lines);
-        file
+        Some(file)
     })
 }
 
-/// Replace the content of a file. The caller holds the locks for writing.
-pub(super) fn replace_content(path: &str, content: Vec<u8>) -> Result<(), String> {
-    write(path, |_| KnownHostsFile::parse(content))
+/// Replace the content `old` of a file, where `None` is a file that does not
+/// exist. The caller holds the locks for writing.
+pub(super) fn replace_content(path: &str, old: Option<&[u8]>, new: Vec<u8>) -> Result<(), String> {
+    let is_done = write(path, |loaded| {
+        let current = loaded.as_ref().map(|copy| copy.file.bytes.as_slice());
+        (current == old).then(|| KnownHostsFile::parse(new))
+    })?;
+    if is_done {
+        Ok(())
+    } else {
+        Err(format!("another program has changed {path} meanwhile"))
+    }
 }
 
-/// Write a changed copy of a file, and keep it as the new copy.
-fn write(path: &str, change: impl FnOnce(KnownHostsFile) -> KnownHostsFile) -> Result<(), String> {
+/// Write a changed copy of a file, and keep it as the new copy. Return `false`
+/// if `change` returns nothing, or if another program changes the file before it
+/// is replaced.
+fn write(
+    path: &str,
+    change: impl FnOnce(Option<Loaded>) -> Option<KnownHostsFile>,
+) -> Result<bool, String> {
     let path = Path::new(path);
     let fail = |error: io::Error| format!("could not read {}: {error}", path.display());
     let slot = slot(path);
     let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
     slot.refresh(path).map_err(fail)?;
-    let old = slot.loaded.take().map(|copy| copy.file);
-    let file = change(old.unwrap_or_default());
+    let old = slot.loaded.take();
+    let before = old.as_ref().map(|copy| copy.stamp.clone());
+    let Some(file) = change(old) else {
+        return Ok(false);
+    };
 
     // Keep a symbolic link, and replace the file behind it.
     let is_symlink =
@@ -665,7 +730,11 @@ fn write(path: &str, change: impl FnOnce(KnownHostsFile) -> KnownHostsFile) -> R
     } else {
         path.to_owned()
     };
-    let written = super::hostkey_rotation::atomic_replace(&target, &file.bytes)?;
+    let is_unchanged = || stamp(path).is_ok_and(|now| now == before);
+    let written = super::hostkey_rotation::atomic_replace(&target, &file.bytes, is_unchanged)?;
+    let Some(written) = written else {
+        return Ok(false);
+    };
     if let Ok(Some(stamp)) = stamp(path)
         && written.is_renamed(&stamp)
     {
@@ -675,7 +744,7 @@ fn write(path: &str, change: impl FnOnce(KnownHostsFile) -> KnownHostsFile) -> R
             file,
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 // ----------------------------------------------------------------- the lookup
@@ -951,6 +1020,8 @@ impl KnownHostsLookup {
 impl StoredLine {
     /// Print a warning if the key cannot be read, once in a run.
     pub fn warn_if_unreadable(&self, host: &HostName) {
+        /// A file can have very many such lines.
+        const MAX_WARNINGS: usize = 20;
         static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
         let Err(problem) = &self.key else {
@@ -963,7 +1034,13 @@ impl StoredLine {
             None => format!("{place} {}", host.name),
         };
         let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
-        if warned.insert(key) {
+        if warned.len() <= MAX_WARNINGS && warned.insert(key) {
+            if warned.len() > MAX_WARNINGS {
+                crate::diagnosticln!(
+                    "Warning: there are more keys in known_hosts files that are not used."
+                );
+                return;
+            }
             crate::diagnosticln!(
                 "Warning: the key in {place} for '{}' is not used, because {problem}.",
                 host.name

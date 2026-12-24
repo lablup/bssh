@@ -502,6 +502,12 @@ pub enum ServerCheckMethod {
         files: Vec<String>,
         write_path: Option<String>,
     },
+    /// Like `AcceptNewKnownHostsFiles`, but the user is asked about the key of an
+    /// unknown host. The host is refused if nobody can be asked.
+    AskKnownHostsFiles {
+        files: Vec<String>,
+        write_path: Option<String>,
+    },
     /// Trust On First Use against a specific known_hosts file path:
     /// matching keys are accepted, unknown hosts are recorded and accepted,
     /// changed keys are rejected (OpenSSH `StrictHostKeyChecking=accept-new`)
@@ -1737,9 +1743,55 @@ pub(crate) async fn authenticate<H: Handler>(
     username: &String,
     auth: AuthMethod,
     end: ConnectionEnd,
+    has_changed_key: bool,
 ) -> Result<(), super::Error> {
     super::login_wait::start_authentication(end);
-    authenticate_with_prompter(handle, username, auth, Arc::new(UserPrompter)).await
+    let prompter = Arc::new(UserPrompter);
+    if !has_changed_key {
+        return authenticate_with_prompter(handle, username, auth, prompter).await;
+    }
+    let (auth, withheld) = without_secrets(auth);
+    for method in &withheld {
+        crate::diagnosticln!(
+            "{method} authentication is disabled to avoid man-in-the-middle attacks."
+        );
+    }
+    let is_empty = matches!(&auth, AuthMethod::Methods(plan) if plan.is_empty());
+    let result = if is_empty {
+        Err(super::Error::AuthenticationPolicy(
+            "no other method is left".to_string(),
+        ))
+    } else {
+        authenticate_with_prompter(handle, username, auth, prompter).await
+    };
+    result.map_err(|failure| super::Error::SecretsWithheld {
+        failure: Box::new(failure),
+    })
+}
+
+/// Leave out the methods that would give a secret to somebody in between, and
+/// return their names. A key is safe, because it signs for this connection only.
+fn without_secrets(auth: AuthMethod) -> (AuthMethod, Vec<&'static str>) {
+    let plan = match auth {
+        AuthMethod::Methods(methods) => methods,
+        method => vec![method],
+    };
+    let mut withheld = Vec::new();
+    let mut left = Vec::with_capacity(plan.len());
+    for method in plan {
+        let name = match method.label() {
+            "password" => "Password",
+            "keyboard-interactive" => "Keyboard-interactive",
+            _ => {
+                left.push(method);
+                continue;
+            }
+        };
+        if !withheld.contains(&name) {
+            withheld.push(name);
+        }
+    }
+    (AuthMethod::with_methods(left), withheld)
 }
 
 /// [`authenticate`] with the user replaced by `prompter`.
@@ -2401,6 +2453,7 @@ mod policy_execution_tests {
             &"user".to_string(),
             methods,
             ConnectionEnd::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2457,6 +2510,7 @@ mod policy_execution_tests {
             &"user".to_string(),
             method,
             ConnectionEnd::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2544,6 +2598,7 @@ mod policy_execution_tests {
                 &"user".to_string(),
                 methods,
                 ConnectionEnd::default(),
+                false,
             )
             .await
         })
@@ -2776,7 +2831,7 @@ mod policy_execution_tests {
             let asked = connect_again_once("host", || async {
                 let mut handle = connect(address).await;
                 let (user, end) = ("user".to_string(), ConnectionEnd::default());
-                let result = authenticate(&mut handle, &user, method.clone(), end).await;
+                let result = authenticate(&mut handle, &user, method.clone(), end, false).await;
                 assert!(result.is_err());
                 Ok::<_, super::super::Error>(has_asked())
             });
@@ -2835,6 +2890,7 @@ mod policy_execution_tests {
             &"user".to_string(),
             methods,
             ConnectionEnd::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2903,6 +2959,7 @@ mod policy_execution_tests {
             &"user".to_string(),
             methods,
             ConnectionEnd::default(),
+            false,
         )
         .await
         .unwrap();
@@ -3336,6 +3393,7 @@ mod policy_execution_tests {
             &"user".to_string(),
             methods,
             ConnectionEnd::default(),
+            false,
         )
         .await
         .unwrap_err();

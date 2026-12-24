@@ -109,6 +109,16 @@ impl<'a> OfferedKey<'a> {
     }
 }
 
+/// What the files of the destination have against a key that is not refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Contradiction {
+    None,
+    /// The key must not be stored.
+    Irrelevant,
+    /// The key must not be stored, and it counts as changed.
+    Changed,
+}
+
 /// The settings of the destination, ready for a look into their files.
 #[derive(Debug, Clone)]
 pub(super) struct JumpHostKeyCheck {
@@ -176,14 +186,14 @@ impl JumpHostKeyCheck {
             .unwrap_or_default()
     }
 
-    /// Check a key that the settings of the jump host accept, and tell whether it
-    /// may be stored. `address` is the one that `CheckHostIP` of the jump host
+    /// Check a key that the settings of the jump host accept, and tell how far it
+    /// may be used. `address` is the one that `CheckHostIP` of the jump host
     /// checks, with its port, and `vouched` is [`HostKeyTrust::vouched`].
     ///
     /// The key is refused if a file of the destination revokes it. If it is new to
     /// the jump host, it is also refused if such a file has another key for it.
     /// `StrictHostKeyChecking no` accepts the other key, as in OpenSSH, but does
-    /// not store it.
+    /// not store it, and counts it as changed.
     ///
     /// [`HostKeyTrust::vouched`]: super::host_verification::HostKeyTrust::vouched
     pub(super) fn ensure_not_contradicted(
@@ -191,7 +201,7 @@ impl JumpHostKeyCheck {
         key: &PublicKeyOrCertificate,
         address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Result<bool, super::Error> {
+    ) -> Result<Contradiction, super::Error> {
         let key = &OfferedKey::new(key);
         let is_new = || !vouched && !self.is_trusted_by_own_files(key);
 
@@ -202,18 +212,32 @@ impl JumpHostKeyCheck {
             {
                 let name = self.name();
                 report(&format!(
-                    "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
+                    "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes or ask in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
                     key.description(),
                 ));
             }
-            return Ok(true);
+            return Ok(Contradiction::None);
         };
         if !objection.reason.is_final() {
+            let is_other_key = matches!(
+                objection.reason,
+                JumpHostKeyRefusal::AnotherKey | JumpHostKeyRefusal::AnotherType
+            );
+            let is_new = is_new();
             if self.mode == StrictHostKeyChecking::No {
-                return Ok(false);
+                if !is_new || !is_other_key {
+                    return Ok(Contradiction::Irrelevant);
+                }
+                report(&format!(
+                    "WARNING: {} has another key for it than jump host '{}' sent, the {}, and its own known_hosts files have none. Someone may be intercepting the connection. StrictHostKeyChecking is no, so it goes on, but without a password.",
+                    objection.place(),
+                    self.name(),
+                    key.description(),
+                ));
+                return Ok(Contradiction::Changed);
             }
-            if !is_new() {
-                return Ok(true);
+            if !is_new {
+                return Ok(Contradiction::None);
             }
         }
         report(&self.explanation(&objection, key));
@@ -297,7 +321,7 @@ impl JumpHostKeyCheck {
                 self.advice("KnownHostsCommand")
             )
         } else if self.options.weaker_mode {
-            "and -o StrictHostKeyChecking applies to the destination only, unless it is yes. The jump host uses its own setting in ssh_config, or accept-new.".to_owned()
+            "and -o StrictHostKeyChecking applies to the destination only, unless it is yes or ask. The jump host uses its own setting in ssh_config, or accept-new.".to_owned()
         } else {
             return;
         };

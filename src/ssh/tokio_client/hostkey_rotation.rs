@@ -162,7 +162,8 @@ fn commit_rewrites(plans: Vec<KeyUpdate>) -> Result<(), String> {
         if plan.original.as_deref().unwrap_or_default() == plan.rewritten.as_slice() {
             continue;
         }
-        if let Err(error) = replace_content(&plan.path, plan.rewritten.clone()) {
+        let original = plan.original.as_deref();
+        if let Err(error) = replace_content(&plan.path, original, plan.rewritten.clone()) {
             let rollback_errors = rollback_rewrites(&committed);
             return if rollback_errors.is_empty() {
                 Err(error)
@@ -182,7 +183,7 @@ fn rollback_rewrites(committed: &[KeyUpdate]) -> Vec<String> {
     let mut errors = Vec::new();
     for plan in committed.iter().rev() {
         let result = if let Some(original) = &plan.original {
-            replace_content(&plan.path, original.clone())
+            replace_content(&plan.path, Some(&plan.rewritten), original.clone())
         } else {
             match std::fs::remove_file(&plan.path) {
                 Ok(()) => {
@@ -215,7 +216,12 @@ fn create_private_parent(parent: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Replace a file, and return the state of the new one before it got its name.
-pub(super) fn atomic_replace(path: &Path, contents: &[u8]) -> Result<Stamp, String> {
+/// `None` if `may_replace`, which is asked last, does not allow it.
+pub(super) fn atomic_replace(
+    path: &Path,
+    contents: &[u8],
+    may_replace: impl FnOnce() -> bool,
+) -> Result<Option<Stamp>, String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     create_private_parent(parent)
         .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -231,14 +237,19 @@ pub(super) fn atomic_replace(path: &Path, contents: &[u8]) -> Result<Stamp, Stri
         u64::from_ne_bytes(random)
     ));
 
-    let result = write_temporary(&temporary, path, contents);
-    if result.is_err() {
+    let result = write_temporary(&temporary, path, contents, may_replace);
+    if !matches!(result, Ok(Some(_))) {
         let _ = std::fs::remove_file(&temporary);
     }
     result
 }
 
-fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Result<Stamp, String> {
+fn write_temporary(
+    temporary: &Path,
+    destination: &Path,
+    contents: &[u8],
+    may_replace: impl FnOnce() -> bool,
+) -> Result<Option<Stamp>, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -281,10 +292,13 @@ fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Res
         .map_err(|error| format!("could not inspect {}: {error}", temporary.display()))?;
     drop(file);
 
+    if !may_replace() {
+        return Ok(None);
+    }
     replace_file(temporary, destination)?;
     #[cfg(unix)]
     sync_parent_directory(destination)?;
-    Ok(stamp)
+    Ok(Some(stamp))
 }
 
 /// Give the new file the owner and the group of the old one. Only root can give
@@ -540,7 +554,7 @@ mod tests {
         let other = (groups.into_iter())
             .find(|group| *group != own && chown(&path, None, Some(*group)).is_ok());
 
-        atomic_replace(&path, b"new\n").unwrap();
+        atomic_replace(&path, b"new\n", || true).unwrap();
 
         let metadata = std::fs::metadata(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new\n");

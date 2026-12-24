@@ -211,6 +211,9 @@ const REFUSED: Outcome = (false, false);
 const STORED: Outcome = (true, true);
 /// Used although another key is stored.
 const UNCHECKED: Outcome = (true, false);
+/// Without this, a jump host whose key has changed is refused also with
+/// `StrictHostKeyChecking no`, because it is only good for forwarding.
+const GOES_ON: &str = "ExitOnForwardFailure no";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_host_has_its_own_mode_unless_the_command_line_is_stricter() {
@@ -239,10 +242,18 @@ async fn a_jump_host_has_its_own_mode_unless_the_command_line_is_stricter() {
             REFUSED,
         ),
         (
+            // There is nobody to ask.
             &["-o", "StrictHostKeyChecking=ask"],
             "",
             "",
-            STORED,
+            REFUSED,
+            REFUSED,
+        ),
+        (
+            &["-o", "StrictHostKeyChecking=ask"],
+            "no",
+            "",
+            REFUSED,
             REFUSED,
         ),
         (
@@ -330,7 +341,8 @@ async fn a_jump_host_has_its_own_mode_unless_the_command_line_is_stricter() {
             "" => String::new(),
             mode => format!("StrictHostKeyChecking {mode}"),
         };
-        network.configure(&line(own), "", &line(target));
+        let own_lines = format!("{GOES_ON}\n {}", line(own));
+        network.configure(&own_lines, "", &line(target));
         let mut failures = Vec::new();
         for (kind, stored, expected) in [
             ("unknown", String::new(), unknown),
@@ -361,8 +373,8 @@ async fn each_jump_host_of_a_chain_has_its_own_mode() {
         let args = [&args[..], way, &["true"]].concat();
         for (bastion, inner, uses_inner) in [("no", "yes", false), ("no", "no", true)] {
             network.configure(
-                &format!("StrictHostKeyChecking {bastion}"),
-                &format!("StrictHostKeyChecking {inner}"),
+                &format!("{GOES_ON}\n StrictHostKeyChecking {bastion}"),
+                &format!("{GOES_ON}\n StrictHostKeyChecking {inner}"),
                 "",
             );
             let hosts = [&network.bastion, &network.inner];

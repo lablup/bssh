@@ -109,10 +109,12 @@ fn warn_without_home(strict_mode: StrictHostKeyChecking) {
     let consequence = match strict_mode {
         StrictHostKeyChecking::No => return,
         StrictHostKeyChecking::Yes => "hosts that only it can have are refused",
-        StrictHostKeyChecking::AcceptNew => "host keys will be pinned only for this bssh process",
+        StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::Ask => {
+            "host keys will be pinned only for this bssh process"
+        }
     };
     tracing::warn!("Could not determine the known_hosts path; {consequence}");
-    if strict_mode == StrictHostKeyChecking::AcceptNew {
+    if strict_mode != StrictHostKeyChecking::Yes {
         eprintln!("Warning: could not determine the known_hosts path; {consequence}");
     }
 }
@@ -129,6 +131,7 @@ fn check_method(
         StrictHostKeyChecking::AcceptNew => {
             ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path }
         }
+        StrictHostKeyChecking::Ask => ServerCheckMethod::AskKnownHostsFiles { files, write_path },
         StrictHostKeyChecking::No => ServerCheckMethod::NoCheck,
     }
 }
@@ -388,6 +391,9 @@ pub enum StrictHostKeyChecking {
     /// Verify known hosts, add new ones automatically (TOFU)
     #[default]
     AcceptNew,
+    /// Verify known hosts, ask about new ones, and refuse them if nobody can be
+    /// asked
+    Ask,
 }
 
 impl StrictHostKeyChecking {
@@ -395,14 +401,18 @@ impl StrictHostKeyChecking {
         matches!(self, Self::Yes)
     }
 
+    /// Whether no unknown key is accepted without the user.
+    pub(crate) fn is_strict(self) -> bool {
+        matches!(self, Self::Yes | Self::Ask)
+    }
+
     /// Parse a value of the ssh_config keyword `StrictHostKeyChecking`.
-    ///
-    /// bssh does not ask about host keys, so `ask` means `accept-new`.
     pub fn from_config_value(value: &str) -> Result<Self, UnknownStrictHostKeyChecking> {
         match value.to_ascii_lowercase().as_str() {
             "yes" | "true" => Ok(Self::Yes),
             "no" | "off" | "false" => Ok(Self::No),
-            "accept-new" | "ask" => Ok(Self::AcceptNew),
+            "accept-new" => Ok(Self::AcceptNew),
+            "ask" => Ok(Self::Ask),
             _ => Err(UnknownStrictHostKeyChecking(value.to_string())),
         }
     }
@@ -484,7 +494,7 @@ mod tests {
         }
         assert_eq!(
             StrictHostKeyChecking::from_str("ask").unwrap(),
-            StrictHostKeyChecking::AcceptNew
+            StrictHostKeyChecking::Ask
         );
         for value in ["invalid", "", "yes "] {
             let error = StrictHostKeyChecking::from_str(value).unwrap_err();

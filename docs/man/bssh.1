@@ -181,7 +181,8 @@ bssh differs for the options in this list, which apply to the destination and to
 The value no applies to the destination only.
 .IP \(bu 2
 .BR StrictHostKeyChecking=yes ,
-also written as true. All other values apply to the destination only. The flag
+also written as true, and ask, unless ssh_config has yes for the jump host. All
+other values apply to the destination only. The flag
 .B \-\-strict\-host\-key\-checking
 applies to all hosts with every value.
 .IP \(bu 2
@@ -248,7 +249,8 @@ if the file has only other keys for the jump host, also of another type, or a ke
 that cannot be read, or if the file trusts the authority of a certificate that is
 not valid. With
 .B StrictHostKeyChecking no
-for the jump host, such a key is accepted, but not stored. With
+for the jump host, such a key is accepted, but not stored, and the jump host gets
+no password if the file has another key for it. With
 .B CheckHostIP yes
 for the jump host, its address is looked up too. If the jump host has keys of
 several types and its own files have none,
@@ -258,7 +260,7 @@ file, refuses the jump host in every mode. A file without a line for the jump ho
 or one that does not exist, changes nothing.
 .IP
 .B StrictHostKeyChecking yes
-in the ssh_config block of the destination does not apply to its jump hosts. If a
+or ask in the ssh_config block of the destination does not apply to its jump hosts. If a
 new key of a jump host is stored and accepted for this reason, a warning appears.
 .IP
 .B \-o PasswordAuthentication=no
@@ -594,8 +596,8 @@ Increase verbosity (can be used multiple times: -v, -vv, -vvv)
 
 .TP
 .BR \-\-strict\-host\-key\-checking " " \fIMODE\fR
-Host key checking mode for all hosts: yes (or true), no (or off, false), or
-accept-new (or ask, tofu). Without this option,
+Host key checking mode for all hosts: yes (or true), ask, accept-new (or tofu),
+or no (or off, false). Without this option,
 .B \-o StrictHostKeyChecking
 and then ssh_config decide for each host, and accept-new is the default. See
 .B StrictHostKeyChecking
@@ -1099,15 +1101,51 @@ Example:
 How to check host keys.
 .B yes
 (or true) refuses unknown hosts and changed keys.
+.B ask
+shows the fingerprint of an unknown host and asks. After a yes, or the right
+fingerprint as the answer, the key is stored in known_hosts. Changed keys are
+refused.
 .B accept-new
-(or ask) stores the key of an unknown host in known_hosts and refuses changed
-keys.
+stores the key of an unknown host in known_hosts and refuses changed keys.
 .B no
 (or off, false) accepts every key that is not revoked, which gives no protection
 against a man in the middle. It stores the key of an unknown host, but not a
-changed key. bssh never asks about a host key, so
-.B ask
-means accept-new.
+changed key.
+.IP
+With
+.BR ask ,
+.B bssh
+ends the connection before it asks and connects again after a yes, so that the
+server and
+.B ConnectTimeout
+do not limit the time for the answer. There are 120 seconds for it. Several hosts
+are asked about one after the other, and an answer counts for the whole run, also
+for a jump host that many hosts share. The question appears on the terminal or in
+the program of
+.BR SSH_ASKPASS .
+If nobody can be asked, that is without both or with
+.BR "BatchMode yes" ,
+an unknown host is refused. For scripts, add the keys to known_hosts beforehand or
+use accept-new. A key that is new when a connection exchanges keys again ends the
+connection.
+.IP
+With
+.B no
+and a changed key,
+.B bssh
+prints a warning and goes on with limits, as OpenSSH does: password and
+keyboard-interactive authentication are off, the password of
+.B \-\-sudo\-password
+is not sent, and neither the agent nor a port is forwarded. With
+.B ExitOnForwardFailure yes
+the host is refused. A jump host is always refused, because it is only good for
+forwarding, unless a block of ssh_config that matches the jump host sets
+.BR "ExitOnForwardFailure no" .
+.IP
+If the key of a new host has to be stored, but the directory of the known_hosts
+file cannot be written, the host is refused. Set
+.B UserKnownHostsFile
+to a file that can be written, or add the key to a known_hosts file beforehand.
 .IP
 The first of these that is set decides: the flag
 .BR \-\-strict\-host\-key\-checking ,
@@ -1120,7 +1158,7 @@ modes.
 Each jump host has its own mode, also with one destination. The flag applies to
 it with every value, and
 .B \-o StrictHostKeyChecking
-only with yes. Else the Host or Match block of ssh_config that applies to the
+only with yes, or with ask unless ssh_config has yes for the jump host. Else the Host or Match block of ssh_config that applies to the
 jump host decides, and else it is accept-new. The mode that ssh_config gives the
 destination does not apply to its jump hosts.
 .IP
@@ -1139,8 +1177,9 @@ Files with the keys of known hosts, separated by spaces. The defaults are
 ~/.ssh/known_hosts and ~/.ssh/known_hosts2 for the user, and
 /etc/ssh/ssh_known_hosts and /etc/ssh/ssh_known_hosts2 for the system. Each
 option replaces only its own two files. All files count as one list, and new
-keys go to the first user file. A file that exists but cannot be read, or is not
-a regular file, is an error, except for the two default files of the system.
+keys go to the first user file. A file that exists but cannot be read, is not a
+regular file, or is larger than 256 MiB, is an error, except for the two default
+files of the system.
 .IP
 Lines are read as in OpenSSH: any number of spaces and tabs separates fields,
 letter case does not matter in names, and a list of names may contain patterns

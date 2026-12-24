@@ -402,12 +402,10 @@ impl InteractiveCommand {
             .as_ref()
             .is_some_and(|policy| policy.forward_agent)
         {
-            Some(
-                client
-                    .request_agent_forwarding(&channel)
-                    .await
-                    .context("Failed to request SSH agent forwarding")?,
-            )
+            client
+                .request_agent_forwarding(&channel)
+                .await
+                .context("Failed to request SSH agent forwarding")?
         } else {
             None
         };

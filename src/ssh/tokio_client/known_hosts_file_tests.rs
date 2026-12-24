@@ -56,6 +56,12 @@ fn make_old(path: &str) {
         .unwrap();
 }
 
+/// Add a line to a file that no other program changes.
+fn add(path: &str, line: &str) {
+    let since = stamp(Path::new(path)).unwrap();
+    assert!(append_lines(path, line.as_bytes(), since.as_ref()).unwrap());
+}
+
 fn reads(path: &str) -> usize {
     slot(Path::new(path)).read().unwrap().reads
 }
@@ -202,6 +208,41 @@ fn lines_are_recognized_in_all_their_forms() {
             };
             let actual = result(content.as_bytes(), &host, &[], &key);
             assert_eq!(actual, expected, "command, port {port}, {line:?}");
+        }
+    }
+}
+
+/// bssh asks first for a type of a key for the name without the port, but a server
+/// chooses among its keys. Whatever type it sends, only the stored key itself is
+/// known, and every other key is new.
+#[test]
+fn the_type_of_a_key_does_not_change_the_result_without_a_port() {
+    let ecdsa = Algorithm::Ecdsa {
+        curve: russh::keys::EcdsaCurve::NistP256,
+    };
+    let ecdsa = || {
+        let key = PrivateKey::random(&mut rand::rng(), ecdsa.clone()).unwrap();
+        key.public_key().clone()
+    };
+    let stored = [new_key(), ecdsa()];
+    let lines = stored
+        .each_ref()
+        .map(|key| format!("{HOST} {}\n", text(key)));
+    let host = HostName::new(HOST, Some(2222));
+    let folder = Folder::new();
+    for content in [lines[0].clone(), lines[1].clone(), lines.concat()] {
+        let files = [folder.write("known_hosts", &content)];
+        for key in [new_key(), ecdsa()] {
+            assert_eq!(result(b"", &host, &files, &key).0, "new", "{content}");
+        }
+        for key in &stored {
+            let is_stored = content.contains(&text(key));
+            let expected = if is_stored {
+                "found without port"
+            } else {
+                "new"
+            };
+            assert_eq!(result(b"", &host, &files, key).0, expected, "{content}");
         }
     }
 }
@@ -527,7 +568,7 @@ fn many_new_hosts_do_not_read_the_file_again() {
         let host = HostName::new(&name, None);
         assert_eq!(result(b"", &host, &files, &key).0, "new");
         let line = format!("{name} {}\n", text(&key));
-        append_lines(&path, line.as_bytes()).unwrap();
+        add(&path, &line);
         let expected = ("found".to_string(), 10_001 + index);
         assert_eq!(result(b"", &host, &files, &key), expected);
     }
@@ -552,12 +593,91 @@ fn lines_are_added_behind_a_symbolic_link() {
     let link = folder.0.path().join("link");
     std::os::unix::fs::symlink("target", &link).unwrap();
     let line = format!("node.example {}\n", text(&key));
-    append_lines(link.to_str().unwrap(), line.as_bytes()).unwrap();
+    add(link.to_str().unwrap(), &line);
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     let content = std::fs::read_to_string(&target).unwrap();
     assert_eq!(content, format!("# comment \u{e9}\n{line}"));
     let mode = std::fs::metadata(&target).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
+}
+
+/// `ssh` adds lines without the lock of bssh. They must not get lost, and a line
+/// that they make wrong must not be added.
+#[test]
+fn a_change_since_the_check_stops_the_writing() {
+    let folder = Folder::new();
+    let (old, new) = ("other.example KEY\n", "node.example KEY\n");
+    let path = folder.write("known_hosts", old);
+    let checked = stamp(Path::new(&path)).unwrap();
+    let lines = [old, "node.example ANOTHER\n"].concat();
+    std::fs::write(&path, &lines).unwrap();
+    let add = |path: &str| append_lines(path, new.as_bytes(), checked.as_ref()).unwrap();
+    assert!(!add(&path));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
+
+    // The file is gone, or there is one that was not there.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!add(&path));
+    assert!(!Path::new(&path).exists());
+    std::fs::write(&path, &lines).unwrap();
+    assert!(!append_lines(&path, new.as_bytes(), None).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
+
+    let content = || b"content\n".to_vec();
+    replace_content(&path, Some(old.as_bytes()), content()).unwrap_err();
+    replace_content(&path, None, content()).unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
+    replace_content(&path, Some(lines.as_bytes()), content()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), content());
+}
+
+/// The last look at the file is right before it is replaced.
+#[test]
+fn a_change_while_the_new_file_is_written_stops_the_writing() {
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "old\n");
+    let written =
+        super::super::hostkey_rotation::atomic_replace(Path::new(&path), b"new\n", || {
+            std::fs::write(&path, "changed\n").unwrap();
+            false
+        });
+    assert_eq!(written.unwrap(), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    assert_eq!(std::fs::read_dir(folder.0.path()).unwrap().count(), 1);
+}
+
+/// The file has no content on the disk, so its size alone must stop bssh.
+#[cfg(unix)]
+#[test]
+fn a_file_without_an_end_is_an_error() {
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "");
+    let file = File::options().write(true).open(&path).unwrap();
+    let sizes = [1 << 62, 1 << 43, 1 << 40, MAX_FILE_SIZE + 1];
+    let is_possible = |size: &&u64| file.set_len(**size).is_ok();
+    assert!(sizes.iter().find(is_possible).is_some());
+    let host = HostName::new(HOST, None);
+    let error = look_up(&host, std::slice::from_ref(&path), None, Purpose::Key).unwrap_err();
+    assert!(error.error.to_string().contains("larger than 256 MiB"));
+    append_lines(&path, b"line\n", None).unwrap_err();
+
+    file.set_len(0).unwrap();
+    assert!(look_up(&host, &[path], None, Purpose::Key).is_ok());
+}
+
+/// Another program can put a named pipe in the place of a file at any time.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_does_not_block() {
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "node.example KEY\n");
+    stamp(Path::new(&path)).unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let pipe = std::ffi::CString::new(path.as_str()).unwrap();
+    // SAFETY: the path is a valid string that lives until the call returns.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let host = HostName::new(HOST, None);
+    look_up(&host, &[path], None, Purpose::Key).unwrap_err();
 }
 
 #[cfg(unix)]
@@ -637,5 +757,173 @@ fn an_update_does_not_touch_lines_for_other_hosts() {
         let path = folder.write(&index.to_string(), format!("{own}{line}\n"));
         let error = update(&[path], &[HOST], &[&kept, &new]).unwrap_err();
         assert!(error.starts_with("refusing host-key update"), "{line}");
+    }
+}
+
+// ---------------------------------------------------------- arbitrary content
+
+/// Numbers that are the same in every run (xorshift64).
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % limit as u64).unwrap()
+    }
+
+    fn pick<'a>(&mut self, parts: &'a [Vec<u8>]) -> &'a [u8] {
+        &parts[self.below(parts.len())]
+    }
+}
+
+/// Lines of parts that are valid alone, some of them with changed bytes.
+fn arbitrary_content(numbers: &mut Numbers, parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut content = Vec::new();
+    for _ in 0..numbers.below(6) {
+        let start = content.len();
+        for _ in 0..numbers.below(8) {
+            content.extend_from_slice(numbers.pick(parts));
+            if numbers.below(4) > 0 {
+                content.extend_from_slice([&b" "[..], b"\t", b" \t "][numbers.below(3)]);
+            }
+        }
+        for _ in 0..numbers.below(12).saturating_sub(8) {
+            if content.len() > start {
+                let position = start + numbers.below(content.len() - start);
+                match numbers.below(4) {
+                    0 => content[position] = numbers.below(256) as u8,
+                    1 => content.truncate(position),
+                    2 => content.insert(position, numbers.below(256) as u8),
+                    _ => drop(content.remove(position)),
+                }
+            }
+        }
+        content.extend_from_slice([&b"\n"[..], b"\r\n", b"\n\n", b""][numbers.below(4)]);
+    }
+    content
+}
+
+/// No content leads to a panic, and every way to read it has the same result.
+#[test]
+fn arbitrary_content_has_a_result() {
+    const CASES: usize = 3000;
+
+    let (key, other) = (new_key(), new_key());
+    let ecdsa = Algorithm::Ecdsa {
+        curve: russh::keys::EcdsaCurve::NistP256,
+    };
+    let ecdsa = PrivateKey::random(&mut rand::rng(), ecdsa).unwrap();
+    let mut parts: Vec<Vec<u8>> = [
+        "node.example",
+        "[node.example]:2222",
+        "192.0.2.1",
+        "*",
+        "?",
+        "*.example",
+        "!",
+        "!node.example",
+        ",",
+        "[",
+        "]:",
+        "[*]:2222",
+        "@revoked",
+        "@cert-authority",
+        "@",
+        "#",
+        "|1|",
+        "|",
+        "=",
+        "\0",
+        "\r",
+        "\u{e9}",
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ssh-ed25519-cert-v01@openssh.com",
+        "AAAA",
+        "AAAAC3NzaC1lZDI1NTE5AAAAIA==",
+    ]
+    .iter()
+    .map(|part| part.as_bytes().to_vec())
+    .collect();
+    parts.push(b"*a".repeat(300));
+    parts.push(hash_host_name(HOST).unwrap().into());
+    parts.push(hash_host_name("[node.example]:2222").unwrap().into());
+    for key in [&key, &other, ecdsa.public_key()] {
+        let line = text(key);
+        parts.push(line.split(' ').nth(1).unwrap().into());
+        parts.push(line.into());
+        parts.push(certificate(key).into());
+    }
+    let hosts = [None, Some(2222)].map(|port| HostName::new(HOST, port));
+    let wanted = [key.clone(), other];
+    let new_line = |names: &[&HostName], key: &PublicKey| {
+        let names: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+        Ok(format!("{} {}\n", names.join(","), text(key)))
+    };
+
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "");
+    let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+    for case in 0..CASES {
+        let content = arbitrary_content(&mut numbers, &parts);
+        let shown = String::from_utf8_lossy(&content);
+        let file = KnownHostsFile::parse(content.clone());
+        for line in content.split(|byte| *byte == b'\n') {
+            // A line of `RevokedHostKeys`.
+            let (key_type, encoded) = fields(line);
+            let _ = read_revoked_key(key_type, encoded);
+        }
+        for host in &hosts {
+            let from_output = look_up(host, &[], Some(&content), Purpose::Key).unwrap();
+            from_output.check(&key);
+            from_output.revocation(&key);
+            from_output.authority(&key);
+            from_output.key_types();
+            for revoked in [false, true] {
+                let found = file.matching(&host.name, revoked).map(|line| line.number);
+                let expected = file.lines.iter().enumerate().filter(|(position, line)| {
+                    (line.marker == Some(Marker::Revoked)) == revoked
+                        && file.line_matches(*position, &host.name)
+                });
+                let expected: Vec<_> = expected.map(|(_, line)| line.number).collect();
+                assert_eq!(found.collect::<Vec<_>>(), expected, "case {case}: {shown}");
+            }
+        }
+
+        // Lines that are added one after the other are read like the whole file.
+        let mut added = KnownHostsFile::default();
+        for line in content.split_inclusive(|byte| *byte == b'\n') {
+            added.append(line);
+        }
+        let numbers_of = |file: &KnownHostsFile| {
+            let numbers = file.lines.iter().map(|line| line.number);
+            numbers.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            numbers_of(&added),
+            numbers_of(&file),
+            "case {case}: {shown}"
+        );
+        assert_eq!(added.bytes, content);
+
+        if case % 10 == 0 {
+            std::fs::write(&path, &content).unwrap();
+            make_old(&path);
+            let files = [path.clone()];
+            let Ok(updates) = plan_key_update(&files, &hosts, &wanted, new_line) else {
+                continue;
+            };
+            // Both names have both keys now, and a second update has nothing to do.
+            std::fs::write(&path, &updates[0].rewritten).unwrap();
+            let again = plan_key_update(&files, &hosts, &wanted, new_line);
+            let again = again.unwrap_or_else(|error| panic!("case {case}: {error}: {shown}"));
+            assert_eq!(
+                again[0].rewritten, updates[0].rewritten,
+                "case {case}: {shown}"
+            );
+        }
     }
 }

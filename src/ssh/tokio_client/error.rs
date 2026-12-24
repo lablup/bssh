@@ -401,6 +401,31 @@ pub enum Error {
         host: String,
         port: u16,
     },
+    /// The host has no key in known_hosts, and with `StrictHostKeyChecking ask`
+    /// the user has not agreed to the offered one, for example because nobody can
+    /// be asked.
+    #[error(
+        "The {key_type} key of host {name} is new and was not confirmed, because {reason}",
+        name = super::known_hosts_file::known_hosts_entry_name(.host, *.port)
+    )]
+    HostKeyNotConfirmed {
+        key_type: String,
+        host: String,
+        port: u16,
+        reason: String,
+    },
+    /// The login ended with `failure`, and no password was sent because the host key
+    /// has changed. That is no reason to ask for a password.
+    #[error(
+        "{failure}
+bssh: Password and keyboard-interactive authentication are not used, because the host key has changed"
+    )]
+    SecretsWithheld {
+        // Not named `source`: its text would be shown twice.
+        failure: Box<Error>,
+    },
+    #[error("The sudo password is not sent, because the host key has changed")]
+    SudoPasswordWithheld,
     /// The host only has keys in known_hosts that cannot be read, so nobody knows
     /// whether one of them is the offered one. `host` is the name with its port.
     #[error(
@@ -564,6 +589,9 @@ impl Error {
                 | Self::HostKeyTypeMismatch { .. }
                 | Self::KnownHostsCommandFailed { .. }
                 | Self::HostKeyUnknown { .. }
+                | Self::HostKeyNotConfirmed { .. }
+                | Self::SecretsWithheld { .. }
+                | Self::SudoPasswordWithheld
                 | Self::HostKeyUnusable { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }

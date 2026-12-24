@@ -29,6 +29,7 @@ mod connection_tests;
 pub mod error;
 pub mod file_transfer;
 mod host_certificate;
+pub(crate) mod host_key_question;
 mod host_key_type;
 mod hostkey_rotation;
 mod jump_host_key;

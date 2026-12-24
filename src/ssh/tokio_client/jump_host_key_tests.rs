@@ -111,13 +111,13 @@ impl Files {
         self.check_key(key, None, false).err()
     }
 
-    /// Whether the key may be stored, or why it is refused.
+    /// How far the key may be used, or why it is refused.
     fn check_key(
         &self,
         key: impl Into<PublicKeyOrCertificate>,
         address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Contradiction, Refusal> {
         let result = self
             .check()
             .ensure_not_contradicted(&key.into(), address, vouched);
@@ -227,9 +227,15 @@ fn a_new_key_is_compared_with_the_keys_of_the_file() {
         files.mode = StrictHostKeyChecking::No;
         let result = files.check_key(offered(), None, false);
         assert_eq!(result.err(), revoked, "no: {given} {own}");
-        // A key that the file contradicts is used, but not stored.
+        // A key that the file contradicts is used, but not stored. Only another
+        // key in the file makes it a changed one.
         if revoked.is_none() && own.is_empty() {
-            assert_eq!(result, Ok(expected.is_none()), "no: {given}");
+            let expected = match expected {
+                None => Contradiction::None,
+                Some((_, UnusableKey)) => Contradiction::Irrelevant,
+                Some(_) => Contradiction::Changed,
+            };
+            assert_eq!(result, Ok(expected), "no: {given}");
         }
     }
 }
@@ -300,7 +306,7 @@ fn an_address_counts_like_the_name() {
     let address = Some(("192.0.2.1", PORT));
     for (given, own, expected) in [
         (&other, "", Err((Some(1), AnotherKey))),
-        (&other, &*own, Ok(true)),
+        (&other, &*own, Ok(Contradiction::None)),
         // The name is right, but not the address.
         (&format!("{own}{other}"), "", Err((Some(2), AnotherKey))),
         (&revoked, &own, Err((Some(1), Revoked))),
@@ -315,13 +321,19 @@ fn an_address_counts_like_the_name() {
         assert_eq!(files.check_key(offered(), address, false), expected);
     }
     let files = Files::new(&other, "");
-    assert_eq!(files.check_key(offered(), None, false), Ok(true));
+    assert_eq!(
+        files.check_key(offered(), None, false),
+        Ok(Contradiction::None)
+    );
     // A certificate is not for the address.
     let ca = new_key();
     let given = on_address(line("@cert-authority ", &ca));
     let files = Files::new(&given, "");
     let certificate = certificate(&key, &ca, HOST);
-    assert_eq!(files.check_key(certificate, address, false), Ok(true));
+    assert_eq!(
+        files.check_key(certificate, address, false),
+        Ok(Contradiction::None)
+    );
 }
 
 #[test]

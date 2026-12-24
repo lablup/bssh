@@ -39,6 +39,7 @@ const REACHES: &[(&str, &str)] = &[
     ("securitykeyprovider", "/given"),
     ("serveralivecountmax", "7"),
     ("serveraliveinterval", "7"),
+    ("stricthostkeychecking", "ask"),
     ("stricthostkeychecking", "yes"),
     ("stricthostkeychecking", "true"),
 ];
@@ -128,7 +129,6 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("streamlocalbindmask", "0177"),
     ("streamlocalbindunlink", "yes"),
     ("stricthostkeychecking", "accept-new"),
-    ("stricthostkeychecking", "ask"),
     ("stricthostkeychecking", "false"),
     ("stricthostkeychecking", "no"),
     ("stricthostkeychecking", "off"),

@@ -33,8 +33,9 @@ use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
 use super::host_certificate::CertificateVerdict;
-use super::host_verification::{CheckMode, HostKeyTrust, KeyCheck, Verdict};
-use super::jump_host_key::JumpHostKeyCheck;
+use super::host_key_question::{NewKey, QuestionSlot, with_answers};
+use super::host_verification::{Changed, CheckMode, HostKeyTrust, KeyCheck, Verdict};
+use super::jump_host_key::{Contradiction, JumpHostKeyCheck};
 use super::known_hosts_file::{HostName, KnownHostsLookup, Purpose, look_up};
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
@@ -49,6 +50,10 @@ use crate::ssh::ssh_config::{
     AddKeysToAgent, DestinationHostKeyOptions, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig,
 };
 use crate::ssh::{SessionPurpose, SshConfig};
+
+/// `ExitOnForwardFailure` of a jump host if it is not set, as for `ssh -W`, with
+/// which OpenSSH connects one.
+const JUMP_HOST_EXITS_ON_FORWARD_FAILURE: bool = true;
 
 /// Default keepalive interval in seconds.
 ///
@@ -519,7 +524,12 @@ impl SshConnectionConfigResolver {
                     || host_config
                         .as_ref()
                         .is_some_and(|config| config.strict_host_key_checking.is_some());
+                let exits_on_failure = host_config
+                    .as_ref()
+                    .and_then(|config| config.exit_on_forward_failure);
                 let mut settings = self.resolve(&hop.host, host_config, None);
+                settings.forwarding_plan.exit_on_failure =
+                    exits_on_failure.unwrap_or(JUMP_HOST_EXITS_ON_FORWARD_FAILURE);
                 settings.destination_host_key_options = self.ssh_config.as_ref().map(|config| {
                     let mut options = config.destination_host_key_options(&hop.host);
                     options.jump_host_has_default_mode = !has_mode;
@@ -1014,6 +1024,7 @@ impl SshConnectionConfig {
     #[must_use]
     pub(crate) fn into_jump_host_config(mut self, hostname: &str) -> Self {
         self.set_host_key_alias(None);
+        self.forwarding_plan.exit_on_failure = JUMP_HOST_EXITS_ON_FORWARD_FAILURE;
         if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
             proxy.original_host = hostname.to_string();
         }
@@ -1251,9 +1262,15 @@ impl SshConnectionConfig {
     }
 
     /// Strip destination forwarding from a configuration used for a jump hop.
+    ///
+    /// `ExitOnForwardFailure` stays, because it also decides about a host whose
+    /// key has changed.
     #[must_use]
     pub fn without_forwarding(mut self) -> Self {
-        self.forwarding_plan = ForwardingPlan::default();
+        self.forwarding_plan = ForwardingPlan {
+            exit_on_failure: self.forwarding_plan.exit_on_failure,
+            ..ForwardingPlan::default()
+        };
         self
     }
 
@@ -1732,11 +1749,15 @@ pub struct ConnectionInfo {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectionInfoState(Arc<Mutex<ConnectionInfo>>);
+pub(crate) struct ConnectionInfoState {
+    info: Arc<Mutex<ConnectionInfo>>,
+    /// See [`Self::has_changed_key`].
+    has_changed_key: Arc<AtomicBool>,
+}
 
 impl ConnectionInfoState {
     fn new(remote_address: SocketAddr) -> Self {
-        Self(Arc::new(Mutex::new(ConnectionInfo {
+        let info = ConnectionInfo {
             local_address: None,
             remote_address,
             kex_algorithm: None,
@@ -1747,11 +1768,22 @@ impl ConnectionInfoState {
             mac_server_to_client: None,
             compression_client_to_server: None,
             compression_server_to_client: None,
-        })))
+        };
+        Self {
+            info: Arc::new(Mutex::new(info)),
+            has_changed_key: Arc::default(),
+        }
+    }
+
+    /// Whether another key than that of the server is stored, which
+    /// `StrictHostKeyChecking no` accepts. As in OpenSSH, somebody in between
+    /// must then not get a password, the agent, or access to other hosts.
+    pub(crate) fn has_changed_key(&self) -> bool {
+        self.has_changed_key.load(Ordering::Acquire)
     }
 
     fn set_local_address(&self, address: Option<SocketAddr>) {
-        self.0
+        self.info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .local_address = address;
@@ -1759,7 +1791,7 @@ impl ConnectionInfoState {
 
     fn update_names(&self, names: &russh::Names) {
         let mut info = self
-            .0
+            .info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         info.kex_algorithm = Some(names.kex.as_ref().to_string());
@@ -1775,7 +1807,7 @@ impl ConnectionInfoState {
     }
 
     fn snapshot(&self) -> ConnectionInfo {
-        self.0
+        self.info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -2108,7 +2140,19 @@ struct DirectCarrierOptions<'a> {
     emit_kex_diagnostics: bool,
 }
 
+const PORT_FORWARDING_DISABLED: &str =
+    "Port forwarding is disabled to avoid man-in-the-middle attacks.";
+
 impl Client {
+    /// Fail if another key than that of the server is stored for it, so that a
+    /// sudo password does not reach somebody in between.
+    pub(super) fn ensure_may_get_sudo_password(&self) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            return Err(super::Error::SudoPasswordWithheld);
+        }
+        Ok(())
+    }
+
     /// Return a snapshot of the connected transport and negotiated algorithms.
     pub fn connection_info(&self) -> ConnectionInfo {
         self.connection_info.snapshot()
@@ -2182,13 +2226,16 @@ impl Client {
         ssh_config: &SshConnectionConfig,
     ) -> Result<Self, super::Error> {
         connect_again_once(&addr.hostname(), || {
-            Self::connect_once(
-                &addr,
-                username,
-                auth.clone(),
-                server_check.clone(),
-                ssh_config,
-            )
+            with_answers(|question| {
+                Self::connect_once(
+                    &addr,
+                    username,
+                    auth.clone(),
+                    server_check.clone(),
+                    ssh_config,
+                    question,
+                )
+            })
         })
         .await
     }
@@ -2199,6 +2246,7 @@ impl Client {
         auth: AuthMethod,
         server_check: ServerCheckMethod,
         ssh_config: &SshConnectionConfig,
+        question: QuestionSlot,
     ) -> Result<Self, super::Error> {
         if let Some(ProxyMode::Command(proxy)) = ssh_config.proxy_mode.as_ref() {
             let (host, port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
@@ -2230,6 +2278,7 @@ impl Client {
                     server_check.clone(),
                     Arc::clone(&config),
                     policy.clone(),
+                    question.clone(),
                     proxy,
                     connect_timeout,
                     ssh_config.suppress_auth_banner,
@@ -2287,6 +2336,7 @@ impl Client {
             server_check,
             Arc::new(config),
             policy,
+            question,
             DirectCarrierOptions {
                 connect_timeout: ssh_config.effective_connect_timeout(None),
                 tcp_keepalive: tcp_keepalive.as_ref(),
@@ -2318,6 +2368,7 @@ impl Client {
         server_check: ServerCheckMethod,
         config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
+        question: QuestionSlot,
         proxy: &ProxyCommandConfig,
         connect_timeout: Option<Duration>,
         suppress_auth_banner: bool,
@@ -2344,6 +2395,7 @@ impl Client {
             server_check,
             policy,
         )
+        .with_question_slot(question.clone())
         .with_suppress_auth_banner(suppress_auth_banner)
         .with_kex_diagnostics(emit_kex_diagnostics);
         let fatal_transport = handler.fatal_transport_state();
@@ -2365,6 +2417,7 @@ impl Client {
         .await
         {
             Ok(Ok(handle)) => handle,
+            Ok(Err(error)) if question.is_filled() => return Err(error),
             // The command may say more about it.
             Ok(Err(error)) | Err(error @ super::Error::ClosedBeforeKeyExchange { .. }) => {
                 if let Some(failure) = process.wait_for_failure(Duration::from_millis(250)).await {
@@ -2385,8 +2438,10 @@ impl Client {
 
         let username = username.to_string();
         let end = fatal_transport.connection_end();
+        let has_changed_key = connection_info.has_changed_key();
         if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end).await
+            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
+                .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2424,25 +2479,28 @@ impl Client {
         let policy = KnownHostRuntimePolicy::unconfigured(username, &policy_host, policy_port);
         let config = Arc::new(config);
         connect_again_once(&policy_host, || {
-            Self::connect_with_config_inner(
-                &addr,
-                username,
-                auth.clone(),
-                server_check.clone(),
-                Arc::clone(&config),
-                policy.clone(),
-                DirectCarrierOptions {
-                    connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
-                    tcp_keepalive: None,
-                    address_family: AddressFamily::Any,
-                    connection_attempts: 1,
-                    bind_address: None,
-                    bind_interface: None,
-                    ip_qos: IpQosValue::None,
-                    suppress_auth_banner: false,
-                    emit_kex_diagnostics: false,
-                },
-            )
+            with_answers(|question| {
+                Self::connect_with_config_inner(
+                    &addr,
+                    username,
+                    auth.clone(),
+                    server_check.clone(),
+                    Arc::clone(&config),
+                    policy.clone(),
+                    question,
+                    DirectCarrierOptions {
+                        connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+                        tcp_keepalive: None,
+                        address_family: AddressFamily::Any,
+                        connection_attempts: 1,
+                        bind_address: None,
+                        bind_interface: None,
+                        ip_qos: IpQosValue::None,
+                        suppress_auth_banner: false,
+                        emit_kex_diagnostics: false,
+                    },
+                )
+            })
         })
         .await
     }
@@ -2456,6 +2514,7 @@ impl Client {
     /// falling back to the other family.
     ///
     /// [`Error::NoAddressForFamily`]: super::Error::NoAddressForFamily
+    #[allow(clippy::too_many_arguments)]
     async fn connect_with_config_inner(
         addr: &impl ToSocketAddrsWithHostname,
         username: &str,
@@ -2463,6 +2522,7 @@ impl Client {
         server_check: ServerCheckMethod,
         config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
+        question: QuestionSlot,
         carrier: DirectCarrierOptions<'_>,
     ) -> Result<Self, super::Error> {
         // A retry round covers only carrier creation: one DNS resolution and
@@ -2591,6 +2651,7 @@ impl Client {
         let local_address = stream.local_addr().ok();
         let handler =
             ClientHandler::new_with_policy(target_host.clone(), address, server_check, policy)
+                .with_question_slot(question)
                 .with_suppress_auth_banner(suppress_auth_banner)
                 .with_kex_diagnostics(emit_kex_diagnostics);
         handler.connection_info.set_local_address(local_address);
@@ -2617,8 +2678,10 @@ impl Client {
         let username = username.to_string();
 
         let end = fatal_transport.connection_end();
+        let has_changed_key = connection_info.has_changed_key();
         if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end).await
+            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
+                .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2659,10 +2722,18 @@ impl Client {
     /// Permission becomes visible to the connection handler
     /// before the request is sent, so a server response cannot race the opt-in.
     /// The returned lease revokes that session's permission when dropped.
+    ///
+    /// `None` if the host key has changed. The session goes on without the agent.
     pub(crate) async fn request_agent_forwarding(
         &self,
         channel: &russh::Channel<russh::client::Msg>,
-    ) -> Result<AgentForwardingLease, super::Error> {
+    ) -> Result<Option<AgentForwardingLease>, super::Error> {
+        if self.connection_info.has_changed_key() {
+            crate::diagnosticln!(
+                "Agent forwarding is disabled to avoid man-in-the-middle attacks."
+            );
+            return Ok(None);
+        }
         self.agent_forwarding
             .set_session_binding(self.connection_handle.agent_session_binding().cloned());
         let lease = self.agent_forwarding.acquire();
@@ -2672,7 +2743,7 @@ impl Client {
                 source,
             }));
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 
     /// Create a Client from an existing russh handle and address.
@@ -2756,6 +2827,12 @@ impl Client {
         &self,
         plan: &ForwardingPlan,
     ) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            if !plan.is_empty() {
+                crate::diagnosticln!("{PORT_FORWARDING_DISABLED}");
+            }
+            return Ok(());
+        }
         let result = self
             .forwarding_runtime
             .start(self, plan)
@@ -2775,6 +2852,11 @@ impl Client {
         &self,
         plan: &ForwardingPlan,
     ) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            return Err(super::Error::PortForwardRequestFailed(
+                PORT_FORWARDING_DISABLED.to_string(),
+            ));
+        }
         self.forwarding_runtime
             .add_control_forwardings(self, plan)
             .await
@@ -2981,6 +3063,13 @@ pub(crate) struct KnownHostRuntimePolicy {
     revoked_host_keys: RevokedHostKeysPolicy,
     /// For a jump host, the look into the files that only the destination uses.
     jump_host_key_check: Option<JumpHostKeyCheck>,
+    /// `BatchMode`: nobody is asked about a new key.
+    batch_mode: bool,
+    /// A host whose key has changed is refused, because it must not be used for
+    /// forwarding.
+    fails_without_forwarding: bool,
+    /// The jump host as the user names it, if this is one.
+    jump_host_name: Option<String>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3073,6 +3162,9 @@ impl KnownHostRuntimePolicy {
                 .unwrap_or_default(),
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
             jump_host_key_check: None,
+            batch_mode: false,
+            fails_without_forwarding: false,
+            jump_host_name: None,
         }
     }
 
@@ -3112,6 +3204,12 @@ impl KnownHostRuntimePolicy {
             target_port: port,
             original_host: original_host.to_string(),
             proxy_jump,
+            batch_mode: config.auth_policy.batch_mode,
+            fails_without_forwarding: config.forwarding_plan.exit_on_failure,
+            jump_host_name: config
+                .destination_host_key_options
+                .as_ref()
+                .map(|options| options.jump_host.clone()),
             jump_host_key_check: JumpHostKeyCheck::new(
                 config,
                 (target_host, port),
@@ -3193,6 +3291,8 @@ pub struct ClientHandler {
     /// and connection state are published only after their type check.
     pending_host_key: Option<PendingHostKeyVerification>,
     initial_host_key_verified: bool,
+    /// For the question about a new key.
+    question: QuestionSlot,
 }
 
 impl ClientHandler {
@@ -3234,7 +3334,15 @@ impl ClientHandler {
             connection_info: ConnectionInfoState::new(host),
             pending_host_key: None,
             initial_host_key_verified: false,
+            question: QuestionSlot::default(),
         }
+    }
+
+    /// Leave the question about a new key in `question`. Without this, a new key
+    /// that needs an answer is refused.
+    pub(crate) fn with_question_slot(mut self, question: QuestionSlot) -> Self {
+        self.question = question;
+        self
     }
 
     pub(crate) fn with_suppress_auth_banner(mut self, suppress: bool) -> Self {
@@ -3340,7 +3448,8 @@ impl ClientHandler {
             ServerCheckMethod::KnownHostsFile(path)
             | ServerCheckMethod::AcceptNewKnownHostsFile(path) => vec![path.clone()],
             ServerCheckMethod::KnownHostsFiles(files)
-            | ServerCheckMethod::AcceptNewKnownHostsFiles { files, .. } => files.clone(),
+            | ServerCheckMethod::AcceptNewKnownHostsFiles { files, .. }
+            | ServerCheckMethod::AskKnownHostsFiles { files, .. } => files.clone(),
             ServerCheckMethod::DefaultKnownHostsFile => {
                 crate::ssh::known_hosts::default_known_hosts_files()
             }
@@ -3368,6 +3477,7 @@ impl ClientHandler {
         let files = &self.known_hosts_files(method);
         let mode = match method {
             ServerCheckMethod::NoCheck => CheckMode::NoCheck,
+            ServerCheckMethod::AskKnownHostsFiles { .. } => CheckMode::Ask,
             method if method_is_accept_new(method) => CheckMode::AcceptNew,
             _ => CheckMode::Strict,
         };
@@ -3407,8 +3517,12 @@ impl ClientHandler {
         // As in OpenSSH, the address is only stored next to the name.
         let stores_address = match &verdict {
             Verdict::Known { file, without_port } => file.is_some() && !without_port,
-            Verdict::New | Verdict::Contradicted => true,
+            Verdict::New | Verdict::Changed(_) | Verdict::Unusable => true,
         };
+        if let Verdict::Changed(changed) = &verdict {
+            check.warn_about_changed_key(hostname, port, changed);
+            trust.changed = changed.clone().of(hostname, port);
+        }
 
         let mut identities = vec![(hostname, port, verdict)];
         let address = check_host_ip_address(&self.policy, self.host, host_key_alias);
@@ -3418,13 +3532,19 @@ impl ClientHandler {
                 .run_known_hosts_command(address, port, "ADDRESS", &presented, host_key_alias)
                 .await?;
             let verdict = check.run(address, port, output.as_deref())?;
+            if let Verdict::Changed(changed) = &verdict
+                && trust.changed == Changed::No
+            {
+                check.warn_about_address(hostname, address, changed);
+            }
             if stores_address || verdict != Verdict::New {
                 identities.push((address, port, verdict));
             }
         }
         let write_path = match method {
             ServerCheckMethod::AcceptNewKnownHostsFile(path) => Some(path),
-            ServerCheckMethod::AcceptNewKnownHostsFiles { write_path, .. } => write_path.as_ref(),
+            ServerCheckMethod::AcceptNewKnownHostsFiles { write_path, .. }
+            | ServerCheckMethod::AskKnownHostsFiles { write_path, .. } => write_path.as_ref(),
             ServerCheckMethod::NoCheck => (self.policy.rotation_paths.iter().flatten()).next(),
             _ => None,
         };
@@ -3447,7 +3567,8 @@ impl ClientHandler {
             ServerCheckMethod::KnownHostsFile(path)
             | ServerCheckMethod::AcceptNewKnownHostsFile(path) => vec![path.clone()],
             ServerCheckMethod::KnownHostsFiles(paths) => paths.clone(),
-            ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path } => {
+            ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path }
+            | ServerCheckMethod::AskKnownHostsFiles { files, write_path } => {
                 let mut paths = files.clone();
                 if let Some(write_path) = write_path
                     && !paths.contains(write_path)
@@ -3838,8 +3959,10 @@ impl Handler for ClientHandler {
         _session: &mut russh::client::Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let forwarding = self.agent_forwarding.clone();
+        // A later key exchange may have shown another key.
+        let is_allowed = forwarding.is_enabled() && !self.connection_info.has_changed_key();
         async move {
-            if !forwarding.is_enabled() {
+            if !is_allowed {
                 reply
                     .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -4059,15 +4182,65 @@ impl ClientHandler {
 
     async fn publish_host_key_trust(
         &mut self,
-        trust: super::host_verification::HostKeyTrust,
+        mut trust: super::host_verification::HostKeyTrust,
     ) -> Result<(), super::Error> {
+        if let Some(new_key) = trust.question.take() {
+            self.ensure_confirmed(new_key)?;
+        }
         trust.commit().await?;
+        self.limit_if_changed(&trust.changed)?;
         *self
             .verified_server_key
             .lock()
             .map_err(|_| super::Error::ServerCheckFailed)? = trust.verified_key;
         self.rotation_allowed
             .store(trust.rotation_allowed, Ordering::Release);
+        Ok(())
+    }
+
+    /// Fail if the user has not agreed to a new key, and leave the question where
+    /// the connection was started.
+    fn ensure_confirmed(&self, new_key: NewKey) -> Result<(), super::Error> {
+        if new_key.answer() == Some(true) {
+            return Ok(());
+        }
+        if self.initial_host_key_verified {
+            return Err(new_key.refusal("the server presented it after the login"));
+        }
+        let error = new_key.refusal("it takes a yes to connect");
+        // Only a direct connection has an address of its own.
+        let info = self.connection_info.snapshot();
+        let address = info.local_address.map(|_| self.host.ip());
+        self.question.put(new_key, address, self.policy.batch_mode);
+        Err(error)
+    }
+
+    /// Limit what the connection is used for if the key has changed, or refuse the
+    /// key if the limits would make the connection fail, as OpenSSH does.
+    fn limit_if_changed(&self, changed: &Changed) -> Result<(), super::Error> {
+        if *changed == Changed::No {
+            return Ok(());
+        }
+        if self.policy.fails_without_forwarding
+            && let Changed::Yes { host, port, place } = changed
+        {
+            let is_jump_host = self.policy.jump_host_name.as_deref();
+            crate::diagnosticln!("{}", match is_jump_host {
+                Some(name) => format!(
+                    "Jump host '{name}' is refused, because nothing is forwarded for a host whose key has changed. If the connection may go on, set ExitOnForwardFailure no in a 'Host {name}' block of ssh_config.",
+                    name = crate::ssh::ssh_config::diagnostic::escape_field(name)
+                ),
+                None => "The host is refused, because nothing is forwarded for a host whose key has changed, and ExitOnForwardFailure is yes.".to_string(),
+            });
+            return Err(super::Error::HostKeyChanged {
+                host: host.clone(),
+                port: *port,
+                place: Some(place.clone()),
+            });
+        }
+        self.connection_info
+            .has_changed_key
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -4106,8 +4279,15 @@ impl ClientHandler {
                 };
                 let address = check_host_ip_address(&self.policy, self.host, alias);
                 let address = address.as_deref().map(|it| (it, self.host.port()));
-                if !check.ensure_not_contradicted(server_key, address, trust.vouched)? {
-                    trust.forget();
+                match check.ensure_not_contradicted(server_key, address, trust.vouched)? {
+                    Contradiction::None => {}
+                    Contradiction::Irrelevant => trust.forget(),
+                    Contradiction::Changed => {
+                        trust.forget();
+                        if trust.changed == Changed::No {
+                            trust.changed = Changed::InFileOfDestination;
+                        }
+                    }
                 }
             }
             Ok(false)
