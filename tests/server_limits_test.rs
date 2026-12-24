@@ -30,10 +30,10 @@ use bssh::ssh::control::{
 };
 use bssh::ssh::{SessionPolicy, SessionRequest};
 use nix::libc;
-use russh::client::Msg;
+use russh::client::{self, Msg};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -44,7 +44,7 @@ use tokio::time::timeout;
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
+use bssh_server::{AnyKey, Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
 
 /// What a refused client gets.
 const NO_RESOURCES: &str = "The server has no resources left\r\n";
@@ -141,6 +141,55 @@ fn limit_files(command: &mut Command, soft: libc::rlim_t, hard: libc::rlim_t) {
             _ => Err(std::io::Error::last_os_error()),
         });
     }
+}
+
+/// Everybody who reaches the port can write to the log, but not much.
+#[tokio::test]
+async fn clients_without_a_login_write_short_lines_to_the_log() {
+    let server = Server::start(json!({}));
+
+    // Methods for the key exchange that the server does not have.
+    let methods = "a".repeat(16_000);
+    let mut packet = vec![20];
+    packet.extend([0; 16]);
+    for names in [&*methods, "ssh-ed25519"].into_iter().chain([""; 8]) {
+        packet.extend(u32::try_from(names.len()).unwrap().to_be_bytes());
+        packet.extend(names.as_bytes());
+    }
+    packet.extend([0; 5]);
+    let padding = 16 - (packet.len() + 5) % 8;
+    let length = u32::try_from(packet.len() + 1 + padding).unwrap();
+    let (mut stream, _) = greet(&server).await;
+    let mut sent = b"SSH-2.0-test\r\n".to_vec();
+    sent.extend(length.to_be_bytes());
+    sent.push(u8::try_from(padding).unwrap());
+    sent.extend(packet);
+    sent.resize(sent.len() + padding, 0);
+    stream.write_all(&sent).await.unwrap();
+    let mut rest = Vec::new();
+    // The server closes the connection, maybe before it has read everything.
+    let _ = within(stream.read_to_end(&mut rest)).await;
+
+    let config = Arc::new(client::Config::default());
+    let connection = client::connect(config, server.address, AnyKey);
+    let mut client = within(connection).await.unwrap();
+    let user = "b".repeat(100_000);
+    let login = client.authenticate_password(user, "password");
+    assert!(!within(login).await.unwrap().success());
+
+    let start = Instant::now();
+    let log = loop {
+        let log = server.log();
+        if log.contains("No common") && log.contains("bbb") {
+            break log;
+        }
+        assert!(start.elapsed() < LIMIT, "{log}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let longest = log.lines().map(str::len).max();
+    assert!(longest < Some(1500), "{longest:?}");
+    let line = log.lines().find(|line| line.contains("No common"));
+    assert!(line.unwrap().contains("peer=127.0.0.1:"), "{line:?}");
 }
 
 /// Without a place for one more client, nobody is asked for a password in vain,

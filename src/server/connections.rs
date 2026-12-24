@@ -288,7 +288,12 @@ impl Connections {
                     Err(error) if is_client_disconnect_error(&error) => {
                         tracing::debug!(%error, "Session ended by client disconnect");
                     }
-                    Err(error) => tracing::error!(%error, "Session error"),
+                    Err(error) => {
+                        // It can quote what the client has sent.
+                        let mut error = error.to_string();
+                        error.truncate(error.floor_char_boundary(MAX_ERROR));
+                        tracing::error!(%peer, %error, "Session error");
+                    }
                 }
                 return;
             }
@@ -518,6 +523,9 @@ fn is_of_connection(error: &std::io::Error) -> bool {
             | ErrorKind::NetworkDown
     )
 }
+
+/// The most bytes of an error in the log, about as with OpenSSH.
+const MAX_ERROR: usize = 1000;
 
 /// Whether a session error is an ordinary client-side disconnect (abrupt
 /// client exit, network cut) rather than a server fault. Logging these expected

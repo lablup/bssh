@@ -66,6 +66,7 @@
 mod check;
 mod loader;
 mod types;
+pub(super) mod yaml;
 
 // Re-export the new configuration types and functions
 pub use check::ConfigReport;

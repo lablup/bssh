@@ -44,12 +44,12 @@
 //!     }
 //!
 //!     // On auth failure
-//!     if limiter.record_failure(ip).await {
+//!     if limiter.record_failure(ip, "user").await {
 //!         println!("IP has been banned after too many failures");
 //!     }
 //!
-//!     // On auth success
-//!     limiter.record_success(&ip).await;
+//!     // On auth success, which clears the failures of this user
+//!     limiter.record_success(&ip, "user").await;
 //! }
 //! ```
 //!

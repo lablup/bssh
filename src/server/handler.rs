@@ -238,6 +238,9 @@ impl SshHandler {
         };
         let peer = self.peer_addr;
         let method = credential.method();
+        // The log gets only the start of a longer name.
+        let length = user.len();
+        let user = &user[..user.floor_char_boundary(MAX_USER_NAME)];
         tracing::debug!(%user, ?peer, ?method, "Authentication attempt");
         if !self.may_attempt(user).await {
             return reject(MethodSet::empty());
@@ -251,6 +254,7 @@ impl SshHandler {
         }
 
         let result = match credential {
+            _ if length > MAX_USER_NAME => Err(anyhow::anyhow!("The user name has {length} bytes")),
             Credential::PublicKey(key) => self.auth_provider.verify_publickey(user, key).await,
             Credential::Password(password) => {
                 self.auth_provider.verify_password(user, password).await
@@ -277,7 +281,7 @@ impl SshHandler {
                 tracing::info!(%user, ?peer, ?method, "Authentication successful");
                 self.session_info = Some(info);
                 if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, &ip) {
-                    limiter.record_success(ip).await;
+                    limiter.record_success(ip, user).await;
                 }
                 return Auth::Accept;
             }
@@ -293,7 +297,7 @@ impl SshHandler {
             }
         }
         if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, ip) {
-            limiter.record_failure(ip).await;
+            limiter.record_failure(ip, user).await;
         }
         reject(methods)
     }
@@ -329,6 +333,9 @@ impl Credential<'_> {
 /// Shells, commands and subsystems that one connection can have at a time, as
 /// with `MaxSessions` of OpenSSH.
 const MAX_SESSIONS: usize = 10;
+
+/// The most bytes in the name of a user. No system has longer ones.
+const MAX_USER_NAME: usize = 255;
 
 /// What a client is told, which cannot log in at all then.
 const TOO_MANY_CONNECTIONS: &str = "The server has too many connections";
@@ -1293,6 +1300,59 @@ pub(super) mod tests {
                 let answer = handler.log_in("user", credential).await;
                 assert!(matches!(answer, Auth::Reject { .. }), "{answer:?}");
             }
+        }
+    }
+
+    /// A login says nothing about attempts to log in as somebody else.
+    #[tokio::test]
+    async fn a_login_clears_the_failures_of_its_user_only() {
+        struct Passwords;
+
+        #[async_trait]
+        impl AuthProvider for Passwords {
+            async fn verify_publickey(
+                &self,
+                _username: &str,
+                _key: &ssh_key::PublicKey,
+            ) -> anyhow::Result<AuthResult> {
+                Ok(AuthResult::Reject)
+            }
+
+            async fn verify_password(
+                &self,
+                _username: &str,
+                password: &str,
+            ) -> anyhow::Result<AuthResult> {
+                Ok(if password == "right" {
+                    AuthResult::Accept
+                } else {
+                    AuthResult::Reject
+                })
+            }
+
+            async fn get_user_info(&self, username: &str) -> anyhow::Result<Option<UserInfo>> {
+                Ok(Some(UserInfo::new(username)))
+            }
+
+            async fn user_exists(&self, _username: &str) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        for (guessed, is_banned) in [("own", false), ("other", true)] {
+            let limiter = AuthRateLimiter::new(AuthRateLimitConfig::new(3, 300, 300));
+            for (user, password) in [(guessed, "wrong"), ("own", "right")].repeat(3) {
+                let mut handler = SshHandler::with_auth_provider(
+                    Some(test_addr()),
+                    test_config(),
+                    test_sessions(),
+                    Arc::new(Passwords),
+                )
+                .with_rate_limiters(RateLimiter::new(), limiter.clone());
+                handler.log_in(user, Credential::Password(password)).await;
+            }
+            let ip = test_addr().ip();
+            assert_eq!(limiter.is_banned(&ip).await, is_banned, "{guessed}");
         }
     }
 

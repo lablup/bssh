@@ -22,6 +22,7 @@
 //! 4. Default values
 
 use super::types::ServerFileConfig;
+use super::yaml;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -152,7 +153,7 @@ fn load_config_file(path: &Path) -> Result<ServerFileConfig> {
     let content =
         std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
 
-    serde_saphyr::from_str(&content).context(format!("Failed to parse {}", path.display()))
+    yaml::parse(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
 /// Check configuration file permissions on Unix systems.

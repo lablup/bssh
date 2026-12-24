@@ -509,6 +509,52 @@ fn settings_without_an_effect_end_the_start() {
     }
 }
 
+/// A mistake next to a password hash or a token does not show it: errors come
+/// to logs, and are sent to others who help.
+#[test]
+fn errors_of_the_configuration_do_not_show_secrets() {
+    const SECRET: &str = "s3cr3t";
+    let files = Files::new();
+    let user = "{name: tester, password_hash: s3cr3t}";
+    files.write(
+        "bad-users",
+        "users:\n  - name: tester\n    shel: /bin/sh\n    password_hash: s3cr3t\n",
+    );
+    for (config, position) in [
+        // The mistake is on another line than the secret.
+        (
+            format!("auth:\n  password:\n    users:\n      - {user}\n    user_file: x\n"),
+            "line 5",
+        ),
+        (
+            "shell:\n  env:\n    TOKEN: s3cr3t\n  comand_timeout: 5\n".into(),
+            "line 4",
+        ),
+        (
+            "shell:\n  env:\n    A: b\n    TOKEN: s3cr3t\n    A: c\n".into(),
+            "line 5",
+        ),
+        ("shell:\n  env:\n    TOKEN: 's3cr3t\n".into(), "line "),
+        // It is the secret itself.
+        ("shell:\n  env: TOKEN=s3cr3t\n".into(), "line 2"),
+        ("shell:\n  env:\n    TOKEN: !s3cr3t\n".into(), "line 3"),
+        ("shell:\n  env:\n    TOKEN: *s3cr3t\n".into(), "line 3"),
+        ("auth: {password: {users: [s3cr3t]}}\n".into(), "line 1"),
+        (
+            "auth: {methods: [password], password: {users_file: bad-users}}\n".into(),
+            "line 3",
+        ),
+    ] {
+        files.write("config", &config);
+        for (status, output, errors) in start_and_check(&files, &["-c", "config", "-v"]) {
+            assert_eq!(status, Some(1), "{config}: {output}{errors}");
+            assert!(errors.contains(position), "{config}: {errors}");
+            let shown = output + &errors;
+            assert!(!shown.contains(SECRET), "{config}: {shown}");
+        }
+    }
+}
+
 /// What is valid and has no effect is on standard error without `-v`.
 #[test]
 fn settings_that_are_not_used_are_reported() {
