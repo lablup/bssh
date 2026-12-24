@@ -151,6 +151,14 @@ block. The same rules apply to jump hosts from
 and from
 .B jump_host
 in the configuration file.
+.IP
+With \fB-H\fR or \fB--cluster\fR,
+.B Match
+blocks are evaluated for each jump host with its own name and user, so
+.I \-J spec@bastion
+selects
+.BR "Match user spec" .
+With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results.
 
 .TP
 .BR \-Q " " \fIquery_option\fR

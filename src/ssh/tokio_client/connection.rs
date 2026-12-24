@@ -427,17 +427,21 @@ impl SshConnectionConfigResolver {
         self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
     }
 
-    /// Resolve the settings of a jump host. As in OpenSSH, `HostName`, `User`,
-    /// `Port` and `HostKeyAlias` on the command line mean the destination, so
-    /// they neither apply to a jump host nor select `Match` blocks for it.
-    pub fn resolve_for_jump_host(&self, hostname: &str) -> SshConnectionConfig {
+    /// Resolve the settings of a jump host. `user` is the one of the jump
+    /// specification, if any. As in OpenSSH, it selects `Match user` blocks, and
+    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
+    /// destination, so they are not used here.
+    ///
+    /// `Match` blocks that were already evaluated for a single destination while
+    /// the ssh_config was loaded keep that result.
+    pub fn resolve_for_jump_host(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
         if let Some(config) = &self.fixed_config {
             return config.clone().into_jump_host_config(hostname);
         }
         let host_config = self
             .ssh_config
             .as_ref()
-            .map(|config| config.find_host_config_for_jump_host(hostname));
+            .map(|config| config.find_host_config_for_jump_host(hostname, user));
         self.resolve(hostname, host_config, None)
     }
 
@@ -771,12 +775,13 @@ impl SshConnectionConfigResolver {
     }
 
     /// The address, user and port that ssh_config gives one hop of a ProxyJump
-    /// chain. `None` without an ssh_config.
+    /// chain with this `user` in its specification. `None` without an ssh_config.
     pub(crate) fn jump_host_endpoint(
         &self,
         alias: &str,
+        user: Option<&str>,
     ) -> Option<(String, Option<String>, Option<u16>)> {
-        Some(self.ssh_config.as_ref()?.jump_host_endpoint(alias))
+        Some(self.ssh_config.as_ref()?.jump_host_endpoint(alias, user))
     }
 
     /// Warn about unimplemented ssh_config options in effect for `hosts` and
@@ -798,11 +803,11 @@ impl SshConnectionConfigResolver {
             {
                 // An invalid specification is reported by the connection itself.
                 let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
-                jump_hosts.extend(hops.into_iter().map(|hop| hop.host));
+                jump_hosts.extend(hops.into_iter().map(|hop| (hop.host, hop.user)));
             }
         }
-        for host in jump_hosts {
-            let host_config = ssh_config.find_host_config_for_jump_host(&host);
+        for (host, user) in jump_hosts {
+            let host_config = ssh_config.find_host_config_for_jump_host(&host, user.as_deref());
             crate::ssh::ssh_config::warn_unsupported_options(&host_config);
         }
     }

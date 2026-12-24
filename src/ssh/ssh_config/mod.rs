@@ -200,8 +200,9 @@ impl SshConfig {
     ///
     /// The resolver visits this block before configuration-file blocks, so
     /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules. A `HostKeyAlias`
-    /// among them means the destination, so jump hosts do not use it.
+    /// the parser's validation or first-obtained merge rules. `HostName`, `User`,
+    /// `Port` and `HostKeyAlias` among them mean the destination, so jump hosts
+    /// do not use them.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
             self.hosts.insert(0, overlay);
@@ -522,7 +523,13 @@ impl SshConfig {
     ///
     /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
     /// destination, so only values from the configuration files count here.
-    pub(crate) fn find_host_config_for_jump_host(&self, hostname: &str) -> SshHostConfig {
+    /// `user` is the one of the jump specification. As with `ssh -l`, it selects
+    /// `Match user` blocks. It does not replace the `User` of the result.
+    pub(crate) fn find_host_config_for_jump_host(
+        &self,
+        hostname: &str,
+        user: Option<&str>,
+    ) -> SshHostConfig {
         let names_destination = |block: &SshHostConfig| {
             block.from_command_line
                 && (block.hostname.is_some()
@@ -531,7 +538,7 @@ impl SshConfig {
                     || block.host_key_alias.is_some())
         };
         if !self.hosts.iter().any(names_destination) {
-            return self.find_host_config(hostname);
+            return self.find_host_config_with_user(hostname, user);
         }
         let mut hosts = self.hosts.clone();
         for block in hosts.iter_mut().filter(|block| block.from_command_line) {
@@ -540,15 +547,17 @@ impl SshConfig {
             block.port = None;
             block.host_key_alias = None;
         }
-        resolver::find_host_config(&hosts, hostname)
+        resolver::find_host_config_with_user(&hosts, hostname, user)
     }
 
-    /// The address, user and port that the configuration files give a jump host.
+    /// The address, user and port that the configuration files give a jump host
+    /// with this `user` in its specification.
     pub(crate) fn jump_host_endpoint(
         &self,
         hostname: &str,
+        user: Option<&str>,
     ) -> (String, Option<String>, Option<u16>) {
-        let config = self.find_host_config_for_jump_host(hostname);
+        let config = self.find_host_config_for_jump_host(hostname, user);
         let address = resolver::effective_hostname(&config, hostname);
         (address, config.user, config.port)
     }
@@ -665,7 +674,7 @@ impl SshConfig {
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
-        let config = self.find_host_config_for_jump_host(host_alias);
+        let config = self.find_host_config_for_jump_host(host_alias, None);
 
         // Get the effective hostname (HostName directive or the alias itself)
         let hostname = config
@@ -682,9 +691,11 @@ impl SshConfig {
         {
             // Check if there's at least a matching host pattern
             // If not, this alias doesn't exist in SSH config
+            // The block of the command line is not part of it
             let has_matching_pattern = self
                 .hosts
                 .iter()
+                .filter(|h| !h.from_command_line)
                 .any(|h| h.host_patterns.iter().any(|p| p == host_alias || p == "*"));
 
             if !has_matching_pattern {
@@ -1347,7 +1358,7 @@ mod tests {
             assert_eq!(marked(true), ["destination"]);
             assert_eq!(marked(false), ["own", "own"], "one for each pass");
             for (host, own) in [("bastion", Some("own")), ("target", None)] {
-                let hop = config.find_host_config_for_jump_host(host);
+                let hop = config.find_host_config_for_jump_host(host, None);
                 assert_eq!(hop.host_key_alias.as_deref(), own, "{host}");
                 assert_eq!(hop.server_alive_interval, Some(5), "{host}");
                 assert!(!hop.from_command_line);

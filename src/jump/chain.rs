@@ -161,7 +161,12 @@ impl JumpHostChain {
         self
     }
 
-    pub(crate) fn connection_config_for_jump_host(&self, host: &str) -> SshConnectionConfig {
+    /// The settings of a jump host with this `user` in its specification.
+    pub(crate) fn connection_config_for_jump_host(
+        &self,
+        host: &str,
+        user: Option<&str>,
+    ) -> SshConnectionConfig {
         self.ssh_connection_config_resolver
             .as_ref()
             .map_or_else(
@@ -170,7 +175,7 @@ impl JumpHostChain {
                         .clone()
                         .into_jump_host_config(host)
                 },
-                |resolver| resolver.resolve_for_jump_host(host),
+                |resolver| resolver.resolve_for_jump_host(host, user),
             )
             .with_session_purpose(self.session_purpose)
             .with_connect_timeout_override(self.connect_timeout)
@@ -184,7 +189,9 @@ impl JumpHostChain {
         let Some(resolver) = self.ssh_connection_config_resolver.as_ref() else {
             return jump_host.clone();
         };
-        let Some((host, user, port)) = resolver.jump_host_endpoint(&jump_host.host) else {
+        let Some((host, user, port)) =
+            resolver.jump_host_endpoint(&jump_host.host, jump_host.user.as_deref())
+        else {
             return jump_host.clone();
         };
 
@@ -356,7 +363,7 @@ impl JumpHostChain {
         // Step 2: Chain through intermediate jump hosts
         for (i, jump_alias) in self.jump_hosts.iter().skip(1).enumerate() {
             let ssh_connection_config = self
-                .connection_config_for_jump_host(&jump_alias.host)
+                .connection_config_for_jump_host(&jump_alias.host, jump_alias.user.as_deref())
                 .without_forwarding();
             let jump_host = self.resolved_jump_host(jump_alias);
             debug!(
@@ -433,7 +440,7 @@ impl JumpHostChain {
     ) -> Result<crate::ssh::tokio_client::Client> {
         let jump_alias = &self.jump_hosts[0];
         let ssh_connection_config = self
-            .connection_config_for_jump_host(&jump_alias.host)
+            .connection_config_for_jump_host(&jump_alias.host, jump_alias.user.as_deref())
             .without_forwarding();
         let jump_host = self.resolved_jump_host(jump_alias);
 
@@ -669,7 +676,7 @@ Host effective-target
             .with_ssh_connection_config(destination_config)
             .with_ssh_connection_config_resolver(resolver);
 
-        let bastion = chain.connection_config_for_jump_host("bastion");
+        let bastion = chain.connection_config_for_jump_host("bastion", None);
         assert_eq!(bastion.address_family, AddressFamily::V4);
         assert!(bastion.compression);
         assert_eq!(bastion.keepalive_interval, Some(11));
@@ -785,7 +792,7 @@ Host effective-target
             };
             let (_, without_options) = chain_with_options(&config, &[]);
             assert_eq!(
-                settings(&chain.connection_config_for_jump_host("bastion")),
+                settings(&chain.connection_config_for_jump_host("bastion", None)),
                 settings(&without_options.resolve_for_host("bastion")),
                 "{option}"
             );
@@ -797,6 +804,28 @@ Host effective-target
         }
     }
 
+    /// As with `ssh -l spec`, which OpenSSH starts for `-J spec@bastion`.
+    #[test]
+    fn the_user_of_the_jump_specification_selects_match_blocks() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        const CONFIG: &str = "Host bastion\n    User hopuser\nMatch user spec\n    Port 1201\n    HostName spec.example\n    ConnectTimeout 1\nMatch user hopuser\n    Port 1202\n    ConnectTimeout 2\nMatch user cliuser\n    Port 1203\n    ConnectTimeout 3\n";
+        for options in [&["User=cliuser", "Port=1299"][..], &[]] {
+            let (chain, _) = chain_with_options(CONFIG, options);
+            for (spec, endpoint, timeout) in [
+                ("spec@bastion", "spec@spec.example:1201", Some(1)),
+                ("spec@bastion:1277", "spec@spec.example:1277", Some(1)),
+                ("other@bastion", "other@bastion", None),
+                ("bastion", "hopuser@bastion:1202", Some(2)),
+            ] {
+                let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
+                let resolved = chain.resolved_jump_host(&hop);
+                assert_eq!(resolved.to_string(), endpoint, "{options:?}");
+                let config = chain.connection_config_for_jump_host(&hop.host, hop.user.as_deref());
+                assert_eq!(config.connect_timeout, timeout, "{spec} {options:?}");
+            }
+        }
+    }
+
     /// The other options are not changed by this rule.
     #[test]
     fn other_command_line_options_still_reach_a_jump_host() {
@@ -805,7 +834,7 @@ Host effective-target
             "Host bastion\n    Compression no\n",
             &["Port=1299", "Compression=yes", "ServerAliveInterval=7"],
         );
-        let hop = chain.connection_config_for_jump_host("bastion");
+        let hop = chain.connection_config_for_jump_host("bastion", None);
         assert!(hop.compression);
         assert_eq!(hop.keepalive_interval, Some(7));
     }
@@ -825,6 +854,7 @@ Host effective-target
         );
         let (connection, _) = config.resolve_jump_host_connection("bastion").unwrap();
         assert_eq!(connection, "hopuser@first.example");
+        assert_eq!(config.resolve_jump_host("unknown"), None);
     }
 
     /// The one alias in all places that use it.
@@ -867,7 +897,7 @@ Host effective-target
                 ("unknown", None),
             ] {
                 // The role decides, not the name.
-                let hop = chain.connection_config_for_jump_host(host);
+                let hop = chain.connection_config_for_jump_host(host, None);
                 assert_eq!(alias(&hop), own, "{host} {options:?} {setter:?}");
                 assert_eq!(hop.original_host.as_deref(), Some(host));
                 let destination = resolver.resolve_for_host(host);
@@ -899,7 +929,7 @@ Host effective-target
             .with_ssh_connection_config(config)
             .with_ssh_connection_config_resolver(resolver);
         for chain in [without_resolver, fixed] {
-            let hop = chain.connection_config_for_jump_host("bastion");
+            let hop = chain.connection_config_for_jump_host("bastion", None);
             assert_eq!(alias(&hop), None);
             assert_eq!(hop.original_host.as_deref(), Some("bastion"));
             assert!(matches!(

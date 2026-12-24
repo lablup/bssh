@@ -404,14 +404,47 @@ async fn the_user_of_pdsh_mode_is_not_used_for_a_jump_host() {
 /// selects them, not the one of the destination.
 #[tokio::test(flavor = "multi_thread")]
 async fn warnings_about_a_jump_host_follow_its_own_values() {
-    let blocks = "Match originalhost bastion user cliuser\n VisualHostKey yes\nMatch originalhost bastion user hopuser\n ForwardX11 yes";
-    let network = Network::start_with(None, "User tuser", blocks).await;
-    let args = ["-l", "cliuser", "-J", "bastion", "-H", "target", "true"];
+    let blocks = [
+        ("cliuser", "VisualHostKey"),
+        ("hopuser", "ForwardX11"),
+        ("spec", "GatewayPorts"),
+    ];
+    let more: String = blocks
+        .iter()
+        .map(|(user, option)| format!("Match originalhost bastion user {user}\n {option} yes\n"))
+        .collect();
+    for (jump, expected) in [("bastion", "ForwardX11"), ("spec@bastion", "GatewayPorts")] {
+        let network = Network::start_with(None, "User tuser", &more).await;
+        let args = ["-l", "cliuser", "-J", jump, "-H", "target", "true"];
+        let (success, output) = network.run(&args).await;
+        assert!(success, "{output}");
+        for (_, option) in blocks {
+            let warning = format!("option '{}'", option.to_lowercase());
+            assert_eq!(
+                output.contains(&warning),
+                option == expected,
+                "{jump} {option}: {output}"
+            );
+        }
+    }
+}
+
+/// `Match` blocks for the user of the specification apply to every hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_of_the_jump_specification_selects_the_settings_of_each_hop() {
+    let more = "Match user spec\n UserKnownHostsFile ~/.ssh/for_spec\nMatch user hopuser,inneruser,cliuser\n UserKnownHostsFile ~/.ssh/for_others";
+    let network = Network::start_with(None, "User tuser", more).await;
+    let jump = "spec@bastion,spec@inner";
+    let args = ["-J", jump, "-H", "target", "true"];
     let (success, output) = network.run(&args).await;
     assert!(success, "{output}");
-    let output = output.to_lowercase();
-    assert!(!output.contains("visualhostkey"), "{output}");
-    assert!(output.contains("option 'forwardx11'"), "{output}");
+    for hop in [&network.bastion, &network.inner] {
+        assert_eq!(hop.users(), ["spec"], "{output}");
+    }
+    let mut expected = [&network.bastion, &network.inner].map(|hop| hop.stored_as("127.0.0.1"));
+    expected.sort();
+    assert_eq!(known_hosts(&network.work, ".ssh/for_spec"), expected);
+    assert!(known_hosts(&network.work, ".ssh/for_others").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

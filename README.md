@@ -234,6 +234,8 @@ As in OpenSSH, `-p`, `-l`, `user@host:port`, `-o Port=`, `-o User=` and `-o Host
 
 The `HostName` of a jump host comes from ssh_config, else it is the name in the specification.
 
+`Match` blocks: with `-H` or `--cluster`, they are evaluated for each jump host with its own name and user, so `-J spec@bastion` selects `Match user spec`. With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results. Use a `Host` block for settings of a jump host that must apply in both cases.
+
 ### Multi-Server Mode (Cluster Operations)
 ```bash
 # Execute commands on multiple hosts (automatic command execution)

@@ -28,6 +28,7 @@ use bssh::{
     },
     config::InteractiveMode,
     diagnosticln as eprintln,
+    jump::{JumpHost, parse_jump_hosts},
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
     ssh::{
@@ -676,15 +677,16 @@ fn any_login_may_use_password(
     let hosts: Vec<_> = destinations.iter().map(String::as_str).collect();
     let jump_hosts = jump_hosts_of(resolver, destinations)?;
     Ok(!all_targets_use_batch_mode(resolver, &hosts)
-        || jump_hosts
-            .iter()
-            .any(|host| !resolver.resolve_for_jump_host(host).auth_policy.batch_mode))
+        || jump_hosts.iter().any(|JumpHost { host, user, .. }| {
+            let config = resolver.resolve_for_jump_host(host, user.as_deref());
+            !config.auth_policy.batch_mode
+        }))
 }
 
 fn jump_hosts_of(
     resolver: &SshConnectionConfigResolver,
     destinations: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<JumpHost>> {
     let mut jump_hosts = Vec::new();
     for destination in destinations {
         let Some(ProxyMode::Jump(jump_spec)) = resolver.resolve_for_host(destination).proxy_mode
@@ -693,11 +695,7 @@ fn jump_hosts_of(
             // hop owned by bssh, and Direct adds no target.
             continue;
         };
-        jump_hosts.extend(
-            bssh::jump::parse_jump_hosts(&jump_spec)?
-                .into_iter()
-                .map(|jump_host| jump_host.host),
-        );
+        jump_hosts.extend(parse_jump_hosts(&jump_spec)?);
     }
     Ok(jump_hosts)
 }
@@ -1650,7 +1648,10 @@ mod tests {
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(mixed));
-        assert_eq!(jump_hosts_of(&resolver, &target).unwrap(), ["jump"]);
+        assert_eq!(
+            jump_hosts_of(&resolver, &target).unwrap(),
+            [JumpHost::new("jump".into(), None, None)]
+        );
         assert!(any_login_may_use_password(&resolver, &target).unwrap());
 
         let all_batch = bssh::ssh::SshConfig::parse(
@@ -1683,6 +1684,24 @@ mod tests {
                 any_login_may_use_password(&resolver, &["target".into()]).unwrap(),
                 may_use_password,
                 "{user}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_mode_of_a_jump_host_follows_the_user_of_its_specification() {
+        let config = bssh::ssh::SshConfig::parse(
+            "Host jump\n    User hopuser\nHost target\n    BatchMode yes\nMatch user spec\n    BatchMode yes\n",
+        )
+        .unwrap();
+        for (jump, may_use_password) in [("spec@jump", false), ("jump", true)] {
+            let resolver = SshConnectionConfigResolver::new()
+                .with_ssh_config(Some(config.clone()))
+                .with_cli_proxy_jump(Some(jump.into()));
+            assert_eq!(
+                any_login_may_use_password(&resolver, &["target".into()]).unwrap(),
+                may_use_password,
+                "{jump}"
             );
         }
     }
