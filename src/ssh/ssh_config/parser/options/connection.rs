@@ -116,7 +116,7 @@ pub(super) fn parse_connection_option(
             host.address_family = Some(args[0].clone());
         }
         "bindaddress" => {
-            if args.is_empty() {
+            if args.first().is_none_or(String::is_empty) {
                 anyhow::bail!("BindAddress requires a value at line {line_number}");
             }
             host.bind_address = Some(args[0].clone());

@@ -46,6 +46,7 @@ const REACHES: &[(&str, &str)] = &[
 /// Options that a jump host does not get.
 const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("addkeystoagent", "yes"),
+    ("applemultipath", "yes"),
     ("batchmode", "no"),
     ("bindinterface", "given0"),
     ("canonicaldomains", "given.example"),
@@ -107,6 +108,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("port", "2222"),
     ("preferredauthentications", "password"),
     ("protocol", "2"),
+    ("protocolkeepalives", "7"),
     ("proxycommand", "given"),
     ("proxyjump", "given"),
     ("proxyusefdpass", "yes"),
@@ -121,6 +123,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("sendenv", "GIVEN"),
     ("sessiontype", "none"),
     ("setenv", "GIVEN=1"),
+    ("setuptimeout", "7"),
     ("stdinnull", "yes"),
     ("streamlocalbindmask", "0177"),
     ("streamlocalbindunlink", "yes"),
@@ -134,6 +137,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("tunnel", "yes"),
     ("tunneldevice", "any:any"),
     ("updatehostkeys", "yes"),
+    ("useblacklistedkeys", "yes"),
     ("usekeychain", "yes"),
     ("useprivilegedport", "yes"),
     ("user", "given"),

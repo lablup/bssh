@@ -75,7 +75,7 @@ pub fn identify_main_rank(nodes: &[Node]) -> Option<usize> {
 
 ## Exit Code Strategies
 
-Three strategies are available to handle different scenarios:
+Four strategies are available to handle different scenarios:
 
 ### 1. MainRank (Default)
 
@@ -182,16 +182,37 @@ ExitCodeStrategy::MainRankWithFailureCheck => {
 }
 ```
 
+### 4. LargestExitCode
+
+**Behavior**: Returns the largest exit code of all nodes. A node without an exit status, such as one that could not be reached, counts as 1. The system keeps only the lowest 8 bits of an exit code, so a node that returns a larger number counts with these, or as 1 if they are all 0.
+
+**CLI Flag**: `--any-failure`, or `-S` in pdsh mode. It conflicts with the other two flags.
+
+**Use Cases**:
+- Scripts written for `pdsh -S`
+- Finding the worst failure of build and test runs
+
+**Implementation**:
+```rust
+ExitCodeStrategy::LargestExitCode => {
+ results
+ .iter
+ .map(ExecutionResult::get_exit_code)
+ .max_by_key(|code| match code { 0 => 0, code => (code & 0xff).max(1) })
+ .unwrap_or(1)
+}
+```
+
 ## Strategy Comparison
 
-| Scenario | Main Exit | Other Exits | MainRank | RequireAllSuccess | MainRankWithFailureCheck |
-|----------|-----------|-------------|----------|-------------------|--------------------------|
-| All success | 0 | 0,0,0 | 0 | 0 | 0 |
-| Main failed | 139 (SIGSEGV) | 0,0,0 | **139** | 1 | **139** |
-| Other failed | 0 | 1,0,0 | **0** | 1 | **1** |
-| All failed | 1 | 1,1,1 | 1 | 1 | 1 |
-| Main timeout | 124 | 0,0,0 | **124** | 1 | **124** |
-| Main OOM | 137 | 0,0,0 | **137** | 1 | **137** |
+| Scenario | Main Exit | Other Exits | MainRank | RequireAllSuccess | MainRankWithFailureCheck | LargestExitCode |
+|----------|-----------|-------------|----------|-------------------|--------------------------|-----------------|
+| All success | 0 | 0,0,0 | 0 | 0 | 0 | 0 |
+| Main failed | 139 (SIGSEGV) | 0,0,0 | **139** | 1 | **139** | **139** |
+| Other failed | 0 | 3,2,0 | **0** | 1 | 1 | **3** |
+| All failed | 1 | 1,1,1 | 1 | 1 | 1 | 1 |
+| Main timeout | 124 | 0,0,0 | **124** | 1 | **124** | **124** |
+| Main OOM | 137 | 0,0,0 | **137** | 1 | **137** | **137** |
 
 **Bold** values show where strategies differ.
 
@@ -299,6 +320,8 @@ let strategy = if params.require_all_success {
  ExitCodeStrategy::RequireAllSuccess
 } else if params.check_all_nodes {
  ExitCodeStrategy::MainRankWithFailureCheck
+} else if params.any_failure {
+ ExitCodeStrategy::LargestExitCode
 } else {
  ExitCodeStrategy::MainRank // Default
 };

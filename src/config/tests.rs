@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use super::types::{Config, InteractiveMode, NodeConfig};
 use super::utils::{expand_env_vars, expand_tilde};
 use crate::node::Node;
+use crate::ssh::ssh_config::SshConfig;
 use crate::test_helpers::EnvGuard;
 use serial_test::serial;
 
@@ -733,4 +734,68 @@ clusters:
 fn test_invalid_quoted_port_is_rejected() {
     let yaml = "defaults:\n  port: \"70000\"\n";
     assert!(serde_saphyr::from_str::<Config>(yaml).is_err());
+}
+
+/// Every form of a jump host must reach the parser as the host that was given.
+#[test]
+#[serial]
+fn test_jump_host_keeps_the_whole_address() {
+    let _variable = EnvGuard::set("BSSH_TEST_JUMP_V6", "fd00::22");
+    let ssh_config = SshConfig::parse("Host v6\n    HostName fd00::22\n").unwrap();
+    for (given, expected) in [
+        ("fd00::22", "fd00::22"),
+        ("fd00::0", "fd00::0"),
+        ("::1", "::1"),
+        ("::ffff:192.0.2.1", "::ffff:192.0.2.1"),
+        ("[fd00::22]", "fd00::22"),
+        ("fe80::22%1", "fe80::22%1"),
+        ("fe80::22%eth0.5", "fe80::22%eth0.5"),
+        ("[fe80::22%eth0]", "fe80::22%eth0"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("bastion.example.com", "bastion.example.com"),
+        // The variable is replaced before the address is recognized.
+        ("${BSSH_TEST_JUMP_V6}", "fd00::22"),
+    ] {
+        for user in [None, Some("admin")] {
+            for port in [None, Some(2222)] {
+                let mut yaml = format!(
+                    "clusters:\n  c:\n    nodes: [node]\n    jump_host:\n      host: \"{given}\"\n"
+                );
+                if let Some(user) = user {
+                    yaml += &format!("      user: {user}\n");
+                }
+                if let Some(port) = port {
+                    yaml += &format!("      port: {port}\n");
+                }
+                let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+                let joined = config.get_jump_host("c", 0).unwrap();
+                let hosts = crate::jump::parse_jump_hosts(&joined)
+                    .unwrap_or_else(|error| panic!("{given} as {joined}: {error:#}"));
+                let [host] = &hosts[..] else {
+                    panic!("{given} as {joined}: {hosts:?}")
+                };
+                assert_eq!(
+                    (host.host.as_str(), host.user.as_deref(), host.port),
+                    (expected, user, port),
+                    "{given} as {joined}"
+                );
+            }
+        }
+    }
+
+    // A reference to ssh_config, with an entry there and without one.
+    for (reference, known) in [("v6", true), ("fd00::22", false), ("fd00::22", true)] {
+        for entry in [
+            format!("\"@{reference}\""),
+            format!("{{ ssh_config_host: \"{reference}\" }}"),
+        ] {
+            let yaml = format!("clusters:\n  c:\n    nodes: [node]\n    jump_host: {entry}\n");
+            let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+            let ssh_config = known.then_some(&ssh_config);
+            let (joined, _) = config
+                .get_jump_host_with_key_and_ssh_config("c", 0, ssh_config)
+                .unwrap();
+            assert_eq!(joined, "[fd00::22]", "{entry}, {known}");
+        }
+    }
 }

@@ -252,7 +252,8 @@ pub struct Cli {
 
     #[arg(
         long = "any-failure",
-        help = "Return largest exit code from any node (pdsh -S compatible)\nWhen enabled, returns the maximum exit code from all nodes\nUseful for build/test pipelines where any failure should be reported"
+        conflicts_with_all = ["require_all_success", "check_all_nodes"],
+        help = "Return largest exit code from any node (pdsh -S compatible)\nA node that cannot be reached counts as 1\nUseful for build/test pipelines where any failure should be reported"
     )]
     pub any_failure: bool,
 
@@ -281,7 +282,10 @@ pub struct Cli {
     )]
     pub no_remote_command: bool,
 
-    #[arg(short = 'f', help = "Go to the background after authentication")]
+    #[arg(
+        short = 'f',
+        help = "Go to the background after authentication; the command's output still appears"
+    )]
     pub fork_after_authentication: bool,
 
     #[arg(short = 'C', help = "Enable SSH transport compression")]
@@ -890,6 +894,8 @@ impl Cli {
     /// Dedicated OpenSSH flags have explicit precedence over generic `-o`
     /// forms. Within repeated `-o` options, the parser keeps the first value.
     pub fn ssh_config_overrides(&self) -> Result<Vec<String>> {
+        use super::ssh_args::config_option;
+
         let destination = self.parse_destination_result()?;
         let mut options = Vec::with_capacity(
             self.ssh_options.len()
@@ -942,7 +948,7 @@ impl Cli {
             options.push(format!("ControlMaster={mode}"));
         }
         if let Some(path) = &self.control_path {
-            options.push(format!("ControlPath={}", path.display()));
+            options.push(config_option("ControlPath", &path.to_string_lossy())?);
         }
         if self.compression {
             options.push("Compression=yes".to_string());
@@ -953,17 +959,18 @@ impl Cli {
         if self.disable_gssapi_credential_forwarding {
             options.push("GSSAPIDelegateCredentials=no".to_string());
         }
-        if let Some(address) = &self.bind_address {
-            options.push(format!("BindAddress={address}"));
+        // As in OpenSSH, an empty address is the same as none.
+        if let Some(address) = self.bind_address.as_ref().filter(|text| !text.is_empty()) {
+            options.push(config_option("BindAddress", address)?);
         }
         if self.fork_after_authentication {
             options.push("ForkAfterAuthentication=yes".to_string());
         }
         if let Some(cipher) = &self.cipher {
-            options.push(format!("Ciphers={cipher}"));
+            options.push(config_option("Ciphers", cipher)?);
         }
         if let Some(macs) = &self.macs {
-            options.push(format!("MACs={macs}"));
+            options.push(config_option("MACs", macs)?);
         }
         if self.subsystem {
             options.push("SessionType=subsystem".to_string());

@@ -26,7 +26,8 @@ use nix::sys::termios;
 use zeroize::Zeroizing;
 
 use mode::AnswerMode;
-pub(super) use mode::{ENDING, SignalWatch, WATCHED};
+pub(super) use mode::WATCHED;
+pub(crate) use mode::{ENDING, SignalWatch};
 
 mod mode;
 

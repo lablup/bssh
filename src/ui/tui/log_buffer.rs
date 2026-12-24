@@ -27,6 +27,10 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 /// Maximum allowed value for max entries (prevents memory exhaustion)
 const MAX_ENTRIES_UPPER_BOUND: usize = 10000;
 
+/// Bytes kept of one message. The panel shows one line of it, and a server can
+/// make some messages of russh large.
+const MAX_MESSAGE_BYTES: usize = 4096;
+
 /// Environment variable to configure max log entries
 const MAX_ENTRIES_ENV_VAR: &str = "BSSH_TUI_LOG_MAX_ENTRIES";
 
@@ -45,7 +49,10 @@ pub struct LogEntry {
 
 impl LogEntry {
     /// Create a new log entry with the current timestamp
-    pub fn new(level: Level, target: String, message: String) -> Self {
+    pub fn new(level: Level, target: String, mut message: String) -> Self {
+        if message.len() > MAX_MESSAGE_BYTES {
+            message = crate::ui::basic::truncate(&message, MAX_MESSAGE_BYTES);
+        }
         Self {
             level,
             target,
@@ -210,6 +217,17 @@ impl Default for LogBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_takes_limited_memory() {
+        let new = |message| LogEntry::new(Level::INFO, "test".to_string(), message);
+        let message = "한".repeat(100_000);
+        let entry = new(message.clone());
+        assert!(entry.message.len() <= MAX_MESSAGE_BYTES);
+        let kept = entry.message.strip_suffix("...").unwrap();
+        assert!(kept.len() > MAX_MESSAGE_BYTES - 8 && message.starts_with(kept));
+        assert_eq!(new("short".to_string()).message, "short");
+    }
 
     #[test]
     fn test_log_buffer_basic() {

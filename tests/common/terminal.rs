@@ -252,7 +252,13 @@ echo "status=$?"; stty -a"#
                     return Err(std::io::Error::last_os_error());
                 }
                 // A test runner started in the background may ignore these.
-                for signal in [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTSTP] {
+                for signal in [
+                    Signal::SIGHUP,
+                    Signal::SIGINT,
+                    Signal::SIGQUIT,
+                    Signal::SIGTERM,
+                    Signal::SIGTSTP,
+                ] {
                     nix::sys::signal::signal(signal, nix::sys::signal::SigHandler::SigDfl)?;
                 }
                 Ok(())

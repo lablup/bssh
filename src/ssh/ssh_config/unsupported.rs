@@ -80,7 +80,9 @@ fn matches_builtin_behavior(resolved: &SshHostConfig, keyword: &str) -> bool {
     match keyword {
         "gssapiauthentication" => resolved.gssapi_authentication == Some(false),
         "gssapidelegatecredentials" => resolved.gssapi_delegate_credentials == Some(false),
-        "gssapikeyexchange" => is_retained_no(),
+        "applemultipath" | "gssapikeyexchange" => is_retained_no(),
+        // The systems that have it ignore it, too.
+        "useblacklistedkeys" => true,
         // These belong to `GSSAPIAuthentication` or `GSSAPIKeyExchange`.
         "gssapiclientidentity"
         | "gssapikexalgorithms"
@@ -199,6 +201,8 @@ Match host other.example
     GSSAPIAuthentication no
     ForwardX11Trusted yes
     HostbasedAcceptedAlgorithms ssh-ed25519
+    AppleMultiPath no
+    UseBlacklistedKeys yes
 ";
         let of = |first: &str| {
             let config = SshConfig::parse(&format!("Host *\n{first}{modifiers}")).unwrap();
