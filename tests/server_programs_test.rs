@@ -498,7 +498,12 @@ fn the_server_ends_its_programs() {
         start("command-child", server.ssh(&[], "./work command")),
         start("shell-child", shell),
         start("save", server.ssh(&[], "./save")),
-        start("deaf", server.ssh(&[], "./deaf")),
+        start("deaf", {
+            // Its input fills the window and waits.
+            let mut ssh = server.ssh(&[], "./deaf");
+            ssh.stdin(std::fs::File::open("/dev/zero").unwrap());
+            ssh
+        }),
         start("master", {
             let mut ssh = server.ssh(&["-N", "-o", "PermitLocalCommand=yes"], "");
             ssh.args(["-o", "LocalCommand=echo in >master"]);

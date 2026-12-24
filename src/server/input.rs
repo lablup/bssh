@@ -47,8 +47,8 @@ const MANY_MESSAGES: usize = 1000;
 /// window, so a client can be at most two of them ahead.
 const MAX_EARLY: u64 = 8 * 1024 * 1024;
 
-/// The most bytes in the requests of one channel. A command or the environment
-/// of a program cannot be much longer in any system.
+/// The most bytes in the requests of one channel. A command must fit into one
+/// packet, which is much shorter, and the variables of a client have no effect.
 const MAX_REQUESTS: usize = 1024 * 1024;
 
 /// What a request takes in the queue without its strings, at least.
