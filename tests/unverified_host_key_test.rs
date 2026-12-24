@@ -259,9 +259,10 @@ async fn several_hosts_are_asked_about_in_turn() {
     ];
     let client = Client::new(&[(&hosts[0], ""), (&hosts[1], ""), (&hosts[2], "")], ASK);
     let replies = [(QUESTION, "yes\n"), (QUESTION, "no\n"), (QUESTION, "yes\n")];
-    let (success, output) = client
-        .run_on_tty(&["--stream", "-H", "a,b,c", "true"], &replies)
-        .await;
+    // The order of the questions is that of the connections, so any host can be
+    // the refused one, and by default only the first host decides the exit code.
+    let args = ["--stream", "--require-all-success", "-H", "a,b,c", "true"];
+    let (success, output) = client.run_on_tty(&args, &replies).await;
     assert!(!success, "{output}");
     assert_eq!(output.matches(QUESTION).count(), 3, "{output}");
     let stored = client.read(STORE);
