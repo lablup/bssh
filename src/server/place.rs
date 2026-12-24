@@ -252,6 +252,14 @@ pub(super) fn set_times(file: impl AsFd, accessed: u64, modified: u64) -> io::Re
     )?)
 }
 
+/// The place that opening `path` reaches, which need not exist. Unlike
+/// [`std::fs::canonicalize`], this also follows a symbolic link to a place that
+/// does not exist, because creating a file does the same.
+pub(super) fn real_path(path: &Path) -> io::Result<PathBuf> {
+    let place = Place::find(path, Last::Follow)?;
+    Ok(place.names.path().to_path_buf())
+}
+
 /// What a name is in.
 enum Directory {
     /// Nothing was checked, and the name is a whole path.
@@ -474,6 +482,10 @@ impl Place {
             if !is_last {
                 match open_at(directory.as_fd(), &name, way.flags) {
                     Ok(next) => {
+                        // A thread of the server may have got this number just now.
+                        if has_other_names(way.path(), &name) {
+                            return Err(Errno::EACCES.into());
+                        }
                         let here = path_on_disk(&next, here)?;
                         way.enter(name, next, here);
                         continue;
@@ -502,9 +514,13 @@ impl Place {
                 if links > MAX_LINKS || target.is_empty() {
                     return Err(Errno::ELOOP.into());
                 }
-                // The name of the file through this link, not of the link.
-                let rest = pending.iter().rev();
-                let through = rest.fold(here, |path, name| path.join(name));
+                // The name of the file through this link, not of the link. It grows
+                // with each link, which has no limit in the system.
+                let mut through = here;
+                through.extend(pending.iter().rev());
+                if is_too_long(&through) {
+                    return Err(Errno::ENAMETOOLONG.into());
+                }
                 names.push(normalize_path(&through));
                 let target = Path::new(&target);
                 if target.is_absolute() {
@@ -520,7 +536,11 @@ impl Place {
                 if pending.iter().any(|name| name == "..") {
                     return Err(Errno::ENOENT.into());
                 }
-                let place = pending.iter().fold(here, |path, name| path.join(name));
+                let mut place = here;
+                place.extend(&pending);
+                if is_too_long(&place) {
+                    return Err(Errno::ENAMETOOLONG.into());
+                }
                 names.push(place);
                 return Ok(Self {
                     directory: Directory::Missing,
@@ -1043,6 +1063,32 @@ mod tests {
         }
     }
 
+    /// Each thread has the memory of the whole program, also if it is not in the
+    /// list of `/proc`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_thread_of_this_program_is_a_file() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: it has no conditions.
+            sender.send(unsafe { libc::gettid() }).unwrap();
+            wait.recv().unwrap_err();
+        });
+        let find = |path: String| Place::find(Path::new(&path), Last::Follow);
+        let number = receiver.recv().unwrap();
+        for name in [number.to_string(), "self".into(), "thread-self".into()] {
+            for file in ["", "/status"] {
+                let error = find(format!("/proc/{name}{file}")).err();
+                let error = error.and_then(|error| error.raw_os_error());
+                assert_eq!(error, Some(libc::EACCES), "{name}{file}");
+            }
+        }
+        assert!(find("/proc/1/status".into()).is_ok());
+        drop(end);
+        thread.join().unwrap();
+    }
+
     /// Following a path takes a descriptor for each directory in it, and links can
     /// make it much longer than its text.
     #[test]
@@ -1243,7 +1289,7 @@ mod tests {
                         (Err(system), Ok(Err(here))) => {
                             assert_eq!(here.kind(), system.kind(), "{}", what());
                             // A new file would be there.
-                            let real = super::super::confine::real_path(&path);
+                            let real = real_place(&path);
                             if let (Last::Follow, Ok(real)) = (last, real) {
                                 assert_eq!(place.unwrap().names.path(), real, "{}", what());
                             }
@@ -1284,6 +1330,53 @@ mod tests {
         }
         eprintln!("inside: {found}, refused: {refused}, other errors: {other}");
         assert!(found > 0 && refused > 0 && other > 0);
+    }
+
+    /// The place that `path` leads to, found by the system as far as it exists.
+    fn real_place(path: &Path) -> io::Result<PathBuf> {
+        fn follow(path: &Path, links: &mut usize) -> io::Result<PathBuf> {
+            match std::fs::canonicalize(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+            // `None` for a path that ends with `..`, which needs an existing parent.
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(io::ErrorKind::NotFound.into());
+            };
+            let parent = follow(parent, links)?;
+            let place = parent.join(name);
+            match std::fs::read_link(&place) {
+                Ok(target) => {
+                    *links += 1;
+                    if *links > MAX_LINKS {
+                        return Err(io::Error::other("too many symbolic links"));
+                    }
+                    follow(&parent.join(target), links)
+                }
+                Err(_) => Ok(place),
+            }
+        }
+        follow(path, &mut 0)
+    }
+
+    /// Links to places that do not exist, each with a long way behind it. The
+    /// system stops at the first one.
+    #[test]
+    fn links_cannot_make_a_path_long_without_an_end() {
+        let (_guard, base) = directory();
+        let way = PathBuf::from_iter(std::iter::repeat_n("a", MAX_PATH / 2 - 100));
+        for number in 0..MAX_LINKS - 1 {
+            let target = Path::new(&format!("link-{}", number + 1)).join(&way);
+            symlink(target, base.join(format!("link-{number}"))).unwrap();
+        }
+        let start = base.join("link-0");
+        for path in [start.clone(), start.join("a")] {
+            // The stack of the threads that do this in the server.
+            let work = std::thread::Builder::new().stack_size(2 << 20);
+            let find = move || real_path(&path).map_err(|error| error.raw_os_error());
+            let result = work.spawn(find).unwrap().join().unwrap();
+            assert_eq!(result, Err(Some(libc::ENAMETOOLONG)));
+        }
     }
 
     /// What Linux finds if it may not leave `root` on the way.

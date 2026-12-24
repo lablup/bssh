@@ -302,7 +302,8 @@ The first rule that matches decides, and otherwise \fBdefault_action\fR (default
 \fBrename\fR, \fBcreatedir\fR, \fBlistdir\fR, \fBstat\fR, \fBsetstat\fR,
 \fBsymlink\fR and \fBreadlink\fR. Paths are those on the host, after links and
 \fBroot\fR. A client gets "Permission denied" for what is refused, and the log of the
-server names the rule. The server does not start with a rule that is wrong or could
+server names the rule. With a filter, \fB/dev/fd\fR and the directory of the server in
+\fB/proc\fR are refused. The server does not start with a rule that is wrong or could
 never match.
 .IP
 The filter covers the built-in SFTP subsystem and the built-in SCP. The server cannot
@@ -342,7 +343,8 @@ commands and subsystems at a time.
 .IP
 The server raises its limit of open files to the hard limit of the system. Programs get
 the limit that the server was started with. When the system has no files or processes
-left, the server refuses new connections, and the others go on.
+left, the server refuses new connections, and the others go on. On Linux, the server
+keeps its memory from other programs of its account and leaves no core dump.
 
 .SH EXAMPLES
 .SS Generate Configuration Template
@@ -449,7 +451,7 @@ commands are not confined.
 .BR SIGTERM ", " SIGINT
 The server tells its clients that it is stopping and ends all programs that it has
 started: they get SIGHUP, and SIGKILL 5 seconds later. It ends after less than 10
-seconds.
+seconds, also if a disk does not answer.
 .TP
 .B SIGHUP
 Has no effect but a warning in the log. The server reads its configuration only when

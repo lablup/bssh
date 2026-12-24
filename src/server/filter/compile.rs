@@ -25,7 +25,7 @@ use super::{FilterResult, FilterRule, Matcher, Operation, spelling};
 use crate::server::config::{
     CompositeLogicType, CompositeRuleConfig, FilterRule as RuleConfig, MatcherConfig,
 };
-use crate::server::confine::real_path;
+use crate::server::place::real_path;
 
 /// Matches every path, for rules that depend only on the size.
 #[derive(Debug, Clone)]

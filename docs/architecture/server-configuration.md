@@ -361,6 +361,8 @@ Each connection needs an open file, and each program a process and a few more fi
 
 If fewer than 10 more files can be opened, or no more process or thread can be started (`ulimit -u`, or the limit of a container), the server refuses new connections with a line that says so. The log has the reason, at most once per minute. A program that does not start fails with a message to its client. Everything that runs goes on, and new clients are served as soon as there is room again. A login that fails for this reason does not count for a ban.
 
+On Linux, `bssh-server` keeps its memory from other programs of its account, as `sftp-server` of OpenSSH does. So it leaves no core dump, and only root can attach a debugger to it.
+
 ### Limits after the Login
 
 | Setting | The connection ends | What the user sees |
@@ -394,7 +396,7 @@ When `session_timeout` ends a connection, its programs end too. They get SIGHUP,
 
 | Signal | Effect |
 |--------|--------|
-| SIGTERM, SIGINT | The server accepts no more connections, tells each client `The server is stopping`, and ends all programs that it has started as `session_timeout` does, also those whose clients have left. It ends itself with status 0 when all have ended, after less than 10 seconds, which is the time that `docker stop` waits. |
+| SIGTERM, SIGINT | The server accepts no more connections, tells each client `The server is stopping`, and ends all programs that it has started as `session_timeout` does, also those whose clients have left. It ends itself with status 0 when all have ended, after less than 10 seconds, which is the time that `docker stop` waits. A request of SFTP or SCP that waits for a disk or for another program does not hold it up. |
 | SIGHUP | Nothing but a warning in the log. The server reads its configuration only when it starts, so a change needs a restart, which ends all connections. The only exception is `users_file`, which it reads again when it has changed. |
 | SIGKILL | The server ends at once. Shells and programs on terminals get SIGHUP from the system. A command without a terminal ends when it reads or prints. |
 
@@ -796,7 +798,8 @@ The SCP handler implements multiple security measures:
 - Symlinks in recursive transfers are skipped for security
 
 **Input Validation:**
-- Filenames cannot contain `/`, `..`, or `.`
+- The name of a file or directory cannot be empty, `.` or `..`, or contain a `/`
+- `scp -r` skips files and directories whose path is longer than the system allows, reports them, and ends with status 1
 - File size is limited to 10 GB maximum
 - Permission mode bits are masked to strip setuid/setgid/sticky bits (only 0o777 allowed)
 - Protocol line length is limited to prevent DoS via buffer exhaustion
@@ -1024,7 +1027,11 @@ The file that was checked is the one that is used: no link is followed after the
 
 Named pipes and devices are opened without waiting for another program, so a request for a pipe that nobody else uses fails or finds no data.
 
-On macOS, names that the file system takes as the same, in upper or lower case and with composed or decomposed characters, are the same for the rules, both for `deny` and for `allow`. This also holds on a volume that tells upper and lower case apart. On other systems they are different names.
+With a filter, `/dev/fd` and the directory of the server itself in `/proc`, such as `/proc/self`, are refused, because files have other names there.
+
+A path cannot be longer than the system allows, also after links. A directory is not renamed if there are longer paths in it.
+
+On macOS, names that the file system takes as the same, in upper or lower case and with composed or decomposed characters, are the same for the rules, both for `deny` and for `allow`. This also holds on a volume that tells upper and lower case apart. The names in `users` are compared in the same way. On other systems they are different names.
 
 **First Match Wins:**
 Rules are evaluated in order. The first matching rule determines the action. If no rules match, the default action (configurable, defaults to `allow`) is used.
@@ -1091,7 +1098,7 @@ filter:
     # Restrict guests to read-only access in /data
     - name: "guest-read-only"
       path_prefix: "/data"
-      operations: ["upload", "delete", "rename", "createdir", "setstat"]
+      operations: ["upload", "delete", "rename", "createdir", "setstat", "symlink"]
       users: ["guest"]
       action: deny
 ```

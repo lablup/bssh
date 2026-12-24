@@ -272,6 +272,14 @@ Policy-based filter for the built-in SFTP and SCP (`src/server/filter/`). Comman
 
 **Paths** (`src/server/place.rs`): with a root or a filter, a path is walked with `openat` and `O_NOFOLLOW`, and links are read and followed by the server. The result is an open directory and a name in it. The filter is asked for all names that the walk found, and the operation uses the same open directory with `openat`, `unlinkat`, `renameat` and so on, so nothing can be exchanged between check and use. Requests with a handle use the open file. Without a root and a filter, the system resolves paths.
 
+The requests of one client share the server with all others, so none may need much of it:
+
+- `Way` keeps the last 16 directories of a path open, and opens the others again by their names when they are needed. A path cannot become longer than `PATH_MAX` through links.
+- `Listing` reads a directory entry by entry. `readdir` and `scp -r` take up to 100 entries at a time.
+- Trees are walked in loops, not by functions that call themselves.
+- Files are opened with `O_NONBLOCK`. If another program has a lease on a file, the open is repeated for up to 60 seconds.
+- `bssh-server` waits two seconds at its end for requests that still wait for a disk.
+
 **Built-in Matchers**:
 
 | Matcher | Purpose | Example |

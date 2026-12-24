@@ -1199,8 +1199,7 @@ impl ScpHandler {
         shown: &Path,
         input: &mut Reader,
     ) -> Result<()> {
-        // The directories that the client has entered. A function that calls itself
-        // needs more stack for each, and a client can make a deep tree.
+        // The directories that the client has entered, as many as a path can have.
         let first = self.begin_directory(output, place, shown, input).await?;
         let mut sent = Vec::from_iter(first);
         while let Some(last) = sent.pop() {

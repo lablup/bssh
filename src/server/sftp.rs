@@ -912,10 +912,11 @@ impl russh_sftp::server::Handler for SftpHandler {
         let handles = Arc::clone(&self.handles);
 
         async move {
-            // Cap read size to prevent memory exhaustion
+            // Cap read size to prevent memory exhaustion. The client asks for the
+            // rest then, so this would be in the log for each part of a file.
             let capped_len = len.min(MAX_READ_SIZE);
             if len > MAX_READ_SIZE {
-                tracing::warn!(
+                tracing::debug!(
                     handle = ?handle,
                     requested = len,
                     capped = capped_len,
