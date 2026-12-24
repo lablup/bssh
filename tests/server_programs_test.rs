@@ -292,6 +292,20 @@ fn programs_get_nothing_from_the_start_of_the_server() {
     let signals =
         "for s in HUP INT QUIT TERM USR1 USR2; do sh -c 'kill -'$s' $$; echo ignored '$s; done";
     files.script("home/signals", &format!("{signals}\ntrue"));
+    // Some shells ignore SIGQUIT themselves, such as bash.
+    let mut local = Command::new(files.path("home/signals"));
+    files.isolate(&mut local);
+    // SAFETY: the call is async-signal-safe, and allocates nothing.
+    unsafe {
+        local.pre_exec(|| {
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGUSR1] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let (_, expected, _) = run(local);
+    assert!(["", "ignored QUIT\n"].contains(&&*expected), "{expected}");
     let server = Server::start_prepared(files, json!({}), |command| {
         // As `nohup` and `&` in a script do.
         // SAFETY: the calls are async-signal-safe, and allocate nothing.
@@ -310,7 +324,7 @@ fn programs_get_nothing_from_the_start_of_the_server() {
         }
     });
     let (status, output, errors) = run(server.ssh(&[], "./signals"));
-    assert_eq!((status, &*output), (Some(0), ""), "{errors}");
+    assert_eq!((status, output), (Some(0), expected), "{errors}");
 
     let _client = Running::start(server.ssh(&[], "exec ./session"));
     let path = server.files.path("session");

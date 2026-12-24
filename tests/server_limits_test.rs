@@ -591,7 +591,9 @@ async fn a_server_without_free_descriptors_goes_on() {
     assert!(!first.is_closed() && !second.is_closed());
     let log = server.log();
     assert_eq!(count(&log, "Refusing connections"), 1, "{log}");
-    assert!(log.contains("Too many open files"), "{log}");
+    // The text depends on the C library.
+    let reason = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+    assert!(log.contains(&reason), "{log}");
 
     drop((waiting, cats));
     let client = wait_for_login(&server).await;
