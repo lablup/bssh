@@ -21,6 +21,7 @@ use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, Certificate, PrivateKey};
 use russh::server::{self, Auth, Msg, Session};
 
+use super::super::error::JumpHostKeyRefusal;
 use super::*;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -66,6 +67,32 @@ fn certificate(subject: &PrivateKey, authority: &PrivateKey) -> Certificate {
     builder.cert_type(CertType::Host).unwrap();
     builder.valid_principal("rekey.example").unwrap();
     builder.sign(authority).unwrap()
+}
+
+/// Give `policy` the settings of a jump host. `given` is a known_hosts file that
+/// `-o UserKnownHostsFile` names for the destination.
+fn for_a_jump_host(
+    policy: &mut KnownHostRuntimePolicy,
+    mode: StrictHostKeyChecking,
+    known_hosts: &str,
+    given: &str,
+) -> ServerCheckMethod {
+    let config = SshConnectionConfig {
+        host_key_alias: Some("rekey.example".into()),
+        strict_host_key_checking: mode,
+        user_known_hosts_files: Some(vec![known_hosts.into()]),
+        global_known_hosts_files: Some(Vec::new()),
+        known_hosts_command: policy.known_hosts_command.clone(),
+        destination_host_key_options: Some(DestinationHostKeyOptions {
+            jump_host: "hop".into(),
+            user_known_hosts_file: vec![given.into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let target = ("rekey.example", 22);
+    *policy = KnownHostRuntimePolicy::from_config(&config, "user", target.0, "hop", target.1);
+    crate::ssh::known_hosts::get_check_method_for_target(mode, &config, target.0, target.1, "user")
 }
 
 fn known(key: &PrivateKey) -> String {
@@ -387,5 +414,70 @@ async fn each_host_keeps_its_own_mode() {
             String::new()
         };
         assert_eq!(std::fs::read_to_string(path).unwrap(), expected, "{host}");
+    }
+}
+
+/// A jump host may change to another key only if the known_hosts files that the
+/// command line gives the destination do not speak against it.
+#[tokio::test]
+async fn a_new_key_of_a_jump_host_is_compared_with_the_files_of_the_destination() {
+    use JumpHostKeyRefusal::{AnotherKey, Revoked};
+    use StrictHostKeyChecking::{AcceptNew, No, Yes};
+
+    let (first, second) = (ed25519(), ed25519());
+    let revoked = format!("@revoked {}", known(&second));
+    let both = known(&first) + &known(&second);
+    // The mode, the files of the jump host and of the destination, the reason of a
+    // refusal, and whether the new key is stored.
+    for (mode, own, given, refusal, is_stored) in [
+        (AcceptNew, "", "", None, true),
+        (AcceptNew, "", &known(&second), None, true),
+        (AcceptNew, "", &known(&first), Some(AnotherKey), false),
+        (AcceptNew, &both, &known(&first), None, false),
+        (AcceptNew, &both, &revoked, Some(Revoked), false),
+        (Yes, &both, &revoked, Some(Revoked), false),
+        (No, "", &known(&first), None, false),
+        (No, "", &revoked, Some(Revoked), false),
+    ] {
+        let case = format!("{mode:?}, own {own:?}, given {given:?}");
+        let mut connection = Connection::start_with(&first, |policy, known_hosts| {
+            let given = Path::new(&known_hosts).with_file_name("given");
+            std::fs::write(&given, known(&first)).unwrap();
+            for_a_jump_host(policy, mode, &known_hosts, given.to_str().unwrap())
+        })
+        .await;
+        connection.write("known_hosts", own);
+        connection.write("given", given);
+        // The key of the first exchange is not compared again.
+        connection.assert_accepted().await;
+        assert_eq!(connection.checks(), 1, "{case}");
+
+        let path = connection.directory.path().join("known_hosts");
+        connection.change_key(&second, Vec::new());
+        if let Some(expected) = refusal {
+            // The client ends with the error, and the directory with the connection.
+            let directory =
+                std::mem::replace(&mut connection.directory, tempfile::tempdir().unwrap());
+            let error = connection.refusal().await;
+            assert!(
+                matches!(&error, super::super::Error::JumpHostKeyRefused { reason, .. } if *reason == expected),
+                "{case}: {error:?}"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), own, "{case}");
+            drop(directory);
+        } else {
+            connection.assert_accepted().await;
+            assert_eq!(
+                connection.verified(),
+                Some(second.public_key().key_data().clone()),
+                "{case}"
+            );
+            let stored = if is_stored {
+                known(&second)
+            } else {
+                String::new()
+            };
+            assert_eq!(connection.known_hosts(), format!("{own}{stored}"), "{case}");
+        }
     }
 }
