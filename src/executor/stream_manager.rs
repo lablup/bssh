@@ -216,7 +216,7 @@ impl NodeStream {
                             if self.stdout_buffer.append(&data) {
                                 self.warnings.push(format!(
                                     "Node {} stdout buffer overflow - old data discarded",
-                                    self.node.host
+                                    self.node.label()
                                 ));
                             }
                         }
@@ -225,7 +225,7 @@ impl NodeStream {
                             if self.stderr_buffer.append(&data) {
                                 self.warnings.push(format!(
                                     "Node {} stderr buffer overflow - old data discarded",
-                                    self.node.host
+                                    self.node.label()
                                 ));
                             }
                         }

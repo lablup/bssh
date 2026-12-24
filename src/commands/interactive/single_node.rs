@@ -18,7 +18,6 @@ use anyhow::Result;
 use rustyline::DefaultEditor;
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
-use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
@@ -110,22 +109,21 @@ impl InteractiveCommand {
             }
         });
 
-        println!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
-        println!();
+        crate::outln!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
+        crate::outln!("");
 
         // Main interactive loop using tokio::select! for efficient event multiplexing
         loop {
             // Check for interrupt signal
             if is_interrupted() {
-                println!("\nInterrupted by user. Exiting...");
+                crate::outln!("\nInterrupted by user. Exiting...");
                 shutdown.store(true, Ordering::Relaxed);
                 break;
             }
 
             // Print any pending output first
             while let Ok(output) = output_rx.try_recv() {
-                print!("{output}");
-                io::stdout().flush()?;
+                crate::out!("{output}");
             }
 
             // Get current session state for prompt
@@ -145,8 +143,7 @@ impl InteractiveCommand {
                 output = output_rx.recv() => {
                     match output {
                         Some(output) => {
-                            print!("{output}");
-                            io::stdout().flush()?;
+                            crate::out!("{output}");
                             continue; // Continue without reading input to process more output
                         }
                         None => {
@@ -195,10 +192,10 @@ impl InteractiveCommand {
                             }
                         }
                         Err(ReadlineError::Interrupted) => {
-                            println!("^C");
+                            crate::outln!("^C");
                         }
                         Err(ReadlineError::Eof) => {
-                            println!("^D");
+                            crate::outln!("^D");
                             break;
                         }
                         Err(err) => {

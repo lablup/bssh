@@ -64,7 +64,7 @@ use crate::utils::env_vars;
     after_help = "EXAMPLES:\n  \
         pdsh -w host1,host2 \"uptime\"        # Execute on hosts\n  \
         pdsh -w host[1-3] -f 10 \"df -h\"     # Fanout of 10\n  \
-        pdsh -w nodes -x badnode \"cmd\"      # Exclude host\n  \
+        pdsh -w node[1-9] -x node3 \"cmd\"      # Exclude host\n  \
         pdsh -w hosts -N \"hostname\"         # No hostname prefix\n  \
         pdsh -w hosts -q                     # Query mode (show hosts)\n  \
         pdsh -w hosts -l admin \"cmd\"        # Specify user\n\n\
@@ -75,11 +75,17 @@ pub struct PdshCli {
     /// Target hosts (comma-separated or host[range] notation)
     ///
     /// Accepts comma-separated hostnames or pdsh-style ranges like host[1-5].
-    #[arg(short = 'w', help = "Target hosts (comma-separated or range notation)")]
+    #[arg(
+        short = 'w',
+        help = "Target hosts (comma-separated, ranges such as node[1-3], ^file)"
+    )]
     pub hosts: Option<String>,
 
     /// Exclude hosts from target list (comma-separated)
-    #[arg(short = 'x', help = "Exclude hosts from target list")]
+    #[arg(
+        short = 'x',
+        help = "Exclude hosts from target list (ranges, wildcards, ^file)"
+    )]
     pub exclude: Option<String>,
 
     /// Fanout (number of parallel connections)
@@ -372,17 +378,9 @@ impl PdshCli {
         super::Cli {
             forwarding_order: Vec::new(),
             // Map -w hosts to -H hosts
-            hosts: self.hosts.as_ref().map(|h| {
-                h.split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect::<Vec<_>>()
-            }),
+            hosts: self.hosts.clone().map(|hosts| vec![hosts]),
             // Map -x exclude to --exclude
-            exclude: self.exclude.as_ref().map(|x| {
-                x.split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect::<Vec<_>>()
-            }),
+            exclude: self.exclude.clone().map(|hosts| vec![hosts]),
             // Map -f fanout to --parallel
             parallel: self.fanout,
             // Map -l user to -l/--login
@@ -455,22 +453,6 @@ impl PdshCli {
             dynamic_forwards: Vec::new(),
             server_alive_interval: None,
             server_alive_count_max: None,
-        }
-    }
-}
-
-/// Result type for pdsh query mode
-#[derive(Debug)]
-pub struct QueryResult {
-    /// List of hosts that would be targeted
-    pub hosts: Vec<String>,
-}
-
-impl QueryResult {
-    /// Display query results to stdout
-    pub fn display(&self) {
-        for host in &self.hosts {
-            println!("{host}");
         }
     }
 }
@@ -607,10 +589,7 @@ mod tests {
         let pdsh_cli = PdshCli::parse_from_args(args);
         let bssh_cli = pdsh_cli.to_bssh_cli();
 
-        assert_eq!(
-            bssh_cli.hosts,
-            Some(vec!["host1".to_string(), "host2".to_string()])
-        );
+        assert_eq!(bssh_cli.hosts, Some(vec!["host1,host2".to_string()]));
         assert_eq!(bssh_cli.command_args, vec!["uptime"]);
         assert_eq!(bssh_cli.parallel, 32); // default fanout
         assert!(bssh_cli.pdsh_compat);
@@ -643,10 +622,7 @@ mod tests {
         let bssh_cli = pdsh_cli.to_bssh_cli();
 
         // Hosts mapping
-        assert_eq!(
-            bssh_cli.hosts,
-            Some(vec!["host1".to_string(), "host2".to_string()])
-        );
+        assert_eq!(bssh_cli.hosts, Some(vec!["host1,host2".to_string()]));
         // Exclude mapping
         assert_eq!(bssh_cli.exclude, Some(vec!["badhost".to_string()]));
         // Fanout to parallel
@@ -703,20 +679,14 @@ mod tests {
     }
 
     #[test]
-    fn test_to_bssh_cli_host_splitting() {
-        let args = vec!["pdsh", "-w", "host1, host2 , host3", "cmd"];
-        let pdsh_cli = PdshCli::parse_from_args(args);
-        let bssh_cli = pdsh_cli.to_bssh_cli();
+    fn a_list_is_passed_on_unchanged() {
+        let list = "host1, node[1,3] ,^hosts";
+        let args = vec!["pdsh", "-w", list, "-x", list, "cmd"];
+        let bssh_cli = PdshCli::parse_from_args(args).to_bssh_cli();
 
-        // Should trim whitespace
-        assert_eq!(
-            bssh_cli.hosts,
-            Some(vec![
-                "host1".to_string(),
-                "host2".to_string(),
-                "host3".to_string()
-            ])
-        );
+        // `crate::hostlist` splits it.
+        assert_eq!(bssh_cli.hosts, Some(vec![list.to_string()]));
+        assert_eq!(bssh_cli.exclude, Some(vec![list.to_string()]));
     }
 
     // Note: is_pdsh_compat_mode() tests are in mode_detection_tests.rs

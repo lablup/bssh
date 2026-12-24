@@ -20,4 +20,5 @@ pub mod interactive_signal;
 pub mod list;
 pub mod network_ping;
 pub mod ping;
+mod remote_pattern;
 pub mod upload;

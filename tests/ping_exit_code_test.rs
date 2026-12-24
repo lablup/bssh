@@ -241,7 +241,7 @@ fn multi_server_commands_bypass_ssh_destination_validation() {
                 "does-not-match",
                 "echo user@host:2200 | cat",
             ],
-            "No hosts matched the filter pattern",
+            "--filter 'does-not-match' matches no host",
         ),
         (
             &[
@@ -251,7 +251,7 @@ fn multi_server_commands_bypass_ssh_destination_validation() {
                 "does-not-match",
                 "ssh://user@host:2200/command",
             ],
-            "No hosts matched the filter pattern",
+            "--filter 'does-not-match' matches no host",
         ),
     ];
 

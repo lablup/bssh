@@ -46,6 +46,6 @@ pub use ssh_args::{SshDumpInvocation, StdioForwardTarget, normalize_ssh_option_p
 
 // Re-export pdsh compatibility utilities
 pub use pdsh::{
-    PDSH_COMPAT_ENV_VAR, PdshCli, QueryResult, has_pdsh_compat_flag, is_pdsh_compat_mode,
+    PDSH_COMPAT_ENV_VAR, PdshCli, has_pdsh_compat_flag, is_pdsh_compat_mode,
     remove_pdsh_compat_flag, unknown_option_message, warn_about_pdsh_compat_variable,
 };
