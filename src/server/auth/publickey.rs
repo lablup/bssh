@@ -52,6 +52,7 @@ use russh::keys::ssh_key::PublicKey;
 use super::provider::AuthProvider;
 use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::validation::validate_username;
+use crate::utils::descriptors::is_from_shortage;
 
 /// Configuration for public key authentication.
 ///
@@ -258,6 +259,34 @@ pub struct PublicKeyVerifier {
     config: PublicKeyAuthConfig,
 }
 
+/// Far more than any list of keys has.
+const MAX_KEYS_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Read the `authorized_keys` file of a user, who may have put anything there:
+/// opening a pipe waits for its writer, and a file can be larger than the memory.
+fn read_keys(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read as _};
+
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::other("It is not a regular file"));
+    }
+    if metadata.len() > MAX_KEYS_SIZE {
+        return Err(Error::other("It is too large"));
+    }
+    let mut text = String::new();
+    file.take(MAX_KEYS_SIZE).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 impl PublicKeyVerifier {
     /// Create a new public key verifier.
     ///
@@ -347,7 +376,9 @@ impl PublicKeyVerifier {
         self.check_file_permissions(&path)?;
 
         // Read the file - handle NotFound case to return empty vector
-        let content = match tokio::fs::read_to_string(&path).await {
+        let file = path.clone();
+        let read = tokio::task::spawn_blocking(move || read_keys(&file));
+        let content = match read.await? {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!(
@@ -555,21 +586,25 @@ impl PublicKeyVerifier {
     }
 }
 
+/// The answer for a client. An error that has nothing to do with the user or
+/// the key stays one, because it says nothing about the client.
+fn answer(username: &str, is_authorized: Result<bool>) -> Result<AuthResult> {
+    match is_authorized {
+        Ok(true) => Ok(AuthResult::Accept),
+        Ok(false) => Ok(AuthResult::Reject),
+        Err(error) if is_from_shortage(&error) => Err(error),
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(user = %username, %error, "Error during public key verification");
+            Ok(AuthResult::Reject)
+        }
+    }
+}
+
 #[async_trait]
 impl AuthProvider for PublicKeyVerifier {
     async fn verify_publickey(&self, username: &str, key: &PublicKey) -> Result<AuthResult> {
-        match self.verify(username, key).await {
-            Ok(true) => Ok(AuthResult::Accept),
-            Ok(false) => Ok(AuthResult::Reject),
-            Err(e) => {
-                tracing::error!(
-                    user = %username,
-                    error = %e,
-                    "Error during public key verification"
-                );
-                Ok(AuthResult::Reject)
-            }
-        }
+        answer(username, self.verify(username, key).await)
     }
 
     async fn verify_password(&self, _username: &str, _password: &str) -> Result<AuthResult> {
@@ -694,6 +729,56 @@ fn parse_public_key(key_str: &str) -> Result<PublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shortage_of_the_system_stays_an_error() {
+        let error =
+            |error: std::io::Error| Err(error).context("Failed to read authorized_keys file");
+        let shortage = error(std::io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(answer("user", shortage).is_err());
+        let is_denied = error(std::io::ErrorKind::PermissionDenied.into());
+        assert!(!answer("user", is_denied).unwrap().is_accepted());
+    }
+
+    /// Users can put anything there, and a login may not wait for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_regular_file_of_a_usual_size_has_keys() {
+        use nix::sys::stat::Mode;
+
+        let private = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), private(0o700)).unwrap();
+        let path = directory.path().join("authorized_keys");
+        let pattern = path.display().to_string();
+        let verifier = PublicKeyVerifier::new(PublicKeyAuthConfig::with_pattern(pattern));
+
+        nix::unistd::mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let result = tokio::time::timeout(limit, verifier.load_authorized_keys("user")).await;
+        // Ends a read that waits for a writer, which would keep the test.
+        let mut writer = std::fs::OpenOptions::new();
+        drop(writer.read(true).write(true).open(&path));
+        let error = result.expect("it waits").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_permissions(private(0o600)).unwrap();
+        assert!(
+            verifier
+                .load_authorized_keys("user")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        file.set_len(5 << 20).unwrap();
+        let error = verifier.load_authorized_keys("user").await.unwrap_err();
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
+    }
 
     #[test]
     fn test_is_key_type() {

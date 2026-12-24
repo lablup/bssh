@@ -225,7 +225,7 @@ Security features for the SSH server (`src/server/security/`):
 
 ### File Transfer Filter Module
 
-Policy-based filtering infrastructure for SFTP and SCP file transfer operations (`src/server/filter/`):
+Policy-based filtering infrastructure for SFTP and SCP file transfer operations (`src/server/filter/`). The transfers do not use it yet, so the server does not start with `filter.enabled: true`:
 
 **Structure**:
 - `mod.rs` - `TransferFilter` trait, `Operation` enum, `FilterResult` enum, `NoOpFilter`
@@ -326,7 +326,7 @@ filter:
 
 ### Audit Logging Module
 
-Comprehensive audit logging infrastructure for the SSH server (`src/server/audit/`):
+Comprehensive audit logging infrastructure for the SSH server (`src/server/audit/`). The server does not use it yet, so it does not start with `audit.enabled: true`:
 
 **Structure**:
 - `mod.rs` - `AuditManager` for collecting and distributing audit events
@@ -478,7 +478,7 @@ The `bssh-server` binary provides a command-line interface for managing and oper
 - **run** - Start the SSH server (default when no subcommand specified)
 - **gen-config** - Generate a configuration file template with secure defaults
 - **hash-password** - Hash passwords for configuration using Argon2id (recommended)
-- **check-config** - Validate configuration files and display settings
+- **check-config** - Check the configuration as the start does, and display it
 - **gen-host-key** - Generate SSH host keys (Ed25519 or RSA)
 - **version** - Show version and build information
 
@@ -488,7 +488,7 @@ The `bssh-server` binary provides a command-line interface for managing and oper
 - `-p, --port <PORT>` - Override listen port
 - `-k, --host-key <FILE>` - Host key file(s) (can be repeated)
 - `-v, --verbose` - Verbosity level (repeatable: -v, -vv, -vvv)
-- `-D, --foreground` - Run in foreground (don't daemonize)
+- `-D, --foreground` - No effect, the server always stays in the foreground
 - `--pid-file <FILE>` - PID file path
 
 **Usage Examples**:
@@ -524,9 +524,14 @@ SSH server implementation using the russh library for accepting incoming connect
 - `mod.rs` - `BsshServer` struct and `russh::server::Server` trait implementation
 - `config/mod.rs` - Module exports and backward compatibility layer
 - `config/types.rs` - Comprehensive configuration types with serde
-- `config/loader.rs` - Config loader with validation and environment overrides
+- `config/loader.rs` - Config loader with environment overrides
+- `config/check.rs` - Finds settings that are wrong or have no effect, for the start and `check-config`
+- `config/template.yaml` - The output of `gen-config`
 - `handler.rs` - `SshHandler` implementing `russh::server::Handler` trait
-- `connections.rs` - Accept loop: IP rules, bans, and the limits for connections without a login
+- `connections.rs` - Accept loop: IP rules, bans, the limits for connections without a login, and the end of connections at their time limits and with the server
+- `limits.rs` - Activity and silent work, keepalive requests, and the end of programs at the session limit and with the server
+- `program.rs` - Starts the shell of a user, for a session or one command: its name, session, signals and descriptors
+- `environment.rs` - The environment of commands and shells
 - `session.rs` - Session state management (`SessionManager`, `SessionInfo`, `ChannelState`)
 - `confine.rs` - Resolves paths inside the root directory of SFTP and SCP
 - `exec.rs` - Command execution for SSH exec requests
@@ -547,13 +552,13 @@ SSH server implementation using the russh library for accepting incoming connect
   - **Builder API** (`ServerConfig`): Programmatic configuration for embedded use
   - **File-Based** (`ServerFileConfig`): YAML configuration with environment overrides
   - Configuration precedence: CLI > Environment > File > Defaults
-  - Configuration validation at startup (host keys, CIDR ranges, paths)
+  - Configuration validation at startup. Settings that cannot take effect are errors
   - Support for BSSH_* environment variable overrides
 
 - **ServerConfig**: Configuration options with builder pattern
   - Host key paths and listen address
   - Connection limits and timeouts
-  - Authentication method toggles (password, publickey, keyboard-interactive)
+  - Authentication method toggles (password, publickey)
   - Public key authentication configuration (authorized_keys location)
   - Command execution configuration (shell, timeout, allowed/blocked commands)
 
@@ -582,8 +587,8 @@ SSH server implementation using the russh library for accepting incoming connect
   - Implements `AsyncRead` and `AsyncWrite` for PTY I/O
 
 - **Shell Session Module** (`src/server/shell.rs`): Interactive shell session handler
-  - Shell process spawning with login shell configuration (-l flag)
-  - Terminal environment setup (TERM, HOME, USER, SHELL, PATH)
+  - The shell of the user as a login shell, whose name starts with `-`
+  - The same environment as for commands, with TERM
   - Bidirectional I/O forwarding between SSH channel and PTY master
   - Window resize event handling forwarded to PTY
   - Proper session cleanup on disconnect (SIGHUP to shell, process termination)
@@ -595,8 +600,8 @@ SSH server implementation using the russh library for accepting incoming connect
   - `run_with_pipes` runs commands, and shells for which the client requested no terminal
 
 - **CommandExecutor**: Executes commands requested by SSH clients
-  - Shell-based command execution with `-c` flag
-  - Environment variable configuration (HOME, USER, SHELL, PATH)
+  - Command execution with the shell of the user and the `-c` flag
+  - Environment of `shell.env` and of the user (`src/server/environment.rs`)
   - Stdout/stderr streaming to SSH channel
   - Command timeout with graceful process termination
   - Command allow/block list validation for security
@@ -635,7 +640,7 @@ SSH server implementation using the russh library for accepting incoming connect
     - Mode permission masking (strips setuid/setgid/sticky bits)
     - Line length limits to prevent DoS via buffer exhaustion
   - Automatic SCP command detection in exec_request handler
-  - Configurable via `scp_enabled` setting
+  - Configurable via `scp_enabled` setting. An scp command that is not served fails, and never runs as an ordinary command
 
 ### Server Authentication Module
 
@@ -713,7 +718,7 @@ Combines multiple authentication methods into a single provider:
 
 - Delegates to `PublicKeyVerifier` for public key auth
 - Delegates to `PasswordVerifier` for password auth
-- Prioritizes password verifier for user info (more detailed)
+- Prioritizes password verifier for user info (more detailed). It also knows the home, shell and environment of the users if password authentication is disabled
 - Supports hot-reloading of password users via `reload_password_users()`
 
 **Security Features**:

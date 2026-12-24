@@ -12,35 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Accepting connections, and the limits for those that have no login yet.
+//! Accepting connections, and their limits.
 //!
-//! Such a connection must log in within [`LOGIN_TIME`], and there may be
-//! [`MAX_PENDING`] of them. These are the values that `LoginGraceTime` and
-//! `MaxStartups` have in OpenSSH. Neither limits a connection with a login.
+//! A connection must log in within the time of the configuration, and only some
+//! may be without a login, as with `MaxStartups` of OpenSSH. After the login, a
+//! connection ends when it is idle or open for too long, or when its client does
+//! not answer. See [`super::limits`]. All of them end with the server.
+//!
+//! When the system has no files or processes left, new connections are refused,
+//! and the others go on.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::pending;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use futures::FutureExt as _;
+use russh::server::Handle;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::auth::AuthProvider;
+use super::limits::{self, Activity, ConnectionState, Watched};
 use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
 };
 use crate::shared::rate_limit::RateLimiter;
 
-pub(super) const LOGIN_TIME: Duration = Duration::from_secs(120);
+/// How long a client may take to receive why the server ends its connection.
+const LAST_MESSAGE_TIME: Duration = Duration::from_secs(5);
 
-const MAX_PENDING: usize = 100;
-
-/// One address cannot keep all others out.
-const MAX_PENDING_PER_ADDRESS: usize = MAX_PENDING / 2;
+/// The same when the server ends. Together with [`limits::HANGUP_GRACE`], this
+/// has to be less than the 10 seconds that `docker stop` waits.
+const LAST_MESSAGE_TIME_OF_SERVER: Duration = Duration::from_secs(1);
 
 /// The wait after `accept()` has failed for a lack of file descriptors or memory.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -54,19 +63,31 @@ struct Counts {
 }
 
 /// The connections without a login.
-#[derive(Clone, Default)]
-struct PendingLogins(Arc<Mutex<Counts>>);
+#[derive(Clone)]
+struct PendingLogins {
+    counts: Arc<Mutex<Counts>>,
+    max: usize,
+    max_per_address: usize,
+}
 
 impl PendingLogins {
+    fn new(max: usize, max_per_address: usize) -> Self {
+        Self {
+            counts: Arc::default(),
+            max,
+            max_per_address,
+        }
+    }
+
     fn counts(&self) -> MutexGuard<'_, Counts> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `None` if there are too many already.
     fn add(&self, address: IpAddr) -> Option<PendingLogin> {
         let mut counts = self.counts();
         let of_address = counts.by_address.get(&address).copied().unwrap_or(0);
-        if counts.total >= MAX_PENDING || of_address >= MAX_PENDING_PER_ADDRESS {
+        if counts.total >= self.max || of_address >= self.max_per_address {
             if !counts.is_reported {
                 counts.is_reported = true;
                 tracing::warn!(
@@ -100,7 +121,7 @@ impl Drop for PendingLogin {
         self.ended.cancel();
         let mut counts = self.all.counts();
         counts.total = counts.total.saturating_sub(1);
-        if counts.total < MAX_PENDING / 4 {
+        if counts.total <= self.all.max / 4 {
             counts.is_reported = false;
         }
         if let Some(of_address) = counts.by_address.get_mut(&self.address) {
@@ -123,25 +144,65 @@ pub(super) struct Connections {
     /// Bans addresses after failed attempts.
     pub auth_rate_limiter: AuthRateLimiter,
     pub ip_access_control: SharedIpAccessControl,
-    /// The time to log in.
-    pub login_time: Duration,
 }
 
 impl Connections {
-    /// Serve the clients that connect to `listener`. Only an error of the
-    /// listener itself ends this.
-    pub async fn serve(self, listener: &TcpListener) -> Result<()> {
+    /// Serve the clients that connect to `listener`, until `stop` is cancelled
+    /// or the listener has an error. Then end all connections and programs.
+    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> Result<()> {
+        // Nothing is ever sent. The receiver sees when the last copy is gone.
+        let (running, mut all) = mpsc::channel(1);
+        let programs = CancellationToken::new();
+        let shared = Shared {
+            stop: stop.clone(),
+            programs: programs.clone(),
+            running,
+        };
+        let result = tokio::select! {
+            result = self.accept(&listener, shared) => result,
+            () = stop.cancelled() => Ok(()),
+        };
+        drop(listener);
+        // This ends the connections also after an error.
+        stop.cancel();
+        // First each client is told and its programs end, and then the programs
+        // whose clients have left before.
+        let ended = all.recv();
+        tokio::pin!(ended);
+        let told = tokio::time::timeout(LAST_MESSAGE_TIME_OF_SERVER, &mut ended);
+        if told.await.is_err() {
+            programs.cancel();
+            let limit = limits::HANGUP_GRACE + LAST_MESSAGE_TIME_OF_SERVER;
+            if tokio::time::timeout(limit, ended).await.is_err() {
+                tracing::warn!("Some connections or programs do not end");
+            }
+        }
+        result
+    }
+
+    /// Accept connections until the listener has an error.
+    async fn accept(self, listener: &TcpListener, shared: Shared) -> Result<()> {
         let connections = Arc::new(self);
-        let pending = PendingLogins::default();
+        let config = &connections.config;
+        let pending = PendingLogins::new(
+            config.max_pending_logins,
+            config.max_pending_logins_per_address,
+        );
+        let mut shortage = Shortage::new();
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) if is_fatal(&error) => {
                     return Err(error).context("Cannot accept connections");
                 }
-                Err(error) => {
+                Err(error) if is_of_connection(&error) => {
                     tracing::warn!("accept() failed: {error}");
-                    if !is_of_connection(&error) {
+                    continue;
+                }
+                Err(error) => {
+                    shortage.report(&error);
+                    // The client would stay first in the queue.
+                    if !shortage.refuse_next(listener) {
                         tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                     continue;
@@ -153,12 +214,17 @@ impl Connections {
             if !connections.admits(peer.ip()).await {
                 continue;
             }
+            if let Err(error) = has_resources(&stream) {
+                shortage.report(&error);
+                refuse(stream, NO_RESOURCES);
+                continue;
+            }
             let Some(login) = pending.add(peer.ip()) else {
-                refuse(stream);
+                refuse(stream, "Too many connections without a login");
                 continue;
             };
             tracing::info!(%peer, "New client connection");
-            tokio::spawn(Arc::clone(&connections).run(stream, peer, login));
+            tokio::spawn(Arc::clone(&connections).run(stream, peer, login, shared.clone()));
         }
     }
 
@@ -174,8 +240,21 @@ impl Connections {
         true
     }
 
-    async fn run(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, login: PendingLogin) {
+    async fn run(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer: SocketAddr,
+        login: PendingLogin,
+        shared: Shared,
+    ) {
         let has_login = login.ended.clone();
+        let state = ConnectionState {
+            activity: Activity::default(),
+            stop: shared.programs.child_token(),
+            running: Some(shared.running),
+        };
+        let traffic = Activity::default();
+        let client = OnceLock::new();
         let session = async {
             if self.russh_config.nodelay
                 && let Err(error) = stream.set_nodelay(true)
@@ -192,38 +271,227 @@ impl Connections {
                 Arc::clone(&self.auth_provider),
             )
             .with_rate_limiters(self.rate_limiter.clone(), self.auth_rate_limiter.clone())
-            .with_pending_login(login);
-            let (_handle, session) =
+            .with_pending_login(login)
+            .with_state(state.clone());
+            let stream = Watched::new(stream, traffic.clone());
+            let (handle, session) =
                 russh::server::start_stream(Arc::clone(&self.russh_config), stream, handler)
                     .await?;
+            let _ = client.set(handle);
             session.await
         };
-        let has_no_login_in_time = async {
-            let login = tokio::time::timeout(self.login_time, has_login.cancelled());
-            if login.await.is_ok() {
-                std::future::pending::<()>().await;
+        tokio::pin!(session);
+        let end = tokio::select! {
+            result = &mut session => {
+                match result {
+                    Ok(()) => tracing::debug!(%peer, "Connection closed"),
+                    Err(error) if is_client_disconnect_error(&error) => {
+                        tracing::debug!(%error, "Session ended by client disconnect");
+                    }
+                    Err(error) => {
+                        // It can quote what the client has sent.
+                        let mut error = error.to_string();
+                        error.truncate(error.floor_char_boundary(MAX_ERROR));
+                        tracing::error!(%peer, %error, "Session error");
+                    }
+                }
+                return;
+            }
+            end = self.limit(&has_login, &state.activity, &traffic, &client) => end,
+            () = shared.stop.cancelled() => End::Server,
+        };
+        tracing::info!(%peer, "Closing a connection: {end}");
+        // The client may not take the message, so nothing waits for long.
+        if let (Some(message), Some(client)) = (end.message(), client.get()) {
+            let limit = end.message_time();
+            let tell = async {
+                let reason = russh::Disconnect::ByApplication;
+                let told = client.disconnect(reason, message, String::new());
+                let _ = tokio::time::timeout(limit, told).await;
+                if end.is_of_programs() {
+                    state.stop.cancel();
+                }
+            };
+            let end = async { tokio::join!(tell, &mut session) };
+            let _ = tokio::time::timeout(2 * limit, end).await;
+        }
+        if end.is_of_programs() {
+            state.stop.cancel();
+        }
+    }
+
+    /// Wait until a time limit of the connection is over.
+    async fn limit(
+        &self,
+        has_login: &CancellationToken,
+        activity: &Activity,
+        traffic: &Activity,
+        client: &OnceLock<Handle>,
+    ) -> End {
+        let config = &self.config;
+        if let Some(limit) = config.auth_timeout() {
+            let login = tokio::time::timeout(limit, has_login.cancelled());
+            if login.await.is_err() {
+                return End::NoLogin;
+            }
+        } else {
+            has_login.cancelled().await;
+        }
+        let session_time = async {
+            match config.session_timeout() {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => pending().await,
+            }
+        };
+        let idle = async {
+            match config.idle_timeout() {
+                Some(limit) => activity.idle_for(limit).await,
+                None => pending().await,
+            }
+        };
+        let no_answer = async {
+            match (config.keepalive_interval(), client.get()) {
+                (Some(interval), Some(client)) => {
+                    limits::no_answer(client, traffic, interval).await
+                }
+                _ => pending().await,
             }
         };
         tokio::select! {
-            result = session => match result {
-                Ok(()) => tracing::debug!(%peer, "Connection closed"),
-                Err(error) if is_client_disconnect_error(&error) => {
-                    tracing::debug!(%error, "Session ended by client disconnect");
-                }
-                Err(error) => tracing::error!(%error, "Session error"),
-            },
-            () = has_no_login_in_time => {
-                tracing::info!(%peer, "Closing a connection without a login");
-            }
+            () = session_time => End::SessionTime,
+            () = idle => End::Idle,
+            () = no_answer => End::NoAnswer,
+        }
+    }
+}
+
+/// What all connections have of the end of the server.
+#[derive(Clone)]
+struct Shared {
+    /// Cancelled when the connections have to end.
+    stop: CancellationToken,
+    /// Cancelled when all programs have to end.
+    programs: CancellationToken,
+    /// Connections and programs keep a copy while they run.
+    running: mpsc::Sender<Infallible>,
+}
+
+/// Why the server ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+enum End {
+    #[error("There is no login in time")]
+    NoLogin,
+    #[error("The client does not answer")]
+    NoAnswer,
+    #[error("Idle time limit reached")]
+    Idle,
+    #[error("Session time limit reached")]
+    SessionTime,
+    #[error("The server is stopping")]
+    Server,
+}
+
+impl End {
+    /// What the user is told.
+    fn message(self) -> Option<String> {
+        let is_told = matches!(self, Self::Idle | Self::SessionTime | Self::Server);
+        is_told.then(|| self.to_string())
+    }
+
+    /// Whether the programs of the connection end as well. Otherwise it is for
+    /// them as if the client had left.
+    fn is_of_programs(self) -> bool {
+        matches!(self, Self::SessionTime | Self::Server)
+    }
+
+    fn message_time(self) -> Duration {
+        match self {
+            // Half of it is for the end of the session after the message.
+            Self::Server => LAST_MESSAGE_TIME_OF_SERVER / 2,
+            _ => LAST_MESSAGE_TIME,
         }
     }
 }
 
 /// Say why the connection ends, as OpenSSH does, in a line before the version.
-fn refuse(stream: TcpStream) {
+fn refuse(stream: TcpStream, reason: &str) {
     // The buffer of a new connection has room, and nothing waits if it has not.
     if let Ok(mut stream) = stream.into_std() {
-        let _ = stream.write_all(b"Too many connections without a login\r\n");
+        let _ = stream.write_all(format!("{reason}\r\n").as_bytes());
+    }
+}
+
+/// What a client is told. The log has more.
+const NO_RESOURCES: &str = "The server has no resources left";
+
+/// Try whether the system has what the login and the first program of a client
+/// need. Otherwise the login would fail or hang in the middle.
+fn has_resources(stream: &TcpStream) -> std::io::Result<()> {
+    /// A program needs almost that many for a moment.
+    #[cfg(unix)]
+    const DESCRIPTORS: usize = 10;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd as _, OwnedFd};
+        let copies = (0..DESCRIPTORS).map(|_| stream.as_fd().try_clone_to_owned());
+        copies.collect::<std::io::Result<Vec<OwnedFd>>>()?;
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+    // A thread counts as a process.
+    let thread = std::thread::Builder::new().stack_size(64 * 1024);
+    thread.spawn(|| ())?;
+    Ok(())
+}
+
+/// Refuses clients while the system has nothing left for them.
+struct Shortage {
+    /// Given up for a moment, to accept a client that is then refused.
+    spare: Option<std::fs::File>,
+    reported: Option<Instant>,
+}
+
+impl Shortage {
+    /// One line of the log is enough for all clients in this time.
+    const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            spare: Self::open_spare(),
+            reported: None,
+        }
+    }
+
+    fn open_spare() -> Option<std::fs::File> {
+        std::fs::File::open("/dev/null").ok()
+    }
+
+    fn report(&mut self, error: &std::io::Error) {
+        if self
+            .reported
+            .is_none_or(|time| time.elapsed() >= Self::LOG_INTERVAL)
+        {
+            self.reported = Some(Instant::now());
+            tracing::error!("Refusing connections, because the system has no resources: {error}");
+        }
+    }
+
+    /// Whether a client was refused that `accept()` has failed for.
+    fn refuse_next(&mut self, listener: &TcpListener) -> bool {
+        // Without it, the next try can only be better.
+        let had_spare = self.spare.take().is_some();
+        let client = had_spare
+            .then(|| listener.accept().now_or_never())
+            .flatten();
+        let is_refused = if let Some(Ok((stream, _))) = client {
+            refuse(stream, NO_RESOURCES);
+            true
+        } else {
+            false
+        };
+        self.spare = Self::open_spare();
+        is_refused
     }
 }
 
@@ -256,6 +524,9 @@ fn is_of_connection(error: &std::io::Error) -> bool {
     )
 }
 
+/// The most bytes of an error in the log, about as with OpenSSH.
+const MAX_ERROR: usize = 1000;
+
 /// Whether a session error is an ordinary client-side disconnect (abrupt
 /// client exit, network cut) rather than a server fault. Logging these expected
 /// disconnects at ERROR would create operational noise. russh's `Error::IO` is
@@ -277,7 +548,12 @@ fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
             return is_disconnect_io(io);
         }
         if let Some(russh_error) = cause.downcast_ref::<russh::Error>() {
-            return matches!(russh_error, russh::Error::IO(io) if is_disconnect_io(io));
+            return match russh_error {
+                russh::Error::IO(io) => is_disconnect_io(io),
+                // The client left before it said its version, as port checks do.
+                russh::Error::Disconnect => true,
+                _ => false,
+            };
         }
         false
     })
@@ -315,7 +591,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_login_has_a_time_limit() {
         const LIMIT: Duration = Duration::from_secs(60);
-        let config = ServerConfig::builder().allow_password_auth(true).build();
+        // Enough for the login of this test on a busy machine.
+        let config = ServerConfig::builder()
+            .allow_password_auth(true)
+            .auth_timeout_secs(5)
+            .build();
         let mut russh_config = russh::server::Config::default();
         russh_config
             .keys
@@ -330,12 +610,11 @@ mod tests {
             ip_access_control: SharedIpAccessControl::new(
                 IpAccessControl::from_config(&[], &[]).unwrap(),
             ),
-            // Enough for the login of this test on a busy machine.
-            login_time: Duration::from_secs(5),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { connections.serve(&listener).await });
+        let stop = CancellationToken::new();
+        let serve = tokio::spawn(connections.serve(listener, stop.clone()));
 
         let mut with_login = connect(address).await;
         let login = with_login.authenticate_password("tester", "password").await;
@@ -357,6 +636,18 @@ mod tests {
             .await
             .expect("a connection without a login does not end");
         with_login.channel_open_session().await.unwrap();
+
+        // The end of the server is also that of its connections.
+        stop.cancel();
+        let end = tokio::time::timeout(LIMIT, async {
+            serve.await.unwrap().unwrap();
+            while !with_login.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        end.await
+            .expect("the connection goes on without the server");
+        assert!(TcpStream::connect(address).await.is_err());
     }
 
     #[test]
@@ -371,6 +662,9 @@ mod tests {
         let pipe = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         assert!(is_client_disconnect_error(&pipe));
 
+        let port_check = anyhow::Error::from(russh::Error::Disconnect);
+        assert!(is_client_disconnect_error(&port_check));
+
         // Genuine server faults stay at ERROR.
         let decrypt = anyhow::Error::from(russh::Error::DecryptionError);
         assert!(!is_client_disconnect_error(&decrypt));
@@ -381,7 +675,9 @@ mod tests {
 
     #[test]
     fn connections_without_a_login_are_limited() {
-        let pending = PendingLogins::default();
+        const MAX: usize = 100;
+        const MAX_PER_ADDRESS: usize = 60;
+        let pending = PendingLogins::new(MAX, MAX_PER_ADDRESS);
         let address = |last: u8| IpAddr::from([192, 0, 2, last]);
         let fill = |last: u8| -> Vec<_> {
             std::iter::from_fn(|| pending.add(address(last)))
@@ -389,9 +685,9 @@ mod tests {
                 .collect()
         };
         let mut first = fill(1);
-        assert_eq!(first.len(), MAX_PENDING_PER_ADDRESS);
+        assert_eq!(first.len(), MAX_PER_ADDRESS);
         let second = fill(2);
-        assert_eq!(second.len(), MAX_PENDING - MAX_PENDING_PER_ADDRESS);
+        assert_eq!(second.len(), MAX - MAX_PER_ADDRESS);
         assert!(pending.add(address(3)).is_none());
 
         first.pop();

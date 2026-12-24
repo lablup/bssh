@@ -20,6 +20,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use super::Error;
 use crate::ssh::tokens::{canonical_host, connection_hash};
+use crate::utils::descriptors::only_standard_streams;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STDOUT: usize = 256 * 1024;
@@ -164,12 +165,15 @@ pub(crate) async fn run_known_hosts_command(
         return Err(command_error("empty command"));
     };
 
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    only_standard_streams(command.as_std_mut());
+    let mut child = command
         .spawn()
         .map_err(|error| command_error(format!("could not start '{program}': {error}")))?;
     let stdout = child

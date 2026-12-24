@@ -37,6 +37,7 @@
 //! does not read, see [`super::program_io`]. Both directions run at the same
 //! time, because each may have to wait for the other side.
 
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +47,8 @@ use russh::ChannelId;
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
+use super::limits::{HANGUP_GRACE, end_program};
+use super::program;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use super::pty::{PtyConfig, PtyMaster};
 use crate::shared::auth_types::UserInfo;
@@ -60,40 +63,20 @@ const QUIET_AFTER_EXIT: Duration = Duration::from_millis(250);
 /// The most output of other programs that is sent after the end of the shell.
 const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
 
-/// How long a shell may take to end after its client has left.
-const HANGUP_GRACE: Duration = Duration::from_secs(5);
-
 /// The login shell of a user in its home directory, without its input and
-/// output. It leads a session of its own.
-fn login_shell(user_info: &UserInfo) -> Result<Command> {
-    let (shell, home_dir) = (&user_info.shell, &user_info.home_dir);
-    if !shell.exists() {
-        anyhow::bail!("Shell does not exist: {}", shell.display());
-    }
-    let mut command = Command::new(shell);
-    command
-        // Login shell flag
-        .arg("-l")
-        .env_clear()
-        .env("HOME", home_dir)
-        .env("USER", &user_info.username)
-        .env("LOGNAME", &user_info.username)
-        .env("SHELL", shell)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        .current_dir(home_dir)
-        .kill_on_drop(true);
-    // SAFETY: setsid() is async-signal-safe and the closure allocates nothing.
-    unsafe {
-        command.pre_exec(|| {
-            nix::unistd::setsid()?;
-            Ok(())
-        });
-    }
-    Ok(command)
+/// output. `env` is the environment of all users, `term` the type of the
+/// terminal.
+fn login_shell(
+    user_info: &UserInfo,
+    env: &HashMap<String, String>,
+    term: Option<&str>,
+) -> Result<Command> {
+    let home = &user_info.home_dir;
+    program::shell(user_info, env, term, home, program::Use::Login)
 }
 
-fn spawn(mut command: Command, user_info: &UserInfo) -> Result<Child> {
-    let child = command.spawn().context("Failed to spawn shell process")?;
+fn spawn(command: Command, user_info: &UserInfo) -> Result<Child> {
+    let child = program::spawn(command).context("Failed to spawn shell process")?;
     tracing::info!(
         shell = %user_info.shell.display(),
         home = %user_info.home_dir.display(),
@@ -104,8 +87,12 @@ fn spawn(mut command: Command, user_info: &UserInfo) -> Result<Child> {
 }
 
 /// Start a shell with pipes, for a client that asked for no terminal.
-pub fn spawn_without_terminal(user_info: &UserInfo) -> Result<Child> {
-    let mut command = login_shell(user_info)?;
+/// `env` is the environment of all users.
+pub fn spawn_without_terminal(
+    user_info: &UserInfo,
+    env: &HashMap<String, String>,
+) -> Result<Child> {
+    let mut command = login_shell(user_info, env, None)?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -153,9 +140,12 @@ impl ShellSession {
     }
 
     /// Spawn the shell process.
-    async fn spawn_shell(&self, user_info: &UserInfo) -> Result<Child> {
-        let mut command = login_shell(user_info)?;
-        command.env("TERM", &self.pty.config().term);
+    async fn spawn_shell(
+        &self,
+        user_info: &UserInfo,
+        env: &HashMap<String, String>,
+    ) -> Result<Child> {
+        let mut command = login_shell(user_info, env, Some(&self.pty.config().term))?;
 
         // This function closes all copies, so that only the shell and its
         // programs hold the terminal.
@@ -167,7 +157,7 @@ impl ShellSession {
         command.stdin(copy()?).stdout(copy()?).stderr(copy()?);
 
         // SAFETY: ioctl() and last_os_error() are async-signal-safe. This runs
-        // after the setsid() of `login_shell`.
+        // after the start of the session in `program::shell`.
         unsafe {
             command.pre_exec(|| {
                 // TIOCSCTTY with arg 0 means don't steal from another session
@@ -201,8 +191,13 @@ impl ShellSession {
     /// Spawn the shell process.
     ///
     /// This should be called before taking the child process and data receiver.
-    pub async fn spawn_shell_process(&mut self, user_info: &UserInfo) -> Result<()> {
-        let child = self.spawn_shell(user_info).await?;
+    /// `env` is the environment of all users.
+    pub async fn spawn_shell_process(
+        &mut self,
+        user_info: &UserInfo,
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        let child = self.spawn_shell(user_info, env).await?;
         self.child = Some(child);
         Ok(())
     }
@@ -211,7 +206,8 @@ impl ShellSession {
 /// Move data between the client and a shell on a terminal until the shell ends.
 ///
 /// The end of the input does not end the shell, as with OpenSSH. The end of the
-/// channel or the connection hangs up the terminal.
+/// channel or the connection hangs up the terminal. When the connection has no
+/// time left, the program in the foreground ends as well.
 ///
 /// # Arguments
 ///
@@ -297,6 +293,13 @@ pub async fn run_shell_io(
 
     let status = match status {
         Some(status) => status,
+        None if client.is_stopped() => {
+            // The program in the foreground has a group of its own.
+            let foreground = pty.foreground_group();
+            drop(pty);
+            end_program(&mut child, foreground).await;
+            child.wait().await
+        }
         None => {
             tracing::debug!(channel = ?channel_id, "The client has left its shell");
             hang_up(&child);

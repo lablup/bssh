@@ -63,11 +63,14 @@
 //! println!("{}", template);
 //! ```
 
+mod check;
 mod loader;
 mod types;
+pub(super) mod yaml;
 
 // Re-export the new configuration types and functions
-pub use loader::{default_config_file, generate_config_template, load_config};
+pub use check::ConfigReport;
+pub use loader::{default_config_file, generate_config_template, load_config, read_config};
 pub use types::*;
 
 // Re-export the original config types for backward compatibility
@@ -105,21 +108,30 @@ pub struct ServerConfig {
     #[serde(default = "default_listen_address")]
     pub listen_address: String,
 
-    /// Maximum number of concurrent connections.
-    #[serde(default = "default_max_connections")]
+    /// Maximum number of concurrent connections with a login. 0 means no limit.
+    #[serde(default)]
     pub max_connections: usize,
 
     /// Maximum number of authentication attempts per connection.
     #[serde(default = "default_max_auth_attempts")]
     pub max_auth_attempts: u32,
 
-    /// Timeout for authentication in seconds.
+    /// The time to log in, in seconds. 0 means no limit.
     #[serde(default = "default_auth_timeout_secs")]
     pub auth_timeout_secs: u64,
 
-    /// Connection idle timeout in seconds.
-    #[serde(default = "default_idle_timeout_secs")]
+    /// The time in seconds after which a connection without requests, input
+    /// and output ends, unless it runs something without a terminal. 0 means no
+    /// limit.
+    #[serde(default)]
     pub idle_timeout_secs: u64,
+
+    /// The time in seconds after which a silent client is asked for an answer.
+    /// 0 means never.
+    ///
+    /// Default: 60
+    #[serde(default = "default_keepalive_interval_secs")]
+    pub keepalive_interval_secs: u64,
 
     /// Enable password authentication.
     #[serde(default)]
@@ -129,7 +141,8 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub allow_publickey_auth: bool,
 
-    /// Enable keyboard-interactive authentication.
+    /// Keyboard-interactive authentication, which the server does not have.
+    /// It does not start if this is set.
     #[serde(default)]
     pub allow_keyboard_interactive: bool,
 
@@ -148,6 +161,10 @@ pub struct ServerConfig {
     /// Configuration for command execution.
     #[serde(default)]
     pub exec: ExecConfig,
+
+    /// Enable the SFTP subsystem.
+    #[serde(default = "default_true")]
+    pub sftp_enabled: bool,
 
     /// Enable SCP protocol support.
     #[serde(default = "default_true")]
@@ -169,8 +186,9 @@ pub struct ServerConfig {
     /// Optional chroot directory for SCP transfers.
     ///
     /// Has the same semantics as [`Self::sftp_root`]. When `None` and
-    /// `sftp_root` is set, SCP falls back to `sftp_root`. Configure both
-    /// fields only if SCP and SFTP need different chroots.
+    /// `sftp_root` is set, SCP falls back to `sftp_root`, see
+    /// [`Self::effective_scp_root`]. Configure both fields only if SCP and
+    /// SFTP need different chroots.
     #[serde(default)]
     pub scp_root: Option<PathBuf>,
 
@@ -204,11 +222,23 @@ pub struct ServerConfig {
     #[serde(default)]
     pub blocked_ips: Vec<String>,
 
-    /// Maximum number of concurrent sessions per user.
+    /// Maximum number of concurrent connections with a login per user.
     ///
-    /// Default: 10
-    #[serde(default = "default_max_sessions_per_user")]
+    /// Default: 0 (no limit)
+    #[serde(default)]
     pub max_sessions_per_user: usize,
+
+    /// Maximum number of connections that have not logged in yet.
+    ///
+    /// Default: 100
+    #[serde(default = "types::default_max_pending_logins")]
+    pub max_pending_logins: usize,
+
+    /// The same for the connections from one address.
+    ///
+    /// Default: 50
+    #[serde(default = "types::default_max_pending_logins_per_address")]
+    pub max_pending_logins_per_address: usize,
 
     /// Maximum session duration in seconds (optional).
     ///
@@ -244,10 +274,16 @@ pub struct ServerConfig {
     /// bulk uploads do not stall on window-adjust round trips.
     #[serde(default = "default_window_size")]
     pub window_size: u32,
-}
 
-fn default_max_sessions_per_user() -> usize {
-    10
+    /// The filter for file transfers. This version has none, so the server
+    /// does not start if it is enabled.
+    #[serde(default)]
+    pub filter: FilterConfig,
+
+    /// The audit log. This version has none, so the server does not start if
+    /// it is enabled.
+    #[serde(default)]
+    pub audit: AuditConfig,
 }
 
 /// Serializable configuration for public key authentication.
@@ -296,10 +332,6 @@ fn default_listen_address() -> String {
     "0.0.0.0:2222".to_string()
 }
 
-fn default_max_connections() -> usize {
-    100
-}
-
 fn default_max_auth_attempts() -> u32 {
     5
 }
@@ -308,8 +340,8 @@ fn default_auth_timeout_secs() -> u64 {
     120
 }
 
-fn default_idle_timeout_secs() -> u64 {
-    0 // 0 means no timeout
+fn default_keepalive_interval_secs() -> u64 {
+    60
 }
 
 fn default_auth_window_secs() -> u64 {
@@ -340,10 +372,11 @@ impl Default for ServerConfig {
         Self {
             host_keys: Vec::new(),
             listen_address: default_listen_address(),
-            max_connections: default_max_connections(),
+            max_connections: 0,
             max_auth_attempts: default_max_auth_attempts(),
             auth_timeout_secs: default_auth_timeout_secs(),
-            idle_timeout_secs: default_idle_timeout_secs(),
+            idle_timeout_secs: 0,
+            keepalive_interval_secs: default_keepalive_interval_secs(),
             allow_password_auth: false,
             allow_publickey_auth: true,
             allow_keyboard_interactive: false,
@@ -351,6 +384,7 @@ impl Default for ServerConfig {
             publickey_auth: PublicKeyAuthConfigSerde::default(),
             password_auth: PasswordAuthConfigSerde::default(),
             exec: ExecConfig::default(),
+            sftp_enabled: true,
             scp_enabled: true,
             sftp_root: None,
             scp_root: None,
@@ -359,13 +393,23 @@ impl Default for ServerConfig {
             whitelist_ips: Vec::new(),
             allowed_ips: Vec::new(),
             blocked_ips: Vec::new(),
-            max_sessions_per_user: default_max_sessions_per_user(),
+            max_sessions_per_user: 0,
+            max_pending_logins: types::default_max_pending_logins(),
+            max_pending_logins_per_address: types::default_max_pending_logins_per_address(),
             session_timeout_secs: 0,
             compression: false,
             maximum_packet_size: default_maximum_packet_size(),
             window_size: default_window_size(),
+            filter: FilterConfig::default(),
+            audit: AuditConfig::default(),
         }
     }
+}
+
+/// A time limit, or `None` for 0. The clock cannot count much further than the
+/// longest one here, which is more than a century.
+pub(super) fn time_limit(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds.min(u32::MAX.into())))
 }
 
 impl ServerConfig {
@@ -379,45 +423,62 @@ impl ServerConfig {
         ServerConfigBuilder::default()
     }
 
-    /// Get the authentication timeout as a Duration.
-    pub fn auth_timeout(&self) -> Duration {
-        Duration::from_secs(self.auth_timeout_secs)
+    /// Get the time to log in as a Duration.
+    ///
+    /// Returns `None` if it is not limited (set to 0).
+    pub fn auth_timeout(&self) -> Option<Duration> {
+        time_limit(self.auth_timeout_secs)
     }
 
     /// Get the idle timeout as a Duration.
     ///
     /// Returns `None` if idle timeout is disabled (set to 0).
     pub fn idle_timeout(&self) -> Option<Duration> {
-        if self.idle_timeout_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(self.idle_timeout_secs))
-        }
+        time_limit(self.idle_timeout_secs)
+    }
+
+    /// Get the time after which a silent client is asked for an answer.
+    ///
+    /// Returns `None` if this is disabled (set to 0).
+    pub fn keepalive_interval(&self) -> Option<Duration> {
+        time_limit(self.keepalive_interval_secs)
+    }
+
+    /// The root for SCP transfers: [`Self::scp_root`], or else
+    /// [`Self::sftp_root`].
+    pub fn effective_scp_root(&self) -> Option<&PathBuf> {
+        self.scp_root.as_ref().or(self.sftp_root.as_ref())
+    }
+
+    /// The packet size that clients are told. russh rejects channel packets
+    /// above a TCP frame, and a smaller one than this minimum cannot even carry
+    /// an SFTP header round trip.
+    pub(super) fn effective_packet_size(&self) -> u32 {
+        self.maximum_packet_size.clamp(4096, 65535)
+    }
+
+    /// The window size that clients are told. A window smaller than one packet
+    /// would stop the channel before the first packet is complete.
+    pub(super) fn effective_window_size(&self) -> u32 {
+        self.window_size.max(self.effective_packet_size())
     }
 
     /// Get the session timeout as a Duration.
     ///
     /// Returns `None` if session timeout is disabled (set to 0).
     pub fn session_timeout(&self) -> Option<Duration> {
-        if self.session_timeout_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(self.session_timeout_secs))
-        }
+        time_limit(self.session_timeout_secs)
     }
 
     /// Create a SessionConfig from the server configuration.
     pub fn session_config(&self) -> super::session::SessionConfig {
         let mut config = super::session::SessionConfig::new()
             .with_max_sessions_per_user(self.max_sessions_per_user)
-            .with_max_total_sessions(self.max_connections);
+            .with_max_total_sessions(self.max_connections)
+            .with_idle_timeout(Duration::from_secs(self.idle_timeout_secs));
 
-        if self.idle_timeout_secs > 0 {
-            config = config.with_idle_timeout(Duration::from_secs(self.idle_timeout_secs));
-        }
-
-        if self.session_timeout_secs > 0 {
-            config = config.with_session_timeout(Duration::from_secs(self.session_timeout_secs));
+        if let Some(limit) = self.session_timeout() {
+            config = config.with_session_timeout(limit);
         }
 
         config
@@ -437,25 +498,18 @@ impl ServerConfig {
     ///
     /// # Errors
     ///
-    /// The users for password authentication cannot be loaded.
+    /// The users of the configuration cannot be loaded.
     pub fn create_auth_provider(&self) -> Result<Arc<dyn AuthProvider>> {
         let publickey = self
             .allow_publickey_auth
             .then(|| self.publickey_auth.clone().into());
-        if !self.allow_password_auth {
-            return Ok(Arc::new(CompositeAuthProvider::without_passwords(
-                publickey,
-            )));
-        }
-        let provider =
-            CompositeAuthProvider::new(publickey, Some(self.password_auth.clone().into()));
-        let provider = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => tokio::task::block_in_place(|| runtime.block_on(provider)),
-            Err(_) => tokio::runtime::Runtime::new()?.block_on(provider),
-        };
-        Ok(Arc::new(provider.context(
-            "Cannot load the users for password authentication",
-        )?))
+        let provider = CompositeAuthProvider::with_users(
+            publickey,
+            self.password_auth.clone().into(),
+            self.allow_password_auth,
+            self.exec.default_shell.clone(),
+        );
+        Ok(Arc::new(provider.context("Cannot load the users")?))
     }
 }
 
@@ -496,15 +550,22 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Set the authentication timeout in seconds.
+    /// Set the time to log in, in seconds. 0 means no limit.
     pub fn auth_timeout_secs(mut self, secs: u64) -> Self {
         self.config.auth_timeout_secs = secs;
         self
     }
 
-    /// Set the idle timeout in seconds.
+    /// Set the idle timeout in seconds. 0 means no limit.
     pub fn idle_timeout_secs(mut self, secs: u64) -> Self {
         self.config.idle_timeout_secs = secs;
+        self
+    }
+
+    /// Set the time after which a silent client is asked for an answer, in
+    /// seconds. 0 means never.
+    pub fn keepalive_interval_secs(mut self, secs: u64) -> Self {
+        self.config.keepalive_interval_secs = secs;
         self
     }
 
@@ -520,13 +581,15 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Enable or disable keyboard-interactive authentication.
+    /// Keyboard-interactive authentication, which the server does not have.
+    /// [`ServerConfig::check`] reports an error if it is allowed.
     pub fn allow_keyboard_interactive(mut self, allow: bool) -> Self {
         self.config.allow_keyboard_interactive = allow;
         self
     }
 
-    /// Set the banner message.
+    /// Set the message that clients show before the login. It should end with
+    /// a line break.
     pub fn banner(mut self, banner: impl Into<String>) -> Self {
         self.config.banner = Some(banner.into());
         self
@@ -552,7 +615,7 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Set inline password users.
+    /// Set the users, with their passwords, homes, shells and environments.
     pub fn password_users(mut self, users: Vec<UserDefinition>) -> Self {
         self.config.password_auth.users = users;
         self
@@ -570,9 +633,15 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Set the default shell for command execution.
+    /// Set the shell of users that have none of their own.
     pub fn exec_shell(mut self, shell: impl Into<PathBuf>) -> Self {
         self.config.exec.default_shell = shell.into();
+        self
+    }
+
+    /// Enable or disable the SFTP subsystem.
+    pub fn sftp_enabled(mut self, enabled: bool) -> Self {
+        self.config.sftp_enabled = enabled;
         self
     }
 
@@ -601,13 +670,23 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Set the maximum sessions per user.
+    /// Set the maximum number of connections with a login per user. 0 means no
+    /// limit.
     pub fn max_sessions_per_user(mut self, max: usize) -> Self {
         self.config.max_sessions_per_user = max;
         self
     }
 
-    /// Set the session timeout in seconds.
+    /// Set the maximum number of connections that have not logged in yet, of
+    /// all addresses and of each one.
+    pub fn max_pending_logins(mut self, all: usize, per_address: usize) -> Self {
+        self.config.max_pending_logins = all;
+        self.config.max_pending_logins_per_address = per_address;
+        self
+    }
+
+    /// Set the time after its login that a connection may take, in seconds.
+    /// 0 means no limit.
     pub fn session_timeout_secs(mut self, secs: u64) -> Self {
         self.config.session_timeout_secs = secs;
         self
@@ -663,7 +742,11 @@ impl ServerFileConfig {
     /// # }
     /// ```
     pub fn into_server_config(self) -> ServerConfig {
-        let listen_address = format!("{}:{}", self.server.bind_address, self.server.port);
+        let (address, port) = (&self.server.bind_address, self.server.port);
+        let listen_address = match check::bind_address(address) {
+            Some(address) => std::net::SocketAddr::new(address, port).to_string(),
+            None => format!("{address}:{port}"),
+        };
 
         // Determine which auth methods are enabled
         let allow_publickey = self.auth.methods.contains(&AuthMethod::PublicKey);
@@ -676,6 +759,7 @@ impl ServerFileConfig {
             max_auth_attempts: self.security.max_auth_attempts,
             auth_timeout_secs: self.server.timeout,
             idle_timeout_secs: self.security.idle_timeout,
+            keepalive_interval_secs: self.server.keepalive_interval,
             allow_password_auth: allow_password,
             allow_publickey_auth: allow_publickey,
             allow_keyboard_interactive: false,
@@ -696,10 +780,9 @@ impl ServerFileConfig {
                 allowed_commands: None,
                 blocked_commands: Vec::new(),
             },
+            sftp_enabled: self.sftp.enabled,
             scp_enabled: self.scp.enabled,
-            // SCP falls back to sftp.root when scp.root is unset so a single
-            // top-level chroot setting governs both subsystems.
-            scp_root: self.scp.root.or_else(|| self.sftp.root.clone()),
+            scp_root: self.scp.root,
             sftp_root: self.sftp.root,
             auth_window_secs: self.security.auth_window,
             ban_time_secs: self.security.ban_time,
@@ -707,10 +790,14 @@ impl ServerFileConfig {
             allowed_ips: self.security.allowed_ips,
             blocked_ips: self.security.blocked_ips,
             max_sessions_per_user: self.security.max_sessions_per_user,
+            max_pending_logins: self.security.max_pending_logins,
+            max_pending_logins_per_address: self.security.max_pending_logins_per_address,
             session_timeout_secs: self.security.session_timeout,
             compression: self.server.compression,
             maximum_packet_size: self.server.maximum_packet_size,
             window_size: self.server.window_size,
+            filter: self.filter,
+            audit: self.audit,
         }
     }
 }
@@ -724,7 +811,9 @@ mod tests {
         let config = ServerConfig::default();
         assert!(config.host_keys.is_empty());
         assert_eq!(config.listen_address, "0.0.0.0:2222");
-        assert_eq!(config.max_connections, 100);
+        assert_eq!(config.max_connections, 0);
+        assert_eq!(config.max_sessions_per_user, 0);
+        assert_eq!(config.idle_timeout(), None);
         assert_eq!(config.max_auth_attempts, 5);
         assert!(!config.allow_password_auth);
         assert!(config.allow_publickey_auth);
@@ -781,7 +870,14 @@ mod tests {
         let server_config = file_config.into_server_config();
 
         assert_eq!(server_config.sftp_root, Some(PathBuf::from("/srv/sftp")));
-        assert_eq!(server_config.scp_root, Some(PathBuf::from("/srv/sftp")));
+        let scp_root = server_config.effective_scp_root();
+        assert_eq!(scp_root, Some(&PathBuf::from("/srv/sftp")));
+
+        let config = ServerConfig::builder()
+            .sftp_root(Some("/srv/sftp".into()))
+            .build();
+        let scp_root = config.effective_scp_root();
+        assert_eq!(scp_root, Some(&PathBuf::from("/srv/sftp")));
     }
 
     #[test]
@@ -796,7 +892,8 @@ mod tests {
         let server_config = file_config.into_server_config();
 
         assert_eq!(server_config.sftp_root, Some(PathBuf::from("/srv/sftp")));
-        assert_eq!(server_config.scp_root, Some(PathBuf::from("/srv/scp")));
+        let scp_root = server_config.effective_scp_root();
+        assert_eq!(scp_root, Some(&PathBuf::from("/srv/scp")));
     }
 
     #[test]
@@ -810,7 +907,7 @@ mod tests {
         let server_config = file_config.into_server_config();
 
         assert!(server_config.sftp_root.is_none());
-        assert!(server_config.scp_root.is_none());
+        assert!(server_config.effective_scp_root().is_none());
     }
 
     #[test]
@@ -855,8 +952,29 @@ mod tests {
 
     #[test]
     fn test_auth_timeout() {
-        let config = ServerConfig::default();
-        assert_eq!(config.auth_timeout(), Duration::from_secs(120));
+        let mut config = ServerConfig::default();
+        assert_eq!(config.auth_timeout(), Some(Duration::from_secs(120)));
+        let of_file = ServerFileConfig::default().into_server_config();
+        assert_eq!(of_file.auth_timeout(), config.auth_timeout());
+
+        config.auth_timeout_secs = 0;
+        assert_eq!(config.auth_timeout(), None);
+        // The clock must be able to count that far.
+        config.auth_timeout_secs = u64::MAX;
+        let _ = std::time::Instant::now() + config.auth_timeout().unwrap();
+    }
+
+    #[test]
+    fn listen_addresses_with_ipv6_have_brackets() {
+        for (address, expected) in [
+            ("::1", "[::1]:2222"),
+            ("[::1]", "[::1]:2222"),
+            ("127.0.0.1", "127.0.0.1:2222"),
+        ] {
+            let mut config = ServerFileConfig::default();
+            config.server.bind_address = address.into();
+            assert_eq!(config.into_server_config().listen_address, expected);
+        }
     }
 
     #[test]

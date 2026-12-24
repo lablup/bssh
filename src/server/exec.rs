@@ -19,8 +19,8 @@
 //!
 //! # Features
 //!
-//! - Command execution via shell with `-c` flag
-//! - Environment variable configuration
+//! - Command execution via the shell of the user with `-c` flag
+//! - Environment variable configuration, see `environment.rs`
 //! - Stdout/stderr streaming to SSH channel
 //! - Command timeout support
 //! - Command allow/block list validation
@@ -51,13 +51,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
+use super::program;
 use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
 use crate::shared::auth_types::UserInfo;
 
@@ -67,17 +69,17 @@ const EXIT_CODE_TIMEOUT: i32 = 124;
 /// Standard exit code for permission denied / command rejected
 const EXIT_CODE_REJECTED: i32 = 126;
 
-/// Dangerous environment variables that should never be set from external sources
-const DANGEROUS_ENV_VARS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "BASH_ENV",
-    "ENV",
-    "PROMPT_COMMAND",
-    "PERL5LIB",
-    "PYTHONPATH",
-    "RUBYLIB",
-];
+/// Compiled only once, because that takes longer than everything else that the
+/// check of a command does.
+static DANGEROUS_PATTERNS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
+    [
+        (r"(?i)\$\{[^}]*\}", "Variable expansion"),
+        (r"(?i)\$[A-Za-z_][A-Za-z0-9_]*", "Variable substitution"),
+        (r"(?i)<\([^)]*\)", "Process substitution"),
+        (r"(?i)>\([^)]*\)", "Process substitution"),
+    ]
+    .map(|(pattern, name)| (Regex::new(pattern).expect("a valid pattern"), name))
+});
 
 /// Configuration for command execution.
 ///
@@ -85,11 +87,11 @@ const DANGEROUS_ENV_VARS: &[&str] = &[
 /// environment variables, and timeouts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecConfig {
-    /// Default shell for command execution.
+    /// The shell of users that have none of their own.
     #[serde(default = "default_shell")]
     pub default_shell: PathBuf,
 
-    /// Environment variables to set for all commands.
+    /// Environment variables for the commands and shells of all users.
     #[serde(default)]
     pub env: HashMap<String, String>,
 
@@ -177,7 +179,7 @@ impl ExecConfig {
         }
     }
 
-    /// Set the default shell.
+    /// Set the shell of users that have none of their own.
     pub fn with_shell(mut self, shell: impl Into<PathBuf>) -> Self {
         self.default_shell = shell.into();
         self
@@ -273,59 +275,26 @@ impl CommandExecutor {
             "Executing command"
         );
 
-        // Build the command
-        let mut cmd = Command::new(&self.config.default_shell);
-        cmd.arg("-c").arg(command);
-
-        // Clear environment and set safe defaults
-        cmd.env_clear();
-        cmd.env("HOME", &user_info.home_dir);
-        cmd.env("USER", &user_info.username);
-        cmd.env("LOGNAME", &user_info.username);
-        cmd.env("SHELL", &user_info.shell);
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-
-        // Add configured environment variables (with safety checks)
-        for (key, value) in &self.config.env {
-            // Block dangerous environment variables
-            if DANGEROUS_ENV_VARS.contains(&key.as_str()) {
-                tracing::warn!(
-                    user = %user_info.username,
-                    env_var = %key,
-                    "Blocked dangerous environment variable"
-                );
-                continue;
-            }
-            cmd.env(key, value);
-        }
-
-        // Set working directory
-        let work_dir = self
-            .config
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| user_info.home_dir.clone());
-        cmd.current_dir(&work_dir);
-
-        // Configure stdio
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        // Enable kill_on_drop to ensure child processes are terminated
-        cmd.kill_on_drop(true);
-
-        // On Unix systems, create a new process group for better cleanup
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        // Spawn process
-        let mut child = cmd.spawn().context("Failed to spawn command")?;
+        let directory = self.config.working_dir.as_ref();
+        let mut child = program::shell(
+            user_info,
+            &self.config.env,
+            None,
+            directory.unwrap_or(&user_info.home_dir),
+            program::Use::Command(command),
+        )
+        .and_then(|mut command| {
+            command.stdin(Stdio::null());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            Ok(program::spawn(command)?)
+        })
+        .context("Failed to spawn command")?;
 
         let limit = self.config.timeout();
         let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {
+            if output.is_stopped() {
+                return Ok(EXIT_CODE_TIMEOUT);
+            }
             tracing::warn!(
                 user = %user_info.username,
                 command = %command,
@@ -406,18 +375,8 @@ impl CommandExecutor {
             }
         }
 
-        // Check for dangerous patterns using regex
-        let dangerous_patterns = [
-            (r"(?i)\$\{[^}]*\}", "Variable expansion"),
-            (r"(?i)\$[A-Za-z_][A-Za-z0-9_]*", "Variable substitution"),
-            (r"(?i)<\([^)]*\)", "Process substitution"),
-            (r"(?i)>\([^)]*\)", "Process substitution"),
-        ];
-
-        for (pattern, description) in &dangerous_patterns {
-            if let Ok(re) = Regex::new(pattern)
-                && re.is_match(command)
-            {
+        for (pattern, description) in &*DANGEROUS_PATTERNS {
+            if pattern.is_match(command) {
                 anyhow::bail!("Command contains dangerous pattern ({})", description);
             }
         }
@@ -712,20 +671,6 @@ mod tests {
         // Similar but not exact should fail
         assert!(executor.validate_command("lsof").is_err());
         assert!(executor.validate_command("catch").is_err());
-    }
-
-    #[test]
-    fn test_dangerous_env_vars() {
-        // This test would need to be an integration test to fully validate
-        // For now, we document the expected behavior:
-        // LD_PRELOAD, LD_LIBRARY_PATH, BASH_ENV, ENV should be blocked
-
-        let dangerous_vars = DANGEROUS_ENV_VARS;
-        assert!(dangerous_vars.contains(&"LD_PRELOAD"));
-        assert!(dangerous_vars.contains(&"LD_LIBRARY_PATH"));
-        assert!(dangerous_vars.contains(&"BASH_ENV"));
-        assert!(dangerous_vars.contains(&"ENV"));
-        assert!(dangerous_vars.contains(&"PROMPT_COMMAND"));
     }
 
     #[test]
