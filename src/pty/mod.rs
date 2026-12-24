@@ -38,6 +38,9 @@ mod terminal_protocol_restore;
 mod terminal_screen;
 
 pub use session::PtySession;
+pub(crate) use session::{
+    LocalScreen, LocalTerminal, SessionInput, SilentTerminal, configure_terminal_modes,
+};
 pub use terminal::{TerminalState, TerminalStateGuard, force_terminal_cleanup};
 
 /// Session processing interval for multiplex mode
@@ -61,6 +64,8 @@ pub struct PtyConfig {
     pub enable_mouse: bool,
     /// Terminal input/output timeout
     pub timeout: Duration,
+    /// Introduces the commands for bssh itself, such as `~.`
+    pub escape_char: crate::ssh::EscapeChar,
 }
 
 impl Default for PtyConfig {
@@ -78,6 +83,7 @@ impl Default for PtyConfig {
             environment: Vec::new(),
             enable_mouse: false,
             timeout: Duration::from_millis(DEFAULT_PTY_TIMEOUT_MS),
+            escape_char: crate::ssh::EscapeChar::default(),
         }
     }
 }
@@ -161,12 +167,15 @@ impl PtyManager {
         Ok(session_ids)
     }
 
-    /// Run a single PTY session
-    pub async fn run_single_session(&mut self, session_id: usize) -> Result<()> {
+    /// Run a single PTY session and return its exit status, if it has one
+    pub async fn run_single_session(&mut self, session_id: usize) -> Result<Option<u32>> {
         let (result, requested_remote_pty) =
             if let Some(session) = self.active_sessions.get_mut(session_id) {
                 let requested_remote_pty = session.requests_remote_pty();
-                (session.run().await, requested_remote_pty)
+                (
+                    session.run().await.map(|()| session.exit_status()),
+                    requested_remote_pty,
+                )
             } else {
                 anyhow::bail!("PTY session {session_id} not found")
             };

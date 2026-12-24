@@ -23,6 +23,7 @@ pub(crate) mod private_key;
 pub mod security_key;
 pub mod session_policy;
 pub mod ssh_config;
+pub mod time_limit;
 pub mod tokens;
 pub mod tokio_client;
 
@@ -37,5 +38,8 @@ pub use control::{
 };
 pub use handler::BsshHandler;
 pub use pool::ConnectionPool;
-pub use session_policy::{CliTtyMode, SessionPolicy, SessionPurpose, SessionRequest};
+pub use session_policy::{
+    CliTtyMode, EscapeChar, LEFT_SESSION_STATUS, SessionPolicy, SessionPurpose, SessionRequest,
+};
 pub use ssh_config::{SshConfig, SshHostConfig};
+pub use time_limit::TimeLimit;

@@ -14,40 +14,9 @@
 
 //! Keeping SFTP and SCP inside a configured root directory.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
-/// As many symbolic links as Linux follows in one path.
-const MAX_LINKS: usize = 40;
-
-/// The place that opening `path` reaches, which need not exist. Unlike
-/// [`std::fs::canonicalize`], this also follows a symbolic link to a place that
-/// does not exist, because creating a file does the same.
-fn real_path(path: &Path) -> io::Result<PathBuf> {
-    fn follow(path: &Path, links: &mut usize) -> io::Result<PathBuf> {
-        match std::fs::canonicalize(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            result => return result,
-        }
-        // `None` for a path that ends with `..`, which needs an existing parent.
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        let parent = follow(parent, links)?;
-        let place = parent.join(name);
-        match std::fs::read_link(&place) {
-            Ok(target) => {
-                *links += 1;
-                if *links > MAX_LINKS {
-                    return Err(io::Error::other("too many symbolic links"));
-                }
-                follow(&parent.join(target), links)
-            }
-            Err(_) => Ok(place),
-        }
-    }
-    follow(path, &mut 0)
-}
+use super::place::real_path;
 
 /// The place that opening `path` reaches, or `None` if this is not inside
 /// `root`. Without an existing `root` nothing can be reached there, and `path` is

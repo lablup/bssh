@@ -286,10 +286,10 @@ way:
   that does not exist yet, and the result must be inside `root`. SFTP requests
   that remove, rename or show a symlink itself do not follow it. An absolute
   SFTP symlink target is itself re-anchored under `root`.
-- The server checks a path and then opens it. It does not use `chroot(2)`, so
-  the directory must not be changed at the same time by other programs of
-  clients that should be confined, and users who may run commands are not
-  confined.
+- The server opens each directory of a path from the one before, and follows
+  links itself. A file or link that another program replaces in the meantime
+  makes the request fail, and does not lead out of `root`. The server does not
+  use `chroot(2)`, so users who may run commands are not confined.
 
 When `root` is unset (the default), the handler runs
 without chroot. Absolute paths are honored verbatim and relative paths
@@ -301,7 +301,7 @@ WebUI's "Download SSH key / SCP example" snippet, or `bssh upload
 
 ### File Transfer Filtering
 
-This version has no filter: the server does not start with `filter.enabled: true`, and the error says so. The rules below are read, and unknown settings in them are errors.
+The filter covers the built-in SFTP subsystem and the built-in SCP. The server cannot look into programs that it starts: `scp` called by its path or inside a longer command, `sftp-server` started as a command, `rsync`, `cat`, and everything in a shell. Those have the rights of the account that runs the server. For rules that must hold for commands and shells too, use the file permissions of the operating system. The start writes this as a warning when the filter is on.
 
 Block dangerous file types:
 
@@ -309,36 +309,44 @@ Block dangerous file types:
 filter:
   enabled: true
   rules:
-    # Block executable uploads
-    - pattern: "*.exe"
-      action: deny
-    - pattern: "*.sh"
-      action: deny
-    - pattern: "*.py"
+    # Block uploads of scripts and programs. A rename counts as an upload too.
+    - name: no-programs
+      extensions: ["exe", "sh", "py"]
+      operations: ["upload"]
       action: deny
 
-    # Block uploads to sensitive directories
-    - path_prefix: "/etc/"
+    # Block everything in sensitive directories
+    - path_prefix: "/etc"
       action: deny
-    - path_prefix: "/usr/"
+    - path_prefix: "/usr"
       action: deny
 
     # Log all transfers to temp
-    - path_prefix: "/tmp/"
+    - path_prefix: "/tmp"
       action: log
 ```
 
 **Filter Actions:**
-- `deny`: Block the transfer
-- `allow`: Explicitly allow (overrides other rules)
-- `log`: Allow but log the transfer
+- `deny`: Refuse the operation. The client gets "Permission denied", and the log of the server names the rule
+- `allow`: Allow, whatever later rules say
+- `log`: Allow, and write a line to the log of the server at the level info (`-v`)
+
+The first rule whose conditions all match decides. To allow only some files, set `default_action: deny` and write `allow` rules. All conditions, operations and limits are in the [configuration guide](./architecture/server-configuration.md#file-transfer-filtering).
+
+**What to know before you rely on a rule:**
+- A hard link or a bind mount is another name for the same file, and a directory with snapshots such as `.snapshot` has other names for older versions. Rules hold for names. Users who may run commands can create hard links.
+- A rule only for `download` does not keep a user from renaming a file and then loading it by another name. Leave out `operations`, or add `rename`.
+- `listdir` shows all names in a directory. Refuse `listdir` for the directory if the names are secret. A rule for `stat` only hides size, owner, permissions and times.
+- A directory is renamed only if everything in it may be. What another program puts into it during the check is not checked.
+- `pattern: "*.key"` is compared with the name of the file itself. Use `directory` or `path_prefix` for what is in a directory.
+- On Linux, names that differ in case are different files. If the file system ignores the case, as a directory of a Mac or of Windows in a container may do, write rules for each spelling. If the keys in `authorized_keys_dir` are on such a file system, this also holds for the names in `users`. On macOS the filter knows all spellings of a name.
 
 ### Path Traversal Prevention
 
 bssh-server automatically prevents path traversal attacks:
 - All paths are normalized before processing
 - `..` components cannot escape the root directory
-- Symlinks are resolved and validated
+- Symlinks are resolved and validated, and a file is opened without following one
 - Absolute paths are stripped and joined with the user's root
 
 ## Host Key Management

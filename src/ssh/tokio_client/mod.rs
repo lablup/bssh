@@ -27,6 +27,7 @@ pub mod connection;
 #[cfg(test)]
 mod connection_tests;
 pub mod error;
+pub(crate) mod exchange;
 pub mod file_transfer;
 mod host_certificate;
 pub(crate) mod host_key_question;
@@ -39,7 +40,7 @@ mod known_hosts_file;
 pub(crate) mod local_files;
 pub(crate) mod login_prompt;
 pub(crate) mod login_wait;
-mod process_stdin;
+pub(crate) mod process_stdin;
 mod proxy_command;
 mod read_ahead;
 pub(crate) mod rsa_size;
@@ -48,6 +49,7 @@ mod session;
 mod session_end;
 pub mod sftp_client;
 mod sshfp;
+mod sudo_answers;
 // `pub(crate)` so the client-facing error message builders in `ssh::client` can
 // reuse `known_hosts_entry_name` instead of duplicating the `[host]:port` rule.
 pub(crate) mod host_verification;
@@ -69,6 +71,7 @@ pub use error::{Error, JumpHostKeyRefusal, KnownHostsPlace, TransportIntegrityCa
 pub(crate) use proxy_command::is_direct_proxy_jump;
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
 pub use rsa_size::{MIN_RSA_BITS, RsaSizeProblem};
+pub(crate) use session::TerminalRequest;
 pub use sftp_client::{RemoteKind, SftpClient};
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;
 

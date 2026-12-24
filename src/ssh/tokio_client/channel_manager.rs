@@ -21,19 +21,21 @@
 //! - Port forwarding channels
 
 use bytes::Bytes;
+use russh::Channel;
 use russh::client::Msg;
-use russh::{Channel, ChannelWriteHalf};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 
 use super::ToSocketAddrsWithHostname;
 use super::address_family::AddressFamily;
 use super::connection::Client;
-use crate::security::{SudoPassword, contains_sudo_failure, contains_sudo_prompt};
+use super::exchange::{Ended, NoInput, OutputQueue, exchange, exchange_with_command};
+use super::session::TerminalRequest;
+use super::sudo_answers::Sudo;
+use crate::security::SudoPassword;
 
 // Buffer size constants for SSH operations
 /// SSH I/O buffer size constants - optimized for different operation types
@@ -52,56 +54,26 @@ use crate::security::{SudoPassword, contains_sudo_failure, contains_sudo_prompt}
 /// - Commands producing more than 3.2MB/sec may experience throttling
 const OUTPUT_EVENTS_CHANNEL_SIZE: usize = 100;
 
-/// Maximum buffer size for sudo prompt detection (64KB)
-///
-/// This prevents unbounded memory growth when detecting sudo prompts in command output.
-/// Sudo prompts are typically very short (<1KB), so 64KB is more than sufficient.
-/// If output exceeds this size without a sudo prompt, we truncate to prevent memory issues.
-const MAX_SUDO_PROMPT_BUFFER_SIZE: usize = 64 * 1024;
-
-/// Maximum number of times to send sudo password in a single session.
-/// This allows handling multiple sudo commands (e.g., `sudo cmd1 && sudo cmd2`)
-/// while preventing infinite loops if authentication fails.
-/// Set to 10 to support reasonable multi-sudo command chains.
-const MAX_SUDO_PASSWORD_SENDS: u32 = 10;
-
 /// The most in one piece of output. The queues between a command and what
 /// prints its output are bounded by the number of pieces, and a control master
 /// refuses to pass on a piece larger than `MAX_CONTROL_DATA_BYTES`.
 const MAX_OUTPUT_CHUNK: usize = 32 * 1024;
 
-/// Keep the end of `text`, where a prompt is, so that it does not grow.
-fn keep_prompt_buffer(text: &mut String) {
-    if text.len() > MAX_SUDO_PROMPT_BUFFER_SIZE {
-        let start = text.ceil_char_boundary(text.len() - MAX_SUDO_PROMPT_BUFFER_SIZE);
-        *text = text[start..].to_string();
-        tracing::debug!(
-            "Sudo prompt buffer exceeded limit, truncated to {} bytes",
-            text.len()
-        );
-    }
-}
-
 /// Forward one command event without making receiver lifetime part of the SSH result.
-///
-/// The SSH library joins the messages that wait, so output may come in pieces of
-/// a whole channel window. It is passed on in smaller ones.
 ///
 /// A pager or pipeline such as `head` may close its read end before the remote
 /// command reports an exit status. Continue draining the SSH channel in that
 /// case so a local consumer decision is not misreported as a command failure.
-async fn forward_command_output(sender: &Sender<CommandOutput>, output: CommandOutput) -> bool {
-    let (mut data, piece): (_, fn(Bytes) -> CommandOutput) = match output {
-        CommandOutput::StdOut(data) => (data, CommandOutput::StdOut),
-        CommandOutput::StdErr(data) => (data, CommandOutput::StdErr),
-        other => return forward_piece(sender, other).await,
-    };
-    while data.len() > MAX_OUTPUT_CHUNK {
-        if !forward_piece(sender, piece(data.split_to(MAX_OUTPUT_CHUNK))).await {
+pub(super) async fn forward_command_output(
+    sender: &Sender<CommandOutput>,
+    output: CommandOutput,
+) -> bool {
+    for piece in output.into_pieces() {
+        if !forward_piece(sender, piece).await {
             return false;
         }
     }
-    forward_piece(sender, piece(data)).await
+    true
 }
 
 async fn forward_piece(sender: &Sender<CommandOutput>, output: CommandOutput) -> bool {
@@ -123,102 +95,6 @@ async fn forward_piece(sender: &Sender<CommandOutput>, output: CommandOutput) ->
     }
 }
 
-async fn handle_command_message(
-    sender: &Sender<CommandOutput>,
-    message: russh::ChannelMsg,
-    output_receiver_open: &mut bool,
-    result: &mut Option<u32>,
-) {
-    match message {
-        russh::ChannelMsg::Data { data } if *output_receiver_open => {
-            *output_receiver_open =
-                forward_command_output(sender, CommandOutput::StdOut(data)).await;
-        }
-        russh::ChannelMsg::ExtendedData { data, ext: 1 } if *output_receiver_open => {
-            *output_receiver_open =
-                forward_command_output(sender, CommandOutput::StdErr(data)).await;
-        }
-        // An exit status does not imply that all channel data has arrived.
-        russh::ChannelMsg::ExitStatus { exit_status } => *result = Some(exit_status),
-        _ => {}
-    }
-}
-
-/// Send `input` to the command of `channel` and its output to `sender` until the
-/// channel ends. Returns the exit status, if there was one.
-///
-/// Both directions run at the same time. A server may stop reading input until
-/// its output is read, so a write must not keep the output waiting.
-pub(super) async fn exchange_with_command<R>(
-    channel: Channel<Msg>,
-    sender: &Sender<CommandOutput>,
-    mut input: R,
-) -> Result<Option<u32>, super::Error>
-where
-    R: AsyncRead + Unpin,
-{
-    let (mut reader, writer) = channel.split();
-    let writer = Arc::new(writer);
-    let _close = CloseOnDrop(Arc::clone(&writer));
-    let upload = async {
-        let mut buffer = vec![0_u8; 32 * 1024];
-        loop {
-            let count = input
-                .read(&mut buffer)
-                .await
-                .map_err(super::Error::IoError)?;
-            let sent = match count {
-                0 => writer.eof().await,
-                _ => {
-                    let data = Bytes::copy_from_slice(&buffer[..count]);
-                    writer.data_bytes(data).await
-                }
-            };
-            if let Err(error) = sent {
-                // The command may have ended without reading everything. Its
-                // status tells whether it was successful.
-                tracing::debug!("The command takes no more input: {error}");
-                break;
-            }
-            if count == 0 {
-                break;
-            }
-        }
-        Ok::<(), super::Error>(())
-    };
-    let download = async {
-        let mut result = None;
-        let mut output_receiver_open = true;
-        while let Some(message) = reader.wait().await {
-            handle_command_message(sender, message, &mut output_receiver_open, &mut result).await;
-        }
-        result
-    };
-    tokio::pin!(upload, download);
-    tokio::select! {
-        biased;
-        result = &mut download => Ok(result),
-        uploaded = &mut upload => {
-            uploaded?;
-            Ok(download.await)
-        }
-    }
-}
-
-/// Closes the channel of a command, also of one that is given up. Its connection
-/// may go on for others, and the server would keep the program and the channel.
-struct CloseOnDrop(Arc<ChannelWriteHalf<Msg>>);
-
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        let channel = Arc::clone(&self.0);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // It fails if the connection has ended.
-            runtime.spawn(async move { channel.close().await });
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectTcpipRequestTarget {
     host: String,
@@ -234,6 +110,24 @@ pub enum CommandOutput {
     StdErr(Bytes),
     /// Exit code (sent when command completes)
     ExitCode(u32),
+}
+
+impl CommandOutput {
+    /// The SSH library joins the messages that wait, so output may come in pieces
+    /// of a whole channel window. These have at most [`MAX_OUTPUT_CHUNK`] bytes.
+    pub(crate) fn into_pieces(self) -> impl Iterator<Item = Self> + Send {
+        let mut rest = Some(self);
+        std::iter::from_fn(move || {
+            let (mut data, piece): (_, fn(Bytes) -> Self) = match rest.take()? {
+                Self::StdOut(data) => (data, Self::StdOut),
+                Self::StdErr(data) => (data, Self::StdErr),
+                other => return Some(other),
+            };
+            let first = data.split_to(data.len().min(MAX_OUTPUT_CHUNK));
+            rest = (!data.is_empty()).then(|| piece(data));
+            Some(piece(first))
+        })
+    }
 }
 
 /// Buffer for collecting streaming command output
@@ -562,7 +456,7 @@ impl Client {
         input: R,
     ) -> Result<u32, super::Error>
     where
-        R: AsyncRead + Unpin,
+        R: AsyncRead + Unpin + Send,
     {
         let execution = async {
             // Sanitize command to prevent injection attacks
@@ -633,195 +527,49 @@ impl Client {
     ) -> Result<u32, super::Error> {
         self.ensure_may_get_sudo_password()?;
         let execution = async {
-        // Sanitize command to prevent injection attacks
-        let sanitized_command = crate::utils::sanitize_command(command)
-            .map_err(|e| super::Error::CommandValidationFailed(e.to_string()))?;
+            // Sanitize command to prevent injection attacks
+            let sanitized_command = crate::utils::sanitize_command(command)
+                .map_err(|e| super::Error::CommandValidationFailed(e.to_string()))?;
 
-        // Request a PTY for sudo to properly interact with
-        // Sudo requires a PTY to prompt for password
-        let mut channel = self
-            .connection_handle
-            .channel_open_session()
-            .await
-            .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))?;
-
-        // Preserve the legacy sudo PTY default unless a resolved session policy
-        // carries explicit RequestTTY/CLI precedence.
-        if session_policy.is_none_or(|policy| policy.request_pty) {
-            channel
-                .request_pty(true, "xterm", 80, 24, 0, 0, &[])
-                .await
-                .map_err(|source| {
-                    self.session_error_or(super::Error::CommandExecution {
-                        action: "PTY request",
-                        source,
-                    })
-                })?;
-        }
-        if let Some(policy) = session_policy {
-            for (name, value) in &policy.environment {
-                channel
-                    .set_env(false, name, value)
-                    .await
-                    .map_err(|source| {
-                        self.session_error_or(super::Error::CommandExecution {
-                            action: "environment request",
-                            source,
-                        })
-                    })?;
+            // Preserve the legacy sudo PTY default unless a resolved session policy
+            // carries explicit RequestTTY/CLI precedence.
+            let policy = crate::ssh::SessionPolicy {
+                environment: session_policy
+                    .map(|policy| policy.environment.clone())
+                    .unwrap_or_default(),
+                local_command: None,
+                forward_agent: false,
+                request_pty: session_policy.is_none_or(|policy| policy.request_pty),
+                pty_required: session_policy.is_some_and(|policy| policy.pty_required),
+                stdin_null: false,
+                request: crate::ssh::SessionRequest::Exec(sanitized_command),
+                escape_char: crate::ssh::EscapeChar::default(),
+            };
+            let terminal = TerminalRequest {
+                name: Some("xterm"),
+                size: None,
+            };
+            let channel = self.open_session_channel().await?;
+            let sudo = Sudo::for_session(sudo_password, &policy);
+            let session = self
+                .request_policy(channel, &policy, terminal, Some(&sudo))
+                .await?;
+            let mut output = OutputQueue::new(&sender);
+            let ended = exchange(session, &mut NoInput, &mut output, Some(sudo)).await?;
+            let Ended::Remotely(result) = ended else {
+                return Err(super::Error::CommandDidntExit);
+            };
+            if output.sudo_has_failed {
+                let _ = sender.send(CommandOutput::ExitCode(1)).await;
             }
-        }
 
-        channel
-            .exec(true, sanitized_command.as_str())
-            .await
-            .map_err(|source| {
-                self.session_error_or(super::Error::CommandExecution {
-                    action: "exec request",
-                    source,
-                })
-            })?;
+            drop(sender);
 
-        let mut result: Option<u32> = None;
-        let mut password_send_count: u32 = 0;
-        let mut accumulated_output = String::new();
-        let mut output_receiver_open = true;
-
-        // While the channel has messages...
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                russh::ChannelMsg::Data { ref data } => {
-                    // Check for sudo prompt before sending to output
-                    let text = String::from_utf8_lossy(data);
-                    accumulated_output.push_str(&text);
-
-                    keep_prompt_buffer(&mut accumulated_output);
-
-                    // Send output to streaming channel
-                    if output_receiver_open {
-                        output_receiver_open =
-                            forward_command_output(&sender, CommandOutput::StdOut(data.clone()))
-                                .await;
-                    }
-
-                    // Check if we need to send the password (supports multiple sudo prompts)
-                    if password_send_count < MAX_SUDO_PASSWORD_SENDS
-                        && contains_sudo_prompt(&accumulated_output)
-                    {
-                        password_send_count += 1;
-                        tracing::debug!(
-                            "Sudo prompt detected, sending password (attempt {}/{})",
-                            password_send_count,
-                            MAX_SUDO_PASSWORD_SENDS
-                        );
-                        // Send the password with newline
-                        let password_data = sudo_password.with_newline();
-                        if let Err(e) = channel.data(&password_data[..]).await {
-                            tracing::error!("Failed to send sudo password: {}", e);
-                            return Err(self.session_error_or(super::Error::CommandExecution {
-                                action: "sudo password write",
-                                source: e,
-                            }));
-                        }
-                        // Clear accumulated output after sending password to detect next prompt
-                        accumulated_output.clear();
-                    }
-
-                    // Check for sudo failure after password was sent
-                    if password_send_count > 0 && contains_sudo_failure(&accumulated_output) {
-                        tracing::debug!(
-                            "Sudo authentication failed after {} attempt(s), closing channel",
-                            password_send_count
-                        );
-                        // Send error message to stderr so user can see why it failed
-                        let error_msg = format!(
-                            "\n[bssh] Sudo authentication failed after {} attempt(s). \
-                             Please verify your sudo password is correct.\n",
-                            password_send_count
-                        );
-                        let _ = sender
-                            .send(CommandOutput::StdErr(Bytes::from(error_msg.into_bytes())))
-                            .await;
-                        // Send exit code 1 to indicate failure to the stream
-                        let _ = sender.send(CommandOutput::ExitCode(1)).await;
-                        // Close the channel and return failure exit code
-                        let _ = channel.eof().await;
-                        let _ = channel.close().await;
-                        drop(sender);
-                        // Return exit code 1 to indicate sudo authentication failure
-                        return Ok(1);
-                    }
-                }
-                russh::ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                    // Stderr - also check for sudo prompts
-                    let text = String::from_utf8_lossy(data);
-                    accumulated_output.push_str(&text);
-
-                    keep_prompt_buffer(&mut accumulated_output);
-
-                    if output_receiver_open {
-                        output_receiver_open =
-                            forward_command_output(&sender, CommandOutput::StdErr(data.clone()))
-                                .await;
-                    }
-
-                    // Check if we need to send the password (sudo can prompt on stderr)
-                    if password_send_count < MAX_SUDO_PASSWORD_SENDS
-                        && contains_sudo_prompt(&accumulated_output)
-                    {
-                        password_send_count += 1;
-                        tracing::debug!(
-                            "Sudo prompt detected on stderr, sending password (attempt {}/{})",
-                            password_send_count,
-                            MAX_SUDO_PASSWORD_SENDS
-                        );
-                        let password_data = sudo_password.with_newline();
-                        if let Err(e) = channel.data(&password_data[..]).await {
-                            tracing::error!("Failed to send sudo password: {}", e);
-                            return Err(self.session_error_or(super::Error::CommandExecution {
-                                action: "sudo password write",
-                                source: e,
-                            }));
-                        }
-                        accumulated_output.clear();
-                    }
-
-                    // Check for sudo failure
-                    if password_send_count > 0 && contains_sudo_failure(&accumulated_output) {
-                        tracing::debug!(
-                            "Sudo authentication failed on stderr after {} attempt(s), closing channel",
-                            password_send_count
-                        );
-                        // Send error message to stderr so user can see why it failed
-                        let error_msg = format!(
-                            "\n[bssh] Sudo authentication failed after {} attempt(s). \
-                                 Please verify your sudo password is correct.\n",
-                            password_send_count
-                        );
-                        let _ = sender
-                            .send(CommandOutput::StdErr(Bytes::from(error_msg.into_bytes())))
-                            .await;
-                        // Send exit code 1 to indicate failure to the stream
-                        let _ = sender.send(CommandOutput::ExitCode(1)).await;
-                        // Close the channel and return failure exit code
-                        let _ = channel.eof().await;
-                        let _ = channel.close().await;
-                        drop(sender);
-                        return Ok(1);
-                    }
-                }
-                russh::ChannelMsg::ExitStatus { exit_status } => result = Some(exit_status),
-                _ => {}
+            if let Some(result) = result {
+                Ok(result)
+            } else {
+                Err(self.session_error_or(super::Error::CommandDidntExit))
             }
-        }
-
-        drop(sender);
-
-        if let Some(result) = result {
-            Ok(result)
-        } else {
-            Err(self.session_error_or(super::Error::CommandDidntExit))
-        }
         }
         .await;
         self.flush_hostkey_updates().await;
@@ -944,18 +692,6 @@ mod tests {
         .await;
 
         assert!(!receiver_open);
-    }
-
-    /// The cut can be within a character.
-    #[test]
-    fn the_prompt_buffer_keeps_the_end_of_any_text() {
-        for prompt in ["password: ", "password:", "password"] {
-            let mut text = "가".repeat(MAX_SUDO_PROMPT_BUFFER_SIZE / 3) + prompt;
-            keep_prompt_buffer(&mut text);
-            assert!(text.len() <= MAX_SUDO_PROMPT_BUFFER_SIZE);
-            assert!(text.len() > MAX_SUDO_PROMPT_BUFFER_SIZE - 3);
-            assert!(text.starts_with('가') && text.ends_with(prompt));
-        }
     }
 
     /// The SSH library joins the messages that wait, up to a whole window.

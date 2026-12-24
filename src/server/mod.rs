@@ -56,6 +56,7 @@ pub mod filter;
 pub mod handler;
 mod input;
 pub mod limits;
+mod place;
 mod program;
 pub mod program_io;
 pub mod pty;
@@ -82,6 +83,7 @@ use crate::ssh::tokio_client::rsa_size::check_key;
 pub use self::config::{ServerConfig, ServerConfigBuilder};
 use self::connections::Connections;
 pub use self::exec::{CommandExecutor, ExecConfig};
+use self::filter::FilterPolicy;
 pub use self::handler::SshHandler;
 pub use self::pty::{PtyConfig as PtyMasterConfig, PtyMaster};
 pub use self::security::{
@@ -101,6 +103,19 @@ pub use self::shell::ShellSession;
 pub fn raise_open_file_limit() {
     if let Err(error) = crate::utils::descriptors::raise_limit() {
         tracing::warn!("Cannot raise the limit of open files: {error}");
+    }
+}
+
+/// Keep the memory of this process, which has the host keys, from clients that
+/// may open files in `/proc`, as `sftp-server` of OpenSSH does. Programs that it
+/// starts are not changed.
+///
+/// This is for programs that are only a server, such as `bssh-server`. They leave
+/// no core dump then. It does nothing on systems other than Linux.
+pub fn protect_memory() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = nix::sys::prctl::set_dumpable(false) {
+        tracing::warn!("Cannot protect the memory of the server: {error}");
     }
 }
 
@@ -302,6 +317,11 @@ impl BsshServer {
         tracing::info!(address = ?addr, "Starting SSH server");
         let russh_config = Arc::new(self.build_russh_config()?);
         let auth_provider = self.config.create_auth_provider()?;
+        let filter = &self.config.filter;
+        let filter = filter
+            .enabled
+            .then(|| FilterPolicy::from_config(filter).map(Arc::new))
+            .transpose()?;
         let socket = TcpListener::bind(addr)
             .await
             .context("Failed to bind to address")?;
@@ -364,6 +384,7 @@ impl BsshServer {
             russh_config,
             sessions: Arc::clone(&self.sessions),
             auth_provider,
+            filter,
             rate_limiter,
             auth_rate_limiter,
             ip_access_control: shared_ip_access,

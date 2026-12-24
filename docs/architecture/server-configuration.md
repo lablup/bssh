@@ -184,7 +184,7 @@ filter:
 
     # Match by path prefix (directory tree)
     - name: "log-tmp"
-      path_prefix: "/tmp/"
+      path_prefix: "/tmp"
       action: log
 
     # Match by multiple file extensions
@@ -364,6 +364,8 @@ Each connection needs an open file, and each program a process and a few more fi
 
 If fewer than 10 more files can be opened, or no more process or thread can be started (`ulimit -u`, or the limit of a container), the server refuses new connections with a line that says so. The log has the reason, at most once per minute. A program that does not start fails with a message to its client. Everything that runs goes on, and new clients are served as soon as there is room again. A login that fails for this reason does not count for a ban.
 
+On Linux, `bssh-server` keeps its memory from other programs of its account, as `sftp-server` of OpenSSH does. So it leaves no core dump, and only root can attach a debugger to it.
+
 ### Limits after the Login
 
 | Setting | The connection ends | What the user sees |
@@ -397,7 +399,7 @@ When `session_timeout` ends a connection, its programs end too. They get SIGHUP,
 
 | Signal | Effect |
 |--------|--------|
-| SIGTERM, SIGINT | The server accepts no more connections, tells each client `The server is stopping`, and ends all programs that it has started as `session_timeout` does, also those whose clients have left. It ends itself with status 0 when all have ended, after less than 10 seconds, which is the time that `docker stop` waits. |
+| SIGTERM, SIGINT | The server accepts no more connections, tells each client `The server is stopping`, and ends all programs that it has started as `session_timeout` does, also those whose clients have left. It ends itself with status 0 when all have ended, after less than 10 seconds, which is the time that `docker stop` waits. A request of SFTP or SCP that waits for a disk or for another program does not hold it up. |
 | SIGHUP | Nothing but a warning in the log. The server reads its configuration only when it starts, so a change needs a restart, which ends all connections. The only exception is `users_file`, which it reads again when it has changed. |
 | SIGKILL | The server ends at once. Shells and programs on terminals get SIGHUP from the system. A command without a terminal ends when it reads or prints. |
 
@@ -459,7 +461,8 @@ Settings that are valid and have no effect are warnings in the log. `bssh-server
 ### Errors
 
 - A setting in the configuration file or in `users_file` that does not exist, for example because of a typing error
-- `filter.enabled: true` or `audit.enabled: true`, which this version does not implement
+- With `filter.enabled: true`, a rule without a condition, with a pattern, path, extension, directory, size or composite that is wrong or could never match, or with an unknown operation
+- `audit.enabled: true`, which this version does not implement
 - An environment variable of the server, such as `BSSH_PORT`, with a value that is wrong or not UTF-8
 
 An error in the YAML has the line, the column and the key, but not the text of the file, which may have a password hash or a token there.
@@ -486,6 +489,7 @@ Users and files:
 
 ### Warnings
 
+- With `filter.enabled: true`: what the filter cannot cover, a filter without rules, and the action `log`, which writes only to the log of the server
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
 - Channel sizes that are out of range, and a `required_rsa_size` below 1024, with the value that is used instead
@@ -828,7 +832,8 @@ The SCP handler implements multiple security measures:
 - Symlinks inside a directory are left out of a recursive download, without a message to the client. OpenSSH copies what they lead to. SFTP, which `scp` uses by default, is not affected
 
 **Input Validation:**
-- Filenames cannot contain `/`, `..`, or `.`
+- The name of a file or directory cannot be empty, `.` or `..`, or contain a `/`
+- `scp -r` skips files and directories whose path is longer than the system allows, reports them, and ends with status 1
 - The size and the mode in a header have only digits. A size that no file can have (more than 63 bits) ends the transfer. There is no other limit for the size of a file. If the client sends fewer bytes than it announced, the transfer fails
 - Permission mode bits are masked to strip setuid/setgid/sticky bits (only 0o777 allowed)
 - Protocol line length is limited to prevent DoS via buffer exhaustion
@@ -903,17 +908,17 @@ scp -rp ./data/ user@bssh-server:/storage/backup/
 
 ## File Transfer Filtering
 
-This version has no filter: the server does not start with `filter.enabled: true`, and the error says so. The rules below are read, and unknown settings in them are errors.
+The filter covers the built-in SFTP subsystem and the built-in SCP. The server cannot look into programs that it starts: `scp` called by its path or inside a longer command, `sftp-server` started as a command, `rsync`, `cat`, and everything in a shell. Those have the rights of the account that runs the server. For rules that must hold for commands and shells too, use the file permissions of the operating system.
 
-The bssh-server provides a comprehensive policy-based system for controlling file transfers in SFTP and SCP operations. The filter system allows administrators to allow, deny, or log file operations based on various criteria.
+The filter allows, refuses or logs each operation of a client on a file. It is off by default. A client gets "Permission denied" for an operation that is refused, and can go on with the next one. The log of the server names the rule.
 
 ### Filter Architecture
 
 ```
 Filter Request Flow:
 ┌─────────────────┐     ┌──────────────────┐     ┌────────────────┐
-│  File Operation │ --> │ Normalize Path   │ --> │ Match Rules    │
-│  (SFTP/SCP)     │     │ (prevent bypass) │     │ (in order)     │
+│  File Operation │ --> │ Resolve Path     │ --> │ Match Rules    │
+│  (SFTP/SCP)     │     │ (links and root) │     │ (in order)     │
 └─────────────────┘     └──────────────────┘     └────────────────┘
         │
         v
@@ -933,7 +938,10 @@ The filter system supports multiple matcher types that can be combined for flexi
 | **Prefix** | `path_prefix` | Directory tree matching | `/etc`, `/home/user` |
 | **Extension** | `extensions` | Multiple file extensions | `["exe", "bat", "sh"]` |
 | **Directory** | `directory` | Component anywhere in path | `.git`, `.ssh` |
+| **Size** | `min_size`, `max_size` | Bytes of a regular file, both inclusive | `10485760` |
 | **Composite** | `composite` | AND/OR/NOT logic | See below |
+
+All conditions of one rule must match, also `operations` and `users`. The same holds for the conditions of one matcher in a composite. A rule needs at least one condition besides these two. Use `pattern: "*"` for all files.
 
 ### Glob Pattern Matching
 
@@ -942,6 +950,8 @@ Glob patterns support standard wildcards:
 - `?` - matches any single character
 - `[abc]` - matches any character in the set
 - `[!abc]` - matches any character not in the set
+
+A pattern without a `/` is compared with the name of the file, and one with a `/` with the whole path. `*` and `?` also match a `/`. Alternatives such as `*.{key,pem}` are an error. Use `extensions` or a composite for them. A set that begins with `^` and a range that ends before it begins, such as `[z-a]`, are errors too.
 
 ```yaml
 rules:
@@ -1024,46 +1034,61 @@ rules:
 ```
 
 **Available Operations:**
-- `upload` - File uploads
-- `download` - File downloads
-- `delete` - File deletion
-- `rename` - File rename/move
-- `createdir` - Directory creation
-- `listdir` - Directory listing
-- `stat` - Reading file attributes
-- `setstat` - Modifying file attributes
-- `symlink` - Creating symbolic links
-- `readlink` - Reading symbolic link targets
+
+| Operation | Requests |
+|-----------|----------|
+| `upload` | Open a file for writing, appending, creating or truncating; change its size; the new name of a rename; each file of an SCP upload |
+| `download` | Open a file for reading; each file of an SCP download |
+| `delete` | Remove a file or directory; the old name of a rename |
+| `rename` | Rename, with both names. A directory is renamed only if everything in it may be |
+| `createdir` | Create a directory, also in an SCP upload |
+| `listdir` | List a directory, also in an SCP download. The names in it are not hidden, and neither is whether each is a file, a directory or a link. The list has size, owner, permissions and times only of entries that `stat` allows |
+| `stat` | Read attributes. OpenSSH's `sftp` and `scp` need this before many transfers |
+| `setstat` | Change permissions, times or the size; the times of `scp -p` |
+| `symlink` | Create a symbolic link, with the link and its target |
+| `readlink` | Read the target of a symbolic link |
+
+The SFTP request for the real path of a name is not filtered. With a filter, its answer has no attributes.
+
+For the order of the arguments of `symlink`, the server does as OpenSSH: the target comes first. WinSCP and programs that use libssh send the link first to servers that do not call themselves OpenSSH. In WinSCP, set the bug "Reverses order of link command arguments" of the site to On.
 
 ### Security Features
 
-**Path Traversal Protection:**
-All paths are normalized before matching to prevent bypass attempts:
-```
-/var/../etc/passwd  ->  /etc/passwd
-/home/user/../../etc  ->  /etc
-```
+**Paths:**
+Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
+
+The file that was checked is the one that is used: no link is followed after the check. If a path cannot be checked, the operation is refused. The rename of a directory is the exception: what another program puts into it between the check and the rename is moved too.
+
+Named pipes and devices are opened without waiting for another program, so a request for a pipe that nobody else uses fails or finds no data.
+
+With a filter, `/dev/fd` and the directory of the server itself in `/proc`, such as `/proc/self`, are refused, because files have other names there.
+
+A path cannot be longer than the system allows, also after links. A directory is not renamed if there are longer paths in it.
+
+On macOS, names that the file system takes as the same, in upper or lower case and with composed or decomposed characters, are the same for the rules, both for `deny` and for `allow`. This also holds on a volume that tells upper and lower case apart. The names in `users` are compared in the same way. On other systems they are different names.
 
 **First Match Wins:**
 Rules are evaluated in order. The first matching rule determines the action. If no rules match, the default action (configurable, defaults to `allow`) is used.
 
-### SizeAwareFilter Trait
+### Sizes
 
-For size-based filtering (e.g., blocking large uploads), the `SizeAwareFilter` trait provides:
+`min_size` and `max_size` match only regular files. Names of directories and links never match such a rule.
 
-```rust
-use bssh::server::filter::{SizeAwareFilter, FilterResult, Operation};
-use bssh::server::filter::path::SizeMatcher;
-
-// Create a size matcher for files over 100MB
-let large_file_matcher = SizeMatcher::min(100 * 1024 * 1024);
-
-// Check if the given size matches
-assert!(large_file_matcher.matches_size(200 * 1024 * 1024));  // 200MB matches
-assert!(!large_file_matcher.matches_size(50 * 1024 * 1024)); // 50MB doesn't match
+```yaml
+rules:
+  - name: "no-large-uploads"
+    min_size: 104857601       # More than 100 MiB
+    operations: ["upload"]
+    action: deny
 ```
 
-**Note:** Size-based filtering in configuration requires implementation integration with the actual file transfer handlers.
+- **Download:** the size of the file when it is opened
+- **SCP upload:** the size that the client announces, before the file is created
+- **SFTP upload:** the size that the file would have after each write. What was accepted before a refused write stays. An upload begins with an empty file, so a `deny` rule with only `max_size` refuses every SFTP upload
+
+### Transfers with SCP
+
+A refused file is not created, and a refused directory is skipped with everything in it. The transfer goes on with the next entry, and `scp` ends with status 1. With `scp -p`, a file or directory whose times may not be set is refused as a whole.
 
 ### Complete Filter Configuration Example
 
@@ -1107,7 +1132,7 @@ filter:
     # Restrict guests to read-only access in /data
     - name: "guest-read-only"
       path_prefix: "/data"
-      operations: ["upload", "delete", "rename", "createdir", "setstat"]
+      operations: ["upload", "delete", "rename", "createdir", "setstat", "symlink"]
       users: ["guest"]
       action: deny
 ```

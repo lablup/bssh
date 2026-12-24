@@ -21,10 +21,23 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ssh::{SessionPolicy, SessionRequest};
 
-use super::channel_manager::{
-    CommandExecutedResult, CommandOutput, CommandOutputBuffer, exchange_with_command,
+use super::channel_manager::{CommandExecutedResult, CommandOutput, CommandOutputBuffer};
+use super::connection::Client;
+use super::exchange::{
+    Ended, OutputQueue, Requested, RequestedSession, SessionOutput, StreamInput, exchange,
 };
-use super::connection::{AgentForwardingLease, Client};
+use super::sudo_answers::{PROMPT_VARIABLE, Sudo};
+use crate::pty::{LocalTerminal, SessionInput};
+use crate::security::SudoPassword;
+
+/// The terminal to request, if the session has one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TerminalRequest<'a> {
+    /// The one of this process if there is none.
+    pub(crate) name: Option<&'a str>,
+    /// Columns and rows of the user's terminal, if it becomes the remote one.
+    pub(crate) size: Option<(u32, u32)>,
+}
 
 impl Client {
     pub async fn execute_session_streaming(
@@ -47,24 +60,32 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn execute_session_streaming_with_input<R>(
+    async fn execute_session_streaming_with_input<R>(
         &self,
         policy: &SessionPolicy,
         sender: Sender<CommandOutput>,
         input: R,
     ) -> Result<u32, super::Error>
     where
-        R: AsyncRead + Unpin,
+        R: AsyncRead + Unpin + Send,
     {
         if matches!(policy.request, SessionRequest::None) {
             return Ok(0);
         }
         let channel = self.open_session_channel().await?;
-        self.execute_session_in_channel(channel, policy, None, sender, input)
-            .await
+        let mut input = StreamInput::new(input);
+        let mut output = OutputQueue::new(&sender);
+        self.run_session_in_channel(
+            channel,
+            policy,
+            TerminalRequest::default(),
+            &mut output,
+            &mut input,
+        )
+        .await
     }
 
-    /// Open a channel for [`Self::execute_session_in_channel`]. The server may
+    /// Open a channel for [`Self::run_session_in_channel`]. The server may
     /// refuse it, for example because the connection has too many already.
     pub(crate) async fn open_session_channel(&self) -> Result<Channel<Msg>, super::Error> {
         self.connection_handle
@@ -73,20 +94,54 @@ impl Client {
             .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))
     }
 
-    pub(crate) async fn execute_session_in_channel<R>(
+    /// Run a session with any input. An end that the input asks for is
+    /// [`super::Error::CommandDidntExit`].
+    pub(crate) async fn run_session_in_channel(
         &self,
         channel: Channel<Msg>,
         policy: &SessionPolicy,
-        terminal: Option<&str>,
-        sender: Sender<CommandOutput>,
-        input: R,
-    ) -> Result<u32, super::Error>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let _agent_forwarding_lease = self.request_policy(&channel, policy, terminal).await?;
-        self.drain_policy_channel_with_input(channel, sender, input)
-            .await
+        terminal: TerminalRequest<'_>,
+        output: &mut impl SessionOutput,
+        input: &mut impl SessionInput,
+    ) -> Result<u32, super::Error> {
+        let session = self.request_policy(channel, policy, terminal, None).await?;
+        match exchange(session, input, output, None).await? {
+            Ended::Remotely(status) => {
+                status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
+            }
+            Ended::Locally => Err(super::Error::CommandDidntExit),
+        }
+    }
+
+    /// Run a session for which [`SessionPolicy::uses_local_terminal`] holds.
+    ///
+    /// Returns `None` if the user left it, and otherwise the exit status.
+    pub async fn run_session_on_terminal(
+        &self,
+        policy: &SessionPolicy,
+        sudo_password: Option<&SudoPassword>,
+    ) -> Result<Option<u32>, super::Error> {
+        if sudo_password.is_some() {
+            self.ensure_may_get_sudo_password()?;
+        }
+        let request = TerminalRequest {
+            name: None,
+            size: crate::pty::get_terminal_size().ok(),
+        };
+        let sudo = sudo_password.map(|password| Sudo::for_session(password, policy));
+        let channel = self.open_session_channel().await?;
+        let session = self
+            .request_policy(channel, policy, request, sudo.as_ref())
+            .await?;
+        let mut terminal = LocalTerminal::open(policy)
+            .map_err(|error| super::Error::IoError(std::io::Error::other(format!("{error:#}"))))?;
+        let ended = exchange(session, &mut terminal.input, &mut terminal.screen, sudo).await;
+        terminal.close(matches!(ended, Ok(Ended::Remotely(Some(_)))));
+        match ended? {
+            Ended::Locally => Ok(None),
+            Ended::Remotely(Some(status)) => Ok(Some(status)),
+            Ended::Remotely(None) => Err(self.session_error_or(super::Error::CommandDidntExit)),
+        }
     }
 
     pub async fn execute_session(
@@ -108,30 +163,38 @@ impl Client {
         })
     }
 
-    async fn request_policy(
+    /// Ask the server for what `policy` says. [`exchange`] takes its answers.
+    pub(super) async fn request_policy(
         &self,
-        channel: &Channel<Msg>,
+        channel: Channel<Msg>,
         policy: &SessionPolicy,
-        terminal: Option<&str>,
-    ) -> Result<Option<AgentForwardingLease>, super::Error> {
-        let agent_forwarding_lease = if policy.forward_agent {
-            self.request_agent_forwarding(channel).await?
-        } else {
-            None
-        };
+        terminal: TerminalRequest<'_>,
+        sudo: Option<&Sudo<'_>>,
+    ) -> Result<RequestedSession, super::Error> {
+        let mut session = RequestedSession::new(channel, Vec::new());
+        let channel = &session.channel;
+        let requested = &mut session.requested;
+        if policy.forward_agent {
+            session.agent_forwarding = self.request_agent_forwarding(channel).await?;
+        }
 
         if policy.request_pty {
             let inherited_terminal;
-            let terminal = match terminal {
-                Some(terminal) => terminal,
+            let name = match terminal.name {
+                Some(name) => name,
                 None => {
                     inherited_terminal =
                         std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string());
                     &inherited_terminal
                 }
             };
+            let modes = terminal
+                .size
+                .map(|_| crate::pty::configure_terminal_modes())
+                .unwrap_or_default();
+            let (columns, rows) = terminal.size.unwrap_or((80, 24));
             channel
-                .request_pty(true, terminal, 80, 24, 0, 0, &[])
+                .request_pty(true, name, columns, rows, 0, 0, &modes)
                 .await
                 .map_err(|source| {
                     self.session_error_or(super::Error::CommandExecution {
@@ -139,6 +202,9 @@ impl Client {
                         source,
                     })
                 })?;
+            requested.push(Requested::Terminal {
+                is_required: policy.pty_required,
+            });
         }
         for (name, value) in &policy.environment {
             channel
@@ -152,40 +218,50 @@ impl Client {
                 })?;
         }
 
-        match &policy.request {
+        // Other servers may not answer this request at all, which would make the
+        // answers to the others ambiguous.
+        if let Some(sudo) = sudo
+            && self.server_is_openssh()
+            && !policy
+                .environment
+                .iter()
+                .any(|(name, _)| name == PROMPT_VARIABLE)
+        {
+            channel
+                .set_env(true, PROMPT_VARIABLE, sudo.prompt())
+                .await
+                .map_err(|source| {
+                    self.session_error_or(super::Error::CommandExecution {
+                        action: "environment request",
+                        source,
+                    })
+                })?;
+            requested.push(Requested::SudoPrompt);
+        }
+
+        let (name, result) = match &policy.request {
             SessionRequest::Exec(command) => {
                 let command = crate::utils::sanitize_command(command)
                     .map_err(|error| super::Error::CommandValidationFailed(error.to_string()))?;
-                channel.exec(true, command.as_bytes()).await
+                ("exec", channel.exec(true, command.as_bytes()).await)
             }
-            SessionRequest::Shell => channel.request_shell(true).await,
-            SessionRequest::Subsystem(name) => channel.request_subsystem(true, name).await,
+            SessionRequest::Shell => ("shell", channel.request_shell(true).await),
+            SessionRequest::Subsystem(name) => {
+                ("subsystem", channel.request_subsystem(true, name).await)
+            }
             SessionRequest::None => {
                 return Err(super::Error::CommandValidationFailed(
                     "SessionType none does not create a command channel".to_string(),
                 ));
             }
-        }
-        .map_err(|source| {
+        };
+        result.map_err(|source| {
             self.session_error_or(super::Error::CommandExecution {
                 action: "session request",
                 source,
             })
         })?;
-        Ok(agent_forwarding_lease)
-    }
-
-    async fn drain_policy_channel_with_input<R>(
-        &self,
-        channel: Channel<Msg>,
-        sender: Sender<CommandOutput>,
-        input: R,
-    ) -> Result<u32, super::Error>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let exit_status = exchange_with_command(channel, &sender, input).await?;
-        drop(sender);
-        exit_status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
+        requested.push(Requested::Program(name));
+        Ok(session)
     }
 }

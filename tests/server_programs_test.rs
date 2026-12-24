@@ -610,11 +610,10 @@ fn a_shell_that_does_not_exist_concerns_its_user_only() {
         ("missing", "does not exist"),
         ("other", "not an executable"),
     ] {
-        let line = |text: &str| {
-            text.lines()
+        server.log_until(|log| {
+            log.lines()
                 .any(|line| line.contains(name) && line.contains(problem))
-        };
-        assert!(line(&server.log()), "{}", server.log());
+        });
         for program in ["ssh", "sftp"] {
             let mut client = server.files.client(program, server.address.port());
             // Wrong passwords would end in a ban.
@@ -628,11 +627,7 @@ fn a_shell_that_does_not_exist_concerns_its_user_only() {
                 server.log()
             );
         }
-        assert!(
-            server.log().contains("Login not allowed"),
-            "{}",
-            server.log()
-        );
+        server.log_with("Login not allowed");
     }
     let (status, _, errors) = run(server.ssh(&[], "true"));
     assert_eq!(status, Some(0), "{errors}");

@@ -243,18 +243,15 @@ impl Running {
 
     /// Wait until `is_done`, while the program runs.
     pub fn wait_for(&mut self, what: &str, is_done: impl Fn(&Self) -> bool) {
-        let end = Instant::now() + LIMIT;
+        let mut end = Instant::now() + LIMIT;
+        let mut is_running = true;
         while !is_done(self) {
-            let is_running = self.process.try_wait().unwrap().is_none();
-            // It may have printed that just before its end.
-            if !is_running && is_done(self) {
-                return;
+            if is_running && self.process.try_wait().unwrap().is_some() {
+                is_running = false;
+                // What it printed before its end can still be on the way.
+                end = Instant::now() + Duration::from_secs(5);
             }
-            assert!(
-                is_running && Instant::now() < end,
-                "{what}: {}",
-                self.shown()
-            );
+            assert!(Instant::now() < end, "{what}: {}", self.shown());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -331,8 +328,28 @@ impl Server {
         }
     }
 
+    /// What has arrived here. Use [`Self::log_with`] for a line that must be
+    /// there.
     pub fn log(&self) -> String {
         self.program.stderr.text()
+    }
+
+    /// The log, as soon as it has `text`. The server writes a line before it
+    /// answers, but the line can arrive here after the answer.
+    pub fn log_with(&self, text: &str) -> String {
+        self.log_until(|log| log.contains(text))
+    }
+
+    pub fn log_until(&self, is_complete: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let log = self.log();
+            if is_complete(&log) {
+                return log;
+            }
+            assert!(Instant::now() < end, "the log is not complete: {log}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// `ssh` with `options`, which runs `command`, or a shell if it is empty.

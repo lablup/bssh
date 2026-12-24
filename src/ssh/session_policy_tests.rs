@@ -145,6 +145,30 @@ fn request_tty_obeys_cli_precedence_and_config_modes() {
 }
 
 #[test]
+fn only_a_terminal_that_was_asked_for_is_required() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let policy = |request_tty: Option<&str>, tty| {
+        let config = SshHostConfig {
+            request_tty: request_tty.map(str::to_string),
+            ..Default::default()
+        };
+        SessionPolicy::resolve(&config, &node(), None, tty, true).unwrap()
+    };
+    for (request_tty, tty, required) in [
+        (None, CliTtyMode::Default, false),
+        (Some("auto"), CliTtyMode::Default, false),
+        (Some("yes"), CliTtyMode::Default, true),
+        (Some("force"), CliTtyMode::Default, true),
+        (None, CliTtyMode::Force, true),
+    ] {
+        let policy = policy(request_tty, tty);
+        assert!(policy.request_pty);
+        assert_eq!(policy.pty_required, required, "{request_tty:?} {tty:?}");
+    }
+    assert!(!policy(Some("force"), CliTtyMode::Disable).pty_required);
+}
+
+#[test]
 fn stdin_null_disables_automatic_pty_but_not_forced_pty() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
     let config = SshHostConfig {
@@ -467,4 +491,22 @@ fn local_command_rejects_spaced_remote_user_before_shell_execution() {
     .expect_err("whitespace in a raw LocalCommand token must fail closed");
     assert!(error.to_string().contains("Unsafe remote user"));
     assert!(!marker.exists());
+}
+
+#[test]
+fn escape_characters_are_those_of_openssh() {
+    for (value, byte) in [
+        ("~", Some(b'~')),
+        ("^A", Some(1)),
+        ("^a", Some(1)),
+        ("^]", Some(0x1d)),
+        ("^", Some(b'^')),
+        ("none", None),
+    ] {
+        assert_eq!(value.parse::<EscapeChar>().unwrap().byte(), byte, "{value}");
+    }
+    for value in ["", "ab", "^1", "NONE", "\u{e9}"] {
+        let error = value.parse::<EscapeChar>().unwrap_err().to_string();
+        assert!(error.starts_with("Bad escape character"), "{error}");
+    }
 }

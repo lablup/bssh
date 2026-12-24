@@ -649,7 +649,13 @@ auth:
                 },
                 "",
             ),
-            (|config| config.filter.enabled = true, "filter.enabled"),
+            (
+                |config| {
+                    config.filter.enabled = true;
+                    config.filter.rules = vec![Default::default()];
+                },
+                "filter.rules[0]",
+            ),
             (|config| config.audit.enabled = true, "audit.enabled"),
         ];
         for (change, name) in changes {

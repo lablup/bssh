@@ -27,7 +27,8 @@
 //! # Security
 //!
 //! The handler implements path traversal prevention to ensure clients
-//! cannot access files outside their designated root directory.
+//! cannot access files outside their designated root directory, and asks the
+//! filter for each file and directory. See `place` for how a path is followed.
 //!
 //! # Example
 //!
@@ -57,18 +58,26 @@
 //! ```
 
 use std::ffi::OsStr;
+use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Buf as _, Bytes};
+use nix::errno::Errno;
+use nix::fcntl::OFlag;
+use nix::sys::stat::{FileStat, SFlag, fstat};
 use nix::sys::time::TimeSpec;
-use tokio::fs::{self, DirBuilder, File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::attributes::{Changes, Target, set_times};
+use super::attributes::{Changed, Changes};
 use super::confine::resolve_inside;
+use super::filter::{Operation, TransferGate};
+use super::place::{
+    Area, Entry, Last, Listing, Place, Problem, blocking, is_too_long, is_type, regular_size,
+};
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use super::reason::reason_of_system;
 use crate::shared::auth_types::UserInfo;
@@ -165,23 +174,16 @@ impl Reader {
     }
 }
 
-/// A file or directory of a transfer.
+/// A file or directory for the client.
 #[derive(Clone, Debug)]
-struct Place {
-    /// On the server.
+struct Target {
+    /// On the host, with links as they are.
     path: PathBuf,
     /// As the client gave it. Only this one goes into messages for the client.
     shown: PathBuf,
 }
 
-impl Place {
-    /// The name that the client asks for, which can be that of a link. A path
-    /// such as `dir/..` ends with none.
-    fn name(&self) -> &OsStr {
-        let name = self.shown.file_name().or(self.path.file_name());
-        name.unwrap_or_default()
-    }
-
+impl Target {
     /// An entry of this directory.
     fn join(&self, name: impl AsRef<Path>) -> Self {
         Self {
@@ -191,14 +193,6 @@ impl Place {
     }
 }
 
-/// A directory that is received.
-struct Directory {
-    place: Place,
-    /// Set after everything is in it.
-    mode: Option<u32>,
-    times: Option<Times>,
-}
-
 /// When a file was used and changed last.
 #[derive(Clone, Copy, Debug)]
 struct Times {
@@ -206,31 +200,61 @@ struct Times {
     modified: TimeSpec,
 }
 
-/// The time preservation header of `metadata`. The protocol has no times before
-/// 1970.
-fn times_header(metadata: &std::fs::Metadata) -> String {
-    let (modified, accessed) = (metadata.mtime().max(0), metadata.atime().max(0));
+/// A directory that the client sends. It is not kept open, because a client can
+/// enter thousands of them.
+struct Entered {
+    target: Target,
+    /// Set after everything is in it, because its content would change or need
+    /// them.
+    mode: Option<u32>,
+    times: Option<Times>,
+}
+
+/// A directory that is sent to the client, and what is left of it.
+struct Sent {
+    place: Place,
+    shown: PathBuf,
+    listing: Listing,
+    /// The next part of the list.
+    next: std::vec::IntoIter<Entry>,
+}
+
+impl Sent {
+    /// The next entry, or `None` at the end.
+    async fn next(mut self) -> Result<(Self, std::io::Result<Option<Entry>>), Problem> {
+        /// Reading each entry on its own takes longer.
+        const PART: usize = 100;
+
+        if let Some(entry) = self.next.next() {
+            return Ok((self, Ok(Some(entry))));
+        }
+        blocking(move || {
+            let part = self.listing.part(PART);
+            let entry = part.map(|part| {
+                self.next = part.into_iter();
+                self.next.next()
+            });
+            Ok((self, entry))
+        })
+        .await
+    }
+}
+
+/// The time preservation header. The protocol has no times before 1970.
+fn times_header(stat: &FileStat) -> String {
+    let (modified, accessed) = (stat.st_mtime.max(0), stat.st_atime.max(0));
     format!("T{modified} 0 {accessed} 0\n")
 }
 
 /// Why something failed, for the client. An error that does not come from the
 /// system may contain paths of the server.
-fn reason(error: &anyhow::Error) -> String {
-    if let Some(ForClient(reason)) = error.downcast_ref() {
-        return (*reason).to_string();
-    }
-    let error = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-    error
-        .and_then(reason_of_system)
-        .unwrap_or_else(|| "Permission denied".to_string())
+fn reason(problem: &Problem) -> String {
+    let words = match problem {
+        Problem::Refused => None,
+        Problem::System(error) => reason_of_system(error),
+    };
+    words.unwrap_or_else(|| "Permission denied".to_string())
 }
-
-/// A reason of the server itself, without a path.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct ForClient(&'static str);
 
 /// SCP operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,12 +509,12 @@ pub struct ScpHandler {
     target_path: PathBuf,
     /// Current user information.
     user_info: UserInfo,
-    /// Optional chroot root.
+    /// Optional chroot root, and the filter.
     ///
-    /// `Some(path)` confines all transfers to `path` (chroot semantics).
-    /// `None` (default) runs without chroot: absolute paths are honored
+    /// A root confines all transfers to it (chroot semantics). Without one, SCP
+    /// runs without chroot: absolute paths are honored
     /// verbatim and relative paths resolve from `cwd`. This matches OpenSSH.
-    root_dir: Option<PathBuf>,
+    area: Area,
     /// Base directory for resolving relative client paths.
     ///
     /// Set to the chroot root when chroot is enabled, or to the user's home
@@ -544,7 +568,10 @@ impl ScpHandler {
             mode,
             target_path,
             user_info,
-            root_dir,
+            area: Area {
+                root: root_dir,
+                gate: TransferGate::default(),
+            },
             cwd,
             recursive: false,
             preserve_times: false,
@@ -552,6 +579,12 @@ impl ScpHandler {
             stored_times: None,
             has_errors: false,
         }
+    }
+
+    /// Ask `gate` for each file and directory.
+    pub fn with_filter(mut self, gate: TransferGate) -> Self {
+        self.area.gate = gate;
+        self
     }
 
     /// Create a handler from a parsed SCP command.
@@ -587,14 +620,11 @@ impl ScpHandler {
     /// - Relative paths are joined with `cwd` (user home directory).
     /// - Filesystem permissions remain the access boundary, matching OpenSSH.
     pub fn resolve_path(&self, path: &Path) -> Result<PathBuf> {
-        let resolved = match self.root_dir.as_deref() {
-            Some(root) => {
-                self.inside_root(resolve_chroot_scp(path, root, &self.user_info.username)?)?
-            }
-            None => {
-                let resolved = resolve_no_chroot_scp(path, &self.cwd);
-                std::fs::canonicalize(&resolved).unwrap_or(resolved)
-            }
+        let resolved = self.host_path(path)?;
+        let resolved = match self.area.root.as_deref() {
+            Some(root) => resolve_inside(root, &resolved)
+                .context("Access denied: symlink target outside root")?,
+            None => std::fs::canonicalize(&resolved).unwrap_or(resolved),
         };
         tracing::trace!(
             requested = %path.display(),
@@ -604,21 +634,19 @@ impl ScpHandler {
         Ok(resolved)
     }
 
-    /// The place that `path` reaches, which must be inside the root if there is
-    /// one.
-    fn inside_root(&self, path: PathBuf) -> Result<PathBuf> {
-        let Some(root) = self.root_dir.as_deref() else {
-            return Ok(path);
-        };
-        resolve_inside(root, &path).ok_or_else(|| {
-            tracing::warn!(
-                event = "symlink_escape_attempt",
-                user = %self.user_info.username,
-                path = %path.display(),
-                root = %root.display(),
-                "Security: symlink escape attempt blocked"
-            );
-            anyhow::anyhow!("Access denied: symlink target outside root")
+    /// The path on the host for one of a client, with links as they are.
+    fn host_path(&self, path: &Path) -> Result<PathBuf> {
+        match self.area.root.as_deref() {
+            Some(root) => resolve_chroot_scp(path, root, &self.user_info.username),
+            None => Ok(resolve_no_chroot_scp(path, &self.cwd)),
+        }
+    }
+
+    /// What the client asked for.
+    fn target(&self) -> Result<Target> {
+        Ok(Target {
+            path: self.host_path(&self.target_path)?,
+            shown: self.target_path.clone(),
         })
     }
 
@@ -676,33 +704,21 @@ impl ScpHandler {
 
     /// Run sink mode (receive files from client).
     async fn run_sink(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
-        let mut top = match self.resolve_path(&self.target_path) {
-            Ok(path) => Place {
-                path,
-                shown: self.target_path.clone(),
-            },
-            Err(error) => return self.refuse_path(output, error).await,
+        let mut top = self.target()?;
+        let is_directory = match self.is_target_directory(&top.path).await {
+            Ok(is_directory) => is_directory,
+            Err(problem) => return self.refuse_path(output, problem).await,
         };
-        if !top.path.is_dir() {
-            if self.target_is_directory {
-                // The error for a missing one is that of the system.
-                let error = match fs::metadata(&top.path).await {
-                    Ok(_) => std::io::Error::from_raw_os_error(nix::libc::ENOTDIR),
-                    Err(error) => error,
-                };
-                return self.refuse_path(output, error.into()).await;
-            }
-            if self.target_path.as_os_str().as_bytes().ends_with(b"/") {
-                // `name/` is no name for a new file. The system says so.
-                top.path.push("");
-            }
+        if !is_directory && self.target_path.as_os_str().as_bytes().ends_with(b"/") {
+            // `name/` is no name for a new file. The system says so.
+            top.path.push("");
         }
 
         // Send initial ready signal
         self.send_ok(output).await?;
 
         // The directories that the client is in, without the target.
-        let mut open: Vec<Directory> = Vec::new();
+        let mut entered: Vec<Entered> = Vec::new();
 
         loop {
             // Read until we have a complete line or command
@@ -727,35 +743,49 @@ impl ScpHandler {
                     };
                     // The target is a directory for the files, or the new name
                     // of the only one.
-                    let place = match open.last() {
-                        Some(directory) => directory.place.join(name),
-                        None if top.path.is_dir() => top.join(name),
+                    let target = match entered.last() {
+                        Some(directory) => directory.target.join(name),
+                        None if is_directory => top.join(name),
                         None => top.clone(),
                     };
+                    // Without `-d`, the client does not know whether its target
+                    // is a directory, and a refusal does not say so.
+                    let refused = match entered.is_empty() && !self.target_is_directory {
+                        true => top.shown.clone(),
+                        false => target.shown.clone(),
+                    };
                     if first_byte == b'C' {
-                        self.receive_file(mode, size, place, output, input).await?;
+                        self.receive_file(mode, size, target, &refused, output, input)
+                            .await?;
                         continue;
                     }
                     if !self.recursive {
                         let error = anyhow::anyhow!("Recursive mode not enabled");
                         return self.end_with_error(output, error).await;
                     }
-                    let times = self.stored_times.take();
-                    match self.enter_directory(mode, times, place.clone()).await {
+                    let shown = target.shown.clone();
+                    match self.enter_directory(mode, target).await {
                         Ok(directory) => {
-                            open.push(directory);
+                            entered.push(directory);
                             self.send_ok(output).await?;
                         }
                         // The client leaves it out then.
-                        Err(e) => self.report(output, &place.shown, &e).await?,
+                        Err(Problem::Refused) => {
+                            self.report(output, &refused, &Problem::Refused).await?;
+                        }
+                        Err(problem) => self.report(output, &shown, &problem).await?,
                     }
                 }
                 b'E' => {
                     // End of directory
-                    if let Some(directory) = open.pop()
-                        && let Err(e) = self.leave_directory(&directory).await
+                    if let Some(Entered {
+                        target,
+                        mode,
+                        times,
+                    }) = entered.pop()
+                        && let Err(problem) = self.leave_directory(target.path, mode, times).await
                     {
-                        self.report(output, &directory.place.shown, &e).await?;
+                        self.report(output, &target.shown, &problem).await?;
                         continue;
                     }
                     self.send_ok(output).await?;
@@ -784,10 +814,47 @@ impl ScpHandler {
             }
         }
 
-        if !open.is_empty() {
+        if !entered.is_empty() {
             anyhow::bail!("Connection closed inside a directory");
         }
         self.result()
+    }
+
+    /// Whether the files go into the target. Otherwise it is the name of the only
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// The target is outside the root, or has to be a directory and is none. The
+    /// filter decides later for each file, and somebody who may not look at the
+    /// target does not learn what it is.
+    async fn is_target_directory(&self, path: &Path) -> Result<bool, Problem> {
+        let (area, path) = (self.area.clone(), path.to_path_buf());
+        let has_to_be = self.target_is_directory;
+        blocking(move || {
+            let find = || area.find(Operation::Upload, &path, Last::Follow);
+            let is_directory = match area.root {
+                None => path.is_dir(),
+                Some(_) => {
+                    let stat = find()?.stat(Last::Follow);
+                    stat.is_ok_and(|stat| is_type(&stat, SFlag::S_IFDIR))
+                }
+            };
+            if is_directory || !has_to_be {
+                return Ok(is_directory);
+            }
+            let place = match find() {
+                Err(Problem::Refused) => return Ok(true),
+                place => place?,
+            };
+            if !area.gate.would_allow(Operation::Stat, &place.names, None) {
+                return Ok(true);
+            }
+            // The error for a missing one is that of the system.
+            place.stat(Last::Follow)?;
+            Err(Errno::ENOTDIR.into())
+        })
+        .await
     }
 
     /// The end of a transfer that went on to its end.
@@ -819,22 +886,39 @@ impl ScpHandler {
     /// Receive a single file.
     ///
     /// The client learns of an error of the file, and goes on with the next
-    /// one. Any other error ends the transfer.
+    /// one. Any other error ends the transfer. `refused` is the name for a file
+    /// that the filter refuses.
     async fn receive_file(
         &mut self,
         mode: u32,
         size: u64,
-        place: Place,
+        target: Target,
+        refused: &Path,
         output: &ChannelOutput,
         input: &mut Reader,
     ) -> Result<()> {
         let times = self.stored_times.take();
+        let Target { path, shown } = target;
+        tracing::info!(
+            user = %self.user_info.username,
+            path = %path.display(),
+            size = %size,
+            mode = format!("{:04o}", mode),
+            "Receiving file"
+        );
+
         // The client sends the data only after it knows that there is a place
         // for them.
-        let (mut file, path, mode) = match self.create_file(mode, size, &place.path).await {
+        let (area, new, keeps) = (self.area.clone(), path.clone(), self.preserve_times);
+        let created = blocking(move || Self::create_file(&area, &new, mode, size, keeps)).await;
+        let (file, mode) = match created {
             Ok(created) => created,
-            Err(e) => return self.report(output, &place.shown, &e).await,
+            Err(Problem::Refused) => {
+                return self.report(output, refused, &Problem::Refused).await;
+            }
+            Err(problem) => return self.report(output, &shown, &problem).await,
         };
+        let mut file = File::from_std(file);
         self.send_ok(output).await?;
 
         // Receive file data
@@ -854,24 +938,15 @@ impl ScpHandler {
             written = file.flush().await;
         }
 
-        let changes = Changes {
-            mode,
-            accessed: times.map(|times| times.accessed),
-            modified: times.map(|times| times.modified),
-            ..Changes::default()
-        };
+        let changes = Self::changes(mode, times);
         let file = file.into_std().await;
-        let finished = tokio::task::spawn_blocking(move || {
+        let finished = blocking(move || {
             written?;
-            let target = Target::File(file);
-            changes.apply(&target)?;
+            changes.apply(&Changed::File(file.as_fd()))?;
             // Some file systems tell only now that there is no room.
-            match target {
-                Target::File(file) => Ok(nix::unistd::close(file)?),
-                Target::Path(_) => Ok::<_, std::io::Error>(()),
-            }
+            Ok(nix::unistd::close(file)?)
         });
-        let finished = finished.await.context("Cannot finish the file")?;
+        let finished = finished.await;
 
         // After the data, the client tells whether it could read the whole file,
         // and goes on with the next one.
@@ -879,8 +954,8 @@ impl ScpHandler {
             tracing::warn!(path = %path.display(), %message, "The client could not read all");
             self.has_errors = true;
         }
-        if let Err(error) = finished {
-            return self.report(output, &place.shown, &error.into()).await;
+        if let Err(problem) = finished {
+            return self.report(output, &shown, &problem).await;
         }
 
         // Send success
@@ -895,116 +970,134 @@ impl ScpHandler {
         Ok(())
     }
 
+    /// What is set after the content.
+    fn changes(mode: Option<u32>, times: Option<Times>) -> Changes {
+        Changes {
+            mode,
+            times: times.map(|times| (times.accessed, times.modified)),
+            ..Changes::default()
+        }
+    }
+
     /// Open the file at `path` for new content of this `size`. The result has
     /// the mode that the file gets after its content.
     ///
-    /// As with OpenSSH, a file that is there keeps its mode without `-p`, and a
-    /// new one gets that of the client less the mask of the server. It is never
-    /// open to more users than that, also not before its content is complete.
-    async fn create_file(
-        &self,
+    /// As with OpenSSH, a file that is there keeps its mode unless `keeps_mode`,
+    /// and a new one gets that of the client less the mask of the server. It is
+    /// never open to more users than that, also not before its content is
+    /// complete.
+    fn create_file(
+        area: &Area,
+        path: &Path,
         mode: u32,
         size: u64,
-        path: &Path,
-    ) -> Result<(File, PathBuf, Option<u32>)> {
-        // The name may be that of a link. Without chroot, the OS handles access
-        // checks.
-        let mut target_path = self.inside_root(path.to_path_buf())?;
-        if path.as_os_str().as_bytes().ends_with(b"/") {
-            target_path.push("");
+        keeps_mode: bool,
+    ) -> Result<(std::fs::File, Option<u32>), Problem> {
+        // The name may be that of a link.
+        let place = area.find(Operation::Upload, path, Last::Follow)?;
+        let mut review = area.gate.review();
+        review.check(Operation::Upload, &place.names, None, Some(size))?;
+        if keeps_mode {
+            review.check(Operation::SetStat, &place.names, None, Some(size))?;
         }
+        review.finish();
 
-        tracing::info!(
-            user = %self.user_info.username,
-            path = %target_path.display(),
-            size = %size,
-            mode = format!("{:04o}", mode),
-            "Receiving file"
-        );
-
-        let is_new = fs::metadata(&target_path).await.is_err();
+        let is_new = place.stat(Last::Follow).is_err();
         let until_filled = mode | 0o200;
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(until_filled)
-            .open(&target_path)
-            .await?;
-        let mode = if self.preserve_times {
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
+        let file = place.open_new(flags, until_filled)?;
+        let mode = if keeps_mode {
             Some(mode)
         } else if is_new && mode != until_filled {
-            Some(mode & file.metadata().await?.permissions().mode())
+            Some(mode & permissions(&fstat(&file)?))
         } else {
             None
         };
-        Ok((file, target_path, mode))
+        Ok((file, mode))
     }
 
     /// Enter a directory (create if needed).
-    async fn enter_directory(
-        &self,
-        mode: u32,
-        times: Option<Times>,
-        place: Place,
-    ) -> Result<Directory> {
-        // The name may be that of a link. Without chroot, the OS enforces access
-        // via filesystem perms.
-        let path = self.inside_root(place.path)?;
-        let mut directory = Directory {
-            place: Place {
-                path,
-                shown: place.shown,
-            },
-            mode: None,
-            times,
-        };
-        let path = &directory.place.path;
-
+    async fn enter_directory(&mut self, mode: u32, target: Target) -> Result<Entered, Problem> {
         tracing::debug!(
             user = %self.user_info.username,
-            path = %path.display(),
+            path = %target.path.display(),
             mode = format!("{:04o}", mode),
             "Entering directory"
         );
-
-        // Create directory atomically - handles race conditions safely
-        // If directory already exists, that's fine; we just continue
-        // Without the bits of the owner, nothing could be put into it.
-        let until_filled = mode | 0o700;
-        match DirBuilder::new().mode(until_filled).create(path).await {
-            Ok(()) => {
-                directory.mode = if self.preserve_times {
-                    Some(mode)
-                } else if mode != until_filled {
-                    Some(mode & fs::metadata(path).await?.permissions().mode())
-                } else {
-                    None
-                };
+        let times = self.stored_times.take();
+        let (area, keeps_mode) = (self.area.clone(), self.preserve_times);
+        blocking(move || {
+            // The name may be that of a link.
+            let place = area.find(Operation::CreateDir, &target.path, Last::Follow)?;
+            // Without a filter, creating it tells whether it exists. With one, the
+            // answer tells it only to those who may look.
+            let is_new = !area.gate.is_active()
+                || !area.gate.would_allow(Operation::Stat, &place.names, None)
+                || place.stat(Last::Follow).is_err();
+            let mut review = area.gate.review();
+            if is_new {
+                review.check(Operation::CreateDir, &place.names, None, None)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !fs::metadata(path).await?.is_dir() {
-                    return Err(std::io::Error::from_raw_os_error(nix::libc::ENOTDIR).into());
+            if keeps_mode {
+                review.check(Operation::SetStat, &place.names, None, None)?;
+            }
+            review.finish();
+
+            // Without the bits of the owner, nothing could be put into it.
+            let until_filled = mode | 0o700;
+            let created = match is_new {
+                true => place.create_directory(until_filled),
+                false => Err(Errno::EEXIST.into()),
+            };
+            let later = match created {
+                Ok(()) if keeps_mode => Some(mode),
+                Ok(()) if mode != until_filled => {
+                    Some(mode & permissions(&place.stat(Last::Follow)?))
                 }
-                directory.mode = self.preserve_times.then_some(mode);
-            }
-            Err(e) => return Err(e.into()),
-        }
-
-        Ok(directory)
+                Ok(()) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !is_type(&place.stat(Last::Follow)?, SFlag::S_IFDIR) {
+                        return Err(Errno::ENOTDIR.into());
+                    }
+                    keeps_mode.then_some(mode)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            Ok(Entered {
+                target,
+                mode: later,
+                times,
+            })
+        })
+        .await
     }
 
     /// Give a directory its times and mode, which its content would have
     /// changed or needed.
-    async fn leave_directory(&self, directory: &Directory) -> Result<()> {
-        let path = &directory.place.path;
-        if let Some(times) = directory.times {
-            set_times(path, times.accessed, times.modified)?;
+    async fn leave_directory(
+        &self,
+        path: PathBuf,
+        mode: Option<u32>,
+        times: Option<Times>,
+    ) -> Result<(), Problem> {
+        if mode.is_none() && times.is_none() {
+            return Ok(());
         }
-        if let Some(mode) = directory.mode {
-            fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
-        }
-        Ok(())
+        let area = self.area.clone();
+        // The mode without `-p` belongs to a directory that was made here.
+        let operation = match self.preserve_times {
+            true => Operation::SetStat,
+            false => Operation::CreateDir,
+        };
+        blocking(move || {
+            let place = area.find(operation, &path, Last::Follow)?;
+            // This was reported at the begin of the directory.
+            if !area.gate.would_allow(operation, &place.names, None) {
+                return Err(Problem::Refused);
+            }
+            Ok(Self::changes(mode, times).apply(&Changed::Place(&place))?)
+        })
+        .await
     }
 
     /// The times of a header, which follow its `T`:
@@ -1034,46 +1127,93 @@ impl ScpHandler {
         }
 
         // Resolve the source path, and check if it exists
-        let found = async {
-            let source = self.resolve_path(&self.target_path)?;
-            let metadata = fs::symlink_metadata(&source).await?;
-            anyhow::Ok((source, metadata))
-        };
-        let (path, metadata) = match found.await {
-            Ok(found) => found,
-            Err(error) => return self.refuse_path(output, error).await,
-        };
-        let source = Place {
-            path,
-            shown: self.target_path.clone(),
-        };
-
-        if metadata.is_dir() {
-            if self.recursive {
-                self.send_directory(output, &source, input).await?;
-            } else {
-                let error = std::io::Error::from_raw_os_error(nix::libc::EISDIR);
-                return self.refuse_path(output, error.into()).await;
+        let target = self.target()?;
+        let (area, path) = (self.area.clone(), target.path.clone());
+        let recursive = self.recursive;
+        let found = blocking(move || Self::look(&area, &path, recursive)).await;
+        let (place, is_directory) = match found {
+            Ok((place, Some(is_directory))) => (place, is_directory),
+            Ok((_, None)) => {
+                self.warn(output, &target.shown, NOT_REGULAR).await?;
+                anyhow::bail!("{NOT_REGULAR}");
             }
-        } else if metadata.is_file() {
-            self.send_file(output, &source, input).await?;
+            Err(problem) => return self.refuse_path(output, problem).await,
+        };
+        if is_directory {
+            self.send_directory(output, place, &target.shown, input)
+                .await?;
         } else {
-            let error = ForClient("Not a regular file");
-            return self.refuse_path(output, error.into()).await;
+            self.send_file(output, place, &target.shown, input).await?;
         }
-
         self.result()
+    }
+
+    /// Find something to send, and whether it is a directory. That is `None` for
+    /// what is neither a directory nor a regular file.
+    fn look(area: &Area, path: &Path, recursive: bool) -> Result<(Place, Option<bool>), Problem> {
+        let place = area.find(Operation::Download, path, Last::Follow)?;
+        let refuse = |operation| area.gate.check(operation, &place.names, None);
+        let stat = match place.stat(Last::Follow) {
+            Ok(stat) => stat,
+            Err(error) => {
+                // Whether it exists is no answer for a name that is refused.
+                refuse(Operation::Download)?;
+                return Err(error.into());
+            }
+        };
+        // Neither is what it is instead.
+        let kind = if is_type(&stat, SFlag::S_IFREG) {
+            Some(false)
+        } else if is_type(&stat, SFlag::S_IFDIR) {
+            if !recursive {
+                refuse(Operation::ListDir)?;
+                return Err(Errno::EISDIR.into());
+            }
+            Some(true)
+        } else {
+            refuse(Operation::Download)?;
+            None
+        };
+        Ok((place, kind))
     }
 
     /// Whether the client agrees to the last header. Otherwise it leaves out
     /// this file or directory, and has said why.
-    async fn is_accepted(&mut self, place: &Place, input: &mut Reader) -> Result<bool> {
+    async fn is_accepted(&mut self, shown: &Path, input: &mut Reader) -> Result<bool> {
         let Some(message) = input.answer().await? else {
             return Ok(true);
         };
-        tracing::warn!(path = %place.path.display(), %message, "The client refuses a file");
+        tracing::warn!(path = %shown.display(), %message, "The client refuses a file");
         self.has_errors = true;
         Ok(false)
+    }
+
+    /// Announce a file or directory. The result is that of [`Self::is_accepted`].
+    ///
+    /// The name is the one that the client asked for, also if it is that of a
+    /// link, because the client compares them. A path such as `.` has only a name
+    /// on the host.
+    async fn announce(
+        &mut self,
+        output: &ChannelOutput,
+        kind: char,
+        stat: &FileStat,
+        size: u64,
+        (shown, path): (&Path, &Path),
+        input: &mut Reader,
+    ) -> Result<bool> {
+        // Send time if preserving
+        if self.preserve_times {
+            self.send_data(output, times_header(stat).as_bytes())
+                .await?;
+            if !self.is_accepted(shown, input).await? {
+                return Ok(false);
+            }
+        }
+        let name = shown.file_name().or(path.file_name()).unwrap_or_default();
+        let header = header(kind, permissions(stat), size, name);
+        self.send_data(output, &header).await?;
+        self.is_accepted(shown, input).await
     }
 
     /// Send a single file to the client. It learns of an error of the file. Any
@@ -1081,46 +1221,49 @@ impl ScpHandler {
     async fn send_file(
         &mut self,
         output: &ChannelOutput,
-        place: &Place,
+        place: Place,
+        shown: &Path,
         input: &mut Reader,
     ) -> Result<()> {
-        let path = &place.path;
+        let gate = self.area.gate.clone();
+        let path = place.names.path().to_path_buf();
         // Before the header, so that the client creates no file in vain.
-        let opened = async {
-            let file = File::open(path).await?;
-            let metadata = file.metadata().await?;
-            anyhow::Ok((file, metadata))
-        };
-        let (mut file, metadata) = match opened.await {
+        let opened = blocking(move || {
+            // A file that the filter refuses by its name is not opened. For its
+            // size, the one of the open file counts.
+            let names = &place.names;
+            if gate.uses_sizes() {
+                let size = regular_size(&place.stat(Last::Follow)?);
+                gate.review()
+                    .check(Operation::Download, names, None, size)?;
+            } else {
+                gate.check(Operation::Download, names, None)?;
+            }
+            let file = place.open(OFlag::O_RDONLY)?;
+            let stat = fstat(&file)?;
+            if gate.uses_sizes() {
+                gate.check(Operation::Download, names, regular_size(&stat))?;
+            }
+            Ok((file, stat))
+        });
+        let (file, stat) = match opened.await {
             Ok(opened) => opened,
-            Err(error) => return self.report(output, &place.shown, &error).await,
+            Err(problem) => return self.report(output, shown, &problem).await,
         };
-        let size = metadata.len();
-        let mode = metadata.permissions().mode() & 0o777;
+        let mut file = File::from_std(file);
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
 
         tracing::info!(
             user = %self.user_info.username,
             path = %path.display(),
             size = %size,
-            mode = format!("{:04o}", mode),
             "Sending file"
         );
-
-        // Send time if preserving
-        if self.preserve_times {
-            let times = times_header(&metadata);
-            self.send_data(output, times.as_bytes()).await?;
-            if !self.is_accepted(place, input).await? {
-                return Ok(());
-            }
-        }
-
-        // Send file header
-        let header = header('C', mode, size, place.name());
-        self.send_data(output, &header).await?;
-
-        // Wait for acknowledgment
-        if !self.is_accepted(place, input).await? {
+        let names = (shown, &*path);
+        if !self
+            .announce(output, 'C', &stat, size, names, input)
+            .await?
+        {
             return Ok(());
         }
 
@@ -1132,24 +1275,20 @@ impl ScpHandler {
         while remaining > 0 {
             let count = usize::try_from(remaining).unwrap_or(usize::MAX);
             let part = &mut buffer[..count.min(BUFFER_SIZE)];
-            let count = if failure.is_some() {
-                part.len()
-            } else {
-                let read = file.read(part).await;
-                let error = match read {
-                    Ok(0) => ForClient("The file became shorter while it was sent").into(),
-                    Ok(count) => {
-                        let sending = self.send_data(output, &part[..count]);
-                        input.input.during(sending).await?;
-                        remaining -= count as u64;
-                        continue;
+            let mut count = part.len();
+            if failure.is_none() {
+                failure = match file.read(part).await {
+                    Ok(0) => Some("The file became shorter while it was sent".to_string()),
+                    Ok(read) => {
+                        count = read;
+                        None
                     }
-                    Err(error) => anyhow::Error::from(error),
+                    Err(error) => Some(reason(&error.into())),
                 };
-                failure = Some(error);
-                part.fill(0);
-                part.len()
-            };
+                if failure.is_some() {
+                    part.fill(0);
+                }
+            }
             let sending = self.send_data(output, &part[..count]);
             input.input.during(sending).await?;
             remaining -= count as u64;
@@ -1158,11 +1297,11 @@ impl ScpHandler {
         // Tell whether these were the bytes of the file
         match &failure {
             None => self.send_ok(output).await?,
-            Some(error) => self.report(output, &place.shown, error).await?,
+            Some(reason) => self.warn(output, shown, reason).await?,
         }
 
         // Wait for final acknowledgment
-        if self.is_accepted(place, input).await? && failure.is_none() {
+        if self.is_accepted(shown, input).await? && failure.is_none() {
             tracing::info!(
                 user = %self.user_info.username,
                 path = %path.display(),
@@ -1173,96 +1312,110 @@ impl ScpHandler {
         Ok(())
     }
 
-    /// Send a directory and its contents recursively. The client learns of an
-    /// entry that cannot be sent, and gets the others.
+    /// Send a directory and everything in it. The client learns of an entry that
+    /// cannot be sent, and gets the others.
     async fn send_directory(
         &mut self,
         output: &ChannelOutput,
-        place: &Place,
+        place: Place,
+        shown: &Path,
         input: &mut Reader,
     ) -> Result<()> {
-        let path = &place.path;
-        let opened = async {
-            let metadata = fs::metadata(path).await?;
-            anyhow::Ok((metadata, fs::read_dir(path).await?))
-        };
-        let (metadata, mut entries) = match opened.await {
+        // The directories that the client has entered, as many as a path can have.
+        let first = self.begin_directory(output, place, shown, input).await?;
+        let mut sent = Vec::from_iter(first);
+        while let Some(last) = sent.pop() {
+            let (last, entry) = last.next().await?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.report(output, &last.shown, &error.into()).await?;
+                    None
+                }
+            };
+            let Some((name, stat)) = entry else {
+                // Send end of directory marker
+                self.send_data(output, b"E\n").await?;
+                self.is_accepted(&last.shown, input).await?;
+                continue;
+            };
+            let shown = last.shown.join(&name);
+            let directory = Arc::new(last.listing.as_fd().try_clone_to_owned()?);
+            let entry = last.place.entry(&directory, &name);
+            sent.push(last);
+            let stat = match stat {
+                Ok(stat) => stat,
+                Err(error) => {
+                    self.report(output, &shown, &error.into()).await?;
+                    continue;
+                }
+            };
+            if is_type(&stat, SFlag::S_IFLNK) {
+                // Skipped for security.
+            } else if is_too_long(entry.names.path()) {
+                self.report(output, &shown, &Errno::ENAMETOOLONG.into())
+                    .await?;
+            } else if is_type(&stat, SFlag::S_IFDIR) {
+                sent.extend(self.begin_directory(output, entry, &shown, input).await?);
+            } else if is_type(&stat, SFlag::S_IFREG) {
+                self.send_file(output, entry, &shown, input).await?;
+            } else {
+                // What it is is no answer for a name that is refused.
+                match self
+                    .area
+                    .gate
+                    .check(Operation::Download, &entry.names, None)
+                {
+                    Ok(()) => self.warn(output, &shown, NOT_REGULAR).await?,
+                    Err(refused) => self.report(output, &shown, &refused.into()).await?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Announce a directory. `None` if it is left out with everything in it, and
+    /// one side has told the other why.
+    async fn begin_directory(
+        &mut self,
+        output: &ChannelOutput,
+        place: Place,
+        shown: &Path,
+        input: &mut Reader,
+    ) -> Result<Option<Sent>> {
+        let gate = self.area.gate.clone();
+        let opened = blocking(move || {
+            gate.check(Operation::ListDir, &place.names, None)?;
+            let listing = Listing::new(place.open_directory()?)?;
+            let stat = fstat(&listing)?;
+            Ok((place, listing, stat))
+        });
+        let (place, listing, stat) = match opened.await {
             Ok(opened) => opened,
-            Err(error) => return self.report(output, &place.shown, &error).await,
+            Err(problem) => {
+                self.report(output, shown, &problem).await?;
+                return Ok(None);
+            }
         };
-        let mode = metadata.permissions().mode() & 0o777;
+        let path = place.names.path();
 
         tracing::debug!(
             user = %self.user_info.username,
             path = %path.display(),
-            mode = format!("{:04o}", mode),
             "Sending directory"
         );
-
-        // Send time if preserving
-        if self.preserve_times {
-            let times = times_header(&metadata);
-            self.send_data(output, times.as_bytes()).await?;
-            if !self.is_accepted(place, input).await? {
-                return Ok(());
-            }
+        if !self
+            .announce(output, 'D', &stat, 0, (shown, path), input)
+            .await?
+        {
+            return Ok(None);
         }
-
-        // Send directory header
-        let header = header('D', mode, 0, place.name());
-        self.send_data(output, &header).await?;
-
-        // Wait for acknowledgment
-        if !self.is_accepted(place, input).await? {
-            return Ok(());
-        }
-
-        // Send directory contents
-        loop {
-            let entry = match entries.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(error) => {
-                    self.report(output, &place.shown, &error.into()).await?;
-                    break;
-                }
-            };
-            let entry_place = place.join(entry.file_name());
-            let entry_meta = match fs::symlink_metadata(&entry_place.path).await {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    self.report(output, &entry_place.shown, &error.into())
-                        .await?;
-                    continue;
-                }
-            };
-
-            // Skip symlinks for security
-            if entry_meta.is_symlink() {
-                tracing::debug!(
-                    path = %entry_place.path.display(),
-                    "Skipping symlink"
-                );
-                continue;
-            }
-
-            if entry_meta.is_dir() {
-                // Recurse into subdirectory
-                // Use Box::pin to allow recursion
-                Box::pin(self.send_directory(output, &entry_place, input)).await?;
-            } else if entry_meta.is_file() {
-                self.send_file(output, &entry_place, input).await?;
-            } else {
-                let error = ForClient("Not a regular file").into();
-                self.report(output, &entry_place.shown, &error).await?;
-            }
-        }
-
-        // Send end of directory marker
-        self.send_data(output, b"E\n").await?;
-        self.is_accepted(place, input).await?;
-
-        Ok(())
+        Ok(Some(Sent {
+            place,
+            shown: shown.to_path_buf(),
+            listing,
+            next: Vec::new().into_iter(),
+        }))
     }
 
     /// Send data to the channel.
@@ -1291,28 +1444,44 @@ impl ScpHandler {
         &mut self,
         output: &ChannelOutput,
         shown: &Path,
-        error: &anyhow::Error,
+        problem: &Problem,
     ) -> Result<()> {
+        tracing::debug!(path = ?shown, "{problem}");
+        self.warn(output, shown, &reason(problem)).await
+    }
+
+    /// Like [`Self::report`], with a reason of the server itself.
+    async fn warn(&mut self, output: &ChannelOutput, shown: &Path, reason: &str) -> Result<()> {
         self.has_errors = true;
         tracing::warn!(
             user = %self.user_info.username,
-            path = %shown.display(),
-            "SCP cannot transfer a file: {error:#}"
+            path = ?shown,
+            "SCP cannot transfer a file: {reason}"
         );
         let path = shown.to_string_lossy().replace('\n', "\\^J");
-        let reason = reason(error);
         let message = format!("{}scp: {path}: {reason}\n", char::from(SCP_WARNING));
         self.send_data(output, message.as_bytes()).await
     }
 
     /// Tell the client why the path that it asked for cannot be used, which
     /// ends the transfer.
-    async fn refuse_path(&mut self, output: &ChannelOutput, error: anyhow::Error) -> Result<()> {
+    async fn refuse_path(&mut self, output: &ChannelOutput, problem: Problem) -> Result<()> {
         let path = self.target_path.clone();
-        self.report(output, &path, &error).await?;
-        Err(error)
+        self.report(output, &path, &problem).await?;
+        Err(problem.into())
     }
 }
+
+/// The permission bits that the protocol has.
+fn permissions(stat: &FileStat) -> u32 {
+    // The type of `st_mode` depends on the system.
+    #[allow(clippy::useless_conversion)]
+    let mode = u32::from(stat.st_mode);
+    mode & 0o777
+}
+
+/// Only files and directories can be copied.
+const NOT_REGULAR: &str = "Not a regular file";
 
 #[cfg(test)]
 mod tests {

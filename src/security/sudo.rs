@@ -108,9 +108,12 @@ impl SudoPassword {
     /// # Security Note
     /// Returns a `Zeroizing<Vec<u8>>` to ensure the copy is also cleared from memory.
     pub fn with_newline(&self) -> Zeroizing<Vec<u8>> {
-        let mut bytes = self.inner.expose_secret().as_bytes().to_vec();
+        let password = self.as_bytes();
+        // Growing later would leave a copy behind that nothing clears.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+        bytes.extend_from_slice(password);
         bytes.push(b'\n');
-        Zeroizing::new(bytes)
+        bytes
     }
 
     /// Check if the password is empty.

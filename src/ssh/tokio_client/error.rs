@@ -416,6 +416,14 @@ pub enum Error {
     /// The text of the server, without control characters.
     #[error("The server closed the connection: {0}")]
     ClosedByServer(String),
+    /// The server refused what the session is for, such as a subsystem that it
+    /// does not have, or a terminal that was asked for.
+    #[error("{0} request failed: the server refused it")]
+    RequestRefused(&'static str),
+    /// A session on the connection of a control master ended without an exit
+    /// status. The text comes from the master.
+    #[error("{0}")]
+    SharedSessionFailed(String),
     #[error("Host key verification failed")]
     ServerCheckFailed,
     /// The host key is refused for a reason that has no error of its own.
@@ -664,6 +672,8 @@ impl Error {
                 | Self::CommandDidntExit
                 | Self::CommandEndedBySignal(_)
                 | Self::ClosedByServer(_)
+                | Self::RequestRefused(_)
+                | Self::SharedSessionFailed(_)
                 | Self::ServerCheckFailed
                 | Self::HostKeyRefused(_)
                 | Self::HostKeyTypeMismatch { .. }

@@ -377,8 +377,9 @@ pub struct ScpConfig {
 pub struct FilterConfig {
     /// Enable file transfer filtering.
     ///
-    /// This version has no filter for transfers, so the server does not start
-    /// when this is set.
+    /// The filter covers the built-in SFTP subsystem and the built-in SCP, and
+    /// not commands and shells. The server does not start with a rule that is
+    /// wrong or could never match.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
@@ -407,15 +408,17 @@ pub struct FilterRule {
     #[serde(default)]
     pub name: Option<String>,
 
-    /// Glob pattern to match against file paths.
+    /// Glob pattern with `*`, `?` and `[...]`. All conditions of a rule must
+    /// match.
     ///
-    /// Example: "*.exe" matches all executable files
+    /// Without a `/` it is compared with the name of the file, otherwise with
+    /// the whole path. `*` also matches `/`. Example: "*.exe"
     #[serde(default)]
     pub pattern: Option<String>,
 
-    /// Path prefix to match.
+    /// Absolute path on the host, which matches itself and all below it.
     ///
-    /// Example: "/tmp/" matches all files in /tmp
+    /// Links in it are resolved at the start. Example: "/tmp"
     #[serde(default)]
     pub path_prefix: Option<String>,
 
@@ -434,7 +437,8 @@ pub struct FilterRule {
 
     /// Minimum file size in bytes.
     ///
-    /// Files smaller than this size will not match.
+    /// Files smaller than this size, and what is no regular file, will not
+    /// match.
     #[serde(
         default,
         deserialize_with = "crate::utils::yaml_scalar::lenient_option"
@@ -443,7 +447,8 @@ pub struct FilterRule {
 
     /// Maximum file size in bytes.
     ///
-    /// Files larger than this size will not match.
+    /// Files larger than this size, and what is no regular file, will not
+    /// match. An SFTP upload begins with an empty file.
     #[serde(
         default,
         deserialize_with = "crate::utils::yaml_scalar::lenient_option"
@@ -462,7 +467,8 @@ pub struct FilterRule {
     /// Operations this rule applies to.
     ///
     /// If not specified, the rule applies to all operations.
-    /// Valid values: upload, download, delete, rename, createdir, listdir
+    /// Valid values: upload, download, delete, rename, createdir, listdir,
+    /// stat, setstat, symlink, readlink
     #[serde(default)]
     pub operations: Option<Vec<String>>,
 

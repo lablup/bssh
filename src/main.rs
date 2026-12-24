@@ -257,7 +257,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         cli = Cli::parse_from(&effective_args);
     }
     bssh::utils::diagnostics::set_quiet_warnings(cli.quiet);
-    let background_worker = BackgroundWorker::from_environment()?;
+    let mut background_worker = BackgroundWorker::from_environment()?;
+    if let Some(worker) = &mut background_worker {
+        worker.follow_supervisor().await?;
+    }
     // Migration notices are human-facing. Keep redirected stderr and `-E`
     // logs byte-transparent for OpenSSH-compatible scripts and protocols.
     if background_worker.is_none() && cli.log_file.is_none() && std::io::stderr().is_terminal() {
