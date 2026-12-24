@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 #[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
+#[path = "common/own_server.rs"]
+mod own_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{AnyKey, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
@@ -795,13 +797,11 @@ fn settings_that_are_not_used_are_reported() {
         assert!(errors.contains(key), "{change}: no {key} in {errors}");
 
         let port = unused_port::unused_port().to_string();
-        let mut server = Running::start(files.program(&["-c", "config", "-p", &port]));
-        server.wait_for(key, |server| server.stderr.text().contains(key));
-        let end = Instant::now() + LIMIT;
-        while TcpStream::connect(("127.0.0.1", port.parse().unwrap())).is_err() {
-            assert!(Instant::now() < end, "{}", server.shown());
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let mut server = Running::start(files.program(&["-v", "-c", "config", "-p", &port]));
+        server.wait_for(key, |server| {
+            let log = server.stderr.text();
+            log.contains(key) && log.contains("SSH server listening")
+        });
     }
 
     files.configure(json!({ "sftp": { "root": directory }, "scp": { "enabled": false } }));
@@ -1046,17 +1046,10 @@ async fn the_builder_has_no_setting_without_an_effect() {
         return;
     }
     let config = builder().banner("Only for tests\n").build();
-    let port = unused_port::unused_port();
-    let server =
-        tokio::spawn(async move { BsshServer::new(config).run_at(("127.0.0.1", port)).await });
-    let mut ssh = files.client("ssh", port);
+    let (address, server) = own_server::start(config).await;
+    let mut ssh = files.client("ssh", address.port());
     ssh.arg(format!("{USER}@127.0.0.1")).args(["-s", "none"]);
-    let shown = tokio::task::spawn_blocking(move || {
-        wait_until("no server", || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
-        run(ssh).2
-    });
+    let shown = tokio::task::spawn_blocking(move || run(ssh).2);
     let shown = shown.await.unwrap();
     assert!(shown.contains("Only for tests"), "{shown}");
     server.abort();

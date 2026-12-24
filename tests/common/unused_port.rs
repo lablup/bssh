@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A port that nothing uses.
 ///
+/// Another process can still take it before the caller does, so only the program
+/// that is to use it can tell that it has it: a connection can be to the other one.
+/// Whoever starts a server tries again if [`is_taken`].
+///
 /// It is not from the range that the system takes ports from by itself, for a
 /// connection or for port 0. Otherwise another test could get it before the
 /// caller uses it.
@@ -36,4 +40,10 @@ pub fn unused_port() -> u16 {
         }
     }
     panic!("there is no unused port");
+}
+
+/// Whether a server says that something else has its port.
+#[allow(dead_code)]
+pub fn is_taken(log: &str) -> bool {
+    log.contains("Address already in use")
 }

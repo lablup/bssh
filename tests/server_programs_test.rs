@@ -664,3 +664,13 @@ fn the_path_of_a_transfer_may_have_quotes() {
     assert!(errors.contains("Only one path"), "{errors}");
     assert_eq!(std::fs::read(&target).unwrap(), b"content");
 }
+
+/// The tests take another port then, and do not talk to the other server.
+#[test]
+fn a_server_on_a_port_in_use_is_not_the_one_that_answers() {
+    let first = Server::start(json!({}));
+    let files = Files::new();
+    files.configure(json!({}));
+    let port = first.address.port();
+    assert!(Server::start_on(port, &files, |_| {}).is_none());
+}

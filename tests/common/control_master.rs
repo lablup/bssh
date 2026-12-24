@@ -21,7 +21,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use tokio::io::AsyncWriteExt as _;
 
 use super::terminal::Workspace;
-use super::unused_port::unused_port;
+use super::unused_port::{is_taken, unused_port};
 
 /// Far more than everything here takes, for busy machines.
 pub const LIMIT: Duration = Duration::from_secs(40);
@@ -109,9 +109,15 @@ impl Setup {
 
     /// `settings` are lines for the configuration, which win over the usual ones.
     pub fn start_server_with(&mut self, name: &str, settings: &str) -> u16 {
+        (0..5)
+            .find_map(|_| self.start_server_on(unused_port(), name, settings))
+            .expect("sshd found no free port")
+    }
+
+    /// `None` if another process has taken the port.
+    pub fn start_server_on(&mut self, port: u16, name: &str, settings: &str) -> Option<u16> {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         self.work.write_key(&format!("{name}_key"), &key);
-        let port = unused_port();
         let root = self.work.root.display();
         let config = self.work.write_private(
             &format!("{name}_config"),
@@ -122,20 +128,28 @@ impl Setup {
                  Subsystem marker /bin/echo subsystem\nSetEnv SERVER={name} HOME={root}\n"
             ),
         );
-        let server = Command::new(SSHD)
+        let log = self.path(&format!("{name}_log"));
+        let _ = std::fs::remove_file(&log);
+        let mut server = Command::new(SSHD)
             .arg("-D")
             .arg("-f")
             .arg(config)
             .arg("-E")
-            .arg(self.path(&format!("{name}_log")))
+            .arg(&log)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let shown = || std::fs::read_to_string(&log).unwrap_or_default();
+        let is_listening = || shown().contains("Server listening on");
+        wait_until(|| is_listening() || server.try_wait().unwrap().is_some());
+        if !is_listening() {
+            assert!(is_taken(&shown()), "{}", shown());
+            return None;
+        }
         self.servers.push(server);
-        wait_until(|| connect(port).is_some());
-        port
+        Some(port)
     }
 
     pub async fn start_master(&self, mode: &[&str], environment: &[(&str, &str)]) {
