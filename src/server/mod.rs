@@ -102,6 +102,19 @@ pub fn raise_open_file_limit() {
     }
 }
 
+/// Keep the memory of this process, which has the host keys, from clients that
+/// may open files in `/proc`, as `sftp-server` of OpenSSH does. Programs that it
+/// starts are not changed.
+///
+/// This is for programs that are only a server, such as `bssh-server`. They leave
+/// no core dump then. It does nothing on systems other than Linux.
+pub fn protect_memory() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = nix::sys::prctl::set_dumpable(false) {
+        tracing::warn!("Cannot protect the memory of the server: {error}");
+    }
+}
+
 /// The main SSH server struct.
 ///
 /// `BsshServer` manages the SSH server lifecycle, including accepting

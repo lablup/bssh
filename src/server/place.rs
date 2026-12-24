@@ -27,11 +27,11 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat, readlinkat, renameat};
@@ -68,6 +68,10 @@ const SEARCH: OFlag = OFlag::from_bits_retain(libc::O_SEARCH);
 )))]
 const SEARCH: OFlag = OFlag::O_RDONLY;
 
+/// How long an open waits for a program that has a lease on the file. Linux takes
+/// the lease back after 45 seconds, if nobody changed that.
+const LEASE_TIME: Duration = Duration::from_secs(60);
+
 /// What to do with a symbolic link at the end of a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Last {
@@ -78,23 +82,19 @@ pub(super) enum Last {
 }
 
 /// Why a client cannot use a file.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum Problem {
     /// The filter refuses it.
+    #[error("Permission denied")]
     Refused,
     /// The system does, or the file is outside the root.
-    System(io::Error),
+    #[error(transparent)]
+    System(#[from] io::Error),
 }
 
 impl From<Refused> for Problem {
     fn from(_: Refused) -> Self {
         Self::Refused
-    }
-}
-
-impl From<io::Error> for Problem {
-    fn from(error: io::Error) -> Self {
-        Self::System(error)
     }
 }
 
@@ -198,6 +198,10 @@ impl Area {
             check(&mut review, &old.names, &new.names, size)?;
             let entries = old.each_below(|path, stat| {
                 let (old, new) = (old.names.join(path), new.names.join(path));
+                // No request can use such a path, and rules for it take long.
+                if is_too_long(old.path()) || is_too_long(new.path()) {
+                    return Err(Errno::ENAMETOOLONG.into());
+                }
                 check(&mut review, &old, &new, regular_size(stat)).map_err(Problem::from)
             });
             match entries {
@@ -265,14 +269,93 @@ pub(super) struct Place {
     pub names: Names,
 }
 
-/// The parts of a path. `..` stays, because it depends on the links before.
+/// The parts of a path, the last one first. `..` stays, because it depends on the
+/// links before.
 fn parts(path: &Path) -> Vec<OsString> {
     let parts = path.components().rev().filter_map(|part| match part {
         Component::Normal(name) => Some(name.to_os_string()),
         Component::ParentDir => Some("..".into()),
         _ => None,
     });
-    parts.collect()
+    // What has a slash behind it has to be a directory.
+    let text = path.as_os_str().as_bytes();
+    let is_directory = text.ends_with(b"/") || text.ends_with(b"/.");
+    let last = is_directory.then(|| ".".into());
+    last.into_iter().chain(parts).collect()
+}
+
+/// Whether the system would refuse this path if a client gave it.
+pub(super) fn is_too_long(path: &Path) -> bool {
+    path.as_os_str().len() >= MAX_PATH
+}
+
+/// The directories on the way to a file, each opened in the one before and never
+/// through a link.
+///
+/// Of a long way, only the first and the last ones stay open, because all
+/// connections share the descriptors of the server. The others are opened again
+/// by their names when they are needed.
+struct Way {
+    top: Arc<OwnedFd>,
+    top_path: PathBuf,
+    flags: OFlag,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    name: OsString,
+    path: PathBuf,
+    open: Option<Arc<OwnedFd>>,
+}
+
+impl Way {
+    /// So many of the last directories stay open. Tests use short paths.
+    const OPEN: usize = if cfg!(test) { 2 } else { 16 };
+
+    /// `access` is for the directories below `top`.
+    fn new(top: OwnedFd, top_path: PathBuf, access: OFlag) -> Self {
+        Self {
+            top: Arc::new(top),
+            top_path,
+            flags: access | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
+            steps: Vec::new(),
+        }
+    }
+
+    /// The path of the last directory.
+    fn path(&self) -> &Path {
+        let last = self.steps.last();
+        last.map_or(&self.top_path, |step| &step.path)
+    }
+
+    /// The last directory.
+    fn directory(&mut self) -> nix::Result<Arc<OwnedFd>> {
+        let is_open = |step: &Step| step.open.is_some();
+        let closed = self.steps.iter().rposition(is_open).map_or(0, |at| at + 1);
+        let open = closed.checked_sub(1).map(|at| &self.steps[at].open);
+        let mut directory = Arc::clone(open.and_then(Option::as_ref).unwrap_or(&self.top));
+        let count = self.steps.len();
+        for (index, step) in self.steps.iter_mut().enumerate().skip(closed) {
+            let next = open_at(directory.as_fd(), &step.name, self.flags)?;
+            directory = Arc::new(next);
+            if index + Self::OPEN >= count {
+                step.open = Some(Arc::clone(&directory));
+            }
+        }
+        Ok(directory)
+    }
+
+    /// Go on to a directory in the last one.
+    fn enter(&mut self, name: OsString, directory: OwnedFd, path: PathBuf) {
+        self.steps.push(Step {
+            name,
+            path,
+            open: Some(Arc::new(directory)),
+        });
+        if let Some(index) = self.steps.len().checked_sub(Self::OPEN + 1) {
+            self.steps[index].open = None;
+        }
+    }
 }
 
 fn open_at(directory: BorrowedFd<'_>, name: &OsStr, flags: OFlag) -> nix::Result<OwnedFd> {
@@ -326,16 +409,27 @@ fn last_path_on_disk(_directory: &OwnedFd, _name: &OsStr) -> nix::Result<Option<
 }
 
 /// Whether files have other names than their own in here: by their number, as in
-/// `/.vol` of macOS, or as the open files of this server, as in `/dev/fd`. On
-/// Linux the latter are links, which are followed as all others.
+/// `/.vol` of macOS, or as the open files of this server, as in `/dev/fd`. On Linux
+/// the latter is in the directory of this process in `/proc`, with its memory.
 fn has_other_names(parent: &Path, name: &OsStr) -> bool {
-    let names: &[&str] = match parent.to_str() {
-        Some("/") if cfg!(target_os = "macos") => &[".vol", ".file", ".nofollow", ".resolve"],
-        Some("/dev") if cfg!(not(any(target_os = "linux", target_os = "android"))) => &["fd"],
-        _ => &[],
-    };
-    let name = name.to_string_lossy();
-    names.iter().any(|other| name.eq_ignore_ascii_case(other))
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let is_number = name.as_bytes().iter().all(u8::is_ascii_digit);
+        // Each thread has such a directory as well.
+        parent == Path::new("/proc")
+            && is_number
+            && Path::new("/proc/self/task").join(name).exists()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let names: &[&str] = match parent.to_str() {
+            Some("/") if cfg!(target_os = "macos") => &[".vol", ".file", ".nofollow", ".resolve"],
+            Some("/dev") => &["fd"],
+            _ => &[],
+        };
+        let name = name.to_string_lossy();
+        names.iter().any(|other| name.eq_ignore_ascii_case(other))
+    }
 }
 
 impl Place {
@@ -354,35 +448,34 @@ impl Place {
         let mut names = Names::new(normalize_path(&path));
         let mut pending = parts(&path);
         let top = open_at(AT_FDCWD, OsStr::new("/"), SEARCH | OFlag::O_DIRECTORY)?;
-        let mut directories = vec![(top, PathBuf::from("/"))];
+        let mut way = Way::new(top, "/".into(), SEARCH);
         let mut links = 0;
         while let Some(name) = pending.pop() {
             if name == ".." {
                 // The one above the top is the top.
-                if directories.len() > 1 {
-                    directories.pop();
-                }
+                way.steps.pop();
+                continue;
+            }
+            // All before the last part are opened as directories.
+            if name == "." {
                 continue;
             }
             let is_last = pending.is_empty();
-            let Some((directory, parent)) = directories.last() else {
-                return Err(Errno::ENOENT.into());
-            };
-            if has_other_names(parent, &name) {
+            let directory = way.directory()?;
+            if has_other_names(way.path(), &name) {
                 return Err(Errno::EACCES.into());
             }
-            let here = parent.join(&name);
-            // Each directory on the way takes a descriptor.
-            if here.as_os_str().len() >= MAX_PATH {
+            let here = way.path().join(&name);
+            // Links could make it longer without an end.
+            if is_too_long(&here) {
                 return Err(Errno::ENAMETOOLONG.into());
             }
             let mut is_missing = false;
             if !is_last {
-                let flags = SEARCH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-                match open_at(directory.as_fd(), &name, flags) {
+                match open_at(directory.as_fd(), &name, way.flags) {
                     Ok(next) => {
                         let here = path_on_disk(&next, here)?;
-                        directories.push((next, here));
+                        way.enter(name, next, here);
                         continue;
                     }
                     Err(Errno::ENOENT) => is_missing = true,
@@ -392,7 +485,7 @@ impl Place {
                 }
             }
             let target = match (is_missing, is_last && last == Last::Keep) {
-                (false, false) => match readlinkat(directory, &*name) {
+                (false, false) => match readlinkat(&directory, &*name) {
                     Ok(target) => Some(target),
                     Err(Errno::EINVAL) if is_last => None,
                     Err(Errno::EINVAL) => return Err(Errno::ENOTDIR.into()),
@@ -415,13 +508,14 @@ impl Place {
                 names.push(normalize_path(&through));
                 let target = Path::new(&target);
                 if target.is_absolute() {
-                    directories.truncate(1);
+                    way.steps.clear();
                 }
                 pending.extend(parts(target));
                 continue;
             }
             if is_missing {
                 // The rest is what a client would have to create.
+                pending.retain(|name| name != ".");
                 pending.reverse();
                 if pending.iter().any(|name| name == "..") {
                     return Err(Errno::ENOENT.into());
@@ -435,21 +529,19 @@ impl Place {
                 });
             }
             names.push(here);
-            let (directory, _) = directories.pop().ok_or(Errno::ENOENT)?;
             if let Some(path) = last_path_on_disk(&directory, &name)? {
                 names.push(path);
             }
             return Ok(Self {
-                directory: Directory::Open(Arc::new(directory)),
+                directory: Directory::Open(directory),
                 name,
                 names,
             });
         }
-        // The path is `/`, or a link ended with `..`.
-        let (directory, path) = directories.pop().ok_or(Errno::ENOENT)?;
-        names.push(path);
+        // The path is `/`, or it ended with a slash, or a link with `..`.
+        names.push(way.path().to_path_buf());
         Ok(Self {
-            directory: Directory::Open(Arc::new(directory)),
+            directory: Directory::Open(way.directory()?),
             name: ".".into(),
             names,
         })
@@ -489,21 +581,28 @@ impl Place {
         if self.is_followed() {
             flags |= OFlag::O_NOFOLLOW;
         }
+        flags |= OFlag::O_NONBLOCK;
         let (directory, name) = self.at()?;
-        let file = match create_at(directory, name, flags | OFlag::O_NONBLOCK, mode) {
-            // Another program has a lease on this file, which the system takes
-            // back while we wait.
-            Err(Errno::EWOULDBLOCK) if regular_size(&self.stat(Last::Follow)?).is_some() => {
-                create_at(directory, name, flags, mode)
+        let end = Instant::now() + LEASE_TIME;
+        loop {
+            match create_at(directory, name, flags, mode) {
+                // Another program has a lease on this file, which the system takes
+                // back meanwhile. Without the flag, this would wait for ever if a
+                // pipe took the place of the file.
+                Err(Errno::EWOULDBLOCK)
+                    if Instant::now() < end
+                        && regular_size(&self.stat(Last::Follow)?).is_some() =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return Ok(result?.into()),
             }
-            result => result,
-        };
-        Ok(file?.into())
+        }
     }
 
-    pub(super) fn open_directory(&self) -> io::Result<Arc<OwnedFd>> {
+    pub(super) fn open_directory(&self) -> io::Result<OwnedFd> {
         let directory = self.open(OFlag::O_RDONLY | OFlag::O_DIRECTORY)?;
-        Ok(Arc::new(directory.into()))
+        Ok(directory.into())
     }
 
     pub(super) fn stat(&self, last: Last) -> io::Result<FileStat> {
@@ -587,48 +686,70 @@ impl Place {
         if !is_type(&self.stat(Last::Keep)?, SFlag::S_IFDIR) {
             return Ok(());
         }
-        let top = self.open_directory()?;
-        let mut pending = vec![PathBuf::new()];
-        while let Some(path) = pending.pop() {
-            // Opened again from the top, so that a deep tree does not take all
-            // descriptors.
-            let mut directory = Arc::clone(&top);
-            for name in &path {
-                let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-                directory = Arc::new(open_at(directory.as_fd(), name, flags)?);
-            }
-            for (name, stat) in entries(&directory)? {
-                let (path, stat) = (path.join(name), stat?);
-                check(&path, &stat)?;
+        let mut way = Way::new(self.open_directory()?, PathBuf::new(), OFlag::O_RDONLY);
+        // The names of directories, and how many are on the way to each.
+        let mut pending = Vec::new();
+        loop {
+            let depth = way.steps.len();
+            let mut listing = Listing::new(way.directory()?.try_clone()?)?;
+            while let Some((name, stat)) = listing.next()? {
+                let stat = stat?;
+                check(&way.path().join(&name), &stat)?;
                 if is_type(&stat, SFlag::S_IFDIR) {
-                    pending.push(path);
+                    pending.push((depth, name));
                 }
             }
+            let Some((depth, name)) = pending.pop() else {
+                return Ok(());
+            };
+            way.steps.truncate(depth);
+            let next = open_at(way.directory()?.as_fd(), &name, way.flags)?;
+            let path = way.path().join(&name);
+            way.enter(name, next, path);
         }
-        Ok(())
     }
 }
 
 /// An entry of a directory, with what it is.
-type Entry = (OsString, nix::Result<FileStat>);
+pub(super) type Entry = (OsString, nix::Result<FileStat>);
 
-/// What is in a directory, without `.` and `..`. An entry that was removed in the
-/// meantime is left out.
-pub(super) fn entries(directory: &OwnedFd) -> io::Result<Vec<Entry>> {
-    let mut reader = nix::dir::Dir::from_fd(directory.try_clone()?)?;
-    let mut entries = Vec::new();
-    for entry in reader.iter() {
-        let entry = entry?;
-        let name = OsStr::from_bytes(entry.file_name().to_bytes());
-        if name == "." || name == ".." {
-            continue;
-        }
-        let stat = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW);
-        if stat != Err(Errno::ENOENT) {
-            entries.push((name.to_os_string(), stat));
-        }
+/// Reads an open directory in parts, because it may have millions of entries.
+pub(super) struct Listing(nix::dir::OwningIter);
+
+impl Listing {
+    pub(super) fn new(directory: OwnedFd) -> io::Result<Self> {
+        Ok(Self(nix::dir::Dir::from_fd(directory)?.into_iter()))
     }
-    Ok(entries)
+
+    /// The next entry without `.` and `..`, or `None` at the end. An entry that was
+    /// removed in the meantime is left out.
+    pub(super) fn next(&mut self) -> io::Result<Option<Entry>> {
+        while let Some(entry) = self.0.next() {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            let stat = fstatat(self.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW);
+            if stat != Err(Errno::ENOENT) {
+                return Ok(Some((name.to_os_string(), stat)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Up to `most` entries, and none only at the end.
+    pub(super) fn part(&mut self, most: usize) -> io::Result<Vec<Entry>> {
+        let entries = std::iter::from_fn(|| self.next().transpose());
+        entries.take(most).collect()
+    }
+}
+
+impl AsFd for Listing {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: the directory is open as long as `self` is.
+        unsafe { BorrowedFd::borrow_raw(self.0.as_raw_fd()) }
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +779,7 @@ mod tests {
             ("to-b/..", "ends-above"),
             ("loop", "loop"),
             ("a/file/", "slash"),
+            ("a/file/.", "dot"),
         ] {
             symlink(target, base.join(link)).unwrap();
         }
@@ -677,11 +799,21 @@ mod tests {
             ("loop", Last::Keep, Some("loop")),
             ("loop", Last::Follow, None),
             ("a/file/x", Last::Follow, None),
+            // Only a directory can have a slash behind it.
+            ("a/file/", Last::Follow, None),
+            ("slash", Last::Follow, None),
+            ("dot", Last::Follow, None),
+            ("slash", Last::Keep, Some("slash")),
+            ("to-b/", Last::Keep, Some("a/b")),
+            ("to-b/.", Last::Follow, Some("a/b")),
+            ("x/y/", Last::Follow, Some("x/y")),
         ] {
             let place = Place::find(&base.join(path), last);
             let place = place.map(|place| place.names.path().to_path_buf()).ok();
             assert_eq!(place, expected.map(|path| base.join(path)), "{path}");
+            // On macOS, a file may have a slash behind it for `canonicalize`.
             if last == Last::Follow
+                && base.join(path).metadata().is_ok()
                 && let Ok(real) = std::fs::canonicalize(base.join(path))
             {
                 assert_eq!(place, Some(real), "{path}");
@@ -933,6 +1065,42 @@ mod tests {
         assert_eq!(error, Some(Some(libc::ENAMETOOLONG)));
     }
 
+    /// Only the last directories on the way are open. The others are opened again,
+    /// and never through a link.
+    #[test]
+    fn a_way_opens_its_directories_again() {
+        let (_guard, base) = directory();
+        std::fs::create_dir_all(base.join("a/b/c/d/e")).unwrap();
+        let top = open_at(AT_FDCWD, base.as_os_str(), SEARCH | OFlag::O_DIRECTORY).unwrap();
+        let mut way = Way::new(top, PathBuf::new(), SEARCH);
+        let names = ["a", "b", "c", "d", "e"];
+        for name in names {
+            let next = open_at(
+                way.directory().unwrap().as_fd(),
+                OsStr::new(name),
+                way.flags,
+            );
+            let path = way.path().join(name);
+            way.enter(name.into(), next.unwrap(), path);
+        }
+        let open = |way: &Way| {
+            let steps = way.steps.iter().filter(|step| step.open.is_some());
+            steps.map(|step| step.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(open(&way), ["d", "e"]);
+        way.steps.truncate(3);
+        assert_eq!(open(&way), [""; 0]);
+        let number = |directory: Arc<OwnedFd>| nix::sys::stat::fstat(&directory).unwrap().st_ino;
+        let expected = nix::sys::stat::stat(&base.join("a/b/c")).unwrap().st_ino;
+        assert_eq!(number(way.directory().unwrap()), expected);
+        assert_eq!(open(&way), ["b", "c"]);
+
+        way.steps.truncate(1);
+        std::fs::rename(base.join("a"), base.join("moved")).unwrap();
+        symlink("moved", base.join("a")).unwrap();
+        assert!(way.directory().is_err());
+    }
+
     /// Opening a named pipe waits for its other end, unless it is told not to.
     #[test]
     fn nothing_waits_for_the_other_end_of_a_pipe() {
@@ -982,5 +1150,161 @@ mod tests {
         let content = std::io::read_to_string(place.open(OFlag::O_RDONLY).unwrap()).unwrap();
         assert_eq!(content, "x");
         set("closed", 0o700);
+    }
+
+    /// Paths and links at random, compared with what the system does with them:
+    /// the same file, or an error of the same kind. With a root, nothing outside
+    /// is found, and everything that needs no way through the outside is.
+    /// `BSSH_TEST_TREES` is the number of trees for a longer run.
+    #[test]
+    fn random_paths_lead_where_the_system_leads() {
+        use rand::RngExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+
+        fn below(directory: &Path, found: &mut Vec<u64>) {
+            found.push(directory.symlink_metadata().unwrap().ino());
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                match path.symlink_metadata().unwrap().is_dir() {
+                    true => below(&path, found),
+                    false => found.push(path.symlink_metadata().unwrap().ino()),
+                }
+            }
+        }
+
+        let trees = std::env::var("BSSH_TEST_TREES").ok();
+        let trees = trees.map_or(20, |trees| trees.parse().unwrap());
+        let mut random = rand::rng();
+        let (mut found, mut refused, mut other) = (0, 0, 0);
+        for _ in 0..trees {
+            let (_guard, base) = directory();
+            let root = base.join("root");
+            std::fs::create_dir(&root).unwrap();
+            let mut directories = vec![base.clone(), root.clone()];
+            let path = |random: &mut rand::rngs::ThreadRng, special: bool| {
+                let mut path = String::new();
+                for _ in 0..random.random_range(1..6) {
+                    path += match random.random_range(0..12) {
+                        0..3 if special => "../",
+                        3 if special => "./",
+                        4 => "root/",
+                        _ => "",
+                    };
+                    path += NAMES[random.random_range(0..NAMES.len())];
+                    path += "/";
+                }
+                if !special || random.random_range(0..8) > 0 {
+                    path.pop();
+                }
+                path
+            };
+            for _ in 0..random.random_range(5..40) {
+                let parent = &directories[random.random_range(0..directories.len())];
+                let new = parent.join(NAMES[random.random_range(0..NAMES.len())]);
+                // Some of them exist already.
+                match random.random_range(0..10) {
+                    0..4 => {
+                        if std::fs::create_dir(&new).is_ok() {
+                            directories.push(new);
+                        }
+                    }
+                    4 => drop(File::create_new(&new)),
+                    kind => {
+                        let target = PathBuf::from(path(&mut random, true));
+                        let target = match kind {
+                            9 => base.join(target),
+                            _ => target,
+                        };
+                        let _ = symlink(target, &new);
+                    }
+                }
+            }
+            let mut inside = Vec::new();
+            below(&root, &mut inside);
+            let inside: std::collections::HashSet<_> = inside.into_iter().collect();
+            let area = Area {
+                root: Some(root.clone()),
+                gate: TransferGate::default(),
+            };
+            for _ in 0..200 {
+                let top = [&base, &root][random.random_range(0..2)];
+                let path = top.join(path(&mut random, false));
+                for last in [Last::Follow, Last::Keep] {
+                    let system = match last {
+                        Last::Follow => path.metadata(),
+                        Last::Keep => path.symlink_metadata(),
+                    };
+                    let what = || format!("{last:?} {} in {}", path.display(), base.display());
+                    let place = Place::find(&path, last);
+                    let here = place.as_ref().map(|place| place.stat(last));
+                    match (&system, here) {
+                        (Ok(system), Ok(Ok(here))) => assert_eq!(here.st_ino, system.ino()),
+                        (Err(system), Ok(Err(here))) => {
+                            assert_eq!(here.kind(), system.kind(), "{}", what());
+                            // A new file would be there.
+                            let real = super::super::confine::real_path(&path);
+                            if let (Last::Follow, Ok(real)) = (last, real) {
+                                assert_eq!(place.unwrap().names.path(), real, "{}", what());
+                            }
+                        }
+                        (Err(system), Err(here)) => {
+                            assert_eq!(here.kind(), system.kind(), "{}", what());
+                        }
+                        (system, here) => panic!("{}: {system:?} {here:?}", what()),
+                    }
+                    let checked = area.find(Operation::Stat, &path, last);
+                    let checked = checked.map(|place| place.stat(last));
+                    #[cfg(target_os = "linux")]
+                    if let Some(ino) = beneath(&root, &path, last) {
+                        let here = checked.as_ref().unwrap().as_ref().unwrap();
+                        assert_eq!(here.st_ino, ino, "{}", what());
+                    }
+                    match checked {
+                        Ok(Ok(here)) => {
+                            assert!(inside.contains(&here.st_ino), "{}", what());
+                            assert_eq!(here.st_ino, system.unwrap().ino(), "{}", what());
+                            found += 1;
+                        }
+                        Err(Problem::System(error))
+                            if error.kind() == io::ErrorKind::PermissionDenied =>
+                        {
+                            if let Ok(system) = system {
+                                assert!(!inside.contains(&system.ino()), "{}", what());
+                            }
+                            refused += 1;
+                        }
+                        _ => {
+                            assert!(system.is_err(), "{}", what());
+                            other += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("inside: {found}, refused: {refused}, other errors: {other}");
+        assert!(found > 0 && refused > 0 && other > 0);
+    }
+
+    /// What Linux finds if it may not leave `root` on the way.
+    #[cfg(target_os = "linux")]
+    fn beneath(root: &Path, path: &Path, last: Last) -> Option<u64> {
+        use nix::fcntl::{OpenHow, ResolveFlag, openat2};
+        let path = path.strip_prefix(root).ok()?;
+        let path = match path.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => path,
+        };
+        let mut flags = OFlag::O_PATH | OFlag::O_CLOEXEC;
+        if last == Last::Keep {
+            flags |= OFlag::O_NOFOLLOW;
+        }
+        let how = OpenHow::new()
+            .flags(flags)
+            .resolve(ResolveFlag::RESOLVE_BENEATH);
+        let root = File::open(root).unwrap();
+        // Old versions of Linux and some containers do not have this call.
+        let file = openat2(&root, path, how).ok()?;
+        Some(nix::sys::stat::fstat(&file).unwrap().st_ino)
     }
 }

@@ -31,9 +31,12 @@ pub(super) fn same(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    // Upper case first, because some characters differ only in lower case, such
-    // as both forms of a sigma.
+    // Upper case in between, because some characters differ only in lower case,
+    // such as both forms of a sigma. A capital sharp s becomes a small one first,
+    // whose upper case is two letters. A dotless i counts as an i here, but not
+    // on the disk.
     text.nfd()
+        .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .nfc()
@@ -87,6 +90,7 @@ mod tests {
             ("\u{212a}", "k"),
             ("\u{17f}", "S"),
             ("\u{df}", "SS"),
+            ("\u{df}", "\u{1e9e}"),
             ("\u{3c2}", "\u{3c3}"),
         ] {
             assert_eq!(same(one), same(other), "{one}");

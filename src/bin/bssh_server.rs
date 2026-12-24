@@ -25,6 +25,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Broadcast SSH Server - A lightweight SSH server for containers
 #[derive(Parser, Debug)]
@@ -125,8 +126,19 @@ impl From<&Cli> for CliArgs {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long the program waits at its end for requests to the disk.
+const LAST_REQUESTS: Duration = Duration::from_secs(2);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("Failed to start the runtime")?;
+    let result = runtime.block_on(run());
+    // Without a limit, a disk that does not answer would keep the program from
+    // ending.
+    runtime.shutdown_timeout(LAST_REQUESTS);
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging based on verbosity
@@ -157,6 +169,7 @@ async fn main() -> Result<()> {
 async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("Starting bssh-server");
     bssh::server::raise_open_file_limit();
+    bssh::server::protect_memory();
 
     let file_config = load_settings(cli)?;
     // The server logs the warnings itself.

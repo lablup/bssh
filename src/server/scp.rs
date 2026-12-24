@@ -57,8 +57,7 @@
 //! );
 //! ```
 
-use std::ffi::OsString;
-use std::os::fd::OwnedFd;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -73,7 +72,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::confine::resolve_inside;
 use super::filter::{Operation, TransferGate};
 use super::place::{
-    Area, Last, Place, Problem, blocking, entries, is_type, regular_size, set_times,
+    Area, Entry, Last, Listing, Place, Problem, blocking, is_too_long, is_type, regular_size,
+    set_times,
 };
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use crate::shared::auth_types::UserInfo;
@@ -409,10 +409,37 @@ impl Target {
 type Times = (u64, u64);
 
 /// A directory that the client sends, whose times are set after its content.
+///
+/// It is not kept open, because a client can enter thousands of them.
 struct Entered {
     target: Target,
-    place: Place,
     times: Option<Times>,
+}
+
+/// A directory that is sent to the client, and what is left of it.
+struct Sent {
+    place: Place,
+    shown: PathBuf,
+    listing: Listing,
+    /// The next part of the list.
+    next: std::vec::IntoIter<Entry>,
+}
+
+impl Sent {
+    async fn next(mut self) -> Result<(Self, Option<Entry>), Problem> {
+        /// Reading each entry on its own takes longer.
+        const PART: usize = 100;
+
+        if let Some(entry) = self.next.next() {
+            return Ok((self, Some(entry)));
+        }
+        blocking(move || {
+            self.next = self.listing.part(PART)?.into_iter();
+            let entry = self.next.next();
+            Ok((self, entry))
+        })
+        .await
+    }
 }
 
 /// The mode and name of a file or directory, and its times as a client wants
@@ -725,12 +752,19 @@ impl ScpHandler {
                     // End of directory
                     if let Some(Entered {
                         target,
-                        place,
                         times: Some((modified, accessed)),
                     }) = entered.pop()
                     {
-                        // It was allowed at the begin of this directory.
-                        let set = blocking(move || Ok(place.set_times(accessed, modified)?));
+                        let (area, path) = (self.area.clone(), target.path);
+                        let set = blocking(move || {
+                            let operation = Operation::SetStat;
+                            let place = area.find(operation, &path, Last::Follow)?;
+                            // This was reported at the begin of the directory.
+                            if !area.gate.would_allow(operation, &place.names, None) {
+                                return Err(Problem::Refused);
+                            }
+                            Ok(place.set_times(accessed, modified)?)
+                        });
                         if set.await.is_err() {
                             let message = "Cannot set the times";
                             self.warn(output, &target.shown, message).await?;
@@ -803,7 +837,7 @@ impl ScpHandler {
         let filename = parts[2].trim();
 
         // Security: validate filename
-        if filename.contains('/') || filename == ".." || filename == "." {
+        if filename.contains('/') || ["", ".", ".."].contains(&filename) {
             anyhow::bail!("Invalid filename");
         }
 
@@ -868,10 +902,7 @@ impl ScpHandler {
             // As with SFTP, a private file is private before its data arrives.
             Ok(place.open_new(flags, mode)?)
         };
-        let file = blocking(open).await.map_err(|problem| match problem {
-            Problem::Refused => anyhow::anyhow!("Permission denied"),
-            Problem::System(error) => error.into(),
-        });
+        let file = blocking(open).await;
         let mut file = File::from_std(
             file.with_context(|| format!("Failed to create file: {}", target_path.display()))?,
         );
@@ -943,7 +974,7 @@ impl ScpHandler {
         let dirname = parts[2].trim();
 
         // Security: validate dirname
-        if dirname.contains('/') || dirname == ".." || dirname == "." {
+        if dirname.contains('/') || ["", ".", ".."].contains(&dirname) {
             anyhow::bail!("Invalid directory name: {}", dirname);
         }
 
@@ -978,7 +1009,7 @@ impl ScpHandler {
             }
             review.finish();
             if !is_new {
-                return Ok(place);
+                return Ok(());
             }
             match place.create_directory(safe_mode) {
                 Ok(()) => place.set_mode(safe_mode)?,
@@ -986,14 +1017,10 @@ impl ScpHandler {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
-            Ok(place)
+            Ok(())
         });
         match enter.await {
-            Ok(place) => Ok(Some(Entered {
-                target,
-                place,
-                times,
-            })),
+            Ok(()) => Ok(Some(Entered { target, times })),
             Err(Problem::Refused) => {
                 self.refuse(output, &target.shown).await?;
                 Ok(None)
@@ -1164,7 +1191,7 @@ impl ScpHandler {
         Ok(())
     }
 
-    /// Send a directory and its contents recursively.
+    /// Send a directory and everything in it.
     async fn send_directory(
         &mut self,
         output: &ChannelOutput,
@@ -1172,24 +1199,57 @@ impl ScpHandler {
         shown: &Path,
         input: &mut Reader,
     ) -> Result<()> {
-        type Listing = (Arc<OwnedFd>, FileStat, Vec<(OsString, FileStat)>);
+        // The directories that the client has entered. A function that calls itself
+        // needs more stack for each, and a client can make a deep tree.
+        let first = self.begin_directory(output, place, shown, input).await?;
+        let mut sent = Vec::from_iter(first);
+        while let Some(last) = sent.pop() {
+            let (last, entry) = last.next().await?;
+            let Some((name, stat)) = entry else {
+                self.send_data(output, b"E\n").await?;
+                input.confirmation().await?;
+                continue;
+            };
+            let stat = stat?;
+            let directory = Arc::new(last.listing.as_fd().try_clone_to_owned()?);
+            let entry = last.place.entry(&directory, &name);
+            let shown = last.shown.join(&name);
+            sent.push(last);
+            let is_directory = is_type(&stat, SFlag::S_IFDIR);
+            if !is_directory && !is_type(&stat, SFlag::S_IFREG) {
+                // Other files, and symlinks for security, are skipped.
+            } else if is_too_long(entry.names.path()) {
+                self.warn(output, &shown, "File name too long").await?;
+            } else if is_directory {
+                sent.extend(self.begin_directory(output, entry, &shown, input).await?);
+            } else {
+                self.send_file(output, entry, &shown, input).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Announce a directory. `None` if the filter refuses it, with everything in it.
+    async fn begin_directory(
+        &mut self,
+        output: &ChannelOutput,
+        place: Place,
+        shown: &Path,
+        input: &mut Reader,
+    ) -> Result<Option<Sent>> {
         let gate = self.area.gate.clone();
-        let place = Arc::new(place);
-        let opened = Arc::clone(&place);
-        let listing = blocking(move || {
-            gate.check(Operation::ListDir, &opened.names, None)?;
-            let directory = opened.open_directory()?;
-            let stat = fstat(&directory)?;
-            let entries = entries(&directory)?
-                .into_iter()
-                .map(|(name, stat)| Ok((name, stat?)));
-            let entries = entries.collect::<Result<_, Problem>>()?;
-            Ok::<Listing, _>((directory, stat, entries))
+        let opened = blocking(move || {
+            gate.check(Operation::ListDir, &place.names, None)?;
+            let listing = Listing::new(place.open_directory()?)?;
+            let stat = fstat(&listing)?;
+            Ok((place, listing, stat))
         });
-        let (directory, stat, entries) = match listing.await {
-            Ok(listing) => listing,
-            // With everything in it
-            Err(Problem::Refused) => return self.refuse(output, shown).await,
+        let (place, listing, stat) = match opened.await {
+            Ok(opened) => opened,
+            Err(Problem::Refused) => {
+                self.refuse(output, shown).await?;
+                return Ok(None);
+            }
             Err(Problem::System(error)) => return Err(error.into()),
         };
         let path = place.names.path();
@@ -1201,26 +1261,12 @@ impl ScpHandler {
         );
         self.send_header(output, header('D', &stat, 0, shown, path), input)
             .await?;
-
-        // Send directory contents
-        for (name, stat) in entries {
-            let entry = place.entry(&directory, &name);
-            let shown = shown.join(&name);
-            // Other files, and symlinks for security, are skipped.
-            if is_type(&stat, SFlag::S_IFDIR) {
-                // Recurse into subdirectory
-                // Use Box::pin to allow recursion
-                Box::pin(self.send_directory(output, entry, &shown, input)).await?;
-            } else if is_type(&stat, SFlag::S_IFREG) {
-                self.send_file(output, entry, &shown, input).await?;
-            }
-        }
-
-        // Send end of directory marker
-        self.send_data(output, b"E\n").await?;
-        input.confirmation().await?;
-
-        Ok(())
+        Ok(Some(Sent {
+            place,
+            shown: shown.to_path_buf(),
+            listing,
+            next: Vec::new().into_iter(),
+        }))
     }
 
     /// Send data to the channel.

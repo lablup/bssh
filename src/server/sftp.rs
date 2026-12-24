@@ -43,8 +43,9 @@
 //! ```
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::SeekFrom;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,8 +55,8 @@ use nix::unistd::UnlinkatFlags;
 use russh_sftp::{
     extensions::{self, LimitsExtension},
     protocol::{
-        Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
-        Status, StatusCode, Version,
+        self, Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet,
+        SftpHandle, Status, StatusCode, Version,
     },
 };
 use tokio::fs::File;
@@ -66,7 +67,7 @@ use super::confine::resolve_inside;
 use super::filter::gate::Names;
 use super::filter::{FilterResult, Operation, TransferGate};
 use super::place::{
-    Area, Last, Place, Problem, blocking, entries, mode_bits, regular_size, set_times,
+    Area, Last, Listing, Place, Problem, blocking, mode_bits, regular_size, set_times,
 };
 use crate::shared::auth_types::UserInfo;
 
@@ -189,17 +190,12 @@ enum OpenHandle {
     },
     /// An open directory listing.
     Dir {
-        directory: Arc<OwnedFd>,
+        /// `None` while a part of it is read.
+        listing: Option<Listing>,
         names: Names,
-        entries: Vec<DirEntryInfo>,
-        position: usize,
+        /// `.` and `..`, until they are sent.
+        special: Vec<protocol::File>,
     },
-}
-
-/// Directory entry information for readdir.
-struct DirEntryInfo {
-    filename: String,
-    attrs: FileAttributes,
 }
 
 /// Maximum number of open handles per session to prevent resource exhaustion.
@@ -594,9 +590,11 @@ impl SftpHandler {
         let (file, names) = match handles.get(handle) {
             Some(OpenHandle::File { file, names, .. }) => (file.as_fd(), names),
             Some(OpenHandle::Dir {
-                directory, names, ..
-            }) => (directory.as_fd(), names),
-            None => return Err(SftpError::invalid_handle()),
+                listing: Some(listing),
+                names,
+                ..
+            }) => (listing.as_fd(), names),
+            _ => return Err(SftpError::invalid_handle()),
         };
         let (file, names) = (file.try_clone_to_owned()?, names.clone());
         drop(handles);
@@ -745,6 +743,24 @@ impl SftpHandler {
         };
         let attrs = blocking(work).await?;
         Ok(Attrs { id, attrs })
+    }
+
+    /// An entry of a list, without its attributes if the filter does not allow
+    /// `stat` for it. Clients need the type to go on with it.
+    fn listed(gate: &TransferGate, name: &OsStr, names: &Names, stat: &FileStat) -> protocol::File {
+        let mut attrs = Self::attributes(stat);
+        if !gate.would_allow(Operation::Stat, names, regular_size(stat)) {
+            attrs = FileAttributes {
+                permissions: attrs.permissions.map(|mode| mode & 0o170_000),
+                ..FileAttributes::empty()
+            };
+        }
+        let filename = name.to_string_lossy().into_owned();
+        protocol::File {
+            longname: Self::build_longname(&filename, &attrs),
+            filename,
+            attrs,
+        }
     }
 
     /// Build a long name string for directory listing (like "ls -l").
@@ -933,7 +949,8 @@ impl russh_sftp::server::Handler for SftpHandler {
                 return Err(SftpError::eof());
             }
 
-            *pos = Some(offset + bytes_read as u64);
+            // A device may take any offset.
+            *pos = offset.checked_add(bytes_read as u64);
 
             buffer.truncate(bytes_read);
 
@@ -1010,7 +1027,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 }
                 file.write_all(&data).await?;
                 file.flush().await?;
-                *pos = Some(offset + data.len() as u64);
+                *pos = offset.checked_add(data.len() as u64);
             }
 
             tracing::trace!(
@@ -1088,9 +1105,8 @@ impl russh_sftp::server::Handler for SftpHandler {
             let (area, path) = resolved?;
             let list = move || {
                 let place = area.find_allowed(Operation::ListDir, &path, Last::Follow)?;
-                let directory = place.open_directory()?;
-                let found = entries(&directory)?;
-                let own = fstat(&directory)?;
+                let listing = Listing::new(place.open_directory()?)?;
+                let own = fstat(&listing)?;
                 // With chroot, the root is its own parent, so that the listing
                 // tells nothing about what is outside.
                 let is_root = match &area.root {
@@ -1102,51 +1118,31 @@ impl russh_sftp::server::Handler for SftpHandler {
                 };
                 let parent = match is_root {
                     true => own,
-                    false => place
-                        .entry(&directory, "..".as_ref())
-                        .stat(Last::Follow)
-                        .unwrap_or(own),
+                    false => {
+                        let flags = nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW;
+                        nix::sys::stat::fstatat(&listing, "..", flags).unwrap_or(own)
+                    }
                 };
                 let names = &place.names;
-                let special = [
-                    (".".into(), own, names.clone()),
-                    ("..".into(), parent, names.parent()),
+                let listed = |name: &str, names: &Names, stat| {
+                    SftpHandler::listed(&area.gate, name.as_ref(), names, stat)
+                };
+                // The parent comes first, because the last one is sent first.
+                let special = vec![
+                    listed("..", &names.parent(), &parent),
+                    listed(".", names, &own),
                 ];
-                // An entry that cannot be looked at is left out.
-                let found = found.into_iter().filter_map(|(name, stat)| {
-                    let names = names.join(Path::new(&name));
-                    Some((name, stat.ok()?, names))
-                });
-                let entries = special.into_iter().chain(found);
-                let entries = entries.map(|(name, stat, names)| {
-                    let size = regular_size(&stat);
-                    let is_shown = area.gate.would_allow(Operation::Stat, &names, size);
-                    let attrs = SftpHandler::attributes(&stat);
-                    DirEntryInfo {
-                        filename: name.to_string_lossy().into_owned(),
-                        // Clients need the type to go on with the entry.
-                        attrs: match is_shown {
-                            true => attrs,
-                            false => FileAttributes {
-                                permissions: attrs.permissions.map(|mode| mode & 0o170_000),
-                                ..FileAttributes::empty()
-                            },
-                        },
-                    }
-                });
-                let entries = entries.collect::<Vec<_>>();
-                Ok((directory, place.names, entries))
+                Ok((listing, place.names, special))
             };
-            let (directory, names, entries) = blocking(list).await?;
+            let (listing, names, special) = blocking(list).await?;
 
             // Store the directory handle
             handles.lock().await.insert(
                 handle_id.clone(),
                 OpenHandle::Dir {
-                    directory,
+                    listing: Some(listing),
                     names,
-                    entries,
-                    position: 0,
+                    special,
                 },
             );
 
@@ -1158,57 +1154,57 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     /// Read entries from an open directory.
-    fn readdir(
-        &mut self,
-        id: u32,
-        handle: SftpHandle,
-    ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
-        let handles = Arc::clone(&self.handles);
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        // As OpenSSH does.
+        const BATCH_SIZE: usize = 100;
 
-        async move {
-            let mut handles_guard = handles.lock().await;
-            let handle_entry = handles_guard.get_mut(&handle);
+        let mut handles = self.handles.lock().await;
+        let Some(OpenHandle::Dir {
+            listing,
+            names,
+            special,
+        }) = handles.get_mut(&handle)
+        else {
+            return Err(SftpError::invalid_handle());
+        };
+        let mut files: Vec<_> = std::iter::from_fn(|| special.pop()).collect();
+        let names = names.clone();
+        let mut listing = listing.take().ok_or_else(SftpError::invalid_handle)?;
+        drop(handles);
 
-            let (entries, position) = match handle_entry {
-                Some(OpenHandle::Dir {
-                    entries, position, ..
-                }) => (entries, position),
-                _ => return Err(SftpError::invalid_handle()),
-            };
-
-            // Check if we've read all entries
-            if *position >= entries.len() {
-                return Err(SftpError::eof());
-            }
-
-            // Return a batch of entries (up to 100 at a time)
-            const BATCH_SIZE: usize = 100;
-            let end = (*position + BATCH_SIZE).min(entries.len());
-
-            let files: Vec<_> = entries[*position..end]
-                .iter()
-                .map(|e| {
-                    let longname = SftpHandler::build_longname(&e.filename, &e.attrs);
-                    russh_sftp::protocol::File {
-                        filename: e.filename.clone(),
-                        longname,
-                        attrs: e.attrs.clone(),
+        let gate = self.area.gate.clone();
+        let read = move || {
+            let mut read = || {
+                while files.len() < BATCH_SIZE {
+                    let Some((name, stat)) = listing.next()? else {
+                        break;
+                    };
+                    // An entry that cannot be looked at is left out.
+                    if let Ok(stat) = stat {
+                        let names = names.join(Path::new(&name));
+                        files.push(Self::listed(&gate, &name, &names, &stat));
                     }
-                })
-                .collect();
-
-            let remaining = entries.len() - end;
-            *position = end;
-
-            tracing::trace!(
-                handle = ?handle,
-                returned = files.len(),
-                remaining = remaining,
-                "Read directory entries"
-            );
-
-            Ok(Name { id, files })
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let result = read();
+            Ok((listing, result.map(|()| files)))
+        };
+        let (read, files) = blocking(read).await?;
+        let mut handles = self.handles.lock().await;
+        if let Some(OpenHandle::Dir { listing, .. }) = handles.get_mut(&handle) {
+            *listing = Some(read);
         }
+        let files = files?;
+        tracing::trace!(
+            handle = ?handle,
+            returned = files.len(),
+            "Read directory entries"
+        );
+        if files.is_empty() {
+            return Err(SftpError::eof());
+        }
+        Ok(Name { id, files })
     }
 
     /// Get file attributes by path (follows symlinks).
@@ -1238,13 +1234,14 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
         let area = self.area.clone();
         let root_dir = area.root.clone();
         let has_filter = area.gate.is_active();
+        let (asked, root, cwd) = (path.clone(), root_dir.clone(), self.cwd.clone());
+        let resolve = move || Ok(Self::resolve_path_static(&asked, root.as_deref(), &cwd));
 
         async move {
-            let full_path = resolved?;
+            let full_path = blocking(resolve).await??;
 
             // Return path the way the client should see it. With chroot,
             // strip the root prefix so the client sees a path rooted at "/".

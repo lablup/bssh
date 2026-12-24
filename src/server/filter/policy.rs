@@ -127,10 +127,14 @@ impl FilterRule {
         }
     }
 
-    /// Check if this rule applies to the given user.
+    /// Check if this rule applies to the given user. A name counts in all
+    /// spellings that the file system takes as the same, because the login finds
+    /// the keys of the user by each of them.
     fn applies_to_user(&self, user: &str) -> bool {
         match &self.users {
-            Some(users) => users.iter().any(|u| u == user),
+            Some(users) => users.iter().any(|name| {
+                name == user || (spelling::MATTERS && spelling::same(name) == spelling::same(user))
+            }),
             None => true,
         }
     }
@@ -469,6 +473,8 @@ mod tests {
         assert!(rule.applies_to_user("alice"));
         assert!(rule.applies_to_user("bob"));
         assert!(!rule.applies_to_user("charlie"));
+        // Where the file system takes these as the same name, both log in.
+        assert_eq!(rule.applies_to_user("ALICE"), cfg!(target_os = "macos"));
     }
 
     #[test]
