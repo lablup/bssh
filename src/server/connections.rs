@@ -441,7 +441,12 @@ fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
             return is_disconnect_io(io);
         }
         if let Some(russh_error) = cause.downcast_ref::<russh::Error>() {
-            return matches!(russh_error, russh::Error::IO(io) if is_disconnect_io(io));
+            return match russh_error {
+                russh::Error::IO(io) => is_disconnect_io(io),
+                // The client left before it said its version, as port checks do.
+                russh::Error::Disconnect => true,
+                _ => false,
+            };
         }
         false
     })
@@ -549,6 +554,9 @@ mod tests {
         // A bare io::Error in the chain must be recognized too.
         let pipe = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         assert!(is_client_disconnect_error(&pipe));
+
+        let port_check = anyhow::Error::from(russh::Error::Disconnect);
+        assert!(is_client_disconnect_error(&port_check));
 
         // Genuine server faults stay at ERROR.
         let decrypt = anyhow::Error::from(russh::Error::DecryptionError);

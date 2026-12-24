@@ -276,7 +276,9 @@ fn programs_get_the_shell_and_environment_of_their_user() {
                 assert_eq!(status, Some(0), "{what}: {output}{errors}");
                 let lines: Vec<_> = output.lines().map(str::trim_end).collect();
                 for line in &expected {
-                    assert!(lines.contains(&&**line), "{what}: no {line} in {output}");
+                    // A terminal may show the prompt before the first line.
+                    let is_shown = lines.iter().any(|shown| shown.ends_with(line));
+                    assert!(is_shown, "{what}: no {line} in {output}");
                 }
             }
         }
@@ -662,7 +664,13 @@ fn the_examples_of_the_documentation_are_valid() {
     ];
     /// The documentation says that these have to wait for another version.
     const NOT_YET: &[&str] = &["filter.enabled", "audit.enabled"];
-    const NO_FILE: &[&str] = &["No such file", "does not exist", "is not a directory"];
+    /// What is at these places belongs to the machine that runs the test.
+    const NO_FILE: &[&str] = &[
+        "No such file",
+        "Permission denied",
+        "does not exist",
+        "is not a directory",
+    ];
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let documents = [

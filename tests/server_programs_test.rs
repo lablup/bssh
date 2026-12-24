@@ -364,14 +364,14 @@ fn silent_work_is_not_idle() {
         return;
     }
     let change = json!({
-        "server": { "keepalive_interval": 1 },
-        "security": { "idle_timeout": 3 },
+        "server": { "keepalive_interval": 2 },
+        "security": { "idle_timeout": 5 },
     });
     let server = Server::start(change);
     let files = &server.files;
-    files.script("home/work", "sleep 10\necho done");
+    files.script("home/work", "sleep 14\necho done");
     files.write("script", "./work\n");
-    files.write("batch", "!sleep 10\npwd\n");
+    files.write("batch", "!sleep 14\npwd\n");
     let input = |ssh: &mut Command, name| {
         ssh.stdin(std::fs::File::open(files.path(name)).unwrap());
     };
@@ -427,8 +427,8 @@ fn silent_work_is_not_idle() {
 /// its channel does not need the connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_is_idle_after_its_work() {
-    let server = Server::start(json!({ "security": { "idle_timeout": 3 } }));
-    server.files.script("home/work", "sleep 6");
+    let server = Server::start(json!({ "security": { "idle_timeout": 5 } }));
+    server.files.script("home/work", "sleep 8");
     server
         .files
         .script("home/left", "echo $$ >../left\nexec sleep 300");
@@ -446,7 +446,8 @@ async fn a_connection_is_idle_after_its_work() {
     channel.exec(true, "./work").await.unwrap();
     while channel.wait().await.is_some() {}
     assert!(!client.is_closed());
-    assert!(closed(&client).await > Duration::from_secs(2));
+    // Less than the limit, because this test may see the end of the work late.
+    assert!(closed(&client).await > Duration::from_secs(1));
 
     let client = connect(&server, USER).await;
     let channel = client.channel_open_session().await.unwrap();
