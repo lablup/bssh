@@ -46,6 +46,9 @@ pub struct IncludeContext {
     file_count: usize,
     /// Immutable OpenSSH origin for all nested relative Includes.
     pub anchor: PathBuf,
+    /// Where bssh looked for relative Includes of this file before it followed
+    /// OpenSSH. A match that is only there is reported.
+    former_anchor: Option<PathBuf>,
     /// Whether this source has OpenSSH's USERCONF tilde-expansion flag.
     allow_tilde: bool,
 }
@@ -63,6 +66,7 @@ impl IncludeContext {
             depth: 0,
             file_count: 0,
             anchor,
+            former_anchor: None,
             allow_tilde: true,
         }
     }
@@ -72,7 +76,37 @@ impl IncludeContext {
             depth: 0,
             file_count: 0,
             anchor,
+            former_anchor: None,
             allow_tilde,
+        }
+    }
+
+    /// Report relative Includes that match nothing, except in `directory`.
+    pub fn with_former_anchor(mut self, directory: PathBuf) -> Self {
+        self.former_anchor = (directory != self.anchor).then_some(directory);
+        self
+    }
+
+    /// Warn if `pattern`, which matched nothing, has a match in the former place.
+    async fn warn_about_former_match(&self, pattern: &str, file: &Path, line_number: usize) {
+        let Some(former_anchor) = &self.former_anchor else {
+            return;
+        };
+        if pattern.starts_with(['/', '~']) {
+            return;
+        }
+        let former = Self::with_anchor(former_anchor.clone(), self.allow_tilde);
+        if resolve_include_pattern(pattern, &former)
+            .await
+            .is_ok_and(|files| !files.is_empty())
+        {
+            crate::warningln!(
+                "Warning: Include '{}' at {}:{line_number} matches no file in {}, where relative paths start, but it does in {}, where bssh used to look. Those settings do not apply. Move the files or use an absolute path",
+                escape_field(pattern),
+                escape_path(file),
+                escape_path(&self.anchor),
+                escape_path(former_anchor),
+            );
         }
     }
 
@@ -185,10 +219,28 @@ pub(crate) async fn resolve_includes_for_host_at_pass(
     final_pass: bool,
     allow_tilde: bool,
 ) -> Result<Vec<IncludedFile>> {
-    let mut context = IncludeContext::with_anchor(anchor, allow_tilde);
-    let mut expansion = IncludeExpansionState::new(hostname, initial_config, final_pass);
+    let expansion = IncludeExpansionState::new(hostname, initial_config, final_pass);
+    let context = IncludeContext::with_anchor(anchor, allow_tilde);
+    resolve_top_level_file(config_path, content, context, expansion).await
+}
 
-    // Process the main file with includes
+/// Resolve Includes for any number of hosts.
+pub(crate) async fn resolve_includes_for_all_hosts(
+    config_path: &Path,
+    content: &str,
+    context: IncludeContext,
+) -> Result<Vec<IncludedFile>> {
+    let initial_config = super::types::SshHostConfig::default();
+    let expansion = IncludeExpansionState::new(None, &initial_config, false);
+    resolve_top_level_file(config_path, content, context, expansion).await
+}
+
+async fn resolve_top_level_file(
+    config_path: &Path,
+    content: &str,
+    mut context: IncludeContext,
+    mut expansion: IncludeExpansionState,
+) -> Result<Vec<IncludedFile>> {
     process_file_with_includes(
         config_path,
         content,
@@ -307,6 +359,12 @@ async fn process_file_with_includes(
                             escape_path(file_path)
                         )
                     })?;
+
+                if resolved_files.is_empty() {
+                    context
+                        .warn_about_former_match(&expanded_pattern, file_path, line_number)
+                        .await;
+                }
 
                 // Process each resolved file recursively
                 for include_path in resolved_files {

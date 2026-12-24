@@ -130,6 +130,8 @@ pub struct SshDumpInvocation {
     pub config_file: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub overrides: Vec<String>,
+    /// The `-o` options among `overrides`, for the numbers in messages.
+    pub ssh_options: Vec<String>,
     /// `-W` requests OpenSSH's implicit forwarding policy after config merge.
     pub stdio_forward: bool,
     /// Terminal SSH options take priority over `-G` after raw argv parsing.
@@ -154,6 +156,7 @@ impl SshDumpInvocation {
     pub fn from_argv(args: &[String]) -> Result<Self> {
         let dump_requested = scan_for_dump_flag(args);
         let mut overrides = Vec::new();
+        let mut ssh_options = Vec::new();
         let mut priority_overrides = Vec::new();
         let mut config_file = None;
         let mut log_file = None;
@@ -205,6 +208,9 @@ impl SshDumpInvocation {
                         &mut priority_overrides,
                         &mut query,
                     )?;
+                    if value_name == "option" {
+                        ssh_options.extend(overrides.last().cloned());
+                    }
                     stdio_forward |= value_name == "stdio-forward";
                     index += consumed;
                 } else {
@@ -278,6 +284,9 @@ impl SshDumpInvocation {
                             &mut priority_overrides,
                             &mut query,
                         )?;
+                        if name == "option" {
+                            ssh_options.extend(overrides.last().cloned());
+                        }
                         stdio_forward |= name == "stdio-forward";
                         if name == "query" {
                             break 'arguments;
@@ -394,6 +403,7 @@ impl SshDumpInvocation {
             config_file,
             log_file,
             overrides: all_overrides,
+            ssh_options,
             stdio_forward,
             version,
             query,

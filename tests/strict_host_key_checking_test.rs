@@ -700,3 +700,175 @@ async fn the_system_wide_file_applies_after_the_one_of_the_user() {
     let (_, output) = network.run("exec", false, &[]).await;
     assert_eq!(network.take_result(), [REFUSED, REFUSED], "{output}");
 }
+
+// ------------------------------------------------------- Includes of a -F file
+
+const YES: &str = "Host one 127.0.0.1\n StrictHostKeyChecking yes\n";
+const NEW: &str = "Host one 127.0.0.1\n StrictHostKeyChecking accept-new\n";
+
+/// Write `files`, and `given/config` with `include` before the usual blocks.
+/// Returns the path for `-F`.
+async fn network_with_include(include: &str, files: &[(&str, &str)]) -> (Network, String) {
+    let network = Network::start("", "").await;
+    let blocks = fs::read_to_string(network.work.root.join(".ssh/config")).unwrap();
+    for directory in [".ssh/sub", "given"] {
+        fs::create_dir_all(network.work.root.join(directory)).unwrap();
+    }
+    for (name, content) in files {
+        network.work.write_private(name, content);
+    }
+    let include = include.replace("ROOT", network.work.root.to_str().unwrap());
+    let given = network
+        .work
+        .write_private("given/config", &format!("{include}\n{blocks}"));
+    // Nothing may come from the default file.
+    network.work.write_private(".ssh/config", "Port 1\n");
+    let given = given.to_str().unwrap().to_string();
+    (network, given)
+}
+
+/// As in OpenSSH, relative paths start at `~/.ssh`, also in included files, no
+/// matter where those are. Files in other places have the wrong value.
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_includes_of_a_given_file_start_at_the_ssh_directory() {
+    let cases: [(&str, &[(&str, &str)]); 4] = [
+        (
+            "Include extra",
+            &[(".ssh/extra", YES), ("given/extra", NEW)],
+        ),
+        (
+            "Include sub/*.conf",
+            &[(".ssh/sub/a.conf", YES), ("given/extra", NEW)],
+        ),
+        (
+            "Include sub/outer",
+            &[
+                (".ssh/sub/outer", "Include extra\n"),
+                (".ssh/extra", YES),
+                (".ssh/sub/extra", NEW),
+                ("given/extra", NEW),
+            ],
+        ),
+        (
+            "Include ROOT/given/outer",
+            &[
+                ("given/outer", "Include extra\n"),
+                (".ssh/extra", YES),
+                ("given/extra", NEW),
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (include, files) in cases {
+        // pdsh has no option for a file.
+        let runs = every_mode()
+            .filter(|(mode, _)| *mode != "pdsh")
+            .chain([("single", false)])
+            .map(|(mode, from_cluster)| async move {
+                let (network, given) = network_with_include(include, files).await;
+                let (_, output) = match mode {
+                    "single" => network.run_args(&["-F", &given, "one", "true"]).await,
+                    _ => network.run(mode, from_cluster, &["-F", &given]).await,
+                };
+                let context = format!("{include}: {mode}, cluster {from_cluster}: {output}");
+                // A single destination does not use the second host.
+                let two = if mode == "single" { REFUSED } else { STORED };
+                let mut failures = compare(network.take_result(), [REFUSED, two], &context);
+                failures.extend(compare(output.contains("matches no file"), false, &context));
+                failures
+            });
+        failures.extend(futures::future::join_all(runs).await);
+    }
+    assert_no_failures(failures);
+}
+
+/// Runs with several hosts used to look beside the file. If only that place has
+/// a match, its settings do not apply any more, and a warning says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_include_that_only_matches_beside_a_given_file_is_a_warning() {
+    let nested: &[(&str, &str)] = &[(".ssh/outer", "\nInclude extra\n"), ("given/extra", YES)];
+    for (include, files, warned) in [
+        (
+            "Include extra",
+            &[("given/extra", YES)][..],
+            Some("/given/config:1"),
+        ),
+        (
+            "Include ext*",
+            &[("given/extra", YES)],
+            Some("/given/config:1"),
+        ),
+        ("Include outer", nested, Some("/.ssh/outer:2")),
+        (
+            "Include extra",
+            &[(".ssh/extra", NEW), ("given/extra", YES)],
+            None,
+        ),
+        ("Include extra", &[], None),
+        ("Include ROOT/missing", &[("given/missing", YES)], None),
+    ] {
+        let (network, given) = network_with_include(include, files).await;
+        // The file is found under the name of a link, too.
+        let link = network.work.root.join("link");
+        std::os::unix::fs::symlink(&given, &link).unwrap();
+        for path in [&given, link.to_str().unwrap()] {
+            for from_cluster in [false, true] {
+                let (_, output) = network.run("exec", from_cluster, &["-F", path]).await;
+                let context = format!("{include} {files:?} {path}: {output}");
+                assert_eq!(network.take_result(), [STORED, STORED], "{context}");
+                assert_eq!(
+                    output.matches("matches no file").count(),
+                    usize::from(warned.is_some()),
+                    "{context}"
+                );
+                let Some(place) = warned else { continue };
+                let pattern = include.split(' ').nth(1).unwrap().replace("outer", "extra");
+                for part in [&format!("'{pattern}'"), place, "/.ssh,", "/given,"] {
+                    assert!(output.contains(part), "{part:?} in {context}");
+                }
+            }
+        }
+    }
+}
+
+/// Relative paths of the system-wide file start at its directory.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_includes_of_the_system_wide_file_start_at_its_directory() {
+    let network = Network::start("", "").await;
+    fs::create_dir(network.work.root.join("etc")).unwrap();
+    network
+        .work
+        .write_private("system_config", "Include etc/outer\n");
+    network.work.write_private("etc/outer", "Include extra\n");
+    network.work.write_private("extra", YES);
+    network.work.write_private("etc/extra", NEW);
+    network.work.write_private(".ssh/extra", NEW);
+    for from_cluster in [false, true] {
+        let (_, output) = network.run("exec", from_cluster, &[]).await;
+        assert_eq!(network.take_result(), [REFUSED, STORED], "{output}");
+    }
+}
+
+/// Flags become options too, but the user did not type those.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_count_only_the_options_that_the_user_typed() {
+    let network = Network::start("", "").await;
+    let flags = ["-p", "22", "-l", "tester", "-C", "-J", "two"];
+    let options = ["-o", "User=x", "-o", "StrictHostKeyChecking=bogus"];
+    for target in [&["one"][..], &["-H", "one"], &["-G", "one"]] {
+        for file in [&[][..], &["-F", "none"]] {
+            let args = [&flags[..], &options, file, target].concat();
+            let (success, output) = network.run_args(&args).await;
+            assert!(!success, "{args:?}: {output}");
+            assert!(output.contains("-o option #2"), "{args:?}: {output}");
+        }
+
+        // A flag has no number.
+        let args = [&["-m", "bogus", "-o", "User=x"][..], target].concat();
+        let (success, output) = network.run_args(&args).await;
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("bogus"), "{args:?}: {output}");
+        assert!(!output.contains("-o option"), "{args:?}: {output}");
+    }
+}

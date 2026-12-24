@@ -17,7 +17,9 @@
 //! This module contains the main parsing logic for SSH configurations,
 //! including the 2-pass parsing strategy for Include and Match directives.
 
-use crate::ssh::ssh_config::include::{IncludedFile, resolve_includes_for_host_at_pass};
+use crate::ssh::ssh_config::include::{
+    IncludeContext, IncludedFile, resolve_includes_for_all_hosts, resolve_includes_for_host_at_pass,
+};
 use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
@@ -50,41 +52,25 @@ pub(crate) fn parse_with_diagnostics(
 pub(crate) async fn parse_from_file_with_diagnostics(
     path: &Path,
     content: &str,
+    context: IncludeContext,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    let anchor = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    parse_first_pass_from_file_at_with_diagnostics(
-        path,
-        content,
-        anchor,
-        true,
-        reported_diagnostics,
-    )
-    .await
-    .map(add_final_pass_configs)
+    parse_first_pass_from_file_with_diagnostics(path, content, context, reported_diagnostics)
+        .await
+        .map(add_final_pass_configs)
 }
 
 /// Parse one of several files for any number of hosts. The caller adds the
 /// final pass for all of them with [`add_final_pass_configs`].
-pub(crate) async fn parse_first_pass_from_file_at_with_diagnostics(
+pub(crate) async fn parse_first_pass_from_file_with_diagnostics(
     path: &Path,
     content: &str,
-    anchor: std::path::PathBuf,
-    allow_tilde: bool,
+    context: IncludeContext,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    let initial_config = SshHostConfig::default();
-    let included_files = resolve_includes_for_host_at_pass(
-        path,
-        content,
-        None,
-        anchor,
-        &initial_config,
-        false,
-        allow_tilde,
-    )
-    .await
-    .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
+    let included_files = resolve_includes_for_all_hosts(path, content, context)
+        .await
+        .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
     parse_included_files(&included_files, reported_diagnostics)
 }
 
@@ -220,17 +206,26 @@ pub(crate) fn parse_cli_options(
     options: &[String],
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Option<SshHostConfig>> {
-    parse_cli_options_with_emission(options, reported_diagnostics, true)
+    parse_cli_options_with_emission(options, reported_diagnostics, true, false)
 }
 
-pub(crate) fn parse_cli_options_silently(options: &[String]) -> Result<Option<SshHostConfig>> {
-    parse_cli_options_with_emission(options, &mut HashSet::new(), false)
+/// Parse `options`, which also contain entries built from dedicated flags.
+/// `typed_options` are the `-o` arguments among them. Errors in those are found
+/// first and have the number that the user counts.
+pub(crate) fn parse_command_line(
+    options: &[String],
+    typed_options: &[String],
+) -> Result<Option<SshHostConfig>> {
+    let mut reported = HashSet::new();
+    parse_cli_options_with_emission(typed_options, &mut reported, false, false)?;
+    parse_cli_options_with_emission(options, &mut reported, false, true)
 }
 
 fn parse_cli_options_with_emission(
     options: &[String],
     reported_diagnostics: &mut HashSet<String>,
     emit_diagnostics: bool,
+    from_flags: bool,
 ) -> Result<Option<SshHostConfig>> {
     const MAX_LINE_LENGTH: usize = 8192;
     const MAX_VALUE_LENGTH: usize = 4096;
@@ -239,6 +234,14 @@ fn parse_cli_options_with_emission(
         return Ok(None);
     }
 
+    // The user did not type an option that comes from a flag.
+    let name = |option_number: usize| {
+        if from_flags {
+            "command-line option".to_string()
+        } else {
+            format!("-o option #{option_number}")
+        }
+    };
     let mut overlay = SshHostConfig {
         host_patterns: vec!["*".to_string()],
         block_type: Some(ConfigBlock::Host(vec!["*".to_string()])),
@@ -249,16 +252,19 @@ fn parse_cli_options_with_emission(
     for (index, option) in options.iter().enumerate() {
         let option_number = index + 1;
         if option.contains(['\r', '\n']) {
-            anyhow::bail!("-o option #{option_number} must be a single configuration line");
+            anyhow::bail!(
+                "{} must be a single configuration line",
+                name(option_number)
+            );
         }
         if option.len() > MAX_LINE_LENGTH {
-            anyhow::bail!("-o option #{option_number} exceeds {MAX_LINE_LENGTH} bytes");
+            anyhow::bail!("{} exceeds {MAX_LINE_LENGTH} bytes", name(option_number));
         }
 
         let (keyword, args) = parse_option_line(option, option_number, MAX_VALUE_LENGTH)
-            .with_context(|| format!("Invalid -o option #{option_number}"))?;
+            .with_context(|| format!("Invalid {}", name(option_number)))?;
         if keyword.is_empty() {
-            anyhow::bail!("-o option #{option_number} has no keyword");
+            anyhow::bail!("{} has no keyword", name(option_number));
         }
         if ignored_unknown.ignores(&keyword) {
             continue;
@@ -272,7 +278,7 @@ fn parse_cli_options_with_emission(
             reported_diagnostics,
             emit_diagnostics,
         )
-        .with_context(|| format!("Invalid -o option #{option_number} ({keyword})"))?;
+        .with_context(|| format!("Invalid {} ({keyword})", name(option_number)))?;
     }
 
     Ok(Some(overlay))

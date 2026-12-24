@@ -2082,7 +2082,7 @@ fn test_ignore_unknown_applies_to_later_cli_options() {
         "Foo=2".to_string(),
         "Bar=3".to_string(),
     ];
-    let overlay = parse_cli_options_silently(&options).unwrap().unwrap();
+    let overlay = parse_command_line(&options, &[]).unwrap().unwrap();
     assert_eq!(overlay.unknown_options.keys().collect::<Vec<_>>(), ["foo"]);
     assert_eq!(overlay.unknown_options["foo"], ["1"]);
     assert_eq!(overlay.ignore_unknown.as_deref(), Some("foo,bar"));

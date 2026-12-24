@@ -699,6 +699,13 @@ supports OpenSSH-compatible configuration via the
 .B -F
 flag or default SSH config files (~/.ssh/config, /etc/ssh/ssh_config).
 
+Relative Include paths start at ~/.ssh in ~/.ssh/config and in a file given with
+.BR \-F ,
+wherever that file is, and at /etc/ssh in /etc/ssh/ssh_config. This also applies
+to the files they include. With several hosts, bssh used to look beside the
+.B \-F
+file. It prints a warning if a path only matches there.
+
 In addition to standard SSH configuration directives, bssh supports advanced options for
 certificate-based authentication and port forwarding control:
 

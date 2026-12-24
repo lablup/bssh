@@ -138,7 +138,11 @@ impl SshConfig {
         Self::default()
     }
 
-    /// Load SSH configuration from a file with Include support
+    /// Load SSH configuration from a file with Include support, for any number
+    /// of hosts.
+    ///
+    /// As in OpenSSH, relative `Include` paths start at `~/.ssh`, wherever the
+    /// file is.
     pub async fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let content = tokio::fs::read_to_string(path).await.with_context(|| {
@@ -174,11 +178,10 @@ impl SshConfig {
             let content = include::read_config_file(&source.path, source.is_user, false)
                 .await?
                 .context("Top-level SSH config disappeared after selection")?;
-            let hosts = parser::parse_first_pass_from_file_at_with_diagnostics(
+            let hosts = parser::parse_first_pass_from_file_with_diagnostics(
                 &source.path,
                 &content,
-                source.anchor,
-                source.is_user,
+                include::IncludeContext::with_anchor(source.anchor, source.is_user),
                 &mut config.reported_diagnostics,
             )
             .await?;
@@ -229,7 +232,7 @@ impl SshConfig {
         options: &[String],
         diagnostic_options: &[String],
     ) -> Result<()> {
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
             self.hosts.insert(0, overlay);
         }
         self.report_cli_options(diagnostic_options)
@@ -254,12 +257,24 @@ impl SshConfig {
             .any(|host| !host.unimplemented_option_sources.is_empty())
     }
 
-    /// Parse SSH configuration from a file with Include support
+    /// Parse the content of the file `path`, as [`Self::load_from_file`] does.
     pub async fn parse_from_file_with_content(path: &Path, content: &str) -> Result<Self> {
         let mut reported_diagnostics = HashSet::new();
-        let hosts =
-            parser::parse_from_file_with_diagnostics(path, content, &mut reported_diagnostics)
-                .await?;
+        let mut context = include::IncludeContext::with_anchor(user_include_anchor(path), true);
+        if let Some(directory) = std::path::absolute(path)
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
+        {
+            context = context.with_former_anchor(directory.to_path_buf());
+        }
+        let hosts = parser::parse_from_file_with_diagnostics(
+            path,
+            content,
+            context,
+            &mut reported_diagnostics,
+        )
+        .await?;
         Ok(Self {
             hosts,
             reported_diagnostics,
@@ -350,12 +365,9 @@ impl SshConfig {
                     diagnostic::escape_path(original_path)
                 )
             })?;
-        let anchor = dirs::home_dir()
-            .map(|home| home.join(".ssh"))
-            .or_else(|| original_path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let anchor = user_include_anchor(original_path);
         let mut config = Self::new();
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
             config.hosts.insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
@@ -377,7 +389,7 @@ impl SshConfig {
     ) -> Result<Self> {
         validate_command_line_hostname(hostname)?;
         let mut config = Self::new();
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
             config.hosts.insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
@@ -719,6 +731,15 @@ impl SshConfig {
 
         Some((connection, identity_file))
     }
+}
+
+/// Where relative Includes of `path` start if it is not the system-wide default
+/// file. OpenSSH takes `~/.ssh`, and so also for a file given with `-F`.
+fn user_include_anchor(path: &Path) -> PathBuf {
+    dirs::home_dir()
+        .map(|home| home.join(".ssh"))
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// A default configuration file that exists.

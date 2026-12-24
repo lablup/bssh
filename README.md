@@ -956,6 +956,8 @@ If jump host authentication fails due to username mismatch, specify the username
 
 bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
 
+As in OpenSSH, relative `Include` paths start at `~/.ssh` in `~/.ssh/config` and in a file given with `-F`, wherever that file is, and at `/etc/ssh` in `/etc/ssh/ssh_config`. This also applies to the files they include. With several hosts, bssh used to look beside the `-F` file. It prints a warning if a path only matches there.
+
 ### Certificate Authentication Options
 
 These options enable enterprise-grade PKI authentication using SSH certificates:

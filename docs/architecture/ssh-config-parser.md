@@ -28,6 +28,7 @@ The Include directive allows loading configuration from external files, enabling
 - **Multiple Patterns:** `Include /etc/ssh/*.conf ~/.ssh/private/*`
 - **Lexical Ordering:** Files matched by globs are processed in sorted order
 - **Recursive Includes:** Included files can themselves contain Include directives
+- **Relative Paths:** They start at `~/.ssh` for `~/.ssh/config` and for `-F` files, and at `/etc/ssh` for the system-wide file, also in nested files (`IncludeContext::anchor`), as in `readconf.c` of OpenSSH. With several hosts, the directory of the `-F` file was used before. `warn_about_former_match` reports a path that only matches there
 - **Tilde Expansion:** `~` expands to user home directory
 - **Environment Variables:** Supports `${VAR}` expansion in paths
 
