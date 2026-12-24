@@ -324,6 +324,19 @@ impl SessionPolicy {
         })
     }
 
+    /// The policy for a command that gets the password of sudo, which asks for it
+    /// only on a terminal. `config` and `cli_tty` tell whether the user wants one.
+    pub(crate) fn for_sudo(mut self, config: &SshHostConfig, cli_tty: CliTtyMode) -> Self {
+        let configured = config.request_tty.as_deref().unwrap_or("auto");
+        if cli_tty == CliTtyMode::Default
+            && configured.eq_ignore_ascii_case("auto")
+            && matches!(self.request, SessionRequest::Exec(_))
+        {
+            self.request_pty = true;
+        }
+        self
+    }
+
     /// Run the configured local command once after authentication.
     pub async fn run_local_command(&self) -> Result<()> {
         let Some(command) = self.local_command.as_deref() else {

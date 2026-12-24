@@ -33,14 +33,18 @@ use terminal::{RUN_CLIENT, Reply, Workspace, echoes};
 const SECRET: &str = "s3cret-word";
 
 /// Asks for a secret, waits for a new window size, and ends with Ctrl+C.
+///
+/// It needs `wait` for that. bash 3.2, the `sh` of macOS, forgets a Ctrl+C that
+/// arrives just when a command in the foreground ends.
 const ASK: &str = r#"
 echo "size $(stty size) $TERM"
 stty -echo; printf 'Secret: '; read -r x; stty echo; echo; echo "got ${#x}"
 printf 'Resize: '
 until [ "$(stty size)" = "40 100" ]; do sleep 0.1; done
-trap 'echo interrupted; exit 7' INT
+sleep 60 &
+trap "echo interrupted; kill $!; exit 7" INT
 echo 'Interrupt: '
-while :; do sleep 0.1; done
+wait
 "#;
 
 /// Repeats each line, until the end of its input.
@@ -110,10 +114,8 @@ impl Session {
             .await;
         let _ = std::fs::remove_file(setup.path("pid"));
         // A persistent master stays a moment longer than its first session.
-        // One that a signal ended leaves its socket.
         let socket = setup.path("new");
-        control_master::wait_until(|| UnixStream::connect(&socket).is_err());
-        let _ = std::fs::remove_file(&socket);
+        control_master::wait_until(|| std::fs::symlink_metadata(&socket).is_err());
         output
     }
 }
@@ -369,13 +371,14 @@ async fn only_questions_get_the_sudo_password() {
     };
     setup.work.write_private(
         "text",
-        "echo 'Password: is what sudo asks for'; echo '[sudo] password for you: '; sleep 1\n\
+        "printf 'Password:'; read -r x; echo \"got ${#x}\"\n\
+         echo 'Password: is what sudo asks for'; echo '[sudo] password for you: '; sleep 1\n\
          stty -echo; printf '[sudo] pass'; sleep 0.02; printf 'word for me: '; read -r x; echo\n\
          stty echo; echo \"got ${#x}\"; echo 'ls: x: Permission denied'\n\
-         printf 'Password:'; read -r x; echo \"got ${#x}\"\n\
          printf 'Name: '; read -r x; echo \"name $x.\"; exit 5\n",
     );
-    let command = format!("exec sh {}", setup.path("text"));
+    // Only a command that names sudo gets an answer to `Password:`.
+    let command = format!("exec sh {} sudo", setup.path("text"));
     for options in [&["-t"][..], &["-tt", "-o", "StdinNull=no"]] {
         let args = [options, &["--sudo-password", "here", &command]].concat();
         let mut client = setup.work.command(&args);
@@ -389,6 +392,55 @@ async fn only_questions_get_the_sudo_password() {
         assert!(output.contains("name me."), "{output}");
         assert!(output.contains("status=5"), "{output}");
         assert!(!output.contains(SECRET), "{output}");
+    }
+}
+
+/// A server that takes `SUDO_PROMPT` makes the questions of sudo certain. No
+/// other program gets the password then, whatever it asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_can_make_the_questions_of_sudo_certain() {
+    let Some(mut setup) = setup().await else {
+        return;
+    };
+    let port = setup.start_server_with("certain", "AcceptEnv SUDO_PROMPT\n");
+    setup.work.write_private(
+        "questions",
+        "stty -echo -icanon min 0 time 30; printf '[sudo] password for me: '\n\
+         x=$(dd bs=99 count=1 2>/dev/null | wc -c); echo; echo first $x; stty icanon\n\
+         printf '%s' \"${SUDO_PROMPT:-[sudo] password for %p: }\" | sed s/%p/me/\n\
+         read -r x; echo; echo \"second ${#x}\"; echo \"prompt ${SUDO_PROMPT:-none}\"\n",
+    );
+    let command = format!("exec sh {}", setup.path("questions"));
+    let port = port.to_string();
+    let own = "SetEnv=SUDO_PROMPT=[sudo]:";
+    for (options, first, prompt) in [
+        (&["-p", &*port][..], 0, "[sudo] password for %p: "),
+        (&["-tt", "-p", &port], 0, "[sudo] password for %p: "),
+        // The usual server does not take it, and the text is all there is.
+        (&[], 12, "none"),
+        // The user has chosen another text.
+        (&["-p", &port, "-o", own], 12, "[sudo]:"),
+    ] {
+        let args = [options, &["--sudo-password", "here", &command]].concat();
+        let mut client = setup.work.command(&args);
+        client.env("BSSH_SUDO_PASSWORD", SECRET);
+        let output = setup
+            .work
+            .run_program_in_shell(RUN_CLIENT, client, vec![])
+            .await;
+        for expected in [
+            &format!("first {first}"),
+            "second 11",
+            &format!("prompt {prompt}"),
+        ] {
+            assert!(
+                output.contains(expected),
+                "{options:?}: {expected}: {output}"
+            );
+        }
+        let told = output.matches("This may not be a question of sudo").count();
+        assert_eq!(told, usize::from(first == 0), "{options:?}: {output}");
+        assert!(!output.contains(SECRET), "{options:?}: {output}");
     }
 }
 

@@ -421,15 +421,20 @@ impl ParallelExecutor {
             return Ok(None);
         };
         let jump_spec = self.jump_hosts.as_deref();
-        SessionPolicy::resolve_with_jump_spec(
-            &ssh_config.find_node_config(node),
+        let effective = ssh_config.find_node_config(node);
+        let policy = SessionPolicy::resolve_with_jump_spec(
+            &effective,
             node,
             (!command.is_empty()).then_some(command),
             self.tty_mode,
             std::io::stdin().is_terminal(),
             jump_spec.or_else(|| connection.jump_hosts_for_tokens()),
-        )
-        .map(Some)
+        )?;
+        Ok(Some(if self.sudo_password.is_some() {
+            policy.for_sudo(&effective, self.tty_mode)
+        } else {
+            policy
+        }))
     }
 
     /// Remote terminals make the user expect that a question can be answered.

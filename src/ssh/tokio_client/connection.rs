@@ -1935,6 +1935,8 @@ pub(crate) struct ConnectionInfoState {
     info: Arc<Mutex<ConnectionInfo>>,
     /// See [`Self::has_changed_key`].
     has_changed_key: Arc<AtomicBool>,
+    /// See [`Client::server_is_openssh`].
+    is_openssh: Arc<AtomicBool>,
 }
 
 impl ConnectionInfoState {
@@ -1954,6 +1956,7 @@ impl ConnectionInfoState {
         Self {
             info: Arc::new(Mutex::new(info)),
             has_changed_key: Arc::default(),
+            is_openssh: Arc::default(),
         }
     }
 
@@ -2333,6 +2336,11 @@ impl Client {
             return Err(super::Error::SudoPasswordWithheld);
         }
         Ok(())
+    }
+
+    /// Whether the server says that it is OpenSSH, which answers every request.
+    pub(super) fn server_is_openssh(&self) -> bool {
+        self.connection_info.is_openssh.load(Ordering::Acquire)
     }
 
     /// Return a snapshot of the connected transport and negotiated algorithms.
@@ -4086,10 +4094,14 @@ impl Handler for ClientHandler {
         &mut self,
         _shared_secret: Option<&[u8]>,
         names: &russh::Names,
-        _session: &mut russh::client::Session,
+        session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         self.finish_host_key_verification(&names.key).await?;
         self.connection_info.update_names(names);
+        let is_openssh = session.remote_sshid().starts_with(b"SSH-2.0-OpenSSH_");
+        self.connection_info
+            .is_openssh
+            .store(is_openssh, Ordering::Release);
         if self.emit_kex_diagnostics || tracing::enabled!(tracing::Level::DEBUG) {
             for line in kex_diagnostic_lines(names) {
                 crate::diagnosticln!("{line}");

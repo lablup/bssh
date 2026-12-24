@@ -231,7 +231,9 @@ What options do when a master is already running:
 | `--password` | Not used, with a warning, because the master is logged in |
 | Options for the connection and the login, such as `-i` and `-c` | Not used |
 
-A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection.
+A signal ends a master and removes its socket. One that arrives during the login of `-f` or with `ControlPersist` ends the login. A master with `ControlMaster ask` also asks before `-O stop` and `-O exit`.
+
+A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection. If nobody reads the output anymore, as with `bssh host command | head -1`, the session ends with 255.
 
 Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
@@ -856,8 +858,8 @@ bssh -i ~/.ssh/prod_key -J "jump1,jump2" --cluster production "df -h"
 
 bssh supports automatic sudo password injection for commands that require elevated privileges. When enabled, bssh will:
 1. Securely prompt for the sudo password on the terminal, or with an [askpass program](#askpass-programs), before command execution, without a time limit
-2. Detect sudo password prompts in command output
-3. Automatically inject the password when prompted
+2. Request a remote terminal for the command, because sudo asks only there. `-T` or `RequestTTY no` turns that off, for `sudo -S`
+3. Send the password when sudo asks for it, at most ten times for each host. Input of bssh is not passed on, except for a single host on the local terminal
 4. Clear the password from memory after use
 
 ```bash
@@ -873,6 +875,28 @@ bssh --sudo-password --cluster production "sudo apt update && sudo apt upgrade -
 # Sudo with specific SSH key
 bssh -i ~/.ssh/admin_key --sudo-password --cluster production "sudo reboot"
 ```
+
+**Which questions get the password:**
+
+Other programs ask for passwords as well, and some of them send the answer to another host. bssh only sees the text of a question, so it answers these:
+
+- A question with `[sudo]` or `[sudo: ...]`, which is what sudo of most Linux distributions and sudo-rs ask, in any language
+- `Password:` alone, as sudo asks on macOS and FreeBSD, but only as often as the command itself contains the word `sudo`, and not on a host whose sudo has asked with `[sudo]`
+
+Every other question about a password, such as `user@host's password:` of a nested ssh, `Password for 'https://...'` of git or `Enter password:` of a database client, gets no answer. bssh then prints one message for the host, and the command waits until its time limit.
+
+A program could still imitate the text of sudo. To make this certain, let the server accept the variable from which sudo takes its question. bssh always offers it to OpenSSH servers, with a random mark, and then only answers questions with this mark:
+
+```
+# /etc/ssh/sshd_config on the server
+AcceptEnv SUDO_PROMPT
+```
+
+If sudo is not recognized:
+
+- A script that calls sudo where it asks `Password:`: start it with `sudo -v && ./script.sh`, or accept `SUDO_PROMPT`
+- `sudo -p TEXT` with another text: use a text with `[sudo]` in it. This option wins over `SUDO_PROMPT`, so bssh does not answer such a question at all on a server that accepts the variable
+- A PAM module with a question of its own, for example of Kerberos: set `Defaults passprompt_override` in sudoers
 
 **Environment Variable Alternative:**
 

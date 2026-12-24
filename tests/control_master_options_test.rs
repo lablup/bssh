@@ -203,6 +203,50 @@ async fn options_for_commands_lead_to_an_own_connection() {
     assert!(std::fs::read_dir(directory).unwrap().any(is_saved));
 }
 
+/// sudo asks only on a terminal, so it gets one unless the user decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_with_a_sudo_password_has_a_terminal() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let password = [("BSSH_SUDO_PASSWORD", "secret")];
+    for (options, count) in [
+        (&["here"][..], 1),
+        (&["-H", "here,other"], 2),
+        (&["--stream", "-H", "here,other"], 2),
+        (&["--fail-fast", "-H", "here,other"], 2),
+        (&["-o", "RequestTTY=auto", "here"], 1),
+        (&["-T", "here"], 0),
+        (&["-o", "RequestTTY=no", "here"], 0),
+    ] {
+        let mut client = setup.work.command(&["--sudo-password"]);
+        let command = "test -t 0 && echo with a terminal; true";
+        client.args(options).arg(command).envs(password);
+        let output = run(client, "").await;
+        let text = stdout(&output);
+        let lines = text
+            .lines()
+            .filter(|line| line.ends_with("with a terminal"));
+        assert_eq!(lines.count(), count, "{options:?}: {output:?}");
+    }
+}
+
+/// More pieces of output than are kept until they are read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_with_a_sudo_password_can_have_much_output() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let password = [("BSSH_SUDO_PASSWORD", "secret")];
+    let much = "yes $(printf %0999d) | head -c 34000000; echo finis''hed";
+    let mut client = setup.work.command(&["--sudo-password", "--timeout", "30"]);
+    client.args(["-T", "-H", "here", much]).envs(password);
+    let output = run(client, "").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lines = stdout(&output);
+    assert!(lines.lines().any(|line| line.ends_with("finished")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn options_without_an_effect_are_named() {
     let Some(setup) = Setup::new().await else {

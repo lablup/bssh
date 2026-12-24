@@ -105,6 +105,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bssh -t host command &` waits in the background until `fg`. It used to fail with `Failed to enable raw mode`.
 - `bssh host` ends with 255 if it cannot connect, like `bssh host command`. It used to be 1.
 - `--sudo-password` answers a question of sudo when it waits for input, also if the question arrives in parts. "Permission denied" in the output of a command does not end the command anymore.
+- `--sudo-password` answers questions with `[sudo]`, also those of sudo-rs and in other languages, and `Password:` as often as the command contains the word `sudo`. Every other question about a password gets no answer, with a message, because it may come from another program. With `AcceptEnv SUDO_PROMPT` in the `sshd_config` of the server, bssh knows the questions of sudo with certainty. See "Sudo Password Support" in the README.
+- `--sudo-password` requests a remote terminal, unless `-T` or `RequestTTY` says otherwise. sudo asks only on a terminal, so without `-t` it failed with "a terminal is required to read the password".
+- A command with `--sudo-password` that has much output does not hang anymore until its time limit when the output is shown at its end.
+- A control master removes its socket when a signal ends it, and goes on when it has no free descriptor for another client. It used to end with all its sessions.
+- A signal that ends `bssh -f`, or bssh with `ControlPersist`, during the login also ends the login. It used to go on in the background.
+- A master with `ControlMaster ask` or `autoask` asks before `-O stop` and `-O exit`, as OpenSSH does.
+- `bssh host command | head -1` ends when nobody reads the output anymore, also with a control master. It used to go on until the end of the command.
+- Two clients that find the socket of a master that is gone cannot remove the socket of each other anymore.
 - Library: `SessionPolicy` and `PtyConfig` have the new public field `escape_char`, `SessionPolicy` also `pty_required`, and `InteractiveResult` has `exit_status`. `PtyManager::run_single_session` returns the exit status. `Error` has the variants `RequestRefused` and `SharedSessionFailed`, and `ssh::control::attach_session_within` takes a `TimeLimit`. `AttachOutcome::Refused` and `PreparedSession::Refused` have a `Refusal`.
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).

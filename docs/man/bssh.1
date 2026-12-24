@@ -130,6 +130,14 @@ or a timeout in the configuration file limits the command. The master and its ot
 .IP \[bu] 2
 A session without an exit status, for example because the master has lost its connection, ends with 255, and the command does not start again. If the master ends before the command has started, bssh makes its own connection.
 .IP \[bu] 2
+If nobody reads the output anymore, as with "bssh host command | head \-1", the session ends with 255.
+.IP \[bu] 2
+A signal ends a master and removes its socket. One that arrives during the login of
+.B \-f
+or with
+.B ControlPersist
+ends the login.
+.IP \[bu] 2
 .B \-N
 makes its own connection and holds it until it is interrupted. With
 .B \-f
@@ -141,7 +149,10 @@ A master with
 .B ControlMaster ask
 or
 .B autoask
-also asks before it adds a forwarding that it has not allowed yet.
+also asks before it adds a forwarding that it has not allowed yet, and before
+.B "\-O stop"
+and
+.BR "\-O exit" .
 .RE
 
 .TP
@@ -556,9 +567,43 @@ When this option is specified, bssh will:
 .IP \[bu] 2
 Securely prompt for sudo password before execution (no terminal echo)
 .IP \[bu] 2
-Detect sudo password prompts in command output
+Request a remote terminal for the command, because sudo asks only there.
+.B \-T
+or
+.B RequestTTY no
+turns that off, for
+.BR "sudo \-S" .
 .IP \[bu] 2
-Automatically inject the password when prompted
+Send the password when sudo asks for it, at most ten times for each host. Input of bssh is not passed on, except for a single host on the local terminal
+.RE
+.IP
+Other programs ask for passwords as well, and some of them send the answer to another host. bssh only sees the text of a question, so it answers these:
+.RS
+.IP \[bu] 2
+A question with "[sudo]" or "[sudo: ...]", which is what sudo of most Linux distributions and sudo-rs ask, in any language
+.IP \[bu] 2
+"Password:" alone, as sudo asks on macOS and FreeBSD, but only as often as the command itself contains the word sudo, and not on a host whose sudo has asked with "[sudo]"
+.RE
+.IP
+Every other question about a password gets no answer. bssh then prints one message for the host, and the command waits until its time limit.
+.IP
+A program could still imitate the text of sudo. To make this certain, put
+.B AcceptEnv SUDO_PROMPT
+into the sshd_config of the server. sudo takes its question from this variable. bssh always offers it to OpenSSH servers, with a random mark, and then only answers questions with this mark.
+.IP
+If sudo is not recognized:
+.RS
+.IP \[bu] 2
+A script that calls sudo where it asks "Password:": start it with
+.BR "sudo \-v && ./script.sh" ,
+or accept SUDO_PROMPT
+.IP \[bu] 2
+.B sudo \-p
+with another text: use a text with "[sudo]" in it. This option wins over SUDO_PROMPT, so bssh does not answer such a question at all on a server that accepts the variable
+.IP \[bu] 2
+A PAM module with a question of its own, for example of Kerberos: set
+.B Defaults passprompt_override
+in sudoers
 .RE
 .IP
 It cannot be used for a command in the background

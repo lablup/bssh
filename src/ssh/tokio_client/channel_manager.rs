@@ -34,6 +34,7 @@ use super::address_family::AddressFamily;
 use super::connection::Client;
 use super::exchange::{Ended, NoInput, OutputQueue, exchange, exchange_with_command};
 use super::session::TerminalRequest;
+use super::sudo_answers::Sudo;
 use crate::security::SudoPassword;
 
 // Buffer size constants for SSH operations
@@ -549,9 +550,12 @@ impl Client {
                 size: None,
             };
             let channel = self.open_session_channel().await?;
-            let session = self.request_policy(channel, &policy, terminal).await?;
+            let sudo = Sudo::for_session(sudo_password, &policy);
+            let session = self
+                .request_policy(channel, &policy, terminal, Some(&sudo))
+                .await?;
             let mut output = OutputQueue::new(&sender);
-            let ended = exchange(session, &mut NoInput, &mut output, Some(sudo_password)).await?;
+            let ended = exchange(session, &mut NoInput, &mut output, Some(sudo)).await?;
             let Ended::Remotely(result) = ended else {
                 return Err(super::Error::CommandDidntExit);
             };

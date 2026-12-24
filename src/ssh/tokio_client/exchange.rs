@@ -14,6 +14,7 @@
 
 //! Input and output of one remote session, while both go on at the same time.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,9 +31,8 @@ use zeroize::Zeroizing;
 use super::Error;
 use super::channel_manager::{CommandOutput, forward_command_output};
 use super::connection::AgentForwardingLease;
-use super::sudo_answers::Sudo;
+use super::sudo_answers::{Reply, Sudo};
 use crate::pty::{LocalScreen, PtyMessage, SessionInput};
-use crate::security::SudoPassword;
 
 /// Input that waits for the server to read it. No more is taken meanwhile. This
 /// is far more than anyone types, so `~.` still works then.
@@ -56,6 +56,8 @@ pub(crate) enum Ended {
 pub(crate) enum Requested {
     /// The session can do without a terminal that nobody asked for.
     Terminal { is_required: bool },
+    /// The text that sudo asks with, which many servers do not let a client set.
+    SudoPrompt,
     /// What the session is for. This is the name in messages.
     Program(&'static str),
 }
@@ -199,7 +201,7 @@ where
 }
 
 /// Pass on `input` and the output of `session` until one of them ends it.
-/// Answers the questions of sudo with `sudo_password`.
+/// `sudo` replies to questions in the output.
 ///
 /// Both directions run at the same time. A server may stop reading input until
 /// its output is read, so a write must not keep the output waiting.
@@ -207,7 +209,7 @@ pub(crate) async fn exchange(
     session: RequestedSession,
     input: &mut impl SessionInput,
     output: &mut impl SessionOutput,
-    sudo_password: Option<&SudoPassword>,
+    mut sudo: Option<Sudo<'_>>,
 ) -> Result<Ended, Error> {
     let RequestedSession {
         channel,
@@ -222,7 +224,6 @@ pub(crate) async fn exchange(
         is_closed: false,
     };
     let (answer, answers) = mpsc::unbounded_channel();
-    let mut sudo = sudo_password.map(|password| Sudo::new(password, answer));
     let result = {
         let download = async {
             let mut status = None;
@@ -232,8 +233,12 @@ pub(crate) async fn exchange(
                     biased;
                     message = reader.wait() => message,
                     () = wait_until(question) => {
-                        if let Some(sudo) = &mut sudo {
-                            sudo.answer_questions();
+                        match sudo.as_mut().and_then(Sudo::reply) {
+                            Some(Reply::Password(password)) => {
+                                let _ = answer.send(password);
+                            }
+                            Some(Reply::Message(message)) => output.deliver(message).await?,
+                            None => {}
                         }
                         continue;
                     }
@@ -250,7 +255,11 @@ pub(crate) async fn exchange(
                         continue;
                     }
                     ChannelMsg::Success => {
-                        requested.next();
+                        if let (Some(Requested::SudoPrompt), Some(sudo)) =
+                            (requested.next(), &mut sudo)
+                        {
+                            sudo.prompt_is_set();
+                        }
                         continue;
                     }
                     ChannelMsg::Failure => {
@@ -264,7 +273,7 @@ pub(crate) async fn exchange(
                             Some(Requested::Program(name)) => {
                                 return Err(Error::RequestRefused(name));
                             }
-                            None => {}
+                            Some(Requested::SudoPrompt) | None => {}
                         }
                         continue;
                     }
@@ -355,6 +364,7 @@ async fn upload(
     mut answers: mpsc::UnboundedReceiver<Zeroizing<Vec<u8>>>,
 ) -> Result<(), Error> {
     let mut unsent = Vec::new();
+    let mut unsent_answers = VecDeque::new();
     let mut has_ended = false;
     let mut size = None;
     let mut is_open = true;
@@ -363,6 +373,9 @@ async fn upload(
         if sending.is_none() {
             if let Some((width, height)) = size.take() {
                 sending = Some(Box::pin(writer.window_change(width, height, 0, 0)));
+            } else if let Some(answer) = unsent_answers.pop_front() {
+                // This way, it is cleared after it has been sent.
+                sending = Some(Box::pin(writer.data_bytes(Bytes::from_owner(answer))));
             } else if !unsent.is_empty() {
                 sending = Some(Box::pin(writer.data_bytes(std::mem::take(&mut unsent))));
             } else if std::mem::take(&mut has_ended) {
@@ -384,9 +397,10 @@ async fn upload(
                     tracing::debug!("The session takes no more input: {error}");
                     is_open = false;
                     unsent.clear();
+                    unsent_answers.clear();
                 }
             }
-            Some(answer) = answers.recv() => unsent.extend_from_slice(&answer),
+            Some(answer) = answers.recv(), if is_open => unsent_answers.push_back(answer),
             message = input.next(unsent.len() < MAX_UNSENT_INPUT) => match message {
                 PtyMessage::LocalInput(data) if is_open => unsent.extend_from_slice(&data),
                 PtyMessage::InputEnd => has_ended = is_open,

@@ -92,6 +92,10 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
                         .and_then(SshConnectionConfig::jump_hosts_for_tokens)
                 }),
             )
+            .map(|policy| match config.sudo_password {
+                Some(_) => policy.for_sudo(&effective, config.tty_mode),
+                None => policy,
+            })
         })
         .transpose()?;
 
@@ -117,23 +121,24 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
         use tokio::sync::mpsc;
 
         let (tx, mut rx) = mpsc::channel(1000);
-        let exit_status = client
-            .connect_and_execute_with_sudo(command, &connection_config, tx, sudo_password)
-            .await?;
-
-        // Collect output from channel
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-
-        while let Some(output) = rx.recv().await {
-            match output {
-                CommandOutput::StdOut(data) => stdout.extend_from_slice(&data),
-                CommandOutput::StdErr(data) => stderr.extend_from_slice(&data),
-                CommandOutput::ExitCode(_) => {
-                    // Exit code is already captured from the function return value
+        let collect = async {
+            while let Some(output) = rx.recv().await {
+                match output {
+                    CommandOutput::StdOut(data) => stdout.extend_from_slice(&data),
+                    CommandOutput::StdErr(data) => stderr.extend_from_slice(&data),
+                    CommandOutput::ExitCode(_) => {
+                        // Exit code is already captured from the function return value
+                    }
                 }
             }
-        }
+        };
+        // The command waits as long as nobody takes its output.
+        let execution =
+            client.connect_and_execute_with_sudo(command, &connection_config, tx, sudo_password);
+        let (exit_status, ()) = tokio::join!(execution, collect);
+        let exit_status = exit_status?;
 
         Ok(CommandResult {
             host: node.host.clone(),

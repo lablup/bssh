@@ -26,6 +26,7 @@ use super::connection::Client;
 use super::exchange::{
     Ended, OutputQueue, Requested, RequestedSession, SessionOutput, StreamInput, exchange,
 };
+use super::sudo_answers::{PROMPT_VARIABLE, Sudo};
 use crate::pty::{LocalTerminal, SessionInput};
 use crate::security::SudoPassword;
 
@@ -103,7 +104,7 @@ impl Client {
         output: &mut impl SessionOutput,
         input: &mut impl SessionInput,
     ) -> Result<u32, super::Error> {
-        let session = self.request_policy(channel, policy, terminal).await?;
+        let session = self.request_policy(channel, policy, terminal, None).await?;
         match exchange(session, input, output, None).await? {
             Ended::Remotely(status) => {
                 status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
@@ -127,17 +128,14 @@ impl Client {
             name: None,
             size: crate::pty::get_terminal_size().ok(),
         };
+        let sudo = sudo_password.map(|password| Sudo::for_session(password, policy));
         let channel = self.open_session_channel().await?;
-        let session = self.request_policy(channel, policy, request).await?;
+        let session = self
+            .request_policy(channel, policy, request, sudo.as_ref())
+            .await?;
         let mut terminal = LocalTerminal::open(policy)
             .map_err(|error| super::Error::IoError(std::io::Error::other(format!("{error:#}"))))?;
-        let ended = exchange(
-            session,
-            &mut terminal.input,
-            &mut terminal.screen,
-            sudo_password,
-        )
-        .await;
+        let ended = exchange(session, &mut terminal.input, &mut terminal.screen, sudo).await;
         terminal.close(matches!(ended, Ok(Ended::Remotely(Some(_)))));
         match ended? {
             Ended::Locally => Ok(None),
@@ -171,6 +169,7 @@ impl Client {
         channel: Channel<Msg>,
         policy: &SessionPolicy,
         terminal: TerminalRequest<'_>,
+        sudo: Option<&Sudo<'_>>,
     ) -> Result<RequestedSession, super::Error> {
         let mut session = RequestedSession::new(channel, Vec::new());
         let channel = &session.channel;
@@ -217,6 +216,27 @@ impl Client {
                         source,
                     })
                 })?;
+        }
+
+        // Other servers may not answer this request at all, which would make the
+        // answers to the others ambiguous.
+        if let Some(sudo) = sudo
+            && self.server_is_openssh()
+            && !policy
+                .environment
+                .iter()
+                .any(|(name, _)| name == PROMPT_VARIABLE)
+        {
+            channel
+                .set_env(true, PROMPT_VARIABLE, sudo.prompt())
+                .await
+                .map_err(|source| {
+                    self.session_error_or(super::Error::CommandExecution {
+                        action: "environment request",
+                        source,
+                    })
+                })?;
+            requested.push(Requested::SudoPrompt);
         }
 
         let (name, result) = match &policy.request {

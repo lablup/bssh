@@ -716,15 +716,15 @@ The sudo password module provides secure handling of sudo authentication for com
  }
  ```
 
-2. **Prompt Detection Patterns**
- - Case-insensitive matching against common sudo prompts
- - Supports various Linux distributions:
- - `[sudo] password for <user>:`
- - `Password:`
- - `<user>'s password:`
- - Also detects failure patterns like "Sorry, try again"
- - `tokio_client/sudo_answers.rs` applies them only to a line that sudo may wait in: the last one of its stream, without an end, that looks like a question, after which nothing arrives for 100 ms. Each such line gets one answer. The next line with text after an answer tells whether sudo refused it
+2. **Which questions are those of sudo (`tokio_client/sudo_answers.rs`)**
+ - A question is the last line of a stream, without an end, that looks like one, and after which nothing arrives for 100 ms. Each question gets one answer
+ - bssh offers a value for `SUDO_PROMPT` with a random mark, `[sudo MARK] password for %p: `, in an `env` request with a reply. If the server takes it (`AcceptEnv SUDO_PROMPT`), only a question with the mark gets the password. The mark is removed from the output that the user sees
+ - The request only goes to servers that call themselves OpenSSH, because others, such as bssh-server, may not reply to it at all. It is not sent if the user sets the variable with `SetEnv` or `SendEnv`
+ - Otherwise, the text decides. `[sudo]` or `[sudo: ` is that of sudo and sudo-rs in any language. `Password:` alone is the default of sudo without a changed build, but also the text of `su` or `docker login`: it gets an answer as often as the command contains the word `sudo`, and none after a question in brackets
+ - A question that matches `SUDO_PROMPT_PATTERNS` in another way gets no answer, but one message to the user for each host
+ - The next line with text after an answer tells whether sudo refused it (`SUDO_FAILURE_PATTERNS`)
  - If the echo of the remote terminal is still on, the password is removed from the output that follows the answer
+ - A shell prefix such as `export SUDO_PROMPT=...;` would work with any server, but it would change the command that forced commands, logs and `ps` show, and csh and older versions of fish do not know it
 
 3. **Password Injection Flow**
  ```
@@ -744,7 +744,7 @@ The sudo password module provides secure handling of sudo authentication for com
 **Implementation Details:**
 
 ```rust
-// Prompt detection patterns
+// Questions about a password, of sudo or of any other program
 pub const SUDO_PROMPT_PATTERNS: &[&str] = &[
  "[sudo] password for ",
  "password for ",
@@ -765,7 +765,7 @@ pub const SUDO_FAILURE_PATTERNS: &[&str] = &[
 ```
 
 **SSH Channel Integration (`tokio_client/exchange.rs`):**
-- Executes command with PTY allocation (required for sudo to send prompts)
+- Executes command with PTY allocation (required for sudo to send prompts), unless `-t`, `-T` or `RequestTTY` decide otherwise (`SessionPolicy::for_sudo`)
 - Monitors both stdout and stderr for sudo prompts
 - Sends the password in turn with the other input of the session
 - Password sent once per question, and at most ten times per execution. A refused password ends the command
