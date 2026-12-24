@@ -56,12 +56,26 @@ impl Client {
     where
         R: AsyncRead + Unpin,
     {
-        self.execute_session_streaming_with_input_and_terminal(policy, None, sender, input)
+        if matches!(policy.request, SessionRequest::None) {
+            return Ok(0);
+        }
+        let channel = self.open_session_channel().await?;
+        self.execute_session_in_channel(channel, policy, None, sender, input)
             .await
     }
 
-    pub(crate) async fn execute_session_streaming_with_input_and_terminal<R>(
+    /// Open a channel for [`Self::execute_session_in_channel`]. The server may
+    /// refuse it, for example because the connection has too many already.
+    pub(crate) async fn open_session_channel(&self) -> Result<Channel<Msg>, super::Error> {
+        self.connection_handle
+            .channel_open_session()
+            .await
+            .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))
+    }
+
+    pub(crate) async fn execute_session_in_channel<R>(
         &self,
+        channel: Channel<Msg>,
         policy: &SessionPolicy,
         terminal: Option<&str>,
         sender: Sender<CommandOutput>,
@@ -70,10 +84,7 @@ impl Client {
     where
         R: AsyncRead + Unpin,
     {
-        if matches!(policy.request, SessionRequest::None) {
-            return Ok(0);
-        }
-        let (channel, _agent_forwarding_lease) = self.open_policy_channel(policy, terminal).await?;
+        let _agent_forwarding_lease = self.request_policy(&channel, policy, terminal).await?;
         self.drain_policy_channel_with_input(channel, sender, input)
             .await
     }
@@ -97,19 +108,14 @@ impl Client {
         })
     }
 
-    async fn open_policy_channel(
+    async fn request_policy(
         &self,
+        channel: &Channel<Msg>,
         policy: &SessionPolicy,
         terminal: Option<&str>,
-    ) -> Result<(Channel<Msg>, Option<AgentForwardingLease>), super::Error> {
-        let channel = self
-            .connection_handle
-            .channel_open_session()
-            .await
-            .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))?;
-
+    ) -> Result<Option<AgentForwardingLease>, super::Error> {
         let agent_forwarding_lease = if policy.forward_agent {
-            Some(self.request_agent_forwarding(&channel).await?)
+            Some(self.request_agent_forwarding(channel).await?)
         } else {
             None
         };
@@ -166,7 +172,7 @@ impl Client {
                 source,
             })
         })?;
-        Ok((channel, agent_forwarding_lease))
+        Ok(agent_forwarding_lease)
     }
 
     async fn drain_policy_channel_with_input<R>(
