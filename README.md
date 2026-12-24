@@ -954,16 +954,18 @@ If jump host authentication fails due to username mismatch, specify the username
 
 ## SSH Configuration Support
 
-bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
+bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. `GSSAPIAuthentication`, which most Linux distributions enable for all hosts, is only mentioned with `-v`. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
+
+If `/etc/ssh/ssh_config` does not exist, bssh reads `/usr/etc/ssh/ssh_config`, the file of openSUSE. Its relative `Include` paths start at `/etc/ssh` too.
 
 As in OpenSSH, relative `Include` paths start at `~/.ssh` in `~/.ssh/config` and in a file given with `-F`, wherever that file is, and at `/etc/ssh` in `/etc/ssh/ssh_config`. This also applies to the files they include. With several hosts, bssh used to look beside the `-F` file. It prints a warning if a path only matches there.
 
 With several hosts (`-H`, `--cluster`, pdsh mode), two features do not work completely, and bssh says so instead of leaving out settings:
 
 - An `Include` path with a token that depends on the host (`%C`, `%h`, `%j`, `%k`, `%n`, `%p`, `%r`) is an error if it matches a file. Use `Host` blocks instead. Other tokens, such as `%d`, work.
-- `Match exec` runs its command without a shell. If the command needs one, or is blocked, bssh prints a warning, because the settings of the block may not apply.
+- `Match exec` runs its command without a shell, once per host. If the command needs one, or is blocked, bssh prints a warning, because the settings of the block may not apply.
 
-Lists such as `Ciphers` and `MACs` may name algorithms that only OpenSSH implements, for example `umac-128-etm@openssh.com`. bssh never offers these. A list without any algorithm that bssh supports is an error, and so is an unknown name.
+Lists such as `Ciphers` and `MACs` may name algorithms that only OpenSSH implements, for example `umac-128-etm@openssh.com`. bssh never offers these, and lists them with `-v`. A list without any algorithm that bssh supports is an error, and so is an unknown name.
 
 ### Certificate Authentication Options
 
@@ -972,9 +974,9 @@ These options enable enterprise-grade PKI authentication using SSH certificates:
 | Option | Description | Example |
 |--------|-------------|---------|
 | **CertificateFile** | SSH certificate file for PKI authentication (max 100 files) | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
-| **CASignatureAlgorithms** | CA signature algorithms for certificate validation (max 50) | `CASignatureAlgorithms ssh-ed25519,rsa-sha2-512` |
+| **CASignatureAlgorithms** | CA signature algorithms for certificate validation (max 256) | `CASignatureAlgorithms ssh-ed25519,rsa-sha2-512` |
 | **HostbasedAuthentication** | Enable host-based authentication (yes/no) | `HostbasedAuthentication yes` |
-| **HostbasedAcceptedAlgorithms** | Algorithms for host-based auth (max 50) | `HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
+| **HostbasedAcceptedAlgorithms** | Algorithms for host-based auth (max 256) | `HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
 
 ### Port Forwarding Control Options
 
@@ -1036,7 +1038,7 @@ These options provide enhanced security and host key management features:
 | **StrictHostKeyChecking** | How to check host keys, for each host (yes/no/accept-new, default: accept-new). See [How host keys are checked](#how-host-keys-are-checked) | `StrictHostKeyChecking yes` |
 | **NoHostAuthenticationForLocalhost** | Skip host key verification for localhost (yes/no, default: no) | `NoHostAuthenticationForLocalhost yes` |
 | **HashKnownHosts** | Hash hostnames in known_hosts file for security (yes/no, default: no) | `HashKnownHosts yes` |
-| **CheckHostIP** | Check host IP address in known_hosts (yes/no, **deprecated** in OpenSSH 8.5+) | `CheckHostIP no` |
+| **CheckHostIP** | Check host IP address in known_hosts (yes/no, default: no) | `CheckHostIP no` |
 | **VisualHostKey** | Display ASCII art of host key fingerprint (yes/no, default: no) | `VisualHostKey yes` |
 | **HostKeyAlias** | Alias for host key lookup in known_hosts. `-o HostKeyAlias` applies to the destination only; a jump host uses the alias of its own `Host` block | `HostKeyAlias lb.example.com` |
 | **VerifyHostKeyDNS** | Verify host keys using DNS SSHFP records (yes/no/ask, default: no) | `VerifyHostKeyDNS ask` |
@@ -1103,7 +1105,7 @@ These options provide essential authentication management, security enforcement,
 | **UseKeychain** | **[macOS only]** Use macOS Keychain for SSH key passphrases (yes/no) | `UseKeychain yes` |
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
 | **IdentityAgent** | Custom SSH agent socket path or "none" (parsed and shown by `-G`, not applied yet) | `IdentityAgent ~/.1password/agent.sock` |
-| **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 50) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
+| **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 256) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
 | **RequiredRSASize** | Minimum RSA key size in bits (1024-16384, warns <2048; parsed and shown by `-G`, not enforced yet) | `RequiredRSASize 2048` |
 | **FingerprintHash** | Fingerprint hash algorithm (md5/sha256; parsed and shown by `-G`, not applied yet) | `FingerprintHash sha256` |
 

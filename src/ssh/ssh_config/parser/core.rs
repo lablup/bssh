@@ -18,12 +18,14 @@
 //! including the 2-pass parsing strategy for Include and Match directives.
 
 use crate::ssh::ssh_config::include::{
-    IncludeContext, IncludedFile, resolve_includes_for_all_hosts, resolve_includes_for_host_at_pass,
+    IncludeContext, IncludedFile, Scope, resolve_includes_for_all_hosts,
+    resolve_includes_for_host_at_pass,
 };
-use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
+use crate::ssh::ssh_config::match_directive::{ExecResults, MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
-use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, SshHostConfig};
+use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, ScopeId, SshHostConfig};
+use crate::ssh::ssh_config::value::{split_keyword, takes_command_line, tokenize};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -189,10 +191,11 @@ pub(super) fn parse_without_includes(
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
     parse_lines(
-        content
-            .lines()
-            .enumerate()
-            .map(|(index, line)| (None, index + 1, line, &[][..], None, None, None)),
+        content.lines().enumerate().map(|(index, line)| SourceLine {
+            number: index + 1,
+            text: line,
+            ..Default::default()
+        }),
         reported_diagnostics,
     )
 }
@@ -228,7 +231,6 @@ fn parse_cli_options_with_emission(
     from_flags: bool,
 ) -> Result<Option<SshHostConfig>> {
     const MAX_LINE_LENGTH: usize = 8192;
-    const MAX_VALUE_LENGTH: usize = 4096;
 
     if options.is_empty() {
         return Ok(None);
@@ -261,7 +263,7 @@ fn parse_cli_options_with_emission(
             anyhow::bail!("{} exceeds {MAX_LINE_LENGTH} bytes", name(option_number));
         }
 
-        let (keyword, args) = parse_option_line(option, option_number, MAX_VALUE_LENGTH)
+        let (keyword, args) = parse_option_line(option, option_number)
             .with_context(|| format!("Invalid {}", name(option_number)))?;
         if keyword.is_empty() {
             anyhow::bail!("{} has no keyword", name(option_number));
@@ -326,60 +328,66 @@ fn parse_included_files(
     let lines = files
         .iter()
         .flat_map(|file| {
-            file.content.lines().enumerate().map(move |(index, line)| {
-                (
-                    Some(file.path.as_path()),
-                    file.source_lines.get(index).copied().unwrap_or(index + 1),
-                    line,
-                    file.scope_guards.as_slice(),
-                    file.precomputed_scope_active,
-                    file.precomputed_matches.get(index).copied().flatten(),
-                    file.precomputed_final_requests
+            file.content
+                .lines()
+                .enumerate()
+                .map(move |(index, line)| SourceLine {
+                    path: Some(file.path.as_path()),
+                    number: file.source_lines.get(index).copied().unwrap_or(index + 1),
+                    text: line,
+                    scope_guards: file.scope_guards.as_slice(),
+                    scope_id: file.scope_ids.get(index).copied().flatten(),
+                    precomputed_scope_active: file.precomputed_scope_active,
+                    precomputed_match: file.precomputed_matches.get(index).copied().flatten(),
+                    precomputed_requests_final: file
+                        .precomputed_final_requests
                         .get(index)
                         .copied()
                         .flatten(),
-                )
-            })
+                })
         })
-        .inspect(|(path, line_number, ..)| position.set(path.map(|path| (path, *line_number))));
+        .inspect(|line| position.set(line.path.map(|path| (path, line.number))));
     parse_lines(lines, reported_diagnostics).map_err(|error| match position.get() {
         Some((path, line_number)) => error.context(invalid_line(path, line_number)),
         None => error,
     })
 }
 
+/// One line, and what is known about it from resolving the Includes.
+#[derive(Default)]
+struct SourceLine<'a> {
+    path: Option<&'a Path>,
+    number: usize,
+    text: &'a str,
+    scope_guards: &'a [Scope],
+    scope_id: Option<ScopeId>,
+    precomputed_scope_active: Option<bool>,
+    precomputed_match: Option<bool>,
+    precomputed_requests_final: Option<bool>,
+}
+
 fn parse_lines<'a>(
-    lines: impl IntoIterator<
-        Item = (
-            Option<&'a Path>,
-            usize,
-            &'a str,
-            &'a [String],
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
-    >,
+    lines: impl IntoIterator<Item = SourceLine<'a>>,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    // Security: Set reasonable limits to prevent DoS attacks
-    const MAX_LINE_LENGTH: usize = 8192; // 8KB per line should be more than enough
-    const MAX_VALUE_LENGTH: usize = 4096; // 4KB for individual values
+    // Enough for a `Host` line with thousands of names.
+    const MAX_LINE_LENGTH: usize = 1024 * 1024;
 
     let mut configs = Vec::new();
     let mut ignored_unknown = IgnoredUnknown::default();
     let mut current_config: Option<SshHostConfig> = None;
     let mut current_match: Option<MatchBlock> = None;
     let mut in_match_block = false;
-    for (
-        source_path,
-        line_number,
-        line,
+    for SourceLine {
+        path: source_path,
+        number: line_number,
+        text: line,
         scope_guards,
+        scope_id,
         precomputed_scope_active,
         precomputed_match,
         precomputed_requests_final,
-    ) in lines
+    } in lines
     {
         // Security: Check line length to prevent DoS
         if line.len() > MAX_LINE_LENGTH {
@@ -393,8 +401,7 @@ fn parse_lines<'a>(
             continue;
         }
 
-        // Get lowercase version of line for keyword detection
-        let lower_line = line.to_lowercase();
+        let keyword = split_keyword(line).0;
 
         // Check for exact Include directive (should have been resolved in pass 1).
         if super::super::include::parse_include_line(line)?.is_some() {
@@ -407,11 +414,7 @@ fn parse_lines<'a>(
         }
 
         // Check for Match directive
-        if lower_line.starts_with("match ")
-            || lower_line.starts_with("match\t")
-            || lower_line == "match"
-            || lower_line.starts_with("match=")
-        {
+        if keyword == "match" {
             // Save previous config if any
             if let Some(config) = current_config.take() {
                 configs.push(config);
@@ -434,6 +437,7 @@ fn parse_lines<'a>(
                 precomputed_requests_final,
                 precomputed_scope_active,
                 scope_guards: parse_scope_guards(scope_guards, line_number)?,
+                scope_id,
                 ..Default::default()
             };
             match_block.config = config;
@@ -445,11 +449,7 @@ fn parse_lines<'a>(
         }
 
         // Check for Host directive (must be "host" not "hostname" etc.)
-        if lower_line.starts_with("host ")
-            || lower_line.starts_with("host\t")
-            || lower_line == "host"
-            || (lower_line.starts_with("host=") && !lower_line.starts_with("hostname="))
-        {
+        if keyword == "host" {
             // Save previous config if any
             if let Some(config) = current_config.take() {
                 configs.push(config);
@@ -467,6 +467,7 @@ fn parse_lines<'a>(
                 block_type: Some(ConfigBlock::Host(patterns)),
                 precomputed_scope_active,
                 scope_guards: parse_scope_guards(scope_guards, line_number)?,
+                scope_id,
                 ..Default::default()
             };
 
@@ -477,7 +478,7 @@ fn parse_lines<'a>(
         }
 
         // Parse configuration option
-        let (keyword, args) = parse_option_line(line, line_number, MAX_VALUE_LENGTH)?;
+        let (keyword, args) = parse_option_line(line, line_number)?;
 
         if keyword.is_empty() || ignored_unknown.ignores(&keyword) {
             continue;
@@ -548,19 +549,23 @@ fn parse_lines<'a>(
         configs.push(match_block.config);
     }
 
+    let exec_results = ExecResults::default();
+    for config in &mut configs {
+        config.exec_results = exec_results.clone();
+    }
     Ok(configs)
 }
 
-fn parse_scope_guards(scopes: &[String], line_number: usize) -> Result<Vec<ConfigBlock>> {
+fn parse_scope_guards(scopes: &[Scope], line_number: usize) -> Result<Vec<(ScopeId, ConfigBlock)>> {
     scopes
         .iter()
         .map(|scope| {
-            let lower = scope.trim().to_ascii_lowercase();
-            if lower.starts_with("host ") || lower.starts_with("host=") {
-                parse_host_line(scope, line_number).map(ConfigBlock::Host)
+            let block = if split_keyword(&scope.line).0 == "host" {
+                parse_host_line(&scope.line, line_number).map(ConfigBlock::Host)
             } else {
-                MatchCondition::parse_match_line(scope, line_number).map(ConfigBlock::Match)
-            }
+                MatchCondition::parse_match_line(&scope.line, line_number).map(ConfigBlock::Match)
+            };
+            Ok((scope.id, block?))
         })
         .collect()
 }
@@ -603,39 +608,14 @@ fn parse_option_first_with_emission(
 /// Parse an option while retaining the shell grammar of command-valued
 /// directives. OpenSSH passes these remainders to a shell later, so removing
 /// quotes here can turn protected metacharacters into live operators.
-fn parse_option_line(
-    line: &str,
-    line_number: usize,
-    max_value_length: usize,
-) -> Result<(String, Vec<String>)> {
-    let (keyword, args) = parse_config_line(line, line_number, max_value_length)?;
-    if !matches!(
-        keyword.as_str(),
-        "proxycommand" | "localcommand" | "remotecommand" | "knownhostscommand"
-    ) || args.is_empty()
-    {
+fn parse_option_line(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
+    let (keyword, args) = parse_config_line(line, line_number)?;
+    if !takes_command_line(&keyword) || args.is_empty() {
         return Ok((keyword, args));
     }
 
-    let remainder = config_value_remainder(line);
-    Ok((keyword, vec![normalize_command_remainder(remainder)]))
-}
-
-fn config_value_remainder(line: &str) -> &str {
-    let line = line.trim();
-    let Some((index, delimiter)) = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=')
-    else {
-        return "";
-    };
-    let mut remainder = line[index + delimiter.len_utf8()..].trim_start();
-    if delimiter != '='
-        && let Some(after_equals) = remainder.strip_prefix('=')
-    {
-        remainder = after_equals.trim_start();
-    }
-    remainder
+    let (_, value) = split_keyword(line);
+    Ok((keyword, vec![normalize_command_remainder(value)]))
 }
 
 /// Collapse configuration separators without rewriting shell syntax. This
@@ -683,59 +663,34 @@ fn normalize_command_remainder(remainder: &str) -> String {
 
 /// Parse a Host directive line
 pub(super) fn parse_host_line(line: &str, line_number: usize) -> Result<Vec<String>> {
-    let (keyword, patterns) = parse_config_line(line, line_number, 4096)?;
+    let (keyword, value) = split_keyword(line);
     if keyword != "host" {
         anyhow::bail!("Invalid Host directive at line {line_number}");
     }
-    if patterns.is_empty() {
+    let patterns = tokenize(value, line_number)?;
+    // As in OpenSSH, a line with only a comment starts a block for no host.
+    if value.is_empty() {
         anyhow::bail!("Host directive requires at least one pattern at line {line_number}");
     }
     Ok(patterns)
 }
 
 /// Parse a configuration line into keyword and arguments
-pub(super) fn parse_config_line(
-    line: &str,
-    line_number: usize,
-    max_value_length: usize,
-) -> Result<(String, Vec<String>)> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder, equals) = match boundary {
-        Some((index, delimiter)) => {
-            let mut remainder = line[index + delimiter.len_utf8()..].trim_start();
-            let mut equals = delimiter == '=';
-            if !equals && let Some(after_equals) = remainder.strip_prefix('=') {
-                remainder = after_equals.trim_start();
-                equals = true;
-            }
-            (&line[..index], remainder, equals)
-        }
-        None => (line, "", false),
-    };
+pub(super) fn parse_config_line(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
+    let (keyword, value) = split_keyword(line);
     if keyword.is_empty() {
-        return Ok((String::new(), Vec::new()));
+        return Ok((keyword, Vec::new()));
     }
-    if remainder.len() > max_value_length {
-        anyhow::bail!(
-            "Value at line {line_number} exceeds maximum length of {max_value_length} bytes"
-        );
-    }
-    let keyword = keyword.to_ascii_lowercase();
-    let mut args = super::super::value::tokenize(remainder, line_number)?;
-    if equals
-        && matches!(
-            keyword.as_str(),
-            "ciphers"
-                | "macs"
-                | "hostkeyalgorithms"
-                | "kexalgorithms"
-                | "preferredauthentications"
-                | "protocol"
-        )
-    {
+    let mut args = tokenize(value, line_number)?;
+    if matches!(
+        keyword.as_str(),
+        "ciphers"
+            | "macs"
+            | "hostkeyalgorithms"
+            | "kexalgorithms"
+            | "preferredauthentications"
+            | "protocol"
+    ) {
         args = args
             .iter()
             .flat_map(|value| value.split(','))

@@ -32,32 +32,72 @@ fn list_mode(values: &[String]) -> (ListMode, Vec<&str>) {
     (mode, names)
 }
 
-/// Algorithms of OpenSSH that bssh does not implement. A list may name them, as
-/// the ones of Linux distributions do, but they are never offered. Any other
-/// unknown name is an error, as in OpenSSH.
-const NOT_IMPLEMENTED: &[&str] = &[
-    "3des-cbc",
-    "hmac-md5",
-    "hmac-md5-96",
-    "hmac-md5-96-etm@openssh.com",
-    "hmac-md5-etm@openssh.com",
-    "hmac-sha1-96",
-    "hmac-sha1-96-etm@openssh.com",
-    "umac-128-etm@openssh.com",
-    "umac-128@openssh.com",
-    "umac-64-etm@openssh.com",
-    "umac-64@openssh.com",
+/// One kind of algorithm, with the names of it that OpenSSH has and bssh does
+/// not implement. OpenSSH means the versions of the supported Linux
+/// distributions, from 8.0. A list may name these algorithms, but they are never
+/// offered. Any other unknown name is an error, as in OpenSSH.
+#[derive(Clone, Copy)]
+struct Kind {
+    label: &'static str,
+    not_implemented: &'static [&'static str],
+}
+
+const CIPHER: Kind = Kind {
+    label: "cipher",
+    not_implemented: &["3des-cbc", "rijndael-cbc@lysator.liu.se"],
+};
+
+const MAC: Kind = Kind {
+    label: "MAC",
+    not_implemented: &[
+        "hmac-md5",
+        "hmac-md5-96",
+        "hmac-md5-96-etm@openssh.com",
+        "hmac-md5-etm@openssh.com",
+        "hmac-sha1-96",
+        "hmac-sha1-96-etm@openssh.com",
+        "umac-128-etm@openssh.com",
+        "umac-128@openssh.com",
+        "umac-64-etm@openssh.com",
+        "umac-64@openssh.com",
+    ],
+};
+
+const KEX: Kind = Kind {
+    label: "key exchange algorithm",
+    not_implemented: &["sntrup4591761x25519-sha512@tinyssh.org"],
+};
+
+const KEY_NOT_IMPLEMENTED: &[&str] = &[
+    "ssh-dss",
+    "ssh-dss-cert-v01@openssh.com",
     "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
     "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
+const HOST_KEY: Kind = Kind {
+    label: "host key algorithm",
+    not_implemented: KEY_NOT_IMPLEMENTED,
+};
+
+const PUBLIC_KEY: Kind = Kind {
+    label: "public key signature algorithm",
+    not_implemented: KEY_NOT_IMPLEMENTED,
+};
+
+const CA_SIGNATURE: Kind = Kind {
+    label: "CA signature algorithm",
+    not_implemented: &["ssh-dss"],
+};
+
 fn expand_supported<T: Clone + PartialEq>(
-    kind: &str,
+    kind: Kind,
     names: &[&str],
     supported: &[T],
     name: impl Fn(&T) -> &str,
 ) -> Result<Vec<T>, String> {
     let mut expanded = Vec::new();
+    let mut skipped = Vec::new();
     for configured in names {
         let pattern = Pattern::new(configured).map_err(|error| error.to_string())?;
         let matches = supported
@@ -66,8 +106,12 @@ fn expand_supported<T: Clone + PartialEq>(
             .cloned()
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            if NOT_IMPLEMENTED.iter().any(|name| pattern.matches(name)) {
-                tracing::debug!("Skipping {kind} '{configured}', which bssh does not implement");
+            if kind
+                .not_implemented
+                .iter()
+                .any(|name| pattern.matches(name))
+            {
+                skipped.push(*configured);
                 continue;
             }
             return Err(unsupported(
@@ -81,6 +125,13 @@ fn expand_supported<T: Clone + PartialEq>(
                 expanded.push(algorithm);
             }
         }
+    }
+    if !skipped.is_empty() {
+        tracing::info!(
+            "Ignoring {} names that bssh does not implement: {}",
+            kind.label,
+            skipped.join(",")
+        );
     }
     Ok(expanded)
 }
@@ -113,15 +164,16 @@ fn combine<T: Clone + PartialEq>(defaults: &[T], configured: Vec<T>, mode: ListM
     }
 }
 
-fn unsupported(kind: &str, name: &str, supported: impl Iterator<Item = String>) -> String {
+fn unsupported(kind: Kind, name: &str, supported: impl Iterator<Item = String>) -> String {
     format!(
-        "unsupported {kind} '{name}'; supported values: {}",
+        "unsupported {} '{name}'; supported values: {}",
+        kind.label,
         supported.collect::<Vec<_>>().join(",")
     )
 }
 
 fn resolve_policy<T: Clone + PartialEq>(
-    kind: &str,
+    kind: Kind,
     values: &[String],
     defaults: &[T],
     supported: &[T],
@@ -130,7 +182,8 @@ fn resolve_policy<T: Clone + PartialEq>(
     let (mode, names) = list_mode(values);
     if names.is_empty() {
         return Err(format!(
-            "empty {kind} policy; supported values: {}",
+            "empty {} policy; supported values: {}",
+            kind.label,
             supported.iter().map(name).collect::<Vec<_>>().join(",")
         ));
     }
@@ -146,7 +199,10 @@ fn resolve_policy<T: Clone + PartialEq>(
         combine(defaults, configured, mode)
     };
     if resolved.is_empty() {
-        return Err(format!("{kind} policy selects no supported algorithms"));
+        return Err(format!(
+            "{} policy selects no supported algorithms",
+            kind.label
+        ));
     }
     Ok(resolved)
 }
@@ -198,7 +254,7 @@ pub fn supported_mac_names() -> Vec<String> {
 pub(crate) fn resolve_ciphers(values: &[String]) -> Result<Vec<cipher::Name>, String> {
     let supported = selectable_ciphers();
     resolve_policy(
-        "cipher",
+        CIPHER,
         values,
         russh::Preferred::DEFAULT.cipher.as_ref(),
         &supported,
@@ -209,7 +265,7 @@ pub(crate) fn resolve_ciphers(values: &[String]) -> Result<Vec<cipher::Name>, St
 pub(crate) fn resolve_macs(values: &[String]) -> Result<Vec<mac::Name>, String> {
     let supported = selectable_macs();
     resolve_policy(
-        "MAC",
+        MAC,
         values,
         russh::Preferred::DEFAULT.mac.as_ref(),
         &supported,
@@ -234,13 +290,7 @@ pub(crate) fn resolve_kex(values: &[String]) -> Result<Vec<kex::Name>, String> {
         .iter()
         .map(|value| **value)
         .collect::<Vec<_>>();
-    let mut resolved = resolve_policy(
-        "key exchange algorithm",
-        values,
-        &defaults,
-        &supported,
-        AsRef::as_ref,
-    )?;
+    let mut resolved = resolve_policy(KEX, values, &defaults, &supported, AsRef::as_ref)?;
     resolved.extend(extensions);
     Ok(resolved)
 }
@@ -326,13 +376,7 @@ pub(crate) fn default_host_key_certificates() -> &'static [Algorithm] {
 pub(crate) fn resolve_host_keys(values: &[String]) -> Result<HostKeyAlgorithms, String> {
     let defaults = host_key_names(default_host_key_algorithms());
     let supported = host_key_names(&supported_key_algorithms());
-    let resolved = resolve_policy(
-        "host key algorithm",
-        values,
-        &defaults,
-        &supported,
-        String::as_str,
-    )?;
+    let resolved = resolve_policy(HOST_KEY, values, &defaults, &supported, String::as_str)?;
     let mut policy = HostKeyAlgorithms::default();
     for name in resolved {
         let (parsed, list) = if is_certificate_name(&name) {
@@ -389,14 +433,8 @@ pub(crate) fn resolve_ca_signature_algorithms(values: &[String]) -> Result<Vec<S
         return Ok(defaults);
     }
     let mut supported = defaults.clone();
-    supported.push("ssh-rsa".to_string());
-    resolve_policy(
-        "CA signature algorithm",
-        values,
-        &defaults,
-        &supported,
-        String::as_str,
-    )
+    supported.extend(["ssh-mldsa44-ed25519", "ssh-rsa"].map(str::to_string));
+    resolve_policy(CA_SIGNATURE, values, &defaults, &supported, String::as_str)
 }
 
 fn public_key_names(algorithms: &[Algorithm]) -> Vec<String> {
@@ -420,13 +458,7 @@ pub(crate) fn default_pubkey_algorithms() -> Vec<String> {
 pub(crate) fn resolve_pubkey_algorithms(values: &[String]) -> Result<Vec<String>, String> {
     let defaults = default_pubkey_algorithms();
     let supported = public_key_names(&supported_key_algorithms());
-    resolve_policy(
-        "public key signature algorithm",
-        values,
-        &defaults,
-        &supported,
-        String::as_str,
-    )
+    resolve_policy(PUBLIC_KEY, values, &defaults, &supported, String::as_str)
 }
 
 #[cfg(test)]
@@ -474,7 +506,7 @@ mod tests {
         assert_eq!(resolve_macs(&list(&macs)).unwrap(), [mac::HMAC_SHA256]);
         let ciphers = resolve_ciphers(&list(&["3des-cbc", "aes256-ctr"])).unwrap();
         assert_eq!(ciphers, [cipher::AES_256_CTR]);
-        for policy in ["+umac-64@openssh.com", "-umac-*", "^hmac-md5"] {
+        for policy in ["+umac-64@openssh.com", "-umac-*", "^hmac-md5", "-hmac-md5"] {
             let resolved = resolve_macs(&list(&[policy])).unwrap();
             assert_eq!(resolved, russh::Preferred::DEFAULT.mac.as_ref(), "{policy}");
         }
@@ -482,6 +514,96 @@ mod tests {
         // Nothing is left, or the name does not exist.
         assert!(resolve_macs(&list(&["umac-64@openssh.com"])).is_err());
         assert!(resolve_macs(&list(&["umac-65@openssh.com", "hmac-sha1"])).is_err());
+    }
+
+    /// The names come from `ssh -Q` of OpenSSH 8.0, 8.9, 10.0 and 10.6.
+    #[test]
+    fn a_skipped_name_must_be_of_the_right_kind_and_never_adds_algorithms() {
+        type Resolve = fn(&[String]) -> Result<Vec<String>, String>;
+        fn names<T: AsRef<str>>(values: Vec<T>) -> Vec<String> {
+            values.iter().map(|v| v.as_ref().to_string()).collect()
+        }
+        fn host_keys(values: &[String]) -> Result<Vec<String>, String> {
+            let policy = resolve_host_keys(values)?;
+            let mut names = names(policy.keys);
+            names.extend(policy.certificates.iter().map(|key| format!("cert:{key}")));
+            Ok(names)
+        }
+        let kinds: [(Resolve, &str, &str, &[&str]); 6] = [
+            (
+                |values| resolve_ciphers(values).map(names),
+                "aes256-ctr",
+                "aes*",
+                &["3des-cbc", "rijndael-cbc@lysator.liu.se"],
+            ),
+            (
+                |values| resolve_macs(values).map(names),
+                "hmac-sha2-256",
+                "*-etm@openssh.com",
+                &["hmac-md5", "hmac-sha1-96", "umac-64@openssh.com"],
+            ),
+            (
+                |values| resolve_kex(values).map(names),
+                "curve25519-sha256",
+                "curve25519-*",
+                &["sntrup4591761x25519-sha512@tinyssh.org"],
+            ),
+            (
+                host_keys,
+                "ssh-ed25519",
+                "ssh-ed25519*",
+                &[
+                    "ssh-dss",
+                    "ssh-dss-cert-v01@openssh.com",
+                    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
+                ],
+            ),
+            (
+                resolve_pubkey_algorithms,
+                "ssh-ed25519",
+                "ssh-ed25519*",
+                &["ssh-dss", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com"],
+            ),
+            (
+                resolve_ca_signature_algorithms,
+                "ssh-ed25519",
+                "ssh-ed25519*",
+                &["ssh-dss"],
+            ),
+        ];
+        let list = |text: String| text.split(',').map(str::to_string).collect::<Vec<_>>();
+        for (index, (resolve, supported, pattern, skipped)) in kinds.iter().enumerate() {
+            let defaults = resolve(&list("^".to_string() + supported)).unwrap();
+            for name in *skipped {
+                // The same as without the name, wherever it is.
+                for (with, without) in [
+                    (format!("{supported},{name}"), supported.to_string()),
+                    (format!("{name},{supported}"), supported.to_string()),
+                    (format!("+{name},{supported}"), format!("+{supported}")),
+                    (format!("^{name},{supported}"), format!("^{supported}")),
+                    (format!("-{name},{pattern}"), format!("-{pattern}")),
+                ] {
+                    let resolved = resolve(&list(with.clone())).unwrap();
+                    assert_eq!(resolved, resolve(&list(without)).unwrap(), "{with}");
+                    assert!(
+                        resolved.iter().all(|value| defaults.contains(value)),
+                        "{with}"
+                    );
+                }
+                // Nothing is left.
+                assert!(resolve(&list(name.to_string())).is_err(), "{name}");
+                for (other, (resolve, ..)) in kinds.iter().enumerate() {
+                    let is_key_kind = |index: usize| index > 2;
+                    if other == index || is_key_kind(other) && is_key_kind(index) {
+                        continue;
+                    }
+                    for list_of in ["", "+", "-", "^"] {
+                        let values = list(format!("{list_of}{name}"));
+                        assert!(resolve(&values).is_err(), "{list_of}{name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

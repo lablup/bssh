@@ -524,17 +524,10 @@ fn apply_value(
 }
 
 pub(crate) fn canonicalize_proxy_jump_option(value: &str) -> Result<String> {
-    let trimmed = value.trim_start();
-    let separator = trimmed.find(|character: char| character == '=' || character.is_whitespace());
-    let Some(separator) = separator else {
-        return Ok(value.to_string());
-    };
-    let keyword = &trimmed[..separator];
-    if !keyword.eq_ignore_ascii_case("ProxyJump") {
+    let (keyword, jump_spec) = crate::ssh::ssh_config::split_keyword(value);
+    if keyword != "proxyjump" || jump_spec.is_empty() {
         return Ok(value.to_string());
     }
-    let jump_spec = trimmed[separator..]
-        .trim_start_matches(|character: char| character == '=' || character.is_whitespace());
     let canonical = crate::jump::parser::canonicalize_jump_hosts(jump_spec)
         .context("Invalid ProxyJump command-line value")?;
     config_option("ProxyJump", &canonical)

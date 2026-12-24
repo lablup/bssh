@@ -18,7 +18,7 @@
 //! identity files, authentication methods, and algorithm preferences.
 
 use crate::ssh::ssh_config::AddKeysToAgent;
-use crate::ssh::ssh_config::parser::helpers::parse_yes_no;
+use crate::ssh::ssh_config::parser::helpers::{algorithm_names, parse_yes_no};
 use crate::ssh::ssh_config::security::secure_validate_path;
 use crate::ssh::ssh_config::types::SshHostConfig;
 use anyhow::{Context, Result};
@@ -107,85 +107,7 @@ pub(super) fn parse_authentication_option(
             if args.is_empty() {
                 anyhow::bail!("PubkeyAcceptedAlgorithms requires a value at line {line_number}");
             }
-            // Security: Limit the number of algorithms to prevent memory exhaustion
-            const MAX_ALGORITHMS: usize = 50;
-            const MAX_ALGORITHM_NAME_LENGTH: usize = 256;
-
-            let mut algorithms = Vec::with_capacity(MAX_ALGORITHMS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            // Efficiently parse algorithms without creating unnecessary intermediate strings
-            for arg in args {
-                // Split each arg by comma and process
-                for algorithm in arg.split(',') {
-                    total_count += 1;
-
-                    // Stop processing if we've hit the limit
-                    if algorithms.len() >= MAX_ALGORITHMS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = algorithm.trim();
-
-                    // Skip empty strings from malformed input
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    // Security: Limit individual algorithm name length
-                    if trimmed.len() > MAX_ALGORITHM_NAME_LENGTH {
-                        tracing::warn!(
-                            "Algorithm name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_ALGORITHM_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate algorithm name contains only safe characters
-                    // Allow alphanumeric, hyphens, dots, underscores, @ and +
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "PubkeyAcceptedAlgorithms at line {line_number} contains invalid characters in algorithm name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    algorithms.push(trimmed.to_string());
-                }
-
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "PubkeyAcceptedAlgorithms at line {} contains {} algorithms, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_ALGORITHMS
-                );
-            }
-
-            // Ensure we have at least one algorithm
-            if algorithms.is_empty() {
-                anyhow::bail!(
-                    "PubkeyAcceptedAlgorithms at line {line_number} must contain at least one valid algorithm"
-                );
-            }
+            let algorithms = algorithm_names("PubkeyAcceptedAlgorithms", args, line_number)?;
 
             let resolved =
                 crate::ssh::tokio_client::algorithms::resolve_pubkey_algorithms(&algorithms)
@@ -258,89 +180,10 @@ pub(super) fn parse_authentication_option(
             if args.is_empty() {
                 anyhow::bail!("HostbasedAcceptedAlgorithms requires a value at line {line_number}");
             }
-            // Security: Limit the number of algorithms to prevent memory exhaustion
-            const MAX_ALGORITHMS: usize = 50;
-            const MAX_ALGORITHM_NAME_LENGTH: usize = 256;
+            let algorithms = algorithm_names("HostbasedAcceptedAlgorithms", args, line_number)?;
 
-            let mut algorithms = Vec::with_capacity(MAX_ALGORITHMS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            // Efficiently parse algorithms without creating unnecessary intermediate strings
-            for arg in args {
-                // Split each arg by comma and process
-                for algorithm in arg.split(',') {
-                    total_count += 1;
-
-                    // Stop processing if we've hit the limit
-                    if algorithms.len() >= MAX_ALGORITHMS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = algorithm.trim();
-
-                    // Skip empty strings from malformed input
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    // Security: Limit individual algorithm name length
-                    if trimmed.len() > MAX_ALGORITHM_NAME_LENGTH {
-                        tracing::warn!(
-                            "Algorithm name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_ALGORITHM_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate algorithm name contains only safe characters
-                    // OpenSSH permits +, -, and ^ list modifiers, and glob
-                    // patterns for the removal form. Resolution against the
-                    // supported key-signature set is deliberately deferred to
-                    // the -G renderer; these values do not alter runtime auth.
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "HostbasedAcceptedAlgorithms at line {line_number} contains invalid characters in algorithm name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    algorithms.push(trimmed.to_string());
-                }
-
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "HostbasedAcceptedAlgorithms at line {} contains {} algorithms, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_ALGORITHMS
-                );
-            }
-
-            // Ensure we have at least one algorithm
-            if algorithms.is_empty() {
-                anyhow::bail!(
-                    "HostbasedAcceptedAlgorithms at line {line_number} must contain at least one valid algorithm"
-                );
-            }
-
+            // Only the -G renderer resolves the names. bssh has no host-based
+            // authentication.
             host.hostbased_accepted_algorithms = algorithms;
         }
         "numberofpasswordprompts" => {

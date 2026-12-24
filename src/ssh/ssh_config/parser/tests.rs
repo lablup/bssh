@@ -150,7 +150,7 @@ Host example.com
 #[test]
 fn equals_in_url_value_is_preserved_by_config_line_parser() {
     let line = r#"KnownHostsCommand curl -s "https://api.example.com/keys?host=%H&format=ssh""#;
-    let (keyword, args) = parse_config_line(line, 1, 4096).unwrap();
+    let (keyword, args) = parse_config_line(line, 1).unwrap();
 
     assert_eq!(keyword, "knownhostscommand");
     assert_eq!(
@@ -347,7 +347,7 @@ Host example.com
 #[test]
 fn test_parse_very_long_line() {
     // Test line length limit enforcement
-    let long_line = "User=".to_string() + &"a".repeat(9000);
+    let long_line = "User=".to_string() + &"a".repeat(1024 * 1024);
     let content = format!("Host example.com\n    {long_line}");
     let result = parse(&content);
     assert!(result.is_err());
@@ -360,18 +360,13 @@ fn test_parse_very_long_line() {
 }
 
 #[test]
-fn test_parse_very_long_value() {
-    // Test value length limit enforcement
-    let long_value = "a".repeat(5000);
-    let content = format!("Host example.com\n    User={long_value}");
-    let result = parse(&content);
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds maximum length")
-    );
+fn a_host_line_with_many_names_is_accepted() {
+    let names: Vec<_> = (0..2000).map(|i| format!("node{i}.example.com")).collect();
+    let content = format!("Host {}\n    User=me", names.join(" "));
+    assert!(content.len() > 8192 * 4);
+    let hosts = parse(&content).unwrap();
+    assert_eq!(hosts[0].host_patterns, names);
+    assert_eq!(hosts[0].user.as_deref(), Some("me"));
 }
 
 // Integration tests for Include + Match scenarios
@@ -1678,50 +1673,67 @@ Host example.com
     );
 }
 
+/// Names that were left out of a long list stayed allowed by a `-` list.
 #[test]
-fn test_parse_pubkey_accepted_algorithms_memory_exhaustion() {
-    // Test that excessive algorithms are truncated
-    let mut algorithms = Vec::new();
-    for i in 0..100 {
-        algorithms.push(
-            if i % 2 == 0 {
-                "ssh-ed25519"
-            } else {
-                "rsa-sha2-256"
-            }
-            .to_string(),
-        );
+fn an_algorithm_list_is_used_completely_or_not_at_all() {
+    for (keyword, name, last) in [
+        ("Ciphers", "aes128-cbc", "chacha20-poly1305@openssh.com"),
+        ("MACs", "hmac-sha1", "hmac-sha2-256"),
+        ("KexAlgorithms", "*-sha1", "curve25519-sha256"),
+        ("HostKeyAlgorithms", "ssh-rsa", "ssh-ed25519"),
+        ("PubkeyAcceptedAlgorithms", "ssh-rsa", "ssh-ed25519"),
+        ("CASignatureAlgorithms", "ssh-rsa", "ssh-ed25519"),
+        ("HostbasedAcceptedAlgorithms", "ssh-rsa", "ssh-ed25519"),
+    ] {
+        let list = |count: usize| {
+            let names = vec![name; count - 1].join(",");
+            parse(&format!("Host a\n    {keyword} -{names},{last}\n"))
+        };
+        let hosts = list(100).unwrap();
+        let config = &hosts[0];
+        let (names, still_allowed) = match keyword {
+            "Ciphers" => (&config.ciphers, {
+                let resolved = config.resolved_ciphers.as_ref().unwrap();
+                resolved.iter().any(|value| value.as_ref() == last)
+            }),
+            "MACs" => (&config.macs, {
+                let resolved = config.resolved_macs.as_ref().unwrap();
+                resolved.iter().any(|value| value.as_ref() == last)
+            }),
+            "KexAlgorithms" => (&config.kex_algorithms, {
+                let resolved = config.resolved_kex_algorithms.as_ref().unwrap();
+                resolved.iter().any(|value| value.as_ref() == last)
+            }),
+            "HostKeyAlgorithms" => (&config.host_key_algorithms, {
+                let resolved = config.resolved_host_key_algorithms.as_ref().unwrap();
+                resolved.iter().any(|value| value.as_ref() == last)
+            }),
+            "PubkeyAcceptedAlgorithms" => (&config.pubkey_accepted_algorithms, {
+                let resolved = config.resolved_pubkey_accepted_algorithms.as_ref();
+                resolved.unwrap().iter().any(|value| value == last)
+            }),
+            "CASignatureAlgorithms" => (&config.ca_signature_algorithms, false),
+            _ => (&config.hostbased_accepted_algorithms, false),
+        };
+        assert_eq!(names.len(), 100, "{keyword}");
+        assert_eq!(names[99], last, "{keyword}");
+        assert!(!still_allowed, "{keyword}");
+
+        let error = format!("{:#}", list(257).unwrap_err());
+        assert!(error.contains("more than 256 names"), "{keyword}: {error}");
     }
-    let content = format!(
-        "Host example.com\n    PubkeyAcceptedAlgorithms {}\n",
-        algorithms.join(",")
-    );
-    let hosts = parse(&content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    // Should be truncated to MAX_ALGORITHMS (50)
-    assert_eq!(hosts[0].pubkey_accepted_algorithms.len(), 50);
-    assert_eq!(
-        hosts[0]
-            .resolved_pubkey_accepted_algorithms
-            .as_ref()
-            .unwrap(),
-        &["ssh-ed25519", "rsa-sha2-256"]
-    );
 }
 
 #[test]
-fn test_parse_algorithm_name_length_limit() {
-    // Test that excessively long algorithm names are skipped
+fn an_algorithm_name_that_is_too_long_is_an_error() {
     let long_name = "a".repeat(300);
-    let content = format!(
-        "Host example.com\n    PubkeyAcceptedAlgorithms ssh-ed25519,{long_name},rsa-sha2-256\n"
-    );
-    let hosts = parse(&content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    // Long algorithm should be skipped
-    assert_eq!(hosts[0].pubkey_accepted_algorithms.len(), 2);
-    assert_eq!(hosts[0].pubkey_accepted_algorithms[0], "ssh-ed25519");
-    assert_eq!(hosts[0].pubkey_accepted_algorithms[1], "rsa-sha2-256");
+    for list in [
+        format!("ssh-ed25519,{long_name}"),
+        format!("-{long_name},ssh-ed25519"),
+    ] {
+        let error = parse(&format!("Host a\n    PubkeyAcceptedAlgorithms {list}\n")).unwrap_err();
+        assert!(format!("{error:#}").contains("more than 256 characters"));
+    }
 }
 
 #[test]
@@ -1756,22 +1768,6 @@ Host example.com
         full_error.contains("invalid characters"),
         "Expected invalid characters error, got: {full_error}"
     );
-}
-
-#[test]
-fn test_parse_ca_signature_algorithms_memory_limit() {
-    // Test CASignatureAlgorithms memory limits
-    let mut algorithms = Vec::new();
-    for i in 0..60 {
-        algorithms.push(format!("ca-algo-{i}"));
-    }
-    let content = format!(
-        "Host example.com\n    CASignatureAlgorithms {}\n",
-        algorithms.join(",")
-    );
-    let hosts = parse(&content).unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].ca_signature_algorithms.len(), 50);
 }
 
 #[test]

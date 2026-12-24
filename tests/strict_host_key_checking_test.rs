@@ -700,38 +700,177 @@ async fn missing_files_are_no_errors() {
     }
 }
 
-// --------------------------------------- valid files that must not be errors
-
-/// Files that Linux distributions install in `/etc/ssh/ssh_config.d`, and what
-/// they include. They must neither stop a run nor lose their settings.
+/// A tab may follow `Host` and `Match`. An Include in such a block must not end
+/// the block.
 #[tokio::test(flavor = "multi_thread")]
-async fn files_of_linux_distributions_apply_to_all_hosts() {
+async fn a_block_with_a_tab_keeps_its_settings_after_an_include() {
     let network = Network::start("", "").await;
-    let system = "Include stock/*.conf\nHost *\n    SendEnv LANG LC_*\n    HashKnownHosts no\n";
-    // From systemd. The comment has a quote.
-    let systemd = "Host unix/* unix,* vsock/* vsock,*\n        ProxyCommand /usr/lib/systemd/systemd-ssh-proxy %h %p\n        ProxyUseFdpass yes\n        CheckHostIP no\n\n        # Make sure we don't try to authenticate with GSSAPI\n        GSSAPIAuthentication no\n";
-    let redhat = "Match final all\n\t# Follow system-wide Crypto Policy, if defined:\n\tInclude policy\n\n\tGSSAPIAuthentication yes\n\tForwardX11Trusted yes\n";
-    let policy = "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr\nMACs hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,umac-128@openssh.com,hmac-sha2-512\nGSSAPIKeyExchange no\nKexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256\nCASignatureAlgorithms ecdsa-sha2-nistp256,sk-ecdsa-sha2-nistp256@openssh.com,ssh-ed25519,rsa-sha2-256,rsa-sha2-512\nRequiredRSASize 2048\n";
     let config = fs::read_to_string(network.work.root.join(".ssh/config")).unwrap();
-    fs::create_dir(network.work.root.join(".ssh/stock")).unwrap();
-    for (name, content) in [
-        (".ssh/config", &format!("Include system\n{config}")),
-        (".ssh/system", &system.to_string()),
-        (".ssh/stock/20-systemd-ssh-proxy.conf", &systemd.to_string()),
-        (".ssh/stock/50-redhat.conf", &redhat.to_string()),
+    network
+        .work
+        .write_private(".ssh/extra", "HashKnownHosts no\n");
+    for scope in [
+        "Host\tother",
+        "Match\toriginalhost other",
+        "Host\tother\n HashKnownHosts no",
     ] {
-        network.work.write_private(name, content);
-    }
-    for (last, expected) in [("", STORED), ("StrictHostKeyChecking yes\n", REFUSED)] {
+        let block = format!("{scope}\n Include extra\n StrictHostKeyChecking no\n");
         network
             .work
-            .write_private(".ssh/policy", &format!("{policy}{last}"));
+            .write_private(".ssh/config", &format!("{block}{config}"));
         for from_cluster in [false, true] {
+            network.store_other_keys();
             let (_, output) = network.run("exec", from_cluster, &[]).await;
-            assert_eq!(network.take_result(), [expected; 2], "{output}");
+            for (connected, _) in network.take_result() {
+                assert!(!connected, "{scope:?}: {output}");
+            }
         }
+        network.store_other_keys();
         let (_, output) = network.run_args(&["one", "true"]).await;
-        assert_eq!(network.take_result()[0], expected, "{output}");
+        assert!(!network.take_result()[0].0, "{scope:?}: {output}");
+    }
+}
+
+// --------------------------------------- valid files that must not be errors
+
+/// The system-wide files in `tests/fixtures/ssh_config`, with all that they
+/// include.
+const SYSTEMS: [&str; 12] = [
+    "debian-12",
+    "debian-13",
+    "fedora-45",
+    "macos-27",
+    "opensuse-leap-16.0",
+    "opensuse-tumbleweed",
+    "rhel-10",
+    "rhel-8",
+    "rhel-9",
+    "ubuntu-22.04",
+    "ubuntu-24.04",
+    "ubuntu-26.04",
+];
+
+/// Copy the files of `system` into `root`, where their `Include` lines then
+/// look for each other. Returns the main file.
+fn install_system(work: &Workspace, system: &str) -> std::path::PathBuf {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ssh_config")
+        .join(system);
+    let root = work.root.join(system);
+    let mut directories = vec![source.clone()];
+    while let Some(directory) = directories.pop() {
+        let target = root.join(directory.strip_prefix(&source).unwrap());
+        fs::create_dir_all(&target).unwrap();
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let include = format!("Include {}/", root.display());
+            let content = fs::read_to_string(&path)
+                .unwrap()
+                .replace("Include /", &include);
+            let file = target.join(path.file_name().unwrap());
+            work.write_private(file.to_str().unwrap(), &content);
+        }
+    }
+    ["etc/ssh/ssh_config", "usr/etc/ssh/ssh_config"]
+        .map(|name| root.join(name))
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap()
+}
+
+/// The files that systems install must neither stop a run nor lose their
+/// settings, and an unchanged system must not print a warning on each run.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_common_systems_apply_to_all_hosts() {
+    let runs = SYSTEMS.into_iter().map(|system| async move {
+        let network = Network::start("", "").await;
+        let main_file = install_system(&network.work, system);
+        let content = fs::read_to_string(&main_file).unwrap();
+        let mut failures = Vec::new();
+        for (last, expected) in [
+            ("", STORED),
+            ("Host *\n StrictHostKeyChecking yes\n", REFUSED),
+        ] {
+            // The quote of a comment has no end in the file of systemd.
+            let content = format!("# Don't\n{content}HashKnownHosts no\n{last}");
+            // The first value counts.
+            let content = content.replace("HashKnownHosts yes", "HashKnownHosts no");
+            network
+                .work
+                .write_private(main_file.to_str().unwrap(), &content);
+            let _ = fs::remove_file(network.work.root.join("system_config"));
+            std::os::unix::fs::symlink(&main_file, network.work.root.join("system_config"))
+                .unwrap();
+
+            let mut outputs = Vec::new();
+            for from_cluster in [false, true] {
+                let (_, output) = network.run("exec", from_cluster, &[]).await;
+                let context = format!("{system}, cluster {from_cluster}: {output}");
+                failures.extend(compare(network.take_result(), [expected; 2], &context));
+                outputs.push(context);
+            }
+            let (_, output) = network.run_args(&["one", "true"]).await;
+            let context = format!("{system}, one host: {output}");
+            failures.extend(compare(network.take_result()[0], expected, &context));
+            outputs.push(context);
+
+            let (success, output) = network.run_args(&["-G", "one"]).await;
+            let context = format!("{system}, -G: {output}");
+            failures.extend(compare(success, true, &context));
+            // From the crypto policy.
+            let policy = match system {
+                name if name.starts_with(['d', 'u']) => "\\nciphers chacha20-poly1305@openssh.com,",
+                "macos-27" => {
+                    "\\nciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,"
+                }
+                _ => {
+                    "\\nciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes"
+                }
+            };
+            failures.extend(compare(output.contains(policy), true, &context));
+            outputs.push(context);
+
+            for output in outputs {
+                // The output is escaped.
+                let warnings: Vec<_> = output
+                    .split("\\n")
+                    .filter(|line| {
+                        ["WARN", "Warning", "Unknown SSH", "Unsupported SSH", "Ignoring"]
+                            .iter()
+                            .any(|word| line.contains(word))
+                    })
+                    // bssh does not check the size, and must say so.
+                    .filter(|line| !line.contains("'requiredrsasize'"))
+                    .collect();
+                failures.extend(compare(warnings, vec![], &output));
+            }
+        }
+        failures
+    });
+    assert_no_failures(futures::future::join_all(runs).await);
+}
+
+/// What bssh leaves out of the files of a system is visible with `-v`.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn skipped_names_are_shown_with_v() {
+    let network = Network::start("", "").await;
+    let main_file = install_system(&network.work, "rhel-9");
+    std::os::unix::fs::symlink(&main_file, network.work.root.join("system_config")).unwrap();
+    for args in [&["-v", "-H", "one,two", "true"][..], &["-v", "one", "true"]] {
+        let (_, output) = network.run_args(args).await;
+        network.take_result();
+        for part in [
+            "Ignoring MAC names that bssh does not implement: umac-128-etm@openssh.com,umac-128@openssh.com",
+            "Unsupported SSH config option 'gssapiauthentication'",
+        ] {
+            assert!(output.contains(part), "{part:?} in {output}");
+        }
     }
 }
 

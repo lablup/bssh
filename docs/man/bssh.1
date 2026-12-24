@@ -698,7 +698,9 @@ clusters:
 .B bssh
 supports OpenSSH-compatible configuration via the
 .B -F
-flag or default SSH config files (~/.ssh/config, /etc/ssh/ssh_config).
+flag or default SSH config files (~/.ssh/config, /etc/ssh/ssh_config). If
+/etc/ssh/ssh_config does not exist, /usr/etc/ssh/ssh_config is read, the file of
+openSUSE. Its relative Include paths start at /etc/ssh too.
 
 Relative Include paths start at ~/.ssh in ~/.ssh/config and in a file given with
 .BR \-F ,
@@ -711,12 +713,17 @@ With several hosts (\-H, \-\-cluster, pdsh mode), an Include path with a token t
 depends on the host (%C, %h, %j, %k, %n, %p, %r) is an error if it matches a
 file. Use Host blocks instead. Other tokens, such as %d, work.
 .B Match exec
-runs its command without a shell. If the command needs one, or is blocked, bssh
-prints a warning, because the settings of the block may not apply.
+runs its command without a shell, once per host. If the command needs one, or is
+blocked, bssh prints a warning, because the settings of the block may not apply.
 
 Lists such as Ciphers and MACs may name algorithms that only OpenSSH implements,
-for example umac-128-etm@openssh.com. bssh never offers these. A list without any
-algorithm that bssh supports is an error, and so is an unknown name.
+for example umac-128-etm@openssh.com. bssh never offers these, and lists them
+with \-v. A list without any algorithm that bssh supports is an error, and so is an
+unknown name.
+
+Options that bssh accepts but does not implement give a warning if they are in
+effect for a target host or one of its jump hosts. GSSAPIAuthentication, which most
+Linux distributions enable for all hosts, is only mentioned with \-v.
 
 In addition to standard SSH configuration directives, bssh supports advanced options for
 certificate-based authentication and port forwarding control:
@@ -754,7 +761,7 @@ Example:
 
 .TP
 .B CASignatureAlgorithms
-Specifies the signature algorithms a certificate authority may have used to sign a host certificate. A presented host certificate whose CA signature uses another algorithm is refused. Comma-separated list (maximum 50 entries) accepting the OpenSSH +, - and ^ modifiers. The default is OpenSSH's: ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com, webauthn-sk-ecdsa-sha2-nistp256@openssh.com, rsa-sha2-512, rsa-sha2-256.
+Specifies the signature algorithms a certificate authority may have used to sign a host certificate. A presented host certificate whose CA signature uses another algorithm is refused. Comma-separated list (maximum 256 entries) accepting the OpenSSH +, - and ^ modifiers. The default is OpenSSH's: ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com, webauthn-sk-ecdsa-sha2-nistp256@openssh.com, rsa-sha2-512, rsa-sha2-256.
 .br
 Example:
 .I CASignatureAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
@@ -769,7 +776,7 @@ Example:
 .TP
 .B HostbasedAcceptedAlgorithms
 Specifies the signature algorithms that will be accepted for host-based authentication.
-Comma-separated list (maximum 50 entries).
+Comma-separated list (maximum 256 entries).
 .br
 Example:
 .I HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512
@@ -1002,9 +1009,7 @@ Example:
 Specifies whether to check the host IP address in the known_hosts file.
 Helps detect DNS spoofing attacks by verifying the IP address matches the known_hosts entry.
 .br
-.B Note:
-This option has been deprecated in OpenSSH 8.5+ (2021) and is disabled by default
-in modern OpenSSH. It is retained for legacy compatibility.
+Default is no, as in OpenSSH since version 8.5.
 .br
 Example:
 .I CheckHostIP no
@@ -1344,7 +1349,7 @@ Example:
 .TP
 .B PubkeyAcceptedAlgorithms
 Specifies the signature algorithms that will be used for public key authentication.
-Comma-separated list of algorithms (maximum 50 entries).
+Comma-separated list of algorithms (maximum 256 entries).
 Useful for enforcing security policies by restricting to modern algorithms.
 .br
 Example:
@@ -2352,7 +2357,7 @@ Existing files are never replaced: if a name is taken, for example by another ru
 SSH configuration, read in this order unless
 .B \-F
 is given. ~/.ssh/config must belong to you or root, and only its owner may write
-to it.
+to it. If /etc/ssh/ssh_config does not exist, /usr/etc/ssh/ssh_config is read.
 
 .TP
 .I ~/.config/bssh/config.yaml

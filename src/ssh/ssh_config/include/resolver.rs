@@ -19,27 +19,19 @@ use std::path::PathBuf;
 
 use super::super::diagnostic::{escape_field, escape_path};
 use super::super::path::expand_path_internal;
+use super::super::value::{split_keyword, tokenize};
 use super::validation::validate_glob_pattern;
 use crate::ssh::ssh_config::include::IncludeContext;
 
 /// Parse an Include directive line
 pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = match boundary {
-        Some((index, delimiter)) => (
-            &line[..index],
-            line[index + delimiter.len_utf8()..].trim_start(),
-        ),
-        None => (line, ""),
-    };
-    if !keyword.eq_ignore_ascii_case("include") {
+    let (keyword, value) = split_keyword(line);
+    if keyword != "include" {
         return Ok(None);
     }
-    let patterns = super::super::value::tokenize(remainder, 0)?;
-    if patterns.is_empty() {
+    let patterns = tokenize(value, 0)?;
+    // OpenSSH accepts a line with only a comment after the keyword.
+    if value.is_empty() {
         anyhow::bail!("Include directive requires at least one path");
     }
     Ok(Some(patterns))
@@ -76,7 +68,7 @@ pub async fn resolve_include_pattern(
     validate_glob_pattern(pattern_str)?;
 
     // Limit glob results to prevent resource exhaustion
-    const MAX_GLOB_RESULTS: usize = 100;
+    const MAX_GLOB_RESULTS: usize = 10_000;
     let mut files = Vec::new();
 
     // Use glob with options to control behavior
@@ -175,6 +167,17 @@ mod tests {
         assert_eq!(parse_include_line("Included yes").unwrap(), None);
         assert_eq!(parse_include_line("Included=yes").unwrap(), None);
         assert!(parse_include_line("Include").is_err());
+        assert_eq!(
+            parse_include_line("Include # comment").unwrap(),
+            Some(vec![])
+        );
+        for line in ["Include = a", "INCLUDE\ta", "Include =a", "\"Include\" a"] {
+            assert_eq!(
+                parse_include_line(line).unwrap(),
+                Some(vec!["a".to_string()]),
+                "{line:?}"
+            );
+        }
     }
 
     #[tokio::test]

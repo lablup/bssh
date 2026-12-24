@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 // Internal modules
@@ -43,6 +44,8 @@ mod rekey;
 mod resolver;
 #[cfg(test)]
 mod resolver_tests;
+#[cfg(test)]
+mod scope_tests;
 mod security;
 #[cfg(test)]
 mod security_fix_tests;
@@ -50,7 +53,7 @@ mod types;
 mod unsupported;
 mod value;
 
-pub(crate) use value::encode as encode_config_value;
+pub(crate) use value::{encode as encode_config_value, split_keyword};
 
 /// Validate a command-line hostname before it may be substituted into
 /// OpenSSH `%` tokens or a trusted `Match exec` command.
@@ -128,7 +131,8 @@ pub use unsupported::warn_unsupported_options;
 /// SSH configuration parser and resolver
 #[derive(Debug, Clone, Default)]
 pub struct SshConfig {
-    pub hosts: Vec<SshHostConfig>,
+    /// Shared by all clones, because each host of a run has one.
+    pub hosts: Arc<Vec<SshHostConfig>>,
     reported_diagnostics: HashSet<String>,
 }
 
@@ -138,6 +142,10 @@ impl SshConfig {
         Self::default()
     }
 
+    fn hosts_mut(&mut self) -> &mut Vec<SshHostConfig> {
+        Arc::make_mut(&mut self.hosts)
+    }
+
     /// Load SSH configuration from a file with Include support, for any number
     /// of hosts.
     ///
@@ -145,12 +153,13 @@ impl SshConfig {
     /// file is.
     pub async fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let content = tokio::fs::read_to_string(path).await.with_context(|| {
+        let content = tokio::fs::read(path).await.with_context(|| {
             format!(
                 "Failed to read SSH config file: {}",
                 diagnostic::escape_path(path)
             )
         })?;
+        let content = include::decode_config(path, content)?;
 
         Self::parse_from_file_with_content(path, &content)
             .await
@@ -174,6 +183,7 @@ impl SshConfig {
     /// same owner and permissions as for a single destination.
     pub async fn load_default() -> Result<Self> {
         let mut config = Self::new();
+        let mut first_pass = Vec::new();
         for source in default_sources().await? {
             let content = include::read_config_file(&source.path, source.is_user, false)
                 .await?
@@ -185,10 +195,10 @@ impl SshConfig {
                 &mut config.reported_diagnostics,
             )
             .await?;
-            config.hosts.extend(hosts);
+            first_pass.extend(hosts);
         }
         // A final pass that one file asks for covers both.
-        config.hosts = parser::add_final_pass_configs(config.hosts);
+        config.hosts = Arc::new(parser::add_final_pass_configs(first_pass));
         Ok(config)
     }
 
@@ -204,7 +214,7 @@ impl SshConfig {
         let mut reported_diagnostics = HashSet::new();
         let hosts = parser::parse_with_diagnostics(content, &mut reported_diagnostics)?;
         Ok(Self {
-            hosts,
+            hosts: Arc::new(hosts),
             reported_diagnostics,
         })
     }
@@ -218,7 +228,7 @@ impl SshConfig {
     /// do not use them.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
-            self.hosts.insert(0, overlay);
+            self.hosts_mut().insert(0, overlay);
         }
         Ok(())
     }
@@ -233,7 +243,7 @@ impl SshConfig {
         diagnostic_options: &[String],
     ) -> Result<()> {
         if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            self.hosts.insert(0, overlay);
+            self.hosts_mut().insert(0, overlay);
         }
         self.report_cli_options(diagnostic_options)
     }
@@ -244,7 +254,7 @@ impl SshConfig {
     fn report_cli_options(&mut self, diagnostic_options: &[String]) -> Result<()> {
         let reported =
             parser::parse_cli_options(diagnostic_options, &mut self.reported_diagnostics)?;
-        if let (Some(reported), Some(overlay)) = (reported, self.hosts.first_mut()) {
+        if let (Some(reported), Some(overlay)) = (reported, self.hosts_mut().first_mut()) {
             overlay.unimplemented_option_sources = reported.unimplemented_option_sources;
         }
         Ok(())
@@ -282,7 +292,7 @@ impl SshConfig {
         )
         .await?;
         Ok(Self {
-            hosts,
+            hosts: Arc::new(hosts),
             reported_diagnostics,
         })
     }
@@ -374,7 +384,7 @@ impl SshConfig {
         let anchor = user_include_anchor(original_path);
         let mut config = Self::new();
         if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            config.hosts.insert(0, overlay);
+            config.hosts_mut().insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
         if let Some(user) = initial.user.as_deref() {
@@ -396,7 +406,7 @@ impl SshConfig {
         validate_command_line_hostname(hostname)?;
         let mut config = Self::new();
         if let Some(overlay) = parser::parse_command_line(options, diagnostic_options)? {
-            config.hosts.insert(0, overlay);
+            config.hosts_mut().insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
         if let Some(user) = initial.user.as_deref() {
@@ -498,7 +508,7 @@ impl SshConfig {
             &mut self.reported_diagnostics,
         )
         .await?;
-        self.hosts.extend(hosts);
+        self.hosts_mut().extend(hosts);
         Ok(())
     }
 
@@ -528,7 +538,7 @@ impl SshConfig {
         if !self.hosts.iter().any(names_destination) {
             return self.find_host_config_with_user(hostname, user);
         }
-        let mut hosts = self.hosts.clone();
+        let mut hosts = self.hosts.to_vec();
         for block in hosts.iter_mut().filter(|block| block.from_command_line) {
             block.hostname = None;
             block.user = None;
@@ -764,12 +774,17 @@ async fn default_sources() -> Result<Vec<DefaultSource>> {
     if let Some(home_dir) = dirs::home_dir() {
         sources.push((home_dir.join(".ssh").join("config"), true));
     }
-    sources.push((system_config_path(), false));
+    let (system, vendor) = system_config_paths();
+    sources.push((system_config(system, vendor).await?, false));
 
     let mut existing = Vec::new();
     for (path, is_user) in sources {
         if path_exists(&path).await? {
-            let anchor = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+            let anchor = if path == Path::new(VENDOR_SYSTEM_CONFIG) {
+                PathBuf::from("/etc/ssh")
+            } else {
+                path.parent().unwrap_or(Path::new("/")).to_path_buf()
+            };
             existing.push(DefaultSource {
                 path,
                 anchor,
@@ -780,13 +795,27 @@ async fn default_sources() -> Result<Vec<DefaultSource>> {
     Ok(existing)
 }
 
-fn system_config_path() -> PathBuf {
+/// OpenSSH of openSUSE reads the file of the vendor in place of a missing one.
+async fn system_config(system: PathBuf, vendor: Option<PathBuf>) -> Result<PathBuf> {
+    Ok(match vendor {
+        Some(vendor) if !path_exists(&system).await? => vendor,
+        _ => system,
+    })
+}
+
+const VENDOR_SYSTEM_CONFIG: &str = "/usr/etc/ssh/ssh_config";
+
+/// The system-wide file, and the one to read if it does not exist.
+fn system_config_paths() -> (PathBuf, Option<PathBuf>) {
     // For tests. A release build must not take the path from its environment.
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("BSSH_TEST_SYSTEM_SSH_CONFIG") {
-        return path.into();
+        return (path.into(), None);
     }
-    PathBuf::from("/etc/ssh/ssh_config")
+    (
+        PathBuf::from("/etc/ssh/ssh_config"),
+        Some(PathBuf::from(VENDOR_SYSTEM_CONFIG)),
+    )
 }
 
 async fn path_exists(path: &Path) -> Result<bool> {
@@ -815,6 +844,20 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn the_file_of_the_vendor_is_read_in_place_of_a_missing_one() {
+        let directory = TempDir::new().unwrap();
+        let system = directory.path().join("system");
+        let vendor = directory.path().join("vendor");
+        let chosen = |vendor: Option<&PathBuf>| system_config(system.clone(), vendor.cloned());
+
+        write_config(&vendor, "");
+        assert_eq!(chosen(Some(&vendor)).await.unwrap(), vendor);
+        assert_eq!(chosen(None).await.unwrap(), system);
+        write_config(&system, "");
+        assert_eq!(chosen(Some(&vendor)).await.unwrap(), system);
     }
 
     #[test]

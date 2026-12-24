@@ -983,23 +983,14 @@ impl Cli {
     fn forwarding_ssh_option(option: &str) -> Option<crate::forwarding::ForwardingDirective> {
         use crate::forwarding::ForwardingDirective;
 
-        let separator =
-            option.find(|character: char| character == '=' || character.is_whitespace())?;
-        let keyword = &option[..separator];
-        let value = option[separator..]
-            .trim_start_matches(|character: char| character == '=' || character.is_whitespace());
-        if value.is_empty() {
-            return None;
-        }
-        if keyword.eq_ignore_ascii_case("LocalForward") {
-            Some(ForwardingDirective::Local(value.to_string()))
-        } else if keyword.eq_ignore_ascii_case("RemoteForward") {
-            Some(ForwardingDirective::Remote(value.to_string()))
-        } else if keyword.eq_ignore_ascii_case("DynamicForward") {
-            Some(ForwardingDirective::Dynamic(value.to_string()))
-        } else {
-            None
-        }
+        let (keyword, value) = crate::ssh::ssh_config::split_keyword(option);
+        let directive = match keyword.as_str() {
+            "localforward" => ForwardingDirective::Local,
+            "remoteforward" => ForwardingDirective::Remote,
+            "dynamicforward" => ForwardingDirective::Dynamic,
+            _ => return None,
+        };
+        (!value.is_empty()).then(|| directive(value.to_string()))
     }
 
     /// Preserve the order in which dedicated flags and generic `-o`

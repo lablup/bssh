@@ -18,7 +18,7 @@
 //! verification, known hosts files, and cryptographic algorithms.
 
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::ssh_config::parser::helpers::parse_yes_no;
+use crate::ssh::ssh_config::parser::helpers::{algorithm_names, parse_yes_no};
 use crate::ssh::ssh_config::types::SshHostConfig;
 use anyhow::{Context, Result};
 
@@ -60,75 +60,7 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("HostKeyAlgorithms requires a value at line {line_number}");
             }
-            const MAX_ALGORITHMS: usize = 50;
-            const MAX_ALGORITHM_NAME_LENGTH: usize = 256;
-
-            let mut algorithms = Vec::with_capacity(MAX_ALGORITHMS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            for arg in args {
-                for algorithm in arg.split(',') {
-                    total_count += 1;
-
-                    if algorithms.len() >= MAX_ALGORITHMS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = algorithm.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if trimmed.len() > MAX_ALGORITHM_NAME_LENGTH {
-                        tracing::warn!(
-                            "HostKeyAlgorithm name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_ALGORITHM_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate algorithm name contains only safe characters
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "HostKeyAlgorithms at line {line_number} contains invalid characters in algorithm name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    algorithms.push(trimmed.to_string());
-                }
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "HostKeyAlgorithms at line {} contains {} algorithms, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_ALGORITHMS
-                );
-            }
-
-            if algorithms.is_empty() {
-                anyhow::bail!(
-                    "HostKeyAlgorithms at line {line_number} must contain at least one valid algorithm"
-                );
-            }
+            let algorithms = algorithm_names("HostKeyAlgorithms", args, line_number)?;
 
             let resolved = crate::ssh::tokio_client::algorithms::resolve_host_keys(&algorithms)
                 .map_err(anyhow::Error::msg)?;
@@ -140,75 +72,7 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("KexAlgorithms requires a value at line {line_number}");
             }
-            const MAX_ALGORITHMS: usize = 50;
-            const MAX_ALGORITHM_NAME_LENGTH: usize = 256;
-
-            let mut algorithms = Vec::with_capacity(MAX_ALGORITHMS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            for arg in args {
-                for algorithm in arg.split(',') {
-                    total_count += 1;
-
-                    if algorithms.len() >= MAX_ALGORITHMS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = algorithm.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if trimmed.len() > MAX_ALGORITHM_NAME_LENGTH {
-                        tracing::warn!(
-                            "KexAlgorithm name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_ALGORITHM_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate algorithm name contains only safe characters
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "KexAlgorithms at line {line_number} contains invalid characters in algorithm name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    algorithms.push(trimmed.to_string());
-                }
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "KexAlgorithms at line {} contains {} algorithms, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_ALGORITHMS
-                );
-            }
-
-            if algorithms.is_empty() {
-                anyhow::bail!(
-                    "KexAlgorithms at line {line_number} must contain at least one valid algorithm"
-                );
-            }
+            let algorithms = algorithm_names("KexAlgorithms", args, line_number)?;
 
             let resolved = crate::ssh::tokio_client::algorithms::resolve_kex(&algorithms)
                 .map_err(anyhow::Error::msg)?;
@@ -219,75 +83,7 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("Ciphers requires a value at line {line_number}");
             }
-            const MAX_CIPHERS: usize = 50;
-            const MAX_CIPHER_NAME_LENGTH: usize = 256;
-
-            let mut ciphers = Vec::with_capacity(MAX_CIPHERS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            for arg in args {
-                for cipher in arg.split(',') {
-                    total_count += 1;
-
-                    if ciphers.len() >= MAX_CIPHERS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = cipher.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if trimmed.len() > MAX_CIPHER_NAME_LENGTH {
-                        tracing::warn!(
-                            "Cipher name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_CIPHER_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate cipher name contains only safe characters
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "Ciphers at line {line_number} contains invalid characters in cipher name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    ciphers.push(trimmed.to_string());
-                }
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "Ciphers at line {} contains {} ciphers, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_CIPHERS
-                );
-            }
-
-            if ciphers.is_empty() {
-                anyhow::bail!(
-                    "Ciphers at line {line_number} must contain at least one valid cipher"
-                );
-            }
+            let ciphers = algorithm_names("Ciphers", args, line_number)?;
 
             let resolved = crate::ssh::tokio_client::algorithms::resolve_ciphers(&ciphers)
                 .map_err(anyhow::Error::msg)?;
@@ -298,73 +94,7 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("MACs requires a value at line {line_number}");
             }
-            const MAX_MACS: usize = 50;
-            const MAX_MAC_NAME_LENGTH: usize = 256;
-
-            let mut macs = Vec::with_capacity(MAX_MACS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            for arg in args {
-                for mac in arg.split(',') {
-                    total_count += 1;
-
-                    if macs.len() >= MAX_MACS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = mac.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if trimmed.len() > MAX_MAC_NAME_LENGTH {
-                        tracing::warn!(
-                            "MAC name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_MAC_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate MAC name contains only safe characters
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "MACs at line {line_number} contains invalid characters in MAC name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    macs.push(trimmed.to_string());
-                }
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "MACs at line {} contains {} MACs, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_MACS
-                );
-            }
-
-            if macs.is_empty() {
-                anyhow::bail!("MACs at line {line_number} must contain at least one valid MAC");
-            }
+            let macs = algorithm_names("MACs", args, line_number)?;
 
             let resolved = crate::ssh::tokio_client::algorithms::resolve_macs(&macs)
                 .map_err(anyhow::Error::msg)?;
@@ -375,91 +105,11 @@ pub(super) fn parse_security_option(
             if args.is_empty() {
                 anyhow::bail!("CASignatureAlgorithms requires a value at line {line_number}");
             }
-            // Security: Limit the number of algorithms to prevent memory exhaustion
-            const MAX_ALGORITHMS: usize = 50;
-            const MAX_ALGORITHM_NAME_LENGTH: usize = 256;
+            let algorithms = algorithm_names("CASignatureAlgorithms", args, line_number)?;
 
-            let mut algorithms = Vec::with_capacity(MAX_ALGORITHMS.min(args.len() * 2));
-            let mut total_count = 0;
-            let mut truncated = false;
-
-            // Efficiently parse algorithms without creating unnecessary intermediate strings
-            for arg in args {
-                // Split each arg by comma and process
-                for algorithm in arg.split(',') {
-                    total_count += 1;
-
-                    // Stop processing if we've hit the limit
-                    if algorithms.len() >= MAX_ALGORITHMS {
-                        truncated = true;
-                        break;
-                    }
-
-                    let trimmed = algorithm.trim();
-
-                    // Skip empty strings from malformed input
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    // Security: Limit individual algorithm name length
-                    if trimmed.len() > MAX_ALGORITHM_NAME_LENGTH {
-                        tracing::warn!(
-                            "Algorithm name at line {} exceeds maximum length of {} characters, skipping",
-                            line_number,
-                            MAX_ALGORITHM_NAME_LENGTH
-                        );
-                        continue;
-                    }
-
-                    // Security: Validate algorithm name contains only safe characters
-                    // OpenSSH permits +, -, and ^ list modifiers, and glob
-                    // patterns for the removal form. The -G renderer resolves
-                    // this policy independently from runtime authentication.
-                    if !trimmed.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || c == '-'
-                            || c == '.'
-                            || c == '_'
-                            || c == '@'
-                            || c == '+'
-                            || c == '^'
-                            || c == '*'
-                            || c == '?'
-                    }) {
-                        anyhow::bail!(
-                            "CASignatureAlgorithms at line {line_number} contains invalid characters in algorithm name '{trimmed}'. \
-                             Only alphanumeric characters, hyphens, dots, underscores, @ and + are allowed"
-                        );
-                    }
-
-                    algorithms.push(trimmed.to_string());
-                }
-
-                if truncated {
-                    break;
-                }
-            }
-
-            if truncated {
-                tracing::warn!(
-                    "CASignatureAlgorithms at line {} contains {} algorithms, truncated to first {}",
-                    line_number,
-                    total_count,
-                    MAX_ALGORITHMS
-                );
-            }
-
-            // Ensure we have at least one algorithm
-            if algorithms.is_empty() {
-                anyhow::bail!(
-                    "CASignatureAlgorithms at line {line_number} must contain at least one valid algorithm"
-                );
-            }
-
-            // Names are resolved (with modifiers) by the -G renderer and by
-            // the runtime certificate policy, which fails closed on an
-            // unknown name; parsing stays lenient like the other lists.
+            // The -G renderer and the certificate check resolve the list again.
+            crate::ssh::tokio_client::algorithms::resolve_ca_signature_algorithms(&algorithms)
+                .map_err(anyhow::Error::msg)?;
             host.ca_signature_algorithms = algorithms;
         }
         "revokedhostkeys" => {
@@ -505,11 +155,6 @@ pub(super) fn parse_security_option(
                 anyhow::bail!("CheckHostIP requires a value at line {line_number}");
             }
             host.check_host_ip = Some(parse_yes_no(&args[0], line_number)?);
-            // Note: CheckHostIP is deprecated in OpenSSH 8.5+ (2021)
-            tracing::warn!(
-                "CheckHostIP at line {} is deprecated in OpenSSH 8.5+ and may not have effect",
-                line_number
-            );
         }
         "visualhostkey" => {
             if args.is_empty() {

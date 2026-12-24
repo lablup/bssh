@@ -485,14 +485,19 @@ impl SshConnectionConfigResolver {
         }
 
         let host_config = self.ssh_config.as_ref().map(|config| {
-            let mut resolved = self
-                .resolved
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            resolved
-                .entry((hostname.to_string(), user.map(str::to_string)))
-                .or_insert_with(|| config.find_host_config_with_user(hostname, user))
-                .clone()
+            let destination = (hostname.to_string(), user.map(str::to_string));
+            let resolved = || {
+                self.resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if let Some(known) = resolved().get(&destination) {
+                return known.clone();
+            }
+            // Not locked meanwhile: a slow `Match exec` of one destination must
+            // not stop the others.
+            let found = config.find_host_config_with_user(hostname, user);
+            resolved().entry(destination).or_insert(found).clone()
         });
         self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
     }
