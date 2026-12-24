@@ -19,6 +19,7 @@
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
 use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
+use bssh::ssh::tokio_client::MIN_RSA_BITS;
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
@@ -430,6 +431,10 @@ fn describe(config: &ServerFileConfig) -> String {
                         "{}, {} per address",
                         security.max_pending_logins, security.max_pending_logins_per_address
                     ),
+                ),
+                (
+                    "Required RSA size",
+                    format!("{} bits", security.required_rsa_size.max(MIN_RSA_BITS)),
                 ),
                 ("Idle timeout", limit(security.idle_timeout)),
                 ("Session timeout", limit(security.session_timeout)),

@@ -25,6 +25,8 @@ use super::{ServerConfig, ServerFileConfig};
 use crate::server::auth::password::{is_supported_hash_format, load_users};
 use crate::server::environment;
 use crate::server::program::shell_problem;
+use crate::server::rsa_size_problem;
+use crate::ssh::tokio_client::MIN_RSA_BITS;
 
 /// What is wrong with a configuration. Each message names its setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,8 +156,15 @@ impl ServerConfig {
             );
         }
         for path in &self.host_keys {
-            if let Err(error) = crate::server::load_host_key(path) {
-                report.error(format!("server.host_keys: {error:#}"));
+            match crate::server::load_host_key(path) {
+                Ok(key) => {
+                    let key = key.public_key();
+                    if let Some(problem) = rsa_size_problem(key, self.required_rsa_size) {
+                        let path = path.display();
+                        report.error(format!("server.host_keys: {path} is {problem}"));
+                    }
+                }
+                Err(error) => report.error(format!("server.host_keys: {error:#}")),
             }
             report.secret_file("server.host_keys", path);
         }
@@ -169,6 +178,7 @@ impl ServerConfig {
             self.max_pending_logins_per_address,
         );
         let (packet, window) = (self.effective_packet_size(), self.effective_window_size());
+        let rsa_size = self.required_rsa_size.max(MIN_RSA_BITS);
         for (name, configured, effective) in [
             (
                 "server.maximum_packet_size",
@@ -176,6 +186,11 @@ impl ServerConfig {
                 packet,
             ),
             ("server.window_size", self.window_size, window),
+            (
+                "security.required_rsa_size",
+                self.required_rsa_size,
+                rsa_size,
+            ),
         ] {
             if configured != effective {
                 report.warn(format!(
@@ -270,7 +285,7 @@ impl ServerConfig {
             }
             if let Some(home) = user.home.as_deref().filter(|home| !home.is_dir()) {
                 report.warn(format!(
-                    "{name}: home is not a directory, so the user cannot run programs: {}",
+                    "{name}: home is not a directory, so programs start in /: {}",
                     home.display()
                 ));
             }

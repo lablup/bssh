@@ -67,6 +67,7 @@ use std::path::{Path, PathBuf};
 /// - `BSSH_MAX_SESSIONS_PER_USER` - Maximum connections with a login of one user, 0 for no limit
 /// - `BSSH_MAX_PENDING_LOGINS` - Maximum connections without a login
 /// - `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` - The same for one address
+/// - `BSSH_REQUIRED_RSA_SIZE` - Fewest bits of an RSA key of a user or of the server (default 1024)
 /// - `BSSH_IDLE_TIMEOUT` - Idle timeout in seconds, 0 for no limit
 /// - `BSSH_SESSION_TIMEOUT` - Session timeout in seconds, 0 for no limit
 ///
@@ -354,6 +355,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
         "BSSH_MAX_PENDING_LOGINS_PER_ADDRESS",
         &mut security.max_pending_logins_per_address,
     )?;
+    override_number("BSSH_REQUIRED_RSA_SIZE", &mut security.required_rsa_size)?;
     override_number("BSSH_IDLE_TIMEOUT", &mut security.idle_timeout)?;
     override_number("BSSH_SESSION_TIMEOUT", &mut security.session_timeout)?;
 

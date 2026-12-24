@@ -211,6 +211,9 @@ Maximum connections without a login (default: 100)
 .B BSSH_MAX_PENDING_LOGINS_PER_ADDRESS
 Maximum connections without a login from one address (default: 50)
 .TP
+.B BSSH_REQUIRED_RSA_SIZE
+Fewest bits of an RSA key of a user or of the server (default: 1024)
+.TP
 .B BSSH_IDLE_TIMEOUT
 Idle timeout in seconds (default: 0, no limit)
 .TP
@@ -327,6 +330,13 @@ programs: they get SIGHUP, and SIGKILL 5 seconds later. 0 means no limit for bot
 At most \fBmax_pending_logins\fR (default 100) connections without a login exist at
 a time, and at most \fBmax_pending_logins_per_address\fR (default 50) of them from one
 address, for example of a jump host. More are closed at once with a line that says so.
+.IP
+\fBrequired_rsa_size\fR (default 1024) is the fewest bits of an RSA key, as
+\fBRequiredRSASize\fR of \fBsshd\fR. A user cannot log in with a smaller one, and the
+server does not start with a smaller host key, while \fBsshd\fR leaves out such a host
+key and starts with the others. A value below 1024 has no effect. A user cannot log in
+with an RSA key of more than 8192 bits either, because the server cannot verify it. The
+log has the size of a key that is refused.
 .IP
 After the login, there is no limit by default, as with OpenSSH. If several people share
 a server, set \fBmax_connections\fR of the \fBserver\fR section, the most connections

@@ -19,7 +19,7 @@
 use std::io::Read as _;
 use std::net::TcpStream;
 use std::os::unix::ffi::OsStrExt as _;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -375,6 +375,62 @@ fn start_and_check(files: &Files, arguments: &[&str]) -> [(Option<i32>, String, 
     })
 }
 
+/// As with `RequiredRSASize` of `sshd`, for the keys of users and of the server.
+#[test]
+fn small_rsa_keys_are_refused() {
+    if !has_openssh() {
+        return;
+    }
+    let with_small_key = || {
+        let files = Files::new();
+        std::fs::rename(files.path("id"), files.path("other")).unwrap();
+        let mut keygen = Command::new("/usr/bin/ssh-keygen");
+        files.isolate(&mut keygen);
+        keygen.args(["-q", "-t", "rsa", "-b", "1024", "-N", "", "-f", "id"]);
+        let (status, _, errors) = run(keygen);
+        assert_eq!(status, Some(0), "{errors}");
+        let keys = ["keys/tester/authorized_keys", "id.pub"];
+        let keys = keys.map(|name| std::fs::read_to_string(files.path(name)).unwrap());
+        files.write("keys/tester/authorized_keys", &keys.join("\n"));
+        files
+    };
+    let server = Server::start_with(with_small_key(), json!({}));
+    let (status, _, errors) = run(server.ssh(&[], "true"));
+    assert_eq!(status, Some(0), "{errors}");
+
+    let limit = json!({ "security": { "required_rsa_size": 2048 } });
+    let server = Server::start_with(with_small_key(), limit);
+    // Without passwords, whose failures would end with a ban.
+    let only_keys = ["-o", "PreferredAuthentications=publickey"];
+    let (status, _, errors) = run(server.ssh(&only_keys, "true"));
+    assert_eq!(status, Some(255), "{errors}");
+    assert!(errors.contains("Permission denied"), "{errors}");
+    let log = server.log();
+    let reason = "an RSA key with 1024 bits, and at least 2048 are needed \
+                  (security.required_rsa_size)";
+    assert!(log.contains(reason), "{log}");
+    // The next key of the client counts.
+    let other = server.files.text("other");
+    let (status, _, errors) = run(server.ssh(&["-i", &other], "true"));
+    assert_eq!(status, Some(0), "{errors}");
+
+    let files = with_small_key();
+    let host_keys = ["host", "id"].map(|name| files.text(name));
+    for (required, status) in [(1024, Some(0)), (2048, Some(1))] {
+        files.configure(json!({
+            "server": { "host_keys": host_keys },
+            "security": { "required_rsa_size": required },
+        }));
+        let (real, output, errors) = run(files.program(&["check-config", "-c", "config"]));
+        assert_eq!(real, status, "{output}{errors}");
+    }
+    for (status, _, errors) in start_and_check(&files, &["-c", "config"]) {
+        assert_eq!(status, Some(1), "{errors}");
+        let problem = format!("server.host_keys: {} is {reason}", host_keys[1]);
+        assert!(errors.contains(&problem), "{errors}");
+    }
+}
+
 /// What cannot take effect ends the start, and the message names the key.
 #[test]
 fn settings_without_an_effect_end_the_start() {
@@ -690,7 +746,7 @@ fn settings_that_are_not_used_are_reported() {
         ),
         (
             json!({ "auth": { "password": { "users": [homeless] } } }),
-            "home is not a directory",
+            "home is not a directory, so programs start in /",
         ),
         (
             json!({ "auth": { "password": { "users": [shellless] } } }),
@@ -703,6 +759,10 @@ fn settings_that_are_not_used_are_reported() {
         (
             json!({ "server": { "window_size": 100 } }),
             "server.window_size",
+        ),
+        (
+            json!({ "security": { "required_rsa_size": 512 } }),
+            "security.required_rsa_size: 1024 is used instead of 512",
         ),
     ] {
         files.configure(change.clone());
@@ -745,6 +805,7 @@ fn options_and_environment_complete_the_configuration() {
         ("BSSH_MAX_PENDING_LOGINS_PER_ADDRESS", "39"),
         ("BSSH_IDLE_TIMEOUT", "0"),
         ("BSSH_SESSION_TIMEOUT", "44"),
+        ("BSSH_REQUIRED_RSA_SIZE", "2345"),
     ];
     let mut check = files.program(&["check-config", "-k", &key]);
     check.envs(variables);
@@ -761,6 +822,7 @@ fn options_and_environment_complete_the_configuration() {
         "Max pending logins: 42, 39 per address",
         "Idle timeout: off",
         "Session timeout: 44s",
+        "Required RSA size: 2345 bits",
     ] {
         assert!(output.contains(text), "no {text} in {output}");
     }

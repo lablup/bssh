@@ -45,8 +45,9 @@ use super::session::{
 };
 use super::sftp::SftpHandler;
 use super::shell::{ShellSession, run_shell_io, spawn_without_terminal};
-use crate::shared::auth_types::UserInfo;
+use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::rate_limit::RateLimiter;
+use crate::ssh::tokio_client::rsa_size::bits_above_maximum;
 use crate::utils::descriptors::is_from_shortage;
 
 /// SSH handler for a single client connection.
@@ -233,6 +234,16 @@ impl SshHandler {
             .map_or_else(|| "unknown".to_string(), |peer| peer.ip().to_string())
     }
 
+    /// Why no RSA key of this size can log in.
+    fn size_problem(&self, key: &ssh_key::PublicKey) -> Option<String> {
+        super::rsa_size_problem(key, self.config.required_rsa_size).or_else(|| {
+            let bits = bits_above_maximum(key.key_data())?;
+            Some(format!(
+                "an RSA key with {bits} bits, because its signature cannot be verified"
+            ))
+        })
+    }
+
     /// Log `user` in with `credential`, or refuse that.
     async fn log_in(&mut self, user: &str, credential: Credential<'_>) -> Auth {
         let reject = |methods| Auth::Reject {
@@ -258,7 +269,13 @@ impl SshHandler {
 
         let result = match credential {
             _ if length > MAX_USER_NAME => Err(anyhow::anyhow!("The user name has {length} bytes")),
-            Credential::PublicKey(key) => self.auth_provider.verify_publickey(user, key).await,
+            Credential::PublicKey(key) => match self.size_problem(key) {
+                Some(problem) => {
+                    tracing::info!(%user, ?peer, "Refusing {problem}");
+                    Ok(AuthResult::Reject)
+                }
+                None => self.auth_provider.verify_publickey(user, key).await,
+            },
             Credential::Password(password) => {
                 self.auth_provider.verify_password(user, password).await
             }
@@ -672,6 +689,20 @@ impl russh::server::Handler for SshHandler {
         }
         self.pending_login = None;
         Ok(())
+    }
+
+    /// The client asks whether to sign with this key. One that is too small or
+    /// too large is refused here, because russh may not be able to verify its
+    /// signature, and would not say so.
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        match self.size_problem(offer.public_key) {
+            Some(_) => self.authenticate_publickey(user, offer.public_key).await,
+            None => Ok(Auth::Accept),
+        }
     }
 
     /// Handle public key authentication.
@@ -1158,7 +1189,6 @@ impl Drop for SshHandler {
 pub(super) mod tests {
     use super::*;
     use crate::server::security::AuthRateLimitConfig;
-    use crate::shared::auth_types::{AuthResult, UserInfo};
     use async_trait::async_trait;
     use russh::keys::PrivateKey;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1325,6 +1355,33 @@ pub(super) mod tests {
                 let answer = handler.log_in("user", credential).await;
                 assert!(matches!(answer, Auth::Reject { .. }), "{answer:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn small_rsa_keys_are_refused() {
+        use crate::ssh::tokio_client::rsa_size::tests::rsa_key;
+
+        for (bits, required, is_accepted) in [
+            (1023, 0, false),
+            (1024, 0, true),
+            (1024, 1025, false),
+            // The length of the modulus counts, not that of its bytes.
+            (2041, 2048, false),
+            (2048, 2048, true),
+            // The transport could not verify its signature.
+            (8193, 0, false),
+        ] {
+            let config = ServerConfig::builder().required_rsa_size(required).build();
+            let mut handler = SshHandler::with_auth_provider(
+                Some(test_addr()),
+                Arc::new(config),
+                test_sessions(),
+                Arc::new(AcceptAllAuthProvider),
+            );
+            let key = rsa_key(bits);
+            let answer = handler.authenticate_publickey("user", &key).await.unwrap();
+            assert_eq!(answer == Auth::Accept, is_accepted, "{bits}, {required}");
         }
     }
 

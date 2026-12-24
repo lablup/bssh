@@ -76,6 +76,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::shared::rate_limit::RateLimiter;
+use crate::ssh::tokio_client::rsa_size::check_key;
 
 pub use self::config::{ServerConfig, ServerConfigBuilder};
 use self::connections::Connections;
@@ -401,6 +402,15 @@ fn load_host_key(path: impl AsRef<Path>) -> Result<russh::keys::PrivateKey> {
         .map_err(anyhow::Error::from)
         .and_then(|_| Ok(russh::keys::PrivateKey::read_openssh_file(path)?))
         .with_context(|| format!("Failed to load host key from {}", path.display()))
+}
+
+/// What is wrong with `key` if it is an RSA key with fewer than `required` bits.
+fn rsa_size_problem(key: &russh::keys::PublicKey, required: u32) -> Option<String> {
+    let problem = check_key(key.key_data(), required).err()?;
+    Some(format!(
+        "an RSA key with {} bits, and at least {} are needed (security.required_rsa_size)",
+        problem.bits, problem.limit
+    ))
 }
 
 /// How many messages of a client may wait for a program that reads no input.

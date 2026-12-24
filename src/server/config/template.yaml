@@ -98,6 +98,9 @@ security:
   # The most connections without a login, and those of one address.
   max_pending_logins: 100
   max_pending_logins_per_address: 50
+  # The fewest bits of an RSA key of a user or of the server. The server does
+  # not start with a smaller host key. Values below 1024 have no effect.
+  required_rsa_size: 1024
   # Seconds without a request, input or output, after which a connection ends.
   # Commands without a terminal, SFTP and SCP may be silent for longer.
   # 0: no limit.

@@ -274,6 +274,9 @@ security:
   max_pending_logins: 100               # Default: 100
   max_pending_logins_per_address: 50    # Default: 50
 
+  # The fewest bits of an RSA key of a user or of the server
+  required_rsa_size: 2048               # Default: 1024, which is also the least
+
   # Seconds without a request, input or output (0 to disable). Commands without
   # a terminal, SFTP and SCP may be silent for longer.
   idle_timeout: 3600           # Default: 0 (disabled)
@@ -441,6 +444,7 @@ The following environment variables can override configuration file settings:
 | `BSSH_MAX_SESSIONS_PER_USER` | Maximum connections with a login of one user, 0 for no limit | `10` |
 | `BSSH_MAX_PENDING_LOGINS` | Maximum connections without a login | `100` |
 | `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` | The same for one address | `50` |
+| `BSSH_REQUIRED_RSA_SIZE` | Fewest bits of an RSA key of a user or of the server | `2048` |
 | `BSSH_IDLE_TIMEOUT` | Idle timeout in seconds, 0 for no limit | `3600` |
 | `BSSH_SESSION_TIMEOUT` | Session timeout in seconds, 0 for no limit | `0` |
 
@@ -461,7 +465,7 @@ An error in the YAML has the line, the column and the key, but not the text of t
 Required settings:
 - At least one host key must be configured
 - At least one authentication method must be enabled
-- Host key files must be private keys that the server can read
+- Host key files must be private keys that the server can read, and RSA keys among them must have at least `security.required_rsa_size` bits
 
 Connections:
 - `bind_address` must be a valid IP address (IPv4 or IPv6)
@@ -482,9 +486,9 @@ Users and files:
 
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
-- Channel sizes that are out of range, with the value that is used instead
+- Channel sizes that are out of range, and a `required_rsa_size` below 1024, with the value that is used instead
 - A host key or `users_file` that other users can read or write. OpenSSH refuses such a host key
-- Users whose password hash has an unknown format, whose shell is not an executable file, or whose home is not a directory. Only these users are affected
+- Users whose password hash has an unknown format, whose shell is not an executable file, or whose home is not a directory. Only these users are affected, and in the last case, their programs start in `/`
 
 ## Data Model
 
