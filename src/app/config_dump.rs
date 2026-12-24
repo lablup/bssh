@@ -17,6 +17,7 @@ pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
         command: invocation.command.clone(),
         fixed_type: invocation.stdio_forward.then_some("none"),
         has_empty_tag: invocation.has_empty_tag,
+        ..Default::default()
     };
     let config = SshConfig::load_for_destination(
         invocation.config_file.as_deref(),

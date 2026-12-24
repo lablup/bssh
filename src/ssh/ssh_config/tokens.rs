@@ -127,16 +127,26 @@ pub(super) fn expand_path(path: &str, host: &HostTokens) -> Result<String> {
 }
 
 /// Expand an `Include` path that is the same for all hosts. Without a value, it
-/// has a token that depends on the host.
+/// has a token that depends on the host, or a variable that is not set, which
+/// matters only to the hosts that use the line.
 pub(super) fn expand_common_path(path: &str) -> Result<Option<String>> {
     let mut needs_host = false;
     let expanded = expand(path, true, |token| {
         let is_known = HOST_TOKENS.contains(&token);
         needs_host |= is_known;
         is_known.then(String::new)
-    })?;
-    Ok((!needs_host).then_some(expanded))
+    });
+    match expanded {
+        Ok(expanded) => Ok((!needs_host).then_some(expanded)),
+        Err(error) if error.is::<UnsetVariable>() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
+
+/// An `Include` path names an environment variable that is not set.
+#[derive(Debug, thiserror::Error)]
+#[error("Include environment variable ${{{0}}} is not set")]
+pub(super) struct UnsetVariable(String);
 
 /// Check the tokens of a `Match exec` command. OpenSSH refuses an unknown one,
 /// also if the command does not run.
@@ -188,8 +198,12 @@ fn environment_value(name: &str) -> Result<String> {
     {
         anyhow::bail!("Include contains an invalid environment variable name");
     }
-    let value = std::env::var(name)
-        .with_context(|| format!("Include environment variable ${{{name}}} is not set"))?;
+    let value = match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => return Err(UnsetVariable(name.to_string()).into()),
+        value => {
+            value.with_context(|| format!("Cannot use the environment variable ${{{name}}}"))?
+        }
+    };
     if value.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
         anyhow::bail!("Include environment variable contains a control character");
     }
@@ -242,8 +256,12 @@ mod tests {
         for token in HOST_TOKENS {
             assert_eq!(common(&format!("/a/%{token}")), None);
         }
-        for path in ["${", "${}", "${a-b}", "${BSSH_NOT_SET_TEST}"] {
+        for path in ["${", "${}", "${a-b}"] {
             assert!(expand_common_path(path).is_err(), "{path}");
         }
+        let path = "${BSSH_NOT_SET_TEST}";
+        assert_eq!(common(path), None);
+        let error = expand_path(path, &tokens()).unwrap_err();
+        assert!(error.is::<UnsetVariable>(), "{error}");
     }
 }

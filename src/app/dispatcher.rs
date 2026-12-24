@@ -706,9 +706,9 @@ fn any_login_may_use_password(
     for destination in destinations {
         let config = resolver.resolve_for_node(destination);
         may_use_password |= !config.auth_policy.batch_mode;
-        let jump_hosts = resolver.jump_hosts(destination)?;
         may_use_password |= resolver
-            .resolve_for_jump_hosts(&jump_hosts)
+            .resolve_jump_hosts_for_node(destination)?
+            .iter()
             .any(|config| !config.auth_policy.batch_mode);
     }
     Ok(may_use_password)

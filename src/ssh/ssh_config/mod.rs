@@ -20,6 +20,7 @@
 use crate::jump::JumpHost;
 use crate::node::Node;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -134,6 +135,7 @@ pub use dump::render_resolved_config;
 pub use evaluation::SessionContext;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
 pub use jump_host::DestinationHostKeyOptions;
+pub(crate) use jump_host::Hop;
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };
@@ -164,8 +166,20 @@ pub struct SshConfig {
 pub enum HostToEvaluate {
     /// The name, user and port as given for a destination.
     Destination(String, Option<String>, Option<u16>),
-    /// The jump hosts of a connection, in their order.
+    /// The jump hosts of a connection, in their order, and the ones that their
+    /// own `ProxyJump` names.
     JumpHosts(Vec<JumpHost>),
+}
+
+impl HostToEvaluate {
+    /// The destination `node`, by the name, user and port it was given.
+    pub fn destination(node: &Node) -> Self {
+        Self::Destination(
+            node.config_host().to_string(),
+            node.config_user().map(str::to_string),
+            node.config_port(),
+        )
+    }
 }
 
 impl SshConfig {
@@ -287,6 +301,14 @@ impl SshConfig {
     pub fn set_session(&mut self, session: SessionContext) {
         self.session = session;
         self.evaluated = Arc::default();
+    }
+
+    /// The results of the `Match exec` commands so far, for the
+    /// [`SessionContext`] of another process of the same run.
+    pub fn exec_results(&self) -> BTreeMap<String, bool> {
+        let mut results = self.run.exec_results();
+        results.extend(self.session.exec_results.clone());
+        results
     }
 
     /// Prepend command-line `-o` options as a structured `Host *` block.
@@ -423,9 +445,9 @@ impl SshConfig {
                     HostToEvaluate::Destination(host, user, port) => {
                         config.evaluate_destination(host, user.as_deref(), *port)?;
                     }
-                    HostToEvaluate::JumpHosts(hops) => {
-                        for (hop, previous) in with_previous(hops) {
-                            config.evaluate_jump_host(hop, previous)?;
+                    HostToEvaluate::JumpHosts(jump_hosts) => {
+                        for hop in config.route(jump_hosts)? {
+                            config.evaluate_jump_host(&hop)?;
                         }
                     }
                 }
@@ -490,12 +512,14 @@ impl SshConfig {
         })
     }
 
-    fn evaluate_jump_host(
-        &self,
-        hop: &JumpHost,
-        previous: Option<&JumpHost>,
-    ) -> Result<Arc<SshHostConfig>> {
-        self.evaluate(Target::jump_host(hop, previous))
+    fn evaluate_jump_host(&self, hop: &Hop) -> Result<Arc<SshHostConfig>> {
+        self.evaluate(Target::jump_host(hop))
+    }
+
+    /// The whole way through `jump_hosts`, with the jump hosts that the
+    /// `ProxyJump` of the first one names.
+    pub(crate) fn route(&self, jump_hosts: &[JumpHost]) -> Result<Vec<Hop>> {
+        jump_host::route(self, jump_hosts)
     }
 
     /// Like [`Self::evaluate_destination`]. In place of an error, the result has
@@ -535,17 +559,13 @@ impl SshConfig {
     }
 
     /// The configuration of a jump host, and the address, user and port to connect
-    /// to. What the specification `hop` names wins over the configuration files.
-    /// `previous` is the jump host before this one.
+    /// to. What its specification names wins over the configuration files.
     ///
     /// The options of the command line mean the destination. Only the ones in
     /// [`jump_host`] count here.
-    pub(crate) fn resolve_hop(
-        &self,
-        hop: &JumpHost,
-        previous: Option<&JumpHost>,
-    ) -> (SshHostConfig, JumpHost) {
-        let config = or_unusable(self.evaluate_jump_host(hop, previous));
+    pub(crate) fn resolve_hop(&self, hop: &Hop) -> (SshHostConfig, JumpHost) {
+        let config = or_unusable(self.evaluate_jump_host(hop));
+        let hop = &hop.jump_host;
         let endpoint = JumpHost::with_ssh_key(
             resolver::effective_hostname(&config, &hop.host),
             hop.user.clone().or_else(|| config.user.clone()),
@@ -559,7 +579,7 @@ impl SshConfig {
     #[cfg(test)]
     pub(crate) fn find_jump_host_config(&self, host: &str, user: Option<&str>) -> SshHostConfig {
         let hop = JumpHost::new(host.to_string(), user.map(str::to_string), None);
-        self.resolve_hop(&hop, None).0
+        self.resolve_hop(&Hop::first(hop)).0
     }
 
     /// The host key options of the command line that a jump host does not use.
@@ -692,7 +712,7 @@ impl SshConfig {
         host_alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
         let hop = JumpHost::new(host_alias.to_string(), None, None);
-        let (config, endpoint) = self.resolve_hop(&hop, None);
+        let (config, endpoint) = self.resolve_hop(&Hop::first(hop));
         let hostname = endpoint.host;
 
         // If no configuration was found (empty config), return None
@@ -761,14 +781,6 @@ fn or_unusable(config: Result<Arc<SshHostConfig>>) -> SshHostConfig {
             }
         }
     }
-}
-
-/// Each jump host with the one before it.
-pub(crate) fn with_previous(
-    hops: &[JumpHost],
-) -> impl Iterator<Item = (&JumpHost, Option<&JumpHost>)> {
-    let previous = std::iter::once(None).chain(hops.iter().map(Some));
-    hops.iter().zip(previous)
 }
 
 /// Read files and run commands without stopping the other tasks.

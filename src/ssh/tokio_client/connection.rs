@@ -17,6 +17,7 @@
 //! This module handles the low-level SSH connection establishment,
 //! including address resolution, connection attempts, and initial handshake.
 
+use anyhow::Context as _;
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -43,8 +44,8 @@ use crate::jump::JumpHost;
 use crate::node::Node;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::{
-    AddKeysToAgent, DestinationHostKeyOptions, HostToEvaluate, IpQosPolicy, IpQosValue, RekeyLimit,
-    SshHostConfig, with_previous,
+    AddKeysToAgent, DestinationHostKeyOptions, Hop, HostToEvaluate, IpQosPolicy, IpQosValue,
+    RekeyLimit, SshHostConfig,
 };
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -480,22 +481,18 @@ impl SshConnectionConfigResolver {
     }
 
     /// The settings of a jump host, and the address, user and port to connect to.
-    /// `previous` is the jump host before this one.
     ///
     /// As in OpenSSH, the user and port of the jump specification select the
     /// blocks, and the options of the command line mean the destination. The man
     /// page lists the ones that are used here too, under `-J`. Without an
-    /// ssh_config, the specification `hop` is returned unchanged.
-    pub(crate) fn resolve_hop(
-        &self,
-        hop: &JumpHost,
-        previous: Option<&JumpHost>,
-    ) -> (SshConnectionConfig, JumpHost) {
+    /// ssh_config, the specification is returned unchanged.
+    pub(crate) fn resolve_hop(&self, hop: &Hop) -> (SshConnectionConfig, JumpHost) {
         let (host_config, endpoint) = self
             .ssh_config
             .as_ref()
-            .map(|config| config.resolve_hop(hop, previous))
+            .map(|config| config.resolve_hop(hop))
             .unzip();
+        let hop = &hop.jump_host;
         let settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
             None => {
@@ -875,29 +872,41 @@ impl SshConnectionConfigResolver {
         };
         for node in nodes {
             crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_node_config(node));
-            // An invalid specification is reported by the connection itself.
-            let hops = self.jump_hosts(node).unwrap_or_default();
-            for (hop, previous) in with_previous(&hops) {
-                let (host_config, _) = ssh_config.resolve_hop(hop, previous);
+            // An error is reported by the connection itself.
+            let route = self
+                .jump_hosts(node)
+                .and_then(|jump_hosts| self.route(&jump_hosts));
+            for hop in route.unwrap_or_default() {
+                let (host_config, _) = ssh_config.resolve_hop(&hop);
                 crate::ssh::ssh_config::warn_unsupported_options(&host_config);
             }
         }
     }
 
-    /// Resolve the settings of the jump hosts of one connection.
-    pub fn resolve_for_jump_hosts(
+    /// The settings of all jump hosts on the way to a node.
+    pub fn resolve_jump_hosts_for_node(
         &self,
-        hops: &[JumpHost],
-    ) -> impl Iterator<Item = SshConnectionConfig> {
-        with_previous(hops).map(|(hop, previous)| self.resolve_hop(hop, previous).0)
+        node: &Node,
+    ) -> anyhow::Result<Vec<SshConnectionConfig>> {
+        let route = self.route(&self.jump_hosts(node)?)?;
+        Ok(route.iter().map(|hop| self.resolve_hop(hop).0).collect())
     }
 
-    /// The jump hosts of a node, from the command line, ssh_config or YAML.
-    pub fn jump_hosts(&self, node: &Node) -> anyhow::Result<Vec<JumpHost>> {
+    /// The jump hosts that the command line, ssh_config or YAML names for a node.
+    fn jump_hosts(&self, node: &Node) -> anyhow::Result<Vec<JumpHost>> {
         match self.resolve_for_node(node).proxy_mode {
             Some(ProxyMode::Jump(specification)) => crate::jump::parse_jump_hosts(&specification),
             // A `ProxyCommand` is not a login of bssh.
             _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The whole way through `jump_hosts`, with the ones that ssh_config puts
+    /// before the first of them.
+    pub(crate) fn route(&self, jump_hosts: &[JumpHost]) -> anyhow::Result<Vec<Hop>> {
+        match &self.ssh_config {
+            Some(config) => config.route(jump_hosts),
+            None => Ok(Hop::list(jump_hosts)),
         }
     }
 
@@ -907,19 +916,16 @@ impl SshConnectionConfigResolver {
         let Some(ssh_config) = self.ssh_config.as_ref() else {
             return Ok(());
         };
-        let destination = |node: &Node| {
-            let user = node.config_user().map(str::to_string);
-            HostToEvaluate::Destination(node.config_host().to_string(), user, node.config_port())
-        };
-        ssh_config
-            .evaluate_hosts(nodes.iter().map(destination).collect())
-            .await?;
+        let destinations = nodes.iter().map(HostToEvaluate::destination).collect();
+        ssh_config.evaluate_hosts(destinations).await?;
         // Most destinations share their jump hosts.
         let mut chains = HashSet::new();
         let mut jump_hosts = Vec::new();
         for node in nodes {
-            // An invalid specification is reported by the connection itself.
-            let hops = self.jump_hosts(node).unwrap_or_default();
+            let hops = self.jump_hosts(node).with_context(|| {
+                let host = crate::ssh::ssh_config::diagnostic::escape_field(node.config_host());
+                format!("The jump hosts of '{host}' are not valid")
+            })?;
             if !hops.is_empty() && chains.insert(hops.clone()) {
                 jump_hosts.push(HostToEvaluate::JumpHosts(hops));
             }
@@ -6043,8 +6049,8 @@ mod strict_host_key_checking_tests {
         assert_eq!(modes(&resolver), [Yes, No, Yes, AcceptNew]);
         let hops = |resolver: &SshConnectionConfigResolver| {
             ["strict", "open", "other"].map(|host| {
-                let hop = JumpHost::new(host.into(), None, None);
-                resolver.resolve_hop(&hop, None).0.strict_host_key_checking
+                let hop = Hop::first(JumpHost::new(host.into(), None, None));
+                resolver.resolve_hop(&hop).0.strict_host_key_checking
             })
         };
         assert_eq!(hops(&resolver), [Yes, No, AcceptNew]);

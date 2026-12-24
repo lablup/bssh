@@ -13,6 +13,7 @@
 //! the supervisor either waits for its exit or becomes the foreground passenger
 //! of a persistent control master.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::time::Duration;
@@ -37,6 +38,8 @@ use tokio::net::{UnixListener, UnixStream};
 
 const WORKER_SOCKET_ENV: &str = "BSSH_INTERNAL_BACKGROUND_SOCKET";
 const WORKER_PARENT_ENV: &str = "BSSH_INTERNAL_BACKGROUND_PARENT";
+/// The file next to the socket with the results of `Match exec` commands.
+const EXEC_RESULTS_FILE: &str = "exec-results";
 #[cfg(unix)]
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -135,6 +138,14 @@ impl BackgroundWorker {
         }))
     }
 
+    /// The results of the `Match exec` commands that the supervisor ran to find
+    /// out whether it needs this worker. Another run could give other ones.
+    pub fn exec_results(&self) -> Result<BTreeMap<String, bool>> {
+        let path = self.socket_path.with_file_name(EXEC_RESULTS_FILE);
+        let read = || -> Result<_> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
+        read().with_context(|| format!("Could not read '{}'", path.display()))
+    }
+
     /// Detach the authenticated worker and report readiness to the supervisor.
     ///
     /// The worker keeps what is in `kept` and prints nothing else from then on.
@@ -166,8 +177,10 @@ impl BackgroundWorker {
 }
 
 /// Re-execute a single-destination SSH invocation and proxy its lifecycle.
+///
+/// `exec_results` are the ones for [`BackgroundWorker::exec_results`].
 #[cfg(unix)]
-pub async fn supervise(args: &[String]) -> Result<i32> {
+pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -> Result<i32> {
     let socket_dir = create_socket_directory()?;
     let socket_path = socket_dir.join("s");
     let listener = UnixListener::bind(&socket_path).with_context(|| {
@@ -177,10 +190,14 @@ pub async fn supervise(args: &[String]) -> Result<i32> {
         )
     })?;
     set_owner_only(&socket_path, 0o600)?;
+    let exec_results_path = socket_dir.join(EXEC_RESULTS_FILE);
     let _cleanup = SocketDirectoryGuard {
-        socket_path: socket_path.clone(),
+        files: [socket_path.clone(), exec_results_path.clone()],
         directory: socket_dir,
     };
+    // Only the owner can read the directory.
+    std::fs::write(&exec_results_path, serde_json::to_vec(exec_results)?)
+        .with_context(|| format!("Could not write '{}'", exec_results_path.display()))?;
 
     let executable = std::env::current_exe().context("Could not locate the bssh executable")?;
     let mut command = tokio::process::Command::new(executable);
@@ -239,7 +256,7 @@ async fn wait_for_supervisor_ack(stream: &mut UnixStream) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-pub async fn supervise(_args: &[String]) -> Result<i32> {
+pub async fn supervise(_args: &[String], _exec_results: &BTreeMap<String, bool>) -> Result<i32> {
     anyhow::bail!("background-after-authentication currently requires Unix")
 }
 
@@ -368,17 +385,19 @@ fn parent_process_id() -> u32 {
 
 #[cfg(unix)]
 struct SocketDirectoryGuard {
-    socket_path: PathBuf,
+    files: [PathBuf; 2],
     directory: PathBuf,
 }
 
 #[cfg(unix)]
 impl Drop for SocketDirectoryGuard {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.socket_path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(path = %self.socket_path.display(), "Could not remove supervisor socket: {error}");
+        for path in &self.files {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(path = %path.display(), "Could not remove supervisor file: {error}");
+            }
         }
         if let Err(error) = std::fs::remove_dir(&self.directory)
             && error.kind() != std::io::ErrorKind::NotFound

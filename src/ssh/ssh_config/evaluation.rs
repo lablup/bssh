@@ -21,7 +21,7 @@
 //! exec` command runs once.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic};
@@ -30,12 +30,13 @@ use anyhow::{Context, Result};
 
 use super::diagnostic::{escape_field, invalid_line};
 use super::include::{FileStore, IncludeSource, resolve_include_pattern};
+use super::jump_host::Hop;
 use super::match_directive::{MatchContext, execute_match_command, matches_all};
 use super::once_map::{OnceMap, SharedError};
 use super::parser::{IncludePerHost, Item, ParsedFile, Parser, check_include_limits};
 use super::pattern::{Case, matches_pattern_list};
 use super::resolver::{canonicalization_requested, effective_hostname, merge_host_config};
-use super::tokens::{HostTokens, expand_command, expand_path, local_user};
+use super::tokens::{HostTokens, UnsetVariable, expand_command, expand_path, local_user};
 use super::types::{ConfigBlock, SshHostConfig};
 use super::{validate_command_line_hostname, validate_trusted_shell_remote_user};
 use crate::jump::{JumpHost, parse_jump_hosts};
@@ -61,6 +62,14 @@ pub(super) struct RunResults {
 impl RunResults {
     pub(super) fn parser<'a>(&'a self, include: Option<&'a IncludeSource>) -> Parser<'a> {
         Parser::new(include, &self.files, &self.reported_diagnostics)
+    }
+
+    /// The results of the `Match exec` commands so far.
+    pub(super) fn exec_results(&self) -> BTreeMap<String, bool> {
+        let results = self.commands.computed().into_iter();
+        results
+            .filter_map(|(command, result)| Some((command, result.ok()?)))
+            .collect()
     }
 
     /// The options that were already reported as unknown.
@@ -91,6 +100,9 @@ pub struct SessionContext {
     pub fixed_type: Option<&'static str>,
     /// `-P ""`, which cannot be an option line. It hides the `Tag` of ssh_config.
     pub has_empty_tag: bool,
+    /// The results of `Match exec` commands that this run already has, from the
+    /// process that started this one.
+    pub exec_results: BTreeMap<String, bool>,
 }
 
 /// A host with what the command line or a jump specification says about it.
@@ -100,20 +112,25 @@ pub(super) struct Target {
     pub(super) user: Option<String>,
     pub(super) port: Option<u16>,
     pub(super) is_jump_host: bool,
-    /// The jump host before this one. OpenSSH starts a jump host that is not the
-    /// first one with `-J`, so its own `ProxyJump` and `ProxyCommand` do not
-    /// count.
+    /// The jump host before this one in the same specification. OpenSSH starts a
+    /// jump host that is not the first one with `-J`, so its own `ProxyJump` and
+    /// `ProxyCommand` do not count.
     pub(super) previous_jump_host: Option<String>,
 }
 
 impl Target {
-    pub(super) fn jump_host(hop: &JumpHost, previous: Option<&JumpHost>) -> Self {
+    pub(super) fn jump_host(hop: &Hop) -> Self {
+        let JumpHost {
+            host, user, port, ..
+        } = &hop.jump_host;
         Self {
-            host: hop.host.clone(),
-            user: hop.user.clone(),
-            port: hop.port,
+            host: host.clone(),
+            user: user.clone(),
+            port: *port,
             is_jump_host: true,
-            previous_jump_host: previous
+            previous_jump_host: hop
+                .previous
+                .as_ref()
                 .map(|hop| JumpHost::new(hop.host.clone(), None, None).to_connection_string()),
         }
     }
@@ -254,7 +271,11 @@ impl Evaluation<'_> {
         let (Some((index, source)), Some(including)) = (source, &file.path) else {
             return Ok(());
         };
-        let pattern = expand_path(&include.pattern, &self.tokens()?)?;
+        let pattern = match expand_path(&include.pattern, &self.tokens()?) {
+            // The settings of the file are for other hosts.
+            Err(error) if !applies && error.is::<UnsetVariable>() => return Ok(()),
+            pattern => pattern?,
+        };
         let key = (index, pattern.clone());
         let paths = self.run.paths.get_or_compute(key, || {
             let paths = resolve_include_pattern(&pattern, source)?;
@@ -316,6 +337,9 @@ impl Evaluation<'_> {
 
     fn run_command(&self, command: &str) -> Result<bool> {
         let expanded = expand_command(command, &self.tokens()?)?;
+        if let Some(result) = self.session.exec_results.get(&expanded) {
+            return Ok(*result);
+        }
         let result = self.run.commands.get_or_compute(expanded.clone(), || {
             execute_match_command(&expanded).map_err(SharedError::from)
         });

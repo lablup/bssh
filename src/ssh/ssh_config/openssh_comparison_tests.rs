@@ -335,6 +335,7 @@ fn compare(directory: &Path, index: usize, content: &str) -> Comparison {
                 fixed_type: invocation.fixed_type,
                 has_empty_tag: invocation.openssh.contains(&"-P")
                     && !invocation.options.iter().any(|o| o.starts_with("Tag")),
+                ..Default::default()
             });
             settings(&config.find_host_config("alias"), "alias", None, None)
         });
@@ -343,13 +344,14 @@ fn compare(directory: &Path, index: usize, content: &str) -> Comparison {
     }
     for chain in CHAINS {
         let hops = parse_jump_hosts(chain).unwrap();
-        for (index, (hop, previous)) in with_previous(&hops).enumerate() {
+        for (index, full_hop) in Hop::list(&hops).iter().enumerate() {
+            let hop = &full_hop.jump_host;
             let bssh = loaded.as_ref().ok().and_then(|config| {
                 let mut config = config.for_new_run();
                 // These mean the destination.
                 let options = strings(&["User=wrong", "Port=9", "Tag=work"]);
                 config.apply_cli_options(&options).unwrap();
-                let (found, _) = config.resolve_hop(hop, previous);
+                let (found, _) = config.resolve_hop(full_hop);
                 settings(&found, &hop.host, hop.user.as_deref(), hop.port)
             });
             // As `ssh` starts it for `-J`.
@@ -360,7 +362,7 @@ fn compare(directory: &Path, index: usize, content: &str) -> Comparison {
             if let Some(port) = hop.port {
                 arguments.extend(["-p".to_string(), port.to_string()]);
             }
-            if previous.is_some() {
+            if full_hop.previous.is_some() {
                 let before: Vec<_> = hops[..index]
                     .iter()
                     .map(JumpHost::to_connection_string)

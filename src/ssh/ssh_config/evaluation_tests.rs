@@ -22,7 +22,9 @@ fn ports(config: &SshConfig, destination: &str, jump_hosts: &str) -> Vec<Option<
     let hops = parse_jump_hosts(jump_hosts).unwrap();
     let mut ports = vec![config.find_host_config(destination).port];
     ports.extend(
-        with_previous(&hops).map(|(hop, previous)| config.resolve_hop(hop, previous).0.port),
+        Hop::list(&hops)
+            .iter()
+            .map(|hop| config.resolve_hop(hop).0.port),
     );
     ports
 }
@@ -130,10 +132,136 @@ fn only_the_first_jump_host_uses_its_own_proxy_command() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
     let config = config("Host hop\n ProxyCommand nc %h %p\n", &["ProxyJump=hop,hop"]);
     let hops = parse_jump_hosts("hop,hop").unwrap();
-    let commands: Vec<_> = with_previous(&hops)
-        .map(|(hop, previous)| config.resolve_hop(hop, previous).0.proxy_command)
+    let commands: Vec<_> = Hop::list(&hops)
+        .iter()
+        .map(|hop| config.resolve_hop(hop).0.proxy_command)
         .collect();
     assert_eq!(commands, [Some("nc %h %p".to_string()), None]);
+}
+
+/// The way through `jump_hosts`, or the error.
+fn route(config: &SshConfig, jump_hosts: &str) -> Result<String, String> {
+    let route = config.route(&parse_jump_hosts(jump_hosts).unwrap());
+    let route = route.map_err(|error| format!("{error:#}"))?;
+    let names: Vec<_> = route.iter().map(|hop| hop.jump_host.to_string()).collect();
+    Ok(names.join(","))
+}
+
+/// Compared by hand with the `ssh` processes that OpenSSH 10.6 starts.
+#[test]
+fn a_first_jump_host_is_reached_through_its_own_jump_hosts() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    for (content, jump_hosts, expected) in [
+        ("", "inner", "inner"),
+        ("Host inner\n ProxyJump outer", "inner", "outer,inner"),
+        (
+            "Host inner\n ProxyJump u@outer:7\nHost outer\n ProxyJump a,b\nHost b\n ProxyJump unused",
+            "inner",
+            "a,b,u@outer:7,inner",
+        ),
+        // For a later one, `-J` names the way.
+        ("Host inner\n ProxyJump outer", "first,inner", "first,inner"),
+        (
+            "Host first\n ProxyJump outer",
+            "first,inner",
+            "outer,first,inner",
+        ),
+        // The first directive counts, whichever it is.
+        (
+            "Host inner\n ProxyCommand nc %h %p\n ProxyJump outer",
+            "inner",
+            "inner",
+        ),
+        (
+            "Host inner\n ProxyJump outer\n ProxyCommand false",
+            "inner",
+            "outer,inner",
+        ),
+        (
+            "Host inner\n ProxyCommand none\nHost *\n ProxyJump outer",
+            "inner",
+            "inner",
+        ),
+        (
+            "Host inner\n ProxyJump none\nHost *\n ProxyJump outer",
+            "inner",
+            "inner",
+        ),
+        // The user and port of the specification select the blocks.
+        (
+            "Match user a originalhost inner\n ProxyJump outer",
+            "a@inner",
+            "outer,a@inner",
+        ),
+        (
+            "Match user a originalhost inner\n ProxyJump outer",
+            "b@inner",
+            "b@inner",
+        ),
+        // It ends at a host that needs no other one.
+        (
+            "Match host inner user a\n ProxyJump b@inner",
+            "a@inner",
+            "b@inner,a@inner",
+        ),
+        (
+            "Host inner\n ProxyJump first,inner",
+            "inner",
+            "first,inner,inner",
+        ),
+    ] {
+        let found = route(&config(content, &["ProxyJump=unused"]), jump_hosts);
+        assert_eq!(found.as_deref(), Ok(expected), "{content} {jump_hosts}");
+    }
+}
+
+#[test]
+fn a_loop_and_a_long_chain_of_jump_hosts_are_errors() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    for (content, parts) in [
+        ("Host *\n ProxyJump outer", ["lead back", "'outer'"]),
+        (
+            "Host inner\n ProxyJump outer\nHost outer\n ProxyJump inner",
+            ["lead back", "'inner'"],
+        ),
+        ("Host inner\n ProxyJump a:b", ["'inner'", "not valid"]),
+        (
+            "Host inner\n ProxyJump 1,2,3,4,5,6,7,8,9,10",
+            ["'inner'", "11 jump hosts (maximum allowed: 10)"],
+        ),
+    ] {
+        let error = route(&config(content, &[]), "inner").unwrap_err();
+        for part in parts {
+            assert!(error.contains(part), "{content}: {error}");
+        }
+    }
+}
+
+/// OpenSSH starts a jump host that is not the first one with `-J`, so `%j` has
+/// a value from the start. For the first one, it has one after its `ProxyJump`.
+#[cfg(unix)]
+#[test]
+fn jump_hosts_of_a_jump_host_have_their_own_tokens() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("log");
+    let line = format!("Match exec \"echo '%n j=%j' >> {}\"\n", log.display());
+    let content = format!("{line}Host inner\n ProxyJump a,b\n{line}");
+    let config = config(&content, &[]);
+    route(&config, "inner,last").unwrap();
+    for hop in config
+        .route(&parse_jump_hosts("inner,last").unwrap())
+        .unwrap()
+    {
+        config.resolve_hop(&hop);
+    }
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["a j=", "b j=a", "inner j=", "inner j=b", "last j=inner"]
+    );
 }
 
 /// Nothing connects with settings that are not known.
@@ -146,7 +274,7 @@ async fn an_error_names_the_host_and_stops_a_connection() {
     );
     assert_eq!(config.find_host_config("target").evaluation_error, None);
     let hops = parse_jump_hosts("hop").unwrap();
-    let (unusable, _) = config.resolve_hop(&hops[0], None);
+    let (unusable, _) = config.resolve_hop(&Hop::first(hops[0].clone()));
     let error = unusable.evaluation_error.unwrap();
     for part in ["the jump host 'hop'", "line 2", "kill -9 $$"] {
         assert!(error.contains(part), "{part}: {error}");
@@ -194,7 +322,7 @@ fn unsafe_names_do_not_reach_a_command() {
         ("-x", "user"),
     ] {
         assert!(config.evaluate_destination(host, Some(user), None).is_err());
-        let hop = JumpHost::new(host.into(), Some(user.into()), None);
-        assert!(config.resolve_hop(&hop, None).0.evaluation_error.is_some());
+        let hop = Hop::first(JumpHost::new(host.into(), Some(user.into()), None));
+        assert!(config.resolve_hop(&hop).0.evaluation_error.is_some());
     }
 }

@@ -407,7 +407,7 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     // single-process stdio and latency characteristics.
     #[cfg(unix)]
     if background_worker.is_none() && requires_background_supervision(&cli, &ctx)? {
-        let exit_code = background::supervise(&effective_args)
+        let exit_code = background::supervise(&effective_args, &ctx.ssh_config.exec_results())
             .await
             .map_err(|error| map_hard_failure(&cli.command, true, error))?;
         if exit_code == 0 {

@@ -14,6 +14,7 @@
 
 //! Application initialization and configuration loading
 
+use super::background::BackgroundWorker;
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands},
@@ -197,13 +198,17 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         .ssh_config
         .as_deref()
         .is_some_and(|path| path.as_os_str() == "none");
+    let mut session = session_context(cli);
+    if let Some(worker) = BackgroundWorker::from_environment()? {
+        session.exec_results = worker.exec_results()?;
+    }
     let ssh_config = if let Some(hostname) = ssh_destination.as_deref() {
         SshConfig::load_for_destination(
             cli.ssh_config.as_deref(),
             hostname,
             &ssh_config_overrides,
             &cli.ssh_options,
-            session_context(cli),
+            session,
         )
         .await?
     } else {
@@ -219,7 +224,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         config
             .apply_cli_options_with_sources(&ssh_config_overrides, &cli.ssh_options)
             .context("Failed to apply command-line SSH options")?;
-        config.set_session(session_context(cli));
+        config.set_session(session);
         config
     };
 
@@ -306,6 +311,7 @@ fn session_context(cli: &Cli) -> SessionContext {
         command,
         fixed_type,
         has_empty_tag: cli.tag.as_deref() == Some(""),
+        ..Default::default()
     }
 }
 
