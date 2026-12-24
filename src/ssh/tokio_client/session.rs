@@ -100,6 +100,9 @@ impl Client {
         policy: &SessionPolicy,
         sudo_password: Option<&SudoPassword>,
     ) -> Result<Option<u32>, super::Error> {
+        if sudo_password.is_some() {
+            self.ensure_may_get_sudo_password()?;
+        }
         let request = TerminalRequest {
             name: None,
             size: crate::pty::get_terminal_size().ok(),
