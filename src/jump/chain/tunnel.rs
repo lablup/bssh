@@ -21,6 +21,7 @@ use crate::ssh::tokio_client::connect_timeout::{HandshakeLimit, bounded_handshak
 use crate::ssh::tokio_client::connection::{
     KnownHostRuntimePolicy, apply_known_hosts_command_order,
 };
+use crate::ssh::tokio_client::host_key_question::{QuestionSlot, with_answers};
 use crate::ssh::tokio_client::{
     AddressFamily, AuthMethod, Client, ClientHandler, SshConnectionConfig,
 };
@@ -29,6 +30,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 /// Resolve `host:port` to the `SocketAddr` handed to [`ClientHandler`].
@@ -96,6 +98,41 @@ pub(super) async fn connect_through_tunnel(
         .await
         .with_context(|| format!("Rate limited for jump host {}", jump_host.host))?;
 
+    // Prepared once, because that may ask the user.
+    let auth_method = OnceCell::new();
+    with_answers(|question| {
+        open_jump_host(
+            previous_client,
+            jump_host,
+            async || {
+                let method = auth_method.get_or_try_init(|| {
+                    super::auth::determine_auth_method(
+                        jump_host,
+                        key_path,
+                        use_agent,
+                        use_password,
+                        pre_collected_password.clone(),
+                        ssh_connection_config,
+                    )
+                });
+                method.await.cloned()
+            },
+            ssh_connection_config,
+            question,
+        )
+    })
+    .await
+}
+
+/// Make one connection to a jump host. `auth_method` is only asked for once the
+/// host can be reached.
+async fn open_jump_host(
+    previous_client: &Client,
+    jump_host: &JumpHost,
+    auth_method: impl AsyncFnOnce() -> Result<AuthMethod>,
+    ssh_connection_config: &SshConnectionConfig,
+    question: QuestionSlot,
+) -> Result<Client> {
     // Create a direct-tcpip channel through the previous connection
     // This hop's own ConnectTimeout bounds its carrier (the direct-tcpip
     // channel open) and, with what is left, its banner and key exchange; see
@@ -129,15 +166,7 @@ pub(super) async fn connect_through_tunnel(
     let stream = channel.into_stream();
 
     // Create SSH client over the tunnel stream
-    let auth_method = super::auth::determine_auth_method(
-        jump_host,
-        key_path,
-        use_agent,
-        use_password,
-        pre_collected_password,
-        ssh_connection_config,
-    )
-    .await?;
+    let auth_method = auth_method().await?;
 
     let original_host = ssh_connection_config
         .original_host
@@ -150,12 +179,21 @@ pub(super) async fn connect_through_tunnel(
         original_host,
         jump_host.effective_port(),
     );
+    // SECURITY: Always verify host keys for jump hosts to prevent MITM attacks
+    let check_method = crate::ssh::known_hosts::get_check_method_for_target(
+        ssh_connection_config.strict_host_key_checking,
+        ssh_connection_config,
+        &jump_host.host,
+        jump_host.effective_port(),
+        &jump_host.effective_user(),
+    );
     let mut config = ssh_connection_config.to_russh_config();
     if ssh_connection_config.order_host_key_algorithms {
         apply_known_hosts_command_order(
             &mut config,
             &policy,
             ssh_connection_config.host_key_alias.as_deref(),
+            &check_method,
         )
         .await?;
     }
@@ -179,17 +217,9 @@ pub(super) async fn connect_through_tunnel(
         )
     })?;
 
-    // SECURITY: Always verify host keys for jump hosts to prevent MITM attacks
-    let check_method = crate::ssh::known_hosts::get_check_method_for_target(
-        ssh_connection_config.strict_host_key_checking,
-        ssh_connection_config,
-        &jump_host.host,
-        jump_host.effective_port(),
-        &jump_host.effective_user(),
-    );
-
     let handler =
         ClientHandler::new_with_policy(jump_host.host.clone(), socket_addr, check_method, policy)
+            .with_question_slot(question)
             .with_suppress_auth_banner(ssh_connection_config.suppress_auth_banner)
             .with_kex_diagnostics(ssh_connection_config.emit_kex_diagnostics);
     let fatal_transport = handler.fatal_transport_state();
@@ -229,6 +259,7 @@ pub(super) async fn connect_through_tunnel(
         auth_method,
         &host_desc,
         fatal_transport.connection_end(),
+        connection_info.has_changed_key(),
     )
     .await
     .or_else(|error| {
@@ -284,6 +315,33 @@ pub(super) async fn connect_to_destination(
         .await
         .with_context(|| format!("Rate limited for destination {destination_host}"))?;
 
+    with_answers(|question| {
+        open_destination(
+            jump_client,
+            destination_host,
+            destination_port,
+            destination_user,
+            dest_auth_method.clone(),
+            strict_mode,
+            ssh_connection_config,
+            question,
+        )
+    })
+    .await
+}
+
+/// Make one connection to the destination.
+#[allow(clippy::too_many_arguments)]
+async fn open_destination(
+    jump_client: &Client,
+    destination_host: &str,
+    destination_port: u16,
+    destination_user: &str,
+    dest_auth_method: AuthMethod,
+    strict_mode: StrictHostKeyChecking,
+    ssh_connection_config: &SshConnectionConfig,
+    question: QuestionSlot,
+) -> Result<Client> {
     // Create a direct-tcpip channel to the final destination
     // The destination's own ConnectTimeout bounds the channel open and the
     // banner and key exchange; authentication is not bounded.
@@ -321,16 +379,6 @@ pub(super) async fn connect_to_destination(
             .unwrap_or(destination_host),
         destination_port,
     );
-    let mut config = ssh_connection_config.to_russh_config();
-    if ssh_connection_config.order_host_key_algorithms {
-        apply_known_hosts_command_order(
-            &mut config,
-            &policy,
-            ssh_connection_config.host_key_alias.as_deref(),
-        )
-        .await?;
-    }
-    let config = Arc::new(config);
     let check_method = crate::ssh::known_hosts::get_check_method_for_target(
         strict_mode,
         ssh_connection_config,
@@ -338,6 +386,17 @@ pub(super) async fn connect_to_destination(
         destination_port,
         destination_user,
     );
+    let mut config = ssh_connection_config.to_russh_config();
+    if ssh_connection_config.order_host_key_algorithms {
+        apply_known_hosts_command_order(
+            &mut config,
+            &policy,
+            ssh_connection_config.host_key_alias.as_deref(),
+            &check_method,
+        )
+        .await?;
+    }
+    let config = Arc::new(config);
 
     // As in `connect_through_tunnel`, this address only supplies host key
     // verification context and display text for a connection that rides an
@@ -357,6 +416,7 @@ pub(super) async fn connect_to_destination(
         check_method,
         policy,
     )
+    .with_question_slot(question)
     .with_suppress_auth_banner(ssh_connection_config.suppress_auth_banner)
     .with_kex_diagnostics(ssh_connection_config.emit_kex_diagnostics);
     let fatal_transport = handler.fatal_transport_state();
@@ -390,6 +450,7 @@ pub(super) async fn connect_to_destination(
         dest_auth_method,
         &dest_desc,
         fatal_transport.connection_end(),
+        connection_info.has_changed_key(),
     )
     .await
     .or_else(|error| {

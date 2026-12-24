@@ -211,6 +211,16 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    async fn agent_request(
+        &mut self,
+        id: ChannelId,
+        session: &mut Session,
+    ) -> anyhow::Result<bool> {
+        self.log("agent");
+        session.channel_success(id)?;
+        Ok(true)
+    }
+
     /// Accepts the request without listening.
     async fn tcpip_forward(
         &mut self,

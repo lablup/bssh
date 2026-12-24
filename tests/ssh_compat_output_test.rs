@@ -447,6 +447,7 @@ fn keyless_authentication_exhaustion_is_actionable_and_exits_255() {
             "true",
         ])
         .env("HOME", directory.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .env_remove("SSH_AUTH_SOCK")
         .output()
         .expect("bssh should report authentication exhaustion");
@@ -489,6 +490,7 @@ fn keyless_authentication_exhaustion_uses_log_file_exactly_once() {
             "true",
         ])
         .env("HOME", directory.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .env_remove("SSH_AUTH_SOCK")
         .output()
         .expect("bssh should route authentication exhaustion to the log");
@@ -554,6 +556,7 @@ fn unsupported_warnings(config: &str, args: &[&str]) -> Vec<(String, String)> {
     fs::write(&path, config).expect("ssh config should be written");
     let output = bssh()
         .env("HOME", directory.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .arg("-E")
         .arg(&log)
         .arg("-F")
@@ -663,6 +666,7 @@ fn pdsh_mode_reports_applying_options() {
     for (host, expected) in [("x.example", 0), ("both.example", 1)] {
         let output = bssh()
             .env("HOME", directory.path())
+            .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
             .args(["--pdsh-compat", "-w", host, "true"])
             .output()
             .expect("bssh should run");

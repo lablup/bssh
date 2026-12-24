@@ -125,21 +125,17 @@ fn file_names_are_valid_and_differ_also_without_case() {
     );
 }
 
-/// Put links to `other` under the first `numbers` names that a run which ends
-/// within the next seconds could give to the output of `host`.
+const TIME: &str = "20250821_143022";
+
+/// Put links to `other` under the first `numbers` names that the output of `host`
+/// can get at [`TIME`].
 fn plant_links(directory: &Path, host: &str, numbers: usize, other: &Path) {
-    let now = jiff::ZonedDateTime::now();
-    for second in 0..5 {
-        let time = (&now + jiff::SignedDuration::from_secs(second))
-            .strftime("%Y%m%d_%H%M%S")
-            .to_string();
-        for number in 1..=numbers {
-            let name = match number {
-                1 => format!("{host}_{time}.stdout"),
-                _ => format!("{host}_{time}_{number}.stdout"),
-            };
-            std::os::unix::fs::symlink(other, directory.join(name)).unwrap();
-        }
+    for number in 1..=numbers {
+        let name = match number {
+            1 => format!("{host}_{TIME}.stdout"),
+            _ => format!("{host}_{TIME}_{number}.stdout"),
+        };
+        std::os::unix::fs::symlink(other, directory.join(name)).unwrap();
     }
 }
 
@@ -158,7 +154,7 @@ async fn files_and_links_that_exist_are_left_alone() {
         // Too long for a file system without being cut.
         result(&"c".repeat(300), 22, Ok((0, "out", ""))),
     ];
-    let saved = save_outputs(&results, &[], &output, "run").await;
+    let saved = save_outputs_at(TIME, &results, &[], &output, "run").await;
     let lines: Vec<_> = saved.report.lines().collect();
     let line = |text: &str| lines.iter().find(|line| line.contains(text));
     assert!(line("stdout for user@a").unwrap().ends_with("_3.stdout\""));
@@ -167,9 +163,11 @@ async fn files_and_links_that_exist_are_left_alone() {
     assert!(line("stdout for user@b").is_none());
     assert!(line("stdout for user@c").is_some());
     assert!(line("Saved execution summary").is_some());
-    let result = save_outputs_to_files(&results, &output, "run").await;
-    assert!(result.unwrap_err().to_string().contains("Failed to write"));
-    assert_eq!(std::fs::read_to_string(other).unwrap(), "text");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "text");
+
+    let result = save_outputs_to_files(&results, &other, "run").await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("Failed to create"), "{error}");
 }
 
 /// Also several that end within the same second.

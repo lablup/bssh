@@ -33,7 +33,13 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
-use super::jump_host_key::JumpHostKeyCheck;
+use super::host_certificate::CertificateVerdict;
+use super::host_key_question::{NewKey, QuestionSlot, with_answers};
+use super::host_verification::{Changed, CheckMode, HostKeyTrust, KeyCheck, Verdict};
+use super::jump_host_key::{Contradiction, JumpHostKeyCheck};
+#[cfg(test)]
+use super::known_hosts_file::Unreadable;
+use super::known_hosts_file::{HostName, KnownHostsLookup, Purpose, look_up};
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, select_proxy_jump,
@@ -44,13 +50,17 @@ use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
 use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
-use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::known_hosts::{StrictHostKeyChecking, check_configured_file, configured_files};
 use crate::ssh::ssh_config::{
     AddKeysToAgent, DestinationHostKeyOptions, Hop, HostToEvaluate, IpQosPolicy, IpQosValue,
     RekeyLimit, SshHostConfig,
 };
 use crate::ssh::tokens::last_jump_host;
 use crate::ssh::{SessionPurpose, SshConfig};
+
+/// `ExitOnForwardFailure` of a jump host if it is not set, as for `ssh -W`, with
+/// which OpenSSH connects one.
+const JUMP_HOST_EXITS_ON_FORWARD_FAILURE: bool = true;
 
 /// Default keepalive interval in seconds.
 ///
@@ -524,11 +534,16 @@ impl SshConnectionConfigResolver {
                     || host_config
                         .as_ref()
                         .is_some_and(|config| config.strict_host_key_checking.is_some());
+                let exits_on_failure = host_config
+                    .as_ref()
+                    .and_then(|config| config.exit_on_forward_failure);
                 // The jumps of `-J` and YAML mean the destination.
                 let proxy_command = host_config
                     .as_ref()
                     .and_then(|config| proxy_command_mode(&hop.host, config, None));
                 let mut settings = self.resolve(&hop.host, host_config, None);
+                settings.forwarding_plan.exit_on_failure =
+                    exits_on_failure.unwrap_or(JUMP_HOST_EXITS_ON_FORWARD_FAILURE);
                 settings.proxy_mode = proxy_command;
                 settings.destination_host_key_options = self.ssh_config.as_ref().map(|config| {
                     let mut options = config.destination_host_key_options(&hop.host);
@@ -943,7 +958,37 @@ impl SshConnectionConfigResolver {
                 jump_hosts.push(HostToEvaluate::JumpHosts(hops));
             }
         }
-        ssh_config.evaluate_hosts(jump_hosts).await
+        ssh_config.evaluate_hosts(jump_hosts).await?;
+        self.check_known_hosts_paths(nodes)
+    }
+
+    /// Check the paths of `UserKnownHostsFile`, `GlobalKnownHostsFile` and
+    /// `RevokedHostKeys` of `nodes` and of their jump hosts.
+    fn check_known_hosts_paths(&self, nodes: &[Node]) -> anyhow::Result<()> {
+        // Most hosts have the same ones.
+        let mut checked = HashSet::new();
+        let mut check = |config: &SshConnectionConfig, host: &str| {
+            for (option, path) in configured_files(config) {
+                if checked.insert((option, path.clone())) {
+                    // The values of the tokens do not matter.
+                    check_configured_file((option, path), config, "", 0, "")
+                        .with_context(|| format!("Cannot check the key of '{host}'"))?;
+                }
+            }
+            anyhow::Ok(())
+        };
+        let mut chains = HashSet::new();
+        for node in nodes {
+            let config = self.resolve_for_node(node);
+            check(&config, node.config_host())?;
+            let jump_hosts = config.jump_hosts(None)?;
+            if !jump_hosts.is_empty() && chains.insert(jump_hosts.clone()) {
+                for hop in self.route(&jump_hosts)? {
+                    check(&self.resolve_hop(&hop).0, &hop.jump_host.host)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The forwardings of the command line, in its order if that is known.
@@ -1142,6 +1187,7 @@ impl SshConnectionConfig {
     #[must_use]
     pub(crate) fn into_jump_host_config(mut self, hostname: &str) -> Self {
         self.set_host_key_alias(None);
+        self.forwarding_plan.exit_on_failure = JUMP_HOST_EXITS_ON_FORWARD_FAILURE;
         if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
             proxy.original_host = hostname.to_string();
         }
@@ -1379,9 +1425,15 @@ impl SshConnectionConfig {
     }
 
     /// Strip destination forwarding from a configuration used for a jump hop.
+    ///
+    /// `ExitOnForwardFailure` stays, because it also decides about a host whose
+    /// key has changed.
     #[must_use]
     pub fn without_forwarding(mut self) -> Self {
-        self.forwarding_plan = ForwardingPlan::default();
+        self.forwarding_plan = ForwardingPlan {
+            exit_on_failure: self.forwarding_plan.exit_on_failure,
+            ..ForwardingPlan::default()
+        };
         self
     }
 
@@ -1860,11 +1912,15 @@ pub struct ConnectionInfo {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectionInfoState(Arc<Mutex<ConnectionInfo>>);
+pub(crate) struct ConnectionInfoState {
+    info: Arc<Mutex<ConnectionInfo>>,
+    /// See [`Self::has_changed_key`].
+    has_changed_key: Arc<AtomicBool>,
+}
 
 impl ConnectionInfoState {
     fn new(remote_address: SocketAddr) -> Self {
-        Self(Arc::new(Mutex::new(ConnectionInfo {
+        let info = ConnectionInfo {
             local_address: None,
             remote_address,
             kex_algorithm: None,
@@ -1875,11 +1931,22 @@ impl ConnectionInfoState {
             mac_server_to_client: None,
             compression_client_to_server: None,
             compression_server_to_client: None,
-        })))
+        };
+        Self {
+            info: Arc::new(Mutex::new(info)),
+            has_changed_key: Arc::default(),
+        }
+    }
+
+    /// Whether another key than that of the server is stored, which
+    /// `StrictHostKeyChecking no` accepts. As in OpenSSH, somebody in between
+    /// must then not get a password, the agent, or access to other hosts.
+    pub(crate) fn has_changed_key(&self) -> bool {
+        self.has_changed_key.load(Ordering::Acquire)
     }
 
     fn set_local_address(&self, address: Option<SocketAddr>) {
-        self.0
+        self.info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .local_address = address;
@@ -1887,7 +1954,7 @@ impl ConnectionInfoState {
 
     fn update_names(&self, names: &russh::Names) {
         let mut info = self
-            .0
+            .info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         info.kex_algorithm = Some(names.kex.as_ref().to_string());
@@ -1903,7 +1970,7 @@ impl ConnectionInfoState {
     }
 
     fn snapshot(&self) -> ConnectionInfo {
-        self.0
+        self.info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -2236,7 +2303,19 @@ struct DirectCarrierOptions<'a> {
     emit_kex_diagnostics: bool,
 }
 
+const PORT_FORWARDING_DISABLED: &str =
+    "Port forwarding is disabled to avoid man-in-the-middle attacks.";
+
 impl Client {
+    /// Fail if another key than that of the server is stored for it, so that a
+    /// sudo password does not reach somebody in between.
+    pub(super) fn ensure_may_get_sudo_password(&self) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            return Err(super::Error::SudoPasswordWithheld);
+        }
+        Ok(())
+    }
+
     /// Return a snapshot of the connected transport and negotiated algorithms.
     pub fn connection_info(&self) -> ConnectionInfo {
         self.connection_info.snapshot()
@@ -2311,13 +2390,16 @@ impl Client {
     ) -> Result<Self, super::Error> {
         ssh_config.check_evaluation()?;
         connect_again_once(&addr.hostname(), || {
-            Self::connect_once(
-                &addr,
-                username,
-                auth.clone(),
-                server_check.clone(),
-                ssh_config,
-            )
+            with_answers(|question| {
+                Self::connect_once(
+                    &addr,
+                    username,
+                    auth.clone(),
+                    server_check.clone(),
+                    ssh_config,
+                    question,
+                )
+            })
         })
         .await
     }
@@ -2328,6 +2410,7 @@ impl Client {
         auth: AuthMethod,
         server_check: ServerCheckMethod,
         ssh_config: &SshConnectionConfig,
+        question: QuestionSlot,
     ) -> Result<Self, super::Error> {
         if let Some(ProxyMode::Command(proxy)) = ssh_config.proxy_mode.as_ref() {
             let (host, port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
@@ -2344,6 +2427,7 @@ impl Client {
                     &mut config,
                     &policy,
                     ssh_config.host_key_alias.as_deref(),
+                    &server_check,
                 )
                 .await?;
             }
@@ -2359,6 +2443,7 @@ impl Client {
                     server_check.clone(),
                     Arc::clone(&config),
                     policy.clone(),
+                    question.clone(),
                     proxy,
                     connect_timeout,
                     ssh_config.suppress_auth_banner,
@@ -2405,6 +2490,7 @@ impl Client {
                 &mut config,
                 &policy,
                 ssh_config.host_key_alias.as_deref(),
+                &server_check,
             )
             .await?;
         }
@@ -2416,6 +2502,7 @@ impl Client {
             server_check,
             Arc::new(config),
             policy,
+            question,
             DirectCarrierOptions {
                 connect_timeout: ssh_config.effective_connect_timeout(None),
                 tcp_keepalive: tcp_keepalive.as_ref(),
@@ -2447,6 +2534,7 @@ impl Client {
         server_check: ServerCheckMethod,
         config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
+        question: QuestionSlot,
         proxy: &ProxyCommandConfig,
         connect_timeout: Option<Duration>,
         suppress_auth_banner: bool,
@@ -2473,6 +2561,7 @@ impl Client {
             server_check,
             policy,
         )
+        .with_question_slot(question.clone())
         .with_suppress_auth_banner(suppress_auth_banner)
         .with_kex_diagnostics(emit_kex_diagnostics);
         let fatal_transport = handler.fatal_transport_state();
@@ -2494,6 +2583,7 @@ impl Client {
         .await
         {
             Ok(Ok(handle)) => handle,
+            Ok(Err(error)) if question.is_filled() => return Err(error),
             // The command may say more about it.
             Ok(Err(error)) | Err(error @ super::Error::ClosedBeforeKeyExchange { .. }) => {
                 if let Some(failure) = process.wait_for_failure(Duration::from_millis(250)).await {
@@ -2514,8 +2604,10 @@ impl Client {
 
         let username = username.to_string();
         let end = fatal_transport.connection_end();
+        let has_changed_key = connection_info.has_changed_key();
         if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end).await
+            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
+                .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2553,25 +2645,28 @@ impl Client {
         let policy = KnownHostRuntimePolicy::unconfigured(username, &policy_host, policy_port);
         let config = Arc::new(config);
         connect_again_once(&policy_host, || {
-            Self::connect_with_config_inner(
-                &addr,
-                username,
-                auth.clone(),
-                server_check.clone(),
-                Arc::clone(&config),
-                policy.clone(),
-                DirectCarrierOptions {
-                    connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
-                    tcp_keepalive: None,
-                    address_family: AddressFamily::Any,
-                    connection_attempts: 1,
-                    bind_address: None,
-                    bind_interface: None,
-                    ip_qos: IpQosValue::None,
-                    suppress_auth_banner: false,
-                    emit_kex_diagnostics: false,
-                },
-            )
+            with_answers(|question| {
+                Self::connect_with_config_inner(
+                    &addr,
+                    username,
+                    auth.clone(),
+                    server_check.clone(),
+                    Arc::clone(&config),
+                    policy.clone(),
+                    question,
+                    DirectCarrierOptions {
+                        connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+                        tcp_keepalive: None,
+                        address_family: AddressFamily::Any,
+                        connection_attempts: 1,
+                        bind_address: None,
+                        bind_interface: None,
+                        ip_qos: IpQosValue::None,
+                        suppress_auth_banner: false,
+                        emit_kex_diagnostics: false,
+                    },
+                )
+            })
         })
         .await
     }
@@ -2585,6 +2680,7 @@ impl Client {
     /// falling back to the other family.
     ///
     /// [`Error::NoAddressForFamily`]: super::Error::NoAddressForFamily
+    #[allow(clippy::too_many_arguments)]
     async fn connect_with_config_inner(
         addr: &impl ToSocketAddrsWithHostname,
         username: &str,
@@ -2592,6 +2688,7 @@ impl Client {
         server_check: ServerCheckMethod,
         config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
+        question: QuestionSlot,
         carrier: DirectCarrierOptions<'_>,
     ) -> Result<Self, super::Error> {
         // A retry round covers only carrier creation: one DNS resolution and
@@ -2720,6 +2817,7 @@ impl Client {
         let local_address = stream.local_addr().ok();
         let handler =
             ClientHandler::new_with_policy(target_host.clone(), address, server_check, policy)
+                .with_question_slot(question)
                 .with_suppress_auth_banner(suppress_auth_banner)
                 .with_kex_diagnostics(emit_kex_diagnostics);
         handler.connection_info.set_local_address(local_address);
@@ -2746,8 +2844,10 @@ impl Client {
         let username = username.to_string();
 
         let end = fatal_transport.connection_end();
+        let has_changed_key = connection_info.has_changed_key();
         if let Err(error) =
-            super::authentication::authenticate(&mut handle, &username, auth, end).await
+            super::authentication::authenticate(&mut handle, &username, auth, end, has_changed_key)
+                .await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2788,10 +2888,18 @@ impl Client {
     /// Permission becomes visible to the connection handler
     /// before the request is sent, so a server response cannot race the opt-in.
     /// The returned lease revokes that session's permission when dropped.
+    ///
+    /// `None` if the host key has changed. The session goes on without the agent.
     pub(crate) async fn request_agent_forwarding(
         &self,
         channel: &russh::Channel<russh::client::Msg>,
-    ) -> Result<AgentForwardingLease, super::Error> {
+    ) -> Result<Option<AgentForwardingLease>, super::Error> {
+        if self.connection_info.has_changed_key() {
+            crate::utils::diagnostics::write_line_once(
+                "Agent forwarding is disabled to avoid man-in-the-middle attacks.",
+            );
+            return Ok(None);
+        }
         self.agent_forwarding
             .set_session_binding(self.connection_handle.agent_session_binding().cloned());
         let lease = self.agent_forwarding.acquire();
@@ -2801,7 +2909,7 @@ impl Client {
                 source,
             }));
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 
     /// Create a Client from an existing russh handle and address.
@@ -2885,6 +2993,12 @@ impl Client {
         &self,
         plan: &ForwardingPlan,
     ) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            if !plan.is_empty() {
+                crate::utils::diagnostics::write_line_once(PORT_FORWARDING_DISABLED);
+            }
+            return Ok(());
+        }
         let result = self
             .forwarding_runtime
             .start(self, plan)
@@ -2904,6 +3018,11 @@ impl Client {
         &self,
         plan: &ForwardingPlan,
     ) -> Result<(), super::Error> {
+        if self.connection_info.has_changed_key() {
+            return Err(super::Error::PortForwardRequestFailed(
+                PORT_FORWARDING_DISABLED.to_string(),
+            ));
+        }
         self.forwarding_runtime
             .add_control_forwardings(self, plan)
             .await
@@ -3121,6 +3240,15 @@ pub(crate) struct KnownHostRuntimePolicy {
     revoked_host_keys: RevokedHostKeysPolicy,
     /// For a jump host, the look into the files that only the destination uses.
     jump_host_key_check: Option<JumpHostKeyCheck>,
+    /// `BatchMode`: nobody is asked about a new key.
+    batch_mode: bool,
+    /// Limits how long the key of a new host waits to be stored.
+    connect_timeout: Option<Duration>,
+    /// A host whose key has changed is refused, because it must not be used for
+    /// forwarding.
+    fails_without_forwarding: bool,
+    /// The jump host as the user names it, if this is one.
+    jump_host_name: Option<String>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3134,7 +3262,7 @@ enum RevokedHostKeysPolicy {
     /// Configured, but an entry could not be expanded (an unset environment
     /// variable or an unsupported token), or `none` was mixed with paths. The
     /// revocation list cannot be consulted as written, so every host key is
-    /// refused rather than accepted unchecked.
+    /// refused rather than accepted unchecked, with this message.
     Unusable(String),
 }
 
@@ -3153,12 +3281,14 @@ impl RevokedHostKeysPolicy {
             [sole] if disables(sole) => return Self::Disabled,
             _ => {}
         }
+        let unusable =
+            |value: &str| Self::Unusable(format!("RevokedHostKeys {value} cannot be applied"));
         let mut files = Vec::with_capacity(templates.len());
         for template in templates {
             // The parser rejects `none` mixed with paths; a programmatic
             // config that still mixes them fails closed.
             if disables(template) {
-                return Self::Unusable(templates.join(" "));
+                return unusable(&templates.join(" "));
             }
             match crate::ssh::known_hosts::expand_known_hosts_path(
                 template,
@@ -3167,8 +3297,8 @@ impl RevokedHostKeysPolicy {
                 port,
                 username,
             ) {
-                Some(path) => files.push(path),
-                None => return Self::Unusable(template.clone()),
+                Ok(Some(path)) => files.push(path),
+                _ => return unusable(template),
             }
         }
         Self::Files(files)
@@ -3180,13 +3310,7 @@ impl RevokedHostKeysPolicy {
         match self {
             Self::Disabled => Ok(&[]),
             Self::Files(paths) => Ok(paths),
-            Self::Unusable(template) => {
-                tracing::error!("RevokedHostKeys {template} cannot be applied; refusing host key");
-                crate::diagnosticln!(
-                    "RevokedHostKeys {template} cannot be applied; refusing host key"
-                );
-                Err(super::Error::ServerCheckFailed)
-            }
+            Self::Unusable(message) => Err(super::Error::HostKeyRefused(message.clone())),
         }
     }
 }
@@ -3213,6 +3337,10 @@ impl KnownHostRuntimePolicy {
                 .unwrap_or_default(),
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
             jump_host_key_check: None,
+            batch_mode: false,
+            connect_timeout: None,
+            fails_without_forwarding: false,
+            jump_host_name: None,
         }
     }
 
@@ -3235,6 +3363,24 @@ impl KnownHostRuntimePolicy {
                     tracing::error!("Invalid CASignatureAlgorithms: {error}");
                     Vec::new()
                 });
+        // The program ends before it connects to a host if a path has no meaning.
+        // Users of the library get here, and no key can be checked without the file.
+        let revoked_host_keys = configured_files(config)
+            .try_for_each(|(option, path)| {
+                check_configured_file((option, path), config, target_host, port, username)
+            })
+            .map_or_else(
+                |error| RevokedHostKeysPolicy::Unusable(format!("{error:#}")),
+                |()| {
+                    RevokedHostKeysPolicy::from_templates(
+                        &config.revoked_host_keys,
+                        config,
+                        target_host,
+                        port,
+                        username,
+                    )
+                },
+            );
         Self {
             hash_known_hosts: config.hash_known_hosts,
             check_host_ip: config.check_host_ip,
@@ -3248,6 +3394,13 @@ impl KnownHostRuntimePolicy {
             target_port: port,
             original_host: original_host.to_string(),
             jump_host: config.last_jump_host(),
+            batch_mode: config.auth_policy.batch_mode,
+            connect_timeout: config.effective_connect_timeout(None),
+            fails_without_forwarding: config.forwarding_plan.exit_on_failure,
+            jump_host_name: config
+                .destination_host_key_options
+                .as_ref()
+                .map(|options| options.jump_host.clone()),
             jump_host_key_check: JumpHostKeyCheck::new(
                 config,
                 (target_host, port),
@@ -3263,53 +3416,17 @@ impl KnownHostRuntimePolicy {
                 .clone()
                 .unwrap_or_else(|| super::algorithms::default_host_key_algorithms().to_vec()),
             ca_signature_algorithms,
-            revoked_host_keys: RevokedHostKeysPolicy::from_templates(
-                &config.revoked_host_keys,
-                config,
-                target_host,
-                port,
-                username,
-            ),
+            revoked_host_keys,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Why a key is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HostVerification {
-    accepted: bool,
     eligible_for_rotation: bool,
-    skip_address_check: bool,
-    /// Accepted because `KnownHostsCommand` or DNS knows the key.
+    /// Only `KnownHostsCommand` or DNS knows the key.
     vouched: bool,
-}
-
-impl HostVerification {
-    const fn configured(accepted: bool, method: &ServerCheckMethod) -> Self {
-        Self {
-            accepted,
-            eligible_for_rotation: accepted && !matches!(method, ServerCheckMethod::NoCheck),
-            skip_address_check: false,
-            vouched: false,
-        }
-    }
-
-    const fn command() -> Self {
-        Self {
-            accepted: true,
-            eligible_for_rotation: false,
-            skip_address_check: false,
-            vouched: true,
-        }
-    }
-
-    const fn dns() -> Self {
-        Self {
-            accepted: true,
-            eligible_for_rotation: true,
-            skip_address_check: true,
-            vouched: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -3359,6 +3476,8 @@ pub struct ClientHandler {
     /// and connection state are published only after their type check.
     pending_host_key: Option<PendingHostKeyVerification>,
     initial_host_key_verified: bool,
+    /// For the question about a new key.
+    question: QuestionSlot,
 }
 
 impl ClientHandler {
@@ -3400,7 +3519,15 @@ impl ClientHandler {
             connection_info: ConnectionInfoState::new(host),
             pending_host_key: None,
             initial_host_key_verified: false,
+            question: QuestionSlot::default(),
         }
+    }
+
+    /// Leave the question about a new key in `question`. Without this, a new key
+    /// that needs an answer is refused.
+    pub(crate) fn with_question_slot(mut self, question: QuestionSlot) -> Self {
+        self.question = question;
+        self
     }
 
     pub(crate) fn with_suppress_auth_banner(mut self, suppress: bool) -> Self {
@@ -3433,50 +3560,6 @@ impl ClientHandler {
         self.connection_info.clone()
     }
 
-    async fn run_known_hosts_lookup(
-        &self,
-        hostname: &str,
-        port: u16,
-        invocation: &'static str,
-        server_key: &russh::keys::PublicKey,
-        host_key_alias: Option<&str>,
-    ) -> Result<Option<super::host_verification::KnownHostLookup>, super::Error> {
-        if self.policy.known_hosts_command.is_none() {
-            return Ok(None);
-        }
-        let presented = PresentedHostKey::plain(server_key)?;
-        let Some(output) = self
-            .run_known_hosts_command(hostname, port, invocation, &presented, host_key_alias)
-            .await?
-        else {
-            return Ok(None);
-        };
-        super::host_verification::lookup_known_host_data(&output, hostname, port, server_key)
-            .map(Some)
-    }
-
-    /// The `HOSTNAME` lookup for `server_key`, read from output the command
-    /// already printed for this host-key check when there is some.
-    async fn hostname_lookup(
-        &self,
-        hostname: &str,
-        port: u16,
-        server_key: &russh::keys::PublicKey,
-        host_key_alias: Option<&str>,
-        command_output: Option<&str>,
-    ) -> Result<Option<super::host_verification::KnownHostLookup>, super::Error> {
-        match command_output {
-            Some(output) => {
-                super::host_verification::lookup_known_host_data(output, hostname, port, server_key)
-                    .map(Some)
-            }
-            None => {
-                self.run_known_hosts_lookup(hostname, port, "HOSTNAME", server_key, host_key_alias)
-                    .await
-            }
-        }
-    }
-
     /// Run the `HOSTNAME` invocation for a presented host certificate and
     /// return its raw output, or `None` when no command is configured.
     async fn run_known_hosts_command_for_certificate(
@@ -3485,7 +3568,7 @@ impl ClientHandler {
         port: u16,
         certificate: &russh::keys::Certificate,
         host_key_alias: Option<&str>,
-    ) -> Result<Option<String>, super::Error> {
+    ) -> Result<Option<Vec<u8>>, super::Error> {
         if self.policy.known_hosts_command.is_none() {
             return Ok(None);
         }
@@ -3501,7 +3584,7 @@ impl ClientHandler {
         invocation: &'static str,
         presented: &PresentedHostKey,
         host_key_alias: Option<&str>,
-    ) -> Result<Option<String>, super::Error> {
+    ) -> Result<Option<Vec<u8>>, super::Error> {
         let Some(command) = self.policy.known_hosts_command.as_deref() else {
             return Ok(None);
         };
@@ -3544,19 +3627,118 @@ impl ClientHandler {
             .map(Some)
     }
 
-    /// known_hosts files consulted for `@cert-authority` and `@revoked`
-    /// lines: the configured user and global stores, or the method's own
-    /// files when no ssh_config policy was resolved.
-    fn certificate_authority_paths(&self, method: &ServerCheckMethod) -> Vec<String> {
-        // A pinned key is an explicit statement of the one key to accept; a
-        // CA in known_hosts must not widen it to any certificate it signed.
-        if method_pins_key(method) {
-            return Vec::new();
+    /// All known_hosts files that `method` reads.
+    fn known_hosts_files(&self, method: &ServerCheckMethod) -> Vec<String> {
+        match method {
+            ServerCheckMethod::KnownHostsFile(path)
+            | ServerCheckMethod::AcceptNewKnownHostsFile(path) => vec![path.clone()],
+            ServerCheckMethod::KnownHostsFiles(files)
+            | ServerCheckMethod::AcceptNewKnownHostsFiles { files, .. }
+            | ServerCheckMethod::AskKnownHostsFiles { files, .. } => files.clone(),
+            ServerCheckMethod::DefaultKnownHostsFile => {
+                crate::ssh::known_hosts::default_known_hosts_files()
+            }
+            ServerCheckMethod::NoCheck => self.policy.known_hosts_paths.clone(),
+            // A pinned key is an explicit statement of the one key to accept; a
+            // file must not widen it.
+            _ => Vec::new(),
         }
-        if !self.policy.known_hosts_paths.is_empty() {
-            return self.policy.known_hosts_paths.clone();
+    }
+
+    /// Compare a key with all that is known about a host and, with `CheckHostIP`,
+    /// about its address. `command_output` is what `KnownHostsCommand` already
+    /// printed for the host.
+    ///
+    /// Everything is checked before a name can be stored.
+    async fn verify_known_hosts(
+        &self,
+        trust: &mut HostKeyTrust,
+        method: &ServerCheckMethod,
+        (hostname, port, host_key_alias): (&str, u16, Option<&str>),
+        key: &russh::keys::PublicKey,
+        mut command_output: Option<Vec<u8>>,
+        sshfp: super::sshfp::SshfpDecision,
+    ) -> Result<HostVerification, super::Error> {
+        let files = &self.known_hosts_files(method);
+        let mode = check_mode(method);
+        let check = KeyCheck { key, files, mode };
+        if sshfp == super::sshfp::SshfpDecision::Accept {
+            check.ensure_not_revoked(hostname, port, command_output.as_deref())?;
+            return Ok(HostVerification {
+                eligible_for_rotation: true,
+                vouched: true,
+            });
         }
-        self.rotation_paths(method)
+
+        let presented = PresentedHostKey::plain(key)?;
+        if command_output.is_none() {
+            command_output = self
+                .run_known_hosts_command(hostname, port, "HOSTNAME", &presented, host_key_alias)
+                .await?;
+        }
+        let verdict = check.run(hostname, port, command_output.as_deref())?;
+        if verdict == Verdict::New && mode == CheckMode::Strict {
+            return Err(check.unknown_host_error(hostname, port));
+        }
+        let rotation_paths = self.rotation_paths(method);
+        let verification = HostVerification {
+            // As in OpenSSH, the server cannot change the keys if the user files
+            // do not have this one under the full name of the host.
+            eligible_for_rotation: mode != CheckMode::NoCheck
+                && match &verdict {
+                    Verdict::Known {
+                        file: Some(file),
+                        without_port: false,
+                    } => rotation_paths.contains(file),
+                    // As in OpenSSH, somebody has to have confirmed the key.
+                    verdict => *verdict == Verdict::New && mode == CheckMode::Ask,
+                },
+            vouched: matches!(verdict, Verdict::Known { file: None, .. }),
+        };
+        // As in OpenSSH, the address is only stored next to the name.
+        let stores_address = match &verdict {
+            Verdict::Known { file, without_port } => file.is_some() && !without_port,
+            Verdict::New | Verdict::Changed(_) | Verdict::Unusable => true,
+        };
+        if let Verdict::Changed(changed) = &verdict {
+            check.warn_about_changed_key(hostname, port, changed);
+            trust.changed = changed.clone().of(hostname, port);
+        }
+
+        let mut identities = vec![(hostname, port, verdict)];
+        let address = check_host_ip_address(&self.policy, self.host, host_key_alias);
+        if let Some(address) = address.as_deref() {
+            let port = self.host.port();
+            let output = self
+                .run_known_hosts_command(address, port, "ADDRESS", &presented, host_key_alias)
+                .await?;
+            let verdict = check.run(address, port, output.as_deref())?;
+            if let Verdict::Changed(changed) = &verdict
+                && trust.changed == Changed::No
+            {
+                check.warn_about_address(hostname, address, changed);
+            }
+            if stores_address || verdict != Verdict::New {
+                identities.push((address, port, verdict));
+            }
+        }
+        let write_path = match method {
+            ServerCheckMethod::AcceptNewKnownHostsFile(path) => Some(path),
+            ServerCheckMethod::AcceptNewKnownHostsFiles { write_path, .. }
+            | ServerCheckMethod::AskKnownHostsFiles { write_path, .. } => write_path.as_ref(),
+            ServerCheckMethod::NoCheck => (self.policy.rotation_paths.iter().flatten()).next(),
+            _ => None,
+        };
+        trust
+            .stage(
+                check,
+                &identities,
+                write_path.map(String::as_str),
+                self.policy.hash_known_hosts,
+                super::host_verification::lock_limit(self.policy.connect_timeout),
+            )
+            .await?;
+        Ok(verification)
     }
 
     fn rotation_paths(&self, method: &ServerCheckMethod) -> Vec<String> {
@@ -3567,7 +3749,8 @@ impl ClientHandler {
             ServerCheckMethod::KnownHostsFile(path)
             | ServerCheckMethod::AcceptNewKnownHostsFile(path) => vec![path.clone()],
             ServerCheckMethod::KnownHostsFiles(paths) => paths.clone(),
-            ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path } => {
+            ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path }
+            | ServerCheckMethod::AskKnownHostsFiles { files, write_path } => {
                 let mut paths = files.clone();
                 if let Some(write_path) = write_path
                     && !paths.contains(write_path)
@@ -3577,9 +3760,7 @@ impl ClientHandler {
                 paths
             }
             ServerCheckMethod::DefaultKnownHostsFile => {
-                crate::ssh::known_hosts::get_default_known_hosts_path()
-                    .map(|path| vec![path.to_string_lossy().into_owned()])
-                    .unwrap_or_default()
+                crate::ssh::known_hosts::default_user_files()
             }
             _ => Vec::new(),
         }
@@ -3590,6 +3771,7 @@ pub(crate) async fn apply_known_hosts_command_order(
     config: &mut Config,
     policy: &KnownHostRuntimePolicy,
     host_key_alias: Option<&str>,
+    server_check: &ServerCheckMethod,
 ) -> Result<(), super::Error> {
     let hostname = host_key_alias.unwrap_or(&policy.target_host);
     let lookup_port = if host_key_alias.is_some() {
@@ -3597,9 +3779,7 @@ pub(crate) async fn apply_known_hosts_command_order(
     } else {
         policy.target_port
     };
-    let mut known_algorithms =
-        known_host_algorithms_from_paths(&policy.known_hosts_paths, hostname, lookup_port)?;
-
+    let mut command_output = None;
     if let Some(command) = policy.known_hosts_command.as_deref() {
         let lookup_host = super::host_verification::known_hosts_entry_name(hostname, lookup_port);
         let local_user = std::env::var("USER")
@@ -3634,51 +3814,38 @@ pub(crate) async fn apply_known_hosts_command_order(
             key_base64: "NONE",
             key_type: "NONE",
         };
-        let output = super::known_hosts_command::run_known_hosts_command(command, &context).await?;
-        for algorithm in
-            super::host_verification::known_host_algorithms_data(&output, hostname, lookup_port)?
-        {
-            if !known_algorithms.contains(&algorithm) {
-                known_algorithms.push(algorithm);
-            }
-        }
+        command_output =
+            Some(super::known_hosts_command::run_known_hosts_command(command, &context).await?);
     }
 
+    let host = HostName::new(hostname, Some(lookup_port));
+    let files = &policy.known_hosts_paths;
+    let lookup = look_up(
+        &host,
+        files,
+        command_output.as_deref(),
+        Purpose::Certificate,
+        check_mode(server_check).unreadable(),
+    );
+    let lookup = match lookup {
+        Ok(lookup) => lookup,
+        // A symbolic link to nothing counts when the key is checked.
+        Err(unreadable) if unreadable.error.kind() == io::ErrorKind::NotFound => {
+            KnownHostsLookup::default()
+        }
+        Err(unreadable) => return Err(unreadable.report(files)),
+    };
+    let mut known_algorithms = lookup.key_types();
+    let mut has_authority = lookup.has_authority();
     if known_algorithms.is_empty()
         && let Some(check) = &policy.jump_host_key_check
     {
-        known_algorithms = check.known_algorithms();
+        let (given_algorithms, given_authority) = check.known_algorithms();
+        known_algorithms = given_algorithms;
+        has_authority |= given_authority;
     }
-    prefer_known_host_algorithms(config, &known_algorithms);
+    prefer_known_host_algorithms(config, &known_algorithms, has_authority);
     Ok(())
-}
-
-fn known_host_algorithms_from_paths(
-    paths: &[String],
-    hostname: &str,
-    port: u16,
-) -> Result<Vec<ssh_key::Algorithm>, super::Error> {
-    let mut algorithms = Vec::new();
-    for path in paths {
-        let data = match super::host_verification::read_known_hosts(path) {
-            Ok(Some(data)) => data,
-            Ok(None) => continue,
-            // A symbolic link to nothing counts when the key is checked.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::error!("Could not read known_hosts file '{path}' for ORDER: {error}");
-                return Err(super::Error::ServerCheckFailed);
-            }
-        };
-        for algorithm in
-            super::host_verification::known_host_algorithms_data(&data, hostname, port)?
-        {
-            if !algorithms.contains(&algorithm) {
-                algorithms.push(algorithm);
-            }
-        }
-    }
-    Ok(algorithms)
 }
 
 /// Whether a plain host key of type `offered` is allowed by the resolved
@@ -3745,7 +3912,17 @@ impl PresentedHostKey {
     }
 }
 
-fn prefer_known_host_algorithms(config: &mut Config, known: &[ssh_key::Algorithm]) {
+/// Ask for a key of a known type first, as `order_hostkeyalgs` of OpenSSH does.
+///
+/// russh sends all names of certificates before those of plain keys, so they
+/// cannot be put in between. Without an authority, a certificate only counts for
+/// its key, and one of another type would hide the known key. It is not asked
+/// for then.
+fn prefer_known_host_algorithms(
+    config: &mut Config,
+    known: &[ssh_key::Algorithm],
+    has_authority: bool,
+) {
     let matches_known = |candidate: &ssh_key::Algorithm| {
         known.iter().any(|algorithm| {
             (matches!(candidate, ssh_key::Algorithm::Rsa { .. })
@@ -3753,8 +3930,14 @@ fn prefer_known_host_algorithms(config: &mut Config, known: &[ssh_key::Algorithm
                 || candidate == algorithm
         })
     };
-    if known.is_empty() || config.preferred.key.first().is_some_and(matches_known) {
+    let certificates = &config.preferred.host_key_certificates;
+    let mut algorithms = certificates.iter().chain(config.preferred.key.iter());
+    if algorithms.next().is_none_or(matches_known) || !algorithms.any(matches_known) {
         return;
+    }
+    if !has_authority {
+        let certificates = certificates.iter().filter(|it| matches_known(it));
+        config.preferred.host_key_certificates = Cow::Owned(certificates.cloned().collect());
     }
     let mut preferred = config.preferred.key.iter().cloned().collect::<Vec<_>>();
     preferred.sort_by_key(|algorithm| !matches_known(algorithm));
@@ -3793,16 +3976,16 @@ fn check_host_ip_address(
         .then_some(address)
 }
 
-fn method_uses_known_hosts(method: &ServerCheckMethod) -> bool {
-    matches!(
-        method,
-        ServerCheckMethod::DefaultKnownHostsFile
-            | ServerCheckMethod::KnownHostsFile(_)
-            | ServerCheckMethod::KnownHostsFiles(_)
-            | ServerCheckMethod::AcceptNewKnownHostsFiles { .. }
-            | ServerCheckMethod::AcceptNewKnownHostsFile(_)
-            | ServerCheckMethod::AcceptNewInMemory
-    )
+fn check_mode(mut method: &ServerCheckMethod) -> CheckMode {
+    while let ServerCheckMethod::HostKeyAlias { method: inner, .. } = method {
+        method = inner;
+    }
+    match method {
+        ServerCheckMethod::NoCheck => CheckMode::NoCheck,
+        ServerCheckMethod::AskKnownHostsFiles { .. } => CheckMode::Ask,
+        method if method_is_accept_new(method) => CheckMode::AcceptNew,
+        _ => CheckMode::Strict,
+    }
 }
 
 fn method_is_accept_new(method: &ServerCheckMethod) -> bool {
@@ -3814,288 +3997,18 @@ fn method_is_accept_new(method: &ServerCheckMethod) -> bool {
     )
 }
 
-fn accept_new_stores(method: &ServerCheckMethod) -> Option<(Vec<String>, Option<String>)> {
-    match method {
-        ServerCheckMethod::AcceptNewKnownHostsFile(path) => {
-            Some((vec![path.clone()], Some(path.clone())))
-        }
-        ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path } => {
-            Some((files.clone(), write_path.clone()))
-        }
-        ServerCheckMethod::AcceptNewInMemory => Some((Vec::new(), None)),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn verify_accept_new_host_and_address(
-    trust: &mut super::host_verification::HostKeyTrust,
+/// Whether `method` pins this key.
+fn is_pinned(
     method: &ServerCheckMethod,
-    hostname: &str,
-    hostname_port: u16,
-    address: &str,
-    address_port: u16,
-    server_key: &russh::keys::PublicKey,
-    hash_known_hosts: bool,
-    hostname_lookup: Option<super::host_verification::KnownHostLookup>,
-    address_lookup: Option<super::host_verification::KnownHostLookup>,
-) -> Result<HostVerification, super::Error> {
-    let (paths, write_path) = accept_new_stores(method)
-        .expect("combined accept-new verification requires an accept-new method");
-    let identities = [
-        (hostname, hostname_port, hostname_lookup),
-        (address, address_port, address_lookup),
-    ];
-    let mut configured_identities = Vec::with_capacity(2);
-    let mut primary_from_command = false;
-
-    for (index, (identity, port, lookup)) in identities.iter().enumerate() {
-        match lookup {
-            Some(super::host_verification::KnownHostLookup::Match) => {
-                match verify_configured_stores_without_recording(
-                    method, identity, *port, server_key,
-                ) {
-                    Ok(true) => configured_identities.push((*identity, *port)),
-                    Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
-                        primary_from_command |= index == 0;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Some(super::host_verification::KnownHostLookup::Conflict { line }) => {
-                if verify_configured_stores_without_recording(method, identity, *port, server_key)?
-                {
-                    configured_identities.push((*identity, *port));
-                } else {
-                    return Err(command_conflict(identity, *port, server_key, *line));
-                }
-            }
-            Some(super::host_verification::KnownHostLookup::Unknown) | None => {
-                configured_identities.push((*identity, *port));
-            }
-        }
-    }
-
-    trust
-        .accept_new(
-            &configured_identities,
-            server_key,
-            &paths,
-            write_path.as_deref(),
-            hash_known_hosts,
-        )
-        .await?;
-
-    Ok(if primary_from_command {
-        HostVerification::command()
-    } else {
-        HostVerification::configured(true, method)
-    })
-}
-
-fn verify_configured_stores_without_recording(
-    method: &ServerCheckMethod,
-    hostname: &str,
-    port: u16,
     server_key: &russh::keys::PublicKey,
 ) -> Result<bool, super::Error> {
-    match method {
-        ServerCheckMethod::DefaultKnownHostsFile => {
-            let path = crate::ssh::known_hosts::get_default_known_hosts_path()
-                .ok_or(super::Error::ServerCheckFailed)?;
-            super::host_verification::verify_known_hosts_file(
-                hostname,
-                port,
-                server_key,
-                &path.to_string_lossy(),
-            )
-        }
-        ServerCheckMethod::KnownHostsFile(path)
-        | ServerCheckMethod::AcceptNewKnownHostsFile(path) => {
-            super::host_verification::verify_known_hosts_file(hostname, port, server_key, path)
-        }
-        ServerCheckMethod::KnownHostsFiles(paths)
-        | ServerCheckMethod::AcceptNewKnownHostsFiles { files: paths, .. } => {
-            super::host_verification::verify_known_hosts_files(hostname, port, server_key, paths)
-        }
-        ServerCheckMethod::AcceptNewInMemory => Ok(false),
-        _ => Ok(false),
-    }
-}
-
-async fn verify_server_check_method(
-    trust: &mut super::host_verification::HostKeyTrust,
-    method: &ServerCheckMethod,
-    hostname: &str,
-    port: u16,
-    server_key: &russh::keys::PublicKey,
-    hash_known_hosts: bool,
-) -> Result<bool, super::Error> {
-    match method {
-        ServerCheckMethod::NoCheck => Ok(true),
-        ServerCheckMethod::PublicKey(key) => {
-            let expected = russh::keys::parse_public_key_base64(key)
-                .map_err(|_| super::Error::ServerCheckFailed)?;
-            Ok(expected == *server_key)
-        }
-        ServerCheckMethod::PublicKeyFile(path) => {
-            let expected =
-                russh::keys::load_public_key(path).map_err(|_| super::Error::ServerCheckFailed)?;
-            Ok(expected == *server_key)
-        }
-        ServerCheckMethod::KnownHostsFile(path) => {
-            super::host_verification::verify_known_hosts_file(hostname, port, server_key, path)
-        }
-        ServerCheckMethod::KnownHostsFiles(paths) => {
-            super::host_verification::verify_known_hosts_files(hostname, port, server_key, paths)
-        }
-        ServerCheckMethod::DefaultKnownHostsFile => {
-            let Some(path) = crate::ssh::known_hosts::get_default_known_hosts_path() else {
-                tracing::error!(
-                    "Cannot determine the known_hosts path; rejecting host key for '{}'",
-                    hostname
-                );
-                return Err(super::Error::ServerCheckFailed);
-            };
-            super::host_verification::verify_known_hosts_file(
-                hostname,
-                port,
-                server_key,
-                &path.to_string_lossy(),
-            )
-        }
-        ServerCheckMethod::AcceptNewKnownHostsFile(_)
-        | ServerCheckMethod::AcceptNewKnownHostsFiles { .. }
-        | ServerCheckMethod::AcceptNewInMemory => {
-            let (paths, write_path) =
-                accept_new_stores(method).ok_or(super::Error::ServerCheckFailed)?;
-            trust
-                .accept_new(
-                    &[(hostname, port)],
-                    server_key,
-                    &paths,
-                    write_path.as_deref(),
-                    hash_known_hosts,
-                )
-                .await?;
-            Ok(true)
-        }
-        ServerCheckMethod::HostKeyAlias { .. } => {
-            unreachable!("aliases are unwrapped by ClientHandler")
-        }
-    }
-}
-
-fn command_conflict(
-    hostname: &str,
-    port: u16,
-    server_key: &russh::keys::PublicKey,
-    line: usize,
-) -> super::Error {
-    super::host_verification::map_known_hosts_error(
-        hostname,
-        port,
-        server_key,
-        "KnownHostsCommand",
-        russh::keys::Error::KeyChanged { line },
-    )
-}
-
-async fn verify_with_known_hosts_command(
-    trust: &mut super::host_verification::HostKeyTrust,
-    method: &ServerCheckMethod,
-    hostname: &str,
-    port: u16,
-    server_key: &russh::keys::PublicKey,
-    command_lookup: Option<super::host_verification::KnownHostLookup>,
-    hash_known_hosts: bool,
-) -> Result<HostVerification, super::Error> {
-    if !method_uses_known_hosts(method) {
-        let accepted =
-            verify_server_check_method(trust, method, hostname, port, server_key, hash_known_hosts)
-                .await?;
-        return Ok(HostVerification::configured(accepted, method));
-    }
-
-    match command_lookup {
-        Some(super::host_verification::KnownHostLookup::Match) => {
-            match verify_configured_stores_without_recording(method, hostname, port, server_key) {
-                Ok(true) => Ok(HostVerification::configured(true, method)),
-                Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
-                    Ok(HostVerification::command())
-                }
-                Err(error) => Err(error),
-            }
-        }
-        Some(super::host_verification::KnownHostLookup::Conflict { line })
-            if method_is_accept_new(method) =>
-        {
-            match verify_configured_stores_without_recording(method, hostname, port, server_key)? {
-                true => Ok(HostVerification::configured(true, method)),
-                false => Err(command_conflict(hostname, port, server_key, line)),
-            }
-        }
-        Some(super::host_verification::KnownHostLookup::Conflict { line }) => {
-            match verify_server_check_method(
-                trust,
-                method,
-                hostname,
-                port,
-                server_key,
-                hash_known_hosts,
-            )
-            .await?
-            {
-                true => Ok(HostVerification::configured(true, method)),
-                false => Err(command_conflict(hostname, port, server_key, line)),
-            }
-        }
-        Some(super::host_verification::KnownHostLookup::Unknown) | None => {
-            let accepted = verify_server_check_method(
-                trust,
-                method,
-                hostname,
-                port,
-                server_key,
-                hash_known_hosts,
-            )
-            .await?;
-            Ok(HostVerification::configured(accepted, method))
-        }
-    }
-}
-
-async fn verify_primary_host_after_sshfp<Lookup, LookupFuture>(
-    trust: &mut super::host_verification::HostKeyTrust,
-    method: &ServerCheckMethod,
-    (hostname, port): (&str, u16),
-    server_key: &russh::keys::PublicKey,
-    hash_known_hosts: bool,
-    sshfp: super::sshfp::SshfpDecision,
-    command_lookup: Lookup,
-) -> Result<HostVerification, super::Error>
-where
-    Lookup: FnOnce() -> LookupFuture,
-    LookupFuture: std::future::Future<
-            Output = Result<Option<super::host_verification::KnownHostLookup>, super::Error>,
-        >,
-{
-    match sshfp {
-        super::sshfp::SshfpDecision::Accept => Ok(HostVerification::dns()),
-        super::sshfp::SshfpDecision::Continue => {
-            let command_lookup = command_lookup().await?;
-            verify_with_known_hosts_command(
-                trust,
-                method,
-                hostname,
-                port,
-                server_key,
-                command_lookup,
-                hash_known_hosts,
-            )
-            .await
-        }
-    }
+    let expected = match method {
+        ServerCheckMethod::PublicKey(key) => russh::keys::parse_public_key_base64(key),
+        ServerCheckMethod::PublicKeyFile(path) => russh::keys::load_public_key(path),
+        _ => return Ok(false),
+    };
+    let expected = expected.map_err(|_| super::Error::ServerCheckFailed)?;
+    Ok(expected == *server_key)
 }
 
 fn compression_name(compression: &russh::compression::Compression) -> &'static str {
@@ -4242,8 +4155,10 @@ impl Handler for ClientHandler {
         _session: &mut russh::client::Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let forwarding = self.agent_forwarding.clone();
+        // A later key exchange may have shown another key.
+        let is_allowed = forwarding.is_enabled() && !self.connection_info.has_changed_key();
         async move {
-            if !forwarding.is_enabled() {
+            if !is_allowed {
                 reply
                     .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -4463,9 +4378,13 @@ impl ClientHandler {
 
     async fn publish_host_key_trust(
         &mut self,
-        trust: super::host_verification::HostKeyTrust,
+        mut trust: super::host_verification::HostKeyTrust,
     ) -> Result<(), super::Error> {
+        if let Some(new_key) = trust.question.take() {
+            self.ensure_confirmed(new_key)?;
+        }
         trust.commit().await?;
+        self.limit_if_changed(&trust.changed)?;
         *self
             .verified_server_key
             .lock()
@@ -4475,13 +4394,62 @@ impl ClientHandler {
         Ok(())
     }
 
+    /// Fail if the user has not agreed to a new key, and leave the question where
+    /// the connection was started.
+    fn ensure_confirmed(&self, new_key: NewKey) -> Result<(), super::Error> {
+        if let Some(decision) = new_key.decision() {
+            return decision;
+        }
+        if self.initial_host_key_verified {
+            return Err(new_key.refusal("the server presented it after the login"));
+        }
+        let error = new_key.refusal("it takes a yes to connect");
+        // Only a direct connection has an address of its own.
+        let info = self.connection_info.snapshot();
+        let address = info.local_address.map(|_| self.host.ip());
+        self.question.put(new_key, address, self.policy.batch_mode);
+        Err(error)
+    }
+
+    /// Limit what the connection is used for if the key has changed, or refuse the
+    /// key if the limits would make the connection fail, as OpenSSH does.
+    fn limit_if_changed(&self, changed: &Changed) -> Result<(), super::Error> {
+        if *changed == Changed::No {
+            return Ok(());
+        }
+        if self.policy.fails_without_forwarding
+            && let Changed::Yes { host, port, place } = changed
+        {
+            let is_jump_host = self.policy.jump_host_name.as_deref();
+            crate::diagnosticln!("{}", match is_jump_host {
+                Some(name) => format!(
+                    "Jump host '{name}' is refused, because nothing is forwarded for a host whose key has changed. If the connection may go on, set ExitOnForwardFailure no in a 'Host {name}' block of ssh_config.",
+                    name = crate::ssh::ssh_config::diagnostic::escape_field(name)
+                ),
+                None => "The host is refused, because nothing is forwarded for a host whose key has changed, and ExitOnForwardFailure is yes.".to_string(),
+            });
+            return Err(super::Error::HostKeyChanged {
+                host: host.clone(),
+                port: *port,
+                place: Some(place.clone()),
+            });
+        }
+        self.connection_info
+            .has_changed_key
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) async fn verify_server_key(
         &mut self,
         key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, super::Error> {
         let mut trust = super::host_verification::HostKeyTrust::default();
-        let accepted = self.preflight_server_key(key, &mut trust).await?;
+        let accepted = match self.preflight_server_key(key, &mut trust).await {
+            Err(super::Error::HostKeyUnknown { .. }) => false,
+            result => result?,
+        };
         if accepted {
             self.publish_host_key_trust(trust).await?;
         }
@@ -4507,11 +4475,23 @@ impl ClientHandler {
                 };
                 let address = check_host_ip_address(&self.policy, self.host, alias);
                 let address = address.as_deref().map(|it| (it, self.host.port()));
-                if !check.ensure_not_contradicted(server_key, address, trust.vouched)? {
-                    trust.forget();
+                match check.ensure_not_contradicted(server_key, address, trust.vouched)? {
+                    Contradiction::None => {}
+                    Contradiction::Irrelevant => trust.forget(),
+                    Contradiction::Changed => {
+                        trust.forget();
+                        if trust.changed == Changed::No {
+                            trust.changed = Changed::InFileOfDestination;
+                        }
+                    }
                 }
             }
-            Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
+            Ok(false)
+            | Err(
+                super::Error::HostKeyUnknown { .. }
+                | super::Error::HostKeyChanged { .. }
+                | super::Error::HostKeyUnusable { .. },
+            ) => {
                 check.explain_refusal(server_key);
             }
             Err(_) => {}
@@ -4550,28 +4530,11 @@ impl ClientHandler {
         // The KnownHostsCommand HOSTNAME output gathered for the certificate
         // is reused for that plain-key fallback, so the command runs once.
         let downgraded_certificate_key;
-        let mut certificate_command_output: Option<String> = None;
+        let mut certificate_command_output: Option<Vec<u8>> = None;
         let server_public_key = match server_key {
             russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key,
             russh::keys::PublicKeyOrCertificate::Certificate(cert) => {
-                if matches!(method, ServerCheckMethod::NoCheck) {
-                    // OpenSSH applies RevokedHostKeys before any
-                    // StrictHostKeyChecking decision, and to both the
-                    // certified key and its CA. A plain key is checked below;
-                    // wrapping a revoked key in a certificate must not skip it.
-                    let ca_key = russh::keys::PublicKey::new(cert.signature_key().clone(), "");
-                    let certified_key = russh::keys::PublicKey::new(cert.public_key().clone(), "");
-                    for revoked_host_keys in revoked_host_keys {
-                        super::host_certificate::ensure_not_revoked_by_file(
-                            revoked_host_keys,
-                            &[&ca_key, &certified_key],
-                            hostname,
-                            port,
-                        )?;
-                    }
-                    return Ok(true);
-                }
-                let paths = self.certificate_authority_paths(method);
+                let paths = self.known_hosts_files(method);
                 // OpenSSH loads the command output into the same host-key
                 // set as the files and passes it the certificate itself. A
                 // pinned key consults neither source.
@@ -4585,16 +4548,17 @@ impl ClientHandler {
                         )
                         .await?;
                 }
-                match super::host_certificate::verify_host_certificate(
+                let verdict = super::host_certificate::verify_host_certificate(
                     cert,
                     hostname,
                     port,
-                    &paths,
+                    (&paths, check_mode(method).unreadable()),
                     certificate_command_output.as_deref(),
                     &self.policy.ca_signature_algorithms,
                     revoked_host_keys,
-                )? {
-                    super::host_certificate::CertificateVerdict::Accepted => {
+                )?;
+                match verdict {
+                    CertificateVerdict::Accepted => {
                         tracing::debug!(
                             "Host '{hostname}' is known and matches the host certificate '{}'",
                             cert.key_id()
@@ -4607,8 +4571,17 @@ impl ClientHandler {
                         trust.vouched = true;
                         return Ok(true);
                     }
-                    super::host_certificate::CertificateVerdict::NoMatchingAuthority => {
-                        tracing::debug!("No matching CA found. Retry with plain key");
+                    CertificateVerdict::Invalid(reason)
+                        if !matches!(method, ServerCheckMethod::NoCheck) =>
+                    {
+                        return Err(super::host_certificate::reject(&reason));
+                    }
+                    verdict => {
+                        if let CertificateVerdict::Invalid(reason) = verdict {
+                            crate::diagnosticln!("{reason}. Its key is used instead.");
+                        } else {
+                            tracing::debug!("No matching CA found. Retry with plain key");
+                        }
                         downgraded_certificate_key =
                             russh::keys::PublicKey::new(cert.public_key().clone(), "");
                         // OpenSSH re-applies HostKeyAlgorithms to the plain
@@ -4619,13 +4592,9 @@ impl ClientHandler {
                             &self.policy.host_key_algorithms,
                             &plain_algorithm,
                         ) {
-                            tracing::error!(
+                            return Err(super::Error::HostKeyRefused(format!(
                                 "host key {plain_algorithm} not permitted by HostKeyAlgorithms"
-                            );
-                            crate::diagnosticln!(
-                                "host key {plain_algorithm} not permitted by HostKeyAlgorithms"
-                            );
-                            return Err(super::Error::ServerCheckFailed);
+                            )));
                         }
                         // verify_host_certificate already checked this key
                         // against RevokedHostKeys.
@@ -4645,132 +4614,36 @@ impl ClientHandler {
             }
         }
 
+        if method_pins_key(method) {
+            if !is_pinned(method, server_public_key)? {
+                return Ok(false);
+            }
+            trust.verified_key = Some(server_public_key.clone());
+            trust.rotation_allowed = true;
+            return Ok(true);
+        }
+
         // DNSSEC is evaluated before the KnownHostsCommand KEY lookup and any
         // accept-new write; for certificates the HOSTNAME invocation has
         // already run. Only a DNSSEC-secure, consistently matching RRset accepts
-        // immediately. Every other outcome falls back to known_hosts.
+        // immediately, unless the key is revoked. Every other outcome falls
+        // back to known_hosts.
         let sshfp = super::sshfp::verify_sshfp(
             &self.policy.target_host,
             server_public_key,
             self.policy.verify_host_key_dns,
         )
         .await;
-        let address = check_host_ip_address(&self.policy, self.host, host_key_alias);
-        let (verification, address_preflighted) = if sshfp == super::sshfp::SshfpDecision::Accept {
-            (HostVerification::dns(), true)
-        } else if let Some(address) = address.as_deref()
-            && method_is_accept_new(method)
-        {
-            // Run both helper invocations before either identity can be
-            // persisted. The grouped verifier rechecks both file identities
-            // under one lock and atomically appends all unknown rows.
-            let hostname_lookup = self
-                .hostname_lookup(
-                    hostname,
-                    port,
-                    server_public_key,
-                    host_key_alias,
-                    certificate_command_output.as_deref(),
-                )
-                .await?;
-            let address_lookup = self
-                .run_known_hosts_lookup(
-                    address,
-                    self.host.port(),
-                    "ADDRESS",
-                    server_public_key,
-                    host_key_alias,
-                )
-                .await?;
-            (
-                verify_accept_new_host_and_address(
-                    trust,
-                    method,
-                    hostname,
-                    port,
-                    address,
-                    self.host.port(),
-                    server_public_key,
-                    self.policy.hash_known_hosts,
-                    hostname_lookup,
-                    address_lookup,
-                )
-                .await?,
-                true,
-            )
-        } else {
-            (
-                verify_primary_host_after_sshfp(
-                    trust,
-                    method,
-                    (hostname, port),
-                    server_public_key,
-                    self.policy.hash_known_hosts,
-                    sshfp,
-                    || {
-                        self.hostname_lookup(
-                            hostname,
-                            port,
-                            server_public_key,
-                            host_key_alias,
-                            certificate_command_output.as_deref(),
-                        )
-                    },
-                )
-                .await?,
-                false,
-            )
-        };
-
-        if !verification.accepted {
-            return Ok(false);
-        }
-
-        if !verification.skip_address_check
-            && !address_preflighted
-            && let Some(address) = address.as_deref()
-        {
-            let address_lookup = self
-                .run_known_hosts_lookup(
-                    address,
-                    self.host.port(),
-                    "ADDRESS",
-                    server_public_key,
-                    host_key_alias,
-                )
-                .await?;
-            // An unknown address does not invalidate an otherwise trusted
-            // hostname in strict mode, but a changed/revoked address does.
-            let _ = verify_with_known_hosts_command(
+        let verification = self
+            .verify_known_hosts(
                 trust,
                 method,
-                address,
-                self.host.port(),
+                (hostname, port, host_key_alias),
                 server_public_key,
-                address_lookup,
-                self.policy.hash_known_hosts,
+                certificate_command_output,
+                sshfp,
             )
             .await?;
-        }
-        if matches!(method, ServerCheckMethod::NoCheck) && !verification.skip_address_check {
-            let mut identities = vec![(hostname, port)];
-            if let Some(address) = address.as_deref() {
-                identities.push((address, self.host.port()));
-            }
-            let write_path = self
-                .policy
-                .rotation_paths
-                .as_ref()
-                .and_then(|paths| paths.first())
-                .map(String::as_str);
-            trust.learn_accept_all(
-                &identities,
-                server_public_key,
-                &self.policy.known_hosts_paths,
-                write_path,
-                self.policy.hash_known_hosts,
-            );
-        }
 
         trust.verified_key = Some(server_public_key.clone());
         trust.rotation_allowed = verification.eligible_for_rotation;
@@ -4965,9 +4838,60 @@ mod known_host_policy_tests {
             },
             ssh_key::Algorithm::Dsa,
         ]);
-        prefer_known_host_algorithms(&mut config, &[ssh_key::Algorithm::Dsa]);
+        config.preferred.host_key_certificates = Cow::Borrowed(&[]);
+        prefer_known_host_algorithms(&mut config, &[ssh_key::Algorithm::Dsa], false);
         assert_eq!(config.preferred.key[0], ssh_key::Algorithm::Dsa);
         assert_eq!(config.preferred.key[1], ssh_key::Algorithm::Ed25519);
+    }
+
+    #[test]
+    fn order_asks_for_a_certificate_unless_it_would_hide_a_known_key() {
+        let ed25519 = ssh_key::Algorithm::Ed25519;
+        let ecdsa = ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        };
+        let rsa = ssh_key::Algorithm::Rsa {
+            hash: Some(ssh_key::HashAlg::Sha512),
+        };
+        let all = [ed25519.clone(), ecdsa.clone(), rsa.clone()];
+        let stored_rsa = ssh_key::Algorithm::Rsa { hash: None };
+        let only = |algorithm: &ssh_key::Algorithm| vec![algorithm.clone()];
+        for (configured, known, has_authority, certificates, first) in [
+            // The best type is known, or nothing is known.
+            (&all[..], only(&ed25519), false, all.to_vec(), &ed25519),
+            (&all, vec![], false, all.to_vec(), &ed25519),
+            (&all, vec![], true, all.to_vec(), &ed25519),
+            (
+                &all,
+                only(&ssh_key::Algorithm::Dsa),
+                false,
+                all.to_vec(),
+                &ed25519,
+            ),
+            // Another type is known.
+            (&all, only(&ecdsa), false, only(&ecdsa), &ecdsa),
+            (&all, only(&stored_rsa), false, only(&rsa), &rsa),
+            (&all, only(&ecdsa), true, all.to_vec(), &ecdsa),
+            (&all[..1], only(&ecdsa), false, vec![], &ecdsa),
+            (&[], only(&ecdsa), false, vec![], &ecdsa),
+        ] {
+            let mut config = Config::default();
+            config.preferred.key = Cow::Owned(all.to_vec());
+            config.preferred.host_key_certificates = Cow::Owned(configured.to_vec());
+            prefer_known_host_algorithms(&mut config, &known, has_authority);
+            let label = format!("{configured:?}, {known:?}, {has_authority}");
+            let preferred = &config.preferred;
+            assert_eq!(*preferred.host_key_certificates, certificates, "{label}");
+            assert_eq!(&preferred.key[0], first, "{label}");
+            assert_eq!(preferred.key.len(), all.len(), "{label}");
+        }
+
+        // A list with nothing but certificates stays as it is.
+        let mut config = Config::default();
+        config.preferred.key = Cow::Borrowed(&[]);
+        config.preferred.host_key_certificates = Cow::Owned(only(&ed25519));
+        prefer_known_host_algorithms(&mut config, &only(&ecdsa), false);
+        assert_eq!(*config.preferred.host_key_certificates, only(&ed25519));
     }
 
     #[tokio::test]
@@ -5043,18 +4967,17 @@ mod known_host_policy_tests {
         assert!(contents.starts_with("|1|"));
         assert!(!contents.contains("shared-alias"));
         assert!(!contents.contains("real.example"));
-        let alias_keys =
-            russh::keys::known_hosts::known_host_keys_path("shared-alias", 22, &path).unwrap();
-        assert!(alias_keys.iter().any(|(_, key)| key == &offered));
-        assert!(
-            russh::keys::known_hosts::known_host_keys_path("real.example", 2222, &path)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            russh::keys::known_hosts::known_host_keys_path("192.0.2.5", 2222, &path)
-                .unwrap()
-                .is_empty(),
+        let files = [path.to_string_lossy().into_owned()];
+        let stored_keys = |hostname, port| {
+            let host = HostName::new(hostname, port);
+            let lookup = look_up(&host, &files, None, Purpose::Key, Unreadable::IsError).unwrap();
+            lookup.key_types().len()
+        };
+        assert_eq!(stored_keys("shared-alias", None), 1);
+        assert_eq!(stored_keys("real.example", Some(2222)), 0);
+        assert_eq!(
+            stored_keys("192.0.2.5", Some(2222)),
+            0,
             "HostKeyAlias must suppress CheckHostIP writes"
         );
     }
@@ -5124,13 +5047,18 @@ mod known_host_policy_tests {
             second.to_string_lossy().into_owned(),
         ];
 
-        let algorithms = known_host_algorithms_from_paths(&paths, "node.example", 2222).unwrap();
+        let types = |hostname, port| {
+            let host = HostName::new(hostname, Some(port));
+            let lookup = look_up(&host, &paths, None, Purpose::Key, Unreadable::IsError).unwrap();
+            lookup.key_types()
+        };
+        let algorithms = types("node.example", 2222);
         assert!(algorithms.contains(&ssh_key::Algorithm::Ed25519));
         assert!(algorithms.contains(&ssh_key::Algorithm::Ecdsa {
             curve: ssh_key::EcdsaCurve::NistP256,
         }));
         assert_eq!(
-            known_host_algorithms_from_paths(&paths, "shared-alias", 22).unwrap(),
+            types("shared-alias", 22),
             vec![ssh_key::Algorithm::Ecdsa {
                 curve: ssh_key::EcdsaCurve::NistP256,
             }]
@@ -5162,81 +5090,74 @@ mod known_host_policy_tests {
             Some("192.0.2.5")
         );
     }
+    /// A handler for `node.example` at 192.0.2.5 with `CheckHostIP yes` that
+    /// stores new keys in `path`.
+    fn accept_new_handler(path: &std::path::Path, hash_known_hosts: bool) -> ClientHandler {
+        let mut policy = KnownHostRuntimePolicy::unconfigured("remote", "node.example", 22);
+        policy.check_host_ip = true;
+        policy.hash_known_hosts = hash_known_hosts;
+        ClientHandler::new_with_policy(
+            "node.example".to_string(),
+            "192.0.2.5:22".parse().unwrap(),
+            ServerCheckMethod::AcceptNewKnownHostsFile(path.to_string_lossy().into_owned()),
+            policy,
+        )
+    }
+
+    async fn check(
+        handler: &ClientHandler,
+        trust: &mut HostKeyTrust,
+        key: &russh::keys::PublicKey,
+        sshfp: super::super::sshfp::SshfpDecision,
+    ) -> Result<HostVerification, super::super::Error> {
+        let target = ("node.example", 22, None);
+        handler
+            .verify_known_hosts(trust, &handler.server_check, target, key, None, sshfp)
+            .await
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn dns_secure_only_match_skips_lookup_address_and_tofu() {
+        use super::super::sshfp::SshfpDecision;
+
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let directory = tempdir().unwrap();
         let path = directory.path().join("known_hosts");
-        let method =
-            ServerCheckMethod::AcceptNewKnownHostsFile(path.to_string_lossy().into_owned());
+        let marker = directory.path().join("called");
         let offered = key();
-        let lookup_called = Arc::new(AtomicBool::new(false));
-        let called = Arc::clone(&lookup_called);
-
-        let mut trust = super::super::host_verification::HostKeyTrust::default();
-        let accepted = verify_primary_host_after_sshfp(
-            &mut trust,
-            &method,
-            ("node.example", 22),
-            &offered,
-            false,
-            super::super::sshfp::SshfpDecision::Accept,
-            move || async move {
-                called.store(true, Ordering::Release);
-                Ok(None)
-            },
-        )
-        .await
-        .unwrap();
-        assert!(accepted.accepted);
-        assert!(accepted.skip_address_check);
-        assert!(!lookup_called.load(Ordering::Acquire));
-        assert!(
-            !path.exists(),
-            "secure DNS match must not perform a TOFU write"
-        );
+        for (sshfp, is_called) in [
+            (SshfpDecision::Accept, false),
+            // A mismatch, a bogus or an insecure answer.
+            (SshfpDecision::Continue, true),
+        ] {
+            let mut handler = accept_new_handler(&path, false);
+            handler.policy.known_hosts_command =
+                Some(format!("/usr/bin/touch {}", marker.display()));
+            let mut trust = HostKeyTrust::default();
+            check(&handler, &mut trust, &offered, sshfp).await.unwrap();
+            assert!(!path.exists(), "the check itself stores nothing");
+            trust.commit().await.unwrap();
+            assert_eq!(marker.exists(), is_called);
+            assert_eq!(path.exists(), is_called);
+        }
     }
 
     #[tokio::test]
-    async fn dns_mismatch_bogus_and_insecure_outcomes_fall_back_to_tofu() {
+    async fn a_revoked_key_is_refused_whatever_dns_says() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let directory = tempdir().unwrap();
         let path = directory.path().join("known_hosts");
-        let method =
-            ServerCheckMethod::AcceptNewKnownHostsFile(path.to_string_lossy().into_owned());
         let offered = key();
-
-        for reason in [
-            "match plus mismatch",
-            "secure mismatch",
-            "bogus",
-            "insecure",
-        ] {
-            let _ = std::fs::remove_file(&path);
-            let lookup_called = Arc::new(AtomicBool::new(false));
-            let called = Arc::clone(&lookup_called);
-            let mut trust = super::super::host_verification::HostKeyTrust::default();
-            let fallback = verify_primary_host_after_sshfp(
-                &mut trust,
-                &method,
-                ("node.example", 22),
-                &offered,
-                false,
-                super::super::sshfp::SshfpDecision::Continue,
-                move || async move {
-                    called.store(true, Ordering::Release);
-                    Ok(None)
-                },
-            )
-            .await
-            .unwrap();
-            assert!(!path.exists(), "preflight must not persist TOFU");
-            trust.commit().await.unwrap();
-            assert!(fallback.accepted, "{reason}");
-            assert!(!fallback.skip_address_check, "{reason}");
-            assert!(lookup_called.load(Ordering::Acquire), "{reason}");
-            assert!(path.exists(), "{reason} must fall back to a TOFU write");
-        }
+        let line = format!("@revoked *.example {}\n", offered.to_openssh().unwrap());
+        std::fs::write(&path, line).unwrap();
+        let handler = accept_new_handler(&path, false);
+        let accept = super::super::sshfp::SshfpDecision::Accept;
+        let result = check(&handler, &mut HostKeyTrust::default(), &offered, accept).await;
+        assert!(matches!(
+            result,
+            Err(super::super::Error::HostKeyRevoked { .. })
+        ));
     }
 
     #[tokio::test]
@@ -5244,30 +5165,21 @@ mod known_host_policy_tests {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let directory = tempdir().unwrap();
         let path = directory.path().join("known_hosts");
-        let offered = key();
-        let conflicting = key();
-        let original = format!("192.0.2.5 {}\n", conflicting.to_openssh().unwrap());
+        let original = format!("192.0.2.5 {}\n", key().to_openssh().unwrap());
         std::fs::write(&path, &original).unwrap();
-        let method =
-            ServerCheckMethod::AcceptNewKnownHostsFile(path.to_string_lossy().into_owned());
-
-        let result = verify_accept_new_host_and_address(
-            &mut super::super::host_verification::HostKeyTrust::default(),
-            &method,
-            "node.example",
-            22,
-            "192.0.2.5",
-            22,
-            &offered,
-            false,
-            None,
-            None,
+        let mut trust = HostKeyTrust::default();
+        let result = check(
+            &accept_new_handler(&path, false),
+            &mut trust,
+            &key(),
+            super::super::sshfp::SshfpDecision::Continue,
         )
         .await;
         assert!(matches!(
             result,
-            Err(super::super::Error::HostKeyChanged { .. })
+            Err(super::super::Error::HostKeyChanged { ref host, .. }) if host == "192.0.2.5"
         ));
+        trust.commit().await.unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
@@ -5280,25 +5192,12 @@ mod known_host_policy_tests {
             let path = directory
                 .path()
                 .join(format!("known_hosts-{hash_known_hosts}"));
-            let method =
-                ServerCheckMethod::AcceptNewKnownHostsFile(path.to_string_lossy().into_owned());
-
-            let mut trust = super::super::host_verification::HostKeyTrust::default();
-            let verification = verify_accept_new_host_and_address(
-                &mut trust,
-                &method,
-                "node.example",
-                22,
-                "192.0.2.5",
-                22,
-                &offered,
-                hash_known_hosts,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-            assert!(verification.accepted);
+            let handler = accept_new_handler(&path, hash_known_hosts);
+            let mut trust = HostKeyTrust::default();
+            let decision = super::super::sshfp::SshfpDecision::Continue;
+            check(&handler, &mut trust, &offered, decision)
+                .await
+                .unwrap();
             assert!(!path.exists());
             trust.commit().await.unwrap();
             let contents = std::fs::read_to_string(&path).unwrap();
@@ -5306,10 +5205,17 @@ mod known_host_policy_tests {
             if hash_known_hosts {
                 assert!(contents.lines().all(|line| line.starts_with("|1|")));
             }
+            let files = [path.to_string_lossy().into_owned()];
             for identity in ["node.example", "192.0.2.5"] {
-                let keys =
-                    russh::keys::known_hosts::known_host_keys_path(identity, 22, &path).unwrap();
-                assert!(keys.iter().any(|(_, key)| key == &offered));
+                let check = KeyCheck {
+                    key: &offered,
+                    files: &files,
+                    mode: CheckMode::Strict,
+                };
+                assert!(matches!(
+                    check.run(identity, 22, None),
+                    Ok(Verdict::Known { .. })
+                ));
             }
         }
     }
@@ -5366,7 +5272,7 @@ mod revoked_host_keys_policy_tests {
             );
             assert!(matches!(
                 policy.files(),
-                Err(super::super::Error::ServerCheckFailed)
+                Err(super::super::Error::HostKeyRefused(_))
             ));
         }
     }
@@ -5459,6 +5365,32 @@ mod revoked_host_keys_policy_tests {
         );
     }
 
+    /// The program ends before it connects, but users of the library get here.
+    #[tokio::test]
+    async fn a_path_without_a_meaning_refuses_every_host_key() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let key = generate_key();
+        for option in [
+            "UserKnownHostsFile",
+            "GlobalKnownHostsFile",
+            "RevokedHostKeys",
+        ] {
+            let own = match option {
+                "RevokedHostKeys" => String::new(),
+                _ => format!("none\n    {option} "),
+            };
+            let value = format!("{own}/a ${{BSSH_TEST_NOT_SET}}/b");
+            let result = check_with_revoked_host_keys(&value, &key).await;
+            let expected = format!(
+                "{option} '${{BSSH_TEST_NOT_SET}}/b' cannot be used: the environment variable BSSH_TEST_NOT_SET is not set"
+            );
+            assert!(
+                matches!(&result, Err(super::super::Error::HostKeyRefused(text)) if *text == expected),
+                "{result:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn unreadable_or_krl_file_anywhere_in_the_list_refuses_every_host_key() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
@@ -5478,7 +5410,7 @@ mod revoked_host_keys_policy_tests {
             ] {
                 let result = check_with_revoked_host_keys(&value, &key).await;
                 assert!(
-                    matches!(result, Err(super::super::Error::ServerCheckFailed)),
+                    matches!(result, Err(super::super::Error::HostKeyRefused(_))),
                     "RevokedHostKeys {value}: must fail closed, got {result:?}"
                 );
             }
@@ -5552,7 +5484,7 @@ mod host_certificate_policy_tests {
                 .verify_server_key(&cert)
                 .await;
             assert!(
-                matches!(result, Err(super::super::Error::ServerCheckFailed)),
+                matches!(result, Err(super::super::Error::HostKeyRefused(_))),
                 "{method:?}: a certificate-only HostKeyAlgorithms must not accept the plain key, got {result:?}"
             );
         }
@@ -5771,7 +5703,7 @@ mod host_certificate_policy_tests {
         );
         let result = handler(method, policy).verify_server_key(&cert).await;
         assert!(
-            matches!(result, Err(super::super::Error::ServerCheckFailed)),
+            matches!(result, Err(super::super::Error::HostKeyRefused(_))),
             "an invalid certificate from a command-trusted CA must be refused, got {result:?}"
         );
     }

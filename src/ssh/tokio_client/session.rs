@@ -115,7 +115,7 @@ impl Client {
         terminal: Option<&str>,
     ) -> Result<Option<AgentForwardingLease>, super::Error> {
         let agent_forwarding_lease = if policy.forward_agent {
-            Some(self.request_agent_forwarding(channel).await?)
+            self.request_agent_forwarding(channel).await?
         } else {
             None
         };

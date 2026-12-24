@@ -369,6 +369,16 @@ pub(super) async fn take_turn(is_closed: impl Fn() -> bool) -> Result<PromptTurn
     Ok(turn)
 }
 
+/// Wait for the turn to ask the user something while no connection waits for the
+/// answer, so that there is no wait to explain or to count.
+pub(super) async fn take_turn_between_connections() -> PromptTurn {
+    let kept = current().and_then(|login| login.state().kept.take());
+    match kept {
+        Some(turn) => turn,
+        None => lock_auth_prompt().await,
+    }
+}
+
 /// Add the wait to `error`, with which the login on a lost connection ended.
 pub(super) async fn explain_lost_connection(error: super::Error) -> super::Error {
     if matches!(error, super::Error::DisconnectedWhileWaiting { .. }) {

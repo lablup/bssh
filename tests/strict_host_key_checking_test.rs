@@ -403,7 +403,8 @@ async fn every_spelling_has_its_meaning_in_all_places() {
             ("off", STORED, UNCHECKED),
             ("false", STORED, UNCHECKED),
             ("accept-new", STORED, REFUSED),
-            ("ask", STORED, REFUSED),
+            // There is nobody to ask.
+            ("ask", REFUSED, REFUSED),
         ] {
             for place in ["flag", "option", "config"] {
                 network.configure("", "", "");
@@ -472,6 +473,7 @@ async fn an_unknown_value_is_an_error_that_names_its_source() {
 
 /// `yes` on the command line and the flag are for jump hosts too. The setting of
 /// the destination in ssh_config is not, and no option weakens the check.
+/// `ExitOnForwardFailure no` lets a jump host go on whose key has changed.
 /// `jump_host_options_test` has the settings of the jump host itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_host_is_not_less_strict_than_accept_new_without_the_flag() {
@@ -480,6 +482,7 @@ async fn a_jump_host_is_not_less_strict_than_accept_new_without_the_flag() {
     for (option, flag, own, unknown, changed) in [
         ("no", "", "", STORED, REFUSED),
         ("yes", "", "", REFUSED, REFUSED),
+        ("ask", "", "", REFUSED, REFUSED),
         ("no", "no", "", STORED, UNCHECKED),
         ("yes", "no", "", STORED, UNCHECKED),
         ("", "", "no", STORED, REFUSED),
@@ -490,7 +493,7 @@ async fn a_jump_host_is_not_less_strict_than_accept_new_without_the_flag() {
                 "" => String::new(),
                 value => format!("StrictHostKeyChecking {value}"),
             };
-            network.configure("", &line(own), "");
+            network.configure("", &line(own), "ExitOnForwardFailure no");
             let (option, flag) = (line(option), format!("--strict-host-key-checking={flag}"));
             let mut args = vec!["-J", "two"];
             if !option.is_empty() {

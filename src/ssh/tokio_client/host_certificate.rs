@@ -33,101 +33,93 @@
 //! checked as a plain host key, exactly as OpenSSH downgrades the
 //! certificate ("No matching CA found. Retry with plain key"). A certificate
 //! whose CA is trusted but that fails any other check is rejected outright;
-//! bssh does not downgrade such a certificate to its plain key.
+//! bssh does not downgrade such a certificate to its plain key, except with
+//! `StrictHostKeyChecking no`, which accepts any key that is not revoked.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh::keys::PublicKey;
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::{Certificate, HashAlg};
 
-use super::host_verification::{
-    command_host_field_matches, glob_match_case_sensitive, known_hosts_entry_name,
-    revoked_marker_line, revoked_marker_line_in_text,
+use super::error::KnownHostsPlace;
+use super::known_hosts_file::{
+    HostName, Purpose, Unreadable, glob_match_case_sensitive, look_up, read_key_list,
+    read_revoked_key,
 };
+use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
 /// Outcome of validating a presented host certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CertificateVerdict {
     /// A trusted CA signed the certificate and every check passed.
     Accepted,
     /// No `@cert-authority` line names this host with the signing key; the
     /// caller continues with the certified key as a plain host key.
     NoMatchingAuthority,
+    /// The signing key is trusted, but not the certificate, for this reason.
+    Invalid(String),
 }
 
 /// Magic prefix of an OpenSSH key revocation list (KRL) file.
 const KRL_MAGIC: &[u8] = b"SSHKRL\n\0";
 
-/// Source label for `KnownHostsCommand` output in log messages, where a
-/// file source is named by its path.
-pub(super) const KNOWN_HOSTS_COMMAND_SOURCE: &str = "KnownHostsCommand";
-
 /// Validate `certificate` for `hostname`/`port` against the configured
 /// known_hosts files, the `KnownHostsCommand` output (consulted after the
 /// files, as OpenSSH loads it into the same host-key set), and the
-/// `RevokedHostKeys` files.
+/// `RevokedHostKeys` files. Only a known_hosts file may be [`Unreadable`].
 pub(super) fn verify_host_certificate(
     certificate: &Certificate,
     hostname: &str,
     port: u16,
-    known_hosts_paths: &[String],
-    command_output: Option<&str>,
+    (known_hosts_paths, unreadable): (&[String], Unreadable),
+    command_output: Option<&[u8]>,
     ca_signature_algorithms: &[String],
     revoked_host_keys: &[String],
 ) -> Result<CertificateVerdict, super::Error> {
+    let host = HostName::new(hostname, Some(port));
     let hostname = hostname.to_ascii_lowercase();
     let ca_key = PublicKey::new(certificate.signature_key().clone(), "");
     let certified_key = PublicKey::new(certificate.public_key().clone(), "");
+    let lookup = look_up(
+        &host,
+        known_hosts_paths,
+        command_output,
+        Purpose::Certificate,
+        unreadable,
+    )
+    .map_err(|unreadable| unreadable.report(known_hosts_paths))?;
 
     // Revocation is checked before trust: a revoked CA or certified key is a
     // hard stop even when no CA line would have matched.
     for key in [&ca_key, &certified_key] {
-        for path in known_hosts_paths {
-            if let Some(line) = revoked_marker_line(&hostname, port, key, path) {
-                return Err(reject_revoked(&hostname, port, path, line));
-            }
-        }
-        if let Some(output) = command_output
-            && let Some(line) = revoked_marker_line_in_text(&hostname, port, key, output)
-        {
-            return Err(reject_revoked(
-                &hostname,
+        if let Some(line) = lookup.revocation(key) {
+            return Err(super::Error::HostKeyRevoked {
+                host: hostname,
                 port,
-                KNOWN_HOSTS_COMMAND_SOURCE,
-                line,
-            ));
+                place: KnownHostsPlace::new(line),
+            });
         }
     }
     for path in revoked_host_keys {
         ensure_not_revoked_by_file(path, &[&ca_key, &certified_key], &hostname, port)?;
     }
 
-    let authority = match find_cert_authority(&hostname, port, &ca_key, known_hosts_paths)? {
-        Some(found) => Some(found),
-        None => command_output.and_then(|output| {
-            find_cert_authority_in_text(
-                &hostname,
-                port,
-                &ca_key,
-                KNOWN_HOSTS_COMMAND_SOURCE,
-                output,
-            )
-            .map(|line| (KNOWN_HOSTS_COMMAND_SOURCE.to_string(), line))
-        }),
-    };
-    let Some((path, line)) = authority else {
+    let Some(line) = lookup.authority(&ca_key) else {
         return Ok(CertificateVerdict::NoMatchingAuthority);
     };
+    let place = KnownHostsPlace::new(line);
     tracing::debug!(
-        "Host '{hostname}' certificate CA matches @cert-authority at {path}:{line}; validating certificate '{}'",
+        "Host '{hostname}' certificate CA matches @cert-authority at {place}; validating certificate '{}'",
         certificate.key_id()
     );
 
-    match check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms) {
-        Ok(()) => Ok(CertificateVerdict::Accepted),
-        Err(reason) => Err(reject(&hostname, &reason)),
-    }
+    let result = check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms);
+    Ok(match result {
+        Ok(()) => CertificateVerdict::Accepted,
+        Err(reason) => CertificateVerdict::Invalid(reason),
+    })
 }
 
 /// Check everything about a certificate but the trust in its CA, `ca_key`.
@@ -184,108 +176,33 @@ pub(super) fn check_certificate(
     Ok(())
 }
 
-/// Find the first `@cert-authority` line naming `hostname`/`port` whose key
-/// is `ca_key` in the known_hosts files. Returns the path and line for
-/// diagnostics. A missing file is skipped; an unreadable one fails closed.
-fn find_cert_authority(
-    hostname: &str,
-    port: u16,
-    ca_key: &PublicKey,
-    known_hosts_paths: &[String],
-) -> Result<Option<(String, usize)>, super::Error> {
-    for path in known_hosts_paths {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::error!(
-                    "Cannot read known_hosts file {path} for @cert-authority lookup: {error}"
-                );
-                return Err(super::Error::ServerCheckFailed);
-            }
-        };
-        if let Some(line) = find_cert_authority_in_text(hostname, port, ca_key, path, &contents) {
-            return Ok(Some((path.clone(), line)));
-        }
-    }
-    Ok(None)
-}
-
-/// Line number of the first `@cert-authority` line in `contents` naming
-/// `hostname`/`port` whose key is `ca_key`. `source` names the text in log
-/// messages: a file path, or [`KNOWN_HOSTS_COMMAND_SOURCE`].
-///
-/// On a non-default port OpenSSH looks the CA up as `[host]:port` and, when
-/// nothing matches, retries with the bare host name ("checking without port
-/// identifier"), so a `*.example.com` CA line also covers port 2222. A line
-/// matching either form is accepted here, which gives the same result: a CA
-/// line naming a different key never matches in either lookup.
-pub(super) fn find_cert_authority_in_text(
-    hostname: &str,
-    port: u16,
-    ca_key: &PublicKey,
-    source: &str,
-    contents: &str,
-) -> Option<usize> {
-    let host_port = known_hosts_entry_name(hostname, port);
-    let names_host = |host_field: &str| {
-        command_host_field_matches(host_field, &host_port)
-            || (port != 22 && command_host_field_matches(host_field, hostname))
-    };
-    for (index, raw_line) in contents.lines().enumerate() {
-        let mut fields = raw_line.split_whitespace();
-        if fields.next() != Some("@cert-authority") {
-            continue;
-        }
-        let (Some(host_field), Some(_key_type), Some(key_field)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        // Negated (`!host`) patterns exclude a host from the CA's scope, and
-        // hashed (`|1|`) fields are matched by HMAC, as in OpenSSH.
-        if !names_host(host_field) {
-            continue;
-        }
-        match russh::keys::parse_public_key_base64(key_field) {
-            Ok(key) if key.key_data() == ca_key.key_data() => return Some(index + 1),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(
-                    "Ignoring unparsable @cert-authority key at {source}:{}: {error}",
-                    index + 1
-                );
-            }
-        }
-    }
-    None
-}
-
 /// Reject any of `keys` that the `RevokedHostKeys` file at `path` lists.
 /// The file is read once for all keys.
 ///
 /// Only the plain-text key list format is supported. A binary KRL cannot be
 /// evaluated by bssh, so a KRL file fails closed: every host key is refused
-/// until the file is replaced with a key list. An unreadable file also fails
-/// closed, since the revocation policy cannot be applied.
+/// until the file is replaced with a key list. An unreadable file or line also
+/// fails closed, since the revocation policy cannot be applied. This includes a
+/// named pipe, which can block forever and is empty when it is read again.
 pub(super) fn ensure_not_revoked_by_file(
     path: &str,
     keys: &[&PublicKey],
     hostname: &str,
     port: u16,
 ) -> Result<(), super::Error> {
-    let contents = match std::fs::read(path) {
+    let shown = escape_path(Path::new(path));
+    let contents = match read_key_list(Path::new(path)) {
         Ok(contents) => contents,
         Err(error) => {
-            tracing::error!("Cannot read RevokedHostKeys file {path}: {error}; refusing host key");
-            return Err(super::Error::ServerCheckFailed);
+            return Err(super::Error::HostKeyRefused(format!(
+                "cannot read {shown}, a file of RevokedHostKeys: {error}"
+            )));
         }
     };
     if contents.starts_with(KRL_MAGIC) {
-        tracing::error!(
-            "RevokedHostKeys file {path} is a binary KRL, which bssh cannot evaluate; refusing host key"
-        );
-        return Err(super::Error::ServerCheckFailed);
+        return Err(super::Error::HostKeyRefused(format!(
+            "{shown}, a file of RevokedHostKeys, is a binary KRL, which bssh cannot read. Use a list of public keys"
+        )));
     }
     let text = String::from_utf8_lossy(&contents);
     for (index, raw_line) in text.lines().enumerate() {
@@ -293,39 +210,39 @@ pub(super) fn ensure_not_revoked_by_file(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        let key_field = if fields.len() >= 2 {
-            fields[1]
-        } else {
-            fields[0]
+        let mut fields = trimmed.split_whitespace();
+        let revoked = match (fields.next().unwrap_or_default(), fields.next()) {
+            (key_type, Some(key)) => read_revoked_key(key_type.as_bytes(), key.as_bytes()),
+            (key, None) => russh::keys::parse_public_key_base64(key)
+                .map_err(|_| "it is not a public key".to_owned()),
         };
-        if let Ok(revoked) = russh::keys::parse_public_key_base64(key_field)
-            && keys.iter().any(|key| revoked.key_data() == key.key_data())
-        {
-            return Err(reject_revoked(hostname, port, path, index + 1));
+        let place = KnownHostsPlace {
+            path: escape_path(Path::new(path)).into_owned(),
+            line: index + 1,
+            is_shared: true,
+        };
+        match revoked {
+            Ok(revoked) if keys.iter().any(|key| revoked.key_data() == key.key_data()) => {
+                return Err(super::Error::HostKeyRevoked {
+                    host: hostname.to_string(),
+                    port,
+                    place,
+                });
+            }
+            Ok(_) => {}
+            Err(problem) => {
+                return Err(super::Error::HostKeyRefused(format!(
+                    "every host key is refused, because the key in {place} of RevokedHostKeys cannot be read: {problem}. Correct or remove this line"
+                )));
+            }
         }
     }
     Ok(())
 }
 
-fn reject(hostname: &str, reason: &str) -> super::Error {
-    tracing::error!("Refusing host certificate for '{hostname}': {reason}");
-    crate::diagnosticln!("{}", crate::utils::diagnostics::printable(reason));
-    super::Error::ServerCheckFailed
-}
-
-/// `source` is the file path or [`KNOWN_HOSTS_COMMAND_SOURCE`].
-fn reject_revoked(hostname: &str, port: u16, source: &str, line: usize) -> super::Error {
-    let entry = known_hosts_entry_name(hostname, port);
-    tracing::error!("Refusing host key for '{entry}': revoked by {source}:{line}");
-    crate::diagnosticln!(
-        "Host key for '{entry}' is revoked by {source}:{line}; connecting is refused"
-    );
-    super::Error::HostKeyRevoked {
-        host: hostname.to_string(),
-        port,
-        line,
-    }
+/// The error for a certificate that is not valid.
+pub(super) fn reject(reason: &str) -> super::Error {
+    super::Error::HostKeyRefused(escape_field(reason).into_owned())
 }
 
 #[cfg(test)]
