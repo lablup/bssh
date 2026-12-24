@@ -230,10 +230,11 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
                 .await
                 .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
         } else {
-            SshConfig::load_default_cached().await.unwrap_or_else(|_| {
-                tracing::debug!("No SSH config found or failed to load, using empty config");
-                SshConfig::new()
-            })
+            // Without the settings of a file with an error, bssh could contact
+            // the wrong hosts. A file that does not exist is no error.
+            SshConfig::load_default_cached()
+                .await
+                .context("Failed to load the default SSH config")?
         };
         (config, false)
     };

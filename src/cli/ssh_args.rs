@@ -530,7 +530,7 @@ pub(crate) fn canonicalize_proxy_jump_option(value: &str) -> Result<String> {
     config_option("ProxyJump", &canonical)
 }
 
-fn config_option(keyword: &str, value: &str) -> Result<String> {
+pub(super) fn config_option(keyword: &str, value: &str) -> Result<String> {
     Ok(format!(
         "{keyword}={}",
         crate::ssh::ssh_config::encode_config_value(value)?

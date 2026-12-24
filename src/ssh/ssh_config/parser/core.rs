@@ -664,17 +664,17 @@ pub(super) fn parse_config_line(
     let boundary = line
         .char_indices()
         .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder, equals) = match boundary {
+    let (keyword, remainder) = match boundary {
         Some((index, delimiter)) => {
             let mut remainder = line[index + delimiter.len_utf8()..].trim_start();
-            let mut equals = delimiter == '=';
-            if !equals && let Some(after_equals) = remainder.strip_prefix('=') {
+            if delimiter != '='
+                && let Some(after_equals) = remainder.strip_prefix('=')
+            {
                 remainder = after_equals.trim_start();
-                equals = true;
             }
-            (&line[..index], remainder, equals)
+            (&line[..index], remainder)
         }
-        None => (line, "", false),
+        None => (line, ""),
     };
     if keyword.is_empty() {
         return Ok((String::new(), Vec::new()));
@@ -685,25 +685,7 @@ pub(super) fn parse_config_line(
         );
     }
     let keyword = keyword.to_ascii_lowercase();
-    let mut args = super::super::value::tokenize(remainder, line_number)?;
-    if equals
-        && matches!(
-            keyword.as_str(),
-            "ciphers"
-                | "macs"
-                | "hostkeyalgorithms"
-                | "kexalgorithms"
-                | "preferredauthentications"
-                | "protocol"
-        )
-    {
-        args = args
-            .iter()
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .map(str::to_string)
-            .collect();
-    }
+    let args = super::super::value::tokenize(remainder, line_number)?;
     Ok((keyword, args))
 }
 

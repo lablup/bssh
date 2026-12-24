@@ -889,6 +889,8 @@ impl Cli {
     /// Dedicated OpenSSH flags have explicit precedence over generic `-o`
     /// forms. Within repeated `-o` options, the parser keeps the first value.
     pub fn ssh_config_overrides(&self) -> Result<Vec<String>> {
+        use super::ssh_args::config_option;
+
         let destination = self.parse_destination_result()?;
         let mut options = Vec::with_capacity(
             self.ssh_options.len()
@@ -941,7 +943,7 @@ impl Cli {
             options.push(format!("ControlMaster={mode}"));
         }
         if let Some(path) = &self.control_path {
-            options.push(format!("ControlPath={}", path.display()));
+            options.push(config_option("ControlPath", &path.to_string_lossy())?);
         }
         if self.compression {
             options.push("Compression=yes".to_string());
@@ -953,16 +955,16 @@ impl Cli {
             options.push("GSSAPIDelegateCredentials=no".to_string());
         }
         if let Some(address) = &self.bind_address {
-            options.push(format!("BindAddress={address}"));
+            options.push(config_option("BindAddress", address)?);
         }
         if self.fork_after_authentication {
             options.push("ForkAfterAuthentication=yes".to_string());
         }
         if let Some(cipher) = &self.cipher {
-            options.push(format!("Ciphers={cipher}"));
+            options.push(config_option("Ciphers", cipher)?);
         }
         if let Some(macs) = &self.macs {
-            options.push(format!("MACs={macs}"));
+            options.push(config_option("MACs", macs)?);
         }
         if self.subsystem {
             options.push("SessionType=subsystem".to_string());

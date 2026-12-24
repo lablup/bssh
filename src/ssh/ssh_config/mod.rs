@@ -220,7 +220,7 @@ impl SshConfig {
         options: &[String],
         diagnostic_options: &[String],
     ) -> Result<()> {
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parse_cli_overlay(options, diagnostic_options)? {
             self.hosts.insert(0, overlay);
         }
         self.report_cli_options(diagnostic_options)
@@ -346,7 +346,7 @@ impl SshConfig {
             .or_else(|| original_path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("/"));
         let mut config = Self::new();
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parse_cli_overlay(options, diagnostic_options)? {
             config.hosts.insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
@@ -368,7 +368,7 @@ impl SshConfig {
     ) -> Result<Self> {
         validate_command_line_hostname(hostname)?;
         let mut config = Self::new();
-        if let Some(overlay) = parser::parse_cli_options_silently(options)? {
+        if let Some(overlay) = parse_cli_overlay(options, diagnostic_options)? {
             config.hosts.insert(0, overlay);
         }
         let initial = resolver::find_host_config_first_pass(&config.hosts, hostname);
@@ -733,6 +733,16 @@ impl SshConfig {
 
         Some((connection, identity_file))
     }
+}
+
+/// Parse `options`, which may contain entries for dedicated flags. The `-o`
+/// arguments come first, so that an error has the number the user can count.
+fn parse_cli_overlay(
+    options: &[String],
+    diagnostic_options: &[String],
+) -> Result<Option<SshHostConfig>> {
+    parser::parse_cli_options_silently(diagnostic_options)?;
+    parser::parse_cli_options_silently(options)
 }
 
 async fn path_exists(path: &Path) -> Result<bool> {
