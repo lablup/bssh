@@ -309,6 +309,8 @@ pub(crate) fn resolve_kex(values: &[String]) -> Result<Vec<kex::Name>, String> {
     let supported = kex::ALL_KEX_ALGORITHMS
         .iter()
         .map(|value| **value)
+        // Without a key exchange, the server is not authenticated.
+        .filter(|value| *value != kex::NONE)
         .collect::<Vec<_>>();
     let mut resolved = resolve_policy(KEX, values, &defaults, &supported, AsRef::as_ref)?;
     resolved.extend(extensions);
@@ -508,6 +510,16 @@ mod tests {
 
         let error = resolve_macs(&[String::from("-*")]).unwrap_err();
         assert!(error.contains("selects no supported algorithms"));
+    }
+
+    #[test]
+    fn the_key_exchange_none_is_never_selected() {
+        assert!(resolve_kex(&["none".to_string()]).is_err());
+        for policy in ["*", "n*", "+*", "^*", "-curve25519*", "curve25519-sha256,*"] {
+            let selected = resolve_kex(&[policy.to_string()]).unwrap_or_default();
+            assert!(!selected.contains(&kex::NONE), "{policy}");
+        }
+        assert!(!resolve_kex(&["*".to_string()]).unwrap().is_empty());
     }
 
     #[test]
