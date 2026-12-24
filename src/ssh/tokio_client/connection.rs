@@ -32,9 +32,10 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
+use super::host_certificate::CertificateVerdict;
 use super::host_verification::{CheckMode, HostKeyTrust, KeyCheck, Verdict};
 use super::jump_host_key::JumpHostKeyCheck;
-use super::known_hosts_file::{HostName, Purpose, look_up};
+use super::known_hosts_file::{HostName, KnownHostsLookup, Purpose, look_up};
 use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
@@ -3384,13 +3385,11 @@ impl ClientHandler {
                 },
             vouched: matches!(verdict, Verdict::Known { file: None, .. }),
         };
-        let is_known_without_port = matches!(
-            verdict,
-            Verdict::Known {
-                without_port: true,
-                ..
-            }
-        );
+        // As in OpenSSH, the address is only stored next to the name.
+        let stores_address = match &verdict {
+            Verdict::Known { file, without_port } => file.is_some() && !without_port,
+            Verdict::New | Verdict::Contradicted => true,
+        };
 
         let mut identities = vec![(hostname, port, verdict)];
         let address = check_host_ip_address(&self.policy, self.host, host_key_alias);
@@ -3400,7 +3399,7 @@ impl ClientHandler {
                 .run_known_hosts_command(address, port, "ADDRESS", &presented, host_key_alias)
                 .await?;
             let verdict = check.run(address, port, output.as_deref())?;
-            if !is_known_without_port || verdict != Verdict::New {
+            if stores_address || verdict != Verdict::New {
                 identities.push((address, port, verdict));
             }
         }
@@ -3498,19 +3497,30 @@ pub(crate) async fn apply_known_hosts_command_order(
 
     let host = HostName::new(hostname, Some(lookup_port));
     let files = &policy.known_hosts_paths;
-    let mut known_algorithms = match look_up(&host, files, command_output.as_deref(), Purpose::Key)
-    {
-        Ok(lookup) => lookup.key_types(),
+    let lookup = look_up(
+        &host,
+        files,
+        command_output.as_deref(),
+        Purpose::Certificate,
+    );
+    let lookup = match lookup {
+        Ok(lookup) => lookup,
         // A symbolic link to nothing counts when the key is checked.
-        Err(unreadable) if unreadable.error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(unreadable) if unreadable.error.kind() == io::ErrorKind::NotFound => {
+            KnownHostsLookup::default()
+        }
         Err(unreadable) => return Err(unreadable.report(files)),
     };
+    let mut known_algorithms = lookup.key_types();
+    let mut has_authority = lookup.has_authority();
     if known_algorithms.is_empty()
         && let Some(check) = &policy.jump_host_key_check
     {
-        known_algorithms = check.known_algorithms();
+        let (given_algorithms, given_authority) = check.known_algorithms();
+        known_algorithms = given_algorithms;
+        has_authority |= given_authority;
     }
-    prefer_known_host_algorithms(config, &known_algorithms);
+    prefer_known_host_algorithms(config, &known_algorithms, has_authority);
     Ok(())
 }
 
@@ -3578,7 +3588,17 @@ impl PresentedHostKey {
     }
 }
 
-fn prefer_known_host_algorithms(config: &mut Config, known: &[ssh_key::Algorithm]) {
+/// Ask for a key of a known type first, as `order_hostkeyalgs` of OpenSSH does.
+///
+/// russh sends all names of certificates before those of plain keys, so they
+/// cannot be put in between. Without an authority, a certificate only counts for
+/// its key, and one of another type would hide the known key. It is not asked
+/// for then.
+fn prefer_known_host_algorithms(
+    config: &mut Config,
+    known: &[ssh_key::Algorithm],
+    has_authority: bool,
+) {
     let matches_known = |candidate: &ssh_key::Algorithm| {
         known.iter().any(|algorithm| {
             (matches!(candidate, ssh_key::Algorithm::Rsa { .. })
@@ -3586,8 +3606,14 @@ fn prefer_known_host_algorithms(config: &mut Config, known: &[ssh_key::Algorithm
                 || candidate == algorithm
         })
     };
-    if known.is_empty() || config.preferred.key.first().is_some_and(matches_known) {
+    let certificates = &config.preferred.host_key_certificates;
+    let mut algorithms = certificates.iter().chain(config.preferred.key.iter());
+    if algorithms.next().is_none_or(matches_known) || !algorithms.any(matches_known) {
         return;
+    }
+    if !has_authority {
+        let certificates = certificates.iter().filter(|it| matches_known(it));
+        config.preferred.host_key_certificates = Cow::Owned(certificates.cloned().collect());
     }
     let mut preferred = config.preferred.key.iter().cloned().collect::<Vec<_>>();
     preferred.sort_by_key(|algorithm| !matches_known(algorithm));
@@ -4105,40 +4131,6 @@ impl ClientHandler {
         let server_public_key = match server_key {
             russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key,
             russh::keys::PublicKeyOrCertificate::Certificate(cert) => {
-                if matches!(method, ServerCheckMethod::NoCheck) {
-                    // OpenSSH applies RevokedHostKeys before any
-                    // StrictHostKeyChecking decision, and to both the
-                    // certified key and its CA. A plain key is checked below;
-                    // wrapping a revoked key in a certificate must not skip it.
-                    let ca_key = russh::keys::PublicKey::new(cert.signature_key().clone(), "");
-                    let certified_key = russh::keys::PublicKey::new(cert.public_key().clone(), "");
-                    for revoked_host_keys in revoked_host_keys {
-                        super::host_certificate::ensure_not_revoked_by_file(
-                            revoked_host_keys,
-                            &[&ca_key, &certified_key],
-                            hostname,
-                            port,
-                        )?;
-                    }
-                    // The same for `@revoked` lines, as with a plain key.
-                    let output = self
-                        .run_known_hosts_command_for_certificate(
-                            hostname,
-                            port,
-                            cert,
-                            host_key_alias,
-                        )
-                        .await?;
-                    for key in [&ca_key, &certified_key] {
-                        let check = KeyCheck {
-                            key,
-                            files: &self.known_hosts_files(method),
-                            mode: CheckMode::NoCheck,
-                        };
-                        check.ensure_not_revoked(hostname, port, output.as_deref())?;
-                    }
-                    return Ok(true);
-                }
                 let paths = self.known_hosts_files(method);
                 // OpenSSH loads the command output into the same host-key
                 // set as the files and passes it the certificate itself. A
@@ -4153,7 +4145,7 @@ impl ClientHandler {
                         )
                         .await?;
                 }
-                match super::host_certificate::verify_host_certificate(
+                let verdict = super::host_certificate::verify_host_certificate(
                     cert,
                     hostname,
                     port,
@@ -4161,8 +4153,9 @@ impl ClientHandler {
                     certificate_command_output.as_deref(),
                     &self.policy.ca_signature_algorithms,
                     revoked_host_keys,
-                )? {
-                    super::host_certificate::CertificateVerdict::Accepted => {
+                )?;
+                match verdict {
+                    CertificateVerdict::Accepted => {
                         tracing::debug!(
                             "Host '{hostname}' is known and matches the host certificate '{}'",
                             cert.key_id()
@@ -4175,8 +4168,17 @@ impl ClientHandler {
                         trust.vouched = true;
                         return Ok(true);
                     }
-                    super::host_certificate::CertificateVerdict::NoMatchingAuthority => {
-                        tracing::debug!("No matching CA found. Retry with plain key");
+                    CertificateVerdict::Invalid(reason)
+                        if !matches!(method, ServerCheckMethod::NoCheck) =>
+                    {
+                        return Err(super::host_certificate::reject(hostname, &reason));
+                    }
+                    verdict => {
+                        if let CertificateVerdict::Invalid(reason) = verdict {
+                            crate::diagnosticln!("{reason}. Its key is used instead.");
+                        } else {
+                            tracing::debug!("No matching CA found. Retry with plain key");
+                        }
                         downgraded_certificate_key =
                             russh::keys::PublicKey::new(cert.public_key().clone(), "");
                         // OpenSSH re-applies HostKeyAlgorithms to the plain
@@ -4437,9 +4439,60 @@ mod known_host_policy_tests {
             },
             ssh_key::Algorithm::Dsa,
         ]);
-        prefer_known_host_algorithms(&mut config, &[ssh_key::Algorithm::Dsa]);
+        config.preferred.host_key_certificates = Cow::Borrowed(&[]);
+        prefer_known_host_algorithms(&mut config, &[ssh_key::Algorithm::Dsa], false);
         assert_eq!(config.preferred.key[0], ssh_key::Algorithm::Dsa);
         assert_eq!(config.preferred.key[1], ssh_key::Algorithm::Ed25519);
+    }
+
+    #[test]
+    fn order_asks_for_a_certificate_unless_it_would_hide_a_known_key() {
+        let ed25519 = ssh_key::Algorithm::Ed25519;
+        let ecdsa = ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        };
+        let rsa = ssh_key::Algorithm::Rsa {
+            hash: Some(ssh_key::HashAlg::Sha512),
+        };
+        let all = [ed25519.clone(), ecdsa.clone(), rsa.clone()];
+        let stored_rsa = ssh_key::Algorithm::Rsa { hash: None };
+        let only = |algorithm: &ssh_key::Algorithm| vec![algorithm.clone()];
+        for (configured, known, has_authority, certificates, first) in [
+            // The best type is known, or nothing is known.
+            (&all[..], only(&ed25519), false, all.to_vec(), &ed25519),
+            (&all, vec![], false, all.to_vec(), &ed25519),
+            (&all, vec![], true, all.to_vec(), &ed25519),
+            (
+                &all,
+                only(&ssh_key::Algorithm::Dsa),
+                false,
+                all.to_vec(),
+                &ed25519,
+            ),
+            // Another type is known.
+            (&all, only(&ecdsa), false, only(&ecdsa), &ecdsa),
+            (&all, only(&stored_rsa), false, only(&rsa), &rsa),
+            (&all, only(&ecdsa), true, all.to_vec(), &ecdsa),
+            (&all[..1], only(&ecdsa), false, vec![], &ecdsa),
+            (&[], only(&ecdsa), false, vec![], &ecdsa),
+        ] {
+            let mut config = Config::default();
+            config.preferred.key = Cow::Owned(all.to_vec());
+            config.preferred.host_key_certificates = Cow::Owned(configured.to_vec());
+            prefer_known_host_algorithms(&mut config, &known, has_authority);
+            let label = format!("{configured:?}, {known:?}, {has_authority}");
+            let preferred = &config.preferred;
+            assert_eq!(*preferred.host_key_certificates, certificates, "{label}");
+            assert_eq!(&preferred.key[0], first, "{label}");
+            assert_eq!(preferred.key.len(), all.len(), "{label}");
+        }
+
+        // A list with nothing but certificates stays as it is.
+        let mut config = Config::default();
+        config.preferred.key = Cow::Borrowed(&[]);
+        config.preferred.host_key_certificates = Cow::Owned(only(&ed25519));
+        prefer_known_host_algorithms(&mut config, &only(&ecdsa), false);
+        assert_eq!(*config.preferred.host_key_certificates, only(&ed25519));
     }
 
     #[tokio::test]

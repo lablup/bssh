@@ -166,12 +166,13 @@ impl JumpHostKeyCheck {
         })
     }
 
-    /// The types of the keys that the files have for the jump host. A file that
-    /// cannot be used counts later, when the key is checked.
-    pub(super) fn known_algorithms(&self) -> Vec<Algorithm> {
+    /// The types of the keys that the files have for the jump host, and whether
+    /// they have an authority for it. A file that cannot be used counts later,
+    /// when the key is checked.
+    pub(super) fn known_algorithms(&self) -> (Vec<Algorithm>, bool) {
         let host = HostName::new(&self.host.0, Some(self.host.1));
-        look_up(&host, &self.given_paths(), None, Purpose::Key)
-            .map(|lookup| lookup.key_types())
+        look_up(&host, &self.given_paths(), None, Purpose::Certificate)
+            .map(|lookup| (lookup.key_types(), lookup.has_authority()))
             .unwrap_or_default()
     }
 

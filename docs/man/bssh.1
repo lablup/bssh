@@ -1150,12 +1150,18 @@ the host without the port counts if it has the key.
 .IP
 A key is refused if a @revoked line has it, and it is a changed key if the host
 has only other keys, also of another type. A host whose only keys cannot be read
-is refused too, and the message names the file and the line. These differences
+is refused too, and the message names the file and the line. A @revoked line may
+have a host certificate, and then counts for the key in it. In every other line,
+a certificate is a key that cannot be read. These differences
 from OpenSSH are intended: a @revoked line for a host counts for all its ports,
 and names with ! do not limit it; a tab may follow a marker, also if there are
 spaces later in the line; a hashed name may be one of several names; a pattern
 may be longer than 1023 characters; a host that only has keys that cannot be
-read is not an unknown host; and CheckHostIP also applies to loopback addresses.
+read is not an unknown host; CheckHostIP also applies to loopback addresses, but
+does nothing with HostKeyAlias; if no line has [host]:port, the server is asked
+first for the types of the keys that the host without the port has; and a host
+certificate of an authority that no line trusts is refused if [host]:port has
+only other keys.
 .br
 Example:
 .I UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts_work
@@ -1185,6 +1191,8 @@ Specifies whether to check the host IP address in the known_hosts file.
 Helps detect DNS spoofing attacks by verifying the IP address matches the known_hosts entry.
 .br
 Default is no, as in OpenSSH since version 8.5.
+A new address is stored next to the name, but not if only the output of
+KnownHostsCommand has the name. With HostKeyAlias, this option does nothing.
 .br
 Example:
 .I CheckHostIP no
@@ -1200,17 +1208,17 @@ Example:
 
 .TP
 .B HostKeyAlgorithms
-Host key signature algorithms offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers. Certificate forms (\fI*-cert-v01@openssh.com\fR) are accepted and, by default, the certificate form of every default algorithm is offered ahead of the plain forms, so a server holding a host certificate presents it. bssh always sends certificate names before plain names regardless of their relative order in the list.
+Host key signature algorithms offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers. Certificate forms (\fI*-cert-v01@openssh.com\fR) are accepted and, by default, the certificate form of every default algorithm is offered ahead of the plain forms, so a server holding a host certificate presents it. If the host has no @cert-authority line, but a key of another type in known_hosts, bssh only asks for certificates of the known types. bssh always sends certificate names before plain names regardless of their relative order in the list.
 .br
 A presented host certificate is accepted only when a
 .B @cert-authority
 line in a known_hosts file, or in the KnownHostsCommand output, names the host (or its HostKeyAlias) with the signing CA key (negated !pattern entries exclude a host, and hashed host fields are matched), the certificate is a host certificate with a principal matching that name (principals may be case-sensitive wildcard patterns), its signature by the CA verifies, it is inside its validity window, it carries no critical options, its CA signature uses an algorithm permitted by CASignatureAlgorithms, and neither the CA key nor the certified key is revoked by a
 .B @revoked
-line or by RevokedHostKeys. On a non-default port a @cert-authority line naming the bare host also matches. If no @cert-authority line matches, the certified key is checked as a plain host key under the usual StrictHostKeyChecking rules, provided HostKeyAlgorithms permits its plain key type; a certificate-only HostKeyAlgorithms list refuses the connection instead. A certificate from a matching CA that fails any other check is refused outright. UpdateHostKeys is not applied to certificate-authenticated hosts.
+line or by RevokedHostKeys. On a non-default port a @cert-authority line naming the bare host also matches, if it is in a file. If no @cert-authority line matches, the certified key is checked as a plain host key under the usual StrictHostKeyChecking rules, provided HostKeyAlgorithms permits its plain key type; a certificate-only HostKeyAlgorithms list refuses the connection instead. A certificate from a matching CA that fails any other check is refused outright, except with StrictHostKeyChecking no, which uses its key instead. UpdateHostKeys is not applied to certificate-authenticated hosts.
 
 .TP
 .B RevokedHostKeys
-One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read, anywhere in the list refuses every host key until it is replaced.
+One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
 
 .TP
 .B HostKeyAlias

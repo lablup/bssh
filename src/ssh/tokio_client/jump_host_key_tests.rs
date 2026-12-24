@@ -256,7 +256,7 @@ fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
         for target in ["nowhere", "/dev/zero"] {
             std::os::unix::fs::symlink(target, &given).unwrap();
             assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
-            assert!(files.check().known_algorithms().is_empty());
+            assert_eq!(files.check().known_algorithms(), (vec![], false));
             fs::remove_file(&given).unwrap();
         }
     }
@@ -266,6 +266,7 @@ fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
 fn the_types_of_the_stored_keys_are_known() {
     let (key, ecdsa) = (line("", &new_key()), line("", &ecdsa_key()));
     let revoked = line("@revoked ", &new_key());
+    let authority = line("@cert-authority ", &new_key());
     let nistp256 = Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     };
@@ -276,8 +277,15 @@ fn the_types_of_the_stored_keys_are_known() {
         (&revoked, vec![]),
         (&key.replace(HOST, "elsewhere"), vec![]),
     ] {
-        let files = Files::new(given, "");
-        assert_eq!(files.check().known_algorithms(), expected, "{given}");
+        for has_authority in [false, true] {
+            let mut given = given.to_string();
+            if has_authority {
+                given += &authority;
+            }
+            let files = Files::new(&given, "");
+            let expected = (expected.clone(), has_authority);
+            assert_eq!(files.check().known_algorithms(), expected, "{given}");
+        }
     }
 }
 

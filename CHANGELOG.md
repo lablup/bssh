@@ -154,7 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **If the only lines for a host have keys that cannot be read, the host is refused**, and the message names the file and the line. This is so for an invalid key, a key of another type than the line says, and a type that bssh does not support. Correct or remove the line. Beside a line with a readable key it only gives a warning (#412).
 - If no line has the name `[host]:port`, a line for `host` without the port counts if it has the key. Nothing is stored then (#412).
 - A key is stored only if no line matches the host, also with `StrictHostKeyChecking no`. `UpdateHostKeys` keeps lines whose key stays valid as they are, with their comments, also with `HashKnownHosts yes` (#412).
-- A server is asked for a host key of a type that known_hosts has for it, also if the line has a pattern or tabs (#412).
+- A server is asked for a host key of a type that known_hosts has for it, also if the line has a pattern or tabs, if another key of the host is revoked, or if the server has a host certificate of another type and no `@cert-authority` line names the host (#412).
+- A `@revoked` line and a line in a `RevokedHostKeys` file may have a host certificate, which counts for its key. A line in a `RevokedHostKeys` file without a readable key refuses every host key, and the message names the line (#412).
+- With `StrictHostKeyChecking no`, the key of a host certificate is used and stored like a plain key, unless a trusted authority vouches for it. `HostKeyAlgorithms` applies to it too (#412).
+- With `CheckHostIP yes`, the address of a host that only the output of `KnownHostsCommand` has is not stored (#412).
+- known_hosts keeps its group when bssh adds a line, and its owner if bssh runs as root (#412).
 - An unknown host with strict checking is reported as `No ED25519 host key is known for [host]:port and you have requested strict checking.` Messages about changed and revoked keys name the file and the line, and a problem in a file is no longer reported as a problem of `KnownHostsCommand` (#412).
 - Runs with many hosts and large known_hosts files need less CPU time, because each file is read and parsed once (#412).
 - Library: `Error::HostKeyChanged` and `Error::HostKeyRevoked` have a `KnownHostsPlace` with file and line instead of `line`. `Error::HostKeyUnknown` and `Error::HostKeyUnusable` are new. `get_check_method` returns the variants of `ServerCheckMethod` for several files (#412).

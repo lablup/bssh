@@ -254,14 +254,17 @@ fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Res
     // Existing known_hosts permissions belong to the user. New files start
     // private, and an atomic replacement inherits the existing file's mode.
     match std::fs::metadata(destination) {
-        Ok(metadata) => file
-            .set_permissions(metadata.permissions())
-            .map_err(|error| {
-                format!(
-                    "could not preserve {} permissions: {error}",
-                    destination.display()
-                )
-            })?,
+        Ok(metadata) => {
+            #[cfg(unix)]
+            keep_owner(&file, &metadata);
+            file.set_permissions(metadata.permissions())
+                .map_err(|error| {
+                    format!(
+                        "could not preserve {} permissions: {error}",
+                        destination.display()
+                    )
+                })?;
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(format!(
@@ -282,6 +285,26 @@ fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Res
     #[cfg(unix)]
     sync_parent_directory(destination)?;
     Ok(stamp)
+}
+
+/// Give the new file the owner and the group of the old one. Only root can give
+/// a file to another user, so that `sudo bssh` leaves the file of a user to them.
+#[cfg(unix)]
+fn keep_owner(file: &File, old: &std::fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt as _, fchown};
+    let Ok(new) = file.metadata() else {
+        return;
+    };
+    for (uid, gid) in [
+        (None, (new.gid() != old.gid()).then(|| old.gid())),
+        ((new.uid() != old.uid()).then(|| old.uid()), None),
+    ] {
+        if (uid.is_some() || gid.is_some())
+            && let Err(error) = fchown(file, uid, gid)
+        {
+            tracing::debug!("cannot keep the owner of known_hosts: {error}");
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -497,6 +520,32 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(first).unwrap(), first_original);
         assert_eq!(std::fs::read_to_string(second).unwrap(), second_original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode_and_group() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut groups = vec![0; 256];
+        // SAFETY: the buffer has room for as many groups as the call is told.
+        let count = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+        groups.truncate(count.max(0) as usize);
+        let own = std::fs::metadata(&path).unwrap().gid();
+        // The user may be in no other group.
+        let other = (groups.into_iter())
+            .find(|group| *group != own && chown(&path, None, Some(*group)).is_ok());
+
+        atomic_replace(&path, b"new\n").unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        assert_eq!(metadata.gid(), other.unwrap_or(own));
     }
 
     #[tokio::test]

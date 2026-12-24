@@ -221,7 +221,7 @@ fn wildcard_principal_matches_like_openssh() {
             &defaults(),
             &[]
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 }
 
@@ -287,7 +287,7 @@ fn trusted_ca_with_invalid_certificate_is_rejected() {
             &[],
         );
         assert!(
-            matches!(result, Err(super::super::Error::ServerCheckFailed)),
+            matches!(result, Ok(CertificateVerdict::Invalid(_))),
             "{case}: a trusted CA must not accept an invalid certificate, got {result:?}"
         );
     }
@@ -308,7 +308,7 @@ fn ca_signature_algorithm_policy_is_enforced() {
         &[],
     );
     assert!(
-        matches!(result, Err(super::super::Error::ServerCheckFailed)),
+        matches!(result, Ok(CertificateVerdict::Invalid(_))),
         "an Ed25519 CA signature must be refused when CASignatureAlgorithms excludes it"
     );
 }
@@ -415,7 +415,7 @@ fn principals_match_case_sensitively_like_openssh() {
             &defaults(),
             &[]
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 }
 
@@ -455,10 +455,7 @@ fn forged_certificate_with_pathological_principal_is_rejected_quickly() {
         &defaults(),
         &[],
     );
-    assert!(matches!(
-        result,
-        Err(super::super::Error::ServerCheckFailed)
-    ));
+    assert!(matches!(result, Ok(CertificateVerdict::Invalid(_))));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
     let started = std::time::Instant::now();
@@ -587,7 +584,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
     );
     assert!(matches!(
         verify(&wrong_principal, &output),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
     let expired = build_certificate(
         &subject,
@@ -599,7 +596,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
     );
     assert!(matches!(
         verify(&expired, &output),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
     assert!(matches!(
         verify_host_certificate(
@@ -611,7 +608,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
             &["rsa-sha2-512".to_string()],
             &[],
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 
     for revoked in [&ca, &subject] {

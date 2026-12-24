@@ -52,6 +52,15 @@ fn public(key: &PrivateKey) -> String {
     fields.join(" ")
 }
 
+/// A certificate for the server `node.example`, valid until `end`.
+fn certificate(key: &PrivateKey, authority: &PrivateKey, end: u64) -> Certificate {
+    let mut builder =
+        Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, end).unwrap();
+    builder.cert_type(CertType::Host).unwrap();
+    builder.valid_principal("node.example").unwrap();
+    builder.sign(authority).unwrap()
+}
+
 /// A name as `HashKnownHosts yes` stores it.
 fn hashed(name: &str) -> String {
     let salt = [7_u8; 20];
@@ -674,7 +683,85 @@ async fn the_server_is_asked_for_the_type_of_the_stored_key() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_or_a_revoked_key_does_not_hide_a_stored_key() {
+    let algorithm = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    let ecdsa = &PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+    let (first, authority) = (new_key(), new_key());
+    let certified = certificate(&first, &authority, u64::MAX);
+    let keys = vec![first.clone(), ecdsa.clone()];
+    let plain = &Host::start(keys.clone(), None).await;
+    let certified = &Host::start(keys, Some(certified)).await;
+    let (first, authority) = (public(&first), public(&authority));
+    let ecdsa = public(ecdsa);
+    let rows = [
+        (plain, format!("node.example {ecdsa}\n@revoked * {first}\n")),
+        (
+            plain,
+            format!("node.example {first}\nnode.example {ecdsa}\n@revoked * {first}\n"),
+        ),
+        (certified, format!("node.example {ecdsa}\n")),
+        (
+            certified,
+            format!("node.example {ecdsa}\n@revoked * {first}\n"),
+        ),
+        (certified, format!("node.example {first}\n")),
+        // The certificate is asked for if any authority is trusted.
+        (
+            certified,
+            format!("node.example {ecdsa}\n@cert-authority *.example {authority}\n"),
+        ),
+    ];
+    all(rows.iter().map(|(host, lines)| async move {
+        let own = "HostKeyAlias node.example\n StrictHostKeyChecking yes";
+        let client = Client::new((host, own), (host, own));
+        client.write(DEFAULT, lines);
+        let mut failures = Vec::new();
+        for args in [
+            &["target", "true"][..],
+            &["-J", "bastion", "target", "true"],
+        ] {
+            let (success, output) = client.run(args).await;
+            if !success {
+                failures.push(format!("{args:?} with {lines}: {output}"));
+            }
+        }
+        failures
+    }))
+    .await;
+}
+
 // --------------------------------------------------------------- the address
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_file_makes_the_address_worth_storing() {
+    let key = new_key();
+    let [bastion, target] = &two_servers(&key).await;
+    let key = public(&key);
+    let (port, name) = (target.port, target.name());
+    for (known_to_command, stored) in [
+        (false, format!("[localhost]:{port} {key}\n{name} {key}\n")),
+        (true, String::new()),
+    ] {
+        let own = "KnownHostsCommand /bin/cat ROOT/output\n CheckHostIP yes";
+        let client = Client::new((bastion, ""), (target, own));
+        let config = String::from_utf8(client.read(".ssh/config")).unwrap();
+        let config = config.replace(
+            &format!("Host target\n HostName 127.0.0.1\n Port {port}\n"),
+            &format!("Host target\n HostName localhost\n AddressFamily inet\n Port {port}\n"),
+        );
+        client.write(".ssh/config", config);
+        client.write("output", "");
+        if known_to_command {
+            client.write("output", format!("[localhost]:{port} {key}\n"));
+        }
+        let (success, output) = client.run(&["target", "true"]).await;
+        assert!(success, "{output}");
+        assert_eq!(String::from_utf8_lossy(&client.read(DEFAULT)), stored);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_address_is_looked_up_like_the_name() {
@@ -716,11 +803,8 @@ async fn the_address_is_looked_up_like_the_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn markers_count_for_a_certificate() {
     let (key, authority) = (new_key(), new_key());
-    let mut builder =
-        Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, u64::MAX).unwrap();
-    builder.cert_type(CertType::Host).unwrap();
-    builder.valid_principal("node.example").unwrap();
-    let certificate = builder.sign(&authority).unwrap();
+    let certificate = certificate(&key, &authority, u64::MAX);
+    let whole = &certificate.to_openssh().unwrap();
     let host = &Host::start(vec![key.clone()], Some(certificate)).await;
     let (key, authority) = (&public(&key), &public(&authority));
     let hash = &hashed("node.example");
@@ -751,11 +835,13 @@ async fn markers_count_for_a_certificate() {
             format!("{trusted}@revoked *,!node.example $CA\n"),
             Some(":2"),
         ),
+        (format!("{trusted}@revoked * $CERTIFICATE\n"), Some(":2")),
     ];
     all(rows.into_iter().map(|(lines, refusal)| async move {
         let own = "HostKeyAlias node.example\n StrictHostKeyChecking yes";
         let client = Client::new((host, ""), (host, own));
         let content = lines
+            .replace("$CERTIFICATE", whole)
             .replace("$CA", authority)
             .replace("$KEY", key)
             .replace("$HASH", hash);
@@ -770,6 +856,87 @@ async fn markers_count_for_a_certificate() {
             return Vec::new();
         }
         vec![format!("{lines}: {output}")]
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_checking_a_certificate_is_only_worth_its_key() {
+    let (key, authority) = (new_key(), new_key());
+    let valid = certificate(&key, &authority, u64::MAX);
+    let expired = certificate(&key, &authority, 1);
+    let valid = &Host::start(vec![key.clone()], Some(valid)).await;
+    let expired = &Host::start(vec![key.clone()], Some(expired)).await;
+    let (key, authority) = (&public(&key), &public(&authority));
+    let other = &public(&new_key());
+    let trusted = &format!("@cert-authority * {authority}\n");
+    let rows = [
+        // Whether the key is stored.
+        (valid, String::new(), true),
+        (valid, format!("@cert-authority * {other}\n"), true),
+        (valid, trusted.clone(), false),
+        (expired, trusted.clone(), true),
+        (valid, format!("* {key}\n"), false),
+        (valid, format!("* {other}\n"), false),
+    ];
+    all(rows.into_iter().map(|(host, lines, is_stored)| async move {
+        let own = "HostKeyAlias node.example\n StrictHostKeyChecking no";
+        let client = Client::new((host, ""), (host, own));
+        client.write(DEFAULT, &lines);
+        let (success, output) = client.run(&["target", "true"]).await;
+        let stored = String::from_utf8(client.read(DEFAULT)).unwrap();
+        let mut expected = lines.clone();
+        if is_stored {
+            expected += &format!("node.example {key}\n");
+        }
+        if success && stored == expected {
+            return Vec::new();
+        }
+        vec![format!("{lines:?}: {stored:?}, {output}")]
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_revoked_keys_has_to_be_readable_in_full() {
+    let key = new_key();
+    let certificate = certificate(&key, &new_key(), u64::MAX);
+    let [bastion, target] = &two_servers(&key).await;
+    let (key, other) = (&public(&key), &public(&new_key()));
+    let certificate = &certificate.to_openssh().unwrap();
+    let blob = key.split(' ').nth(1).unwrap();
+    let rows = [
+        // The content, and the line that refuses the key, if any.
+        (format!("# a comment\n\n \t{other} comment\n"), None),
+        (format!("{other}\r\n\r\n"), None),
+        (format!("{other}\n\t{key}\tcomment\n"), Some(2)),
+        (format!("{blob}\n"), Some(1)),
+        (format!("{other}\n{certificate}\n"), Some(2)),
+        (format!("{other}\nssh-new AAAA\n"), Some(2)),
+        (format!("{other}\nssh-ed25519 {}\n", &blob[..40]), Some(2)),
+        ("node.example\n".to_string(), Some(1)),
+    ];
+    all(rows.iter().map(|(content, line)| async move {
+        let mut failures = Vec::new();
+        for mode in ["yes", "no"] {
+            let own = format!(
+                "HostKeyAlias node.example\n RevokedHostKeys ROOT/revoked\n StrictHostKeyChecking {mode}"
+            );
+            let client = Client::new((bastion, ""), (target, &own));
+            client.write(DEFAULT, format!("node.example {key}\n"));
+            client.write("revoked", content);
+            let (success, output) = client.run(&["target", "true"]).await;
+            let is_right = match line {
+                None => success,
+                Some(line) => {
+                    !success && output.contains(&format!("{}:{line}", client.path("revoked")))
+                }
+            };
+            if !is_right {
+                failures.push(format!("{mode}, {content:?}: {output}"));
+            }
+        }
+        failures
     }))
     .await;
 }

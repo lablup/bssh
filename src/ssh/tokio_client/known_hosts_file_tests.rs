@@ -17,6 +17,7 @@
 
 use super::*;
 use russh::keys::PrivateKey;
+use russh::keys::ssh_key::certificate::{Builder, CertType};
 use tempfile::TempDir;
 
 const HOST: &str = "node.example";
@@ -59,6 +60,15 @@ fn reads(path: &str) -> usize {
     slot(Path::new(path)).read().unwrap().reads
 }
 
+/// A host certificate for `key`, as in a file with public keys.
+fn certificate(key: &PublicKey) -> String {
+    let authority = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let mut builder = Builder::new_with_random_nonce(&mut rand::rng(), key, 0, u64::MAX).unwrap();
+    builder.cert_type(CertType::Host).unwrap();
+    builder.valid_principal(HOST).unwrap();
+    builder.sign(&authority).unwrap().to_openssh().unwrap()
+}
+
 /// The result for `key` as a word and the number of the line.
 fn result(output: &[u8], host: &HostName, files: &[String], key: &PublicKey) -> (String, usize) {
     let lookup = look_up(host, files, Some(output), Purpose::Key).unwrap();
@@ -81,8 +91,10 @@ fn lines_are_recognized_in_all_their_forms() {
     let (key, other) = (new_key(), new_key());
     let blob = text(&key).split(' ').nth(1).unwrap().to_string();
     let hash = |name: &str| hash_host_name(name).unwrap();
+    let certificates = [certificate(&key), certificate(&other)];
     let folder = Folder::new();
-    // KEY is the offered key, and OTHER another one.
+    // KEY is the offered key, and OTHER another one. CERTIFICATE is for KEY, and
+    // ANOTHER for OTHER.
     let port_22: &[(String, &str, usize)] = &[
         ("node.example KEY".into(), "found", 1),
         ("node.example KEY comment with words".into(), "found", 1),
@@ -91,6 +103,7 @@ fn lines_are_recognized_in_all_their_forms() {
         ("node.example\tOTHER".into(), "changed", 1),
         (" \t node.example \t OTHER".into(), "changed", 1),
         ("node.example OTHER\r".into(), "changed", 1),
+        ("node.example KEY\r comment\r".into(), "found", 1),
         ("a,b,node.example,c OTHER".into(), "changed", 1),
         ("*.example OTHER".into(), "changed", 1),
         ("node.exampl? OTHER".into(), "changed", 1),
@@ -128,6 +141,11 @@ fn lines_are_recognized_in_all_their_forms() {
         ("@cert-authority * OTHER".into(), "new", 0),
         ("@unknown node.example OTHER".into(), "new", 0),
         ("@revoked @revoked node.example KEY".into(), "new", 0),
+        ("@revoked node.example KEY\r comment".into(), "revoked", 1),
+        // A certificate counts for its key, but only in this place.
+        ("@revoked node.example CERTIFICATE".into(), "revoked", 1),
+        ("@revoked * ANOTHER".into(), "new", 0),
+        ("node.example CERTIFICATE".into(), "unusable", 1),
         // Keys that cannot be read.
         ("node.example ssh-ed25519".into(), "unusable", 1),
         ("node.example ssh-ed25519 AAAA".into(), "unusable", 1),
@@ -165,6 +183,8 @@ fn lines_are_recognized_in_all_their_forms() {
     for (port, lines) in [(22, port_22), (2222, port_2222)] {
         for (index, (line, word, number)) in lines.iter().enumerate() {
             let content = line
+                .replace("CERTIFICATE", &certificates[0])
+                .replace("ANOTHER", &certificates[1])
                 .replace("KEY", &text(&key))
                 .replace("OTHER", &text(&other));
             let host = HostName::new("Node.Example", Some(port));
@@ -260,6 +280,35 @@ fn a_shared_line_is_known_as_such() {
             KeyResult::Changed(line) => assert_eq!(line.is_shared, is_shared, "{names}"),
             other => panic!("{names}: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn a_type_counts_by_its_first_key_unless_that_is_revoked() {
+    let ecdsa = Algorithm::Ecdsa {
+        curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+    };
+    let other = PrivateKey::random(&mut rand::rng(), ecdsa.clone()).unwrap();
+    let (first, second) = (text(&new_key()), text(&new_key()));
+    let other = text(other.public_key());
+    for (lines, types) in [
+        ("h FIRST\nh OTHER", vec![Algorithm::Ed25519, ecdsa.clone()]),
+        ("h OTHER\nh FIRST\n@revoked h FIRST", vec![ecdsa.clone()]),
+        ("h FIRST\nh SECOND\n@revoked * FIRST", vec![]),
+        (
+            "h FIRST\nh SECOND\n@revoked * SECOND",
+            vec![Algorithm::Ed25519],
+        ),
+        ("h FIRST\n@revoked x FIRST", vec![Algorithm::Ed25519]),
+        ("h x x\n@cert-authority h FIRST", vec![]),
+    ] {
+        let output = lines
+            .replace("FIRST", &first)
+            .replace("SECOND", &second)
+            .replace("OTHER", &other);
+        let host = HostName::new("h", None);
+        let lookup = look_up(&host, &[], Some(output.as_bytes()), Purpose::Key).unwrap();
+        assert_eq!(lookup.key_types(), types, "{lines}");
     }
 }
 
@@ -444,6 +493,26 @@ fn a_change_by_another_process_is_seen() {
     check("new");
     folder.write("known_hosts", line(&other));
     check("changed");
+}
+
+#[test]
+fn a_time_in_whole_seconds_is_uncertain_for_longer() {
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "a b c\n");
+    let mut stamp = Stamp::new(&std::fs::metadata(&path).unwrap());
+    let whole = |age: u64| {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        SystemTime::UNIX_EPOCH + Duration::from_secs(now.unwrap().as_secs() - age)
+    };
+    for (modified, is_recent) in [
+        (whole(1), true),
+        (whole(3600), false),
+        (whole(1) + Duration::from_nanos(1), false),
+        (SystemTime::now(), true),
+    ] {
+        stamp.modified = Some(modified);
+        assert_eq!(stamp.is_recent(), is_recent, "{modified:?}");
+    }
 }
 
 #[test]

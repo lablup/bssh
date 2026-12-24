@@ -25,7 +25,7 @@
 //! - A hashed name may be one of several names.
 //! - A pattern may be longer than 1023 characters.
 //! - If a host only has lines with keys that cannot be read, its key is not new,
-//!   but refused.
+//!   but refused. A certificate is such a key, except after `@revoked`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use russh::keys::{Algorithm, PublicKey};
+use russh::keys::{Algorithm, Certificate, PublicKey};
 use sha1::Sha1;
 
 use crate::ssh::ssh_config::diagnostic::escape_path;
@@ -242,7 +242,10 @@ impl KnownHostsFile {
 
     fn key(&self, line: &Line) -> Result<PublicKey, String> {
         let (key_type, encoded) = fields(&self.bytes[line.rest.clone()]);
-        read_key(key_type, encoded)
+        match line.marker {
+            Some(Marker::Revoked) => read_revoked_key(key_type, encoded),
+            _ => read_key(key_type, encoded),
+        }
     }
 }
 
@@ -306,18 +309,51 @@ fn fields(text: &[u8]) -> (&[u8], &[u8]) {
     (first, split_at_blank(skip_blanks(rest)).0)
 }
 
+const WRONG_TYPE: &str = "it is not of the type that the line names";
+const INVALID: &str = "its content is not valid";
+
+fn decode(encoded: &[u8]) -> Result<Vec<u8>, String> {
+    if encoded.is_empty() {
+        return Err("it is missing".into());
+    }
+    // A blank ends the field. OpenSSH skips all other white space in it.
+    let is_space = |byte: &u8| matches!(byte, b'\r' | b'\x0b' | b'\x0c');
+    let encoded: Vec<u8> = (encoded.iter().copied())
+        .filter(|byte| !is_space(byte))
+        .collect();
+    let blob = BASE64.decode(encoded);
+    blob.map_err(|_| "it is not valid base64".into())
+}
+
+/// Read a key that is revoked. As in OpenSSH, it may be in a certificate, which
+/// then counts for its key.
+pub(super) fn read_revoked_key(key_type: &[u8], encoded: &[u8]) -> Result<PublicKey, String> {
+    let algorithm = std::str::from_utf8(key_type)
+        .ok()
+        .and_then(|name| Algorithm::new_certificate(name).ok())
+        .filter(super::algorithms::is_host_key_algorithm);
+    let Some(algorithm) = algorithm else {
+        return read_key(key_type, encoded);
+    };
+    let certificate = Certificate::from_bytes(&decode(encoded)?).map_err(|_| INVALID)?;
+    let key = PublicKey::new(certificate.public_key().clone(), "");
+    let is_named_type = match algorithm {
+        Algorithm::Rsa { .. } => matches!(key.algorithm(), Algorithm::Rsa { .. }),
+        other => key.algorithm() == other,
+    };
+    if !is_named_type {
+        return Err(WRONG_TYPE.into());
+    }
+    Ok(key)
+}
+
 fn read_key(key_type: &[u8], encoded: &[u8]) -> Result<PublicKey, String> {
     let algorithm = std::str::from_utf8(key_type)
         .ok()
         .and_then(|name| Algorithm::new(name).ok())
         .filter(super::algorithms::is_host_key_algorithm)
         .ok_or("bssh does not support its type")?;
-    if encoded.is_empty() {
-        return Err("it is missing".into());
-    }
-    let blob = BASE64
-        .decode(encoded)
-        .map_err(|_| "it is not valid base64")?;
+    let blob = decode(encoded)?;
     // Look at the type first, because a certificate is no key of a host.
     let name = blob
         .split_first_chunk::<4>()
@@ -327,9 +363,9 @@ fn read_key(key_type: &[u8], encoded: &[u8]) -> Result<PublicKey, String> {
         ref other => other.as_str(),
     };
     if name != Some(plain_name.as_bytes()) {
-        return Err("it is not of the type that the line names".into());
+        return Err(WRONG_TYPE.into());
     }
-    PublicKey::from_bytes(&blob).map_err(|_| "its content is not valid".into())
+    PublicKey::from_bytes(&blob).map_err(|_| INVALID.into())
 }
 
 // --------------------------------------------------------------- the matching
@@ -479,10 +515,15 @@ impl Stamp {
     /// time as it is.
     fn is_recent(&self) -> bool {
         const TICK: Duration = Duration::from_millis(50);
+        /// Some file systems, also on a network, only store (even) seconds.
+        const COARSE_TICK: Duration = Duration::from_secs(2);
         let now = SystemTime::now();
         self.modified.is_none_or(|modified| {
+            let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH);
+            let has_fraction = since_epoch.is_ok_and(|time| time.subsec_nanos() != 0);
             let age = now.duration_since(modified);
-            age.unwrap_or_else(|error| error.duration()) < TICK
+            age.unwrap_or_else(|error| error.duration())
+                < if has_fraction { TICK } else { COARSE_TICK }
         })
     }
 }
@@ -674,7 +715,9 @@ impl UnreadableFile {
         let path = escape_path(Path::new(&files[self.index]));
         let error = self.error;
         tracing::error!("Host key verification failed: cannot read {path}: {error}");
-        crate::diagnosticln!("Host key verification failed: cannot read {path}: {error}");
+        crate::diagnosticln!(
+            "Host key verification failed: cannot read {path}: {error}. Correct this, or use other files with UserKnownHostsFile and GlobalKnownHostsFile."
+        );
         super::Error::ServerCheckFailed
     }
 }
@@ -867,21 +910,32 @@ impl KnownHostsLookup {
         self.keys.iter().find(|line| line.key.is_err())
     }
 
-    /// The types of the keys for the host.
+    /// The types of the keys for the host. As in OpenSSH, the first key of a type
+    /// decides, and the type does not count if that key is revoked.
     pub fn key_types(&self) -> Vec<Algorithm> {
         let lines = if self.keys.is_empty() {
             &self.keys_without_port
         } else {
             &self.keys
         };
+        let mut seen = Vec::new();
         let mut types = Vec::new();
         for key in lines.iter().filter_map(|line| line.key.as_ref().ok()) {
             let key_type = key.algorithm();
-            if !types.contains(&key_type) {
-                types.push(key_type);
+            if seen.contains(&key_type) {
+                continue;
             }
+            if self.revocation(key).is_none() {
+                types.push(key_type.clone());
+            }
+            seen.push(key_type);
         }
         types
+    }
+
+    /// Whether there is an authority for the host.
+    pub fn has_authority(&self) -> bool {
+        self.authorities.iter().any(|line| line.key.is_ok())
     }
 
     fn warn_about_unreadable_keys(&self, host: &HostName) {

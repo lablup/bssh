@@ -33,7 +33,8 @@
 //! checked as a plain host key, exactly as OpenSSH downgrades the
 //! certificate ("No matching CA found. Retry with plain key"). A certificate
 //! whose CA is trusted but that fails any other check is rejected outright;
-//! bssh does not downgrade such a certificate to its plain key.
+//! bssh does not downgrade such a certificate to its plain key, except with
+//! `StrictHostKeyChecking no`, which accepts any key that is not revoked.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,17 +45,21 @@ use russh::keys::ssh_key::{Certificate, HashAlg};
 
 use super::error::KnownHostsPlace;
 use super::host_verification::known_hosts_entry_name;
-use super::known_hosts_file::{HostName, Purpose, glob_match_case_sensitive, look_up};
+use super::known_hosts_file::{
+    HostName, Purpose, glob_match_case_sensitive, look_up, read_revoked_key,
+};
 use crate::ssh::ssh_config::diagnostic::escape_path;
 
 /// Outcome of validating a presented host certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CertificateVerdict {
     /// A trusted CA signed the certificate and every check passed.
     Accepted,
     /// No `@cert-authority` line names this host with the signing key; the
     /// caller continues with the certified key as a plain host key.
     NoMatchingAuthority,
+    /// The signing key is trusted, but not the certificate, for this reason.
+    Invalid(String),
 }
 
 /// Magic prefix of an OpenSSH key revocation list (KRL) file.
@@ -105,10 +110,11 @@ pub(super) fn verify_host_certificate(
         certificate.key_id()
     );
 
-    match check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms) {
-        Ok(()) => Ok(CertificateVerdict::Accepted),
-        Err(reason) => Err(reject(&hostname, &reason)),
-    }
+    let result = check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms);
+    Ok(match result {
+        Ok(()) => CertificateVerdict::Accepted,
+        Err(reason) => CertificateVerdict::Invalid(reason),
+    })
 }
 
 /// Check everything about a certificate but the trust in its CA, `ca_key`.
@@ -170,8 +176,8 @@ pub(super) fn check_certificate(
 ///
 /// Only the plain-text key list format is supported. A binary KRL cannot be
 /// evaluated by bssh, so a KRL file fails closed: every host key is refused
-/// until the file is replaced with a key list. An unreadable file also fails
-/// closed, since the revocation policy cannot be applied.
+/// until the file is replaced with a key list. An unreadable file or line also
+/// fails closed, since the revocation policy cannot be applied.
 pub(super) fn ensure_not_revoked_by_file(
     path: &str,
     keys: &[&PublicKey],
@@ -197,27 +203,35 @@ pub(super) fn ensure_not_revoked_by_file(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        let key_field = if fields.len() >= 2 {
-            fields[1]
-        } else {
-            fields[0]
+        let mut fields = trimmed.split_whitespace();
+        let revoked = match (fields.next().unwrap_or_default(), fields.next()) {
+            (key_type, Some(key)) => read_revoked_key(key_type.as_bytes(), key.as_bytes()),
+            (key, None) => russh::keys::parse_public_key_base64(key)
+                .map_err(|_| "it is not a public key".to_owned()),
         };
-        if let Ok(revoked) = russh::keys::parse_public_key_base64(key_field)
-            && keys.iter().any(|key| revoked.key_data() == key.key_data())
-        {
-            let place = KnownHostsPlace {
-                path: escape_path(Path::new(path)).into_owned(),
-                line: index + 1,
-                is_shared: true,
-            };
-            return Err(reject_revoked(hostname, port, place));
+        let place = KnownHostsPlace {
+            path: escape_path(Path::new(path)).into_owned(),
+            line: index + 1,
+            is_shared: true,
+        };
+        match revoked {
+            Ok(revoked) if keys.iter().any(|key| revoked.key_data() == key.key_data()) => {
+                return Err(reject_revoked(hostname, port, place));
+            }
+            Ok(_) => {}
+            Err(problem) => {
+                tracing::error!("Cannot read the key in {place}: {problem}; refusing host key");
+                crate::diagnosticln!(
+                    "Every host key is refused, because the key in {place} of RevokedHostKeys cannot be read: {problem}. Correct or remove this line."
+                );
+                return Err(super::Error::ServerCheckFailed);
+            }
         }
     }
     Ok(())
 }
 
-fn reject(hostname: &str, reason: &str) -> super::Error {
+pub(super) fn reject(hostname: &str, reason: &str) -> super::Error {
     tracing::error!("Refusing host certificate for '{hostname}': {reason}");
     crate::diagnosticln!("{reason}");
     super::Error::ServerCheckFailed

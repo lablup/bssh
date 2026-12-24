@@ -1129,7 +1129,7 @@ bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump h
 | only keys that cannot be read: invalid, of another type than the line says, or of a type that bssh does not support | as a changed key. The message names the file and the line |
 | none | unknown host |
 
-A line with a key that cannot be read gives a warning if the host has another line with a readable key. A file that exists but cannot be read, or is not a regular file, is an error. The two default files in `/etc/ssh` are the exception: bssh ignores them then, as OpenSSH does, and `-v` shows it.
+A line with a key that cannot be read gives a warning if the host has another line with a readable key. A `@revoked` line may have a host certificate instead of a key, and then counts for the key in it. In every other line, a certificate is a key that cannot be read. A file that exists but cannot be read, or is not a regular file, is an error. The two default files in `/etc/ssh` are the exception: bssh ignores them then, as OpenSSH does, and `-v` shows it.
 
 These differences from OpenSSH are intended:
 
@@ -1137,7 +1137,11 @@ These differences from OpenSSH are intended:
 - A tab may follow a marker, also if there are spaces later in the line.
 - A hashed name may be one of several names, and a pattern may be longer than 1023 characters.
 - A host that only has keys that cannot be read is not an unknown host.
-- `CheckHostIP` also applies to loopback addresses.
+- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`.
+- If no line has `[host]:port`, bssh asks the server first for the types of the keys that `host` without the port has.
+- A host certificate of an authority that no line trusts is worth as much as its key: it is refused if `[host]:port` has only other keys, also if `host` without the port has this one. A certificate that is not valid is refused if its authority is trusted, except with `StrictHostKeyChecking no`.
+
+bssh asks a server for its host certificate first. If the host has no `@cert-authority` line, but a key of another type, bssh only asks for certificates of the known types, so that the known key can be compared.
 
 ### Additional Authentication Options
 
