@@ -21,7 +21,7 @@ use russh::client::AuthResult;
 use russh::keys::ssh_key::public::KeyData;
 use russh::{MethodKind, MethodSet};
 
-use super::authentication::AgentHistory;
+use super::authentication::{AgentHistory, AuthMethod};
 use super::login_prompt::LoginPrompter;
 
 /// The server's answer to one authentication attempt.
@@ -64,6 +64,8 @@ pub(super) struct AuthSession {
     pub(super) prompted: bool,
     pub(super) password_attempts: u32,
     pub(super) keyboard_interactive_attempts: u32,
+    /// How many attempts ended with partial success.
+    accepted_methods: usize,
 }
 
 impl AuthSession {
@@ -76,7 +78,19 @@ impl AuthSession {
             prompted: false,
             password_attempts: 0,
             keyboard_interactive_attempts: 0,
+            accepted_methods: 0,
         }
+    }
+
+    /// Whether the server has refused `method` at this point of the login, on
+    /// this connection or the one before.
+    pub(super) fn was_refused(&self, method: &AuthMethod) -> bool {
+        super::login_wait::was_refused(self.accepted_methods, method)
+    }
+
+    /// Do not try `method` again on the second connection to this server.
+    pub(super) fn note_refused(&self, method: &AuthMethod) {
+        super::login_wait::note_refused(self.accepted_methods, method);
     }
 
     /// Note the server's answer and turn it into the outcome of the attempt.
@@ -89,7 +103,11 @@ impl AuthSession {
             return AttemptOutcome::Success;
         };
         self.offered = Some(remaining.clone());
+        if !self.is_disconnected() {
+            super::login_wait::note_answer();
+        }
         if partial_success {
+            self.accepted_methods += 1;
             AttemptOutcome::Partial { remaining }
         } else {
             AttemptOutcome::Rejected { remaining, reason }

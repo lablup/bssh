@@ -28,6 +28,11 @@ use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Server};
 use tokio::net::TcpListener;
 
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
+
+use known_hosts::without_known_hosts;
+
 const AUTH_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
@@ -81,7 +86,7 @@ async fn authentication_is_not_bounded_by_connect_timeout() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::new().with_connect_timeout(Some(1)),
+        &without_known_hosts(SshConnectionConfig::new().with_connect_timeout(Some(1))),
     )
     .await;
     let elapsed = started.elapsed();
@@ -102,6 +107,7 @@ async fn authentication_is_not_bounded_by_connect_timeout() {
 async fn cli_connect_timeout_does_not_bound_authentication() {
     let (address, server) = start_slow_auth_server().await;
     let password = Arc::new(Password::new("test".to_string()).expect("password"));
+    let connection = without_known_hosts(SshConnectionConfig::default());
     let config = ConnectionConfig {
         key_path: None,
         strict_mode: Some(StrictHostKeyChecking::No),
@@ -112,7 +118,7 @@ async fn cli_connect_timeout_does_not_bound_authentication() {
         timeout_seconds: None,
         connect_timeout_seconds: Some(1),
         jump_hosts_spec: None,
-        ssh_connection_config: None,
+        ssh_connection_config: Some(&connection),
         ssh_connection_config_resolver: None,
         session_policy: None,
         ssh_password: Some(password),
@@ -147,7 +153,7 @@ async fn black_holed_first_address_falls_through_to_the_working_one() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::new().with_connect_timeout(Some(1)),
+        &without_known_hosts(SshConnectionConfig::new().with_connect_timeout(Some(1))),
     )
     .await;
     let elapsed = started.elapsed();

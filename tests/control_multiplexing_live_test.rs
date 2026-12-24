@@ -24,6 +24,11 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
+
+use known_hosts::without_known_hosts;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -157,7 +162,7 @@ async fn two_passengers_share_exactly_one_authenticated_transport() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::default().with_compression(true),
+        &without_known_hosts(SshConnectionConfig::default().with_compression(true)),
     )
     .await
     .expect("authenticate control master");
@@ -302,7 +307,7 @@ async fn exit_immediately_cancels_active_passengers() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::default(),
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await
     .expect("authenticate control master");
@@ -350,7 +355,7 @@ async fn control_persist_timeout_resets_after_a_new_passenger() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::default(),
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await
     .expect("authenticate control master");

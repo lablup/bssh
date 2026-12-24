@@ -21,6 +21,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
+
+use known_hosts::without_known_hosts;
+
 /// Check if SSH is available and can connect to localhost
 fn can_ssh_to_localhost() -> bool {
     // Check if SSH server is running and we can connect to localhost
@@ -52,8 +57,7 @@ fn can_ssh_to_localhost() -> bool {
 ///
 /// The probe disables host key checking, so the executor must too: otherwise
 /// a stale `localhost` entry in the user's known_hosts passes the probe and
-/// then fails every transfer. It also keeps the tests from recording
-/// `localhost` and `127.0.0.1` keys in the user's known_hosts.
+/// then fails every transfer.
 fn localhost_executor(nodes: Vec<Node>, max_parallel: usize) -> ParallelExecutor {
     // Try to find an SSH key - use None if not found (will try SSH agent)
     let ssh_key = dirs::home_dir().and_then(|h| {
@@ -70,7 +74,9 @@ fn localhost_executor(nodes: Vec<Node>, max_parallel: usize) -> ParallelExecutor
         ..Default::default()
     };
     ParallelExecutor::new_with_strict_mode(nodes, max_parallel, ssh_key, StrictHostKeyChecking::No)
-        .with_ssh_connection_config(SshConnectionConfig::default().with_auth_policy(policy))
+        .with_ssh_connection_config(without_known_hosts(
+            SshConnectionConfig::default().with_auth_policy(policy),
+        ))
 }
 
 #[tokio::test]
