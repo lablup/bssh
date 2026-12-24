@@ -64,12 +64,46 @@ const MAX_SUDO_PROMPT_BUFFER_SIZE: usize = 64 * 1024;
 /// Set to 10 to support reasonable multi-sudo command chains.
 const MAX_SUDO_PASSWORD_SENDS: u32 = 10;
 
+/// The most in one piece of output. The queues between a command and what
+/// prints its output are bounded by the number of pieces, and a control master
+/// refuses to pass on a piece larger than `MAX_CONTROL_DATA_BYTES`.
+const MAX_OUTPUT_CHUNK: usize = 32 * 1024;
+
+/// Keep the end of `text`, where a prompt is, so that it does not grow.
+fn keep_prompt_buffer(text: &mut String) {
+    if text.len() > MAX_SUDO_PROMPT_BUFFER_SIZE {
+        let start = text.ceil_char_boundary(text.len() - MAX_SUDO_PROMPT_BUFFER_SIZE);
+        *text = text[start..].to_string();
+        tracing::debug!(
+            "Sudo prompt buffer exceeded limit, truncated to {} bytes",
+            text.len()
+        );
+    }
+}
+
 /// Forward one command event without making receiver lifetime part of the SSH result.
+///
+/// The SSH library joins the messages that wait, so output may come in pieces of
+/// a whole channel window. It is passed on in smaller ones.
 ///
 /// A pager or pipeline such as `head` may close its read end before the remote
 /// command reports an exit status. Continue draining the SSH channel in that
 /// case so a local consumer decision is not misreported as a command failure.
 async fn forward_command_output(sender: &Sender<CommandOutput>, output: CommandOutput) -> bool {
+    let (mut data, piece): (_, fn(Bytes) -> CommandOutput) = match output {
+        CommandOutput::StdOut(data) => (data, CommandOutput::StdOut),
+        CommandOutput::StdErr(data) => (data, CommandOutput::StdErr),
+        other => return forward_piece(sender, other).await,
+    };
+    while data.len() > MAX_OUTPUT_CHUNK {
+        if !forward_piece(sender, piece(data.split_to(MAX_OUTPUT_CHUNK))).await {
+            return false;
+        }
+    }
+    forward_piece(sender, piece(data)).await
+}
+
+async fn forward_piece(sender: &Sender<CommandOutput>, output: CommandOutput) -> bool {
     match sender.try_send(output) {
         Ok(()) => true,
         Err(tokio::sync::mpsc::error::TrySendError::Full(output)) => {
@@ -643,17 +677,7 @@ impl Client {
                     let text = String::from_utf8_lossy(data);
                     accumulated_output.push_str(&text);
 
-                    // Enforce buffer size limit to prevent unbounded memory growth
-                    if accumulated_output.len() > MAX_SUDO_PROMPT_BUFFER_SIZE {
-                        // Keep only the last MAX_SUDO_PROMPT_BUFFER_SIZE bytes
-                        // This ensures we can still detect sudo prompts at the end
-                        let truncate_at = accumulated_output.len() - MAX_SUDO_PROMPT_BUFFER_SIZE;
-                        accumulated_output = accumulated_output[truncate_at..].to_string();
-                        tracing::debug!(
-                            "Sudo prompt buffer exceeded limit, truncated to {} bytes",
-                            MAX_SUDO_PROMPT_BUFFER_SIZE
-                        );
-                    }
+                    keep_prompt_buffer(&mut accumulated_output);
 
                     // Send output to streaming channel
                     if output_receiver_open {
@@ -715,16 +739,7 @@ impl Client {
                     let text = String::from_utf8_lossy(data);
                     accumulated_output.push_str(&text);
 
-                    // Enforce buffer size limit to prevent unbounded memory growth
-                    if accumulated_output.len() > MAX_SUDO_PROMPT_BUFFER_SIZE {
-                        // Keep only the last MAX_SUDO_PROMPT_BUFFER_SIZE bytes
-                        let truncate_at = accumulated_output.len() - MAX_SUDO_PROMPT_BUFFER_SIZE;
-                        accumulated_output = accumulated_output[truncate_at..].to_string();
-                        tracing::debug!(
-                            "Sudo prompt buffer exceeded limit (stderr), truncated to {} bytes",
-                            MAX_SUDO_PROMPT_BUFFER_SIZE
-                        );
-                    }
+                    keep_prompt_buffer(&mut accumulated_output);
 
                     if output_receiver_open {
                         output_receiver_open =
@@ -911,6 +926,37 @@ mod tests {
         .await;
 
         assert!(!receiver_open);
+    }
+
+    /// The cut can be within a character.
+    #[test]
+    fn the_prompt_buffer_keeps_the_end_of_any_text() {
+        for prompt in ["password: ", "password:", "password"] {
+            let mut text = "가".repeat(MAX_SUDO_PROMPT_BUFFER_SIZE / 3) + prompt;
+            keep_prompt_buffer(&mut text);
+            assert!(text.len() <= MAX_SUDO_PROMPT_BUFFER_SIZE);
+            assert!(text.len() > MAX_SUDO_PROMPT_BUFFER_SIZE - 3);
+            assert!(text.starts_with('가') && text.ends_with(prompt));
+        }
+    }
+
+    /// The SSH library joins the messages that wait, up to a whole window.
+    #[tokio::test]
+    async fn output_is_passed_on_in_small_chunks() {
+        let content: Vec<u8> = (0..1_000_000).map(|index| (index / 7) as u8).collect();
+        let (sender, mut receiver) = channel(1);
+        let output = CommandOutput::StdErr(Bytes::from(content.clone()));
+        let send = tokio::spawn(async move { forward_command_output(&sender, output).await });
+        let mut received = Vec::new();
+        while let Some(output) = receiver.recv().await {
+            let CommandOutput::StdErr(data) = output else {
+                panic!("{output:?}");
+            };
+            assert!((1..=32 * 1024).contains(&data.len()), "{}", data.len());
+            received.extend_from_slice(&data);
+        }
+        assert!(received == content);
+        assert!(send.await.unwrap());
     }
 
     fn v4(s: &str) -> SocketAddr {

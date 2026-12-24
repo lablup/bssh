@@ -365,6 +365,35 @@ async fn a_slow_reader_gets_all_output() {
     assert_eq!(client.exit_code().await, Some(7));
 }
 
+/// Sessions over the connection of a control master, of which one is not read
+/// for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_connection_passes_both_directions() {
+    // More than a window. The way through the control socket is slow.
+    const SHARED: usize = 3_000_000;
+    let (work, server) = echo_host().await;
+    let socket = work.root.join("control");
+    let path = format!("ControlPath={}", socket.display());
+    let _master = Client::start(&work, &["-o", "ControlMaster=yes", "-o", &path, "-N", "a"]);
+    wait_until(|| socket.exists()).await;
+
+    let mut unread = Client::start(&work, &["-o", &path, "a", "print"]);
+    wait_until(|| server.printed.load(Ordering::SeqCst) > 1_000_000).await;
+    let args = ["-o", &path, "a", "echo"];
+    let (status, output) = run_with_input(&work, &args, content(SHARED)).await;
+    assert!(output == content(SHARED), "{} bytes", output.len());
+    assert_eq!(status, Some(7));
+
+    let mut stdout = unread.stdout.take().unwrap();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut output = vec![0; SHARED];
+        stdout.read_exact(&mut output).unwrap();
+        output
+    });
+    let output = timeout(LIMIT, read).await.unwrap().unwrap();
+    assert!(output == content(SHARED));
+}
+
 /// A shell, with and without a terminal at the server, gets a large input and
 /// its end.
 #[tokio::test(flavor = "multi_thread")]
