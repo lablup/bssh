@@ -26,7 +26,6 @@ use crate::node::Node;
 use crate::pty::PtyConfig;
 use crate::security::Password;
 use crate::ssh::SessionPolicy;
-use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::{
     AgentForwardingLease, Client, SshConnectionConfig, SshConnectionConfigResolver,
 };
@@ -63,7 +62,6 @@ pub struct InteractiveCommand {
     pub ssh_password: Option<Arc<Password>>,
     #[cfg(target_os = "macos")]
     pub use_keychain: bool,
-    pub strict_mode: StrictHostKeyChecking,
     /// Explicit CLI jump-host override. Per-host ssh_config and YAML fallback
     /// are selected by `ssh_connection_config_resolver`.
     pub jump_hosts: Option<String>,

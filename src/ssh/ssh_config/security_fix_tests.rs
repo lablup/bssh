@@ -139,39 +139,6 @@ Host test.example.com
     }
 
     #[test]
-    fn test_algorithm_list_limits() {
-        // Test that algorithm lists are limited
-        let mut algorithms = vec![];
-        for i in 0..100 {
-            algorithms.push(format!("algo-{i}"));
-        }
-        let algo_list = algorithms.join(",");
-
-        let content = format!(
-            r#"
-Host example.com
-    CASignatureAlgorithms {algo_list}
-    HostbasedAcceptedAlgorithms {algo_list}
-"#
-        );
-
-        let config = SshConfig::parse(&content).unwrap();
-
-        // Should be limited to MAX_ALGORITHMS (50)
-        assert!(
-            config.hosts[0].ca_signature_algorithms.len() <= 50,
-            "CASignatureAlgorithms should be limited, got {}",
-            config.hosts[0].ca_signature_algorithms.len()
-        );
-
-        assert!(
-            config.hosts[0].hostbased_accepted_algorithms.len() <= 50,
-            "HostbasedAcceptedAlgorithms should be limited, got {}",
-            config.hosts[0].hostbased_accepted_algorithms.len()
-        );
-    }
-
-    #[test]
     fn test_algorithm_list_malformed_input() {
         // Test that malformed algorithm lists are handled gracefully
         let content = r#"

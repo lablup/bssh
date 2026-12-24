@@ -330,7 +330,10 @@ fn signature_algorithm_modifiers_resolve_against_independent_defaults() {
 #[test]
 fn signature_algorithm_policy_rejects_unknown_names_and_empty_results() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-    let unknown = SshConfig::parse("CASignatureAlgorithms +not-a-real-key\n").unwrap();
+    let error = SshConfig::parse("CASignatureAlgorithms +not-a-real-key\n").unwrap_err();
+    assert!(format!("{error:#}").contains("unsupported CA signature algorithm"));
+
+    let unknown = SshConfig::parse("HostbasedAcceptedAlgorithms +not-a-real-key\n").unwrap();
     let error = render_resolved_config("host", &unknown.find_host_config("host")).unwrap_err();
     assert!(
         error

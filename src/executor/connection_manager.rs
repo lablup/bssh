@@ -32,7 +32,8 @@ use crate::ssh::{
 #[derive(Clone)]
 pub(crate) struct ExecutionConfig<'a> {
     pub key_path: Option<&'a str>,
-    pub strict_mode: StrictHostKeyChecking,
+    /// Overrides the mode in `ssh_connection_config`.
+    pub strict_mode: Option<StrictHostKeyChecking>,
     pub use_agent: bool,
     pub use_password: bool,
     #[cfg(target_os = "macos")]
@@ -71,12 +72,13 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
     // Resolve ProxyJump against the original ssh_config alias, before HostName
     // expansion. CLI remains authoritative.
     let effective_jump_hosts =
-        resolve_effective_jump_hosts(config.jump_hosts, config.ssh_config, node.config_host());
+        resolve_effective_jump_hosts(config.jump_hosts, config.ssh_config, &node);
 
     let session_policy = config
         .ssh_config
         .map(|ssh_config| {
-            let effective = ssh_config.find_host_config(node.config_host());
+            let effective =
+                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
             SessionPolicy::resolve_with_jump_spec(
                 &effective,
                 &node,
@@ -90,7 +92,7 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
 
     let connection_config = ConnectionConfig {
         key_path,
-        strict_mode: Some(config.strict_mode),
+        strict_mode: config.strict_mode,
         use_agent: config.use_agent,
         use_password: config.use_password,
         #[cfg(target_os = "macos")]
@@ -148,7 +150,7 @@ pub(crate) async fn upload_to_node(
     local_path: &Path,
     remote_path: &str,
     key_path: Option<&str>,
-    strict_mode: StrictHostKeyChecking,
+    strict_mode: Option<StrictHostKeyChecking>,
     use_agent: bool,
     use_password: bool,
     jump_hosts: Option<&str>,
@@ -162,8 +164,7 @@ pub(crate) async fn upload_to_node(
 
     let key_path = key_path.map(Path::new);
 
-    let effective_jump_hosts =
-        resolve_effective_jump_hosts(jump_hosts, ssh_config, node.config_host());
+    let effective_jump_hosts = resolve_effective_jump_hosts(jump_hosts, ssh_config, &node);
 
     // Check if the local path is a directory
     if local_path.is_dir() {
@@ -172,7 +173,7 @@ pub(crate) async fn upload_to_node(
                 local_path,
                 remote_path,
                 key_path,
-                Some(strict_mode),
+                strict_mode,
                 use_agent,
                 use_password,
                 effective_jump_hosts.as_deref(),
@@ -188,7 +189,7 @@ pub(crate) async fn upload_to_node(
                 local_path,
                 remote_path,
                 key_path,
-                Some(strict_mode),
+                strict_mode,
                 use_agent,
                 use_password,
                 effective_jump_hosts.as_deref(),
@@ -208,7 +209,7 @@ pub(crate) async fn download_from_node(
     remote_path: &str,
     local_path: &Path,
     key_path: Option<&str>,
-    strict_mode: StrictHostKeyChecking,
+    strict_mode: Option<StrictHostKeyChecking>,
     use_agent: bool,
     use_password: bool,
     jump_hosts: Option<&str>,
@@ -222,8 +223,7 @@ pub(crate) async fn download_from_node(
 
     let key_path = key_path.map(Path::new);
 
-    let effective_jump_hosts =
-        resolve_effective_jump_hosts(jump_hosts, ssh_config, node.config_host());
+    let effective_jump_hosts = resolve_effective_jump_hosts(jump_hosts, ssh_config, &node);
 
     // This function handles both files and directories
     // The caller should check if it's a directory and use the appropriate method
@@ -232,7 +232,7 @@ pub(crate) async fn download_from_node(
             remote_path,
             local_path,
             key_path,
-            Some(strict_mode),
+            strict_mode,
             use_agent,
             use_password,
             effective_jump_hosts.as_deref(),
@@ -253,7 +253,7 @@ pub async fn download_dir_from_node(
     remote_path: &str,
     local_path: &Path,
     key_path: Option<&str>,
-    strict_mode: StrictHostKeyChecking,
+    strict_mode: Option<StrictHostKeyChecking>,
     use_agent: bool,
     use_password: bool,
     jump_hosts: Option<&str>,
@@ -267,15 +267,14 @@ pub async fn download_dir_from_node(
 
     let key_path = key_path.map(Path::new);
 
-    let effective_jump_hosts =
-        resolve_effective_jump_hosts(jump_hosts, ssh_config, node.config_host());
+    let effective_jump_hosts = resolve_effective_jump_hosts(jump_hosts, ssh_config, &node);
 
     client
         .download_dir_with_jump_hosts(
             remote_path,
             local_path,
             key_path,
-            Some(strict_mode),
+            strict_mode,
             use_agent,
             use_password,
             effective_jump_hosts.as_deref(),
@@ -298,13 +297,17 @@ pub async fn download_dir_from_node(
 fn resolve_effective_jump_hosts(
     cli_jump_hosts: Option<&str>,
     ssh_config: Option<&SshConfig>,
-    config_host: &str,
+    node: &Node,
 ) -> Option<String> {
     if let Some(jump_hosts) = cli_jump_hosts {
         return Some(normalize_jump_hosts(jump_hosts));
     }
     ssh_config
-        .and_then(|config| config.get_proxy_jump(config_host))
+        .and_then(|config| {
+            config
+                .find_host_config_with_user(node.config_host(), node.config_user())
+                .proxy_jump
+        })
         .map(|jump_hosts| normalize_jump_hosts(&jump_hosts))
 }
 
@@ -325,6 +328,10 @@ mod tests {
     use super::*;
     use crate::ssh::tokio_client::select_proxy_jump;
 
+    fn node(host: &str) -> Node {
+        Node::new(host.to_string(), 22, "user".to_string()).with_default_user(true)
+    }
+
     fn selected_jump_with_yaml_fallback(
         cli_jump: Option<&str>,
         ssh_config: &SshConfig,
@@ -335,7 +342,8 @@ mod tests {
             .with_cli_proxy_jump(cli_jump.map(str::to_owned))
             .with_yaml_proxy_jump(Some(yaml_jump.to_string()));
         let target_config = resolver.resolve_for_host("target-alias");
-        let explicit = resolve_effective_jump_hosts(cli_jump, Some(ssh_config), "target-alias");
+        let explicit =
+            resolve_effective_jump_hosts(cli_jump, Some(ssh_config), &node("target-alias"));
         select_proxy_jump(explicit.as_deref(), target_config.proxy_mode.as_ref()).map(str::to_owned)
     }
 
@@ -400,7 +408,7 @@ Host effective-target
             .with_original_host("target-alias".to_string());
 
         assert_eq!(
-            resolve_effective_jump_hosts(None, Some(&ssh_config), node.config_host()),
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node),
             Some("alias-bastion".to_string())
         );
     }
@@ -419,7 +427,7 @@ Host example.com
         let result = resolve_effective_jump_hosts(
             Some("cli-bastion.example.com"),
             Some(&ssh_config),
-            "example.com",
+            &node("example.com"),
         );
         assert_eq!(result, Some("cli-bastion.example.com".to_string()));
 
@@ -427,7 +435,7 @@ Host example.com
         // ssh_config fallback to become active again.
         for direct in ["none", "direct", " NONE "] {
             assert_eq!(
-                resolve_effective_jump_hosts(Some(direct), Some(&ssh_config), "example.com"),
+                resolve_effective_jump_hosts(Some(direct), Some(&ssh_config), &node("example.com")),
                 Some(String::new())
             );
         }
@@ -443,7 +451,7 @@ Host example.com
 "#;
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "example.com");
+        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), &node("example.com"));
         assert_eq!(result, Some("bastion.example.com".to_string()));
     }
 
@@ -453,7 +461,7 @@ Host example.com
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let ssh_config = SshConfig::new();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "example.com");
+        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), &node("example.com"));
         assert_eq!(result, None);
     }
 
@@ -461,7 +469,7 @@ Host example.com
     #[test]
     fn test_resolve_effective_jump_hosts_no_ssh_config() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let result = resolve_effective_jump_hosts(None, None, "example.com");
+        let result = resolve_effective_jump_hosts(None, None, &node("example.com"));
         assert_eq!(result, None);
     }
 
@@ -475,7 +483,8 @@ Host internal.example.com
 "#;
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "internal.example.com");
+        let result =
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("internal.example.com"));
         assert_eq!(
             result,
             Some("jump1.example.com,jump2.example.com".to_string())
@@ -492,7 +501,8 @@ Host internal.example.com
 "#;
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "internal.example.com");
+        let result =
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("internal.example.com"));
         assert_eq!(result, Some("bastion.example.com:2222".to_string()));
     }
 
@@ -506,7 +516,8 @@ Host internal.example.com
 "#;
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "internal.example.com");
+        let result =
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("internal.example.com"));
         assert_eq!(result, Some("admin@bastion.example.com:2222".to_string()));
     }
 
@@ -525,12 +536,15 @@ Host *.internal.example.com
 
         // OpenSSH uses the first value obtained, so put the exact host first.
         let result =
-            resolve_effective_jump_hosts(None, Some(&ssh_config), "db.internal.example.com");
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("db.internal.example.com"));
         assert_eq!(result, Some("db-gateway.example.com".to_string()));
 
         // Should match wildcard pattern
-        let result =
-            resolve_effective_jump_hosts(None, Some(&ssh_config), "web.internal.example.com");
+        let result = resolve_effective_jump_hosts(
+            None,
+            Some(&ssh_config),
+            &node("web.internal.example.com"),
+        );
         assert_eq!(result, Some("gateway.example.com".to_string()));
     }
 
@@ -545,7 +559,8 @@ Host *.internal.example.com
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
         // Should not match - different domain
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "external.example.com");
+        let result =
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("external.example.com"));
         assert_eq!(result, None);
     }
 
@@ -565,7 +580,7 @@ Host *.example.com
             let ssh_config = SshConfig::parse(&ssh_config_content).unwrap();
 
             let result =
-                resolve_effective_jump_hosts(None, Some(&ssh_config), "direct.example.com");
+                resolve_effective_jump_hosts(None, Some(&ssh_config), &node("direct.example.com"));
             assert_eq!(result.as_deref(), Some(""), "value={directive}");
             assert!(
                 crate::jump::parse_jump_hosts(result.as_deref().unwrap())
@@ -582,7 +597,7 @@ Host *.example.com
         ssh_config: &SshConfig,
         resolver: &SshConnectionConfigResolver,
     ) -> Vec<(&'static str, anyhow::Error)> {
-        let target_config = resolver.resolve_for_host(node.config_host());
+        let target_config = resolver.resolve_for_node(&node);
         let password = Arc::new(Password::new("test-password".to_string()).unwrap());
         let temp_dir = tempfile::TempDir::new().unwrap();
         let upload_file = temp_dir.path().join("upload.txt");
@@ -591,7 +606,7 @@ Host *.example.com
 
         let execution_config = ExecutionConfig {
             key_path: None,
-            strict_mode: StrictHostKeyChecking::AcceptNew,
+            strict_mode: None,
             use_agent: false,
             use_password: true,
             #[cfg(target_os = "macos")]
@@ -620,7 +635,7 @@ Host *.example.com
                 local_path,
                 "/tmp/remote",
                 None,
-                StrictHostKeyChecking::AcceptNew,
+                None,
                 false,
                 true,
                 cli_jump,
@@ -640,7 +655,7 @@ Host *.example.com
             "/tmp/remote-file",
             &temp_dir.path().join("download.txt"),
             None,
-            StrictHostKeyChecking::AcceptNew,
+            None,
             false,
             true,
             cli_jump,
@@ -659,7 +674,7 @@ Host *.example.com
             "/tmp/remote-dir",
             &temp_dir.path().join("download-dir"),
             None,
-            StrictHostKeyChecking::AcceptNew,
+            None,
             false,
             true,
             cli_jump,
@@ -754,7 +769,8 @@ Host production.internal
 "#;
         let ssh_config = SshConfig::parse(ssh_config_content).unwrap();
 
-        let result = resolve_effective_jump_hosts(None, Some(&ssh_config), "production.internal");
+        let result =
+            resolve_effective_jump_hosts(None, Some(&ssh_config), &node("production.internal"));
         assert_eq!(
             result,
             Some(

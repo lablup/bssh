@@ -15,17 +15,19 @@ use bssh::ssh::ssh_config::{SshConfig, render_resolved_config};
 pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
     let mut config = match invocation.config_file.as_deref() {
         Some(path) if path.as_os_str() == "none" => SshConfig::new(),
-        Some(path) => SshConfig::load_explicit_for_config_dump_with_options(
+        Some(path) => SshConfig::load_explicit_for_config_dump_with_option_sources(
             path,
             &invocation.destination,
             &invocation.overrides,
+            &invocation.ssh_options,
         )
         .await
         .with_context(|| format!("Failed to load SSH config from {path:?}"))?,
         None => {
-            SshConfig::load_default_for_config_dump_with_options(
+            SshConfig::load_default_for_config_dump_with_option_sources(
                 &invocation.destination,
                 &invocation.overrides,
+                &invocation.ssh_options,
             )
             .await?
         }
@@ -36,7 +38,7 @@ pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
         .is_some_and(|path| path.as_os_str() == "none")
     {
         config
-            .apply_cli_options(&invocation.overrides)
+            .apply_cli_options_with_sources(&invocation.overrides, &invocation.ssh_options)
             .context("Failed to apply command-line SSH options")?;
     }
     if let Some(keyword) = config

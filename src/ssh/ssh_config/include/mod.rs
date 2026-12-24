@@ -20,22 +20,26 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::diagnostic::{escape_field, escape_path};
+use super::diagnostic::{escape_error, escape_field, escape_path, invalid_line};
+use super::types::ScopeId;
+use super::value::{split_keyword, tokenize};
 
 mod resolver;
 mod validation;
 
 // Re-export submodule items
 pub use resolver::{parse_include_line, resolve_include_pattern};
-pub(crate) use validation::read_config_file;
 #[allow(unused_imports)]
 pub use validation::validate_glob_pattern;
+pub(crate) use validation::{decode_config, read_config_file};
 
 /// Maximum include depth to prevent infinite recursion
 const MAX_INCLUDE_DEPTH: usize = 16;
 
-/// Maximum number of files that can be included (DoS prevention)
-const MAX_INCLUDED_FILES: usize = 100;
+/// Maximum number of files that can be included (DoS prevention). A directory
+/// with one file per host is common, and with several hosts a configuration
+/// that cannot be read stops the run.
+const MAX_INCLUDED_FILES: usize = 10_000;
 
 /// Context for tracking include resolution state
 #[derive(Debug, Clone)]
@@ -46,6 +50,9 @@ pub struct IncludeContext {
     file_count: usize,
     /// Immutable OpenSSH origin for all nested relative Includes.
     pub anchor: PathBuf,
+    /// Where bssh looked for relative Includes of this file before it followed
+    /// OpenSSH. A match that is only there is reported.
+    former_anchor: Option<PathBuf>,
     /// Whether this source has OpenSSH's USERCONF tilde-expansion flag.
     allow_tilde: bool,
 }
@@ -63,6 +70,7 @@ impl IncludeContext {
             depth: 0,
             file_count: 0,
             anchor,
+            former_anchor: None,
             allow_tilde: true,
         }
     }
@@ -72,7 +80,37 @@ impl IncludeContext {
             depth: 0,
             file_count: 0,
             anchor,
+            former_anchor: None,
             allow_tilde,
+        }
+    }
+
+    /// Report relative Includes that match nothing, except in `directory`.
+    pub fn with_former_anchor(mut self, directory: PathBuf) -> Self {
+        self.former_anchor = (directory != self.anchor).then_some(directory);
+        self
+    }
+
+    /// Warn if `pattern`, which matched nothing, has a match in the former place.
+    async fn warn_about_former_match(&self, pattern: &str, file: &Path, line_number: usize) {
+        let Some(former_anchor) = &self.former_anchor else {
+            return;
+        };
+        if pattern.starts_with(['/', '~']) {
+            return;
+        }
+        let former = Self::with_anchor(former_anchor.clone(), self.allow_tilde);
+        if resolve_include_pattern(pattern, &former)
+            .await
+            .is_ok_and(|files| !files.is_empty())
+        {
+            crate::warningln!(
+                "Warning: Include '{}' at {}:{line_number} matches no file in {}, where relative paths start, but it does in {}, where bssh used to look. Those settings do not apply. Move the files or use an absolute path",
+                escape_field(pattern),
+                escape_path(file),
+                escape_path(&self.anchor),
+                escape_path(former_anchor),
+            );
         }
     }
 
@@ -109,6 +147,24 @@ impl IncludeContext {
     }
 }
 
+/// A `Host` or `Match` line. All blocks that belong to the same line of the
+/// source have the same `id`: an Include ends a block, and the lines after it
+/// start another one.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub id: ScopeId,
+    pub line: String,
+}
+
+impl Scope {
+    fn new(line: &str) -> Self {
+        Self {
+            id: ScopeId::new(),
+            line: line.to_string(),
+        }
+    }
+}
+
 /// Resolved include file with its content
 #[derive(Debug, Clone)]
 pub struct IncludedFile {
@@ -127,19 +183,23 @@ pub struct IncludedFile {
     pub precomputed_matches: Vec<Option<bool>>,
     /// Per-line record of whether Match parsing requested a final pass.
     pub precomputed_final_requests: Vec<Option<bool>>,
+    /// Which `Host` or `Match` line of the source each such line stands for.
+    pub scope_ids: Vec<Option<ScopeId>>,
     /// Cumulative state of the parent scope at the Include site.
     pub precomputed_scope_active: Option<bool>,
     /// Host/Match scopes that guarded entry into this included file.
-    pub scope_guards: Vec<String>,
+    pub scope_guards: Vec<Scope>,
 }
 
 /// Resolve Include directives and collect all configuration files
 /// Processes files in the order they appear, inserting included files at Include directive locations
+#[cfg(test)]
 pub async fn resolve_includes(config_path: &Path, content: &str) -> Result<Vec<IncludedFile>> {
     resolve_includes_for_host(config_path, content, None).await
 }
 
 /// Resolve Includes with `%h` bound to the destination being inspected.
+#[cfg(test)]
 pub async fn resolve_includes_for_host(
     config_path: &Path,
     content: &str,
@@ -153,6 +213,7 @@ pub async fn resolve_includes_for_host(
 }
 
 /// Resolve Includes relative to an immutable OpenSSH origin directory.
+#[cfg(test)]
 pub(crate) async fn resolve_includes_for_host_at(
     config_path: &Path,
     content: &str,
@@ -182,22 +243,41 @@ pub(crate) async fn resolve_includes_for_host_at_pass(
     final_pass: bool,
     allow_tilde: bool,
 ) -> Result<Vec<IncludedFile>> {
-    let mut context = IncludeContext::with_anchor(anchor, allow_tilde);
-    let mut expansion = IncludeExpansionState::new(hostname, initial_config, final_pass);
+    let expansion = IncludeExpansionState::new(hostname, initial_config, final_pass);
+    let context = IncludeContext::with_anchor(anchor, allow_tilde);
+    resolve_top_level_file(config_path, content, context, expansion).await
+}
 
-    // Process the main file with includes
+/// Resolve Includes for any number of hosts.
+pub(crate) async fn resolve_includes_for_all_hosts(
+    config_path: &Path,
+    content: &str,
+    context: IncludeContext,
+) -> Result<Vec<IncludedFile>> {
+    let initial_config = super::types::SshHostConfig::default();
+    let expansion = IncludeExpansionState::new(None, &initial_config, false);
+    resolve_top_level_file(config_path, content, context, expansion).await
+}
+
+async fn resolve_top_level_file(
+    config_path: &Path,
+    content: &str,
+    mut context: IncludeContext,
+    mut expansion: IncludeExpansionState,
+) -> Result<Vec<IncludedFile>> {
     process_file_with_includes(
         config_path,
         content,
         &mut context,
         &mut expansion,
-        "Host *",
+        &Scope::new("Host *"),
         &[],
         true,
         None,
         None,
     )
     .await
+    .map_err(escape_error)
 }
 
 #[derive(Debug)]
@@ -243,8 +323,8 @@ async fn process_file_with_includes(
     content: &str,
     context: &mut IncludeContext,
     expansion: &mut IncludeExpansionState,
-    inherited_scope: &str,
-    scope_guards: &[String],
+    inherited_scope: &Scope,
+    scope_guards: &[Scope],
     inherited_active: bool,
     inherited_match_result: Option<bool>,
     inherited_final_request: Option<bool>,
@@ -254,7 +334,8 @@ async fn process_file_with_includes(
     let mut current_source_lines = Vec::new();
     let mut current_precomputed_matches = Vec::new();
     let mut current_precomputed_final_requests = Vec::new();
-    let mut active_scope = inherited_scope.to_string();
+    let mut current_scope_ids = Vec::new();
+    let mut active_scope = inherited_scope.clone();
     let mut scope_active = inherited_active;
     let mut active_match_result = inherited_match_result;
     let mut active_final_request = inherited_final_request;
@@ -264,9 +345,10 @@ async fn process_file_with_includes(
     for (line_number, line) in content.lines().enumerate() {
         let line_number = line_number + 1; // 1-indexed for error messages
         let trimmed = line.trim();
+        let position = || invalid_line(file_path, line_number);
 
         // Check for Include directive
-        if let Some(patterns) = parse_include_line(trimmed)? {
+        if let Some(patterns) = parse_include_line(trimmed).with_context(position)? {
             // Save current accumulated content as an IncludedFile (if not empty)
             if !current_content.is_empty() {
                 result.push(IncludedFile {
@@ -275,6 +357,7 @@ async fn process_file_with_includes(
                     source_lines: current_source_lines.clone(),
                     precomputed_matches: current_precomputed_matches.clone(),
                     precomputed_final_requests: current_precomputed_final_requests.clone(),
+                    scope_ids: std::mem::take(&mut current_scope_ids),
                     precomputed_scope_active: expansion
                         .original_hostname
                         .as_ref()
@@ -289,8 +372,11 @@ async fn process_file_with_includes(
 
             // Process each Include pattern
             for pattern in patterns {
-                let expanded_environment = expand_include_environment(&pattern)?;
-                let expanded_pattern = expand_include_percent(&expanded_environment, expansion)?;
+                let expanded_environment =
+                    expand_include_environment(&pattern).with_context(position)?;
+                let (expanded_pattern, needs_destination) =
+                    expand_include_percent(&expanded_environment, expansion)
+                        .with_context(position)?;
                 let resolved_files = resolve_include_pattern(&expanded_pattern, context)
                     .await
                     .with_context(|| {
@@ -301,6 +387,21 @@ async fn process_file_with_includes(
                             escape_path(file_path)
                         )
                     })?;
+                if needs_destination && !resolved_files.is_empty() {
+                    // Without these files, a jump host or a strict check of a
+                    // host could be missing.
+                    let error = anyhow::anyhow!(
+                        "Include '{}' has a different file for each host, which only works with one destination. Put the settings into Host blocks, or use another file with -F",
+                        escape_field(&pattern)
+                    );
+                    return Err(error.context(position()));
+                }
+
+                if resolved_files.is_empty() {
+                    context
+                        .warn_about_former_match(&expanded_pattern, file_path, line_number)
+                        .await;
+                }
 
                 // Process each resolved file recursively
                 for include_path in resolved_files {
@@ -355,33 +456,27 @@ async fn process_file_with_includes(
             }
             pending_scope_restore = true;
         } else {
+            let keyword = split_keyword(trimmed).0;
+            let starts_scope = matches!(keyword.as_str(), "host" | "match");
             if pending_initial_scope && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let lower = trimmed.to_ascii_lowercase();
-                let starts_new_scope = lower.starts_with("host ")
-                    || lower.starts_with("host=")
-                    || lower.starts_with("match ")
-                    || lower.starts_with("match=");
-                if !starts_new_scope {
-                    current_content.push_str(inherited_scope);
+                if !starts_scope {
+                    current_content.push_str(&inherited_scope.line);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
                     current_precomputed_matches.push(inherited_match_result);
                     current_precomputed_final_requests.push(inherited_final_request);
+                    current_scope_ids.push(Some(inherited_scope.id));
                 }
                 pending_initial_scope = false;
             }
             if pending_scope_restore && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let lower = trimmed.to_ascii_lowercase();
-                let starts_new_scope = lower.starts_with("host ")
-                    || lower.starts_with("host=")
-                    || lower.starts_with("match ")
-                    || lower.starts_with("match=");
-                if !starts_new_scope {
-                    current_content.push_str(&active_scope);
+                if !starts_scope {
+                    current_content.push_str(&active_scope.line);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
                     current_precomputed_matches.push(active_match_result);
                     current_precomputed_final_requests.push(active_final_request);
+                    current_scope_ids.push(Some(active_scope.id));
                 }
                 pending_scope_restore = false;
             }
@@ -389,18 +484,13 @@ async fn process_file_with_includes(
             current_content.push_str(line);
             current_content.push('\n');
             current_source_lines.push(line_number);
-            let lower = trimmed.to_ascii_lowercase();
             let mut precomputed_match = None;
             let mut precomputed_final_request = None;
-            if lower.starts_with("host ")
-                || lower.starts_with("host=")
-                || lower.starts_with("match ")
-                || lower.starts_with("match=")
-            {
-                active_scope = trimmed.to_string();
-                let is_match = lower.starts_with("match ") || lower.starts_with("match=");
+            if starts_scope {
+                active_scope = Scope::new(trimmed);
+                let is_match = keyword == "match";
                 let evaluation = if inherited_active {
-                    scope_evaluation(trimmed, expansion)?
+                    scope_evaluation(trimmed, expansion).with_context(position)?
                 } else {
                     ScopeEvaluation::default()
                 };
@@ -413,10 +503,12 @@ async fn process_file_with_includes(
                 precomputed_match = active_match_result;
                 precomputed_final_request = active_final_request;
             } else if scope_active {
-                update_expansion_state(trimmed, expansion)?;
+                update_expansion_state(trimmed, expansion)
+                    .with_context(|| format!("{}: {}", position(), escape_field(trimmed)))?;
             }
             current_precomputed_matches.push(precomputed_match);
             current_precomputed_final_requests.push(precomputed_final_request);
+            current_scope_ids.push(starts_scope.then_some(active_scope.id));
         }
     }
 
@@ -428,6 +520,7 @@ async fn process_file_with_includes(
             source_lines: current_source_lines,
             precomputed_matches: current_precomputed_matches,
             precomputed_final_requests: current_precomputed_final_requests,
+            scope_ids: current_scope_ids,
             precomputed_scope_active: expansion
                 .original_hostname
                 .as_ref()
@@ -444,6 +537,7 @@ async fn process_file_with_includes(
             source_lines: (1..=content.lines().count()).collect(),
             precomputed_matches: vec![None; content.lines().count()],
             precomputed_final_requests: vec![None; content.lines().count()],
+            scope_ids: Vec::new(),
             precomputed_scope_active: expansion
                 .original_hostname
                 .as_ref()
@@ -468,9 +562,9 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
             requests_final: false,
         });
     };
-    let lower = line.trim_start().to_ascii_lowercase();
-    if lower.starts_with("host ") || lower.starts_with("host\t") || lower.starts_with("host=") {
-        let (_, patterns) = split_directive(line, 0)?;
+    let (keyword, value) = split_keyword(line);
+    if keyword == "host" {
+        let patterns = tokenize(value, 0)?;
         return Ok(ScopeEvaluation {
             matched: super::pattern::matches_host_pattern(original_hostname, &patterns),
             requests_final: false,
@@ -501,7 +595,15 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
 }
 
 fn update_expansion_state(line: &str, state: &mut IncludeExpansionState) -> Result<()> {
-    let (keyword, args) = split_directive(line, 0)?;
+    let (keyword, value) = split_keyword(line);
+    // Quotes in other lines, such as comments, do not have to be complete.
+    if !matches!(
+        keyword.as_str(),
+        "hostname" | "user" | "port" | "hostkeyalias" | "proxyjump"
+    ) {
+        return Ok(());
+    }
+    let args = tokenize(value, 0)?;
     if keyword == "hostname" && !state.hostname_obtained {
         let value = args.first().context("HostName requires a value")?;
         state.effective_hostname = Some(state.original_hostname.as_deref().map_or_else(
@@ -527,10 +629,17 @@ fn update_expansion_state(line: &str, state: &mut IncludeExpansionState) -> Resu
     Ok(())
 }
 
-fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Result<String> {
-    let Some(original) = state.original_hostname.as_deref() else {
-        return Ok(pattern.to_string());
-    };
+/// The tokens whose values depend on the destination.
+const DESTINATION_TOKENS: [char; 7] = ['C', 'h', 'j', 'k', 'n', 'p', 'r'];
+
+/// Expand the tokens of an Include path.
+///
+/// Without a destination, each token that depends on one becomes `*`, and the
+/// second value is true. The result then matches the files of all destinations.
+fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Result<(String, bool)> {
+    let original = state.original_hostname.as_deref().unwrap_or_default();
+    let has_destination = state.original_hostname.is_some();
+    let mut needs_destination = false;
     let context = super::match_directive::MatchContext::with_original_hostname(
         state
             .effective_hostname
@@ -542,9 +651,14 @@ fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Resul
     .with_config(&state.config);
     let mut output = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
+    let mut after_token = false;
     while let Some(character) = chars.next() {
+        // `%h*` and `%h%p` must not become `**`.
+        let repeats_star = std::mem::take(&mut after_token) && character == '*';
         if character != '%' {
-            output.push(character);
+            if !repeats_star {
+                output.push(character);
+            }
             continue;
         }
         let token = chars
@@ -554,30 +668,21 @@ fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Resul
             output.push('%');
             continue;
         }
+        if !has_destination && DESTINATION_TOKENS.contains(&token) {
+            needs_destination = true;
+            after_token = true;
+            if !output.ends_with('*') {
+                output.push('*');
+            }
+            continue;
+        }
         let value = context
             .variables
             .get(&token.to_string())
             .with_context(|| format!("Unsupported Include percent token: %{token}"))?;
         output.push_str(value);
     }
-    Ok(output)
-}
-
-fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = boundary.map_or((line, ""), |(index, delimiter)| {
-        (
-            &line[..index],
-            line[index + delimiter.len_utf8()..].trim_start(),
-        )
-    });
-    Ok((
-        keyword.to_ascii_lowercase(),
-        super::value::tokenize(remainder, line_number)?,
-    ))
+    Ok((output, needs_destination))
 }
 
 fn expand_include_environment(pattern: &str) -> Result<String> {
@@ -1035,9 +1140,30 @@ mod tests {
         let expanded = expand_include_percent("%h-%n-%r-%p-%k-%j-%%", &state).unwrap();
         assert_eq!(
             expanded,
-            "effective.example-alias-deploy-2200-key-alias-jump-%"
+            (
+                "effective.example-alias-deploy-2200-key-alias-jump-%".to_string(),
+                false
+            )
         );
         assert!(expand_include_percent("%Z", &state).is_err());
+
+        let several_hosts = IncludeExpansionState {
+            original_hostname: None,
+            ..state
+        };
+        for (pattern, expected) in [
+            ("%h", "*"),
+            ("%h*", "*"),
+            ("*%h", "*"),
+            ("%h%p*.conf", "*.conf"),
+            ("%h-*", "*-*"),
+            ("**", "**"),
+        ] {
+            let (expanded, needs_destination) =
+                expand_include_percent(pattern, &several_hosts).unwrap();
+            assert_eq!(expanded, expected, "{pattern}");
+            assert_eq!(needs_destination, pattern.contains("%h"), "{pattern}");
+        }
     }
 
     async fn resolve_include_chain(edge_count: usize) -> Result<Vec<IncludedFile>> {

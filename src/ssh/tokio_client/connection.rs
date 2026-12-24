@@ -19,6 +19,7 @@
 
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
@@ -37,6 +38,8 @@ use super::proxy_command::{
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
+use crate::node::Node;
+use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -152,6 +155,13 @@ pub struct SshConnectionConfig {
     /// Which side of the `IPQoS` policy applies to this connection.
     pub session_purpose: SessionPurpose,
 
+    /// How the host key is checked: the command-line flag, else
+    /// `StrictHostKeyChecking` of this host, else `accept-new`.
+    ///
+    /// A jump host has a value here too, but `JumpHostChain` does not use it
+    /// yet. It uses the one of the destination.
+    pub strict_host_key_checking: StrictHostKeyChecking,
+
     /// Raw `UserKnownHostsFile` values selected for this host.
     ///
     /// They stay unexpanded until the connection target supplies `%h`, `%p`,
@@ -218,6 +228,7 @@ impl Default for SshConnectionConfig {
             emit_kex_diagnostics: false,
             ip_qos: IpQosPolicy::default(),
             session_purpose: SessionPurpose::Bulk,
+            strict_host_key_checking: StrictHostKeyChecking::default(),
             user_known_hosts_files: None,
             global_known_hosts_files: None,
             host_key_alias: None,
@@ -244,6 +255,9 @@ impl Default for SshConnectionConfig {
     }
 }
 
+/// Settings by host and user.
+type ResolvedDestinations = HashMap<(String, Option<String>), SshHostConfig>;
+
 /// Resolves SSH connection settings for a concrete target host.
 ///
 /// The dispatcher builds this once from the CLI flags, YAML defaults, and the
@@ -257,6 +271,9 @@ impl Default for SshConnectionConfig {
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
     ssh_config: Option<SshConfig>,
+    /// The ssh_config settings of the destinations so far.
+    /// Clones share them, so that every step of a run uses the same ones.
+    resolved: Arc<Mutex<ResolvedDestinations>>,
     cli_keepalive_interval: Option<u64>,
     cli_keepalive_max: Option<usize>,
     yaml_keepalive_interval: Option<u64>,
@@ -264,6 +281,8 @@ pub struct SshConnectionConfigResolver {
     cli_address_family: Option<AddressFamily>,
     cli_quiet: bool,
     cli_host_key_alias: Option<String>,
+    cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
+    always_check_jump_hosts: bool,
     cli_proxy_jump: Option<String>,
     yaml_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
@@ -303,6 +322,7 @@ impl SshConnectionConfigResolver {
     #[must_use]
     pub fn with_ssh_config(mut self, ssh_config: Option<SshConfig>) -> Self {
         self.ssh_config = ssh_config;
+        self.resolved = Arc::default();
         self
     }
 
@@ -367,6 +387,40 @@ impl SshConnectionConfigResolver {
         self
     }
 
+    /// Set the mode of `--strict-host-key-checking`, which wins over ssh_config
+    /// and `-o` for every host.
+    #[must_use]
+    pub fn with_cli_strict_host_key_checking(
+        mut self,
+        mode: Option<StrictHostKeyChecking>,
+    ) -> Self {
+        if let (Some(config), Some(mode)) = (self.fixed_config.as_mut(), mode) {
+            config.strict_host_key_checking = mode;
+        }
+        self.cli_strict_host_key_checking = mode;
+        self
+    }
+
+    /// Keep checking jump hosts for a destination with `StrictHostKeyChecking no`,
+    /// unless the mode comes from `--strict-host-key-checking`.
+    #[must_use]
+    pub fn with_jump_hosts_always_checked(mut self, always: bool) -> Self {
+        self.always_check_jump_hosts = always;
+        self
+    }
+
+    /// The mode for the jump hosts of a destination with the mode `destination`.
+    pub(crate) fn jump_host_strict_mode(
+        &self,
+        destination: StrictHostKeyChecking,
+    ) -> StrictHostKeyChecking {
+        if self.always_check_jump_hosts && destination == StrictHostKeyChecking::No {
+            self.cli_strict_host_key_checking.unwrap_or_default()
+        } else {
+            destination
+        }
+    }
+
     #[must_use]
     pub fn with_cli_proxy_jump(mut self, jump: Option<String>) -> Self {
         if let Some(config) = self.fixed_config.as_mut() {
@@ -411,8 +465,17 @@ impl SshConnectionConfigResolver {
         self
     }
 
-    /// Resolve the settings of a destination.
+    /// Resolve the settings of a destination whose user is not known.
     pub fn resolve_for_host(&self, hostname: &str) -> SshConnectionConfig {
+        self.resolve_for_destination(hostname, None)
+    }
+
+    /// Resolve the settings of a node, by the name and user it was given.
+    pub fn resolve_for_node(&self, node: &Node) -> SshConnectionConfig {
+        self.resolve_for_destination(node.config_host(), node.config_user())
+    }
+
+    fn resolve_for_destination(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
         if let Some(config) = &self.fixed_config {
             let mut config = config.clone();
             config
@@ -421,10 +484,21 @@ impl SshConnectionConfigResolver {
             return config;
         }
 
-        let host_config = self
-            .ssh_config
-            .as_ref()
-            .map(|config| config.find_host_config(hostname));
+        let host_config = self.ssh_config.as_ref().map(|config| {
+            let destination = (hostname.to_string(), user.map(str::to_string));
+            let resolved = || {
+                self.resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if let Some(known) = resolved().get(&destination) {
+                return known.clone();
+            }
+            // Not locked meanwhile: a slow `Match exec` of one destination must
+            // not stop the others.
+            let found = config.find_host_config_with_user(hostname, user);
+            resolved().entry(destination).or_insert(found).clone()
+        });
         self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
     }
 
@@ -538,6 +612,16 @@ impl SshConnectionConfigResolver {
             .as_ref()
             .and_then(|config| config.ipqos)
             .unwrap_or_default();
+        let strict_host_key_checking = self.cli_strict_host_key_checking.unwrap_or_else(|| {
+            host_config
+                .as_ref()
+                .and_then(|config| config.strict_host_key_checking.as_deref())
+                .map_or_else(StrictHostKeyChecking::default, |value| {
+                    // The parser accepts no other values.
+                    StrictHostKeyChecking::from_config_value(value)
+                        .unwrap_or(StrictHostKeyChecking::Yes)
+                })
+        });
         let user_known_hosts_files = host_config
             .as_ref()
             .and_then(|config| config.user_known_hosts_file.clone());
@@ -757,6 +841,7 @@ impl SshConnectionConfigResolver {
             .with_suppress_auth_banner(suppress_auth_banner)
             .with_kex_diagnostics(emit_kex_diagnostics)
             .with_ip_qos(ip_qos)
+            .with_strict_host_key_checking(strict_host_key_checking)
             .with_known_hosts_files(user_known_hosts_files, global_known_hosts_files)
             .with_host_key_alias(host_key_alias)
             .with_original_host(hostname)
@@ -786,19 +871,21 @@ impl SshConnectionConfigResolver {
             .with_rekey_limit(rekey_limit)
     }
 
-    /// Warn about unimplemented ssh_config options in effect for `hosts` and
+    /// Warn about unimplemented ssh_config options in effect for `nodes` and
     /// for every jump host on their paths, each looked up by its alias.
-    pub fn warn_unsupported_options<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) {
+    pub fn warn_unsupported_options<'a>(&self, nodes: impl IntoIterator<Item = &'a Node>) {
         let Some(ssh_config) = self.ssh_config.as_ref() else {
             return;
         };
-        // Resolving a host may run `Match exec`, so do it only when needed.
-        if !ssh_config.has_unimplemented_options() {
+        // Resolving a host may run `Match exec`, so do it only when needed. The
+        // lookup itself reports a `Match exec` that needs a shell.
+        if !ssh_config.has_unimplemented_options() && !ssh_config.has_match_that_needs_shell() {
             return;
         }
         let mut jump_hosts = std::collections::BTreeSet::new();
-        for host in hosts {
-            let host_config = ssh_config.find_host_config(host);
+        for node in nodes {
+            let host = node.config_host();
+            let host_config = ssh_config.find_host_config_with_user(host, node.config_user());
             crate::ssh::ssh_config::warn_unsupported_options(&host_config);
             if let Some(ProxyMode::Jump(spec)) =
                 self.resolve_proxy_mode(host, Some(&host_config), None)
@@ -894,6 +981,13 @@ impl SshConnectionConfig {
     /// Create a new configuration with default values.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set how the host key is checked.
+    #[must_use]
+    pub fn with_strict_host_key_checking(mut self, mode: StrictHostKeyChecking) -> Self {
+        self.strict_host_key_checking = mode;
+        self
     }
 
     /// Attach the raw known-hosts path lists selected from ssh_config.
@@ -5756,5 +5850,88 @@ mod staged_host_key_tests {
         );
         assert!(!path.exists());
         assert!(handler.verified_server_key.lock().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod strict_host_key_checking_tests {
+    use super::*;
+
+    #[test]
+    fn strict_host_key_checking_is_resolved_for_each_node() {
+        use StrictHostKeyChecking::{AcceptNew, No, Yes};
+        let node = |host: &str, user: &str| Node::new(host.into(), 22, user.into());
+        let mut config = SshConfig::parse(
+            "Match user careful\n StrictHostKeyChecking yes\nHost strict\n StrictHostKeyChecking true\nHost open\n StrictHostKeyChecking off\n",
+        )
+        .unwrap();
+        let modes = |resolver: &SshConnectionConfigResolver| {
+            [
+                ("strict", "u"),
+                ("open", "u"),
+                ("open", "careful"),
+                ("other", "u"),
+            ]
+            .map(|(host, user)| {
+                let config = resolver.resolve_for_node(&node(host, user));
+                config.strict_host_key_checking
+            })
+        };
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config.clone()));
+        assert_eq!(modes(&resolver), [Yes, No, Yes, AcceptNew]);
+        let hop = resolver.resolve_for_jump_host("strict", None);
+        assert_eq!(hop.strict_host_key_checking, Yes);
+
+        config
+            .apply_cli_options(&["StrictHostKeyChecking=no".into()])
+            .unwrap();
+        let resolver = resolver.with_ssh_config(Some(config));
+        assert_eq!(modes(&resolver), [No; 4]);
+        let resolver = resolver.with_cli_strict_host_key_checking(Some(AcceptNew));
+        assert_eq!(modes(&resolver), [AcceptNew; 4]);
+    }
+
+    #[test]
+    fn a_default_user_does_not_select_match_blocks_from_the_start() {
+        let config = SshConfig::parse(
+            "Host one\n User configured\nMatch user configured\n StrictHostKeyChecking yes\n",
+        )
+        .unwrap();
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
+        let node = Node::new("one".into(), 22, "given".into());
+        let mode = |node: &Node| resolver.resolve_for_node(node).strict_host_key_checking;
+        assert_eq!(mode(&node), StrictHostKeyChecking::AcceptNew);
+        let node = node.with_default_user(true);
+        assert_eq!(mode(&node), StrictHostKeyChecking::Yes);
+    }
+
+    #[test]
+    fn a_configured_no_does_not_lower_the_jump_hosts_of_several_destinations() {
+        use StrictHostKeyChecking::{AcceptNew, No, Yes};
+        let resolver = SshConnectionConfigResolver::new();
+        assert_eq!(resolver.jump_host_strict_mode(No), No);
+        let several = resolver.with_jump_hosts_always_checked(true);
+        for (destination, hop) in [(No, AcceptNew), (AcceptNew, AcceptNew), (Yes, Yes)] {
+            assert_eq!(several.jump_host_strict_mode(destination), hop);
+        }
+        let flag = several.with_cli_strict_host_key_checking(Some(No));
+        assert_eq!(flag.jump_host_strict_mode(No), No);
+    }
+
+    /// `mkdir` succeeds only once, so a second lookup would find `accept-new`.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_resolves_each_host_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = SshConfig::parse(&format!(
+            "Match exec \"mkdir {}/%n\"\n StrictHostKeyChecking yes\n",
+            directory.path().display()
+        ))
+        .unwrap();
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
+        for resolver in [resolver.clone(), resolver] {
+            let mode = resolver.resolve_for_host("one").strict_host_key_checking;
+            assert_eq!(mode, StrictHostKeyChecking::Yes);
+        }
     }
 }

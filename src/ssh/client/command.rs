@@ -53,9 +53,7 @@ impl SshClient {
                 config.ssh_connection_config,
             )
             .await?;
-        let strict_mode = config
-            .strict_mode
-            .unwrap_or(StrictHostKeyChecking::AcceptNew);
+        let strict_mode = config.effective_strict_mode();
         self.establish_connection(
             &auth_method,
             strict_mode,
@@ -118,9 +116,7 @@ impl SshClient {
                 config.ssh_connection_config,
             )
             .await?;
-        let strict_mode = config
-            .strict_mode
-            .unwrap_or(StrictHostKeyChecking::AcceptNew);
+        let strict_mode = config.effective_strict_mode();
         let client = self
             .establish_connection(
                 &auth_method,
@@ -350,9 +346,7 @@ impl SshClient {
             )
             .await?;
 
-        let strict_mode = config
-            .strict_mode
-            .unwrap_or(StrictHostKeyChecking::AcceptNew);
+        let strict_mode = config.effective_strict_mode();
 
         // Create client connection - either direct or through jump hosts
         let client = self
@@ -539,9 +533,7 @@ impl SshClient {
             )
             .await?;
 
-        let strict_mode = config
-            .strict_mode
-            .unwrap_or(StrictHostKeyChecking::AcceptNew);
+        let strict_mode = config.effective_strict_mode();
 
         // Create client connection - either direct or through jump hosts
         let client = self

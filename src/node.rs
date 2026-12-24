@@ -79,6 +79,9 @@ pub struct Node {
     pub original_host: String,
     pub port: u16,
     pub username: String,
+    /// Whether nothing named the user, so that ssh_config or the environment
+    /// supplied it.
+    has_default_user: bool,
 }
 
 impl Node {
@@ -89,7 +92,15 @@ impl Node {
             original_host,
             port,
             username,
+            has_default_user: false,
         }
+    }
+
+    /// Say whether ssh_config or the environment supplied the user name.
+    #[must_use]
+    pub fn with_default_user(mut self, is_default: bool) -> Self {
+        self.has_default_user = is_default;
+        self
     }
 
     #[must_use]
@@ -103,6 +114,12 @@ impl Node {
         &self.original_host
     }
 
+    /// User that selects `Match user` blocks from the start, as `ssh -l` does.
+    /// Without one, the `User` of ssh_config or the local user selects them.
+    pub fn config_user(&self) -> Option<&str> {
+        (!self.has_default_user).then_some(self.username.as_str())
+    }
+
     pub fn parse(node_str: &str, default_user: Option<&str>) -> Result<Self> {
         // Parse formats:
         // - host
@@ -112,22 +129,20 @@ impl Node {
 
         let spec = parse_node_spec(node_str)?;
 
-        let username = spec
-            .user
-            .or(default_user)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                std::env::var("USER")
-                    .or_else(|_| std::env::var("USERNAME"))
-                    .or_else(|_| std::env::var("LOGNAME"))
-                    .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()))
-            });
+        let given_user = spec.user.or(default_user);
+        let username = given_user.map(|s| s.to_string()).unwrap_or_else(|| {
+            std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()))
+        });
 
         Ok(Node {
             host: spec.host.to_string(),
             original_host: spec.host.to_string(),
             port: spec.port.unwrap_or(22),
             username,
+            has_default_user: given_user.is_none(),
         })
     }
 

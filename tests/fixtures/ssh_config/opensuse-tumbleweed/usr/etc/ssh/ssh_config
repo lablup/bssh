@@ -1,0 +1,9 @@
+Include /etc/ssh/ssh_config.d/*.conf
+Include /usr/etc/ssh/ssh_config.d/*.conf
+Host *
+    ForwardX11Trusted yes
+    SendEnv LANG LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES
+    SendEnv LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT
+    SendEnv LC_IDENTIFICATION LC_ALL
+    SendEnv LC_TERMINAL LC_TERMINAL_VERSION
+    SendEnv COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION

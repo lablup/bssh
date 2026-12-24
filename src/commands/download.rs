@@ -279,9 +279,8 @@ pub async fn download_file(
         // Download the entire directory from each node
         for (completed, node) in params.nodes.iter().enumerate() {
             let node_dir = validated_destination.join(node.to_string());
-            let ssh_connection_config = params
-                .ssh_connection_config_resolver
-                .resolve_for_host(node.config_host());
+            let ssh_connection_config =
+                params.ssh_connection_config_resolver.resolve_for_node(node);
 
             println!(
                 "\n{} {} {} {} {:?}",
@@ -298,7 +297,7 @@ pub async fn download_file(
                 &validated_source,
                 &node_dir,
                 key_path_str.as_deref(),
-                params.strict_mode,
+                None,
                 params.use_agent,
                 params.use_password,
                 params.jump_hosts.as_deref(), // Pass jump hosts from params
@@ -497,7 +496,6 @@ pub async fn download_file(
 mod tests {
     use super::*;
     use crate::ssh::CliTtyMode;
-    use crate::ssh::known_hosts::StrictHostKeyChecking;
     use crate::ssh::tokio_client::SshConnectionConfigResolver;
 
     /// What the shell of a host finds for `pattern` in `directory`.
@@ -664,7 +662,6 @@ mod tests {
                 nodes: Vec::new(),
                 max_parallel: 1,
                 key_path: None,
-                strict_mode: StrictHostKeyChecking::Yes,
                 use_agent: false,
                 use_password: false,
                 ssh_password: None,

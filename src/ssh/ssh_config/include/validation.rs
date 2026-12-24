@@ -18,7 +18,8 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use tokio::io::AsyncReadExt as _;
 
-use super::super::diagnostic::{escape_field, escape_path};
+use super::super::diagnostic::{escape_field, escape_path, invalid_line};
+use super::super::value::{split_keyword, takes_command_line, tokenize};
 
 /// Validate a glob pattern for security
 pub fn validate_glob_pattern(pattern: &str) -> Result<()> {
@@ -128,16 +129,73 @@ where
             escape_path(path)
         );
     }
-    let mut content = String::new();
-    file.read_to_string(&mut content)
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)
         .await
         .with_context(|| format!("Failed to read SSH config file: {}", escape_path(path)))?;
-    Ok(Some(content))
+    decode_config(path, content).map(Some)
+}
+
+/// Convert the content of a configuration file to text.
+///
+/// Comments may have any encoding. Other text must be UTF-8: a replaced
+/// character would change a name or a path without notice.
+pub(crate) fn decode_config(path: &Path, content: Vec<u8>) -> Result<String> {
+    let content = match String::from_utf8(content) {
+        Ok(content) => return Ok(content),
+        Err(error) => error.into_bytes(),
+    };
+    for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        if std::str::from_utf8(line).is_ok() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line);
+        let (keyword, value) = split_keyword(line.trim());
+        let is_replaced = |text: &str| text.contains('\u{FFFD}');
+        let is_affected = is_replaced(&keyword)
+            || (takes_command_line(&keyword) && is_replaced(value))
+            || tokenize(value, index + 1)
+                .map_or(true, |words| words.iter().any(|word| is_replaced(word)));
+        if !keyword.starts_with('#') && is_affected {
+            return Err(anyhow::anyhow!("The text is not valid UTF-8")
+                .context(invalid_line(path, index + 1)));
+        }
+    }
+    Ok(String::from_utf8_lossy(&content).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_comments_may_have_another_encoding() {
+        let path = Path::new("/config");
+        for text in [
+            &b"# caf\xe9\nHost a\n Port 22 # \xc7\xd1\n"[..],
+            b"  #\xe9\nHost a\n Port 22\n",
+        ] {
+            let decoded = decode_config(path, text.to_vec()).unwrap();
+            assert!(decoded.contains("\nHost a\n Port 22"), "{decoded}");
+        }
+        assert_eq!(
+            decode_config(path, "Host \u{e9} \u{fffd}".into()).unwrap(),
+            "Host \u{e9} \u{fffd}"
+        );
+        for text in [
+            &b"\nHost caf\xe9\n"[..],
+            b"\nHost a \"\xe9 # b\"\n",
+            b"\nHost\xe9 a\n",
+            b"\nProxyCommand nc %h # \xe9\n",
+            b"\n\xff\xfeH\0o\0s\0t\0",
+        ] {
+            let error = format!("{:#}", decode_config(path, text.to_vec()).unwrap_err());
+            assert!(
+                error.contains("line 2") && error.contains("UTF-8"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn test_validate_glob_pattern_security() {
