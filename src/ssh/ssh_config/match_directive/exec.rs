@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::MatchContext;
+use crate::utils::descriptors::only_standard_streams;
 
 /// Maximum timeout for exec commands
 const EXEC_TIMEOUT_SECS: u64 = 5;
@@ -90,6 +91,7 @@ pub fn execute_match_command(command: &str, context: &MatchContext) -> Result<bo
         }
     }
 
+    only_standard_streams(&mut shell);
     let mut child = match shell.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -172,6 +174,7 @@ fn run_match_command_direct(command: &str, context: &MatchContext) -> Result<boo
         }
     }
 
+    only_standard_streams(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
