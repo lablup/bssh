@@ -27,6 +27,7 @@ use super::rate_limiter::ConnectionRateLimiter;
 use crate::security::Password;
 use crate::ssh::SessionPurpose;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::tokio_client::login_wait::connect_again_once;
 use crate::ssh::tokio_client::{AuthMethod, SshConnectionConfig, SshConnectionConfigResolver};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -286,6 +287,9 @@ impl JumpHostChain {
     /// A `strict_mode` applies to every host of the chain, as
     /// `--strict-host-key-checking` does. Without one, each host has the mode of
     /// its own configuration.
+    ///
+    /// If a server hangs up while its login waits for its turn to ask the user
+    /// something, the whole chain is connected a second time.
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
@@ -316,16 +320,18 @@ impl JumpHostChain {
             )
             .await
         } else {
-            self.connect_through_jumps(
-                destination_host,
-                destination_port,
-                destination_user,
-                dest_auth_method,
-                dest_key_path,
-                strict_mode,
-                dest_use_agent,
-                dest_use_password,
-            )
+            connect_again_once(destination_host, || {
+                self.connect_through_jumps(
+                    destination_host,
+                    destination_port,
+                    destination_user,
+                    dest_auth_method.clone(),
+                    dest_key_path,
+                    strict_mode,
+                    dest_use_agent,
+                    dest_use_password,
+                )
+            })
             .await
         }
     }

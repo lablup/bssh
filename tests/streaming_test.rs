@@ -12,8 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bssh::ssh::tokio_client::{AuthMethod, Client, CommandOutput, ServerCheckMethod};
+use bssh::ssh::tokio_client::{
+    AuthMethod, Client, CommandOutput, ServerCheckMethod, SshConnectionConfig,
+};
 use tokio::sync::mpsc::channel;
+
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
+
+use known_hosts::without_known_hosts;
 
 /// Type alias for output buffer components
 type OutputBuffer = (
@@ -85,11 +92,12 @@ async fn test_localhost_execute_streaming_output() {
     let username = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
 
     // Create client
-    let client = Client::connect(
+    let client = Client::connect_with_ssh_config(
         ("localhost", 22),
         &username,
         AuthMethod::Agent, // Use SSH agent for authentication
         ServerCheckMethod::NoCheck,
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await;
 
@@ -136,11 +144,12 @@ async fn test_backward_compatibility_execute() {
     let username = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
 
     // Create client
-    let client = Client::connect(
+    let client = Client::connect_with_ssh_config(
         ("localhost", 22),
         &username,
         AuthMethod::Agent,
         ServerCheckMethod::NoCheck,
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await;
 
@@ -182,11 +191,12 @@ async fn test_streaming_with_stderr() {
     let username = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
 
     // Create client
-    let client = Client::connect(
+    let client = Client::connect_with_ssh_config(
         ("localhost", 22),
         &username,
         AuthMethod::Agent,
         ServerCheckMethod::NoCheck,
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await;
 
@@ -234,11 +244,12 @@ async fn test_streaming_large_output_backpressure() {
     let username = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
 
     // Create client
-    let client = Client::connect(
+    let client = Client::connect_with_ssh_config(
         ("localhost", 22),
         &username,
         AuthMethod::Agent,
         ServerCheckMethod::NoCheck,
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await;
 
@@ -292,11 +303,12 @@ async fn test_streaming_receiver_drop_handling() {
     let username = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
 
     // Create client
-    let client = Client::connect(
+    let client = Client::connect_with_ssh_config(
         ("localhost", 22),
         &username,
         AuthMethod::Agent,
         ServerCheckMethod::NoCheck,
+        &without_known_hosts(SshConnectionConfig::default()),
     )
     .await;
 

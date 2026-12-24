@@ -35,6 +35,7 @@ use super::authentication::{AuthMethod, ServerCheckMethod};
 use super::host_verification::{CheckMode, HostKeyTrust, KeyCheck, Verdict};
 use super::jump_host_key::JumpHostKeyCheck;
 use super::known_hosts_file::{HostName, Purpose, look_up};
+use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
 };
@@ -2048,9 +2049,17 @@ impl HostkeyRotationTasks {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FatalTransportState(Arc<Mutex<Option<super::TransportIntegrityCause>>>);
+pub(crate) struct FatalTransportState {
+    cause: Arc<Mutex<Option<super::TransportIntegrityCause>>>,
+    end: ConnectionEnd,
+}
 
 impl FatalTransportState {
+    /// When and how the connection ended, for the login on it.
+    pub(crate) fn connection_end(&self) -> ConnectionEnd {
+        self.end.clone()
+    }
+
     fn record(&self, error: &super::Error) {
         let cause = match error {
             super::Error::SshError(russh::Error::PacketAuth) => {
@@ -2070,14 +2079,14 @@ impl FatalTransportState {
             _ => return,
         };
         let mut fatal = self
-            .0
+            .cause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         fatal.get_or_insert(cause);
     }
 
     pub(crate) fn take_error(&self) -> Option<super::Error> {
-        self.0
+        self.cause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -2115,6 +2124,9 @@ impl Client {
     /// each of the addresses until a connection is successful.
     /// Authentification is tried on the first successful connection and the whole
     /// process aborted if this fails.
+    ///
+    /// If the server hangs up while the login waits for its turn to ask the user
+    /// something, it is connected a second time.
     ///
     /// This method uses default keepalive settings (30s interval, 3 max attempts)
     /// to prevent idle connection timeouts.
@@ -2163,6 +2175,25 @@ impl Client {
     /// ```
     pub async fn connect_with_ssh_config(
         addr: impl ToSocketAddrsWithHostname,
+        username: &str,
+        auth: AuthMethod,
+        server_check: ServerCheckMethod,
+        ssh_config: &SshConnectionConfig,
+    ) -> Result<Self, super::Error> {
+        connect_again_once(&addr.hostname(), || {
+            Self::connect_once(
+                &addr,
+                username,
+                auth.clone(),
+                server_check.clone(),
+                ssh_config,
+            )
+        })
+        .await
+    }
+
+    async fn connect_once(
+        addr: &impl ToSocketAddrsWithHostname,
         username: &str,
         auth: AuthMethod,
         server_check: ServerCheckMethod,
@@ -2253,7 +2284,7 @@ impl Client {
             username,
             auth,
             server_check,
-            config,
+            Arc::new(config),
             policy,
             DirectCarrierOptions {
                 connect_timeout: ssh_config.effective_connect_timeout(None),
@@ -2350,7 +2381,9 @@ impl Client {
         };
 
         let username = username.to_string();
-        if let Err(error) = super::authentication::authenticate(&mut handle, &username, auth).await
+        let end = fatal_transport.connection_end();
+        if let Err(error) =
+            super::authentication::authenticate(&mut handle, &username, auth, end).await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -2386,25 +2419,28 @@ impl Client {
     ) -> Result<Self, super::Error> {
         let (policy_host, policy_port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
         let policy = KnownHostRuntimePolicy::unconfigured(username, &policy_host, policy_port);
-        Self::connect_with_config_inner(
-            addr,
-            username,
-            auth,
-            server_check,
-            config,
-            policy,
-            DirectCarrierOptions {
-                connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
-                tcp_keepalive: None,
-                address_family: AddressFamily::Any,
-                connection_attempts: 1,
-                bind_address: None,
-                bind_interface: None,
-                ip_qos: IpQosValue::None,
-                suppress_auth_banner: false,
-                emit_kex_diagnostics: false,
-            },
-        )
+        let config = Arc::new(config);
+        connect_again_once(&policy_host, || {
+            Self::connect_with_config_inner(
+                &addr,
+                username,
+                auth.clone(),
+                server_check.clone(),
+                Arc::clone(&config),
+                policy.clone(),
+                DirectCarrierOptions {
+                    connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+                    tcp_keepalive: None,
+                    address_family: AddressFamily::Any,
+                    connection_attempts: 1,
+                    bind_address: None,
+                    bind_interface: None,
+                    ip_qos: IpQosValue::None,
+                    suppress_auth_banner: false,
+                    emit_kex_diagnostics: false,
+                },
+            )
+        })
         .await
     }
 
@@ -2418,11 +2454,11 @@ impl Client {
     ///
     /// [`Error::NoAddressForFamily`]: super::Error::NoAddressForFamily
     async fn connect_with_config_inner(
-        addr: impl ToSocketAddrsWithHostname,
+        addr: &impl ToSocketAddrsWithHostname,
         username: &str,
         auth: AuthMethod,
         server_check: ServerCheckMethod,
-        config: Config,
+        config: Arc<Config>,
         policy: KnownHostRuntimePolicy,
         carrier: DirectCarrierOptions<'_>,
     ) -> Result<Self, super::Error> {
@@ -2564,7 +2600,7 @@ impl Client {
         // budget, as kex_exchange_identification does with the remainder
         // ssh_connect_direct leaves behind. Authentication below is unbounded.
         let mut handle = super::connect_timeout::bounded_handshake(
-            Arc::new(config),
+            config,
             stream,
             handler,
             super::connect_timeout::HandshakeLimit::after_carrier(connect_timeout, connect_elapsed),
@@ -2577,7 +2613,9 @@ impl Client {
         })?;
         let username = username.to_string();
 
-        if let Err(error) = super::authentication::authenticate(&mut handle, &username, auth).await
+        let end = fatal_transport.connection_end();
+        if let Err(error) =
+            super::authentication::authenticate(&mut handle, &username, auth, end).await
         {
             return Err(fatal_transport.take_error().unwrap_or(error));
         }
@@ -3124,9 +3162,11 @@ pub struct ClientHandler {
     proof_in_flight: Arc<AtomicBool>,
     hostkey_rotation: HostkeyRotationTasks,
     fatal_transport: FatalTransportState,
+    _end_on_drop: EndOnDrop,
     remote_forward_registry: RemoteForwardRegistry,
     agent_forwarding: AgentForwardingState,
     suppress_auth_banner: bool,
+    shown_banners: Option<ShownBanners>,
     emit_kex_diagnostics: bool,
     connection_info: ConnectionInfoState,
     /// Trust is preflighted before russh exposes the KEX names. Persistence
@@ -3154,6 +3194,7 @@ impl ClientHandler {
     ) -> Self {
         let hostkey_rotation =
             HostkeyRotationTasks::new(policy.update_host_keys == UpdateHostKeysPolicy::Yes);
+        let fatal_transport = FatalTransportState::default();
         Self {
             hostname,
             host,
@@ -3163,10 +3204,12 @@ impl ClientHandler {
             rotation_allowed: Arc::new(AtomicBool::new(false)),
             proof_in_flight: Arc::new(AtomicBool::new(false)),
             hostkey_rotation,
-            fatal_transport: FatalTransportState::default(),
+            _end_on_drop: EndOnDrop::new(fatal_transport.connection_end()),
+            fatal_transport,
             remote_forward_registry: RemoteForwardRegistry::default(),
             agent_forwarding: AgentForwardingState::default(),
             suppress_auth_banner: false,
+            shown_banners: ShownBanners::current(),
             emit_kex_diagnostics: false,
             connection_info: ConnectionInfoState::new(host),
             pending_host_key: None,
@@ -3659,7 +3702,11 @@ impl Handler for ClientHandler {
         banner: &str,
         _session: &mut russh::client::Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        let suppress = self.suppress_auth_banner;
+        let suppress = self.suppress_auth_banner
+            || self
+                .shown_banners
+                .as_ref()
+                .is_some_and(|shown| !shown.is_new(&self.hostname, self.host.port(), banner));
         let banner = banner.to_string();
         async move {
             if !suppress {
@@ -3678,9 +3725,13 @@ impl Handler for ClientHandler {
         reason: DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
         match reason {
-            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::ReceivedDisconnect(_) => {
+                self.fatal_transport.end.record_message();
+                Ok(())
+            }
             DisconnectReason::Error(error) => {
                 self.fatal_transport.record(&error);
+                self.fatal_transport.end.record_error(&error);
                 Err(error)
             }
         }

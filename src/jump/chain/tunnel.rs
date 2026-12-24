@@ -228,6 +228,7 @@ pub(super) async fn connect_through_tunnel(
         &jump_host.effective_user(),
         auth_method,
         &host_desc,
+        fatal_transport.connection_end(),
     )
     .await
     .or_else(|error| {
@@ -380,20 +381,26 @@ pub(super) async fn connect_to_destination(
     // Authenticate to the final destination
     let mut handle = handle;
     let dest_desc = format!("destination '{}:{}'", destination_host, destination_port);
-    authenticate_connection(&mut handle, destination_user, dest_auth_method, &dest_desc)
-        .await
-        .or_else(|error| {
-            fatal_transport
-                .take_error()
-                .map(anyhow::Error::new)
-                .map_or(Err(error), Err)
-        })
-        .with_context(|| {
-            format!(
-                "Failed to authenticate to {} as user '{}'",
-                dest_desc, destination_user
-            )
-        })?;
+    authenticate_connection(
+        &mut handle,
+        destination_user,
+        dest_auth_method,
+        &dest_desc,
+        fatal_transport.connection_end(),
+    )
+    .await
+    .or_else(|error| {
+        fatal_transport
+            .take_error()
+            .map(anyhow::Error::new)
+            .map_or(Err(error), Err)
+    })
+    .with_context(|| {
+        format!(
+            "Failed to authenticate to {} as user '{}'",
+            dest_desc, destination_user
+        )
+    })?;
 
     // Create our Client wrapper
     let client = Client::from_authenticated_handle_with_policy_state(

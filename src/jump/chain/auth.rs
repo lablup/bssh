@@ -14,6 +14,7 @@
 
 use crate::jump::parser::JumpHost;
 use crate::security::Password;
+use crate::ssh::tokio_client::login_wait::ConnectionEnd;
 use crate::ssh::tokio_client::{AuthMethod, ClientHandler};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -72,16 +73,19 @@ pub(super) async fn determine_auth_method(
 /// * `username` - The username to authenticate as
 /// * `auth_method` - The authentication method to use
 /// * `host_description` - A description of the host (e.g., "jump host 'bastion.example.com:22'")
+/// * `end` - Where the handler of the connection records its end
 pub(super) async fn authenticate_connection(
     handle: &mut russh::client::Handle<ClientHandler>,
     username: &str,
     auth_method: AuthMethod,
     host_description: &str,
+    end: ConnectionEnd,
 ) -> Result<()> {
     crate::ssh::tokio_client::authentication::authenticate(
         handle,
         &username.to_string(),
         auth_method,
+        end,
     )
     .await
     .with_context(|| format!("Authentication failed for {host_description} (user: {username})"))

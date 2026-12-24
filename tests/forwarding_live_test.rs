@@ -26,6 +26,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+#[path = "common/known_hosts.rs"]
+mod known_hosts;
+
+use known_hosts::without_known_hosts;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -246,7 +251,8 @@ impl server::Handler for ForwardingServer {
 async fn stdio_forward_is_byte_transparent_and_preserves_half_close() {
     let ssh = TestSshServer::start().await;
     let echo = EchoServer::start().await;
-    let config = SshConnectionConfig::new().with_address_family(AddressFamily::V4);
+    let config =
+        without_known_hosts(SshConnectionConfig::new().with_address_family(AddressFamily::V4));
     let client = Client::connect_with_ssh_config(
         ssh.address,
         "test",
@@ -326,7 +332,7 @@ async fn stdio_forward_keeps_uploading_after_remote_half_close() {
         "test",
         AuthMethod::with_password("test"),
         ServerCheckMethod::NoCheck,
-        &SshConnectionConfig::new().with_address_family(AddressFamily::V4),
+        &without_known_hosts(SshConnectionConfig::new().with_address_family(AddressFamily::V4)),
     )
     .await
     .expect("connect half-close forwarding client");
@@ -595,13 +601,14 @@ fn connection_config(
     directives: Vec<ForwardingDirective>,
     exit_on_failure: bool,
 ) -> SshConnectionConfig {
-    SshConnectionConfig::new().with_forwarding_plan(ForwardingPlan {
+    let config = SshConnectionConfig::new().with_forwarding_plan(ForwardingPlan {
         directives,
         clear_all: false,
         exit_on_failure,
         address_family: AddressFamily::V4,
         permit_remote_open: Vec::new(),
-    })
+    });
+    without_known_hosts(config)
 }
 
 #[tokio::test]
@@ -619,6 +626,7 @@ async fn local_remote_dynamic_share_one_auth_and_teardown_without_leaks() {
     let config = SshConnectionConfigResolver::new()
         .with_ssh_config(Some(config))
         .resolve_for_host("target");
+    let config = without_known_hosts(config);
 
     let client = Client::connect_with_ssh_config(
         ssh.address,
@@ -720,6 +728,7 @@ async fn combined_cli_and_config_plan_carries_live_data() {
         .with_cli_forwarding_order(vec![ForwardingDirective::Dynamic(dynamic_port.to_string())])
         .with_cli_forwardings(Vec::new(), Vec::new(), vec![dynamic_port.to_string()])
         .resolve_for_host("target");
+    let config = without_known_hosts(config);
 
     let client = Client::connect_with_ssh_config(
         ssh.address,

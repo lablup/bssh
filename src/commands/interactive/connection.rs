@@ -32,6 +32,7 @@ use crate::ssh::{
         SshConnectionConfig, SshConnectionConfigResolver,
         authentication::password_question,
         login_prompt::{ask_password, timeout_except_prompts},
+        login_wait::connect_again_once,
         select_proxy_jump,
     },
 };
@@ -249,20 +250,22 @@ impl InteractiveCommand {
             target_config,
             self.connect_timeout,
         );
-        let connect = chain.connect(
-            &node.host,
-            node.port,
-            &node.username,
-            auth_method,
-            self.key_path.as_deref(),
-            // Each host has its own mode.
-            None,
-            self.use_agent,
-            self.use_password,
-        );
-        let connection = if configured {
-            connect.await
-        } else {
+        // A second connection gets the whole time again.
+        let connection = connect_again_once(&node.host, || async {
+            let connect = chain.connect(
+                &node.host,
+                node.port,
+                &node.username,
+                auth_method.clone(),
+                self.key_path.as_deref(),
+                // Each host has its own mode.
+                None,
+                self.use_agent,
+                self.use_password,
+            );
+            if configured {
+                return connect.await;
+            }
             let total = default_interactive_jump_timeout(hop_count);
             timeout_except_prompts(total, connect).await.map_err(|_| {
                 SshError::ConnectionTimeout {
@@ -272,7 +275,8 @@ impl InteractiveCommand {
                     stage: "jump-host chain setup",
                 }
             })?
-        }
+        })
+        .await
         .with_context(|| {
             format!(
                 "Failed to establish jump host connection to {}:{}",
@@ -1169,6 +1173,16 @@ Host effective-alpha
                 source: russh::Error::Disconnect,
             },
             SshError::PasswordNotOffered,
+            // The login was tried again already, or must not be.
+            SshError::DisconnectedWhileWaiting { seconds: 130 },
+            SshError::DisconnectedAfterWait {
+                failure: Box::new(russh::Error::Disconnect.into()),
+                seconds: 130,
+            },
+            SshError::SecondConnectionFailed {
+                failure: Box::new(russh::Error::Disconnect.into()),
+                seconds: 130,
+            },
         ] {
             assert!(!is_auth_error_for_password_fallback(&error), "{error:?}");
         }
@@ -1226,6 +1240,48 @@ Host effective-alpha
              this means auth hasn't been attempted yet"
         );
     }
+
+    /// Interactive mode connects its hosts one after the other, so none of them
+    /// waits for another one, but a login can still wait for its turn.
+    #[tokio::test]
+    async fn a_host_or_jump_host_that_hangs_up_during_the_wait_is_connected_once_more() {
+        use crate::ssh::tokio_client::login_wait::tests::hang_up_while_waiting;
+
+        let connect = |through_jump_host: bool| {
+            move |port: u16, directory: PathBuf| async move {
+                let (host_port, jump) = if through_jump_host {
+                    (1, "ProxyJump hop")
+                } else {
+                    (port, "ProxyJump none")
+                };
+                let files = directory.display();
+                let text = format!(
+                    "Host target\n    Port {host_port}\n    {jump}\nHost hop\n    Port {port}\nHost *\n    HostName 127.0.0.1\n    IdentityFile {files}/id\n    IdentitiesOnly yes\n    IdentityAgent none\n    PreferredAuthentications publickey\n    StrictHostKeyChecking yes\n    UserKnownHostsFile {files}/known_hosts\n"
+                );
+                let resolver = SshConnectionConfigResolver::new()
+                    .with_ssh_config(Some(SshConfig::parse(&text).unwrap()));
+                let (mut command, _, _) = alias_auth_command("alpha");
+                command.key_path = None;
+                command.use_agent = false;
+                command.ssh_connection_config = resolver.resolve_for_host("target");
+                command.ssh_connection_config_resolver = Some(resolver);
+                let node = Node::new("127.0.0.1".to_string(), host_port, "user".to_string())
+                    .with_original_host("target".to_string());
+                command.connect_to_node(node).await
+            }
+        };
+        let (direct, jump) = tokio::join!(
+            hang_up_while_waiting(false, connect(false)),
+            hang_up_while_waiting(false, connect(true)),
+        );
+        for (error, connections) in [direct, jump] {
+            let error = format!("{error:#}");
+            assert_eq!(connections, 2, "{error}");
+            assert!(error.contains("connecting again failed"), "{error}");
+            assert_eq!(error.matches("--parallel").count(), 1, "{error}");
+        }
+    }
+
     /// Interactive mode honors ssh_config `ConnectTimeout` through
     /// `establish_connection`, the path shared by direct interactive and PTY
     /// sessions.
