@@ -28,7 +28,6 @@ use bssh::{
     },
     config::InteractiveMode,
     diagnosticln as eprintln,
-    jump::{JumpHost, parse_jump_hosts},
     node::Node,
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
@@ -41,10 +40,10 @@ use bssh::{
             prepare_attached_session, remove_stale_control_socket, send_control_command,
             start_control_master_with_bootstrap_session_and_forwarding_policy,
         },
-        tokio_client::{AddressFamily, ProxyMode, SshConnectionConfigResolver},
+        tokens::last_jump_host,
+        tokio_client::{AddressFamily, SshConnectionConfigResolver},
     },
 };
-use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,15 +90,16 @@ fn build_ssh_connection_config_resolver(
         .with_stdio_forward(cli.stdio_forward.is_some())
 }
 
-/// Check the files with host keys that the targets and their jump hosts name. An
-/// error ends the run before the first connection.
-pub(super) fn check_known_hosts_paths(cli: &Cli, ctx: &AppContext) -> Result<()> {
+/// Evaluate the ssh_config of all targets and their jump hosts. An error ends the
+/// run before the first connection.
+pub(super) async fn evaluate_ssh_config(cli: &Cli, ctx: &AppContext) -> Result<()> {
     build_ssh_connection_config_resolver(
         cli,
         ctx,
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     )
-    .check_known_hosts_paths(&ctx.nodes)
+    .evaluate_hosts(&ctx.nodes)
+    .await
 }
 
 /// Warn once about ssh_config options that apply to a target or one of its
@@ -147,7 +147,7 @@ fn resolve_direct_session(
         .nodes
         .first()
         .context("SSH session requires a destination node")?;
-    let effective = ctx.ssh_config.find_host_config(node.config_host());
+    let effective = ctx.ssh_config.find_node_config(node);
     let resolver = build_ssh_connection_config_resolver(
         cli,
         ctx,
@@ -203,7 +203,7 @@ fn resolve_control_invocation(
         .nodes
         .first()
         .context("Connection multiplexing requires an SSH destination")?;
-    let effective = ctx.ssh_config.find_host_config(node.config_host());
+    let effective = ctx.ssh_config.find_node_config(node);
     let policy = ControlPolicy::from_raw(
         effective.control_master.as_deref(),
         effective.control_path.as_deref(),
@@ -246,8 +246,8 @@ fn resolve_control_invocation(
             .as_deref()
             .unwrap_or_else(|| node.config_host()),
     );
-    if let Some(ProxyMode::Jump(jump)) = resolved_connection.proxy_mode.as_ref() {
-        path_context = path_context.with_jump_host(jump);
+    if let Some(jump_hosts) = jump_spec.as_deref() {
+        path_context = path_context.with_jump_host(last_jump_host(jump_hosts)?);
     }
     let path = expand_control_path(template, &path_context)?;
     let mut session_policy = SessionPolicy::resolve_with_jump_spec(
@@ -700,29 +700,20 @@ fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, nodes: &[N
 }
 
 /// Whether a destination or one of its jump hosts may use a password.
-///
-/// Resolving a host may run `Match exec`, so each one is resolved only once,
-/// also a jump host that many destinations share.
 fn any_login_may_use_password(
     resolver: &SshConnectionConfigResolver,
     destinations: &[Node],
 ) -> Result<bool> {
     let mut may_use_password = destinations.is_empty();
-    let mut jump_hosts = HashSet::new();
     for destination in destinations {
         let config = resolver.resolve_for_node(destination);
         may_use_password |= !config.auth_policy.batch_mode;
-        // ProxyCommand is an external carrier, not an SSH authentication
-        // hop owned by bssh, and Direct adds no target.
-        if let Some(ProxyMode::Jump(jump_spec)) = config.proxy_mode {
-            jump_hosts.extend(parse_jump_hosts(&jump_spec)?);
-        }
+        may_use_password |= resolver
+            .resolve_jump_hosts_for_node(destination)?
+            .iter()
+            .any(|config| !config.auth_policy.batch_mode);
     }
-    Ok(may_use_password
-        || jump_hosts.iter().any(|JumpHost { host, user, .. }| {
-            let config = resolver.resolve_for_jump_host(host, user.as_deref());
-            !config.auth_policy.batch_mode
-        }))
+    Ok(may_use_password)
 }
 
 fn collect_ssh_password_with<F>(collect: bool, prompt: F) -> Result<Option<Arc<Password>>>
@@ -1154,11 +1145,8 @@ async fn handle_interactive_command(
     let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
     let ssh_connection_config_resolver =
         build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
-    let config_hostname = hostname
-        .as_deref()
-        .or_else(|| ctx.nodes.first().map(|node| node.host.as_str()))
-        .unwrap_or("*");
-    let ssh_connection_config = ssh_connection_config_resolver.resolve_for_host(config_hostname);
+    let first_node = ctx.nodes.first().context("No destination")?;
+    let ssh_connection_config = ssh_connection_config_resolver.resolve_for_node(first_node);
 
     let interactive_cmd = InteractiveCommand {
         single_node: merged_mode.0,
@@ -1278,7 +1266,7 @@ async fn handle_exec_command(
             .nodes
             .first()
             .context("SSH interactive mode requires a destination node")?;
-        let effective = ctx.ssh_config.find_host_config(node.config_host());
+        let effective = ctx.ssh_config.find_node_config(node);
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let connection_config =
             build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name)
@@ -1324,12 +1312,7 @@ async fn handle_exec_command(
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let ssh_connection_config_resolver =
             build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
-        let config_hostname = hostname
-            .as_deref()
-            .or_else(|| ctx.nodes.first().map(|node| node.host.as_str()))
-            .unwrap_or("*");
-        let ssh_connection_config =
-            ssh_connection_config_resolver.resolve_for_host(config_hostname);
+        let ssh_connection_config = ssh_connection_config_resolver.resolve_for_node(&ctx.nodes[0]);
 
         let interactive_cmd = InteractiveCommand {
             single_node: true,

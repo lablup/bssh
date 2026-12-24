@@ -27,6 +27,7 @@ use super::rate_limiter::ConnectionRateLimiter;
 use crate::security::Password;
 use crate::ssh::SessionPurpose;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::ssh_config::Hop;
 use crate::ssh::tokio_client::login_wait::connect_again_once;
 use crate::ssh::tokio_client::{AuthMethod, SshConnectionConfig, SshConnectionConfigResolver};
 use anyhow::{Context, Result};
@@ -34,7 +35,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Manages SSH jump host chains for establishing connections
 ///
@@ -48,7 +49,8 @@ use tracing::{debug, info, warn};
 /// * SSH keepalive configuration to prevent idle connection timeouts
 #[derive(Debug)]
 pub struct JumpHostChain {
-    /// The jump hosts in order (empty for direct connections)
+    /// The given jump hosts in order (empty for direct connections). See
+    /// [`Self::route`] for all of them.
     jump_hosts: Vec<JumpHost>,
     /// Command-line connect timeout override (`--connect-timeout`). Each hop
     /// and the destination otherwise use their own ssh_config
@@ -88,26 +90,9 @@ pub struct JumpHostChain {
 
 impl JumpHostChain {
     /// Create a new jump host chain
-    /// Truncates to maximum allowed hosts if limit is exceeded
+    ///
+    /// With more jump hosts than allowed, [`connect`](Self::connect) fails.
     pub fn new(jump_hosts: Vec<JumpHost>) -> Self {
-        let max_jump_hosts = get_max_jump_hosts();
-
-        // Log warning if approaching the limit
-        if jump_hosts.len() > max_jump_hosts {
-            warn!(
-                "Jump host chain has {} hosts, which exceeds the maximum of {} (BSSH_MAX_JUMP_HOSTS). Chain will be truncated.",
-                jump_hosts.len(),
-                max_jump_hosts
-            );
-        }
-
-        // Truncate to maximum allowed hosts
-        let jump_hosts = if jump_hosts.len() > max_jump_hosts {
-            jump_hosts.into_iter().take(max_jump_hosts).collect()
-        } else {
-            jump_hosts
-        };
-
         Self {
             jump_hosts,
             connect_timeout: None,
@@ -162,14 +147,38 @@ impl JumpHostChain {
         self
     }
 
-    /// The settings of a jump host with this `user` in its specification.
+    /// The jump hosts of the connection, with the ones that ssh_config puts before
+    /// the first one. A chain that is too long is an error, because a shorter one
+    /// would be another way.
+    fn route(&self) -> Result<Vec<Hop>> {
+        let route = match &self.ssh_connection_config_resolver {
+            Some(resolver) => resolver.route(&self.jump_hosts)?,
+            None => Hop::list(&self.jump_hosts),
+        };
+        let maximum = get_max_jump_hosts();
+        anyhow::ensure!(
+            route.len() <= maximum,
+            "The connection has {} jump hosts (maximum allowed: {maximum}). Use fewer of them or set the environment variable BSSH_MAX_JUMP_HOSTS",
+            route.len()
+        );
+        Ok(route)
+    }
+
+    /// The settings of all jump hosts of the connection.
+    pub(crate) fn jump_host_configs(&self) -> Result<Vec<SshConnectionConfig>> {
+        let route = self.route()?;
+        Ok(route.iter().map(|hop| self.resolve_hop(hop).0).collect())
+    }
+
+    /// The settings of a first jump host with this `user` in its specification.
+    #[cfg(test)]
     pub(crate) fn connection_config_for_jump_host(
         &self,
         host: &str,
         user: Option<&str>,
     ) -> SshConnectionConfig {
         let hop = JumpHost::new(host.to_string(), user.map(str::to_string), None);
-        self.resolve_hop(&hop).0
+        self.resolve_hop(&Hop::first(hop)).0
     }
 
     /// The settings of a jump host, and the host with its actual endpoint.
@@ -177,13 +186,13 @@ impl JumpHostChain {
     /// The alias remains the lookup key while `HostName`, `User` and `Port` of
     /// ssh_config fill in what `-J` does not name. Most options on the command
     /// line, such as these three, mean the destination and are not used.
-    fn resolve_hop(&self, jump_host: &JumpHost) -> (SshConnectionConfig, JumpHost) {
+    fn resolve_hop(&self, hop: &Hop) -> (SshConnectionConfig, JumpHost) {
         let (config, endpoint) = match &self.ssh_connection_config_resolver {
-            Some(resolver) => resolver.resolve_hop(jump_host),
+            Some(resolver) => resolver.resolve_hop(hop),
             None => {
                 let config = self.ssh_connection_config.clone();
-                let config = config.into_jump_host_config(&jump_host.host);
-                (config, jump_host.clone())
+                let config = config.into_jump_host_config(&hop.jump_host.host);
+                (config, hop.jump_host.clone())
             }
         };
         let config = config
@@ -196,10 +205,11 @@ impl JumpHostChain {
     /// over the one of the jump host.
     fn hop_to_connect(
         &self,
-        jump_host: &JumpHost,
+        hop: &Hop,
         strict_mode: Option<StrictHostKeyChecking>,
-    ) -> (SshConnectionConfig, JumpHost) {
-        let (config, endpoint) = self.resolve_hop(jump_host);
+    ) -> Result<(SshConnectionConfig, JumpHost)> {
+        let (config, endpoint) = self.resolve_hop(hop);
+        config.check_evaluation()?;
         let mode = strict_mode.unwrap_or(config.strict_host_key_checking);
         let mut config = config
             .without_forwarding()
@@ -211,7 +221,7 @@ impl JumpHostChain {
                 .strict_host_key_checking
                 .is_strict();
         }
-        (config, endpoint)
+        Ok((config, endpoint))
     }
 
     pub(crate) fn destination_connection_config(&self) -> SshConnectionConfig {
@@ -264,7 +274,7 @@ impl JumpHostChain {
         self.jump_hosts.is_empty()
     }
 
-    /// Get the number of jump hosts in the chain
+    /// Get the number of given jump hosts in the chain
     pub fn jump_count(&self) -> usize {
         self.jump_hosts.len()
     }
@@ -351,20 +361,22 @@ impl JumpHostChain {
         dest_use_agent: bool,
         dest_use_password: bool,
     ) -> Result<JumpConnection> {
+        self.ssh_connection_config.check_evaluation()?;
+        let route = self.route()?;
+        let first = route
+            .first()
+            .context("No jump hosts specified for jump connection")?;
         info!(
             "Establishing jump host connection through {} hop(s) to {}:{}",
-            self.jump_hosts.len(),
+            route.len(),
             destination_host,
             destination_port
         );
 
-        if self.jump_hosts.is_empty() {
-            anyhow::bail!("No jump hosts specified for jump connection");
-        }
-
         // Step 1: Connect to the first jump host directly
         let mut current_client = self
             .connect_to_first_jump(
+                first,
                 dest_key_path,
                 strict_mode,
                 dest_use_agent,
@@ -372,25 +384,22 @@ impl JumpHostChain {
             )
             .await
             .with_context(|| {
-                format!(
-                    "Failed to connect to first jump host: {}",
-                    self.jump_hosts[0]
-                )
+                format!("Failed to connect to first jump host: {}", first.jump_host)
             })?;
 
-        debug!("Connected to first jump host: {}", self.jump_hosts[0]);
+        debug!("Connected to first jump host: {}", first.jump_host);
 
         // Step 2: Chain through intermediate jump hosts
-        for (i, jump_alias) in self.jump_hosts.iter().skip(1).enumerate() {
-            let (ssh_connection_config, jump_host) = self.hop_to_connect(jump_alias, strict_mode);
+        for (index, hop) in route.iter().enumerate().skip(1) {
+            let (ssh_connection_config, jump_host) = self.hop_to_connect(hop, strict_mode)?;
             debug!(
                 "Connecting to intermediate jump host {} of {}: {}",
-                i + 2,
-                self.jump_hosts.len(),
+                index + 1,
+                route.len(),
                 jump_host
             );
 
-            current_client = tunnel::connect_through_tunnel(
+            let client = tunnel::connect_through_tunnel(
                 &current_client,
                 &jump_host,
                 dest_key_path,
@@ -401,7 +410,8 @@ impl JumpHostChain {
                 &ssh_connection_config,
             )
             .await
-            .with_context(|| intermediate_jump_hop_context(&jump_host, i + 2))?;
+            .with_context(|| intermediate_jump_hop_context(&jump_host, index + 1))?;
+            current_client = client.with_carrier_of(&current_client);
 
             debug!("Connected through jump host: {}", jump_host);
         }
@@ -423,11 +433,13 @@ impl JumpHostChain {
             format!(
                 "Failed to connect to destination {destination_host}:{destination_port} through jump host chain"
             )
-        })?;
+        })?
+        .with_carrier_of(&current_client);
 
+        let jump_hosts: Vec<_> = route.into_iter().map(|hop| hop.jump_host).collect();
         info!(
             "Successfully established jump connection: {} -> {}:{}",
-            self.jump_hosts
+            jump_hosts
                 .iter()
                 .map(|j| j.to_connection_string())
                 .collect::<Vec<_>>()
@@ -439,7 +451,7 @@ impl JumpHostChain {
         Ok(JumpConnection {
             client: final_client,
             jump_info: JumpInfo::Jumped {
-                jump_hosts: self.jump_hosts.clone(),
+                jump_hosts,
                 destination: destination_host.to_string(),
                 destination_port,
             },
@@ -449,13 +461,13 @@ impl JumpHostChain {
     /// Connect to the first jump host directly
     async fn connect_to_first_jump(
         &self,
+        hop: &Hop,
         key_path: Option<&Path>,
         strict_mode: Option<StrictHostKeyChecking>,
         use_agent: bool,
         use_password: bool,
     ) -> Result<crate::ssh::tokio_client::Client> {
-        let jump_alias = &self.jump_hosts[0];
-        let (ssh_connection_config, jump_host) = self.hop_to_connect(jump_alias, strict_mode);
+        let (ssh_connection_config, jump_host) = self.hop_to_connect(hop, strict_mode)?;
 
         debug!(
             "Connecting to first jump host: {} ({}:{})",
@@ -557,9 +569,36 @@ fn intermediate_jump_hop_context(jump_host: &JumpHost, hop: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::Node;
     use crate::ssh::SshConfig;
     use crate::ssh::ssh_config::{RekeyDataLimit, RekeyLimit, RekeyTimeLimit};
     use crate::ssh::tokio_client::{AddressFamily, ProxyMode};
+
+    /// A shorter chain would be another route.
+    #[tokio::test]
+    async fn a_chain_with_too_many_jump_hosts_does_not_connect() {
+        let hosts = vec![JumpHost::new("127.0.0.1".to_string(), None, Some(1)); 31];
+        let chain = JumpHostChain::new(hosts);
+        assert_eq!(chain.jump_count(), 31);
+        let result = chain
+            .connect(
+                "127.0.0.1",
+                1,
+                "user",
+                AuthMethod::with_password("unused"),
+                None,
+                None,
+                false,
+                false,
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("connected through a shorter chain");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("31 jump hosts"), "{error}");
+        assert!(error.contains("BSSH_MAX_JUMP_HOSTS"), "{error}");
+    }
 
     #[test]
     fn test_jump_host_chain_creation() {
@@ -631,7 +670,11 @@ Host templated
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
         let chain = JumpHostChain::new(vec![]).with_ssh_connection_config_resolver(resolver);
 
-        let (_, from_alias) = chain.resolve_hop(&JumpHost::new("bastion".into(), None, None));
+        let resolve = |host: &str, user: Option<&str>, port| {
+            let hop = JumpHost::new(host.into(), user.map(str::to_string), port);
+            chain.resolve_hop(&Hop::first(hop)).1
+        };
+        let from_alias = resolve("bastion", None, None);
         assert_eq!(from_alias.host, "127.0.0.1");
         assert_eq!(from_alias.user.as_deref(), Some("config-user"));
         assert_eq!(from_alias.port, Some(2200));
@@ -640,16 +683,12 @@ Host templated
             "auth policy owns config identities"
         );
 
-        let (_, explicit) = chain.resolve_hop(&JumpHost::new(
-            "bastion".into(),
-            Some("cli-user".into()),
-            Some(2222),
-        ));
+        let explicit = resolve("bastion", Some("cli-user"), Some(2222));
         assert_eq!(explicit.host, "127.0.0.1");
         assert_eq!(explicit.user.as_deref(), Some("cli-user"));
         assert_eq!(explicit.port, Some(2222));
 
-        let (_, templated) = chain.resolve_hop(&JumpHost::new("templated".into(), None, None));
+        let templated = resolve("templated", None, None);
         assert_eq!(templated.host, "templated.internal");
     }
 
@@ -756,7 +795,7 @@ Host effective-target
                 ("unknown", "unknown", None, None),
             ] {
                 let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
-                let (_, hop) = chain.resolve_hop(&hop);
+                let (_, hop) = chain.resolve_hop(&Hop::first(hop));
                 assert_eq!(
                     (hop.host.as_str(), hop.user.as_deref(), hop.port),
                     (host, user, port),
@@ -769,7 +808,8 @@ Host effective-target
                 }
             }
             // The role decides, not the name.
-            let config = resolver.effective_hostname("bastion");
+            let config =
+                resolver.effective_hostname(&Node::new("bastion".into(), 22, "user".into()));
             let from_option = options.iter().any(|option| option.starts_with("HostName"));
             assert_eq!(
                 config,
@@ -831,7 +871,7 @@ Host effective-target
                 ("bastion", "hopuser@bastion:1202", Some(2)),
             ] {
                 let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
-                let (config, resolved) = chain.resolve_hop(&hop);
+                let (config, resolved) = chain.resolve_hop(&Hop::first(hop));
                 assert_eq!(resolved.to_string(), endpoint, "{options:?}");
                 assert_eq!(config.connect_timeout, timeout, "{spec} {options:?}");
             }
@@ -857,7 +897,7 @@ Host effective-target
             );
             let (chain, _) = chain_with_options(&config, &options);
             let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
-            let (config, _) = chain.resolve_hop(&hop);
+            let (config, _) = chain.resolve_hop(&Hop::first(hop));
             assert_eq!(config.connect_timeout.is_some(), matched, "{spec} {tokens}");
         }
         // A user name that could be read as an option or a command is refused
@@ -878,7 +918,8 @@ Host effective-target
             directory.path().display()
         );
         let (chain, _) = chain_with_options(&config, &["User=cliuser"]);
-        let (config, hop) = chain.resolve_hop(&JumpHost::new("bastion".into(), None, None));
+        let hop = JumpHost::new("bastion".into(), None, None);
+        let (config, hop) = chain.resolve_hop(&Hop::first(hop));
         assert_eq!(hop.to_string(), "first.example:1201");
         assert_eq!(config.host_key_alias.as_deref(), Some("first"));
     }
@@ -1023,8 +1064,8 @@ Host effective-target
         ] {
             let options = option.as_slice();
             let (chain, _) = chain_with_options(block, options);
-            let hop = JumpHost::new("bastion".into(), None, None);
-            let (config, _) = chain.hop_to_connect(&hop, None);
+            let hop = Hop::first(JumpHost::new("bastion".into(), None, None));
+            let (config, _) = chain.hop_to_connect(&hop, None).unwrap();
             let is_set = config.forwarding_plan.exit_on_failure;
             assert_eq!(is_set, expected, "{block} {option:?}");
             assert!(config.forwarding_plan.is_empty());

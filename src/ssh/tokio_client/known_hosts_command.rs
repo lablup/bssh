@@ -14,12 +14,12 @@
 
 //! Bounded, shell-free `KnownHostsCommand` execution.
 
-use std::{fmt::Write as _, io, process::Stdio, time::Duration};
+use std::{io, process::Stdio, time::Duration};
 
-use sha1::Digest as _;
 use tokio::{io::AsyncReadExt, process::Command};
 
 use super::Error;
+use crate::ssh::tokens::{canonical_host, connection_hash};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STDOUT: usize = 256 * 1024;
@@ -39,7 +39,8 @@ pub(crate) struct KnownHostsCommandContext<'a> {
     pub local_hostname: &'a str,
     pub local_hostname_fqdn: &'a str,
     pub home_dir: &'a str,
-    pub proxy_jump: &'a str,
+    /// `%j`
+    pub jump_host: &'a str,
     pub invocation: &'a str,
     pub fingerprint: &'a str,
     pub key_base64: &'a str,
@@ -54,8 +55,15 @@ fn expand_arguments(
         return Err(command_error("empty command"));
     };
 
-    let connection_hash = connection_hash(context);
     let port = context.connection_port.to_string();
+    let target_host = canonical_host(context.target_host);
+    let connection_hash = connection_hash(
+        context.local_hostname_fqdn,
+        &target_host,
+        &port,
+        context.remote_user,
+        context.jump_host,
+    );
     for argument in arguments {
         let mut expanded = String::with_capacity(argument.len());
         let mut chars = argument.chars();
@@ -97,10 +105,10 @@ fn expand_arguments(
                     'd' => expanded.push_str(context.home_dir),
                     'f' => expanded.push_str(context.fingerprint),
                     'H' => expanded.push_str(context.lookup_host),
-                    'h' => expanded.push_str(context.target_host),
+                    'h' => expanded.push_str(&target_host),
                     'I' => expanded.push_str(context.invocation),
                     'i' => expanded.push_str(context.local_user_id),
-                    'j' => expanded.push_str(context.proxy_jump),
+                    'j' => expanded.push_str(context.jump_host),
                     'K' => expanded.push_str(context.key_base64),
                     'k' => {
                         expanded.push_str(context.host_key_alias.unwrap_or(context.original_host))
@@ -140,26 +148,6 @@ fn valid_environment_name(name: &str) -> bool {
         .next()
         .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
-fn connection_hash(context: &KnownHostsCommandContext<'_>) -> String {
-    let port = context.connection_port.to_string();
-    let mut hasher = sha1::Sha1::new();
-    for value in [
-        context.local_hostname_fqdn,
-        context.target_host,
-        &port,
-        context.remote_user,
-        context.proxy_jump,
-    ] {
-        hasher.update(value.as_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    encoded
 }
 
 pub(crate) async fn run_known_hosts_command(
@@ -301,7 +289,7 @@ mod tests {
             local_hostname: "workstation",
             local_hostname_fqdn: "workstation.example",
             home_dir: "/home/local",
-            proxy_jump: "jump.example",
+            jump_host: "jump.example",
             invocation: "HOSTNAME",
             fingerprint: "SHA256:abc",
             key_base64: "AAAAkey",

@@ -147,7 +147,8 @@ impl SshConfigCache {
             }
 
             // Entry is valid - access it and return
-            let config = entry.access().clone();
+            // Another run evaluates its hosts again.
+            let config = entry.access().for_new_run();
 
             // Update statistics
             {

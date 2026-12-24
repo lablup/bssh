@@ -16,17 +16,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::process::ExitStatus;
 
 use anyhow::{Context, Result};
 use glob::Pattern;
-use sha1::{Digest, Sha1};
 use tokio::process::Command;
 
 use crate::node::Node;
 
 use super::ssh_config::SshHostConfig;
+use super::tokens::{canonical_host, connection_hash, last_jump_host};
 
 pub const MAX_ENVIRONMENT_NAME_BYTES: usize = 256;
 pub const MAX_ENVIRONMENT_VALUE_BYTES: usize = 32 * 1024;
@@ -285,28 +284,26 @@ impl TokenContext {
             .host_key_alias
             .clone()
             .unwrap_or_else(|| node.original_host.clone());
-        let jump_host = jump_spec
-            .or(config.proxy_jump.as_deref())
-            .filter(|value| !value.eq_ignore_ascii_case("none"))
-            .unwrap_or("")
-            .to_string();
-        let mut digest = Sha1::new();
-        digest.update(local_host.as_bytes());
-        digest.update(node.host.as_bytes());
-        digest.update(node.port.to_string().as_bytes());
-        digest.update(node.username.as_bytes());
-        digest.update(jump_host.as_bytes());
-        let digest = digest.finalize();
-        let mut connection_hash = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            write!(connection_hash, "{byte:02x}").expect("writing to a String cannot fail");
-        }
+        let jump_host = last_jump_host(
+            jump_spec
+                .or(config.proxy_jump.as_deref())
+                .unwrap_or_default(),
+        )?;
+        let port = node.port.to_string();
+        let effective_host = canonical_host(&node.host);
+        let connection_hash = connection_hash(
+            &local_host,
+            &effective_host,
+            &port,
+            &node.username,
+            &jump_host,
+        );
 
         Ok(Self {
-            effective_host: node.host.clone(),
+            effective_host,
             original_host: node.original_host.clone(),
             host_key_alias,
-            port: node.port.to_string(),
+            port,
             remote_user: node.username.clone(),
             local_user,
             local_home,

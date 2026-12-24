@@ -20,12 +20,39 @@ use bssh::{
     config::Config,
     hostlist,
     node::{Node, parse_node_spec},
-    ssh::SshConfig,
+    ssh::{SshConfig, ssh_config::HostToEvaluate},
 };
 use glob::Pattern;
 
-/// Parse a node string with SSH config integration
-pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Result<Node> {
+/// Resolve a node using SSH config, with what the node string names taking
+/// precedence.
+fn resolve_node(given: &Node, ssh_config: &SshConfig) -> Result<Node> {
+    let (user, port) = (given.config_user(), given.config_port());
+    let (effective_hostname, effective_user, effective_port) =
+        ssh_config.resolve_destination(given.config_host(), user, port)?;
+    let effective_user = effective_user.unwrap_or_else(default_user);
+
+    Ok(
+        Node::new(effective_hostname, effective_port, effective_user)
+            .with_original_host(given.config_host().to_string())
+            .with_default_user(user.is_none())
+            .with_default_port(port.is_none()),
+    )
+}
+
+/// The user of a login if nothing names one.
+fn default_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| {
+            // Try to get current user from system
+            whoami::username().unwrap_or_else(|_| "user".to_string())
+        })
+}
+
+/// The node that a node string names, without SSH config.
+fn parse_given_node(node_str: &str) -> Result<Node> {
     // Security: Validate the node string to prevent injection attacks
     if node_str.is_empty() {
         anyhow::bail!("Node string cannot be empty");
@@ -58,24 +85,10 @@ pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Res
             .with_context(|| format!("Invalid username in node: {user}"))?;
     }
 
-    // Now resolve using SSH config with CLI taking precedence
-    let (effective_hostname, user, effective_port) =
-        ssh_config.resolve_destination(&validated_host, user_part, cli_port);
-    let effective_user = user.unwrap_or_else(|| {
-        std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| {
-                // Try to get current user from system
-                whoami::username().unwrap_or_else(|_| "user".to_string())
-            })
-    });
-
-    Ok(
-        Node::new(effective_hostname, effective_port, effective_user)
-            .with_original_host(validated_host)
-            .with_default_user(user_part.is_none()),
-    )
+    let user = user_part.map_or_else(default_user, str::to_string);
+    Ok(Node::new(validated_host, cli_port.unwrap_or(22), user)
+        .with_default_user(user_part.is_none())
+        .with_default_port(cli_port.is_none()))
 }
 
 #[cfg(test)]
@@ -85,15 +98,13 @@ mod ipv6_tests {
 
     #[test]
     fn cli_node_parser_accepts_all_bracketed_ipv6_forms() {
-        let ssh_config = SshConfig::new();
-
         for (spec, expected_user, expected_port) in [
             ("[::1]", None, 22),
             ("[::1]:2222", None, 2222),
             ("user@[::1]", Some("user"), 22),
             ("user@[::1]:2222", Some("user"), 2222),
         ] {
-            let node = parse_node_with_ssh_config(spec, &ssh_config).unwrap();
+            let node = parse_given_node(spec).unwrap();
             assert_eq!(node.host, "::1");
             assert_eq!(node.port, expected_port);
             if let Some(user) = expected_user {
@@ -104,7 +115,7 @@ mod ipv6_tests {
 
     #[test]
     fn cli_node_parser_rejects_unbracketed_ipv6_with_guidance() {
-        let error = parse_node_with_ssh_config("::1", &SshConfig::new()).unwrap_err();
+        let error = parse_given_node("::1").unwrap_err();
         assert!(error.to_string().contains("must be enclosed in brackets"));
     }
 
@@ -189,8 +200,7 @@ fn with_configured_jump_hosts(
     let is_unused = |node: &Node| {
         let is_direct = matches!(cli.command, Some(Commands::NetworkPing { .. }));
         is_direct || {
-            let options =
-                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
+            let options = ssh_config.find_node_config(node);
             options.proxy_jump.is_some() || options.proxy_command.is_some()
         }
     };
@@ -215,6 +225,7 @@ pub async fn resolve_nodes(
 ) -> Result<(Vec<Node>, Option<String>)> {
     let mut nodes = Vec::new();
     let mut cluster_name = None;
+    let mut filter = cli.get_host_filter();
 
     // Handle SSH compatibility mode (single host)
     if cli.is_ssh_mode() {
@@ -243,21 +254,41 @@ pub async fn resolve_nodes(
 
         let node = Node::new(effective_hostname, effective_port, effective_user)
             .with_original_host(host.to_string())
-            // The user of the command line is part of `ssh_config` here.
-            .with_default_user(true);
+            // The user and port of the command line are part of `ssh_config` here.
+            .with_default_user(true)
+            .with_default_port(true);
         nodes.push(node);
     } else if let Some(hosts) = &cli.hosts {
         // Parse hosts from CLI with hostlist expression expansion
+        let mut expanded_hosts = Vec::new();
         for host_str in &hostlist::rejoin_brackets(hosts) {
             // Expand hostlist expressions (e.g., node[1-5], rack[1-2]-node[1-3])
-            let expanded_hosts = hostlist::expander::expand_host_specs(host_str)
+            let expanded = hostlist::expander::expand_host_specs(host_str)
                 .with_context(|| format!("Failed to expand host expression: {host_str}"))?;
-
-            for single_host in expanded_hosts {
-                let node = parse_node_with_ssh_config(&single_host, ssh_config)?;
-                nodes.push(node);
+            expanded_hosts.extend(expanded);
+        }
+        let mut given = expanded_hosts
+            .iter()
+            .map(|host| parse_given_node(host))
+            .collect::<Result<Vec<_>>>()?;
+        // A host that is left out is not evaluated: an error in its settings must
+        // not stop the run, and its `Match exec` must not run. If no given name
+        // matches the filter, it may mean the user, port or `HostName`.
+        if let Some(pattern) = filter {
+            let selected = filter_nodes_with_hostlist(given.clone(), pattern, Compared::GivenName)?;
+            if !selected.is_empty() {
+                given = selected;
+                filter = None;
             }
         }
+        given = apply_exclusions(cli, given, Compared::GivenName)?;
+        // All at once, because each host may wait for its `Match exec`.
+        let to_evaluate = given.iter().map(HostToEvaluate::destination).collect();
+        ssh_config.evaluate_hosts(to_evaluate).await?;
+        nodes = given
+            .iter()
+            .map(|node| resolve_node(node, ssh_config))
+            .collect::<Result<_>>()?;
     } else if let Some(cli_cluster_name) = &cli.cluster {
         // Get nodes from cluster configuration
         nodes = config.resolve_nodes(cli_cluster_name)?;
@@ -275,61 +306,70 @@ pub async fn resolve_nodes(
     let mut nodes = with_configured_jump_hosts(cli, config, ssh_config, &cluster_name, nodes)?;
 
     // Apply host filter if destination is used as a filter pattern
-    if let Some(filter) = cli.get_host_filter() {
+    if let Some(filter) = filter {
         // Expand hostlist expressions in filter pattern (e.g., --filter "node[1-5]")
-        nodes = filter_nodes_with_hostlist(nodes, filter)?;
+        nodes = filter_nodes_with_hostlist(nodes, filter, Compared::Resolved)?;
         if nodes.is_empty() {
             anyhow::bail!("No hosts matched the filter pattern: {filter}");
         }
     }
 
-    // Apply host exclusion patterns (--exclude option)
-    if let Some(exclude_patterns) = cli.get_exclude_patterns() {
-        let node_count_before = nodes.len();
-        // Expand hostlist expressions in exclusion patterns
-        nodes = exclude_nodes_with_hostlist(nodes, exclude_patterns)?;
-        if nodes.is_empty() {
-            let patterns_str = exclude_patterns.join(", ");
-            anyhow::bail!(
-                "All {node_count_before} hosts were excluded by pattern(s): {patterns_str}"
-            );
-        }
-    }
+    let nodes = apply_exclusions(cli, nodes, Compared::Resolved)?;
 
     Ok((nodes, cluster_name))
 }
 
-/// Check if a pattern matches a node (hostname or full node string)
-fn pattern_matches_node(pattern: &Pattern, node: &Node) -> bool {
-    has_name(node, |name| pattern.matches(name))
+/// Apply host exclusion patterns (--exclude option)
+fn apply_exclusions(cli: &Cli, nodes: Vec<Node>, compared: Compared) -> Result<Vec<Node>> {
+    let Some(exclude_patterns) = cli.get_exclude_patterns() else {
+        return Ok(nodes);
+    };
+    let node_count_before = nodes.len();
+    // Expand hostlist expressions in exclusion patterns
+    let nodes = exclude_nodes_with_hostlist(nodes, exclude_patterns, compared)?;
+    if nodes.is_empty() {
+        let patterns_str = exclude_patterns.join(", ");
+        anyhow::bail!("All {node_count_before} hosts were excluded by pattern(s): {patterns_str}");
+    }
+    Ok(nodes)
 }
 
-/// Whether one of the names that the user may use for `node` is the right one:
-/// its address, the name for which ssh_config has this address, and both with the
-/// user and port.
-fn has_name(node: &Node, is_right: impl Fn(&str) -> bool) -> bool {
-    is_right(&node.host)
-        || is_right(&node.to_string())
-        || node.original_host != node.host
-            && (is_right(&node.original_host) || {
-                let mut named = node.clone();
-                named.host.clone_from(&node.original_host);
-                is_right(&named.to_string())
-            })
+/// The names of a node that a pattern is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compared {
+    /// The given name only, while ssh_config may still set the user and port.
+    GivenName,
+    /// The address, the name for which ssh_config has this address, and both with
+    /// the user and port.
+    Resolved,
 }
 
-/// Whether `text` without wildcards means `node`. A part of the name is enough.
-fn text_matches_node(text: &str, node: &Node) -> bool {
-    has_name(node, |name| name == text)
-        || node.host.contains(text)
-        || node.original_host.contains(text)
+impl Compared {
+    /// Whether one of the names that the user may use for `node` is the right one.
+    fn has_name(self, node: &Node, is_right: impl Fn(&str) -> bool) -> bool {
+        is_right(&node.host)
+            || is_right(&node.original_host)
+            || self == Self::Resolved
+                && (is_right(&node.to_string()) || {
+                    let mut named = node.clone();
+                    named.host.clone_from(&node.original_host);
+                    is_right(&named.to_string())
+                })
+    }
+
+    /// Whether `text` without wildcards means `node`. A part of the name is enough.
+    fn has_text(self, node: &Node, text: &str) -> bool {
+        self.has_name(node, |name| name == text)
+            || node.host.contains(text)
+            || node.original_host.contains(text)
+    }
 }
 
 /// Exclude nodes based on patterns (supports wildcards)
 ///
 /// Takes a list of nodes and exclusion patterns, returning nodes that don't match
 /// any of the exclusion patterns. Patterns support wildcards like 'db*', '*-backup'.
-pub fn exclude_nodes(nodes: Vec<Node>, patterns: &[String]) -> Result<Vec<Node>> {
+fn exclude_nodes(nodes: Vec<Node>, patterns: &[String], compared: Compared) -> Result<Vec<Node>> {
     if patterns.is_empty() {
         return Ok(nodes);
     }
@@ -397,9 +437,9 @@ pub fn exclude_nodes(nodes: Vec<Node>, patterns: &[String]) -> Result<Vec<Node>>
                     && !raw_pattern.contains('?')
                     && !raw_pattern.contains('[')
                 {
-                    text_matches_node(raw_pattern, node)
+                    compared.has_text(node, raw_pattern)
                 } else {
-                    pattern_matches_node(glob_pattern, node)
+                    compared.has_name(node, |name| glob_pattern.matches(name))
                 }
             })
         })
@@ -409,7 +449,7 @@ pub fn exclude_nodes(nodes: Vec<Node>, patterns: &[String]) -> Result<Vec<Node>>
 }
 
 /// Filter nodes based on a pattern (supports wildcards)
-pub fn filter_nodes(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
+fn filter_nodes(nodes: Vec<Node>, pattern: &str, compared: Compared) -> Result<Vec<Node>> {
     // Security: Validate pattern length to prevent DoS
     const MAX_PATTERN_LENGTH: usize = 256;
     if pattern.len() > MAX_PATTERN_LENGTH {
@@ -459,23 +499,16 @@ pub fn filter_nodes(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
         let glob_pattern =
             Pattern::new(pattern).with_context(|| format!("Invalid filter pattern: {pattern}"))?;
 
-        // Performance: Use HashSet for O(1) lookups if we need to check many nodes
-        let mut matched_nodes = Vec::with_capacity(nodes.len());
-
-        for node in nodes {
-            // Security: Limit matching to prevent excessive computation
-            if pattern_matches_node(&glob_pattern, &node) {
-                matched_nodes.push(node);
-            }
-        }
-
-        Ok(matched_nodes)
+        Ok(nodes
+            .into_iter()
+            .filter(|node| compared.has_name(node, |name| glob_pattern.matches(name)))
+            .collect())
     } else {
         // Exact match: check hostname, full node string, or partial match
         // Performance: Pre-compute pattern once for contains check
         Ok(nodes
             .into_iter()
-            .filter(|node| text_matches_node(pattern, node))
+            .filter(|node| compared.has_text(node, pattern))
             .collect())
     }
 }
@@ -485,7 +518,11 @@ pub fn filter_nodes(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
 /// If the pattern contains hostlist expressions (e.g., node[1-5]),
 /// expands the pattern and filters to matching nodes.
 /// Otherwise, falls back to standard glob/exact matching.
-pub fn filter_nodes_with_hostlist(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
+fn filter_nodes_with_hostlist(
+    nodes: Vec<Node>,
+    pattern: &str,
+    compared: Compared,
+) -> Result<Vec<Node>> {
     // Security: Basic validation
     if pattern.is_empty() {
         anyhow::bail!("Filter pattern cannot be empty");
@@ -504,20 +541,24 @@ pub fn filter_nodes_with_hostlist(nodes: Vec<Node>, pattern: &str) -> Result<Vec
         // Filter nodes that match any expanded pattern
         let filtered: Vec<Node> = nodes
             .into_iter()
-            .filter(|node| has_name(node, |name| pattern_set.contains(name)))
+            .filter(|node| compared.has_name(node, |name| pattern_set.contains(name)))
             .collect();
 
         Ok(filtered)
     } else {
         // Fall back to standard filter_nodes for glob patterns
-        filter_nodes(nodes, pattern)
+        filter_nodes(nodes, pattern, compared)
     }
 }
 
 /// Exclude nodes with hostlist expression support
 ///
 /// Expands any hostlist expressions in exclusion patterns before matching.
-pub fn exclude_nodes_with_hostlist(nodes: Vec<Node>, patterns: &[String]) -> Result<Vec<Node>> {
+fn exclude_nodes_with_hostlist(
+    nodes: Vec<Node>,
+    patterns: &[String],
+    compared: Compared,
+) -> Result<Vec<Node>> {
     if patterns.is_empty() {
         return Ok(nodes);
     }
@@ -545,12 +586,12 @@ pub fn exclude_nodes_with_hostlist(nodes: Vec<Node>, patterns: &[String]) -> Res
     // First filter by expanded hostlist patterns
     let mut filtered: Vec<Node> = nodes
         .into_iter()
-        .filter(|node| !has_name(node, |name| expanded_set.contains(name)))
+        .filter(|node| !compared.has_name(node, |name| expanded_set.contains(name)))
         .collect();
 
     // Then apply glob patterns using existing exclude_nodes
     if !glob_patterns.is_empty() {
-        filtered = exclude_nodes(filtered, &glob_patterns)?;
+        filtered = exclude_nodes(filtered, &glob_patterns, compared)?;
     }
 
     Ok(filtered)
@@ -579,7 +620,7 @@ mod tests {
     fn test_exclude_single_host_exact() {
         let nodes = create_test_nodes();
         let patterns = vec!["web1.example.com".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 4);
         assert!(!result.iter().any(|n| n.host == "web1.example.com"));
@@ -592,7 +633,7 @@ mod tests {
             "web1.example.com".to_string(),
             "db1.example.com".to_string(),
         ];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host == "web1.example.com"));
@@ -603,7 +644,7 @@ mod tests {
     fn test_exclude_with_wildcard_prefix() {
         let nodes = create_test_nodes();
         let patterns = vec!["db*".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host.starts_with("db")));
@@ -613,7 +654,7 @@ mod tests {
     fn test_exclude_with_wildcard_suffix() {
         let nodes = create_test_nodes();
         let patterns = vec!["*-backup*".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 4);
         assert!(!result.iter().any(|n| n.host.contains("-backup")));
@@ -623,7 +664,7 @@ mod tests {
     fn test_exclude_with_question_mark_wildcard() {
         let nodes = create_test_nodes();
         let patterns = vec!["web?.example.com".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host.starts_with("web")));
@@ -633,7 +674,7 @@ mod tests {
     fn test_exclude_multiple_patterns_with_wildcards() {
         let nodes = create_test_nodes();
         let patterns = vec!["web*".to_string(), "db*".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].host, "cache-backup.example.com");
@@ -643,7 +684,7 @@ mod tests {
     fn test_exclude_empty_patterns() {
         let nodes = create_test_nodes();
         let patterns: Vec<String> = vec![];
-        let result = exclude_nodes(nodes.clone(), &patterns).unwrap();
+        let result = exclude_nodes(nodes.clone(), &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), nodes.len());
     }
@@ -652,7 +693,7 @@ mod tests {
     fn test_exclude_no_matches() {
         let nodes = create_test_nodes();
         let patterns = vec!["nonexistent*".to_string()];
-        let result = exclude_nodes(nodes.clone(), &patterns).unwrap();
+        let result = exclude_nodes(nodes.clone(), &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), nodes.len());
     }
@@ -661,7 +702,7 @@ mod tests {
     fn test_exclude_all_hosts_returns_empty() {
         let nodes = create_test_nodes();
         let patterns = vec!["*".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert!(result.is_empty());
     }
@@ -671,7 +712,7 @@ mod tests {
         let nodes = create_test_nodes();
         let long_pattern = "a".repeat(300);
         let patterns = vec![long_pattern];
-        let result = exclude_nodes(nodes, &patterns);
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved);
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too long"));
@@ -681,7 +722,7 @@ mod tests {
     fn test_exclude_empty_pattern() {
         let nodes = create_test_nodes();
         let patterns = vec!["".to_string()];
-        let result = exclude_nodes(nodes, &patterns);
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved);
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("cannot be empty"));
@@ -691,7 +732,7 @@ mod tests {
     fn test_exclude_too_many_wildcards() {
         let nodes = create_test_nodes();
         let patterns = vec!["*a*b*c*d*e*f*g*h*i*j*k*".to_string()];
-        let result = exclude_nodes(nodes, &patterns);
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved);
 
         assert!(result.is_err());
         assert!(
@@ -706,7 +747,7 @@ mod tests {
     fn test_exclude_invalid_characters() {
         let nodes = create_test_nodes();
         let patterns = vec!["host;rm -rf /".to_string()];
-        let result = exclude_nodes(nodes, &patterns);
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved);
 
         assert!(result.is_err());
         assert!(
@@ -721,7 +762,7 @@ mod tests {
     fn test_exclude_path_traversal_attempt() {
         let nodes = create_test_nodes();
         let patterns = vec!["../etc/passwd".to_string()];
-        let result = exclude_nodes(nodes, &patterns);
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved);
 
         assert!(result.is_err());
         assert!(
@@ -737,7 +778,7 @@ mod tests {
         let nodes = create_test_nodes();
         // "web" should match "web1.example.com" and "web2.example.com" via contains
         let patterns = vec!["web".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host.contains("web")));
@@ -749,12 +790,12 @@ mod tests {
         let nodes = create_test_nodes();
 
         // First filter to only web and db nodes
-        let filtered = filter_nodes(nodes, "*.example.com").unwrap();
+        let filtered = filter_nodes(nodes, "*.example.com", Compared::Resolved).unwrap();
         assert_eq!(filtered.len(), 5);
 
         // Then exclude db nodes
         let patterns = vec!["db*".to_string()];
-        let result = exclude_nodes(filtered, &patterns).unwrap();
+        let result = exclude_nodes(filtered, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host.starts_with("db")));
@@ -766,7 +807,7 @@ mod tests {
         let nodes = create_test_nodes();
         // [12] should match db1 and db2 but not other nodes
         let patterns = vec!["db[12].example.com".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host == "db1.example.com"));
@@ -778,7 +819,7 @@ mod tests {
     fn test_filter_with_bracket_pattern() {
         // Test bracket patterns work for filter_nodes as well
         let nodes = create_test_nodes();
-        let result = filter_nodes(nodes, "web[12].example.com").unwrap();
+        let result = filter_nodes(nodes, "web[12].example.com", Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 2);
         assert!(result.iter().any(|n| n.host == "web1.example.com"));
@@ -796,7 +837,7 @@ mod tests {
         ];
         // [!12] should match web3 and weba (anything that is NOT 1 or 2)
         let patterns = vec!["web[!12].example.com".to_string()];
-        let result = exclude_nodes(nodes, &patterns).unwrap();
+        let result = exclude_nodes(nodes, &patterns, Compared::Resolved).unwrap();
 
         // Should keep web1 and web2 (they DON'T match the exclusion pattern)
         assert_eq!(result.len(), 2);
@@ -837,7 +878,7 @@ mod tests {
         ];
 
         // Filter to nodes 1-3 using hostlist expression
-        let result = filter_nodes_with_hostlist(nodes, "node[1-3]").unwrap();
+        let result = filter_nodes_with_hostlist(nodes, "node[1-3]", Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(result.iter().any(|n| n.host == "node1"));
@@ -858,7 +899,7 @@ mod tests {
         ];
 
         // Filter to specific nodes using hostlist expression
-        let result = filter_nodes_with_hostlist(nodes, "node[1,3,5]").unwrap();
+        let result = filter_nodes_with_hostlist(nodes, "node[1,3,5]", Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(result.iter().any(|n| n.host == "node1"));
@@ -871,7 +912,7 @@ mod tests {
         let nodes = create_test_nodes();
 
         // Glob pattern (not a hostlist) should still work
-        let result = filter_nodes_with_hostlist(nodes, "web*").unwrap();
+        let result = filter_nodes_with_hostlist(nodes, "web*", Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|n| n.host.starts_with("web")));
@@ -889,7 +930,7 @@ mod tests {
 
         // Exclude nodes 2-4 using hostlist expression
         let patterns = vec!["node[2-4]".to_string()];
-        let result = exclude_nodes_with_hostlist(nodes, &patterns).unwrap();
+        let result = exclude_nodes_with_hostlist(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 2);
         assert!(result.iter().any(|n| n.host == "node1"));
@@ -908,7 +949,7 @@ mod tests {
 
         // Mix hostlist and glob patterns
         let patterns = vec!["node[1-2]".to_string(), "web*".to_string()];
-        let result = exclude_nodes_with_hostlist(nodes, &patterns).unwrap();
+        let result = exclude_nodes_with_hostlist(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].host, "node3");
@@ -920,7 +961,7 @@ mod tests {
 
         // Pure glob pattern (not a hostlist) should still work
         let patterns = vec!["db*".to_string()];
-        let result = exclude_nodes_with_hostlist(nodes, &patterns).unwrap();
+        let result = exclude_nodes_with_hostlist(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(!result.iter().any(|n| n.host.starts_with("db")));
@@ -937,7 +978,7 @@ mod tests {
         ];
 
         // Filter using zero-padded hostlist expression
-        let result = filter_nodes_with_hostlist(nodes, "node[01-03]").unwrap();
+        let result = filter_nodes_with_hostlist(nodes, "node[01-03]", Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(result.iter().any(|n| n.host == "node01"));
@@ -957,7 +998,7 @@ mod tests {
 
         // Exclude using cartesian product hostlist expression
         let patterns = vec!["rack[1-2]-node[1-2]".to_string()];
-        let result = exclude_nodes_with_hostlist(nodes, &patterns).unwrap();
+        let result = exclude_nodes_with_hostlist(nodes, &patterns, Compared::Resolved).unwrap();
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].host, "rack3-node1");

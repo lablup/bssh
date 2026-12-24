@@ -17,55 +17,53 @@
 //! This module provides wildcard pattern matching functionality for SSH host patterns,
 //! supporting '*', '?', and negation patterns with '!'.
 
-/// Check if a hostname matches any of the host patterns
-pub(super) fn matches_host_pattern(hostname: &str, patterns: &[String]) -> bool {
+/// Whether upper and lower case letters are the same.
+///
+/// OpenSSH ignores the case only for `Match host` and `Match originalhost`.
+/// `Host` lines and the other criteria compare the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Case {
+    Sensitive,
+    Ignored,
+}
+
+/// Check if `text` matches a list of patterns, as `match_pattern_list` does. A
+/// pattern after `!` that matches decides against the whole list.
+pub(super) fn matches_pattern_list(text: &str, patterns: &[String], case: Case) -> bool {
     let mut positive_match = false;
     for pattern in patterns {
         if let Some(negated) = pattern.strip_prefix('!') {
-            if matches_pattern(hostname, negated) {
+            if wildcard_match(text, negated, case) {
                 return false;
             }
-        } else if matches_pattern(hostname, pattern) {
-            positive_match = true;
+        } else {
+            positive_match = positive_match || wildcard_match(text, pattern, case);
         }
     }
     positive_match
 }
 
-/// Check if a hostname matches a single pattern (supports wildcards)
-pub(super) fn matches_pattern(hostname: &str, pattern: &str) -> bool {
-    // Handle negation (!)
-    if let Some(neg_pattern) = pattern.strip_prefix('!') {
-        return !matches_pattern(hostname, neg_pattern);
-    }
-
-    // Simple wildcard matching
-    if pattern.contains('*') || pattern.contains('?') {
-        wildcard_match(hostname, pattern)
-    } else {
-        // Exact match (case insensitive)
-        hostname.eq_ignore_ascii_case(pattern)
-    }
-}
-
-/// Simple wildcard matching for patterns.
+/// Simple wildcard matching for patterns. As in OpenSSH, `?` stands for one byte.
 ///
 /// Only the last `*` is ever tried again, so the time does not grow
 /// exponentially with the number of `*`.
-pub(super) fn wildcard_match(text: &str, pattern: &str) -> bool {
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
+fn wildcard_match(text: &str, pattern: &str, case: Case) -> bool {
+    let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
+    let is_same = |one: u8, other: u8| match case {
+        Case::Sensitive => one == other,
+        Case::Ignored => one.eq_ignore_ascii_case(&other),
+    };
     let (mut text_index, mut pattern_index) = (0, 0);
-    // Where to continue in both when the characters after the last `*` differ.
+    // Where to continue in both when the bytes after the last `*` differ.
     let mut retry = None;
     while text_index < text.len() {
         match pattern.get(pattern_index) {
-            Some('*') => {
+            Some(b'*') => {
                 retry = Some((text_index, pattern_index + 1));
                 pattern_index += 1;
                 continue;
             }
-            Some(&ch) if ch == '?' || ch.eq_ignore_ascii_case(&text[text_index]) => {
+            Some(&byte) if byte == b'?' || is_same(byte, text[text_index]) => {
                 text_index += 1;
                 pattern_index += 1;
                 continue;
@@ -75,27 +73,17 @@ pub(super) fn wildcard_match(text: &str, pattern: &str) -> bool {
         let Some((start, after_star)) = retry else {
             return false;
         };
-        // The `*` takes one more character.
+        // The `*` takes one more byte.
         retry = Some((start + 1, after_star));
         text_index = start + 1;
         pattern_index = after_star;
     }
-    pattern[pattern_index..].iter().all(|&ch| ch == '*')
+    pattern[pattern_index..].iter().all(|&byte| byte == b'*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_wildcard_matching() {
-        assert!(wildcard_match("web1.example.com", "web*.example.com"));
-        assert!(wildcard_match("web123.example.com", "web*.example.com"));
-        assert!(!wildcard_match("db1.example.com", "web*.example.com"));
-        assert!(wildcard_match("test", "?est"));
-        assert!(!wildcard_match("testing", "?est"));
-        assert!(wildcard_match("anything", "*"));
-    }
 
     #[test]
     fn wildcards_match_as_in_openssh_in_a_short_time() {
@@ -112,27 +100,39 @@ mod tests {
             ("abc", "*b", false),
             ("abc", "?*?", true),
             ("ab", "?*??", false),
-            ("ABC", "*b?", true),
             ("aXbXc", "a*X*c", true),
+            ("web1.example.com", "web*.example.com", true),
+            ("db1.example.com", "web*.example.com", false),
+            // One character of two bytes.
+            ("\u{e9}", "?", false),
+            ("\u{e9}", "??", true),
         ] {
-            assert_eq!(wildcard_match(text, pattern), expected, "{text} {pattern}");
+            let found = wildcard_match(text, pattern, Case::Sensitive);
+            assert_eq!(found, expected, "{text} {pattern}");
+        }
+        for (pattern, ignored) in [("*b?", true), ("abc", true), ("abd", false)] {
+            assert!(!wildcard_match("ABC", pattern, Case::Sensitive));
+            assert_eq!(wildcard_match("ABC", pattern, Case::Ignored), ignored);
         }
         let text = "a".repeat(200);
-        assert!(!wildcard_match(&text, &("*a".repeat(60) + "*b")));
+        let pattern = "*a".repeat(60) + "*b";
+        assert!(!wildcard_match(&text, &pattern, Case::Sensitive));
     }
 
     #[test]
-    fn test_pattern_matching_with_negation() {
-        assert!(matches_pattern("web1.example.com", "web*.example.com"));
-        assert!(!matches_pattern("web1.example.com", "!web*.example.com"));
-        assert!(matches_pattern("db1.example.com", "!web*.example.com"));
-    }
-
-    #[test]
-    fn test_host_pattern_matching() {
-        let patterns = vec!["web*.example.com".to_string(), "*.test.com".to_string()];
-        assert!(matches_host_pattern("web1.example.com", &patterns));
-        assert!(matches_host_pattern("api.test.com", &patterns));
-        assert!(!matches_host_pattern("db1.example.com", &patterns));
+    fn a_negated_pattern_decides_against_the_list() {
+        for (list, expected) in [
+            (&["web*", "db"][..], true),
+            (&["db"], false),
+            (&["!web1", "*"], false),
+            (&["*", "!web1"], false),
+            (&["!db", "*"], true),
+            (&["!db"], false),
+            (&[], false),
+        ] {
+            let patterns: Vec<_> = list.iter().map(ToString::to_string).collect();
+            let found = matches_pattern_list("web1", &patterns, Case::Sensitive);
+            assert_eq!(found, expected, "{list:?}");
+        }
     }
 }

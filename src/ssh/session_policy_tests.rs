@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use sha1::{Digest as _, Sha1};
+
 use super::*;
 
 fn node() -> Node {
@@ -301,7 +303,7 @@ fn environment_name_value_and_request_count_bounds_are_enforced() {
 #[test]
 fn directive_token_sets_jump_hash_and_setenv_dollar_expansion_are_exact() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-    let jump_spec = "jump@example.net:2200";
+    let jump_spec = "first,jump@example.net:2200";
     let mut config = SshHostConfig {
         proxy_jump: Some("ignored-config-jump".into()),
         remote_command: Some("%C|%d|%h|%i|%j|%k|%L|%l|%n|%p|%r|%u|%%".into()),
@@ -322,7 +324,7 @@ fn directive_token_sets_jump_hash_and_setenv_dollar_expansion_are_exact() {
     let fields = expanded.split('|').collect::<Vec<_>>();
     assert_eq!(fields.len(), 13);
     assert_eq!(fields[2], "127.0.0.1");
-    assert_eq!(fields[4], jump_spec);
+    assert_eq!(fields[4], "example.net");
     assert_eq!(fields[5], "alias");
     assert_eq!(fields[8], "alias");
     assert_eq!(fields[9], "2222");
@@ -335,7 +337,7 @@ fn directive_token_sets_jump_hash_and_setenv_dollar_expansion_are_exact() {
     digest.update(b"127.0.0.1");
     digest.update(b"2222");
     digest.update(b"remote");
-    digest.update(jump_spec.as_bytes());
+    digest.update(b"example.net");
     let expected_hash = digest
         .finalize()
         .iter()
@@ -363,7 +365,7 @@ fn directive_token_sets_jump_hash_and_setenv_dollar_expansion_are_exact() {
     )
     .unwrap();
     let local = policy.local_command.unwrap();
-    assert!(local.contains(jump_spec));
+    assert!(local.contains(" example.net "));
     assert!(local.contains(" NONE "));
     assert!(local.ends_with(" %"));
 
@@ -394,7 +396,7 @@ fn directive_token_sets_jump_hash_and_setenv_dollar_expansion_are_exact() {
         policy.environment,
         [(
             "EXPANDED".into(),
-            format!("{expected_hash}|{jump_spec}|from-environment|%")
+            format!("{expected_hash}|example.net|from-environment|%")
         )]
     );
 

@@ -310,7 +310,7 @@ fn config_load_errors_escape_control_characters_in_nonexistent_paths() {
         .replace('\n', "\\n")
         .replace('\u{1b}', "\\u{1b}");
     assert!(
-        diagnostics.contains(&format!("Failed to canonicalize path: {escaped_path}")),
+        diagnostics.contains(&format!("Failed to open SSH config file: {escaped_path}")),
         "escaped missing path is absent from diagnostic chain: {diagnostics:?}"
     );
     assert!(!diagnostics.contains('\u{1b}'));
@@ -652,10 +652,9 @@ fn applying_options_are_reported_once_with_their_location() {
     );
     assert_eq!(several, expected(false));
 
-    // The Host block of a jump host applies to the connection through it. Match
-    // blocks are evaluated for the destination only when one host is loaded.
+    // The blocks of a jump host apply to the connection through it.
     let jump = unsupported_warnings(CONDITIONAL_CONFIG, &["via.example", "true"]);
-    assert_eq!(jump, [warning("forwardx11", "line 4")]);
+    assert_eq!(jump, expected(false));
 }
 
 #[test]

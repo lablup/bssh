@@ -73,6 +73,45 @@ fn is_path(field: &str) -> bool {
     field.contains('/')
 }
 
+/// Replace the tokens in the socket paths of a `-L` or `-R` specification. As in
+/// OpenSSH, other fields have none, so `[fe80::1%eth0]` stays as it is.
+pub(crate) fn expand_socket_paths(
+    spec: &str,
+    expand: impl Fn(&str) -> Result<String>,
+) -> Result<String> {
+    if !(spec.contains('%') && spec.contains('/')) {
+        return Ok(spec.to_string());
+    }
+    let mut separators = field_separators(spec);
+    separators.extend(
+        spec.match_indices(char::is_whitespace)
+            .map(|(index, _)| index),
+    );
+    separators.sort_unstable();
+    separators.push(spec.len());
+    let mut output = String::with_capacity(spec.len());
+    let mut start = 0;
+    for end in separators {
+        let field = &spec[start..end];
+        if is_path(field) {
+            let has_brackets = field.starts_with('[');
+            let path = expand(field)
+                .with_context(|| format!("Invalid forwarding specification '{spec}'"))?;
+            if !has_brackets && path.contains(':') {
+                output.push_str(&format!("[{path}]"));
+            } else {
+                output.push_str(&path);
+            }
+        } else {
+            output.push_str(field);
+        }
+        let separator = spec[end..].chars().next();
+        output.extend(separator);
+        start = end + separator.map_or(0, char::len_utf8);
+    }
+    Ok(output)
+}
+
 /// Port forwarding specification parser
 pub struct ForwardingSpec;
 
@@ -544,6 +583,35 @@ impl ForwardingSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_socket_paths_have_tokens() {
+        let expand = |value: &str| match value.contains("%z") {
+            true => anyhow::bail!("unknown"),
+            false => Ok(value.replace("%n", "node").replace("%h", "::1")),
+        };
+        for (spec, expected) in [
+            ("/x/%n:host%n:80", "/x/node:host%n:80"),
+            ("/x/%n /y/%n", "/x/node /y/node"),
+            ("[fe80::1%n]:1:/x/%n", "[fe80::1%n]:1:/x/node"),
+            (
+                "[fe80::1%n]:1\u{2003}[::1]:/x/%n",
+                "[fe80::1%n]:1\u{2003}[::1]:/x/node",
+            ),
+            ("8080:[fe80::1%zone]:80", "8080:[fe80::1%zone]:80"),
+            ("/x/%h:/y/%n", "[/x/::1]:/y/node"),
+        ] {
+            assert_eq!(expand_socket_paths(spec, expand).unwrap(), expected);
+        }
+        let spec = expand_socket_paths("/x/%h:/y/%n", expand).unwrap();
+        let ForwardingType::LocalStream { listen, .. } =
+            ForwardingSpec::parse_local(&spec, AddressFamily::Any).unwrap()
+        else {
+            panic!("{spec} has no socket path");
+        };
+        assert!(matches!(listen, StreamListener::Unix { path } if path == "/x/::1"));
+        assert!(expand_socket_paths("/x/%z:host:80", expand).is_err());
+    }
 
     #[test]
     fn a_value_is_split_before_the_target_as_in_openssh() {

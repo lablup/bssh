@@ -21,7 +21,7 @@ use super::super::diagnostic::{escape_field, escape_path};
 use super::super::path::expand_path_internal;
 use super::super::value::{split_keyword, tokenize};
 use super::validation::validate_glob_pattern;
-use crate::ssh::ssh_config::include::IncludeContext;
+use crate::ssh::ssh_config::include::IncludeSource;
 
 /// Parse an Include directive line
 pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
@@ -38,10 +38,7 @@ pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
 }
 
 /// Resolve a single include pattern to a list of files
-pub async fn resolve_include_pattern(
-    pattern: &str,
-    context: &IncludeContext,
-) -> Result<Vec<PathBuf>> {
+pub fn resolve_include_pattern(pattern: &str, context: &IncludeSource) -> Result<Vec<PathBuf>> {
     // Validate pattern for security before expansion
     validate_glob_pattern(pattern)?;
 
@@ -180,10 +177,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_resolve_include_pattern_glob() {
+    #[test]
+    fn test_resolve_include_pattern_glob() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        use crate::ssh::ssh_config::include::IncludeContext;
+        use crate::ssh::ssh_config::include::IncludeSource;
 
         let temp_dir = TempDir::new().unwrap();
 
@@ -198,11 +195,11 @@ mod tests {
         // Create context
         let main_config = temp_dir.path().join("config");
         fs::write(&main_config, "").unwrap();
-        let context = IncludeContext::new(&main_config);
+        let context = IncludeSource::new(&main_config);
 
         // Resolve glob pattern
         let pattern = format!("{}/*.conf", config_dir.display());
-        let files = resolve_include_pattern(&pattern, &context).await.unwrap();
+        let files = resolve_include_pattern(&pattern, &context).unwrap();
 
         // Should have 3 files in lexical order
         assert_eq!(files.len(), 3);
@@ -232,27 +229,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn system_source_rejects_tilde_include_while_user_source_accepts_it() {
+    #[test]
+    fn system_source_rejects_tilde_include_while_user_source_accepts_it() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let anchor = tempfile::tempdir().unwrap();
-        let system = IncludeContext::with_anchor(anchor.path().to_path_buf(), false);
-        assert!(
-            resolve_include_pattern("~/.ssh/config", &system)
-                .await
-                .is_err()
-        );
+        let system = IncludeSource::with_anchor(anchor.path().to_path_buf(), false);
+        assert!(resolve_include_pattern("~/.ssh/config", &system).is_err());
 
-        let user = IncludeContext::with_anchor(anchor.path().to_path_buf(), true);
-        assert!(
-            resolve_include_pattern("~/.ssh/definitely-missing", &user)
-                .await
-                .is_ok()
-        );
+        let user = IncludeSource::with_anchor(anchor.path().to_path_buf(), true);
+        assert!(resolve_include_pattern("~/.ssh/definitely-missing", &user).is_ok());
     }
 
-    #[tokio::test]
-    async fn test_include_with_tilde_expansion() {
+    #[test]
+    fn test_include_with_tilde_expansion() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         // Test that tilde expansion is handled
         let patterns = parse_include_line("Include ~/.ssh/config.d/*.conf")

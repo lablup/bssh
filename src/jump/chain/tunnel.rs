@@ -373,7 +373,10 @@ async fn open_destination(
         ssh_connection_config,
         destination_user,
         destination_host,
-        destination_host,
+        ssh_connection_config
+            .original_host
+            .as_deref()
+            .unwrap_or(destination_host),
         destination_port,
     );
     let check_method = crate::ssh::known_hosts::get_check_method_for_target(

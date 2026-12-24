@@ -58,19 +58,15 @@ fn default_interactive_jump_timeout(hop_count: usize) -> Duration {
 /// Whether any host of a jump connection has an explicit connect timeout
 /// (command line, the destination's ssh_config, or a hop's ssh_config).
 fn jump_connect_timeout_configured(
-    chain: &JumpHostChain,
-    jump_hosts: &[JumpHost],
+    jump_host_configs: &[SshConnectionConfig],
     target_config: &SshConnectionConfig,
     cli_connect_timeout: Option<u64>,
 ) -> bool {
     cli_connect_timeout.is_some()
         || target_config.connect_timeout.is_some()
-        || jump_hosts.iter().any(|hop| {
-            chain
-                .connection_config_for_jump_host(&hop.host, hop.user.as_deref())
-                .connect_timeout
-                .is_some()
-        })
+        || jump_host_configs
+            .iter()
+            .any(|config| config.connect_timeout.is_some())
 }
 
 fn build_interactive_jump_chain(
@@ -225,20 +221,19 @@ impl InteractiveCommand {
         target_config: &SshConnectionConfig,
         label: &str,
     ) -> Result<Client> {
-        tracing::info!(
-            "Connecting to {}:{} via {} jump host(s) for {label}",
-            node.host,
-            node.port,
-            jump_hosts.len()
-        );
-        let hop_count = jump_hosts.len();
         // Pass SSH connection config to jump host chain for keepalive settings.
         // Also pass the dispatcher's pre-collected password so jump-host
         // authentication consumes it instead of re-prompting per call. See #200.
-        let chain = self.build_jump_chain(jump_hosts.clone(), target_config);
+        let chain = self.build_jump_chain(jump_hosts, target_config);
+        let jump_host_configs = chain.jump_host_configs()?;
+        let hop_count = jump_host_configs.len();
+        tracing::info!(
+            "Connecting to {}:{} via {hop_count} jump host(s) for {label}",
+            node.host,
+            node.port
+        );
         let configured = jump_connect_timeout_configured(
-            &chain,
-            &jump_hosts,
+            &jump_host_configs,
             target_config,
             self.connect_timeout,
         );
@@ -1302,7 +1297,7 @@ Host effective-alpha
             Some("slow".into()),
             None,
         )];
-        let chain = |hops: &[JumpHost]| {
+        let configs = |hops: &[JumpHost]| {
             build_interactive_jump_chain(
                 hops.to_vec(),
                 None,
@@ -1310,36 +1305,33 @@ Host effective-alpha
                 Some(&resolver),
                 SessionPurpose::Interactive,
             )
+            .jump_host_configs()
+            .unwrap()
         };
 
         assert!(!jump_connect_timeout_configured(
-            &chain(&plain),
-            &plain,
+            &configs(&plain),
             &target,
             None
         ));
         assert!(jump_connect_timeout_configured(
-            &chain(&plain),
-            &plain,
+            &configs(&plain),
             &target,
             Some(9)
         ));
         assert!(jump_connect_timeout_configured(
-            &chain(&bastion),
-            &bastion,
+            &configs(&bastion),
             &target,
             None
         ));
         assert!(jump_connect_timeout_configured(
-            &chain(&slow),
-            &slow,
+            &configs(&slow),
             &target,
             None
         ));
         let configured_target = target.clone().with_connect_timeout(Some(0));
         assert!(jump_connect_timeout_configured(
-            &chain(&plain),
-            &plain,
+            &configs(&plain),
             &configured_target,
             None
         ));

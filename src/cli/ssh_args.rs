@@ -105,7 +105,7 @@ fn scoped_second_pass_width(argument: &str, next: Option<&String>) -> Option<usi
         return match name {
             "subsystem" | "stdin-null" | "control-master" => Some(1),
             "cipher" | "macs" | "stdio-forward" | "ssh-config" | "option" | "control-command"
-            | "control-path" => Some(usize::from(!attached && next.is_some()) + 1),
+            | "control-path" | "tag" => Some(usize::from(!attached && next.is_some()) + 1),
             _ => None,
         };
     }
@@ -115,7 +115,7 @@ fn scoped_second_pass_width(argument: &str, next: Option<&String>) -> Option<usi
     for (position, short) in shorts.char_indices() {
         match short {
             '2' | 's' | 'n' | 'M' | 'N' | 'f' | 'C' | 'A' | 'k' => {}
-            'c' | 'm' | 'W' | 'F' | 'o' | 'O' | 'S' | 'b' => {
+            'c' | 'm' | 'W' | 'F' | 'o' | 'O' | 'P' | 'S' | 'b' => {
                 let attached = position + short.len_utf8() < shorts.len();
                 return Some(usize::from(!attached && next.is_some()) + 1);
             }
@@ -136,6 +136,10 @@ pub struct SshDumpInvocation {
     pub ssh_options: Vec<String>,
     /// `-W` requests OpenSSH's implicit forwarding policy after config merge.
     pub stdio_forward: bool,
+    /// The remote command, for `Match command`.
+    pub command: String,
+    /// `-P ""`, for `Match tagged`.
+    pub has_empty_tag: bool,
     /// Terminal SSH options take priority over `-G` after raw argv parsing.
     pub version: bool,
     pub query: Option<String>,
@@ -166,6 +170,7 @@ impl SshDumpInvocation {
         let mut destination = None;
         let mut options_terminated = false;
         let mut stdio_forward = false;
+        let mut has_empty_tag = false;
         let mut saw_dump = false;
         let mut version = false;
         let mut query = None;
@@ -174,6 +179,7 @@ impl SshDumpInvocation {
             let argument = &args[index];
             if argument == "--" {
                 if destination.is_some() {
+                    index += 1;
                     break;
                 }
                 options_terminated = true;
@@ -214,6 +220,7 @@ impl SshDumpInvocation {
                         ssh_options.extend(overrides.last().cloned());
                     }
                     stdio_forward |= value_name == "stdio-forward";
+                    has_empty_tag |= value_name == "tag" && value.is_empty();
                     index += consumed;
                 } else {
                     match name {
@@ -290,6 +297,7 @@ impl SshDumpInvocation {
                             ssh_options.extend(overrides.last().cloned());
                         }
                         stdio_forward |= name == "stdio-forward";
+                        has_empty_tag |= name == "tag" && value.is_empty();
                         if name == "query" {
                             break 'arguments;
                         }
@@ -407,6 +415,8 @@ impl SshDumpInvocation {
             overrides: all_overrides,
             ssh_options,
             stdio_forward,
+            has_empty_tag,
+            command: args.get(index..).unwrap_or_default().join(" "),
             version,
             query,
         })
@@ -515,7 +525,10 @@ fn apply_value(
         "escape-char" => config_option("EscapeChar", value)?,
         "control-path" => config_option("ControlPath", value)?,
         "tunnel-device" => config_option("TunnelDevice", value)?,
-        "pkcs11-provider" | "control-command" | "tag" => {
+        // See `has_empty_tag`.
+        "tag" if value.is_empty() => return Ok(()),
+        "tag" => config_option("Tag", value)?,
+        "pkcs11-provider" | "control-command" => {
             anyhow::bail!("Option '-{name}' is not supported with -G")
         }
         "ssh-config" => {
