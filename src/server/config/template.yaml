@@ -1,0 +1,106 @@
+# bssh-server configuration file
+#
+# Every setting is here with its default, "null" is none. Unknown settings are
+# errors. Check changes with: bssh-server check-config -c <this file>
+#
+# Configuration hierarchy (highest to lowest precedence):
+# 1. CLI arguments
+# 2. Environment variables (BSSH_* prefix)
+# 3. This configuration file
+# 4. Default values
+
+server:
+  # The IP address to listen on. "::" is all addresses, IPv6 and IPv4.
+  bind_address: "0.0.0.0"
+  port: 2222
+  # Private host keys. At least one is required. Generate one with:
+  # bssh-server gen-host-key -o /etc/bssh/ssh_host_ed25519_key
+  host_keys: []
+  # The most connections with a login.
+  max_connections: 100
+  # Seconds from the connection to the login. 0: no limit.
+  timeout: 120
+  # After the login, a client that is silent for this many seconds is asked for
+  # an answer. The connection ends when three in a row are missing. 0: never.
+  keepalive_interval: 60
+  # Offer compression. Test it with all clients before.
+  compression: false
+  # SSH channel sizes in bytes. The packet size is between 4096 and 65535, and
+  # the window has at least the size of a packet.
+  maximum_packet_size: 65535
+  window_size: 8388608
+
+auth:
+  # publickey, password, or both.
+  methods:
+    - publickey
+  publickey:
+    # Where the keys of a user are. Either a directory that has
+    # <user>/authorized_keys, or a pattern. Without both, it is the pattern
+    # "/home/{user}/.ssh/authorized_keys".
+    authorized_keys_dir: null
+    authorized_keys_pattern: null
+  password:
+    # The users, here or in a file that has the same list under "users:". They
+    # need a password_hash (see: bssh-server hash-password). shell, home and env
+    # are optional and also hold for logins with a key. For example:
+    #
+    # users:
+    #   - name: alice
+    #     password_hash: "$argon2id$..."
+    #     shell: /bin/bash
+    #     home: /home/alice
+    #     env:
+    #       EDITOR: vi
+    users_file: null
+    users: []
+
+shell:
+  # The shell of users without one of their own, for commands and shells.
+  default: /bin/sh
+  # Environment variables for the commands and shells of all users.
+  env: {}
+  # Seconds that a command may take. 0: no limit.
+  command_timeout: 3600
+
+sftp:
+  enabled: true
+  # Clients see only this directory, as "/". It must exist.
+  root: null
+
+scp:
+  enabled: true
+  # As for sftp. The default is the root of sftp.
+  root: null
+
+# This version has no filter. The server does not start with "enabled: true".
+filter:
+  enabled: false
+  # allow, deny or log.
+  default_action: null
+  rules: []
+
+# This version has no audit log. The server does not start with "enabled: true".
+audit:
+  enabled: false
+  exporters: []
+
+security:
+  # Failed logins of an address within auth_window seconds, before it is banned
+  # for ban_time seconds. Also the most attempts of one connection.
+  max_auth_attempts: 5
+  auth_window: 300
+  ban_time: 300
+  # Addresses and networks that are never banned.
+  whitelist_ips: []
+  # The most connections with a login of one user.
+  max_sessions_per_user: 10
+  # Seconds without a request, input or output, after which a connection ends.
+  # 0: no limit.
+  idle_timeout: 3600
+  # Seconds from the login after which a connection ends, with its programs.
+  # 0: no limit.
+  session_timeout: 0
+  # Networks in CIDR notation. An empty allowed_ips allows all.
+  allowed_ips: []
+  blocked_ips: []

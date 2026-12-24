@@ -12,35 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Accepting connections, and the limits for those that have no login yet.
+//! Accepting connections, and their limits.
 //!
-//! Such a connection must log in within [`LOGIN_TIME`], and there may be
-//! [`MAX_PENDING`] of them. These are the values that `LoginGraceTime` and
-//! `MaxStartups` have in OpenSSH. Neither limits a connection with a login.
+//! A connection must log in within the time of the configuration, and there may
+//! be [`MAX_PENDING`] without a login, as with `MaxStartups` of OpenSSH. After
+//! the login, a connection ends when it is idle or open for too long, or when
+//! its client does not answer. See [`super::limits`].
 
 use std::collections::HashMap;
+use std::future::pending;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use russh::server::Handle;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::auth::AuthProvider;
+use super::limits::{self, Activity, ConnectionState, Watched};
 use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
 };
 use crate::shared::rate_limit::RateLimiter;
 
-pub(super) const LOGIN_TIME: Duration = Duration::from_secs(120);
-
 const MAX_PENDING: usize = 100;
 
 /// One address cannot keep all others out.
 const MAX_PENDING_PER_ADDRESS: usize = MAX_PENDING / 2;
+
+/// How long a client may take to receive why the server ends its connection.
+const LAST_MESSAGE_TIME: Duration = Duration::from_secs(5);
 
 /// The wait after `accept()` has failed for a lack of file descriptors or memory.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -123,8 +128,6 @@ pub(super) struct Connections {
     /// Bans addresses after failed attempts.
     pub auth_rate_limiter: AuthRateLimiter,
     pub ip_access_control: SharedIpAccessControl,
-    /// The time to log in.
-    pub login_time: Duration,
 }
 
 impl Connections {
@@ -176,6 +179,9 @@ impl Connections {
 
     async fn run(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, login: PendingLogin) {
         let has_login = login.ended.clone();
+        let state = ConnectionState::default();
+        let traffic = Activity::default();
+        let client = OnceLock::new();
         let session = async {
             if self.russh_config.nodelay
                 && let Err(error) = stream.set_nodelay(true)
@@ -192,30 +198,107 @@ impl Connections {
                 Arc::clone(&self.auth_provider),
             )
             .with_rate_limiters(self.rate_limiter.clone(), self.auth_rate_limiter.clone())
-            .with_pending_login(login);
-            let (_handle, session) =
+            .with_pending_login(login)
+            .with_state(state.clone());
+            let stream = Watched::new(stream, traffic.clone());
+            let (handle, session) =
                 russh::server::start_stream(Arc::clone(&self.russh_config), stream, handler)
                     .await?;
+            let _ = client.set(handle);
             session.await
         };
-        let has_no_login_in_time = async {
-            let login = tokio::time::timeout(self.login_time, has_login.cancelled());
-            if login.await.is_ok() {
-                std::future::pending::<()>().await;
+        tokio::pin!(session);
+        let end = tokio::select! {
+            result = &mut session => {
+                match result {
+                    Ok(()) => tracing::debug!(%peer, "Connection closed"),
+                    Err(error) if is_client_disconnect_error(&error) => {
+                        tracing::debug!(%error, "Session ended by client disconnect");
+                    }
+                    Err(error) => tracing::error!(%error, "Session error"),
+                }
+                return;
+            }
+            end = self.limit(&has_login, &state.activity, &traffic, &client) => end,
+        };
+        tracing::info!(%peer, "Closing a connection: {end}");
+        // The client may not take the message, so nothing waits for long.
+        if let (Some(message), Some(client)) = (end.message(), client.get()) {
+            let tell = async {
+                let reason = russh::Disconnect::ByApplication;
+                let told = client.disconnect(reason, message, String::new());
+                let _ = tokio::time::timeout(LAST_MESSAGE_TIME, told).await;
+                if end == End::SessionTime {
+                    state.stop.cancel();
+                }
+            };
+            let end = async { tokio::join!(tell, &mut session) };
+            let _ = tokio::time::timeout(2 * LAST_MESSAGE_TIME, end).await;
+        }
+    }
+
+    /// Wait until a time limit of the connection is over.
+    async fn limit(
+        &self,
+        has_login: &CancellationToken,
+        activity: &Activity,
+        traffic: &Activity,
+        client: &OnceLock<Handle>,
+    ) -> End {
+        let config = &self.config;
+        if let Some(limit) = config.auth_timeout() {
+            let login = tokio::time::timeout(limit, has_login.cancelled());
+            if login.await.is_err() {
+                return End::NoLogin;
+            }
+        } else {
+            has_login.cancelled().await;
+        }
+        let session_time = async {
+            match config.session_timeout() {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => pending().await,
+            }
+        };
+        let idle = async {
+            match config.idle_timeout() {
+                Some(limit) => activity.idle_for(limit).await,
+                None => pending().await,
+            }
+        };
+        let no_answer = async {
+            match (config.keepalive_interval(), client.get()) {
+                (Some(interval), Some(client)) => {
+                    limits::no_answer(client, traffic, interval).await
+                }
+                _ => pending().await,
             }
         };
         tokio::select! {
-            result = session => match result {
-                Ok(()) => tracing::debug!(%peer, "Connection closed"),
-                Err(error) if is_client_disconnect_error(&error) => {
-                    tracing::debug!(%error, "Session ended by client disconnect");
-                }
-                Err(error) => tracing::error!(%error, "Session error"),
-            },
-            () = has_no_login_in_time => {
-                tracing::info!(%peer, "Closing a connection without a login");
-            }
+            () = session_time => End::SessionTime,
+            () = idle => End::Idle,
+            () = no_answer => End::NoAnswer,
         }
+    }
+}
+
+/// Why the server ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+enum End {
+    #[error("There is no login in time")]
+    NoLogin,
+    #[error("The client does not answer")]
+    NoAnswer,
+    #[error("Idle time limit reached")]
+    Idle,
+    #[error("Session time limit reached")]
+    SessionTime,
+}
+
+impl End {
+    /// What the user is told.
+    fn message(self) -> Option<String> {
+        matches!(self, Self::Idle | Self::SessionTime).then(|| self.to_string())
     }
 }
 
@@ -315,7 +398,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_login_has_a_time_limit() {
         const LIMIT: Duration = Duration::from_secs(60);
-        let config = ServerConfig::builder().allow_password_auth(true).build();
+        // Enough for the login of this test on a busy machine.
+        let config = ServerConfig::builder()
+            .allow_password_auth(true)
+            .auth_timeout_secs(5)
+            .build();
         let mut russh_config = russh::server::Config::default();
         russh_config
             .keys
@@ -330,8 +417,6 @@ mod tests {
             ip_access_control: SharedIpAccessControl::new(
                 IpAccessControl::from_config(&[], &[]).unwrap(),
             ),
-            // Enough for the login of this test on a busy machine.
-            login_time: Duration::from_secs(5),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

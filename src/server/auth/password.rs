@@ -50,7 +50,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -66,6 +66,7 @@ use zeroize::Zeroizing;
 
 use super::provider::AuthProvider;
 use crate::server::config::UserDefinition;
+use crate::server::environment;
 use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::validation::validate_username;
 
@@ -111,6 +112,9 @@ pub struct PasswordVerifier {
     /// Loaded users (keyed by username).
     users: RwLock<HashMap<String, UserDefinition>>,
 
+    /// The shell of users without one.
+    default_shell: Option<PathBuf>,
+
     /// Pre-computed dummy hash for timing attack mitigation.
     /// This hash is verified against when the user doesn't exist.
     dummy_hash: String,
@@ -134,74 +138,62 @@ impl PasswordVerifier {
     ///
     /// A new password verifier, or an error if user loading fails.
     pub async fn new(config: PasswordAuthConfig) -> Result<Self> {
-        // Generate a dummy hash for timing attack mitigation
-        let dummy_hash = hash_password("dummy_password_for_timing_attack_mitigation")?;
+        Self::load(config)
+    }
 
-        let verifier = Self {
+    /// Like [`Self::new`], outside of asynchronous code.
+    pub fn load(config: PasswordAuthConfig) -> Result<Self> {
+        let users = load_users(&config)?;
+        tracing::info!(user_count = users.len(), "Users loaded");
+        Ok(Self {
             config,
-            users: RwLock::new(HashMap::new()),
-            dummy_hash,
+            users: RwLock::new(users),
+            default_shell: None,
+            // For timing attack mitigation
+            dummy_hash: hash_password("dummy_password_for_timing_attack_mitigation")?,
             #[cfg(test)]
             dummy_hash_calls: std::sync::atomic::AtomicUsize::new(0),
-        };
+        })
+    }
 
-        verifier.reload_users().await?;
-        Ok(verifier)
+    /// Set the shell of the users that have none of their own.
+    pub fn with_default_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.default_shell = Some(shell.into());
+        self
     }
 
     /// Reload users from configuration.
     ///
     /// This method reloads users from both the users file (if configured)
     /// and inline user definitions. Inline users override file users.
+    ///
+    /// # Errors
+    ///
+    /// The users file cannot be read, or a user of it has wrong settings. The
+    /// users stay as they were then.
     pub async fn reload_users(&self) -> Result<()> {
-        let mut users = HashMap::new();
-
-        // Load from file if specified
-        if let Some(ref path) = self.config.users_file {
-            match tokio::fs::read_to_string(path).await {
-                Ok(content) => {
-                    let file_users: UsersFile =
-                        serde_saphyr::from_str(&content).with_context(|| {
-                            format!("Failed to parse users file: {}", path.display())
-                        })?;
-
-                    for user in file_users.users {
-                        tracing::debug!(user = %user.name, "Loaded user from file");
-                        users.insert(user.name.clone(), user);
-                    }
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to read users file: {}", path.display()));
-                }
-            }
-        }
-
-        // Add inline users (override file users)
-        for user in &self.config.users {
-            tracing::debug!(user = %user.name, "Loaded inline user");
-            users.insert(user.name.clone(), user.clone());
-        }
-
-        // Flag users that can never log in. The auth path already fails closed,
-        // this only surfaces the misconfiguration at load time. Never log the hash.
+        let content = match &self.config.users_file {
+            Some(path) => Some(
+                tokio::fs::read_to_string(path)
+                    .await
+                    .with_context(|| cannot_read(path))?,
+            ),
+            None => None,
+        };
+        let users = merge_users(&self.config, content.as_deref())?;
+        let mut current = self.users.write().await;
+        // Flag changed users that can never log in. The auth path already fails
+        // closed, this only surfaces the misconfiguration. Never log the hash.
         for (name, user) in &users {
-            if !is_supported_hash_format(&user.password_hash) {
+            if !is_supported_hash_format(&user.password_hash) && current.get(name) != Some(user) {
                 tracing::warn!(
                     user = %name,
                     "Unsupported password hash format; supported formats are Argon2id (bssh-server hash-password) and bcrypt ($2a$/$2b$/$2x$/$2y$). This user cannot log in with a password."
                 );
             }
         }
-
-        let user_count = users.len();
-        *self.users.write().await = users;
-
-        tracing::info!(
-            user_count = %user_count,
-            "Users loaded for password authentication"
-        );
-
+        tracing::debug!(user_count = users.len(), "Users loaded again");
+        *current = users;
         Ok(())
     }
 
@@ -374,12 +366,12 @@ impl PasswordVerifier {
         let users: tokio::sync::RwLockReadGuard<'_, HashMap<String, UserDefinition>> =
             self.users.read().await;
         users.get(username).map(|u| {
-            let mut info = UserInfo::new(&u.name);
+            let mut info = UserInfo::new(&u.name).with_env(u.env.clone());
 
             if let Some(home) = &u.home {
                 info = info.with_home_dir(home.clone());
             }
-            if let Some(shell) = &u.shell {
+            if let Some(shell) = u.shell.as_ref().or(self.default_shell.as_ref()) {
                 info = info.with_shell(shell.clone());
             }
 
@@ -446,8 +438,67 @@ impl AuthProvider for PasswordVerifier {
 
 /// Users file structure for YAML parsing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UsersFile {
     users: Vec<UserDefinition>,
+}
+
+fn cannot_read(path: &Path) -> String {
+    format!("Failed to read users_file: {}", path.display())
+}
+
+/// Load the users of `config`, by name.
+///
+/// # Errors
+///
+/// The users file cannot be read, or a user has wrong settings.
+pub(in crate::server) fn load_users(
+    config: &PasswordAuthConfig,
+) -> Result<HashMap<String, UserDefinition>> {
+    let content = match &config.users_file {
+        Some(path) => Some(std::fs::read_to_string(path).with_context(|| cannot_read(path))?),
+        None => None,
+    };
+    merge_users(config, content.as_deref())
+}
+
+/// The users of the file with this `content`, and those of `config`, which
+/// replace users of the file.
+fn merge_users(
+    config: &PasswordAuthConfig,
+    content: Option<&str>,
+) -> Result<HashMap<String, UserDefinition>> {
+    let mut users = HashMap::new();
+    if let (Some(path), Some(content)) = (&config.users_file, content) {
+        let of_file: UsersFile = serde_saphyr::from_str(content)
+            .with_context(|| format!("Failed to parse users_file: {}", path.display()))?;
+        for user in of_file.users {
+            check_user(&user).with_context(|| format!("users_file: {}", path.display()))?;
+            users.insert(user.name.clone(), user);
+        }
+    }
+    for user in &config.users {
+        check_user(user).context("users")?;
+        users.insert(user.name.clone(), user.clone());
+    }
+    Ok(users)
+}
+
+/// Check the settings of a user that its programs depend on.
+fn check_user(user: &UserDefinition) -> Result<()> {
+    if let Some(shell) = user.shell.as_deref().filter(|shell| !shell.exists()) {
+        anyhow::bail!(
+            "user {}: shell does not exist: {}",
+            user.name,
+            shell.display()
+        );
+    }
+    for (name, value) in &user.env {
+        if let Some(problem) = environment::problem(name, value) {
+            anyhow::bail!("user {}: env: {name:?} {problem}", user.name);
+        }
+    }
+    Ok(())
 }
 
 /// Generate an Argon2id password hash.
@@ -520,8 +571,8 @@ pub fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
 /// Check whether a stored hash is in a format the verifier can handle.
 ///
 /// Mirrors the formats accepted by `verify_internal` (Argon2 and bcrypt) without
-/// changing its dispatch. Used only to warn at load time.
-fn is_supported_hash_format(hash: &str) -> bool {
+/// changing its dispatch. Used only to warn.
+pub(in crate::server) fn is_supported_hash_format(hash: &str) -> bool {
     if hash.starts_with("$argon2") {
         return PasswordHash::new(hash).is_ok_and(|h| is_complete_argon2(&h));
     }

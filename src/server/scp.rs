@@ -273,10 +273,10 @@ impl ScpCommand {
 
     /// Check if a command string is an SCP command.
     ///
-    /// This is a quick check without full parsing.
+    /// This is a quick check without full parsing. The scp of another path is
+    /// an ordinary command.
     pub fn is_scp_command(command: &str) -> bool {
-        let trimmed = command.trim();
-        trimmed.starts_with("scp ") || trimmed == "scp"
+        command.split_ascii_whitespace().next() == Some("scp")
     }
 }
 

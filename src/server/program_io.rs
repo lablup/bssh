@@ -33,6 +33,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
+use super::limits::{ConnectionState, end_program};
+
 /// The size of one read from a program.
 const BUFFER_SIZE: usize = 32 * 1024;
 
@@ -59,15 +61,21 @@ pub enum OutputStream {
 pub struct ChannelOutput {
     writer: Arc<ChannelWriteHalf<Msg>>,
     closed: CancellationToken,
+    connection: ConnectionState,
 }
 
 impl ChannelOutput {
     /// Send to `writer` until `closed` is cancelled, which happens when the
-    /// channel or the connection is gone.
-    pub fn new(writer: ChannelWriteHalf<Msg>, closed: CancellationToken) -> Self {
+    /// channel or the connection is gone, or `connection` stops.
+    pub fn new(
+        writer: ChannelWriteHalf<Msg>,
+        closed: CancellationToken,
+        connection: ConnectionState,
+    ) -> Self {
         Self {
             writer: Arc::new(writer),
             closed,
+            connection,
         }
     }
 
@@ -79,6 +87,16 @@ impl ChannelOutput {
     /// Wait until the channel or the connection is gone.
     pub async fn closed(&self) {
         self.closed.cancelled().await;
+    }
+
+    /// Wait until the program has to end, although it may go on without its
+    /// client.
+    pub(super) async fn stopped(&self) {
+        self.connection.stop.cancelled().await;
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.connection.stop.is_cancelled()
     }
 
     /// Send `data`, and wait while the client has no room for it.
@@ -98,7 +116,10 @@ impl ChannelOutput {
             biased;
             // The wait for room does not end by itself when the channel closes.
             () = self.closed() => Err(ChannelClosed),
-            sent = send => sent.map_err(|_| ChannelClosed),
+            sent = send => {
+                self.connection.activity.touch();
+                sent.map_err(|_| ChannelClosed)
+            }
         }
     }
 
@@ -186,7 +207,8 @@ impl Drop for ClientInput {
 /// ends a program that goes on reading or printing. Others run to their end.
 ///
 /// Returns `None` if the program ran for longer than `limit`. Its process
-/// group, which it must lead, is ended then.
+/// group, which it must lead, is ended then, and also when the connection has
+/// no time left.
 pub async fn run_with_pipes(
     child: &mut Child,
     input: Option<ClientInput>,
@@ -215,7 +237,7 @@ pub async fn run_with_pipes(
         tokio::pin!(print);
         let mut is_printing = true;
         let status = {
-            let wait = wait_or_kill(child, limit);
+            let wait = wait_or_kill(child, limit, output);
             tokio::pin!(wait);
             loop {
                 tokio::select! {
@@ -240,16 +262,27 @@ pub async fn run_with_pipes(
     program.await
 }
 
-/// Wait for the end of `child`, or end its process group after `limit`.
+/// Wait for the end of `child`, or end its process group after `limit` or when
+/// the connection stops.
 async fn wait_or_kill(
     child: &mut Child,
     limit: Option<Duration>,
+    output: &ChannelOutput,
 ) -> io::Result<Option<ExitStatus>> {
-    let Some(limit) = limit else {
-        return child.wait().await.map(Some);
+    let limit = async {
+        match limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
     };
-    if let Ok(status) = tokio::time::timeout(limit, child.wait()).await {
-        return status.map(Some);
+    tokio::select! {
+        biased;
+        status = child.wait() => return status.map(Some),
+        () = output.stopped() => {
+            end_program(child, None).await;
+            return Ok(None);
+        }
+        () = limit => {}
     }
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {

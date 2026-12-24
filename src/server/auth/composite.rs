@@ -17,6 +17,7 @@
 //! This module provides a composite authentication provider that combines
 //! multiple authentication methods (public key and password authentication).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -58,8 +59,14 @@ pub struct CompositeAuthProvider {
     /// Public key verifier (if public key auth is enabled).
     publickey_verifier: Option<PublicKeyVerifier>,
 
-    /// Password verifier (if password auth is enabled).
+    /// The users of the configuration, if there may be any.
     password_verifier: Option<Arc<PasswordVerifier>>,
+
+    /// Whether these users can log in with their passwords.
+    accepts_passwords: bool,
+
+    /// The shell of users that have none of their own.
+    default_shell: Option<PathBuf>,
 }
 
 impl CompositeAuthProvider {
@@ -83,6 +90,7 @@ impl CompositeAuthProvider {
             Some(config) => Some(Arc::new(PasswordVerifier::new(config).await?)),
             None => None,
         };
+        let accepts_passwords = password_verifier.is_some();
 
         tracing::info!(
             publickey_enabled = publickey_verifier.is_some(),
@@ -93,6 +101,42 @@ impl CompositeAuthProvider {
         Ok(Self {
             publickey_verifier,
             password_verifier,
+            accepts_passwords,
+            default_shell: None,
+        })
+    }
+
+    /// Create a provider that knows the home, shell and environment of `users`,
+    /// also if they can log in only with their keys.
+    ///
+    /// # Arguments
+    ///
+    /// * `publickey_config` - Configuration for public key authentication (None to disable)
+    /// * `users` - The users of the configuration
+    /// * `accepts_passwords` - Whether password authentication is enabled
+    /// * `default_shell` - The shell of users that have none of their own
+    ///
+    /// # Errors
+    ///
+    /// The users cannot be loaded.
+    pub fn with_users(
+        publickey_config: Option<PublicKeyAuthConfig>,
+        users: PasswordAuthConfig,
+        accepts_passwords: bool,
+        default_shell: PathBuf,
+    ) -> Result<Self> {
+        let has_users = users.users_file.is_some() || !users.users.is_empty();
+        let password_verifier = if accepts_passwords || has_users {
+            let verifier = PasswordVerifier::load(users)?;
+            Some(Arc::new(verifier.with_default_shell(&default_shell)))
+        } else {
+            None
+        };
+        Ok(Self {
+            publickey_verifier: publickey_config.map(PublicKeyVerifier::new),
+            password_verifier,
+            accepts_passwords,
+            default_shell: Some(default_shell),
         })
     }
 
@@ -102,6 +146,8 @@ impl CompositeAuthProvider {
         Self {
             publickey_verifier: config.map(PublicKeyVerifier::new),
             password_verifier: None,
+            accepts_passwords: false,
+            default_shell: None,
         }
     }
 
@@ -110,6 +156,8 @@ impl CompositeAuthProvider {
         Ok(Self {
             publickey_verifier: None,
             password_verifier: Some(Arc::new(PasswordVerifier::new(config).await?)),
+            accepts_passwords: true,
+            default_shell: None,
         })
     }
 
@@ -120,10 +168,11 @@ impl CompositeAuthProvider {
 
     /// Check if password authentication is enabled.
     pub fn password_enabled(&self) -> bool {
-        self.password_verifier.is_some()
+        self.accepts_passwords
     }
 
-    /// Get a reference to the password verifier (if enabled).
+    /// Get a reference to the password verifier, which has the users of the
+    /// configuration (if there may be any).
     pub fn password_verifier(&self) -> Option<&Arc<PasswordVerifier>> {
         self.password_verifier.as_ref()
     }
@@ -141,7 +190,9 @@ impl AuthProvider for CompositeAuthProvider {
     }
 
     async fn verify_password(&self, username: &str, password: &str) -> Result<AuthResult> {
-        if let Some(ref verifier) = self.password_verifier {
+        if let Some(ref verifier) = self.password_verifier
+            && self.accepts_passwords
+        {
             verifier.verify_password(username, password).await
         } else {
             // Password auth not enabled
@@ -159,7 +210,11 @@ impl AuthProvider for CompositeAuthProvider {
 
         // Fall back to public key verifier
         if let Some(ref verifier) = self.publickey_verifier {
-            return verifier.get_user_info(username).await;
+            let info = verifier.get_user_info(username).await?;
+            return Ok(match &self.default_shell {
+                Some(shell) => info.map(|info| info.with_shell(shell)),
+                None => info,
+            });
         }
 
         Ok(None)

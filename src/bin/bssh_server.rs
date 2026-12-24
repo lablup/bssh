@@ -18,9 +18,7 @@
 
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
-use bssh::server::config::{
-    ServerFileConfig, default_config_file, generate_config_template, load_config,
-};
+use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
@@ -41,7 +39,7 @@ struct Cli {
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Bind address
+    /// Bind address, or a host name
     #[arg(short = 'b', long, global = true, value_name = "ADDR")]
     bind_address: Option<String>,
 
@@ -57,7 +55,7 @@ struct Cli {
     #[arg(short, long, action = ArgAction::Count, global = true)]
     verbose: u8,
 
-    /// Run in foreground (don't daemonize)
+    /// Has no effect: the server always stays in the foreground
     #[arg(short = 'D', long, global = true)]
     foreground: bool,
 
@@ -158,35 +156,9 @@ async fn main() -> Result<()> {
 async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("Starting bssh-server");
 
-    // Load configuration from file
-    let mut file_config = if let Some(config_path) = &cli.config {
-        load_config(Some(config_path))
-            .with_context(|| format!("Failed to load config from {}", config_path.display()))?
-    } else {
-        match (load_config(None), default_config_file()) {
-            (Ok(config), _) => config,
-            (Err(error), Some(path)) => {
-                return Err(error.context(format!("Failed to load config from {}", path.display())));
-            }
-            (Err(_), None) => {
-                tracing::warn!("No configuration file found, using defaults");
-                ServerFileConfig::default()
-            }
-        }
-    };
-
-    // Apply CLI overrides
-    if let Some(bind_address) = &cli.bind_address {
-        file_config.server.bind_address = bind_address.clone();
-    }
-    if let Some(port) = cli.port {
-        file_config.server.port = port;
-    }
-    if !cli.host_keys.is_empty() {
-        file_config.server.host_keys = cli.host_keys.clone();
-    }
-
-    // Convert to ServerConfig
+    let file_config = load_settings(cli)?;
+    // The server logs the warnings itself.
+    file_config.check().into_result()?;
     let config = file_config.into_server_config();
 
     tracing::info!(
@@ -194,14 +166,6 @@ async fn run_server(cli: &Cli) -> Result<()> {
         host_keys = %config.host_keys.len(),
         "Server configuration loaded"
     );
-
-    // Validate that we have at least one host key
-    if !config.has_host_keys() {
-        anyhow::bail!(
-            "No host keys configured. Use -k/--host-key or configure in config file. \
-             Generate keys with: bssh-server gen-host-key -o /path/to/key"
-        );
-    }
 
     // Write PID file if requested
     if let Some(pid_file) = &cli.pid_file {
@@ -217,14 +181,13 @@ async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("SSH server started successfully");
 
     // Run server with graceful shutdown
-    tokio::select! {
-        result = server.run() => {
-            result.context("Server error")?;
-        }
+    let result = tokio::select! {
+        result = server.run() => result.context("Server error"),
         _ = shutdown_signal => {
             tracing::info!("Received shutdown signal");
+            Ok(())
         }
-    }
+    };
 
     // Cleanup PID file
     if let Some(pid_file) = &cli.pid_file {
@@ -232,7 +195,7 @@ async fn run_server(cli: &Cli) -> Result<()> {
     }
 
     tracing::info!("Server stopped");
-    Ok(())
+    result
 }
 
 /// Generate a configuration file template
@@ -320,58 +283,171 @@ async fn hash_password() -> Result<()> {
     Ok(())
 }
 
-/// Check configuration file for errors
+/// The settings of the file, the environment and the options, unchecked.
+fn load_settings(cli: &Cli) -> Result<ServerFileConfig> {
+    let mut config = read_config(cli.config.as_deref())?;
+    if let Some(name) = &cli.bind_address {
+        config.server.bind_address = resolve_bind_address(name)?;
+    }
+    if let Some(port) = cli.port {
+        config.server.port = port;
+    }
+    if !cli.host_keys.is_empty() {
+        config.server.host_keys = cli.host_keys.clone();
+    }
+    Ok(config)
+}
+
+/// The option also takes a host name, whose first address is used.
+fn resolve_bind_address(name: &str) -> Result<String> {
+    use std::net::{IpAddr, ToSocketAddrs};
+
+    let bare = name.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(name.to_string());
+    }
+    let mut addresses = (name, 0)
+        .to_socket_addrs()
+        .with_context(|| format!("Cannot resolve the bind address {name}"))?;
+    let address = addresses
+        .next()
+        .with_context(|| format!("The bind address {name} has no address"))?;
+    Ok(address.ip().to_string())
+}
+
+/// Check the configuration as the start does, and show it
 fn check_config(cli: &Cli) -> Result<()> {
-    let config = if let Some(config_path) = &cli.config {
-        load_config(Some(config_path))
-            .with_context(|| format!("Failed to load config from {}", config_path.display()))?
-    } else {
-        load_config(None).context("Failed to load configuration")?
-    };
+    let config = load_settings(cli)?;
+    let report = config.check();
+    for warning in &report.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    report.into_result()?;
 
     println!("✓ Configuration is valid\n");
-    println!("Server Configuration:");
-    println!("  Bind address: {}", config.server.bind_address);
-    println!("  Port: {}", config.server.port);
-    println!("  Host keys: {}", config.server.host_keys.len());
-    for key in &config.server.host_keys {
-        println!("    - {}", key.display());
-    }
-    println!("  Max connections: {}", config.server.max_connections);
-    println!("  Timeout: {}s", config.server.timeout);
-    println!("  Keepalive: {}s", config.server.keepalive_interval);
-
-    println!("\nAuthentication:");
-    println!("  Methods: {:?}", config.auth.methods);
-    if let Some(pattern) = &config.auth.publickey.authorized_keys_pattern {
-        println!("  Authorized keys pattern: {}", pattern);
-    }
-    if let Some(dir) = &config.auth.publickey.authorized_keys_dir {
-        println!("  Authorized keys directory: {}", dir.display());
-    }
-
-    println!("\nShell Configuration:");
-    println!("  Default shell: {}", config.shell.default.display());
-    println!("  Command timeout: {}s", config.shell.command_timeout);
-    println!("  Environment variables: {}", config.shell.env.len());
-
-    println!("\nSecurity:");
-    println!("  Max auth attempts: {}", config.security.max_auth_attempts);
-    println!("  Ban time: {}s", config.security.ban_time);
-    println!(
-        "  Max sessions per user: {}",
-        config.security.max_sessions_per_user
-    );
-    println!("  Idle timeout: {}s", config.security.idle_timeout);
-
-    if !config.security.allowed_ips.is_empty() {
-        println!("  Allowed IPs: {:?}", config.security.allowed_ips);
-    }
-    if !config.security.blocked_ips.is_empty() {
-        println!("  Blocked IPs: {:?}", config.security.blocked_ips);
-    }
-
+    print!("{}", describe(&config));
     Ok(())
+}
+
+/// The values of all settings, without passwords and the values of variables.
+fn describe(config: &ServerFileConfig) -> String {
+    let limit = |seconds: u64| match seconds {
+        0 => "off".to_string(),
+        seconds => format!("{seconds}s"),
+    };
+    let state = |is_on: bool| if is_on { "enabled" } else { "disabled" };
+    let path = |path: &Option<PathBuf>| match path {
+        Some(path) => path.display().to_string(),
+        None => "none".to_string(),
+    };
+    let list = |entries: &[String]| match entries {
+        [] => "none".to_string(),
+        entries => entries.join(", "),
+    };
+    let (server, auth, security) = (&config.server, &config.auth, &config.security);
+    let keys: Vec<_> = server
+        .host_keys
+        .iter()
+        .map(|key| key.display().to_string())
+        .collect();
+    let methods: Vec<_> = auth
+        .methods
+        .iter()
+        .map(|method| format!("{method:?}"))
+        .collect();
+    let authorized_keys = match (
+        &auth.publickey.authorized_keys_dir,
+        &auth.publickey.authorized_keys_pattern,
+    ) {
+        (Some(dir), _) => dir.join("{user}/authorized_keys").display().to_string(),
+        (None, Some(pattern)) => pattern.clone(),
+        (None, None) => "/home/{user}/.ssh/authorized_keys".to_string(),
+    };
+    let users: Vec<_> = auth
+        .password
+        .users
+        .iter()
+        .map(|user| user.name.clone())
+        .collect();
+    let mut variables: Vec<_> = config.shell.env.keys().cloned().collect();
+    variables.sort_unstable();
+    let scp_root = config.scp.root.clone().or_else(|| config.sftp.root.clone());
+
+    let sections = [
+        (
+            "Server",
+            vec![
+                ("Bind address", server.bind_address.clone()),
+                ("Port", server.port.to_string()),
+                ("Host keys", list(&keys)),
+                ("Max connections", server.max_connections.to_string()),
+                ("Time to log in", limit(server.timeout)),
+                ("Keepalive interval", limit(server.keepalive_interval)),
+                ("Compression", state(server.compression).to_string()),
+                (
+                    "Maximum packet size",
+                    server.maximum_packet_size.to_string(),
+                ),
+                ("Window size", server.window_size.to_string()),
+            ],
+        ),
+        (
+            "Authentication",
+            vec![
+                ("Methods", list(&methods)),
+                ("Authorized keys", authorized_keys),
+                ("Users file", path(&auth.password.users_file)),
+                ("Users", list(&users)),
+            ],
+        ),
+        (
+            "Shell",
+            vec![
+                ("Default shell", config.shell.default.display().to_string()),
+                ("Command timeout", limit(config.shell.command_timeout)),
+                ("Environment variables", list(&variables)),
+            ],
+        ),
+        (
+            "File transfer",
+            vec![
+                ("SFTP", state(config.sftp.enabled).to_string()),
+                ("SFTP root", path(&config.sftp.root)),
+                ("SCP", state(config.scp.enabled).to_string()),
+                ("SCP root", path(&scp_root)),
+                ("Filter", state(config.filter.enabled).to_string()),
+                ("Audit log", state(config.audit.enabled).to_string()),
+            ],
+        ),
+        (
+            "Security",
+            vec![
+                ("Max auth attempts", security.max_auth_attempts.to_string()),
+                ("Auth window", limit(security.auth_window)),
+                ("Ban time", limit(security.ban_time)),
+                ("Never banned", list(&security.whitelist_ips)),
+                (
+                    "Max sessions per user",
+                    security.max_sessions_per_user.to_string(),
+                ),
+                ("Idle timeout", limit(security.idle_timeout)),
+                ("Session timeout", limit(security.session_timeout)),
+                ("Allowed IPs", list(&security.allowed_ips)),
+                ("Blocked IPs", list(&security.blocked_ips)),
+            ],
+        ),
+    ];
+    let mut text = String::new();
+    for (index, (section, settings)) in sections.into_iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text += &format!("{section}:\n");
+        for (name, value) in settings {
+            text += &format!("  {name}: {value}\n");
+        }
+    }
+    text
 }
 
 /// Decide whether `gen-host-key` may replace the file at `output`.
