@@ -358,13 +358,28 @@ async fn run_script(
     handle: &client::Handle<Client>,
     input: impl Into<bytes::Bytes>,
 ) -> (Option<u32>, Vec<u8>, String) {
+    run_script_with_data(handle, input, Vec::new()).await
+}
+
+/// Send `data` once `input` has printed something. Shells such as dash read
+/// their input in blocks, and would take the data of a program for commands.
+async fn run_script_with_data(
+    handle: &client::Handle<Client>,
+    input: impl Into<bytes::Bytes>,
+    data: Vec<u8>,
+) -> (Option<u32>, Vec<u8>, String) {
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_shell(true).await.unwrap();
     let (mut reader, writer) = channel.split();
     let input = input.into();
+    let prints = tokio::sync::Notify::new();
     let write = async {
         // The shell may end before it has read everything.
         let _ = writer.data_bytes(input).await;
+        if !data.is_empty() {
+            prints.notified().await;
+            let _ = writer.data_bytes(data).await;
+        }
         let _ = writer.eof().await;
         std::future::pending::<()>().await;
     };
@@ -372,7 +387,10 @@ async fn run_script(
         let (mut status, mut output, mut errors) = (None, Vec::new(), Vec::new());
         while let Some(message) = reader.wait().await {
             match message {
-                ChannelMsg::Data { data } => output.extend_from_slice(&data),
+                ChannelMsg::Data { data } => {
+                    output.extend_from_slice(&data);
+                    prints.notify_one();
+                }
                 ChannelMsg::ExtendedData { data, ext: 1 } => errors.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
                 _ => {}
@@ -416,12 +434,15 @@ async fn a_shell_without_a_terminal_passes_binary_data() {
     let content: Vec<u8> = (0..2 * MORE_THAN_A_WINDOW)
         .map(|index| (index ^ (index >> 8)) as u8)
         .collect();
-    let mut input = b"exec cat\n".to_vec();
-    input.extend_from_slice(&content);
-    let (status, output, errors) = run_script(&handle, input).await;
+    let script = "echo ready; exec cat\n";
+    let (status, output, errors) = run_script_with_data(&handle, script, content.clone()).await;
     assert_eq!(errors, "");
     assert_eq!(status, Some(0));
-    assert!(output == content, "{} bytes", output.len());
+    assert!(
+        output.strip_prefix(b"ready\n") == Some(&content[..]),
+        "{} bytes",
+        output.len()
+    );
 }
 
 /// A shell that ends early does not wait for its input, and a program that
