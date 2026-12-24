@@ -268,11 +268,12 @@ fn open_flags(flags: OpenFlags) -> std::io::Result<OFlag> {
 }
 
 /// Open a file if the filter allows all that `flags` ask for. Nothing is created
-/// or cut off before.
+/// or cut off before. A new file gets `mode`, less the mask of the server.
 fn open_file(
     area: &Area,
     path: &Path,
     flags: OpenFlags,
+    mode: u32,
 ) -> Result<(std::fs::File, Names, FilterResult), Problem> {
     let reads = flags.contains(OpenFlags::READ);
     let changes = OpenFlags::WRITE
@@ -307,7 +308,7 @@ fn open_file(
     };
     if !area.gate.uses_sizes() {
         let result = review(None, false)?.finish();
-        let file = place.open(open_flags(flags)?)?;
+        let file = place.open_new(open_flags(flags)?, mode)?;
         return Ok((file, place.names, result));
     }
 
@@ -322,7 +323,7 @@ fn open_file(
     let mut open = open_flags(flags)?;
     let truncates_later = open.contains(OFlag::O_TRUNC);
     open.remove(OFlag::O_TRUNC);
-    let file = place.open(open)?;
+    let file = place.open_new(open, mode)?;
     let result = review(regular_size(&fstat(&file)?), false)?.finish();
     if truncates_later {
         file.set_len(0)?;
@@ -827,7 +828,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> impl std::future::Future<Output = Result<Handle, Self::Error>> + Send {
         let path_result = self.host_path(&filename);
         let handle_id = self.new_handle();
@@ -851,7 +852,11 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
 
             let (area, path) = path_result?;
-            let open = move || open_file(&area, &path, pflags);
+            // A new file gets the mode that the client asks for, less what the mask
+            // of the server takes away, as with OpenSSH. So a private file is
+            // private from its start.
+            let mode = attrs.permissions.map_or(0o666, |mode| mode & 0o777);
+            let open = move || open_file(&area, &path, pflags, mode);
             let (file, names, upload) = blocking(open).await?;
 
             // Store the handle. Append-mode files carry no tracked position:
@@ -1294,11 +1299,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         let user = self.user_info.username.clone();
         let work = move || {
             let place = area.find_allowed(Operation::CreateDir, &path, Last::Keep)?;
-            place.create_directory()?;
-            // Set permissions if specified
-            if let Some(mode) = attrs.permissions {
-                place.set_mode(mode)?;
-            }
+            // The mask of the server takes away from the mode that the client asks
+            // for, as with OpenSSH. Clients ask for a directory that everybody can
+            // write to.
+            place.create_directory(attrs.permissions.map_or(0o777, |mode| mode & 0o777))?;
             tracing::info!(user = %user, path = %path.display(), "Created directory");
             Ok(done(id))
         };

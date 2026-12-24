@@ -200,6 +200,12 @@ fn test_pdsh_cli_command_with_flags() {
 // Option Conversion Tests
 // =============================================================================
 
+/// The entries of a converted list.
+fn split(list: Option<Vec<String>>) -> Vec<String> {
+    let mut lists = bssh::hostlist::HostLists::default();
+    lists.hosts(&list.unwrap(), "-x").unwrap()
+}
+
 #[test]
 fn test_pdsh_to_bssh_hosts_conversion() {
     let args = vec!["pdsh", "-w", "host1, host2 , host3", "cmd"];
@@ -207,14 +213,7 @@ fn test_pdsh_to_bssh_hosts_conversion() {
     let bssh_cli = pdsh_cli.to_bssh_cli();
 
     // Host strings should be split and trimmed
-    assert_eq!(
-        bssh_cli.hosts,
-        Some(vec![
-            "host1".to_string(),
-            "host2".to_string(),
-            "host3".to_string()
-        ])
-    );
+    assert_eq!(split(bssh_cli.hosts), ["host1", "host2", "host3"]);
 }
 
 #[test]
@@ -224,10 +223,7 @@ fn test_pdsh_to_bssh_exclude_conversion() {
     let bssh_cli = pdsh_cli.to_bssh_cli();
 
     // Exclude strings should be split and trimmed
-    assert_eq!(
-        bssh_cli.exclude,
-        Some(vec!["bad1".to_string(), "bad2".to_string()])
-    );
+    assert_eq!(split(bssh_cli.exclude), ["bad1", "bad2"]);
 }
 
 #[test]
@@ -371,14 +367,7 @@ fn test_pdsh_cli_whitespace_in_hosts() {
     let bssh_cli = pdsh_cli.to_bssh_cli();
 
     // Whitespace should be trimmed
-    assert_eq!(
-        bssh_cli.hosts,
-        Some(vec![
-            "host1".to_string(),
-            "host2".to_string(),
-            "host3".to_string()
-        ])
-    );
+    assert_eq!(split(bssh_cli.hosts), ["host1", "host2", "host3"]);
 }
 
 #[test]

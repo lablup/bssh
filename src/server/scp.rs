@@ -979,7 +979,7 @@ impl ScpHandler {
             if !is_new {
                 return Ok(place);
             }
-            match place.create_directory() {
+            match place.create_directory(0o777) {
                 Ok(()) => place.set_mode(safe_mode)?,
                 // Directory already exists, which is acceptable
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

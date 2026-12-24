@@ -14,16 +14,22 @@
 
 use crate::ui::Colorize;
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::executor::{CtrlC, ParallelExecutor};
+use crate::commands::error_format::format_connection_error;
+use crate::executor::{CtrlC, ParallelExecutor, UploadResult};
 use crate::node::Node;
 use crate::security::Password;
-use crate::ssh::tokio_client::SshConnectionConfigResolver;
+use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
+use crate::ssh::tokio_client::{SftpClient, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
-use crate::utils::fs::{format_bytes, resolve_source_files};
+use crate::utils::fs::{SourceFiles, format_bytes, resolve_source_files};
+use crate::utils::stdout;
 
 pub struct FileTransferParams<'a> {
     pub nodes: Vec<Node>,
@@ -71,28 +77,168 @@ impl FileTransferParams<'_> {
     }
 }
 
-/// A command that creates the directory `path` and its parents.
-///
-/// `path` holds names of local directories, which may come from anywhere.
-/// Quotes, backslashes and exclamation marks stand outside of the quotes,
-/// because fish and csh treat them specially inside. A line break cannot be
-/// written in a way that every shell takes for text, see [`has_line_break`].
-fn create_directory_command(path: &str) -> String {
-    let mut quoted = String::with_capacity(path.len());
-    for character in path.chars() {
-        if matches!(character, '\'' | '\\' | '!') {
-            quoted.push_str("'\\");
-            quoted.push(character);
-            quoted.push('\'');
-        } else {
-            quoted.push(character);
-        }
+/// The path that SFTP uses for `path`. It starts in the home directory, so `~/` is
+/// left out.
+pub(super) fn without_home(path: &str) -> &str {
+    match path.strip_prefix("~/") {
+        Some("") => "./",
+        Some(rest) => rest.trim_start_matches('/'),
+        None => path,
     }
-    format!("mkdir -p -- '{quoted}'")
 }
 
-fn has_line_break(path: &Path) -> bool {
-    path.to_string_lossy().contains('\n')
+/// The directory whose structure below it is kept on the hosts.
+fn base_directory(source: &Path) -> PathBuf {
+    if source.is_dir() {
+        return source.to_path_buf();
+    }
+    // For a pattern, the directories before the first wildcard.
+    let is_pattern = |name: &OsStr| name.to_string_lossy().contains(['*', '?', '[']);
+    let start: PathBuf = source
+        .components()
+        .take_while(|component| !is_pattern(component.as_os_str()))
+        .collect();
+    if start == source {
+        source.parent().unwrap_or(source).to_path_buf()
+    } else {
+        start
+    }
+}
+
+/// The remote path for each of `files`.
+fn remote_paths(
+    files: &[PathBuf],
+    source: &Path,
+    destination: &str,
+    recursive: bool,
+) -> Result<Vec<String>> {
+    // How many files a directory has does not change what is made of it.
+    let is_tree = recursive && source.is_dir();
+    if !destination.ends_with('/') && files.len() == 1 && !is_tree {
+        return Ok(vec![destination.to_string()]);
+    }
+    let base = recursive.then(|| base_directory(source));
+    let directory = destination.trim_end_matches('/');
+    files
+        .iter()
+        .map(|file| {
+            let below_base = base.as_ref().and_then(|base| file.strip_prefix(base).ok());
+            let name = match below_base {
+                Some(path) if !path.as_os_str().is_empty() => path.as_os_str(),
+                _ => file
+                    .file_name()
+                    .with_context(|| format!("Failed to get filename from {file:?}"))?,
+            };
+            Ok(format!("{directory}/{}", name.to_string_lossy()))
+        })
+        .collect()
+}
+
+/// Fail if two of `files` have the same remote path, because one would replace the
+/// other. Whether the case of a name matters is only known to the hosts, so paths
+/// that differ in nothing else are returned for a warning.
+fn check_targets<'a>(
+    files: &'a [PathBuf],
+    remote_paths: &[String],
+) -> Result<Option<(&'a Path, &'a Path)>> {
+    let mut targets = HashMap::new();
+    let mut without_case = HashMap::new();
+    let mut similar = None;
+    for (file, remote_path) in files.iter().zip(remote_paths) {
+        if let Some(first) = targets.insert(remote_path, file) {
+            anyhow::bail!(
+                "{} and {} would both be uploaded to {}. Upload them to different directories",
+                escape_path(first),
+                escape_path(file),
+                escape_field(remote_path)
+            );
+        }
+        if let Some(first) = without_case.insert(remote_path.to_lowercase(), file) {
+            similar.get_or_insert((first.as_path(), file.as_path()));
+        }
+    }
+    Ok(similar)
+}
+
+/// The modes of the remote directories that a recursive upload makes from local ones.
+/// Those that are only named by the destination have none.
+fn directory_modes(
+    files: &[PathBuf],
+    source: &Path,
+    remote_paths: &[String],
+) -> HashMap<String, u32> {
+    let base = base_directory(source);
+    let is_tree = source.is_dir();
+    let mut modes = HashMap::new();
+    for (file, remote_path) in files.iter().zip(remote_paths) {
+        let (mut local, mut remote) = (file.as_path(), remote_path.as_str());
+        // From the file up to the source.
+        while let (Some(directory), Some((parent, _))) = (local.parent(), remote.rsplit_once('/')) {
+            let is_base = directory == base;
+            let is_source = is_tree || !is_base;
+            if !is_source || !directory.starts_with(&base) || modes.contains_key(parent) {
+                break;
+            }
+            // Reading the files in it shows the reason of an error.
+            if let Ok(metadata) = std::fs::metadata(directory) {
+                modes.insert(parent.to_string(), metadata.permissions().mode() & 0o777);
+            }
+            if is_base {
+                break;
+            }
+            (local, remote) = (directory, parent);
+        }
+    }
+    modes
+}
+
+/// Give directories that nobody could write to during the upload their modes. The
+/// nodes with the same directories have one entry.
+async fn set_final_modes(
+    params: &FileTransferParams<'_>,
+    final_modes: HashMap<Vec<(String, u32)>, Vec<Node>>,
+    ctrl_c: &mut CtrlC,
+) -> Result<()> {
+    for (directories, nodes) in final_modes {
+        let set = move |sftp: SftpClient| {
+            let directories = directories.clone();
+            async move {
+                // The inner ones first, as the others may not let them be reached
+                // afterwards.
+                for (directory, mode) in directories.iter().rev() {
+                    let set = sftp.set_mode(directory, *mode).await;
+                    set.with_context(|| {
+                        format!("Cannot set the mode of {}", escape_field(directory))
+                    })?;
+                }
+                Ok(())
+            }
+        };
+        let executor = params.executor(nodes.clone());
+        let results = executor.run_sftp("uploads", set, ctrl_c).await?;
+        for (node, result) in nodes.iter().zip(results) {
+            if let Err(error) = result {
+                crate::warningln!(
+                    "Warning: the owner can write to more directories on {node} than to their sources: {}",
+                    format_connection_error(&error)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The directories that hold `remote_paths`, each one once.
+fn parents(remote_paths: &[String]) -> Vec<String> {
+    let mut parents: Vec<_> = remote_paths
+        .iter()
+        .filter_map(|path| path.rsplit_once('/'))
+        .map(|(parent, _)| parent.to_string())
+        .filter(|parent| !parent.is_empty() && parent != ".")
+        .collect();
+    parents.sort_unstable();
+    parents.dedup();
+    parents
 }
 
 pub async fn upload_file(
@@ -107,19 +253,67 @@ pub async fn upload_file(
     // Security: Validate the remote destination path
     let validated_destination = crate::security::validate_remote_path(destination)
         .with_context(|| format!("Invalid destination path: {destination}"))?;
+    let start = validated_destination.split('/').next().unwrap_or_default();
+    // SFTP would create a directory with this name.
+    anyhow::ensure!(
+        start == "~" || !start.starts_with('~') || start == validated_destination,
+        "Invalid destination path: {destination}: the home directory of another user is not \
+         supported. Use './{destination}' if the name starts with '~'"
+    );
 
     // Collect all files matching the pattern
-    let files = resolve_source_files(&validated_source, params.recursive)?;
+    let SourceFiles {
+        mut files,
+        empty_directories,
+        directories,
+        skipped,
+    } = resolve_source_files(&validated_source, params.recursive)?;
+    if skipped > 0 {
+        crate::warningln!(
+            "Warning: {skipped} links or special files in {} are not uploaded",
+            escape_path(&validated_source)
+        );
+    }
+    if directories > 0 {
+        crate::warningln!(
+            "Warning: {directories} directories that match {} are not uploaded. Use -r to upload them",
+            escape_path(&validated_source)
+        );
+    }
 
     if files.is_empty() {
         anyhow::bail!("No files found matching pattern: {source:?}");
     }
 
-    // Determine destination handling based on file count
-    let is_dir_destination = validated_destination.ends_with('/') || files.len() > 1;
+    // A path in each empty directory takes part in everything but the upload.
+    let count = files.len();
+    files.extend(empty_directories.iter().map(|path| path.join("none")));
+    let mut remote_paths = remote_paths(
+        &files,
+        &validated_source,
+        without_home(&validated_destination),
+        params.recursive,
+    )?;
+    let directories = parents(&remote_paths);
+    let modes = if params.recursive {
+        directory_modes(&files, &validated_source, &remote_paths)
+    } else {
+        HashMap::new()
+    };
+    files.truncate(count);
+    remote_paths.truncate(count);
+    // Before the first upload, so that nothing is left half done.
+    if let Some((first, second)) = check_targets(&files, &remote_paths)? {
+        crate::warningln!(
+            "Warning: the names of {} and {} differ only in case. A host whose file system ignores case keeps only one of them",
+            escape_path(first),
+            escape_path(second)
+        );
+    }
+    stdout::go_on_when_closed();
 
     // Display upload summary
-    println!(
+    crate::outln!(
         "\n{} {} {} file(s) to {} nodes {}",
         "▶".cyan(),
         "Uploading".cyan().bold(),
@@ -130,113 +324,83 @@ pub async fn upload_file(
     for file in &files {
         let size = std::fs::metadata(file)
             .map_or_else(|_| "unknown".to_string(), |m| format_bytes(m.len()));
-        println!("  {} {} ({})", "•".dimmed(), file.display(), size.yellow());
+        crate::outln!(
+            "  {} {} ({})",
+            "•".dimmed(),
+            escape_path(file),
+            size.yellow()
+        );
     }
-    println!(
+    crate::outln!(
         "{} {}\n",
         "Destination:".bold(),
         validated_destination.green()
     );
 
-    let executor = params.executor(params.nodes.clone());
-
-    let mut total_success = 0;
-    let mut total_failed = 0;
-
-    // For recursive uploads, determine the base directory to preserve structure
-    // The files carry the validated path, which is absolute without symlinks
-    let base_dir = if params.recursive && validated_source.is_dir() {
-        Some(validated_source.as_path())
-    } else if params.recursive && !files.is_empty() {
-        // For glob patterns with recursive, find common parent
-        files.first().and_then(|f| f.parent())
-    } else {
-        None
-    };
-
-    // Before the first upload, so that nothing is left half done.
-    if let Some(base) = base_dir
-        && let Some(directory) = files
-            .iter()
-            .filter_map(|file| file.strip_prefix(base).unwrap_or(file).parent())
-            .find(|directory| has_line_break(directory))
-    {
-        anyhow::bail!("Cannot upload {directory:?}: its name contains a line break");
-    }
-
     // Covers all files, so that a press between two of them is not lost.
     let mut ctrl_c = CtrlC::listen(params.batch)?;
 
-    // Upload each file
-    for file in &files {
-        let remote_path = if is_dir_destination {
-            // If destination is a directory or multiple files
-            if params.recursive {
-                if let Some(base) = base_dir {
-                    // Preserve directory structure for recursive uploads
-                    let relative_path = file.strip_prefix(base).unwrap_or(file);
-                    let remote_relative = relative_path.to_string_lossy();
-
-                    // Create remote directory structure if needed
-                    if let Some(parent) = relative_path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        let remote_dir = if validated_destination.ends_with('/') {
-                            format!("{}{}", validated_destination, parent.display())
-                        } else {
-                            format!("{}/{}", validated_destination, parent.display())
-                        };
-                        // Create remote directory using SSH command
-                        let mkdir_cmd = create_directory_command(&remote_dir);
-                        let _ = executor
-                            .execute_until_interrupted(&mkdir_cmd, &mut ctrl_c)
-                            .await;
-                    }
-
-                    if validated_destination.ends_with('/') {
-                        format!("{validated_destination}{remote_relative}")
-                    } else {
-                        format!("{validated_destination}/{remote_relative}")
-                    }
-                } else {
-                    // No base dir, just use filename
-                    let filename = file
-                        .file_name()
-                        .ok_or_else(|| anyhow::anyhow!("Failed to get filename from {file:?}"))?
-                        .to_string_lossy();
-                    if validated_destination.ends_with('/') {
-                        format!("{validated_destination}{filename}")
-                    } else {
-                        format!("{validated_destination}/{filename}")
-                    }
+    let mut failed_nodes = 0;
+    let mut ready_nodes = params.nodes.clone();
+    // The modes that directories get when their files are there.
+    let mut final_modes: HashMap<_, Vec<_>> = HashMap::new();
+    // One file takes care of its directory during its own login.
+    if !directories.is_empty() && (files.len() > 1 || !modes.is_empty()) {
+        let work = Arc::new((directories, modes));
+        let create = move |sftp: SftpClient| {
+            let work = Arc::clone(&work);
+            async move {
+                let (directories, modes) = &*work;
+                let mut final_modes = Vec::new();
+                for directory in directories {
+                    final_modes.extend(sftp.create_directories(directory, modes).await?);
                 }
-            } else {
-                // Non-recursive: just append filename
-                let filename = file
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Failed to get filename from {file:?}"))?
-                    .to_string_lossy();
-                if validated_destination.ends_with('/') {
-                    format!("{validated_destination}{filename}")
-                } else {
-                    format!("{validated_destination}/{filename}")
+                Ok(final_modes)
+            }
+        };
+        let results = params
+            .executor(params.nodes.clone())
+            .run_sftp("uploads", create, &mut ctrl_c)
+            .await?;
+        ready_nodes.clear();
+        for (node, result) in params.nodes.iter().zip(results) {
+            let node = node.clone();
+            match result {
+                Ok(directories) => {
+                    if !directories.is_empty() {
+                        let nodes = final_modes.entry(directories).or_default();
+                        nodes.push(node.clone());
+                    }
+                    ready_nodes.push(node);
+                }
+                Err(error) => {
+                    failed_nodes += 1;
+                    let result = Err(error);
+                    UploadResult { node, result }.print_summary();
                 }
             }
-        } else {
-            // Single file to specific destination
-            validated_destination.clone()
-        };
+        }
+    }
+    let executor = params.executor(ready_nodes.clone());
 
-        println!(
+    let mut total_success = 0;
+    let mut total_failed = failed_nodes * files.len();
+
+    // Upload each file
+    for (file, remote_path) in files.iter().zip(&remote_paths) {
+        if ready_nodes.is_empty() {
+            break;
+        }
+        crate::outln!(
             "\n{} {} {} {} {}",
             "▶".cyan(),
             "Uploading".cyan(),
-            file.display(),
+            escape_path(file),
             "→".dimmed(),
-            remote_path.green()
+            escape_field(remote_path).green()
         );
         let results = executor
-            .upload_file_until_interrupted(file, &remote_path, &mut ctrl_c)
+            .upload_file_until_interrupted(file, remote_path, &mut ctrl_c)
             .await?;
 
         // Print results for this file
@@ -250,11 +414,18 @@ pub async fn upload_file(
         total_success += success_count;
         total_failed += failed_count;
     }
+    set_final_modes(&params, final_modes, &mut ctrl_c).await?;
 
-    println!(
+    crate::outln!(
         "{}",
-        OutputFormatter::format_summary(total_success + total_failed, total_success, total_failed)
+        OutputFormatter::format_transfer_summary(
+            params.nodes.len(),
+            files.len(),
+            total_success,
+            total_failed
+        )
     );
+    stdout::finish();
 
     if total_failed > 0 {
         std::process::exit(1);
@@ -267,43 +438,55 @@ pub async fn upload_file(
 mod tests {
     use super::*;
 
-    /// A directory may come from an archive, and its name must not be run.
-    #[test]
-    fn directories_are_created_under_any_name_in_every_shell() {
-        for shell in ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"] {
-            let Some(shell) = ["/bin", "/usr/bin"]
-                .map(|directory| format!("{directory}/{shell}"))
-                .into_iter()
-                .find(|shell| Path::new(shell).exists())
-            else {
-                continue;
-            };
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            for name in [
-                "it's; touch run; '",
-                "\\'; touch run; '\\",
-                "$(touch run)`touch run`!!\"",
-                "-m",
-                "end\\",
-                "a b/c",
-            ] {
-                let output = std::process::Command::new(&shell)
-                    .args(["-c", &create_directory_command(name)])
-                    .current_dir(root)
-                    .env("HOME", root)
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "{shell} {name}: {output:?}");
-                assert!(root.join(name).is_dir(), "{shell} {name}");
-            }
-            assert!(!root.join("run").exists(), "{shell}");
-        }
+    fn targets(source: &Path, destination: &str, recursive: bool) -> Vec<String> {
+        let mut files = resolve_source_files(source, recursive).unwrap().files;
+        files.sort();
+        remote_paths(&files, source, destination, recursive).unwrap()
     }
 
     #[test]
-    fn line_breaks_are_noticed() {
-        assert!(has_line_break(Path::new("a\nid")));
-        assert!(!has_line_break(Path::new("a b\t")));
+    fn a_tree_keeps_its_structure() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for name in ["tree/one", "tree/two", "single"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["tree/top", "tree/one/a", "tree/two/a", "single/a"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let below = ["/d/one/a", "/d/top", "/d/two/a"];
+        for destination in ["/d", "/d/"] {
+            assert_eq!(targets(&root.join("tree"), destination, true), below);
+            assert_eq!(targets(&root.join("tree/*"), destination, true), below);
+            assert_eq!(targets(&root.join("single"), destination, true), ["/d/a"]);
+        }
+        let pattern = root.join("tree/*/a");
+        assert_eq!(targets(&pattern, "/d", true), ["/d/one/a", "/d/two/a"]);
+        assert_eq!(targets(&pattern, "/d", false), ["/d/a", "/d/a"]);
+        let file = root.join("tree/top");
+        assert_eq!(targets(&file, "/d", true), ["/d"]);
+        assert_eq!(targets(&file, "/d/", true), ["/d/top"]);
+        assert_eq!(targets(&file, "/", false), ["/top"]);
+    }
+
+    #[test]
+    fn the_same_target_is_noticed() {
+        let files = [PathBuf::from("x/a"), PathBuf::from("y/a")];
+        let paths = |second: &str| ["/d/a".to_string(), second.to_string()];
+        let error = check_targets(&files, &paths("/d/a")).unwrap_err();
+        for text in ["x/a", "y/a", "/d/a"] {
+            assert!(error.to_string().contains(text), "{error}");
+        }
+        assert!(check_targets(&files, &paths("/d/A")).unwrap().is_some());
+        assert!(check_targets(&files, &paths("/d/b")).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_directories_that_may_be_missing_are_created() {
+        let paths = ["/a", "./a", "a", "/d/b/x", "/d/x", "/d/y", "d/x"];
+        assert_eq!(parents(&paths.map(String::from)), ["/d", "/d/b", "d"]);
+        for (path, expected) in [("~/a", "a"), ("~/", "./"), ("/~/a", "/~/a"), ("~", "~")] {
+            assert_eq!(without_home(path), expected);
+        }
     }
 }

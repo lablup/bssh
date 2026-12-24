@@ -1,4 +1,5 @@
 use super::AddressFamily;
+use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 use std::io;
 
 /// A fatal packet-integrity failure reported by the SSH transport.
@@ -316,12 +317,12 @@ pub enum Error {
     },
     #[error("BatchMode prohibits passphrase or keychain prompting for key '{path}'")]
     KeyPassphrasePromptDisabled { path: std::path::PathBuf },
-    #[error("nobody can be asked for the passphrase of key '{}': {reason}", crate::ssh::ssh_config::diagnostic::escape_path(.path))]
+    #[error("nobody can be asked for the passphrase of key '{}': {reason}", escape_path(.path))]
     KeyPassphraseUnavailable {
         path: std::path::PathBuf,
         reason: &'static str,
     },
-    #[error("nobody can be asked for the PIN of key '{}': {reason}", crate::ssh::ssh_config::diagnostic::escape_path(.path))]
+    #[error("nobody can be asked for the PIN of key '{}': {reason}", escape_path(.path))]
     SecurityKeyPinUnavailable {
         path: std::path::PathBuf,
         reason: &'static str,
@@ -523,6 +524,21 @@ bssh: Password and keyboard-interactive authentication are not used, because the
     },
     #[error("SFTP error occurred: {0}")]
     SftpError(#[from] russh_sftp::client::error::Error),
+    #[error("Cannot create the remote directory {}: {reason}", escape_field(.path))]
+    RemoteDirectory { path: String, reason: String },
+    #[error("{} is a directory. Use -r to download it", escape_field(.0))]
+    RemoteIsDirectory(String),
+    #[error("{} is not a regular file", escape_field(.0))]
+    NotRegularFile(String),
+    /// A local link at the place of a file or directory of a download.
+    #[error("{} is a link. A download does not write through links, so remove it first", escape_field(.0))]
+    LocalLink(String),
+    /// An error of one file or directory in a transfer of many.
+    #[error("{}: {source}", escape_field(.path))]
+    AtPath { path: String, source: Box<Error> },
+    /// Two names of a remote directory are the same for the local file system.
+    #[error("{} and {} would be saved under the same name", escape_field(.first), escape_field(.second))]
+    SameLocalName { first: String, second: String },
     #[error("I/O operation failed: {0}")]
     IoError(#[from] io::Error),
     #[error("SSH channel open failed: {source}")]

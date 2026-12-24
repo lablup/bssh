@@ -25,7 +25,9 @@
 - `ssh/security_key/` - provider interface (`SecurityKeyProvider` trait, `$VAR` resolution, `internal`/`none` handling), the `sk-api.h` `dlopen` binding (`external.rs`), the `sk-*` signature blob encoder (`signature.rs`), and the built-in provider (`internal/`: `ctaphid.rs` framing and channels over a `HidDevice` trait, `cbor.rs`, `ctap2.rs`, `u2f.rs`, `pin_protocol.rs` for PIN protocols 1 and 2, `device.rs` for one authenticator's `getAssertion`, `select.rs` for `sk_probe`-style device selection, `hidapi_backend.rs` as the only OS-facing file, and `mock.rs` as the scripted test authenticator). The built-in provider exists on Linux and macOS only; elsewhere `internal` fails with a "not available on this platform" error
 - `tokio_client/host_key_type.rs` - refuses a server host key or certificate whose type differs from the negotiated host-key algorithm (OpenSSH `kex_verify_host_key`), including `sk-*` types and ECDSA curves
 - `tokio_client/channel_manager.rs` - Channel operations (230 lines)
-- `tokio_client/file_transfer.rs` - SFTP file operations (285 lines)
+- `tokio_client/file_transfer.rs` - SFTP file operations: one file or a directory in one session, with the access modes of the source
+- `tokio_client/sftp_client.rs` - requests and pipelined transfers on `RawSftpSession`. A list of a directory and the parts of a file that arrive too early have limits, so that a server cannot fill the memory
+- `tokio_client/local_files.rs` - the local side of downloads. Files and directories are opened without following links, each one below the open directory above it, get their mode when they are created, and are compared by device and inode to notice two remote names that are one here. `LocalTree` takes away at the end the access that the owner of a directory needed only to fill it, also after an error or a time limit
 
 **Library Choice: russh and russh-sftp**
 - Native Rust SSH implementation with full async support

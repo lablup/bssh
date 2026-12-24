@@ -278,7 +278,8 @@ is confined to \fB<root>/etc/passwd\fR and \fB..\fR cannot escape. When unset
 (default), absolute client paths are honored verbatim and relative paths
 resolve from the user's home directory, matching OpenSSH \fBsftp-server\fR
 behavior. The directory must exist. If \fBenabled\fR is false, clients get a failure
-for the subsystem.
+for the subsystem. A new file or directory has the mode that the client asks for,
+less what the umask of the server takes away.
 .TP
 .B scp
 SCP protocol settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR has the same

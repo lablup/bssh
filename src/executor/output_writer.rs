@@ -237,7 +237,7 @@ fn write_all(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 /// A standard stream without the buffer and the lock of `std`. `exit` would
 /// flush what such a buffer still holds, and wait without end for a full pipe.
-struct Descriptor(RawFd);
+pub(crate) struct Descriptor(pub(crate) RawFd);
 
 impl Write for Descriptor {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

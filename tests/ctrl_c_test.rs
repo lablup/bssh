@@ -24,7 +24,7 @@ mod ssh_server;
 #[path = "common/terminal.rs"]
 mod terminal;
 
-use ssh_server::{has_received, start_server, workspace};
+use ssh_server::{OPEN_DIRECTORY, OPEN_FILE, TestServer, has_received, start_server, workspace};
 use terminal::{RUN_CLIENT, Reply, echoes};
 
 const CTRL_C: &str = "\x03";
@@ -38,7 +38,7 @@ struct Operation {
     hosts: usize,
 }
 
-static OPERATIONS: [Operation; 12] = [
+static OPERATIONS: [Operation; 13] = [
     Operation {
         args: &["--stream", "flood"],
         busy_with: "flood",
@@ -72,7 +72,12 @@ static OPERATIONS: [Operation; 12] = [
     // Creates the directories of the tree first.
     Operation {
         args: &["upload", "-r", "tree", "/unused/"],
-        busy_with: "mkdir",
+        busy_with: "sftp",
+        hosts: 2,
+    },
+    Operation {
+        args: &["upload", "-r", "tree", "/unused/"],
+        busy_with: OPEN_FILE,
         hosts: 2,
     },
     Operation {
@@ -81,25 +86,25 @@ static OPERATIONS: [Operation; 12] = [
         hosts: 2,
     },
     Operation {
-        args: &["download", "/unused*", "output"],
-        busy_with: "sftp",
+        args: &["download", "/*.log", "output"],
+        busy_with: OPEN_FILE,
         hosts: 2,
     },
     // The first host resolves the pattern for all.
     Operation {
-        args: &["download", "/unused*", "output"],
-        busy_with: "sh -c 'ls",
+        args: &["download", "/*.log", "output"],
+        busy_with: OPEN_DIRECTORY,
         hosts: 1,
     },
     Operation {
         args: &["download", "-r", "/unused", "output"],
-        busy_with: "test",
+        busy_with: "sftp",
         hosts: 2,
     },
     // Directories are downloaded from one host after the other.
     Operation {
         args: &["download", "-r", "/unused", "output"],
-        busy_with: "sftp",
+        busy_with: OPEN_DIRECTORY,
         hosts: 1,
     },
 ];
@@ -207,17 +212,17 @@ async fn hosts_go_on_after_one_press_when_another_is_done() {
 /// under the absolute local path.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_given_by_a_relative_path_keeps_its_structure() {
-    let (port, log) = start_server("nothing", None).await;
+    let files = tempfile::tempdir().unwrap();
+    let server = TestServer {
+        files: Some(files.path().to_path_buf()),
+        ..Default::default()
+    };
+    let port = server.start().await;
     let work = workspace(port, port);
     std::fs::create_dir_all(work.root.join("tree/top")).unwrap();
-    std::fs::write(work.root.join("tree/top/file"), "").unwrap();
-    // The upload fails, because the server has no SFTP.
-    let (_, output) = work
-        .run(&["-H", "a", "upload", "-r", "tree", "/unused/"])
-        .await;
-    let log = log.lock().unwrap().clone();
-    assert!(
-        log.contains(&"mkdir -p -- '/unused/top'".to_string()),
-        "{log:?} {output}"
-    );
+    std::fs::write(work.root.join("tree/top/file"), "data").unwrap();
+    let args = ["-H", "a", "upload", "-r", "tree", "/unused/"];
+    let (_, output) = work.run(&args).await;
+    let content = std::fs::read_to_string(files.path().join("unused/top/file"));
+    assert_eq!(content.ok().as_deref(), Some("data"), "{output}");
 }

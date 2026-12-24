@@ -276,7 +276,17 @@ fn parts(path: &Path) -> Vec<OsString> {
 }
 
 fn open_at(directory: BorrowedFd<'_>, name: &OsStr, flags: OFlag) -> nix::Result<OwnedFd> {
-    let mode = Mode::from_bits_truncate(0o666);
+    create_at(directory, name, flags, 0o666)
+}
+
+/// Like [`open_at`], with the mode of a file that is new.
+fn create_at(
+    directory: BorrowedFd<'_>,
+    name: &OsStr,
+    flags: OFlag,
+    mode: u32,
+) -> nix::Result<OwnedFd> {
+    let mode = mode_bits(mode);
     loop {
         match openat(directory, name, flags | OFlag::O_CLOEXEC, mode) {
             Err(Errno::EINTR) => {}
@@ -469,16 +479,22 @@ impl Place {
 
     /// Open it, and never a link that took its place after the check. A pipe or a
     /// device never waits for its other end, neither here nor when it is used.
-    pub(super) fn open(&self, mut flags: OFlag) -> io::Result<File> {
+    pub(super) fn open(&self, flags: OFlag) -> io::Result<File> {
+        self.open_new(flags, 0o666)
+    }
+
+    /// Like [`Self::open`]. If this creates the file, it has `mode` from its start,
+    /// less the mask of the server.
+    pub(super) fn open_new(&self, mut flags: OFlag, mode: u32) -> io::Result<File> {
         if self.is_followed() {
             flags |= OFlag::O_NOFOLLOW;
         }
         let (directory, name) = self.at()?;
-        let file = match open_at(directory, name, flags | OFlag::O_NONBLOCK) {
+        let file = match create_at(directory, name, flags | OFlag::O_NONBLOCK, mode) {
             // Another program has a lease on this file, which the system takes
             // back while we wait.
             Err(Errno::EWOULDBLOCK) if regular_size(&self.stat(Last::Follow)?).is_some() => {
-                open_at(directory, name, flags)
+                create_at(directory, name, flags, mode)
             }
             result => result,
         };
@@ -504,9 +520,10 @@ impl Place {
         Ok(stat)
     }
 
-    pub(super) fn create_directory(&self) -> io::Result<()> {
+    /// It has `mode` from its start, less the mask of the server.
+    pub(super) fn create_directory(&self, mode: u32) -> io::Result<()> {
         let (directory, name) = self.at()?;
-        Ok(mkdirat(directory, name, Mode::from_bits_truncate(0o777))?)
+        Ok(mkdirat(directory, name, mode_bits(mode))?)
     }
 
     pub(super) fn remove(&self, flags: UnlinkatFlags) -> io::Result<()> {
@@ -812,7 +829,8 @@ mod tests {
                     let _ = area
                         .find_allowed(Operation::Delete, &directory.join("new-2"), Last::Keep)
                         .map(|place| place.remove(UnlinkatFlags::NoRemoveDir));
-                    let _ = find(Operation::CreateDir, &new).map(|place| place.create_directory());
+                    let _ =
+                        find(Operation::CreateDir, &new).map(|place| place.create_directory(0o777));
                     let _ = find(Operation::Delete, &new)
                         .map(|place| place.remove(UnlinkatFlags::RemoveDir));
                     let _ = find(Operation::Delete, &new)

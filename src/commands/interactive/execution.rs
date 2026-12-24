@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::commands::error_format::format_connection_error;
 use crate::diagnosticln as eprintln;
+use crate::node::Node;
 use crate::pty::PtyManager;
 
 use super::super::interactive_signal::{
@@ -48,7 +49,7 @@ impl InteractiveCommand {
         let ssh_compatible = self.session_policy.is_some();
 
         if !ssh_compatible {
-            println!("Starting interactive SSH byte-stream session...");
+            crate::outln!("Starting interactive SSH byte-stream session...");
         }
 
         // Determine which nodes to connect to
@@ -64,7 +65,7 @@ impl InteractiveCommand {
             match self.connect_to_node_pty(node.clone()).await {
                 Ok((client, channel, agent_forwarding_lease)) => {
                     if !ssh_compatible {
-                        println!("✓ Connected to {}", node.to_string().green());
+                        crate::outln!("✓ Connected to {}", node.to_string().green());
                     }
                     channels.push(channel);
                     clients.push(client);
@@ -172,16 +173,17 @@ impl InteractiveCommand {
         reset_interrupt();
 
         // Determine which nodes to connect to
-        let nodes_to_connect = self.select_nodes_to_connect()?;
+        let mut nodes_to_connect = self.select_nodes_to_connect()?;
+        Node::tell_apart(&mut nodes_to_connect);
 
         // Connect to all selected nodes
-        println!("Connecting to {} node(s)...", nodes_to_connect.len());
+        crate::outln!("Connecting to {} node(s)...", nodes_to_connect.len());
         let mut sessions = Vec::new();
 
         for node in nodes_to_connect {
             match self.connect_to_node(node.clone()).await {
                 Ok(session) => {
-                    println!("✓ Connected to {}", session.node.to_string().green());
+                    crate::outln!("✓ Connected to {}", session.node.to_string().green());
                     sessions.push(session);
                 }
                 Err(e) => {

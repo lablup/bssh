@@ -25,8 +25,10 @@ mod types;
 mod utils;
 
 // Re-export public types
+pub use resolver::CommandLineLogin;
 pub use types::{
     Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, InteractiveMode, JumpHostConfig,
     KeyBindings, NodeConfig, SkippedFile,
 };
+pub(crate) use utils::get_current_username;
 pub use utils::{expand_env_vars, expand_tilde};

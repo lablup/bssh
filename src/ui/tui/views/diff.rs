@@ -104,7 +104,7 @@ fn render_node_output(
     let node = &stream.node;
 
     // Create title
-    let title = format!(" [{}] {} ", node_idx + 1, node.host);
+    let title = format!(" [{}] {} ", node_idx + 1, node.label());
 
     // Get output
     let stdout = String::from_utf8_lossy(stream.stdout());
