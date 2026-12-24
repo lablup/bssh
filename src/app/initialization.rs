@@ -135,7 +135,7 @@ pub fn looks_like_host_specification(s: &str) -> bool {
 /// Initialize the application, load configs, and resolve nodes
 pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext> {
     // Initialize logging
-    init_logging(cli.verbose);
+    init_logging(cli.verbose, cli.quiet);
     warn_about_wrong_values();
     cli.record_forwarding_order(args);
     if let Some(path) = &cli.log_file {

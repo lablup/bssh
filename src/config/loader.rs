@@ -203,13 +203,10 @@ impl Config {
             .as_ref()
             .is_some_and(|structure| !structure.belongs_to_bssh())
         {
-            // With a terminal, a log message would only be in the panel of the TUI.
-            if tracing::enabled!(tracing::Level::INFO) {
-                crate::warningln!(
-                    "Skipping {CURRENT_DIRECTORY_FILE}, which has none of the keys of bssh: \
-                     defaults, clusters, interactive"
-                );
-            }
+            tracing::info!(
+                "Skipping {CURRENT_DIRECTORY_FILE}, which has none of the keys of bssh: \
+                 defaults, clusters, interactive"
+            );
             return Ok(None);
         }
         tracing::debug!("Using configuration file {CURRENT_DIRECTORY_FILE}");

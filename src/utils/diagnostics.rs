@@ -18,6 +18,7 @@
 //! stderr is written through `executor::output_writer` and must remain visible
 //! to the caller even when `ssh -E` compatibility logging is enabled.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
@@ -40,7 +41,63 @@ static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
 static MAY_LEAVE_WORKER: AtomicBool = AtomicBool::new(false);
 
 /// What would have gone to the terminal while [`HeldFromTerminal`] exists.
-static HELD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+/// How much of the log to keep for the terminal, whatever the number of lines.
+const MAX_HELD_LOG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Messages for the user, which are all kept, and the end of the log.
+#[derive(Default)]
+struct Held {
+    /// With whether it belongs to the log.
+    lines: VecDeque<(bool, Vec<u8>)>,
+    max_log_lines: usize,
+    log_lines: usize,
+    log_bytes: usize,
+    dropped: usize,
+}
+
+impl Held {
+    fn push_log(&mut self, line: &[u8]) {
+        self.lines.push_back((true, line.to_vec()));
+        self.log_lines += 1;
+        self.log_bytes += line.len();
+        while self.log_lines > self.max_log_lines || self.log_bytes > MAX_HELD_LOG_BYTES {
+            let oldest = self.lines.iter().position(|(is_log, _)| *is_log);
+            let Some((_, line)) = oldest.and_then(|index| self.lines.remove(index)) else {
+                break;
+            };
+            self.log_lines -= 1;
+            self.log_bytes -= line.len();
+            self.dropped += 1;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.dropped > 0 {
+            let note = format!(
+                "{} older log messages are left out. Use -E FILE to keep all.\n",
+                self.dropped
+            );
+            bytes.extend_from_slice(note.as_bytes());
+        }
+        for (_, line) in self.lines {
+            bytes.extend_from_slice(&line);
+        }
+        bytes
+    }
+}
+
+/// Keep a line of the log while something else draws on the terminal that would
+/// get it. Returns whether that is so.
+fn hold_log(line: &[u8]) -> bool {
+    if has_log_file() || !io::stderr().is_terminal() {
+        return false;
+    }
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.as_mut().map(|held| held.push_log(line)).is_some()
+}
 
 /// Select whether non-error diagnostics should be suppressed.
 ///
@@ -205,12 +262,41 @@ fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
         .is_terminal()
         .then(|| HELD.lock().unwrap_or_else(PoisonError::into_inner));
     if let Some(held) = held.as_mut().and_then(|held| held.as_mut()) {
-        held.extend_from_slice(bytes);
+        held.lines.push_back((false, bytes.to_vec()));
         return Ok(());
     }
+    let bytes = if held.is_some() && terminal_is_raw() {
+        std::borrow::Cow::Owned(with_carriage_returns(bytes))
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
     let mut stderr = io::stderr().lock();
-    stderr.write_all(bytes)?;
+    stderr.write_all(&bytes)?;
     stderr.flush()
+}
+
+/// Whether the terminal of standard error starts no new line at a line feed, as
+/// during a remote shell.
+fn terminal_is_raw() -> bool {
+    #[cfg(unix)]
+    {
+        use nix::sys::termios::{OutputFlags, tcgetattr};
+
+        tcgetattr(io::stderr()).is_ok_and(|mode| !mode.output_flags.contains(OutputFlags::OPOST))
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+fn with_carriage_returns(bytes: &[u8]) -> Vec<u8> {
+    let mut lines = Vec::with_capacity(bytes.len() + 2);
+    for &byte in bytes {
+        if byte == b'\n' && lines.last() != Some(&b'\r') {
+            lines.push(b'\r');
+        }
+        lines.push(byte);
+    }
+    lines
 }
 
 /// Keeps diagnostics off the terminal while something else draws on it, and
@@ -221,9 +307,12 @@ pub(crate) struct HeldFromTerminal(());
 
 impl HeldFromTerminal {
     pub(crate) fn hold() -> Self {
+        // Reads the environment, which may print a warning, before the lock.
+        let max_log_lines = crate::ui::tui::log_buffer::configured_max_entries();
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_default();
+            .get_or_insert_default()
+            .max_log_lines = max_log_lines;
         Self(())
     }
 }
@@ -231,7 +320,8 @@ impl HeldFromTerminal {
 impl Drop for HeldFromTerminal {
     fn drop(&mut self) {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(bytes) = held.take().filter(|bytes| !bytes.is_empty()) {
+        let bytes = held.take().map(Held::into_bytes).unwrap_or_default();
+        if !bytes.is_empty() {
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(&bytes);
             let _ = stderr.flush();
@@ -281,7 +371,11 @@ impl Write for DiagnosticWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let result = write(&self.buffer, Wait::UntilReleased);
+        let result = if hold_log(&self.buffer) {
+            Ok(())
+        } else {
+            write(&self.buffer, Wait::UntilReleased)
+        };
         if result.is_ok() {
             self.buffer.clear();
         }
@@ -332,6 +426,26 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, async {
             write_line(format_args!(" "));
         });
+    }
+
+    #[test]
+    fn only_the_log_is_shortened_while_the_terminal_is_in_use() {
+        let mut held = Held {
+            max_log_lines: 2,
+            ..Default::default()
+        };
+        held.lines.push_back((false, b"message\n".to_vec()));
+        for line in ["1\n", "2\n", "3\n"] {
+            held.push_log(line.as_bytes());
+        }
+        let expected = "1 older log messages are left out. Use -E FILE to keep all.\n\
+                        message\n2\n3\n";
+        assert_eq!(String::from_utf8(held.into_bytes()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_line_feed_gets_one_carriage_return() {
+        assert_eq!(with_carriage_returns(b"a\nb\r\n"), b"a\r\nb\r\n");
     }
 
     #[cfg(unix)]

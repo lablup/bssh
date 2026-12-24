@@ -325,7 +325,7 @@ async fn a_file_of_another_program_in_the_current_directory_is_skipped() {
         }
     }
 
-    // Log messages do not appear on a terminal.
+    // Also on a terminal.
     let mut command = setup.work.program(env!("CARGO_BIN_EXE_bssh"));
     command.args(["-v", "a", "true"]);
     let (succeeded, output) = setup.work.run_command_on_tty(command, Vec::new()).await;

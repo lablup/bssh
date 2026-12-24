@@ -419,7 +419,7 @@ bssh --cluster production "apt-get update"
 
 **Log Panel:**
 
-The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution. Messages for the user, such as `Permanently added` or the reason why a host key is refused, are printed when the TUI leaves the screen.
+The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution. Messages for the user, such as `Permanently added` or the reason why a host key is refused, are printed when the TUI leaves the screen. So are the last log messages, as many as the panel keeps. All other runs write log messages to standard error at once.
 
 - Toggle visibility with `l` key
 - Color-coded by level: ERROR (red), WARN (yellow), INFO (white), DEBUG (gray)
