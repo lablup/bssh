@@ -32,7 +32,7 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
-use super::login_wait::{ConnectionEnd, ShownBanners, connect_again_once};
+use super::login_wait::{ConnectionEnd, EndOnDrop, ShownBanners, connect_again_once};
 use super::proxy_command::{
     ProxyCommandConfig, ProxyCommandProcess, ProxyMode, is_direct_proxy_jump, spawn_proxy_command,
 };
@@ -3178,6 +3178,7 @@ pub struct ClientHandler {
     proof_in_flight: Arc<AtomicBool>,
     hostkey_rotation: HostkeyRotationTasks,
     fatal_transport: FatalTransportState,
+    _end_on_drop: EndOnDrop,
     remote_forward_registry: RemoteForwardRegistry,
     agent_forwarding: AgentForwardingState,
     suppress_auth_banner: bool,
@@ -3209,6 +3210,7 @@ impl ClientHandler {
     ) -> Self {
         let hostkey_rotation =
             HostkeyRotationTasks::new(policy.update_host_keys == UpdateHostKeysPolicy::Yes);
+        let fatal_transport = FatalTransportState::default();
         Self {
             hostname,
             host,
@@ -3218,7 +3220,8 @@ impl ClientHandler {
             rotation_allowed: Arc::new(AtomicBool::new(false)),
             proof_in_flight: Arc::new(AtomicBool::new(false)),
             hostkey_rotation,
-            fatal_transport: FatalTransportState::default(),
+            _end_on_drop: EndOnDrop::new(fatal_transport.connection_end()),
+            fatal_transport,
             remote_forward_registry: RemoteForwardRegistry::default(),
             agent_forwarding: AgentForwardingState::default(),
             suppress_auth_banner: false,

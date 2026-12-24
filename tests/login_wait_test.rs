@@ -66,12 +66,17 @@ impl Hosts {
     }
 
     async fn with(work: Workspace, door: Door, second: Log, extra: &str) -> Self {
+        let port = door.port;
+        Self::with_port(work, door, port, second, extra).await
+    }
+
+    /// `b` is reached at `port`, and the door belongs to one of its jump hosts.
+    async fn with_port(work: Workspace, door: Door, port: u16, second: Log, extra: &str) -> Self {
         let (first_port, first) = start_server(Mode::Code).await;
         work.write_private(
             "ssh_config",
             &format!(
-                "Host a\n    Port {first_port}\nHost b\n    Port {}\n    HostKeyAlias bee\n{extra}\nHost *\n    HostName 127.0.0.1\n    User tester\n",
-                door.port
+                "Host a\n    Port {first_port}\nHost b\n    Port {port}\n    HostKeyAlias bee\n{extra}\nHost *\n    HostName 127.0.0.1\n    User tester\n"
             ),
         );
         Self {
@@ -422,6 +427,96 @@ async fn a_chain_of_jump_hosts_is_connected_again_as_a_whole() {
         assert_eq!(jumps, connections, "{terminal}");
         assert_eq!(terminal.contains(ADVICE), hop_asks, "{terminal}");
     }
+}
+
+/// The jump host ends its connection, and with it the one inside. Both are made
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_that_ends_the_connection_is_connected_again() {
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    let (hop, hop_log) = start_server(Mode::AcceptKey).await;
+    let (port, log) = start_server(Mode::Code).await;
+    let door = Door::new(hop, &[Fate::HangUpWhenQuiet]).await;
+    let extra = format!(
+        "{ONLY_PASSWORD}\n    ProxyJump hop\nHost hop\n    Port {}\n    IdentityFile ~/id\n    IdentitiesOnly yes",
+        door.port
+    );
+    let hosts = Hosts::with_port(work, door, port, log, &extra).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (PASSWORD, Reply::Type("fallback\n")),
+    ];
+    let (success, terminal) = hosts.run(replies).await;
+    assert!(success, "{terminal}");
+    assert_eq!(hosts.door.connections(), 2, "{terminal}");
+    assert_eq!(terminal.matches(PASSWORD).count(), 1, "{terminal}");
+    let expected = ["key", "jump", "key", "jump"];
+    assert_eq!(events(&hop_log), expected, "{terminal}");
+    assert_eq!(events(&hosts.second), ["password fallback", "exec"]);
+}
+
+/// Here the second of two jump hosts waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_hung_up_on_while_it_waits_connects_the_chain_again() {
+    const HOP: &str = "tester@inner's password: ";
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    let (outer, outer_log) = start_server(Mode::AcceptKey).await;
+    let (inner, inner_log) = start_server(Mode::Code).await;
+    let (port, log) = start_server(Mode::AcceptKey).await;
+    let door = Door::new(inner, &[Fate::HangUpWhenQuiet]).await;
+    let key = "    IdentityFile ~/id\n    IdentitiesOnly yes";
+    let extra = format!(
+        "{key}\n    ProxyJump outer,inner\nHost outer\n    Port {outer}\n{key}\nHost inner\n    Port {}\n    HostKeyAlias inner\n    IdentitiesOnly yes\n{ONLY_PASSWORD}",
+        door.port
+    );
+    let hosts = Hosts::with_port(work, door, port, log, &extra).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (HOP, Reply::Type("fallback\n")),
+    ];
+    let (success, terminal) = hosts.run(replies).await;
+    assert!(success, "{terminal}");
+    assert_eq!(hosts.door.connections(), 2, "{terminal}");
+    assert_eq!(terminal.matches(HOP).count(), 1, "{terminal}");
+    let expected = ["key", "jump", "key", "jump"];
+    assert_eq!(events(&outer_log), expected, "{terminal}");
+    assert_eq!(events(&inner_log), ["password fallback", "jump"]);
+    assert_eq!(events(&hosts.second), ["key", "exec"], "{terminal}");
+}
+
+/// Everything that logs in to several hosts does the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn transfers_and_ping_connect_once_more_as_well() {
+    let commands: [&[&str]; 3] = [
+        &["upload", "file", "/nowhere"],
+        &["download", "/nowhere/file", "downloads"],
+        &["ping"],
+    ];
+    let runs = commands.map(|command| async move {
+        let hosts = Hosts::new(Mode::Code, &[Fate::HangUpWhenQuiet], ONLY_PASSWORD).await;
+        std::fs::write(hosts.work.root.join("file"), "content").unwrap();
+        std::fs::create_dir(hosts.work.root.join("downloads")).unwrap();
+        let replies = vec![
+            hosts.answer_first_after_hang_up(),
+            (PASSWORD, Reply::Type("fallback\n")),
+        ];
+        let args = [&["-H", "a,b"], command].concat();
+        let command = hosts.work.command(&args);
+        // The server takes no files, so only the login counts here.
+        let (_, terminal) = hosts.work.run_command_on_tty(command, replies).await;
+        assert_eq!(
+            terminal.matches(PASSWORD).count(),
+            1,
+            "{args:?}: {terminal}"
+        );
+        assert_eq!(hosts.door.connections(), 2, "{args:?}: {terminal}");
+        let log = events(&hosts.second);
+        assert_eq!(log[0], "password fallback", "{args:?}: {terminal}");
+        assert!(log.len() > 1, "{args:?}: {terminal}");
+    });
+    futures::future::join_all(runs).await;
 }
 
 fn write_script(path: &Path, content: &str) {

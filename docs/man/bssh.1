@@ -2566,9 +2566,15 @@ If the second connection fails too, the error names the length of the wait. A lo
 .B \-\-parallel
 helps then.
 .PP
-There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched or an agent took longer than a second to sign, or if the server ended the connection with a message or right after it refused a login attempt.
+The second connection is a whole new login. Keys and a password given with
+.B \-\-password
+are sent again, and a
+.B ProxyCommand
+that asks something itself asks again.
 .PP
-For keyboard-interactive questions, security key PINs and
+There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched, if an agent or the macOS Keychain took a second or longer (it may have asked), or if the server hung up within a second after its last answer, because that is a refusal.
+.PP
+For keyboard-interactive questions, security key PINs and touches, and
 .BR "AddKeysToAgent ask" ,
 bssh notices the end of the connection only after the answer, because the SSH library russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
 

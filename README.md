@@ -672,8 +672,9 @@ bssh supports multiple authentication methods:
 ### Waiting for Other Hosts' Questions
 Parallel hosts ask one at a time, so with many hosts one of them can wait longer than its server allows for a login (`LoginGraceTime`, 120 seconds by default in OpenSSH).
 - If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or `ProxyCommand`, and then asks at once
-- There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched or an agent took longer than a second to sign, or if the server ended the connection with a message or right after it refused a login attempt
-- For keyboard-interactive questions, security key PINs and `AddKeysToAgent ask`, bssh notices the end of the connection only after the answer, because russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause
+- The second connection is a whole new login. Keys and a password given with `--password` are sent again, and a `ProxyCommand` that asks something itself asks again
+- There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched, if an agent or the macOS Keychain took a second or longer (it may have asked), or if the server hung up within a second after its last answer, because that is a refusal
+- For keyboard-interactive questions, security key PINs and touches, and `AddKeysToAgent ask`, bssh notices the end of the connection only after the answer, because russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause
 - A question that is already visible stays until it is answered or its 30 seconds are over
 - If logins fail because of the wait, use a lower `--parallel`, so that fewer hosts wait
 

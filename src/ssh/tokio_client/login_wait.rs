@@ -25,9 +25,9 @@
 //!
 //! russh (0.66 and 0.67) does not read the connection between a request of the
 //! server for answers or a signature and the reply to it. For
-//! keyboard-interactive answers, a security key PIN and `AddKeysToAgent ask`,
-//! the end of the connection therefore shows only after the answer. The wait is
-//! then named as a possible cause.
+//! keyboard-interactive answers, a security key PIN or touch, and
+//! `AddKeysToAgent ask`, the end of the connection therefore shows only after
+//! the answer. The wait is then named as a possible cause.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -61,29 +61,37 @@ struct EndState {
 #[derive(Debug, Clone, Copy)]
 struct End {
     at: Instant,
-    /// Without a message of the server that says why, and without an error in
-    /// what it sent.
-    hung_up: bool,
+    how: How,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The connection just ended.
+    Silently,
+    /// The server sent a message that says why.
+    WithMessage,
+    /// What the server sent was wrong.
+    Corrupted,
 }
 
 impl ConnectionEnd {
     pub(super) fn record_message(&self) {
-        self.record(false);
+        self.record(How::WithMessage);
     }
 
     pub(super) fn record_error(&self, error: &super::Error) {
-        self.record(matches!(
-            error,
+        self.record(match error {
             super::Error::IoError(_)
-                | super::Error::SshError(
-                    russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_)
-                )
-        ));
+            | super::Error::SshError(
+                russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_),
+            ) => How::Silently,
+            _ => How::Corrupted,
+        });
     }
 
-    fn record(&self, hung_up: bool) {
+    fn record(&self, how: How) {
         let at = Instant::now();
-        let _ = self.0.end.set(End { at, hung_up });
+        let _ = self.0.end.set(End { at, how });
         self.0.recorded.notify_waiters();
     }
 
@@ -92,12 +100,42 @@ impl ConnectionEnd {
     }
 
     /// The end of a connection that russh has already closed.
-    async fn wait(&self) -> Option<End> {
+    async fn wait(&self) -> End {
         let recorded = self.0.recorded.notified();
         if !self.is_recorded() {
             let _ = tokio::time::timeout(REASON_DELAY, recorded).await;
         }
-        self.0.end.get().copied()
+        self.0.end.get().copied().unwrap_or(End {
+            at: Instant::now(),
+            how: How::Silently,
+        })
+    }
+}
+
+/// Records the end when the handler that owns this is dropped.
+///
+/// russh drops the handler without telling it anything if closing the stream
+/// fails as well. That is so when a jump host has ended the connection around
+/// this one.
+#[derive(Debug)]
+pub(super) struct EndOnDrop(ConnectionEnd);
+
+impl EndOnDrop {
+    pub(super) fn new(end: ConnectionEnd) -> Self {
+        Self(end)
+    }
+}
+
+impl Clone for EndOnDrop {
+    /// A copy of a handler does not have the connection.
+    fn clone(&self) -> Self {
+        Self::new(ConnectionEnd::default())
+    }
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.record(How::Silently);
     }
 }
 
@@ -143,7 +181,7 @@ impl Login {
     }
 
     /// How and when the current connection ended, which russh has closed.
-    async fn end(&self) -> Option<End> {
+    async fn end(&self) -> End {
         let connection = self.state().connection.clone();
         connection.wait().await
     }
@@ -153,7 +191,7 @@ impl Login {
     fn wait_that_led_to(&self, end: End) -> Option<Duration> {
         let state = self.state();
         let active = state.last_answer?;
-        (end.hung_up
+        (end.how != How::Corrupted
             && end.at.saturating_duration_since(active) >= REFUSAL
             && state.waited >= NOTABLE_WAIT)
             .then_some(state.waited)
@@ -162,8 +200,10 @@ impl Login {
     /// The error for a connection that ended while it waited for `turn`, which
     /// is kept if everything may be connected again.
     async fn ended_while_waiting(&self, turn: PromptTurn) -> super::Error {
+        // This login sent nothing meanwhile, so even an end with a message is not
+        // the answer to an attempt. Some servers name their time limit that way.
         let end = self.end().await;
-        let Some(waited) = end.and_then(|end| self.wait_that_led_to(end)) else {
+        let Some(waited) = self.wait_that_led_to(end) else {
             return russh::Error::Disconnect.into();
         };
         let mut state = self.state();
@@ -214,6 +254,13 @@ pub(super) fn note_possible_question(started: Instant) {
     }
 }
 
+/// Count the time until `turn` is there as waiting. For what bssh does not ask
+/// itself, but does one after the other as well.
+pub(super) async fn count_wait<T>(turn: impl Future<Output = T>) -> T {
+    let _waiting = current().map(|login| Waiting(login, Instant::now()));
+    turn.await
+}
+
 /// Whether the turn is held for the second connection and nobody is asked.
 pub(super) fn keeps_turn() -> bool {
     current().is_some_and(|login| login.state().kept.is_some())
@@ -255,12 +302,12 @@ pub(super) async fn explain_lost_connection(error: super::Error) -> super::Error
     let Some(login) = current() else {
         return error;
     };
-    // russh does not report the end if closing the connection failed as well.
-    let unknown = End {
-        at: Instant::now(),
-        hung_up: true,
-    };
-    let end = login.end().await.unwrap_or(unknown);
+    let end = login.end().await;
+    // A message may as well be the answer to what was sent after the wait, such
+    // as "Too many authentication failures".
+    if end.how == How::WithMessage {
+        return error;
+    }
     let Some(waited) = login.wait_that_led_to(end) else {
         return error;
     };
