@@ -21,11 +21,10 @@ use tokio::time::{Duration, Instant};
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::{interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
 use super::lines::{LineReader, Screen};
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE};
 use crate::executor::rank_detector::RankDetector;
-use crate::utils::interruption::INTERRUPTED;
 
 impl InteractiveCommand {
     /// Run interactive mode with multiple nodes (multiplex)
@@ -51,7 +50,7 @@ impl InteractiveCommand {
             // Check for interrupt signal
             if is_interrupted() {
                 crate::outln!("\nInterrupted by user. Exiting...");
-                status = Some(INTERRUPTED);
+                status = Some(interrupt_status());
                 break;
             }
             // Build prompt with node status
@@ -319,13 +318,13 @@ impl InteractiveCommand {
         if sessions.iter().all(|session| !session.is_connected) {
             eprintln!("All nodes disconnected. Exiting.");
         }
-        if !is_at_terminal && status != INTERRUPTED {
+        if !is_at_terminal && !is_interrupted() {
             // Nobody has seen yet how the last commands end.
             for session in &sessions {
                 session.end_input().await;
             }
             tokio::select! {
-                () = interrupted() => status = INTERRUPTED,
+                () = interrupted() => status = interrupt_status(),
                 () = self.show_all(&mut sessions, &screen) => {}
             }
         }

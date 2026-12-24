@@ -180,12 +180,6 @@ impl InteractiveCommand {
     pub(super) async fn execute_traditional(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
 
-        // Set up signal handlers and terminal guard
-        let _terminal_guard = TerminalGuard::new();
-        let shutdown = setup_signal_handlers()?;
-        setup_async_signal_handlers(Arc::clone(&shutdown)).await;
-        reset_interrupt();
-
         // Determine which nodes to connect to
         let mut nodes_to_connect = self.select_nodes_to_connect()?;
         Node::tell_apart(&mut nodes_to_connect);
@@ -220,6 +214,13 @@ impl InteractiveCommand {
         }
 
         let nodes_connected = sessions.len();
+
+        // Until here, Ctrl+C ends the process, also at a question and while a
+        // host does not answer.
+        let _terminal_guard = TerminalGuard::new();
+        let shutdown = setup_signal_handlers()?;
+        setup_async_signal_handlers(Arc::clone(&shutdown)).await;
+        reset_interrupt();
 
         // Enter interactive mode
         let (commands_executed, status) = if self.single_node {

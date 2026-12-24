@@ -18,9 +18,8 @@ use anyhow::Result;
 use rustyline::error::ReadlineError;
 
 use crate::diagnosticln as eprintln;
-use crate::utils::interruption::INTERRUPTED;
 
-use super::super::interactive_signal::{interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
 use super::lines::LineReader;
 use super::types::{InteractiveCommand, NodeSession};
 
@@ -126,7 +125,7 @@ impl InteractiveCommand {
         let status = if session.is_connected {
             crate::outln!("\nInterrupted by user. Exiting...");
             let _ = session.channel.close().await;
-            INTERRUPTED
+            interrupt_status()
         } else {
             session.status()
         };

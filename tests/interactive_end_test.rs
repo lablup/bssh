@@ -206,11 +206,15 @@ fn much_input_and_output_at_once() {
 }
 
 #[test]
-fn sigint_ends_a_session_without_a_terminal() {
+fn a_signal_ends_a_session_without_a_terminal() {
     let server = Server::start(json!({}));
     let hosts = both_names(&server);
     for hosts in [&hosts[..1], &hosts] {
-        for has_input in [true, false] {
+        for (has_input, signal, code) in [
+            (true, Signal::SIGINT, 130),
+            (false, Signal::SIGINT, 130),
+            (true, Signal::SIGTERM, 143),
+        ] {
             let (mut client, mut stdin) = with_pipe(&server, hosts);
             writeln!(stdin, "echo st''arted; sleep 100").unwrap();
             let stdin = has_input.then_some(stdin);
@@ -218,9 +222,9 @@ fn sigint_ends_a_session_without_a_terminal() {
                 client.stdout.text().matches("started\n").count() == hosts.len()
             });
             let pid = Pid::from_raw(i32::try_from(client.process.id()).unwrap());
-            kill(pid, Signal::SIGINT).unwrap();
+            kill(pid, signal).unwrap();
             let status = client.finish().status.code();
-            assert_eq!(status, Some(130), "{has_input}: {}", hosts.len());
+            assert_eq!(status, Some(code), "{signal}, {has_input}: {}", hosts.len());
             drop(stdin);
         }
     }
@@ -297,6 +301,21 @@ async fn a_session_at_a_terminal_ends_as_soon_as_its_shells() {
         let end = type_at(question, "sleep 2; echo l''ast; exit 3\n");
         let output = at_terminal(client, vec![end], 3).await;
         assert_eq!(output.matches("last\r\n").count(), hosts.len(), "{output}");
+    }
+}
+
+/// As with `ssh`, also if another host is connected or would be next.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_session_ends_with_130() {
+    let server = Server::start(json!({}));
+    let strange = Files::new();
+    let hosts = both_names(&server);
+    let password = ["-o", "PreferredAuthentications=password"];
+    for (hosts, options) in [(&hosts[..1], &["-T"][..]), (&hosts, &[])] {
+        let options = [&password[..], options].concat();
+        let client = interactive_with(&strange, hosts, &options);
+        let output = at_terminal(client, vec![type_at("password: ", "\x03")], 130).await;
+        assert_eq!(output.matches("password: ").count(), 1, "{output}");
     }
 }
 

@@ -259,7 +259,8 @@ The strategies are for commands. `bssh interactive` with several hosts, or with 
 | Several hosts, and all remote shells have ended | That of the main rank (see [Main Rank Detection](#main-rank-detection)) among the connected hosts, 255 if a signal ended its shell or its connection was lost |
 | One host with redirected input | That of the remote shell, 255 if a signal ended it. bssh waits for its end after the end of the input |
 | No host can be connected, or all connections are lost | 255 |
-| SIGINT ends the program | 130 |
+| SIGINT ends the program, also at a question before the session | 130 |
+| SIGTERM ends the program | 143 |
 
 A host that cannot be connected at the start is reported and changes nothing, as long as there is another one.
 

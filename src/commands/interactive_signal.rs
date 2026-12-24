@@ -26,6 +26,18 @@ use crate::diagnosticln as eprintln;
 /// Global flag for interrupt signal
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// SIGTERM has ended the session, not SIGINT
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// The exit code after an interrupt signal
+pub fn interrupt_status() -> i32 {
+    if TERMINATED.load(Ordering::Relaxed) {
+        128 + libc::SIGTERM
+    } else {
+        crate::utils::interruption::INTERRUPTED
+    }
+}
+
 /// Check if an interrupt signal has been received
 pub fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
@@ -43,6 +55,7 @@ pub async fn interrupted() {
 /// Reset the interrupt flag
 pub fn reset_interrupt() {
     INTERRUPTED.store(false, Ordering::Relaxed);
+    TERMINATED.store(false, Ordering::Relaxed);
 }
 
 /// Set up signal handlers for interactive mode.
@@ -85,6 +98,8 @@ pub async fn setup_async_signal_handlers(shutdown: Arc<AtomicBool>) {
             tokio::select! {
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM signal");
+                    TERMINATED.store(true, Ordering::Relaxed);
+                    INTERRUPTED.store(true, Ordering::Relaxed);
                     shutdown.store(true, Ordering::Relaxed);
                 }
             }
