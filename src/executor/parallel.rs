@@ -27,6 +27,7 @@ use crate::diagnosticln as eprintln;
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::tokio_client::file_transfer::Created;
 use crate::ssh::tokio_client::{
     AddressFamily, CommandOutput, SftpClient, SshConnectionConfig, SshConnectionConfigResolver,
 };
@@ -702,37 +703,48 @@ impl ParallelExecutor {
         // Known for all hosts and files before the first one is written, so that
         // no two of them get the same name.
         let local_names = local_names_of(&self.nodes, &remote_paths);
+        let mut created = Created::default();
         let mut all_results = Vec::new();
         for (index, remote_path) in remote_paths.iter().enumerate() {
-            let local_paths: Vec<_> = local_names
-                .iter()
-                .map(|names| local_dir.join(&names[index]))
-                .collect();
-            let results = self
-                .download_file_to(remote_path, local_paths, ctrl_c)
-                .await?;
-            all_results.extend(results);
+            let mut targets = Vec::new();
+            for (node, names) in self.nodes.iter().zip(&local_names) {
+                let node = node.clone();
+                let local_path = local_dir.join(&names[index]);
+                // Two names can still be one name for the file system.
+                match created.check(&local_path, remote_path).await {
+                    Ok(()) => targets.push((node, local_path)),
+                    Err(error) => all_results.push(DownloadResult {
+                        node,
+                        result: Err(error.into()),
+                    }),
+                }
+            }
+            for result in self.download_file_to(remote_path, targets, ctrl_c).await? {
+                if let Ok(local_path) = &result.result {
+                    created.add(local_path, remote_path).await?;
+                }
+                all_results.push(result);
+            }
         }
         Ok(all_results)
     }
 
-    /// Download `remote_path` from each node to the path at the same position in
-    /// `local_paths`.
+    /// Download `remote_path` from each node of `targets` to the path with it.
     pub(crate) async fn download_file_to(
         &self,
         remote_path: &str,
-        local_paths: Vec<PathBuf>,
+        targets: Vec<(Node, PathBuf)>,
         ctrl_c: &mut CtrlC,
     ) -> Result<Vec<DownloadResult>> {
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
 
-        let tasks: Vec<_> = self
-            .nodes
+        let nodes: Vec<_> = targets.iter().map(|(node, _)| node.clone()).collect();
+        let tasks: Vec<_> = nodes
             .iter()
-            .zip(local_paths)
-            .map(|(node, local_path)| {
+            .zip(targets)
+            .map(|(node, (_, local_path))| {
                 let pb =
                     setup_download_progress_bar(&multi_progress, node, style.clone(), remote_path);
                 tokio::spawn(download_file_task(
@@ -757,7 +769,13 @@ impl ParallelExecutor {
 
         let jobs = Jobs::new("downloads", &tasks);
         let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
-        self.collect_download_results(results)
+        let results = nodes.into_iter().zip(results).map(|(node, result)| {
+            result.unwrap_or_else(|error| DownloadResult {
+                node,
+                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+            })
+        });
+        Ok(results.collect())
     }
 
     /// Run `work` in an SFTP session on every node, and return what it returns, in
@@ -876,20 +894,6 @@ impl ParallelExecutor {
     ) -> Result<Vec<UploadResult>> {
         let results = self.nodes.iter().zip(results).map(|(node, result)| {
             result.unwrap_or_else(|error| UploadResult {
-                node: node.clone(),
-                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
-            })
-        });
-        Ok(results.collect())
-    }
-
-    /// Collect download results, handling any task panics.
-    fn collect_download_results(
-        &self,
-        results: Vec<Result<DownloadResult, tokio::task::JoinError>>,
-    ) -> Result<Vec<DownloadResult>> {
-        let results = self.nodes.iter().zip(results).map(|(node, result)| {
-            result.unwrap_or_else(|error| DownloadResult {
                 node: node.clone(),
                 result: Err(anyhow::anyhow!("Task execution failed: {error}")),
             })

@@ -267,7 +267,8 @@ impl SshClient {
         Ok(())
     }
 
-    /// Download a directory from the remote host
+    /// Download a directory from the remote host. Returns how many links and special
+    /// files were left out.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_dir(
         &mut self,
@@ -278,7 +279,7 @@ impl SshClient {
         use_agent: bool,
         use_password: bool,
         connect_timeout_seconds: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let client = self
             .connect_for_file_transfer(
                 key_path,
@@ -309,7 +310,7 @@ impl SshClient {
 
         // Use the built-in download_dir method with timeout
         let download_timeout = Duration::from_secs(DIR_DOWNLOAD_TIMEOUT_SECS);
-        let transfer: Result<()> = async {
+        let transfer: Result<usize> = async {
         tokio::time::timeout(
             download_timeout,
             client.download_dir(remote_dir_path.to_string(), local_dir_path),
@@ -326,16 +327,15 @@ impl SshClient {
                 "Failed to download directory from {}:{} to {:?}",
                 self.host, remote_dir_path, local_dir_path
             )
-        })?;
-            Ok(())
+        })
         }
         .await;
         client.flush_hostkey_updates().await;
-        transfer?;
+        let skipped = transfer?;
 
         tracing::debug!("Directory download completed successfully");
 
-        Ok(())
+        Ok(skipped)
     }
 
     /// Upload file with jump host support
@@ -596,7 +596,8 @@ impl SshClient {
         Ok(())
     }
 
-    /// Download directory with jump host support
+    /// Download directory with jump host support. Returns how many links and special
+    /// files were left out.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_dir_with_jump_hosts(
         &mut self,
@@ -611,7 +612,7 @@ impl SshClient {
         pre_collected_password: Option<Arc<Password>>,
         ssh_connection_config: &SshConnectionConfig,
         ssh_connection_config_resolver: Option<&SshConnectionConfigResolver>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         tracing::debug!(
             "Downloading directory from {}:{} (jump hosts: {:?})",
             self.host,
@@ -651,7 +652,7 @@ impl SshClient {
 
         // Use the built-in download_dir method with timeout
         let download_timeout = Duration::from_secs(DIR_DOWNLOAD_TIMEOUT_SECS);
-        let transfer: Result<()> = async {
+        let transfer: Result<usize> = async {
         tokio::time::timeout(
             download_timeout,
             client.download_dir(remote_dir_path.to_string(), local_dir_path),
@@ -668,16 +669,15 @@ impl SshClient {
                 "Failed to download directory from {}:{} to {:?}",
                 self.host, remote_dir_path, local_dir_path
             )
-        })?;
-            Ok(())
+        })
         }
         .await;
         client.flush_hostkey_updates().await;
-        transfer?;
+        let skipped = transfer?;
 
         tracing::debug!("Directory download completed successfully");
 
-        Ok(())
+        Ok(skipped)
     }
 
     /// Helper function to connect for file transfer operations (without jump hosts)

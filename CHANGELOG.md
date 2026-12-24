@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. The README has the order (#417).
 - Files in `--output-dir` have the user in their names if hosts have the same address and port. It was a number (#417).
 - `upload` refuses two files with the same target, and `upload -r` and `download -r` use SFTP only, so they need no shell on the host. `download` of a directory without `-r` is an error that names the option (#417).
-- Library: `Config::resolve_nodes` takes the ssh_config and a `CommandLineLogin`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory` and `SameLocalName` (#417).
+- Library: `Config::resolve_nodes` takes the ssh_config and a `CommandLineLogin`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `AtPath` and `SameLocalName`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
 
 ### Improvements
 
@@ -217,6 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Downloads from hosts with the same address no longer overwrite each other.** With two ports or users of one address, all of them wrote to one file, and each was reported as a success. The port and the user are part of the names now, and a number if this is not enough. Two remote names that are one name on the local file system are an error (#417).
 - `download -r` and patterns work with bssh-server, which refused the commands that they ran. An error of the server is shown instead of "No files found" (#417).
 - `upload` creates missing directories of the destination, as its help says, and shows the reason if it cannot. The summary of a transfer counts hosts and files separately (#417).
+- A warning has the number of links and special files that `upload -r` and `download -r` leave out. An error in a directory names the file. Downloading a pipe or a device is an error, instead of an empty file or a timeout (#417).
+- Files without a size, such as those in `/proc`, are downloaded completely. The local file was empty, and the download was reported as a success (#417).
 - `-q` of the pdsh mode prints exactly the hosts that a run uses. It resolved them on its own, and could leave out hosts that the run did not (#417).
 - A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names (#417).
 - `--stream` and the TUI show the port, and if needed the user, of hosts with the same address (#417).

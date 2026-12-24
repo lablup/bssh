@@ -432,6 +432,11 @@ pub enum Error {
     RemoteDirectory { path: String, reason: String },
     #[error("{0} is a directory. Use -r to download it")]
     RemoteIsDirectory(String),
+    #[error("{0} is not a regular file")]
+    NotRegularFile(String),
+    /// An error of one file or directory in a transfer of many.
+    #[error("{path}: {source}")]
+    AtPath { path: String, source: Box<Error> },
     /// Two names of a remote directory are the same for the local file system.
     #[error("{first} and {second} would be saved under the same name")]
     SameLocalName { first: String, second: String },

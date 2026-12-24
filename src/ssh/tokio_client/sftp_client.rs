@@ -456,11 +456,11 @@ impl RemoteFile {
     ///
     /// Like [`Self::write_all_pipelined`], this hides per-request RTT. Chunks
     /// are reassembled in offset order before being written to `writer`, so the
-    /// output is identical to a sequential read. For regular files, the current
-    /// file size is used to avoid speculative reads beyond EOF, short reads
-    /// before it are retried for the missing range, and an empty reply before
-    /// it is an error; if the size is unavailable, the transfer stops on EOF
-    /// or the first short read.
+    /// output is identical to a sequential read. The current file size is used to
+    /// avoid speculative reads beyond EOF, and an empty reply before it is an
+    /// error. Files such as those in `/proc` have a size of zero in spite of their
+    /// content, so without a size the transfer goes on until EOF. A short read is
+    /// always retried for the missing range.
     ///
     /// Returns the number of bytes streamed and advances the file position.
     pub async fn read_to_writer_pipelined<W>(
@@ -484,7 +484,9 @@ impl RemoteFile {
             .await
             .ok()
             .and_then(|attrs| attrs.attrs.size)
-            .filter(|&size| size >= self.pos);
+            .filter(|&size| size >= self.pos && size > 0);
+        // Without a size, most files are empty, so the first request is alone.
+        let mut window = if file_end.is_some() { max_inflight } else { 1 };
 
         let mut total: u64 = 0;
         let mut next_offset = self.pos;
@@ -505,7 +507,7 @@ impl RemoteFile {
 
         loop {
             while !eof
-                && in_flight.len() + pending.len() < max_inflight
+                && in_flight.len() + pending.len() < window
                 && file_end.is_none_or(|end| next_offset < end)
             {
                 let session = Arc::clone(&self.session);
@@ -537,23 +539,22 @@ impl RemoteFile {
                             )));
                         }
 
+                        let got_end = off.saturating_add(data.len() as u64);
                         if let Some(end) = file_end {
-                            let got_end = off.saturating_add(data.len() as u64);
                             if got_end > end {
                                 return Err(Error::UnexpectedBehavior(format!(
                                     "read returned data past known EOF at offset {off}: requested {len} bytes, received {} bytes",
                                     data.len()
                                 )));
                             }
-                            if data.len() < len as usize && got_end < end {
-                                let remaining = u64::from(len) - data.len() as u64;
-                                let retry_len = remaining.min(u64::from(u32::MAX)) as u32;
-                                let session = Arc::clone(&self.session);
-                                let handle = self.handle.clone();
-                                in_flight.push(read_request(session, handle, got_end, retry_len));
-                            }
-                        } else if data.len() < len as usize {
-                            eof = true;
+                        }
+                        window = max_inflight.min(window.saturating_mul(2));
+                        // This is at most `len`, as checked above.
+                        let missing = len - data.len() as u32;
+                        if missing > 0 && file_end.is_none_or(|end| got_end < end) {
+                            let session = Arc::clone(&self.session);
+                            let handle = self.handle.clone();
+                            in_flight.push(read_request(session, handle, got_end, missing));
                         }
 
                         pending.insert(off, data);

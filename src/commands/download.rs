@@ -15,7 +15,7 @@
 use crate::ui::Colorize;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
@@ -154,7 +154,7 @@ async fn download_recursively(
     let directory_names = local_directories(&params.nodes);
     let file_names = executor::local_names_of(&params.nodes, &[source.to_string()]);
     let mut directories = Vec::new();
-    let (mut files, mut local_paths) = (Vec::new(), Vec::new());
+    let mut files = Vec::new();
     let mut results = Vec::new();
     for (index, (node, kind)) in params.nodes.iter().zip(kinds).enumerate() {
         let node = node.clone();
@@ -163,8 +163,7 @@ async fn download_recursively(
                 directories.push((node, destination.join(&directory_names[index])));
             }
             Ok(_) => {
-                files.push(node);
-                local_paths.push(destination.join(&file_names[index][0]));
+                files.push((node, destination.join(&file_names[index][0])));
             }
             Err(error) => results.push(DownloadResult {
                 node,
@@ -177,11 +176,10 @@ async fn download_recursively(
     let mut failed = 0;
     if !directories.is_empty() {
         crate::outln!(
-            "\n{} {} {} {} from {} nodes {}\n",
+            "\n{} {} {} from {} nodes {}\n",
             "▶".cyan(),
             "Recursively downloading directory".cyan().bold(),
             source.green(),
-            "from".dimmed(),
             directories.len().to_string().yellow(),
             "(SFTP)".dimmed()
         );
@@ -190,12 +188,17 @@ async fn download_recursively(
         let jobs = Jobs::in_sequence("downloads", directories.len() - completed, completed);
         let download = download_directory(params, node, source, local_path);
         match ctrl_c.wait_for(download, &jobs).await {
-            Ok(_) => {
+            Ok(skipped) => {
                 crate::outln!(
                     "  {} {}",
                     "●".green(),
                     "Successfully downloaded directory".green()
                 );
+                if skipped > 0 {
+                    crate::warningln!(
+                        "Warning: {skipped} links or special files on {node} are not downloaded"
+                    );
+                }
                 success += 1;
             }
             Err(error) => {
@@ -212,8 +215,8 @@ async fn download_recursively(
     if !files.is_empty() {
         print_header(source, files.len(), destination);
         let downloaded = params
-            .executor(files)
-            .download_file_to(source, local_paths, ctrl_c)
+            .executor(params.nodes.clone())
+            .download_file_to(source, files, ctrl_c)
             .await?;
         results.extend(downloaded);
     }
@@ -232,13 +235,14 @@ async fn download_recursively(
     Ok(failed)
 }
 
-/// Download the directory `source` of `node` to `local_path`.
+/// Download the directory `source` of `node` to `local_path`. Returns how many
+/// links and special files were left out.
 async fn download_directory(
     params: &FileTransferParams<'_>,
     node: &Node,
     source: &str,
     local_path: &Path,
-) -> Result<PathBuf> {
+) -> Result<usize> {
     crate::outln!(
         "\n{} {} {} {} {:?}",
         "▶".cyan(),

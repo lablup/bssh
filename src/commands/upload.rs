@@ -26,7 +26,7 @@ use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 use crate::ssh::tokio_client::{SftpClient, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
-use crate::utils::fs::{format_bytes, resolve_source_files};
+use crate::utils::fs::{SourceFiles, format_bytes, resolve_source_files};
 use crate::utils::stdout;
 
 pub struct FileTransferParams<'a> {
@@ -192,7 +192,23 @@ pub async fn upload_file(
     );
 
     // Collect all files matching the pattern
-    let files = resolve_source_files(&validated_source, params.recursive)?;
+    let SourceFiles {
+        files,
+        directories,
+        skipped,
+    } = resolve_source_files(&validated_source, params.recursive)?;
+    if skipped > 0 {
+        crate::warningln!(
+            "Warning: {skipped} links or special files in {} are not uploaded",
+            escape_path(&validated_source)
+        );
+    }
+    if directories > 0 {
+        crate::warningln!(
+            "Warning: {directories} directories that match {} are not uploaded. Use -r to upload them",
+            escape_path(&validated_source)
+        );
+    }
 
     if files.is_empty() {
         anyhow::bail!("No files found matching pattern: {source:?}");
@@ -328,7 +344,7 @@ mod tests {
     use super::*;
 
     fn targets(source: &Path, destination: &str, recursive: bool) -> Vec<String> {
-        let mut files = resolve_source_files(source, recursive).unwrap();
+        let mut files = resolve_source_files(source, recursive).unwrap().files;
         files.sort();
         remote_paths(&files, source, destination, recursive).unwrap()
     }

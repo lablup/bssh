@@ -23,11 +23,11 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::OpenFlags;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt};
 
 use super::connection::Client;
-use super::sftp_client::{RemoteKind, SftpClient};
+use super::sftp_client::{RemoteFile, RemoteKind, SftpClient};
 
 /// Maximum number of concurrent SFTP `WRITE`/`READ` requests held in flight per
 /// transfer.  Mirrors OpenSSH `sftp(1)`'s default (`-R 64`) — large enough to
@@ -39,11 +39,15 @@ const MAX_INFLIGHT_REQUESTS: usize = 64;
 /// file system gave them, with their remote paths. It finds two remote names that
 /// are one local name, whatever the rules of the file system are.
 #[derive(Default)]
-struct Created(HashMap<(u64, u64), String>);
+pub(crate) struct Created(HashMap<(u64, u64), String>);
 
 impl Created {
     /// Fail if `local_path` exists because of another remote path.
-    async fn check(&self, local_path: &Path, remote_path: &str) -> Result<(), super::Error> {
+    pub(crate) async fn check(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<(), super::Error> {
         let Ok(metadata) = tokio::fs::metadata(local_path).await else {
             return Ok(());
         };
@@ -56,12 +60,84 @@ impl Created {
         }
     }
 
-    async fn add(&mut self, local_path: &Path, remote_path: &str) -> Result<(), super::Error> {
+    pub(crate) async fn add(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<(), super::Error> {
         let metadata = tokio::fs::metadata(local_path).await?;
         let key = (metadata.dev(), metadata.ino());
         self.0.insert(key, remote_path.to_string());
         Ok(())
     }
+}
+
+/// Say that an error is about `path`.
+fn at_path<E: Into<super::Error>>(path: impl ToString) -> impl FnOnce(E) -> super::Error {
+    move |error| super::Error::AtPath {
+        path: path.to_string(),
+        source: Box::new(error.into()),
+    }
+}
+
+/// Download what the directory `remote_dir` has to the existing directory
+/// `local_dir`. Returns how many links and special files were left out.
+///
+/// The server decides how deep the tree is, so this is a loop.
+async fn download_tree(
+    sftp: &SftpClient,
+    remote_dir: String,
+    local_dir: PathBuf,
+) -> Result<usize, super::Error> {
+    let mut created = Created::default();
+    let mut skipped = 0;
+    let mut directories = vec![(remote_dir, local_dir)];
+    while let Some((remote_dir, local_dir)) = directories.pop() {
+        let entries = sftp.read_dir(&remote_dir).await;
+        for entry in entries.map_err(at_path(&remote_dir))? {
+            let remote_path = format!("{remote_dir}/{}", entry.name);
+            let local_path = local_dir.join(&entry.name);
+            let shown = local_path.display();
+            match RemoteKind::of(&entry.attrs) {
+                RemoteKind::Directory => {
+                    created.check(&local_path, &remote_path).await?;
+                    let made = tokio::fs::create_dir_all(&local_path).await;
+                    made.map_err(at_path(shown))?;
+                    created.add(&local_path, &remote_path).await?;
+                    directories.push((remote_path, local_path));
+                }
+                RemoteKind::File => {
+                    created.check(&local_path, &remote_path).await?;
+                    let mut remote_file = sftp
+                        .open_with_flags(&remote_path, OpenFlags::READ)
+                        .await
+                        .map_err(at_path(&remote_path))?;
+                    let local_file = tokio::fs::File::create(&local_path).await;
+                    let mut local_file = local_file.map_err(at_path(shown))?;
+                    created.add(&local_path, &remote_path).await?;
+                    save(&mut remote_file, &mut local_file)
+                        .await
+                        .map_err(at_path(&remote_path))?;
+                    remote_file.close().await.map_err(at_path(&remote_path))?;
+                }
+                RemoteKind::Other | RemoteKind::Unknown => skipped += 1,
+            }
+        }
+    }
+    Ok(skipped)
+}
+
+/// Write all of `remote_file` to `local_file`. Several requests are in flight, and
+/// their chunks are put in order before they are written.
+async fn save(
+    remote_file: &mut RemoteFile,
+    local_file: &mut tokio::fs::File,
+) -> Result<(), super::Error> {
+    remote_file
+        .read_to_writer_pipelined(local_file, MAX_INFLIGHT_REQUESTS)
+        .await?;
+    local_file.flush().await?;
+    Ok(())
 }
 
 impl Client {
@@ -145,14 +221,18 @@ impl Client {
             let sftp = self.open_sftp().await?;
 
             // Some servers open a directory, and fail only after the local file
-            // exists.
+            // exists. Reading a pipe or a device may never end.
             let remote_file_path = remote_file_path.into();
-            if sftp.kind(&remote_file_path).await.ok() == Some(RemoteKind::Directory) {
-                return Err(super::Error::RemoteIsDirectory(remote_file_path));
+            match sftp.kind(&remote_file_path).await {
+                Ok(RemoteKind::Directory) => {
+                    return Err(super::Error::RemoteIsDirectory(remote_file_path));
+                }
+                Ok(RemoteKind::Other) => {
+                    return Err(super::Error::NotRegularFile(remote_file_path));
+                }
+                _ => {}
             }
 
-            // Stream remote file with multiple SFTP READ requests in flight; chunks
-            // are reassembled in offset order before being written to disk.
             let mut remote_file = sftp
                 .open_with_flags(remote_file_path, OpenFlags::READ)
                 .await?;
@@ -160,11 +240,8 @@ impl Client {
             let mut local_file = tokio::fs::File::create(local_file_path.as_ref())
                 .await
                 .map_err(super::Error::IoError)?;
-            remote_file
-                .read_to_writer_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
-                .await?;
+            save(&mut remote_file, &mut local_file).await?;
             remote_file.close().await?;
-            local_file.flush().await.map_err(super::Error::IoError)?;
 
             Ok(())
         }
@@ -264,15 +341,15 @@ impl Client {
     ///
     /// `remote_dir_path` is the path to the directory on the remote machine.
     /// `local_dir_path` is the path to the directory on the local machine.
-    /// All files and subdirectories will be downloaded recursively.
+    /// All files and subdirectories will be downloaded recursively. Links and
+    /// special files are left out, and their number is returned.
     pub async fn download_dir<T: AsRef<Path>, U: Into<String>>(
         &self,
         remote_dir_path: U,
         local_dir_path: T,
-    ) -> Result<(), super::Error> {
+    ) -> Result<usize, super::Error> {
         let transfer = async {
             let local_dir = local_dir_path.as_ref();
-            let remote_dir = remote_dir_path.into();
 
             // Start SFTP session
             let sftp = self.open_sftp().await?;
@@ -282,69 +359,10 @@ impl Client {
                 .await
                 .map_err(super::Error::IoError)?;
 
-            // Process directory recursively
-            self.download_dir_recursive(&sftp, &remote_dir, local_dir, &mut Created::default())
-                .await?;
-
-            Ok(())
+            download_tree(&sftp, remote_dir_path.into(), local_dir.to_path_buf()).await
         }
         .await;
         self.flush_hostkey_updates().await;
         transfer
-    }
-
-    /// Helper function to recursively download directory contents
-    #[allow(clippy::only_used_in_recursion)]
-    fn download_dir_recursive<'a>(
-        &'a self,
-        sftp: &'a SftpClient,
-        remote_dir: &'a str,
-        local_dir: &'a Path,
-        created: &'a mut Created,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), super::Error>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            // Read remote directory contents
-            let entries = sftp.read_dir(remote_dir).await?;
-
-            for entry in entries {
-                let name = entry.name;
-                let metadata = entry.attrs;
-
-                let remote_path = format!("{remote_dir}/{name}");
-                let local_path = local_dir.join(&name);
-
-                let kind = metadata.file_type();
-                if kind.is_dir() || kind.is_file() {
-                    created.check(&local_path, &remote_path).await?;
-                }
-                if kind.is_dir() {
-                    // Create local directory and recurse
-                    tokio::fs::create_dir_all(&local_path)
-                        .await
-                        .map_err(super::Error::IoError)?;
-                    created.add(&local_path, &remote_path).await?;
-
-                    self.download_dir_recursive(sftp, &remote_path, &local_path, created)
-                        .await?;
-                } else if kind.is_file() {
-                    // Stream remote file with pipelined SFTP READs.
-                    let mut remote_file =
-                        sftp.open_with_flags(&remote_path, OpenFlags::READ).await?;
-
-                    let mut local_file = tokio::fs::File::create(&local_path)
-                        .await
-                        .map_err(super::Error::IoError)?;
-                    created.add(&local_path, &remote_path).await?;
-                    remote_file
-                        .read_to_writer_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
-                        .await?;
-                    remote_file.close().await?;
-                    local_file.flush().await.map_err(super::Error::IoError)?;
-                }
-            }
-
-            Ok(())
-        })
     }
 }

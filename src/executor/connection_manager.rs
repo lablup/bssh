@@ -283,7 +283,8 @@ pub(crate) async fn download_from_node(
     Ok(local_path.to_path_buf())
 }
 
-/// Download a directory from a node with jump host support.
+/// Download a directory from a node with jump host support. Returns how many links
+/// and special files were left out.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_dir_from_node(
     node: Node,
@@ -299,7 +300,7 @@ pub async fn download_dir_from_node(
     pre_collected_password: Option<Arc<Password>>,
     ssh_connection_config: &SshConnectionConfig,
     ssh_connection_config_resolver: &SshConnectionConfigResolver,
-) -> Result<PathBuf> {
+) -> Result<usize> {
     let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
 
     let key_path = key_path.map(Path::new);
@@ -320,9 +321,7 @@ pub async fn download_dir_from_node(
             ssh_connection_config,
             Some(ssh_connection_config_resolver),
         )
-        .await?;
-
-    Ok(local_path.to_path_buf())
+        .await
 }
 
 /// Helper function to resolve effective jump hosts with priority:

@@ -299,6 +299,7 @@ async fn names_from_a_server_neither_collide_nor_lead_elsewhere() {
     for (names, is_refused) in [
         // The same file on some file systems, and two on others.
         (&["a.log", "A.log"][..], cfg!(target_os = "macos")),
+        (&["\u{e9}.log", "e\u{301}.log"], cfg!(target_os = "macos")),
         (&["a.log", "a.log"], true),
         (&["a.log", "../evil.log"], true),
         (&["a.log", "/tmp/evil.log"], true),
@@ -329,7 +330,7 @@ async fn names_from_a_server_neither_collide_nor_lead_elsewhere() {
         assert!(!work.root.join("evil.log").exists());
         assert!(!work.root.join("output/evil.log").exists());
         for (name, content) in tree(&work.root.join("output")) {
-            let is_first = content == "/logs/a.log" || name.ends_with('/');
+            let is_first = content == format!("/logs/{}", names[0]) || name.ends_with('/');
             assert!(is_first || !is_refused, "{name}: {content}");
         }
 
@@ -338,7 +339,129 @@ async fn names_from_a_server_neither_collide_nor_lead_elsewhere() {
         let expected = i32::from(is_refused && names[1] != "a.log");
         assert_eq!(code, Some(expected), "{names:?}: {output}");
         assert!(!work.root.join("evil.log").exists());
+        // The files of a pattern are in order, and the first one is kept.
+        let first = format!("/logs/{}", names.iter().min().unwrap());
+        for (name, content) in tree(&work.root.join("output")) {
+            let is_first = name.contains('/') || content == first;
+            assert!(is_first || !is_refused, "{name}: {content}");
+        }
     }
+}
+
+/// Files such as those in `/proc` say that they have no size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_without_a_size_is_complete() {
+    let server = TestServer {
+        names: &[ssh_server::UNSIZED],
+        ..Default::default()
+    };
+    let work = ssh_server::workspace(server.start().await, 1);
+    let source = format!("/logs/{}", ssh_server::UNSIZED);
+    for args in [&[source.as_str()][..], &["/logs/*"], &["-r", "/logs"]] {
+        let output = work.root.join("output");
+        std::fs::create_dir(&output).unwrap();
+        let args = [&["-H", "a", "download"], args, &["output"]].concat();
+        let (code, _, stderr) = Client::start(&work, &args).finish().await;
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        let contents: Vec<_> = tree(&output).into_iter().map(|file| file.1).collect();
+        assert_eq!(contents, [source.as_str()], "{args:?}");
+        std::fs::remove_dir_all(output).unwrap();
+    }
+}
+
+fn make_fifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Links could lead anywhere, and a pipe may never end.
+#[tokio::test(flavor = "multi_thread")]
+async fn links_and_special_files_are_left_out_with_a_message() {
+    let setup = Setup::new().await;
+    let logs = setup.work.root.join("a/logs");
+    std::os::unix::fs::symlink("one.log", logs.join("link.log")).unwrap();
+    std::os::unix::fs::symlink("nothing", logs.join("sub/broken.log")).unwrap();
+    std::os::unix::fs::symlink("..", logs.join("sub/up")).unwrap();
+    make_fifo(&logs.join("pipe"));
+
+    let ((code, stdout, stderr), output) = setup.download("a,b", &["-r"], "logs").await;
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let warnings: Vec<_> = stderr.lines().filter(|l| l.contains("Warning")).collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(warnings[0].contains("4 links or special files"), "{stderr}");
+    let port = setup.ports[0].to_string();
+    assert!(warnings[0].contains(&port), "{stderr}");
+    assert_eq!(tree(&output).len(), 6, "{:?}", tree(&output));
+
+    for options in [&[][..], &["-r"]] {
+        let ((code, stdout, stderr), output) = setup.download("a", options, "logs/pipe").await;
+        let shown = stdout + &stderr;
+        assert_eq!(code, Some(1), "{options:?}: {shown}");
+        assert!(shown.contains("not a regular file"), "{options:?}: {shown}");
+        assert!(tree(&output).is_empty(), "{options:?}: {:?}", tree(&output));
+    }
+
+    let source = setup.work.root.join("a/logs");
+    let source = source.canonicalize().unwrap();
+    let args = ["-H", "b", "upload", "-r", source.to_str().unwrap(), "copy"];
+    let (code, stdout, stderr) = setup.run(&args).await;
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Warning: 4 links or special files"),
+        "{stderr}"
+    );
+    assert_eq!(tree(&setup.work.root.join("b/copy")).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_names_the_file_in_the_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let setup = Setup::new().await;
+    let secret = setup.work.root.join("a/logs/sub/three.log");
+    let set_mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&secret, mode).unwrap();
+    };
+    set_mode(0);
+    if std::fs::File::open(&secret).is_err() {
+        let ((code, stdout, stderr), _) = setup.download("a", &["-r"], "logs").await;
+        let shown = stdout + &stderr;
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("logs/sub/three.log: "), "{shown}");
+    }
+    set_mode(0o600);
+
+    // A local directory where a file should go.
+    let ((code, _, stderr), output) = setup.download("a", &["-r"], "logs").await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let host = std::fs::read_dir(&output).unwrap().next().unwrap().unwrap();
+    let taken = host.path().join("one.log");
+    std::fs::remove_file(&taken).unwrap();
+    std::fs::create_dir(&taken).unwrap();
+    let (code, stdout, stderr) = setup
+        .run(&["-H", "a", "download", "-r", "logs", "output"])
+        .await;
+    let shown = stdout + &stderr;
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("one.log: "), "{shown}");
+    assert!(taken.is_dir());
+}
+
+/// The path limit of the system is the only one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deep_tree_is_downloaded() {
+    const LEVELS: usize = 300;
+    let setup = Setup::new().await;
+    let mut deep = setup.work.root.join("a/deep");
+    deep.extend(std::iter::repeat_n("d", LEVELS));
+    write(deep.join("file"), "deep");
+    let ((code, stdout, stderr), output) = setup.download("a", &["-r"], "deep").await;
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let files = tree(&output);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0.matches("d/").count(), LEVELS);
+    assert_eq!(files[0].1, "deep");
 }
 
 #[tokio::test(flavor = "multi_thread")]

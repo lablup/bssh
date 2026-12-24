@@ -78,6 +78,9 @@ pub struct TestServer {
 pub const OPEN_DIRECTORY: &str = "opendir";
 pub const OPEN_FILE: &str = "open a file";
 
+/// A file as in `/proc`, which has no size and comes in small pieces.
+pub const UNSIZED: &str = "unsized.log";
+
 /// Directories with the same files, whatever names a real file system allows. A
 /// client can wait for the answer to one request until it ends.
 struct Names {
@@ -96,7 +99,11 @@ impl Names {
 
     fn attributes(path: &str) -> FileAttributes {
         let is_file = path.ends_with(".log");
-        let size = path.len();
+        let size = if path.ends_with(UNSIZED) {
+            0
+        } else {
+            path.len()
+        };
         let permissions = if is_file { 0o100644 } else { 0o040755 };
         FileAttributes {
             permissions: Some(permissions),
@@ -168,11 +175,14 @@ impl russh_sftp::server::Handler for Names {
         offset: u64,
         _length: u32,
     ) -> Result<Data, StatusCode> {
-        let data = handle
+        let mut data = handle
             .as_bytes()
             .get(offset as usize..)
             .unwrap_or_default()
             .to_vec();
+        if handle.as_bytes().ends_with(UNSIZED.as_bytes()) {
+            data.truncate(3);
+        }
         if data.is_empty() {
             return Err(StatusCode::Eof);
         }

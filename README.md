@@ -655,6 +655,8 @@ Transfers use SFTP for everything, so they need no shell on the host.
 
 - **Names of downloads:** a file is saved as `<address>_<file>`. If several hosts of the run have the same address, the name is `<address>_<port>_<file>`, and if they also have the same port, it is `<user>@<address>_<port>_<file>`. If names are still equal, or differ only in case, a number follows the part before the file, as in `<user>@<address>_<port>_2_<file>`. A file from an earlier run is replaced.
 - **Directories:** `download -r` saves a directory in `<user>@<address>:<port>`, and copies a file as without `-r`. Without `-r`, a directory is an error. Two remote names that are one name on the local file system end the download from this host with an error.
+- **Links and special files:** in a directory, `-r` leaves out symbolic links, pipes, sockets and devices, and a warning has their number. A link that you name yourself is followed. A remote pipe or device is an error.
+- **Errors:** the first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
 - **Uploads:** missing directories of the destination are created. The destination is a directory if it ends with `/`, takes several files, or if `-r` copies a directory. If one cannot be created, nothing is uploaded to this host. Two files with the same target are an error before the first upload.
 - **Summary:** with several files, it counts hosts and files, and each copy of a file as one transfer.
 

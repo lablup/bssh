@@ -692,6 +692,7 @@ SOURCE can be a single file path or a glob pattern (e.g., *.txt, logs/*.log).
 DESTINATION is a directory if it ends with /, if several files are uploaded, or if \fB-r\fR copies a directory.
 Missing directories are created. If one cannot be created, nothing is uploaded to this host.
 Two files with the same target are an error before the first upload.
+In a directory, symbolic links and special files are left out, and a warning has their number.
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE
 
@@ -707,6 +708,10 @@ Each downloaded file is saved as \fIaddress\fR_\fIfile\fR. If several hosts of t
 A file from an earlier run is replaced.
 .PP
 With \fB-r\fR, a directory is saved in \fIuser\fR@\fIaddress\fR:\fIport\fR, and a file as without \fB-r\fR. Without \fB-r\fR, a directory is an error. Two remote names that are one name on the local file system end the download from this host with an error.
+.PP
+In a directory, symbolic links, pipes, sockets and devices are left out, and a warning has their number. A link that you name yourself is followed. A remote pipe or device is an error.
+.PP
+The first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
 .PP
 A pattern may hold *, ? and [...], and is resolved on the first host; a backslash takes the next character literally, and a leading ~/ is the home directory.
 Quote it to keep the local shell from expanding it.
