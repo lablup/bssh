@@ -235,11 +235,8 @@ pub(super) fn parse_security_option(
             }
             // As in OpenSSH, a value below the fixed minimum is no error. It
             // only has no effect, and `-G` shows it.
-            let size = args[0]
-                .parse::<u32>()
-                .ok()
-                .filter(|size| i32::try_from(*size).is_ok());
-            let Some(size) = size else {
+            let size = args[0].parse::<i32>().ok();
+            let Some(size) = size.and_then(|size| u32::try_from(size).ok()) else {
                 anyhow::bail!(
                     "Invalid RequiredRSASize value '{}' at line {line_number}: use a number of bits from 0 to {}",
                     args[0],

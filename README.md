@@ -1193,9 +1193,10 @@ Better remove the old line from known_hosts, if the change is right.
 
 `RequiredRSASize` is the smallest RSA key in bits that bssh accepts from a host and offers for a login, as in OpenSSH. The default is 1024. A lower value has no effect. Many Linux distributions set 2048 for all hosts, in `/etc/ssh/ssh_config.d` or their crypto policy. Other key types have no limit.
 
-- **Host keys:** A smaller key is refused in every mode, also with `StrictHostKeyChecking no` and if known_hosts has it. The same applies to the key in a host certificate. The best remedy is a new host key on the server. `UpdateHostKeys` does not add a small key, and removes one that is stored, like any key that the host does not have anymore.
+- **Host keys:** A smaller key is refused in every mode, also with `StrictHostKeyChecking no` and if known_hosts has it. The same applies to the key in a host certificate. The best remedy is a new host key on the server. If the server has another key already, but known_hosts has only the small one, bssh still asks for an RSA key, as OpenSSH does. Remove the old line then, and check the new key as for a new host. `UpdateHostKeys` does not add a small key, and removes one that is stored, like any key that the host does not have anymore.
 - **User keys:** A smaller key is not offered, whether it comes from a file, a certificate or the agent. For a file, bssh prints one message for the whole run, and goes on with the other keys and methods. Keys of the agent are named only if the login fails, or with `-vv`.
 - **Certificate authorities:** Their keys need 1024 bits, whatever the setting is.
+- **Other sizes:** bssh can only check host keys from 1024 to 8192 bits. A host key outside this range ends the connection with `Wrong server signature`, and the message names the range. OpenSSH takes up to 16384 bits.
 
 ```
 Bad server host key of '[10.0.0.5]:2222': Invalid key length (RSA, 1024 bits, RequiredRSASize is 2048)

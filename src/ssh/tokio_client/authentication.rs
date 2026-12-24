@@ -2873,23 +2873,17 @@ mod policy_execution_tests {
         task.abort();
     }
 
-    /// An agent that takes long has probably asked its user, and there is no
-    /// second connection after a question.
+    /// An agent with one key, which takes long to say that it cannot sign.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_slow_agent_counts_as_a_question_with_every_agent_method() {
-        use super::super::login_wait::{connect_again_once, has_asked};
+    fn start_slow_agent(
+        socket: &std::path::Path,
+        key: &russh::keys::PublicKey,
+    ) -> tokio::task::JoinHandle<()> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let directory = tempfile::TempDir::new().unwrap();
-        let socket = directory.path().join("agent");
-        let key = write_key(&directory.path().join("key"));
-        let public_path = directory.path().join("key.pub");
-        std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
-        let blob = key.public_key().to_bytes().unwrap();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let agent = tokio::spawn(async move {
+        let blob = key.to_bytes().unwrap();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 while let Ok(length) = stream.read_u32().await {
@@ -2912,7 +2906,73 @@ mod policy_execution_tests {
                     stream.write_all(&reply).await.unwrap();
                 }
             }
-        });
+        })
+    }
+
+    /// Every method that has a key checks its size before the server sees it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn no_method_offers_a_small_key() {
+        use russh::keys::ssh_key::private::{KeypairData, RsaKeypair};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let [socket, path, public_path] =
+            ["agent", "key", "key.pub"].map(|name| directory.path().join(name));
+        let pair = RsaKeypair::random(&mut rand::rng(), 1024).unwrap();
+        let key = russh::keys::PrivateKey::new(KeypairData::Rsa(pair), "").unwrap();
+        let private = key.to_openssh(LineEnding::LF).unwrap();
+        std::fs::write(&path, private.as_bytes()).unwrap();
+        std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
+        let agent = start_slow_agent(&socket, key.public_key());
+        let _socket = crate::test_helpers::EnvGuard::set("SSH_AUTH_SOCK", &socket);
+        for method in [
+            AuthMethod::with_key(&private, None),
+            AuthMethod::with_key_file(&path, None),
+            AuthMethod::with_key_file_policy(&path, None, Vec::new()),
+            AuthMethod::with_public_key_file(&public_path),
+            AuthMethod::with_agent_public_key_file(&public_path, Vec::new()),
+            AuthMethod::with_agent(),
+            AuthMethod::with_agent_policy(Vec::new()),
+        ] {
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let (address, task) = start_server(ScriptedAuthServer {
+                attempts: Arc::clone(&attempts),
+                key_names: HashMap::new(),
+                accepted_key: None,
+                accepted_certificate: None,
+            })
+            .await;
+            let mut handle = connect(address).await;
+            let (user, end) = ("user".to_string(), ConnectionEnd::default());
+            let error = authenticate(&mut handle, &user, method.clone(), end, false, 2048)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, super::super::Error::RsaKeyTooSmall { problem, .. }
+                    if (problem.bits, problem.limit) == (1024, 2048)),
+                "{method:?}: {error:?}"
+            );
+            assert!(attempts.lock().await.is_empty(), "{method:?}");
+            task.abort();
+        }
+        agent.abort();
+    }
+
+    /// An agent that takes long has probably asked its user, and there is no
+    /// second connection after a question.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_slow_agent_counts_as_a_question_with_every_agent_method() {
+        use super::super::login_wait::{connect_again_once, has_asked};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let socket = directory.path().join("agent");
+        let key = write_key(&directory.path().join("key"));
+        let public_path = directory.path().join("key.pub");
+        std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
+        let agent = start_slow_agent(&socket, key.public_key());
         let _socket = crate::test_helpers::EnvGuard::set("SSH_AUTH_SOCK", &socket);
         for method in [
             AuthMethod::with_agent(),

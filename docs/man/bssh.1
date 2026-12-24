@@ -1783,6 +1783,8 @@ A smaller host key is refused with every value of
 also if known_hosts has it. The same applies to the key in a host certificate.
 .B UpdateHostKeys
 does not add such a key, and removes one that is stored.
+If the server has another key already, but known_hosts has only the small one, bssh still asks for an RSA key, as OpenSSH does. Remove the old line then, and check the new key as for a new host.
+bssh can only check host keys from 1024 to 8192 bits, and reports others as a wrong server signature.
 .IP
 A smaller user key is not offered, whether it comes from a file, a certificate or the agent. For a file, bssh prints one message for the whole run, and goes on with the other keys and methods. Keys of the agent are named only if the login fails, or with
 .BR \-vv .

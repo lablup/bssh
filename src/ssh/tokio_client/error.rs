@@ -83,6 +83,21 @@ fn said(text: &str) -> String {
     }
 }
 
+/// The text of an error of russh.
+///
+/// russh checks the signature before bssh sees the host key, and takes RSA keys
+/// only in this range. Others look like a wrong signature, although OpenSSH also
+/// takes up to 16384 bits. The text ends with that of the source, which is then
+/// not printed again.
+fn explained(error: &russh::Error) -> String {
+    match error {
+        russh::Error::WrongServerSig => format!(
+            "The signature of the host key is not valid, or it is an RSA key with less than 1024 or more than 8192 bits, which bssh cannot check: {error}"
+        ),
+        _ => error.to_string(),
+    }
+}
+
 fn in_seconds(seconds: u64) -> String {
     format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
 }
@@ -316,7 +331,10 @@ pub enum Error {
         port: u16,
         text: String,
     },
-    #[error("SSH protocol or version negotiation failed for {host} port {port}: {source}")]
+    #[error(
+        "SSH protocol or version negotiation failed for {host} port {port}: {}",
+        explained(.source)
+    )]
     ProtocolNegotiation {
         host: String,
         port: u16,
@@ -513,7 +531,7 @@ bssh: Password and keyboard-interactive authentication are not used, because the
         line: Option<usize>,
         reason: JumpHostKeyRefusal,
     },
-    #[error("SSH protocol error: {0}")]
+    #[error("SSH protocol error: {}", explained(.0))]
     SshError(#[from] russh::Error),
     #[error("SSH channel send failed: {0}")]
     SendError(#[from] russh::SendError),
@@ -897,6 +915,24 @@ mod tests {
             }
             other => panic!("unexpected retry error: {other:?}"),
         }
+    }
+
+    /// russh checks the signature before bssh sees the key.
+    #[test]
+    fn a_wrong_signature_names_the_sizes_that_cannot_be_checked() {
+        let wrong = || Error::SshError(russh::Error::WrongServerSig);
+        let direct = Error::during_protocol_negotiation("host.example".to_string(), 22, wrong());
+        for error in [direct, wrong()] {
+            let text = error.to_string();
+            assert!(
+                text.ends_with(
+                    " or it is an RSA key with less than 1024 or more than 8192 bits, which bssh cannot check: Wrong server signature"
+                ),
+                "{text}"
+            );
+        }
+        let other = Error::SshError(russh::Error::KexInit).to_string();
+        assert!(!other.contains("RSA"), "{other}");
     }
 
     #[test]

@@ -1316,6 +1316,10 @@ fn test_parse_required_rsa_size_accepts_the_range_of_openssh() {
             assert_eq!(hosts[0].required_rsa_size, Some(size), "{keyword}");
         }
     }
+    for (given, size) in [("-0", 0), ("+2048", 2048), ("02048", 2048)] {
+        let hosts = parse(&format!("RequiredRSASize {given}\n")).unwrap();
+        assert_eq!(hosts[0].required_rsa_size, Some(size), "{given}");
+    }
 }
 
 #[test]

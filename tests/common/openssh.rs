@@ -56,8 +56,20 @@ pub fn rsa_key(bits: u32) -> PrivateKey {
 
 /// Encrypt the key in the file `path`.
 pub fn encrypt(path: &Path, passphrase: &str) {
+    write_again(path, passphrase, &[]);
+}
+
+/// Write the key in the file `path` in the PEM format, which does not show the
+/// public key if there is a passphrase.
+pub fn write_as_pem(path: &Path, passphrase: &str) {
+    write_again(path, passphrase, &["-m", "PEM"]);
+}
+
+fn write_again(path: &Path, passphrase: &str, options: &[&str]) {
     let output = program("ssh-keygen")
-        .args(["-q", "-p", "-P", "", "-N", passphrase, "-f"])
+        .args(["-q", "-p", "-P", "", "-N", passphrase])
+        .args(options)
+        .arg("-f")
         .arg(path)
         .output()
         .unwrap();

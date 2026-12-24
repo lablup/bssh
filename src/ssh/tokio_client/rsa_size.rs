@@ -63,7 +63,7 @@ impl fmt::Display for RsaSizeProblem {
 /// says 2048 for a key of 2041 bits.
 fn bits(key: &RsaPublicKey) -> u32 {
     let modulus = key.n().as_bytes();
-    // A zero byte in front may show that the number is positive.
+    // The parser removes zeros in front. They must never make a key look larger.
     let start = modulus.iter().take_while(|byte| **byte == 0).count();
     let modulus = &modulus[start..];
     let Some(first) = modulus.first() else {
@@ -160,6 +160,24 @@ pub(crate) mod tests {
             unreachable!();
         };
         assert_eq!(key.key_size(), 2048, "the reason for a function of our own");
+    }
+
+    /// A server can make the number longer than it is.
+    #[test]
+    fn zeros_in_front_do_not_count() {
+        let parse = |modulus: &[u8]| {
+            let part = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes(), bytes].concat();
+            let key = [part(b"ssh-rsa"), part(&[1, 0, 1]), part(modulus)].concat();
+            PublicKey::from_bytes(&key)
+        };
+        let modulus = [vec![0; 1900], vec![0xff; 128]].concat();
+        let problem = check(&parse(&modulus).unwrap(), 2048).unwrap_err();
+        assert_eq!(problem.bits, 1024);
+        // The parser takes no more than 16384 bits, as in OpenSSH.
+        assert!(parse(&[0x7f; 2048]).is_ok());
+        for length in [2049, 1 << 17] {
+            assert!(parse(&vec![0x7f; length]).is_err(), "{length}");
+        }
     }
 
     #[test]

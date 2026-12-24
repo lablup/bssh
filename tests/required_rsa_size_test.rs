@@ -37,7 +37,9 @@ mod system_config;
 mod terminal;
 
 use futures::future::join_all;
-use login_server::{Mode, RunningServer, events, new_key, start_recording_server};
+use login_server::{
+    Mode, RunningServer, events, new_key, start_recording_server, start_server_with_keys,
+};
 use openssh::{Agent, Sshd, encrypt, rsa_key};
 use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Certificate, PrivateKey, PublicKey};
@@ -320,6 +322,35 @@ async fn no_setting_and_no_file_makes_a_small_host_key_good() {
     }
 }
 
+/// As in OpenSSH, bssh asks for the types of the known keys first, in its own
+/// order. So an old line with a small key is in the way only if it is the only one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_good_key_is_reached_next_to_a_small_one() {
+    let good = new_key();
+    for (known, is_reached) in [
+        (vec![key(1024), &good], true),
+        (vec![&good, key(1024)], true),
+        (vec![], true),
+        (vec![key(1024)], false),
+    ] {
+        let keys = vec![key(1024).clone(), good.clone()];
+        let (port, log) = start_server_with_keys(Mode::AcceptKey, keys, None).await;
+        let site = Site::new(&[("one", port, "RequiredRSASize 2048")], "");
+        let known: String = known.into_iter().map(|key| line(port, key)).collect();
+        site.write_known_hosts(&known);
+        let run = site.run(&["one", "true"]).await;
+        let context = format!("{known:?}: {}", run.output);
+        assert_eq!(!events(&log).is_empty(), is_reached, "{context}");
+        assert_eq!(run.code == Some(0), is_reached, "{context}");
+        if !is_reached {
+            run.assert_once(&reason(1024, 2048));
+        }
+        if !known.is_empty() {
+            assert_eq!(site.known_hosts(), known, "{context}");
+        }
+    }
+}
+
 /// The limit is for the key that a certificate certifies, as in OpenSSH. The key
 /// of the authority only needs 1024 bits.
 #[tokio::test(flavor = "multi_thread")]
@@ -544,6 +575,38 @@ async fn a_small_key_is_not_offered_however_it_is_named() {
     assert!(run.output.contains(&reason(1024, 2048)), "{}", run.output);
 }
 
+/// Such a file does not say how large its key is, and the public file next to it
+/// may be of another key. bssh has to look at the private key then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_private_key_is_found_behind_another_public_key() {
+    for (is_encrypted, other) in [(false, true), (true, true), (true, false)] {
+        let server = host(&new_key()).await;
+        let limit = "RequiredRSASize 2048\n PreferredAuthentications publickey";
+        let hosts = [("one", server.port, limit)];
+        let site = Site::new(&hosts, "");
+        let identity = site.identity("small", key(1024));
+        openssh::write_as_pem(
+            &site.path("small"),
+            if is_encrypted { "secret" } else { "" },
+        );
+        if other {
+            write_public(&site, "small.pub", key(2048));
+        }
+        site.configure(&hosts, &identity);
+        let command = site.command(&["one", "true"]);
+        let replies = if is_encrypted {
+            vec![("passphrase", Reply::Type("secret\n"))]
+        } else {
+            vec![]
+        };
+        let (success, output) = site.work.run_command_on_tty(command, replies).await;
+        let context = format!("{is_encrypted}, {other}: {output}");
+        assert!(success, "{context}");
+        assert_only_the_next_key_was_used(&[&server], &context);
+        assert!(output.contains(&reason(1024, 2048)), "{context}");
+    }
+}
+
 /// The certified key counts, and the key of the authority needs 1024 bits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_certificate_has_the_same_limit() {
@@ -757,7 +820,8 @@ async fn a_real_server_does_not_see_a_small_user_key() {
     }
 }
 
-/// A key that the next connection would refuse is of no use in known_hosts.
+/// A key that the next connection would refuse is of no use in known_hosts, also
+/// if it is there already.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_host_keys_stores_no_small_key() {
     let site = Site::new(&[], "");
@@ -781,15 +845,19 @@ async fn update_host_keys_stores_no_small_key() {
         );
         let common = format!("IdentitiesOnly yes\n {}", site.identity("rsa", key(3072)));
         site.configure(&[("one", server.port, &own)], &common);
-        site.write_known_hosts(&line(server.port, &first));
-        let run = site.run(&["one", "true"]).await;
-        assert_eq!(run.code, Some(0), "{}", run.output);
-        let stored = site.known_hosts();
-        assert!(stored.contains(&line(server.port, key(2048))), "{stored}");
-        assert_eq!(
-            stored.contains(&line(server.port, key(1024))),
-            stores_small,
-            "{limit}: {stored}"
-        );
+        let known = line(server.port, &first);
+        for known in [known.clone(), known + &line(server.port, key(1024))] {
+            site.write_known_hosts(&known);
+            let run = site.run(&["one", "true"]).await;
+            assert_eq!(run.code, Some(0), "{}", run.output);
+            let stored = site.known_hosts();
+            assert!(stored.contains(&line(server.port, &first)), "{stored}");
+            assert!(stored.contains(&line(server.port, key(2048))), "{stored}");
+            assert_eq!(
+                stored.contains(&line(server.port, key(1024))),
+                stores_small,
+                "{limit}, {known}: {stored}"
+            );
+        }
     }
 }
