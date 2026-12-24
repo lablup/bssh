@@ -336,6 +336,27 @@ fn data_after_the_key_is_an_error() {
     assert!(encryption(&der).is_err());
 }
 
+/// Any byte of the parameters can have any value.
+#[test]
+fn changed_parameters_never_panic() {
+    for text in [
+        file!("ed25519.des-ede3-cbc.hmacWithSHA384.pem"),
+        file!("ed25519.scrypt.pem"),
+        file!("ed25519.pbes1.pem"),
+    ] {
+        let lines = text.lines().filter(|line| !line.starts_with('-'));
+        let der = decode_base64(lines).unwrap();
+        for index in 0..der.len() {
+            for value in 0..=u8::MAX {
+                let mut changed = der.to_vec();
+                changed[index] = value;
+                let _ = encryption(&changed);
+            }
+            assert!(encryption(&der[..index]).is_err());
+        }
+    }
+}
+
 /// The public half in the file has to fit to the curve that bssh takes for it.
 #[test]
 fn a_described_curve_has_to_be_a_known_one() {
