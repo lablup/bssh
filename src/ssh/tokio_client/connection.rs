@@ -3443,6 +3443,11 @@ pub(crate) async fn apply_known_hosts_command_order(
         }
     }
 
+    if known_algorithms.is_empty()
+        && let Some(check) = &policy.jump_host_key_check
+    {
+        known_algorithms = check.known_algorithms();
+    }
     prefer_known_host_algorithms(config, &known_algorithms);
     Ok(())
 }
@@ -3454,8 +3459,10 @@ fn known_host_algorithms_from_paths(
 ) -> Result<Vec<ssh_key::Algorithm>, super::Error> {
     let mut algorithms = Vec::new();
     for path in paths {
-        let data = match std::fs::read_to_string(path) {
-            Ok(data) => data,
+        let data = match super::host_verification::read_known_hosts(path) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            // A symbolic link to nothing counts when the key is checked.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 tracing::error!("Could not read known_hosts file '{path}' for ORDER: {error}");
@@ -4109,17 +4116,7 @@ impl Handler for ClientHandler {
             return Err(super::Error::ServerCheckFailed);
         }
         let mut trust = super::host_verification::HostKeyTrust::default();
-        let result = self.preflight_server_key(server_key, &mut trust).await;
-        if let Some(check) = &self.policy.jump_host_key_check {
-            match &result {
-                Ok(true) => check.ensure_not_contradicted(server_key, trust.vouched)?,
-                Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
-                    check.explain_refusal(server_key);
-                }
-                _ => {}
-            }
-        }
-        if !result? {
+        if !self.preflight_server_key(server_key, &mut trust).await? {
             return Ok(false);
         }
         self.pending_host_key = Some(PendingHostKeyVerification {
@@ -4277,6 +4274,37 @@ impl ClientHandler {
     /// Check host trust without writing TOFU files, process pins, or publishing
     /// verified connection state. External policy commands run only once.
     async fn preflight_server_key(
+        &mut self,
+        server_key: &russh::keys::PublicKeyOrCertificate,
+        trust: &mut super::host_verification::HostKeyTrust,
+    ) -> Result<bool, super::Error> {
+        let result = self.preflight_with_own_settings(server_key, trust).await;
+        let Some(check) = &self.policy.jump_host_key_check else {
+            return result;
+        };
+        match &result {
+            Ok(true) => {
+                let alias = match &self.server_check {
+                    ServerCheckMethod::HostKeyAlias { alias, .. } => Some(alias.as_str()),
+                    _ => None,
+                };
+                let address = check_host_ip_address(&self.policy, self.host, alias);
+                let address = address.as_deref().map(|it| (it, self.host.port()));
+                if !check.ensure_not_contradicted(server_key, address, trust.vouched)? {
+                    trust.forget();
+                }
+            }
+            Ok(false) | Err(super::Error::HostKeyChanged { .. }) => {
+                check.explain_refusal(server_key);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// [`Self::preflight_server_key`] without the files that only the
+    /// destination uses.
+    async fn preflight_with_own_settings(
         &mut self,
         server_key: &russh::keys::PublicKeyOrCertificate,
         trust: &mut super::host_verification::HostKeyTrust,

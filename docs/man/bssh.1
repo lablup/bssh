@@ -237,15 +237,25 @@ and
 .B \-o GlobalKnownHostsFile
 do not apply to a jump host, a key that is only in such a file is unknown for it.
 If the jump host is refused for this reason, a message names the option and the
-file. A key that is new to the files of the jump host is also refused if such a
-file has another key of the same type for the jump host, or marks the key as
-.BR @revoked .
-The message names the option, the file and the line. If the file only has a key
-of another type, or revokes a key that the files of the jump host trust, a
-warning appears. With
+file.
+.IP
+A jump host is also refused if such a file speaks against its key. The message
+names the option, the file and the line. A key that the file marks as
+.BR @revoked ,
+or whose certificate is signed by a revoked authority, is refused in every mode,
+also if the files of the jump host trust it. A key that is new to these is refused
+if the file has only other keys for the jump host, also of another type, or a key
+that cannot be read, or if the file trusts the authority of a certificate that is
+not valid. With
 .B StrictHostKeyChecking no
-for the jump host, only a revoked key is refused. A file without a line for the
-jump host changes nothing.
+for the jump host, such a key is accepted, but not stored. With
+.B CheckHostIP yes
+for the jump host, its address is looked up too. If the jump host has keys of
+several types and its own files have none,
+.B bssh
+asks for a type that the file has. A file that cannot be read, or is not a regular
+file, refuses the jump host in every mode. A file without a line for the jump host,
+or one that does not exist, changes nothing.
 .IP
 .B StrictHostKeyChecking yes
 in the ssh_config block of the destination does not apply to its jump hosts. If a

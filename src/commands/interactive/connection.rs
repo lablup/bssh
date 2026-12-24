@@ -1138,8 +1138,8 @@ Host effective-alpha
             jump_host: "bastion".to_string(),
             option: "UserKnownHostsFile",
             file: "/given".to_string(),
-            line: 3,
-            revoked: true,
+            line: Some(3),
+            reason: crate::ssh::tokio_client::JumpHostKeyRefusal::Revoked,
         };
         assert!(!is_auth_error_for_password_fallback(&error));
         assert!(error.is_ssh_client_failure());

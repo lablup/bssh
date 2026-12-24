@@ -132,7 +132,7 @@ pub(super) fn verify_host_certificate(
 
 /// Check everything about a certificate but the trust in its CA, `ca_key`.
 /// `hostname` is in lowercase. The error is the reason for a refusal.
-fn check_certificate(
+pub(super) fn check_certificate(
     certificate: &Certificate,
     hostname: &str,
     ca_key: &PublicKey,
@@ -211,24 +211,6 @@ fn find_cert_authority(
     Ok(None)
 }
 
-/// Whether the file at `path` names the CA of `certificate` for the host, and the
-/// certificate is valid. Prints nothing. `RevokedHostKeys` is not consulted.
-pub(super) fn is_vouched_for_by(
-    path: &str,
-    certificate: &Certificate,
-    hostname: &str,
-    port: u16,
-    ca_signature_algorithms: &[String],
-) -> bool {
-    let ca_key = PublicKey::new(certificate.signature_key().clone(), "");
-    let hostname = hostname.to_ascii_lowercase();
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && std::fs::read_to_string(path).is_ok_and(|contents| {
-            find_cert_authority_in_text(&hostname, port, &ca_key, path, &contents).is_some()
-        })
-        && check_certificate(certificate, &hostname, &ca_key, ca_signature_algorithms).is_ok()
-}
-
 /// Line number of the first `@cert-authority` line in `contents` naming
 /// `hostname`/`port` whose key is `ca_key`. `source` names the text in log
 /// messages: a file path, or [`KNOWN_HOSTS_COMMAND_SOURCE`].
@@ -238,7 +220,7 @@ pub(super) fn is_vouched_for_by(
 /// identifier"), so a `*.example.com` CA line also covers port 2222. A line
 /// matching either form is accepted here, which gives the same result: a CA
 /// line naming a different key never matches in either lookup.
-fn find_cert_authority_in_text(
+pub(super) fn find_cert_authority_in_text(
     hostname: &str,
     port: u16,
     ca_key: &PublicKey,

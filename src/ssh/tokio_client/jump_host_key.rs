@@ -16,20 +16,25 @@
 //!
 //! A jump host does not use the files of `-o UserKnownHostsFile` and
 //! `-o GlobalKnownHostsFile`. If its key is new to its own files, one of these can
-//! still know better: it may have another key for the jump host, or revoke the
-//! offered one. Such a key is refused. Messages explain this, and other results
-//! that these options would have changed.
+//! still know better, because it has another key for the jump host. Such a key is
+//! refused, as OpenSSH refuses it for a host that uses the file. A key that one of
+//! them revokes is always refused. Messages explain this, and other results that
+//! these options would have changed.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use russh::keys::{Certificate, HashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey, PublicKeyOrCertificate};
 
 use super::connection::SshConnectionConfig;
-use super::host_certificate::is_vouched_for_by;
-use super::host_verification::{StoredKey, algorithm_display_name, stored_key};
+use super::error::JumpHostKeyRefusal;
+use super::host_certificate::{check_certificate, find_cert_authority_in_text};
+use super::host_verification::{
+    StoredKey, algorithm_display_name, known_host_algorithms_data, read_known_hosts,
+    revoked_marker_line_in_text, stored_key,
+};
 use crate::ssh::known_hosts::{StrictHostKeyChecking, expand_known_hosts_path};
 use crate::ssh::ssh_config::DestinationHostKeyOptions;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
@@ -45,12 +50,28 @@ struct GivenFile {
 /// What the files of the destination say about the key of a jump host.
 enum Finding<'a> {
     Trusted(&'a GivenFile),
-    /// Another key of the same type.
-    Other(&'a GivenFile, usize),
-    /// Only keys of other types.
-    OtherType(&'a GivenFile, usize),
-    Revoked(&'a GivenFile, usize),
+    Against(Objection<'a>),
     Nothing,
+}
+
+/// What speaks against a key.
+struct Objection<'a> {
+    reason: JumpHostKeyRefusal,
+    file: &'a GivenFile,
+    line: Option<usize>,
+    /// What is wrong with the certificate or the file.
+    detail: String,
+}
+
+impl<'a> Objection<'a> {
+    fn new(reason: JumpHostKeyRefusal, file: &'a GivenFile, line: usize) -> Self {
+        Self {
+            reason,
+            file,
+            line: Some(line),
+            detail: String::new(),
+        }
+    }
 }
 
 /// The key that a jump host offers.
@@ -71,6 +92,11 @@ impl<'a> OfferedKey<'a> {
                 certificate: Some(certificate),
             },
         }
+    }
+
+    fn authority(&self) -> Option<PublicKey> {
+        self.certificate
+            .map(|certificate| PublicKey::new(certificate.signature_key().clone(), ""))
     }
 
     /// Type and fingerprint. The server cannot put any text of its own in here.
@@ -140,83 +166,121 @@ impl JumpHostKeyCheck {
         })
     }
 
-    /// Check a key that the settings of the jump host accept. It is refused if it
-    /// is new to the jump host, and a file of the destination has another key of
-    /// the same type for it or revokes the key.
+    /// The types of the keys that the files have for the jump host. A file that
+    /// cannot be used counts later, when the key is checked.
+    pub(super) fn known_algorithms(&self) -> Vec<Algorithm> {
+        let of_file = |file: &GivenFile| {
+            let text = read_known_hosts(&file.path).ok()??;
+            known_host_algorithms_data(&text, &self.host.0, self.host.1).ok()
+        };
+        self.files.iter().filter_map(of_file).flatten().collect()
+    }
+
+    /// Check a key that the settings of the jump host accept, and tell whether it
+    /// may be stored. `address` is the one that `CheckHostIP` of the jump host
+    /// checks, with its port, and `vouched` is [`HostKeyTrust::vouched`].
     ///
-    /// `vouched` is [`HostKeyTrust::vouched`]. With `StrictHostKeyChecking no`, as
-    /// in OpenSSH, another key is no reason to refuse this one.
+    /// The key is refused if a file of the destination revokes it. If it is new to
+    /// the jump host, it is also refused if such a file has another key for it.
+    /// `StrictHostKeyChecking no` accepts the other key, as in OpenSSH, but does
+    /// not store it.
     ///
     /// [`HostKeyTrust::vouched`]: super::host_verification::HostKeyTrust::vouched
     pub(super) fn ensure_not_contradicted(
         &self,
         key: &PublicKeyOrCertificate,
+        address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Result<(), super::Error> {
+    ) -> Result<bool, super::Error> {
         let key = &OfferedKey::new(key);
-        let name = self.name();
         let is_new = || {
             let is_trusted = |path: &String| self.is_trusted_by(path, key);
             !vouched && !self.own_files.iter().any(is_trusted)
         };
-        let is_checked = self.mode != StrictHostKeyChecking::No;
 
-        match self.look_up(key) {
-            Finding::Revoked(file, line) if is_new() => {
+        let Finding::Against(objection) = self.look_up(key, address) else {
+            if self.options.destination_is_strict
+                && self.options.jump_host_has_default_mode
+                && is_new()
+            {
+                let name = self.name();
                 report(&format!(
-                    "Jump host '{name}' is refused: {} marks its {} as revoked. The key may be stolen. Give the jump host a new key, and remove the line only if the revocation was a mistake.",
-                    place(file, line),
+                    "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
                     key.description(),
                 ));
-                Err(self.refusal(file, line, true))
             }
-            Finding::Revoked(file, line) => {
-                report(&format!(
-                    "WARNING: {} marks the {} of jump host '{name}' as revoked, but its own settings trust the key. The key may be stolen. To refuse it, add the same line to a known_hosts file of the jump host.",
-                    place(file, line),
-                    key.description(),
-                ));
-                Ok(())
+            return Ok(true);
+        };
+        if !objection.reason.is_final() {
+            if self.mode == StrictHostKeyChecking::No {
+                return Ok(false);
             }
-            Finding::Other(file, line) if is_checked && is_new() => {
-                let own = match &self.own_user_file {
-                    Some(path) => format!(
-                        "or add the key to {}, which the jump host uses",
-                        escape_path(Path::new(path))
-                    ),
-                    None => format!(
-                        "or set UserKnownHostsFile in a 'Host {name}' block of ssh_config to a file with the key"
-                    ),
-                };
-                report(&format!(
-                    "Jump host '{name}' is refused: {} has another key for it, and its own known_hosts files have none. Someone may be intercepting the connection.\nIt sent the {}. Compare this with a trusted source. If it is right, correct line {line}, {own}.",
-                    place(file, line),
-                    key.description(),
-                ));
-                Err(self.refusal(file, line, false))
-            }
-            Finding::OtherType(file, line) if is_checked && is_new() => {
-                report(&format!(
-                    "WARNING: the {} of jump host '{name}' is accepted as new, but {} has a key of another type for it. Compare the key with a trusted source. {}",
-                    key.description(),
-                    place(file, line),
-                    self.advice(file.option),
-                ));
-                Ok(())
-            }
-            _ => {
-                if self.options.destination_is_strict
-                    && self.options.jump_host_has_default_mode
-                    && is_new()
-                {
-                    report(&format!(
-                        "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
-                        key.description(),
-                    ));
-                }
-                Ok(())
+            if !is_new() {
+                return Ok(true);
             }
         }
+        report(&self.explanation(&objection, key));
+        Err(super::Error::JumpHostKeyRefused {
+            jump_host: self.name().into_owned(),
+            option: objection.file.option,
+            file: escape_path(Path::new(&objection.file.path)).into_owned(),
+            line: objection.line,
+            reason: objection.reason,
+        })
+    }
+
+    /// Why a key is refused, and what the user can do.
+    fn explanation(&self, objection: &Objection<'_>, key: &OfferedKey<'_>) -> String {
+        let name = self.name();
+        let place = objection.place();
+        let detail = escape_field(&objection.detail);
+        let problem = match objection.reason {
+            JumpHostKeyRefusal::Revoked => {
+                return format!(
+                    "Jump host '{name}' is refused: {place} marks its {} as revoked. The key may be stolen. Give the jump host a new key, and remove the line only if the revocation was a mistake.",
+                    key.description(),
+                );
+            }
+            JumpHostKeyRefusal::RevokedAuthority => {
+                return format!(
+                    "Jump host '{name}' is refused: {place} marks the authority that signed its host certificate as revoked. Give the jump host a certificate of another authority, and remove the line only if the revocation was a mistake.",
+                );
+            }
+            JumpHostKeyRefusal::UnreadableFile => {
+                return format!(
+                    "Jump host '{name}' is refused: cannot read {place}: {detail}. The file may revoke the key of the jump host. Correct the file or the option.",
+                );
+            }
+            JumpHostKeyRefusal::AnotherKey => {
+                "has another key for it, and its own known_hosts files have none. Someone may be intercepting the connection.".to_owned()
+            }
+            JumpHostKeyRefusal::AnotherType => {
+                "has a key of another type for it, and its own known_hosts files have none. Someone may be intercepting the connection.".to_owned()
+            }
+            JumpHostKeyRefusal::UnusableKey => {
+                "has a key for it that cannot be read, and its own known_hosts files have none.".to_owned()
+            }
+            JumpHostKeyRefusal::InvalidCertificate => format!(
+                "trusts the authority of its host certificate, but not the certificate ({detail}), and its own known_hosts files do not have the key."
+            ),
+        };
+        let own = match &self.own_user_file {
+            Some(path) => format!(
+                "add the key to {}, which the jump host uses",
+                escape_path(Path::new(path))
+            ),
+            None => format!(
+                "set UserKnownHostsFile in a 'Host {name}' block of ssh_config to a file with the key"
+            ),
+        };
+        let correction = match (objection.reason, objection.line) {
+            (JumpHostKeyRefusal::InvalidCertificate, _) | (_, None) => own,
+            (_, Some(line)) => format!("correct line {line}, or {own}"),
+        };
+        format!(
+            "Jump host '{name}' is refused: {place} {problem}\nIt sent the {}. Compare this with a trusted source. If it is right, {correction}.",
+            key.description(),
+        )
     }
 
     /// Tell the user if a setting that the jump host does not use explains why
@@ -224,7 +288,7 @@ impl JumpHostKeyCheck {
     pub(super) fn explain_refusal(&self, key: &PublicKeyOrCertificate) {
         let key = &OfferedKey::new(key);
         let name = self.name();
-        let reason = if let Finding::Trusted(file) = self.look_up(key) {
+        let reason = if let Finding::Trusted(file) = self.look_up(key, None) {
             format!(
                 "but its key is trusted in {}. {}",
                 escape_path(Path::new(&file.path)),
@@ -243,56 +307,124 @@ impl JumpHostKeyCheck {
         report(&format!("Jump host '{name}' is refused, {reason}"));
     }
 
-    /// A revoked key counts first, and then any file that trusts the key, as
-    /// among the files of one host.
-    fn look_up(&self, key: &OfferedKey<'_>) -> Finding<'_> {
-        let authority = key
-            .certificate
-            .map(|certificate| PublicKey::new(certificate.signature_key().clone(), ""));
-        let (mut other, mut other_type, mut trusted) = (None, None, None);
+    /// Look into each file once, for the name of the jump host and for `address`.
+    fn look_up(&self, key: &OfferedKey<'_>, address: Option<(&str, u16)>) -> Finding<'_> {
+        let mut texts = Vec::with_capacity(self.files.len());
         for file in &self.files {
-            if let Some(authority) = &authority
-                && let StoredKey::Revoked { line } = self.stored(&file.path, authority)
-            {
-                return Finding::Revoked(file, line);
-            }
-            match self.stored(&file.path, &key.key) {
-                StoredKey::Revoked { line } => return Finding::Revoked(file, line),
-                StoredKey::Same => trusted = trusted.or(Some(file)),
-                StoredKey::Other { line } => other = other.or(Some((file, line))),
-                StoredKey::OtherType { line } => other_type = other_type.or(Some((file, line))),
-                StoredKey::Unknown => {}
-            }
-            if self.is_certified_by(&file.path, key) {
-                trusted = trusted.or(Some(file));
+            match read_known_hosts(&file.path) {
+                Ok(text) => texts.extend(text.map(|text| (file, text))),
+                Err(error) => {
+                    return Finding::Against(Objection {
+                        reason: JumpHostKeyRefusal::UnreadableFile,
+                        file,
+                        line: None,
+                        detail: error.to_string(),
+                    });
+                }
             }
         }
-        match (trusted, other, other_type) {
-            (Some(file), _, _) => Finding::Trusted(file),
-            (None, Some((file, line)), _) => Finding::Other(file, line),
-            (None, None, Some((file, line))) => Finding::OtherType(file, line),
+        let by_name = self.compare(&texts, (&self.host.0, self.host.1), key);
+        let is_final =
+            |finding: &Finding<'_>| matches!(finding, Finding::Against(o) if o.reason.is_final());
+        let Some(address) = address.filter(|_| !is_final(&by_name)) else {
+            return by_name;
+        };
+        // A certificate is for the name only.
+        let key = &OfferedKey {
+            key: key.key.clone(),
+            certificate: None,
+        };
+        let by_address = self.compare(&texts, address, key);
+        match (&by_name, &by_address) {
+            (Finding::Against(_), other) if !is_final(other) => by_name,
+            (_, Finding::Against(_)) => by_address,
+            _ => by_name,
+        }
+    }
+
+    /// Revocation counts first, then the authority of a certificate, and then any
+    /// file that has the key, as among the files of one host.
+    fn compare<'a>(
+        &self,
+        texts: &[(&'a GivenFile, String)],
+        (hostname, port): (&str, u16),
+        key: &OfferedKey<'_>,
+    ) -> Finding<'a> {
+        let hostname = &hostname.to_ascii_lowercase();
+        let authority = key.authority();
+        for (file, text) in texts {
+            let revoked = |key| revoked_marker_line_in_text(hostname, port, key, text);
+            for (reason, key) in [
+                (JumpHostKeyRefusal::RevokedAuthority, authority.as_ref()),
+                (JumpHostKeyRefusal::Revoked, Some(&key.key)),
+            ] {
+                if let Some(line) = key.and_then(revoked) {
+                    return Finding::Against(Objection::new(reason, file, line));
+                }
+            }
+        }
+        for (file, text) in texts {
+            match self.certification(&file.path, text, (hostname, port), key) {
+                Some((_, Ok(()))) => return Finding::Trusted(file),
+                Some((line, Err(detail))) => {
+                    let reason = JumpHostKeyRefusal::InvalidCertificate;
+                    return Finding::Against(Objection {
+                        detail,
+                        ..Objection::new(reason, file, line)
+                    });
+                }
+                None => {}
+            }
+        }
+        let mut trusted = None;
+        // From the strongest reason to the weakest.
+        let mut objections = [None, None, None];
+        for (file, text) in texts {
+            let (index, reason, line) = match stored_key(hostname, port, &key.key, text) {
+                StoredKey::Unusable { line } => (0, JumpHostKeyRefusal::UnusableKey, line),
+                StoredKey::Other { line } => (1, JumpHostKeyRefusal::AnotherKey, line),
+                StoredKey::OtherType { line } => (2, JumpHostKeyRefusal::AnotherType, line),
+                StoredKey::Same => {
+                    trusted.get_or_insert(*file);
+                    continue;
+                }
+                StoredKey::Unknown => continue,
+            };
+            objections[index].get_or_insert_with(|| Objection::new(reason, file, line));
+        }
+        let [unusable, other, other_type] = objections;
+        match (unusable, trusted, other.or(other_type)) {
+            (Some(objection), _, _) | (None, None, Some(objection)) => Finding::Against(objection),
+            (None, Some(file), _) => Finding::Trusted(file),
             (None, None, None) => Finding::Nothing,
         }
     }
 
-    fn stored(&self, path: &str, key: &PublicKey) -> StoredKey {
-        stored_key(&self.host.0, self.host.1, key, path)
+    /// The line in `text` with the authority of the certificate for a host, and
+    /// what is wrong with the certificate.
+    fn certification(
+        &self,
+        path: &str,
+        text: &str,
+        (hostname, port): (&str, u16),
+        key: &OfferedKey<'_>,
+    ) -> Option<(usize, Result<(), String>)> {
+        let (certificate, authority) = (key.certificate?, key.authority()?);
+        let line = find_cert_authority_in_text(hostname, port, &authority, path, text)?;
+        let algorithms = &self.ca_signature_algorithms;
+        let result = check_certificate(certificate, hostname, &authority, algorithms);
+        Some((line, result))
     }
 
-    fn is_certified_by(&self, path: &str, key: &OfferedKey<'_>) -> bool {
-        key.certificate.is_some_and(|certificate| {
-            is_vouched_for_by(
-                path,
-                certificate,
-                &self.host.0,
-                self.host.1,
-                &self.ca_signature_algorithms,
-            )
-        })
-    }
-
+    /// Whether a file of the jump host has the key.
     fn is_trusted_by(&self, path: &str, key: &OfferedKey<'_>) -> bool {
-        self.stored(path, &key.key) == StoredKey::Same || self.is_certified_by(path, key)
+        let (hostname, port) = (&self.host.0.to_ascii_lowercase(), self.host.1);
+        read_known_hosts(path).ok().flatten().is_some_and(|text| {
+            stored_key(hostname, port, &key.key, &text) == StoredKey::Same
+                || self
+                    .certification(path, &text, (hostname, port), key)
+                    .is_some_and(|(_, result)| result.is_ok())
+        })
     }
 
     fn name(&self) -> Cow<'_, str> {
@@ -305,24 +437,17 @@ impl JumpHostKeyCheck {
             self.name()
         )
     }
-
-    fn refusal(&self, file: &GivenFile, line: usize, revoked: bool) -> super::Error {
-        super::Error::JumpHostKeyRefused {
-            jump_host: self.name().into_owned(),
-            option: file.option,
-            file: escape_path(Path::new(&file.path)).into_owned(),
-            line,
-            revoked,
-        }
-    }
 }
 
-fn place(file: &GivenFile, line: usize) -> String {
-    format!(
-        "{}:{line} (-o {})",
-        escape_path(Path::new(&file.path)),
-        file.option
-    )
+impl Objection<'_> {
+    fn place(&self) -> String {
+        let line = self.line.map(|line| format!(":{line}")).unwrap_or_default();
+        format!(
+            "{}{line} (-o {})",
+            escape_path(Path::new(&self.file.path)),
+            self.file.option
+        )
+    }
 }
 
 /// Print a message once in a run, because many hosts can share a jump host.

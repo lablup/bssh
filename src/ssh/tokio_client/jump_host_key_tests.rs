@@ -20,6 +20,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use tempfile::TempDir;
 
 use super::super::Error;
+use super::JumpHostKeyRefusal::*;
 use super::*;
 
 const HOST: &str = "bastion.example";
@@ -34,9 +35,18 @@ fn line(mark: &str, key: &PrivateKey) -> String {
     format!("{mark}[{HOST}]:{PORT} {key}\n")
 }
 
+fn ecdsa_key() -> PrivateKey {
+    let curve = EcdsaCurve::NistP256;
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ecdsa { curve }).unwrap()
+}
+
 fn certificate(key: &PrivateKey, ca: &PrivateKey, principal: &str) -> Certificate {
+    certificate_until(u64::MAX, key, ca, principal)
+}
+
+fn certificate_until(end: u64, key: &PrivateKey, ca: &PrivateKey, principal: &str) -> Certificate {
     let mut builder =
-        Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, u64::MAX).unwrap();
+        Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, end).unwrap();
     builder.cert_type(CertType::Host).unwrap();
     builder.valid_principal(principal).unwrap();
     builder.sign(ca).unwrap()
@@ -96,85 +106,213 @@ impl Files {
         JumpHostKeyCheck::new(&config, (HOST, PORT), "user", &own, &own, &algorithms).unwrap()
     }
 
-    /// `None` if the key is accepted, else the line and whether it is revoked.
-    fn refusal(&self, key: impl Into<PublicKeyOrCertificate>) -> Option<(usize, bool)> {
-        self.refusal_unless_vouched(key, false)
+    /// `None` if the key is accepted, else the line and the reason.
+    fn refusal(&self, key: impl Into<PublicKeyOrCertificate>) -> Option<Refusal> {
+        self.check_key(key, None, false).err()
     }
 
-    fn refusal_unless_vouched(
+    /// Whether the key may be stored, or why it is refused.
+    fn check_key(
         &self,
         key: impl Into<PublicKeyOrCertificate>,
+        address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Option<(usize, bool)> {
-        match self.check().ensure_not_contradicted(&key.into(), vouched) {
-            Ok(()) => None,
-            Err(Error::JumpHostKeyRefused {
+    ) -> Result<bool, Refusal> {
+        let result = self
+            .check()
+            .ensure_not_contradicted(&key.into(), address, vouched);
+        result.map_err(|error| match error {
+            Error::JumpHostKeyRefused {
                 jump_host,
                 option,
                 file,
                 line,
-                revoked,
-            }) => {
+                reason,
+            } => {
                 assert_eq!(
                     (jump_host.as_str(), option),
                     ("bastion", "UserKnownHostsFile")
                 );
                 assert_eq!(file, self.path("given"));
-                Some((line, revoked))
+                (line, reason)
             }
-            Err(error) => panic!("{error}"),
+            error => panic!("{error}"),
+        })
+    }
+}
+
+type Refusal = (Option<usize>, JumpHostKeyRefusal);
+
+#[test]
+fn a_new_key_is_compared_with_the_keys_of_the_file() {
+    let (key, other) = (new_key(), new_key());
+    let offered = || key.public_key().clone();
+    let (same, other) = (line("", &key), line("", &other));
+    let (ecdsa, revoked) = (line("", &ecdsa_key()), line("@revoked ", &key));
+    let name = format!("[{HOST}]:{PORT}");
+    let with_name = |text: &str, new: &str| text.replace(&name, new);
+    let hashed = |text: &str| {
+        let hash = super::super::hostkey_rotation::hash_host_pattern(&name).unwrap();
+        with_name(text, &hash)
+    };
+    let unusable = format!("{name} ssh-ed25519 AAAA\n");
+    for (given, own, expected) in [
+        ("", "", None),
+        (&*same, "", None),
+        (&other, "", Some((1, AnotherKey))),
+        // The line number counts comments and empty lines.
+        (
+            &format!("# comment\n\n#\n{other}"),
+            "",
+            Some((4, AnotherKey)),
+        ),
+        (&ecdsa, "", Some((1, AnotherType))),
+        // The entry of the same type is the one to correct.
+        (&format!("{ecdsa}{other}"), "", Some((2, AnotherKey))),
+        // One right key is enough.
+        (&format!("{other}{same}"), "", None),
+        (&format!("{ecdsa}{same}"), "", None),
+        (&format!("#\n{same}{revoked}"), "", Some((3, Revoked))),
+        (&line("@revoked ", &new_key()), "", None),
+        // The jump host knows the key.
+        (&other, &same, None),
+        (&ecdsa, &same, None),
+        (&unusable, &same, None),
+        (&revoked, &same, Some((1, Revoked))),
+        // Its file has other hosts only.
+        (
+            &other,
+            "elsewhere ssh-ed25519 AAAA\n",
+            Some((1, AnotherKey)),
+        ),
+        // Port 22 is another host for a key, but a revoked key is a revoked key.
+        (&with_name(&other, HOST), "", None),
+        (&with_name(&revoked, HOST), "", Some((1, Revoked))),
+        (&with_name(&other, "[bastion.example]:2223"), "", None),
+        // Every way to write the name.
+        (&hashed(&other), "", Some((1, AnotherKey))),
+        (&hashed(&same), "", None),
+        (&hashed(&revoked), "", Some((1, Revoked))),
+        (
+            &with_name(&other, &format!("a,{name}")),
+            "",
+            Some((1, AnotherKey)),
+        ),
+        (
+            &with_name(&other, &name.to_uppercase()),
+            "",
+            Some((1, AnotherKey)),
+        ),
+        (&other.replace(' ', "\t"), "", Some((1, AnotherKey))),
+        (&other.replace('\n', "\r\n"), "", Some((1, AnotherKey))),
+        (&with_name(&revoked, "*.example"), "", Some((1, Revoked))),
+        (&with_name(&other, &format!("!{name}")), "", None),
+        // Nobody knows what a broken line means.
+        (&unusable, "", Some((1, UnusableKey))),
+        (&format!("{same}{unusable}"), "", Some((2, UnusableKey))),
+        (
+            &same.replace("ssh-ed25519", "ssh-rsa"),
+            "",
+            Some((1, UnusableKey)),
+        ),
+        ("elsewhere ssh-ed25519 AAAA\n", "", None),
+    ] {
+        let mut files = Files::new(given, own);
+        let expected = expected.map(|(line, reason)| (Some(line), reason));
+        assert_eq!(files.refusal(offered()), expected, "{given} {own}");
+        // DNS or a command may know the key of the jump host.
+        let revoked = expected.filter(|(_, reason)| *reason == Revoked);
+        let result = files.check_key(offered(), None, true);
+        assert_eq!(result.err(), revoked, "vouched: {given} {own}");
+        files.mode = StrictHostKeyChecking::No;
+        let result = files.check_key(offered(), None, false);
+        assert_eq!(result.err(), revoked, "no: {given} {own}");
+        // A key that the file contradicts is used, but not stored.
+        if revoked.is_none() && own.is_empty() {
+            assert_eq!(result, Ok(expected.is_none()), "no: {given}");
+        }
+    }
+}
+
+/// The file may revoke the key, so this counts in every mode.
+#[test]
+fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
+    let key = new_key();
+    let offered = || key.public_key().clone();
+    for mode in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+        let mut files = Files::new("", &line("", &key));
+        files.mode = mode;
+        let given = files.path("given");
+        fs::write(&given, b"\xff\n").unwrap();
+        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        // A missing file says nothing.
+        fs::remove_file(&given).unwrap();
+        assert_eq!(files.refusal(offered()), None);
+        fs::create_dir(&given).unwrap();
+        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        fs::remove_dir(&given).unwrap();
+        #[cfg(unix)]
+        for target in ["nowhere", "/dev/zero"] {
+            std::os::unix::fs::symlink(target, &given).unwrap();
+            assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+            assert!(files.check().known_algorithms().is_empty());
+            fs::remove_file(&given).unwrap();
         }
     }
 }
 
 #[test]
-fn a_new_key_is_compared_with_the_keys_of_its_type() {
-    let (key, other) = (new_key(), new_key());
-    let curve = EcdsaCurve::NistP256;
-    let ecdsa = PrivateKey::random(&mut rand::rng(), Algorithm::Ecdsa { curve }).unwrap();
+fn the_types_of_the_stored_keys_are_known() {
+    let (key, ecdsa) = (line("", &new_key()), line("", &ecdsa_key()));
+    let revoked = line("@revoked ", &new_key());
+    let nistp256 = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    for (given, expected) in [
+        ("", vec![]),
+        (&*ecdsa, vec![nistp256.clone()]),
+        (&format!("{ecdsa}{key}"), vec![nistp256, Algorithm::Ed25519]),
+        (&revoked, vec![]),
+        (&key.replace(HOST, "elsewhere"), vec![]),
+    ] {
+        let files = Files::new(given, "");
+        assert_eq!(files.check().known_algorithms(), expected, "{given}");
+    }
+}
+
+#[test]
+fn an_address_counts_like_the_name() {
+    let key = new_key();
     let offered = || key.public_key().clone();
-    let (same, other) = (line("", &key), line("", &other));
-    let (ecdsa, revoked) = (line("", &ecdsa), line("@revoked ", &key));
+    let own = line("", &key);
+    let on_address = |text: String| text.replace(HOST, "192.0.2.1");
+    let other = on_address(line("", &new_key()));
+    let revoked = on_address(line("@revoked ", &key));
+    let address = Some(("192.0.2.1", PORT));
     for (given, own, expected) in [
-        ("", "", None),
-        (&*same, "", None),
-        (&other, "", Some((1, false))),
-        // The line number counts comments and empty lines.
-        (&format!("# comment\n\n#\n{other}"), "", Some((4, false))),
-        // The entry of the same type is the one to correct.
-        (&format!("{ecdsa}{other}"), "", Some((2, false))),
-        (&ecdsa, "", None),
-        // One right key is enough.
-        (&format!("{other}{same}"), "", None),
-        (&format!("#\n{same}{revoked}"), "", Some((3, true))),
-        (&line("@revoked ", &new_key()), "", None),
-        // The jump host knows the key.
-        (&other, &same, None),
-        (&revoked, &same, None),
-        // Its file has other hosts only.
-        (&other, "elsewhere ssh-ed25519 AAAA\n", Some((1, false))),
-        // Port 22 is another host for a key, but a revoked key is a revoked key.
-        (&other.replace(&format!("[{HOST}]:{PORT}"), HOST), "", None),
+        (&other, "", Err((Some(1), AnotherKey))),
+        (&other, &*own, Ok(true)),
+        // The name is right, but not the address.
+        (&format!("{own}{other}"), "", Err((Some(2), AnotherKey))),
+        (&revoked, &own, Err((Some(1), Revoked))),
+        // A final reason counts first.
         (
-            &revoked.replace(&format!("[{HOST}]:{PORT}"), HOST),
+            &format!("{}{revoked}", line("", &new_key())),
             "",
-            Some((1, true)),
+            Err((Some(2), Revoked)),
         ),
     ] {
-        let mut files = Files::new(given, own);
-        assert_eq!(files.refusal(offered()), expected, "{given} {own}");
-        // DNS or a command may know the key of the jump host.
-        assert_eq!(files.refusal_unless_vouched(offered(), true), None);
-        files.mode = StrictHostKeyChecking::No;
-        let expected = expected.filter(|(_, revoked)| *revoked);
-        assert_eq!(files.refusal(offered()), expected, "no: {given} {own}");
+        let files = Files::new(given, own);
+        assert_eq!(files.check_key(offered(), address, false), expected);
     }
-    // A missing file says nothing, and neither does a directory.
-    let files = Files::new("", "");
-    fs::remove_file(files.path("given")).unwrap();
-    assert_eq!(files.refusal(offered()), None);
-    fs::create_dir(files.path("given")).unwrap();
-    assert_eq!(files.refusal(offered()), None);
+    let files = Files::new(&other, "");
+    assert_eq!(files.check_key(offered(), None, false), Ok(true));
+    // A certificate is not for the address.
+    let ca = new_key();
+    let given = on_address(line("@cert-authority ", &ca));
+    let files = Files::new(&given, "");
+    let certificate = certificate(&key, &ca, HOST);
+    assert_eq!(files.check_key(certificate, address, false), Ok(true));
 }
 
 #[test]
@@ -183,29 +321,45 @@ fn a_certificate_counts_only_if_it_is_valid() {
     let other = line("", &new_key());
     let authority = line("@cert-authority ", &ca);
     let given = format!("{authority}{other}");
-    let refused = Some((2, false));
+    let invalid = Some((Some(1), InvalidCertificate));
     for (certificate, expected) in [
         (certificate(&key, &ca, HOST), None),
-        (certificate(&key, &ca, "elsewhere"), refused),
-        (certificate(&key, &new_key(), HOST), refused),
+        (certificate(&key, &ca, "elsewhere"), invalid),
+        (certificate_until(1, &key, &ca, HOST), invalid),
         // Anyone can copy the public key of the authority into a certificate.
-        (forged(&key, &ca), refused),
+        (forged(&key, &ca), invalid),
+        (
+            certificate(&key, &new_key(), HOST),
+            Some((Some(2), AnotherKey)),
+        ),
     ] {
-        let files = Files::new(&given, "");
+        let mut files = Files::new(&given, "");
         assert_eq!(files.refusal(certificate.clone()), expected);
+        files.mode = StrictHostKeyChecking::No;
+        assert_eq!(files.refusal(certificate.clone()), None);
+        // The file has nothing else about the jump host.
+        let files = Files::new(&authority, "");
+        let expected_alone = expected.filter(|(_, reason)| *reason == InvalidCertificate);
+        assert_eq!(files.refusal(certificate.clone()), expected_alone);
+        // The jump host may know the key itself.
+        let files = Files::new(&given, &line("", &key));
+        assert_eq!(files.refusal(certificate.clone()), None);
         // The authority may be known to the jump host only.
         let files = Files::new(&other, &authority);
-        let expected = expected.map(|_| (1, false));
+        let expected = expected.map(|_| (Some(1), AnotherKey));
         assert_eq!(files.refusal(certificate), expected);
     }
 
-    // Both the key and the authority can be revoked, also if nothing is checked.
+    // Both the key and the authority can be revoked, whatever the jump host knows.
     for mode in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
-        for revoked in [&key, &ca] {
-            let mut files = Files::new(&line("@revoked ", revoked), "");
-            files.mode = mode;
-            let certificate = certificate(&key, &ca, HOST);
-            assert_eq!(files.refusal(certificate), Some((1, true)));
+        for (revoked, reason) in [(&key, Revoked), (&ca, RevokedAuthority)] {
+            for own in ["", &*line("", &key), &authority] {
+                let mut files = Files::new(&line("@revoked ", revoked), own);
+                files.mode = mode;
+                let certificate = certificate(&key, &ca, HOST);
+                let result = files.check_key(certificate, None, !own.is_empty());
+                assert_eq!(result, Err((Some(1), reason)), "{own}");
+            }
         }
     }
 }
@@ -226,7 +380,8 @@ fn a_host_key_alias_of_the_jump_host_is_looked_up_without_the_port() {
             ..Default::default()
         };
         let check = JumpHostKeyCheck::new(&config, (HOST, PORT), "user", &[], &[], &[]).unwrap();
-        let result = check.ensure_not_contradicted(&key.public_key().clone().into(), false);
+        let key = key.public_key().clone().into();
+        let result = check.ensure_not_contradicted(&key, None, false);
         assert_eq!(result.is_err(), is_refused, "{name}");
     }
 }
@@ -251,24 +406,48 @@ fn there_is_nothing_to_check_without_a_setting_of_the_destination() {
     assert!(check(Some(options)).is_none());
 }
 
-/// Names and paths come from the command line and from ssh_config.
+/// Names and paths come from the command line and from ssh_config, and a part of
+/// the detail from the server.
 #[test]
-fn an_error_contains_no_control_characters() {
+fn a_message_contains_no_control_characters() {
+    let mut files = Files::new("", "");
+    files.mode = StrictHostKeyChecking::No;
+    let mut check = files.check();
+    check.options.jump_host = "bas\u{1b}[31mtion\r".into();
+    check.own_user_file = Some("/tmp/\u{1b}[2Jown\n".into());
     let file = GivenFile {
         option: "UserKnownHostsFile",
-        path: "/tmp/\u{1b}[2Jfile\n".into(),
+        path: files.path("\u{1b}[2Jfile\n"),
     };
-    let mut check = Files::new("", "").check();
-    check.options.jump_host = "bas\u{1b}[31mtion\r".into();
-    for text in [
-        check.refusal(&file, 3, false).to_string(),
-        check.advice(file.option),
-        place(&file, 3),
-        OfferedKey::new(&new_key().public_key().clone().into()).description(),
+    fs::create_dir(&file.path).unwrap();
+    let key = new_key().public_key().clone();
+    let offered = key.clone().into();
+    let shown = OfferedKey::new(&offered);
+    let mut texts = vec![check.advice(file.option), shown.description()];
+    for reason in [
+        Revoked,
+        RevokedAuthority,
+        AnotherKey,
+        AnotherType,
+        UnusableKey,
+        InvalidCertificate,
+        UnreadableFile,
     ] {
+        let objection = Objection {
+            detail: "bad\u{1b}[2J\n".into(),
+            ..Objection::new(reason, &file, 3)
+        };
+        let text = check.explanation(&objection, &shown);
+        assert!(text.contains(":3 (-o UserKnownHostsFile)"), "{text}");
+        assert!(text.starts_with("Jump host 'bas"), "{text}");
+        texts.push(text.replacen('\n', "", 1));
+    }
+    check.files = vec![file.clone()];
+    let error = check.ensure_not_contradicted(&offered, None, false);
+    texts.push(error.unwrap_err().to_string());
+    for text in texts {
         assert!(!text.contains(char::is_control), "{text:?}");
     }
-    let key = new_key().public_key().clone();
-    let shown = OfferedKey::new(&key.clone().into()).description();
-    assert_eq!(shown, format!("ED25519 key {}", key.fingerprint(Sha256)));
+    let expected = format!("ED25519 key {}", key.fingerprint(Sha256));
+    assert_eq!(shown.description(), expected);
 }

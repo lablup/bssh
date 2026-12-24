@@ -257,7 +257,17 @@ Host bastion
     StrictHostKeyChecking yes
 ```
 
-A key that is new to the files of the jump host is refused if a file of `-o UserKnownHostsFile` or `-o GlobalKnownHostsFile` has another key of the same type for the jump host, or marks the key as `@revoked`. The message names the file and the line. If the file only has a key of another type, or revokes a key that the files of the jump host trust, there is a warning. With `StrictHostKeyChecking no` for the jump host, only a revoked key is refused.
+Although the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination, a jump host is refused if one of them speaks against its key. The message names the file and the line:
+
+| In the file | Key that the files of the jump host have | New key | New key with `StrictHostKeyChecking no` for the jump host |
+|---|---|---|---|
+| `@revoked` line for the key, or for the authority of its certificate | refused | refused | refused |
+| only other keys for the jump host, also of another type, or a key that cannot be read | accepted | refused | accepted, but not stored |
+| the authority of its certificate, but the certificate is not valid | accepted | refused | accepted, but not stored |
+| the file cannot be read, or is not a regular file | refused | refused | refused |
+| nothing about the jump host, or the file does not exist | accepted | as `StrictHostKeyChecking` of the jump host says | accepted |
+
+If the jump host has keys of several types and its own files have none, bssh asks for a type that the file has.
 
 **Credentials:** `-o PasswordAuthentication=no` does not keep the password of `--password` from a jump host, and `-o PubkeyAuthentication=no` does not keep your keys from it, also not those in the agent. The same is true for `-o PreferredAuthentications` and `-o PubkeyAcceptedAlgorithms`. Set these options in ssh_config to restrict what a jump host gets. `-o IdentitiesOnly=yes` limits the keys for all hosts, and `no` lifts the limit for all of them, also if ssh_config sets it for the jump host.
 
@@ -409,7 +419,7 @@ bssh --cluster production "apt-get update"
 
 **Log Panel:**
 
-The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution.
+The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution. Messages for the user, such as `Permanently added` or the reason why a host key is refused, are printed when the TUI leaves the screen.
 
 - Toggle visibility with `l` key
 - Color-coded by level: ERROR (red), WARN (yellow), INFO (white), DEBUG (gray)

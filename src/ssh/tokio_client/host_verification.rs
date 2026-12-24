@@ -386,7 +386,22 @@ fn line_in_file(path: &str, line: usize) -> usize {
     found.map_or(line, |(index, _)| index + 1)
 }
 
-/// What a known_hosts file says about a key, with the line that says it.
+/// The text of a known_hosts file, or `None` if there is no such file.
+///
+/// Only a regular file is opened. A named pipe can block forever, and a device
+/// may have no end.
+pub(super) fn read_known_hosts(path: &str) -> io::Result<Option<String>> {
+    let is_symlink =
+        || std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_symlink());
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !is_symlink() => Ok(None),
+        Err(error) => Err(error),
+        Ok(metadata) if !metadata.is_file() => Err(io::Error::other("not a regular file")),
+        Ok(_) => std::fs::read_to_string(path).map(Some),
+    }
+}
+
+/// What the lines of a known_hosts file for a host say about a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoredKey {
     Same,
@@ -398,40 +413,49 @@ pub(super) enum StoredKey {
     OtherType {
         line: usize,
     },
-    Revoked {
+    /// A key that cannot be read, so nobody knows whether it is the same.
+    Unusable {
         line: usize,
     },
-    /// Nothing, or the file cannot be read.
     Unknown,
 }
 
-/// Look a key up in a file without a message.
-///
-/// A pipe, as from `<(command)` in a shell, is not read, because the check of
-/// the destination would then find it empty.
-pub(super) fn stored_key(hostname: &str, port: u16, key: &PublicKey, path: &str) -> StoredKey {
-    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-        return StoredKey::Unknown;
-    }
-    let hostname = hostname.to_ascii_lowercase();
-    if let Some(line) = revoked_marker_line(&hostname, port, key, path) {
-        return StoredKey::Revoked { line };
-    }
-    let Ok(recorded) = russh::keys::known_hosts::known_host_keys_path(&hostname, port, path) else {
-        return StoredKey::Unknown;
+/// Look a key up in the text of a known_hosts file, without a message. `@revoked`
+/// and `@cert-authority` lines are not considered.
+pub(super) fn stored_key(hostname: &str, port: u16, key: &PublicKey, contents: &str) -> StoredKey {
+    let identity = known_hosts_entry_name(&hostname.to_ascii_lowercase(), port);
+    let is_identity = |name: &str| {
+        if name.starts_with("|1|") {
+            super::hostkey_rotation::host_pattern_matches(name, &identity)
+        } else {
+            name.eq_ignore_ascii_case(&identity)
+        }
     };
+    let mut recorded = Vec::new();
+    for (index, text) in contents.lines().enumerate() {
+        let line = index + 1;
+        let mut fields = text.split_whitespace();
+        let (Some(names), Some(algorithm), Some(encoded)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if names.starts_with(['#', '@']) || !names.split(',').any(is_identity) {
+            continue;
+        }
+        match russh::keys::parse_public_key_base64(encoded) {
+            Ok(stored) if stored.algorithm().as_str() == algorithm => {
+                recorded.push((line, stored));
+            }
+            _ => return StoredKey::Unusable { line },
+        }
+    }
     if recorded.iter().any(|(_, recorded)| recorded == key) {
         return StoredKey::Same;
     }
     match offending_entry(&recorded, key) {
-        Some((line, same_type)) => {
-            let line = line_in_file(path, line);
-            if same_type {
-                StoredKey::Other { line }
-            } else {
-                StoredKey::OtherType { line }
-            }
-        }
+        Some((line, true)) => StoredKey::Other { line },
+        Some((line, false)) => StoredKey::OtherType { line },
         None => StoredKey::Unknown,
     }
 }
@@ -885,6 +909,11 @@ impl HostKeyTrust {
             hash,
             accept_new: false,
         });
+    }
+
+    /// Use the key for this connection only.
+    pub fn forget(&mut self) {
+        self.updates.clear();
     }
 
     pub async fn commit(&self) -> Result<(), super::Error> {

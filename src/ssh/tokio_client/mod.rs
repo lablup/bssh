@@ -58,7 +58,7 @@ pub use connection::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, SshConnectionConfig,
     SshConnectionConfigResolver,
 };
-pub use error::{Error, TransportIntegrityCause};
+pub use error::{Error, JumpHostKeyRefusal, TransportIntegrityCause};
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
 pub(crate) use proxy_command::{is_direct_proxy_jump, select_proxy_jump};
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;

@@ -31,7 +31,7 @@ mod login_server;
 mod terminal;
 
 use futures::future::join_all;
-use login_server::{Mode, events, new_key, start_server_with_key};
+use login_server::{Mode, events, new_key, start_server_with_key, start_server_with_keys};
 use russh::keys::ssh_key::EcdsaCurve;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, Certificate, PrivateKey};
@@ -80,6 +80,18 @@ impl Host {
 
     async fn plain() -> Self {
         Self::start(Mode::AcceptKey, new_key(), None).await
+    }
+
+    /// A host with an Ed25519 key, which is offered first, and an ECDSA key.
+    async fn with_two_keys(ecdsa: &PrivateKey) -> Self {
+        let key = new_key();
+        let keys = vec![key.clone(), ecdsa.clone()];
+        let (port, log) = start_server_with_keys(Mode::AcceptKey, keys, None).await;
+        Self {
+            port,
+            key: public(&key),
+            log,
+        }
     }
 
     fn name(&self) -> String {
@@ -570,14 +582,15 @@ async fn a_new_key_that_a_file_of_the_destination_contradicts_is_refused() {
                     }
 
                     // The advice works: the own file decides once it has the key.
+                    // A revoked key stays refused.
                     let is_revoked = line == &revoked;
                     let advice = format!("add the key to {}", network.path(DEFAULT));
                     assert_eq!(output.contains(&advice), !is_revoked, "{output}");
                     network.write(DEFAULT, &bastion.line(&bastion.key));
                     let (success, output) = network.jump(&options, way).await;
-                    assert!(success, "{output}");
-                    // A revoked key is worth a warning in every run.
-                    assert_eq!(output.contains("WARNING"), is_revoked, "{output}");
+                    assert_eq!(success, !is_revoked, "{output}");
+                    assert_eq!(bastion.was_used(), !is_revoked, "{output}");
+                    assert_eq!(output.contains(REFUSED_TEXT), is_revoked, "{output}");
                     assert_eq!(output.contains(&network.path(GIVEN)), is_revoked);
                 }
             }
@@ -586,30 +599,39 @@ async fn a_new_key_that_a_file_of_the_destination_contradicts_is_refused() {
 }
 
 /// `no` for the jump host accepts another key, as in OpenSSH, but not a revoked
-/// one, as with a revoked key in the files of the jump host.
+/// one. The other key is not stored, or later runs would trust it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchecked_jump_host_is_refused_only_for_a_revoked_key() {
     let network = Network::start().await;
     let bastion = &network.bastion;
     let given = format!("UserKnownHostsFile={}", network.path(GIVEN));
+    let known = bastion.line(&bastion.key);
     let other = bastion.line(&public(&new_key()));
-    let revoked = format!("@revoked {}", bastion.line(&bastion.key));
+    let other_type = bastion.line(&public(&ecdsa_key()));
+    let revoked = format!("@revoked {known}");
     for way in WAYS {
         for (own, flag) in [
             ("StrictHostKeyChecking no", &[][..]),
             ("", &["--strict-host-key-checking=no"]),
         ] {
             network.configure(own, "", "");
-            for (line, accepted) in [(&other, true), (&revoked, false)] {
+            for (line, own, accepted, stored) in [
+                ("", "", true, known.as_str()),
+                (&other, "", true, ""),
+                (&other_type, "", true, ""),
+                (&other, &known, true, &known),
+                (&revoked, "", false, ""),
+                (&revoked, &known, false, &known),
+            ] {
                 network.write(GIVEN, line);
-                network.write(DEFAULT, "");
+                network.write(DEFAULT, own);
                 bastion.log.lock().unwrap().clear();
                 let options = [&["-o", &given][..], flag].concat();
                 let (success, output) = network.jump(&options, way).await;
-                assert_eq!((success, bastion.was_used()), (accepted, accepted));
+                assert_eq!(success, accepted, "{line}: {output}");
+                assert_eq!(bastion.was_used(), accepted, "{line}: {output}");
                 assert_eq!(output.contains(REFUSED_TEXT), !accepted, "{output}");
-                let stored = network.read(DEFAULT).contains(&bastion.key);
-                assert_eq!(stored, accepted, "{output}");
+                assert_eq!(network.read(DEFAULT), stored, "{line}: {output}");
             }
         }
     }
@@ -657,28 +679,306 @@ async fn a_file_without_another_key_for_the_jump_host_changes_nothing() {
     }
 }
 
-/// The type of the key may have changed, or the jump host has a key of each type,
-/// so this is only a warning.
+/// As in OpenSSH, a known host that offers only a key of another type is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_key_of_another_type_than_in_the_file_is_a_warning() {
+async fn a_new_key_of_another_type_than_in_the_file_is_refused() {
     let network = Network::start().await;
     let bastion = &network.bastion;
     for way in WAYS {
         for (values, keyword) in file_options(&network) {
-            network.write(GIVEN, &bastion.line(&public(&ecdsa_key())));
-            network.write("empty", "");
-            network.write(DEFAULT, "");
-            let (success, output) = network.jump(&as_options(&values, ""), way).await;
-            assert!(success, "{output}");
-            let place = format!("{}:1 (-o {keyword})", network.path(GIVEN));
-            assert!(output.contains(&place), "{output}");
-            assert!(output.contains("'Host bastion'"), "{output}");
-            // Once stored, the key is known.
-            let (success, output) = network.jump(&as_options(&values, ""), way).await;
-            assert!(success, "{output}");
-            assert!(!output.contains("'Host bastion'"), "{output}");
+            for strict in ["", "StrictHostKeyChecking=no"] {
+                let line = bastion.line(&public(&ecdsa_key()));
+                network.write(GIVEN, &format!("# one\n{line}"));
+                network.write("empty", "");
+                network.write(DEFAULT, "");
+                bastion.log.lock().unwrap().clear();
+                let options = as_options(&values, strict);
+                let (success, output) = network.jump(&options, way).await;
+                assert!(!success && !bastion.was_used(), "{output}");
+                assert_eq!(network.read(DEFAULT), "", "{output}");
+                for part in [
+                    format!("{}:2 (-o {keyword})", network.path(GIVEN)),
+                    format!("add the key to {}", network.path(DEFAULT)),
+                    REFUSED_TEXT.to_owned(),
+                    "of another type".to_owned(),
+                ] {
+                    assert!(output.contains(&part), "{part}: {output}");
+                }
+                network.write(DEFAULT, &bastion.line(&bastion.key));
+                let (success, output) = network.jump(&options, way).await;
+                assert!(success, "{output}");
+                assert!(!output.contains(&network.path(GIVEN)), "{output}");
+            }
         }
     }
+}
+
+/// A jump host with a key of each type is asked for the one that the file knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_type_of_key_in_the_file_is_preferred_for_a_jump_host() {
+    let ecdsa = ecdsa_key();
+    let bastion = Host::with_two_keys(&ecdsa).await;
+    let network = Network::start_with(bastion, Host::plain().await).await;
+    let bastion = &network.bastion;
+    let ed25519 = bastion.line(&bastion.key);
+    let ecdsa = bastion.line(&public(&ecdsa));
+    let other = bastion.line(&public(&ecdsa_key()));
+    for way in WAYS {
+        for (values, _) in file_options(&network) {
+            for (given, own, lines, accepted, stored) in [
+                ("", "", "", true, ed25519.as_str()),
+                (&ecdsa, "", "", true, &ecdsa),
+                (&other, "", "", false, ""),
+                // What the jump host has in its own file comes first.
+                (&ecdsa, &ed25519, "", true, &ed25519),
+                (&ed25519, &ecdsa, "", true, &ecdsa),
+                // Its own setting decides what is offered at all.
+                (&ecdsa, "", "HostKeyAlgorithms ssh-ed25519", false, ""),
+                (&ecdsa, "", "StrictHostKeyChecking no", true, &ecdsa),
+            ] {
+                network.configure(lines, "", "");
+                network.write(GIVEN, given);
+                network.write("empty", "");
+                network.write(DEFAULT, own);
+                bastion.log.lock().unwrap().clear();
+                let (success, output) = network.jump(&as_options(&values, ""), way).await;
+                let case = format!("{given:?} {own:?} {lines}: {output}");
+                assert_eq!(success, accepted, "{case}");
+                assert_eq!(bastion.was_used(), accepted, "{case}");
+                assert_eq!(network.read(DEFAULT), stored, "{case}");
+            }
+        }
+    }
+}
+
+/// Every mode refuses such a key. pdsh has no `-o`, so there the file can only
+/// be the one of the jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_mode_refuses_a_contradicted_or_revoked_key() {
+    let modes = [
+        "exec",
+        "several",
+        "stream",
+        "output-dir",
+        "interactive",
+        "multiple interactive",
+        "upload",
+        "download",
+        "ping",
+        "pdsh",
+        "stdio",
+    ];
+    all(modes.map(|mode| async move {
+        let network = Network::start().await;
+        let bastion = &network.bastion;
+        let (payload, root) = (network.path("payload"), network.path(""));
+        let results = network.path("results");
+        network.write("payload", "data");
+        let args: &[&str] = match mode {
+            "exec" => &["target", "true"],
+            "several" => &["-H", "target", "true"],
+            "stream" => &["-H", "target", "--stream", "true"],
+            "output-dir" => &["-H", "target", "--output-dir", &results, "true"],
+            "interactive" => &["target"],
+            "multiple interactive" => &["-H", "target", "interactive"],
+            "upload" => &["-H", "target", "upload", &payload, "/tmp/unused"],
+            "download" => &["-H", "target", "download", "/tmp/unused", &root],
+            "ping" => &["-H", "target", "ping"],
+            "pdsh" => &["--pdsh-compat", "-w", "target", "true"],
+            _ => &["-W", "127.0.0.1:1", "target"],
+        };
+        let given = network.path(GIVEN);
+        let option = format!("UserKnownHostsFile={given}");
+        let own = format!("UserKnownHostsFile {given}");
+        let mut failures = Vec::new();
+        for (line, text) in [
+            (bastion.line(&public(&new_key())), "another key"),
+            (bastion.line(&public(&ecdsa_key())), "another type"),
+            (
+                format!("@revoked {}", bastion.line(&bastion.key)),
+                "revoked",
+            ),
+        ] {
+            network.write(GIVEN, &line);
+            let options: &[&str] = match mode {
+                "pdsh" => &[],
+                _ => &["-o", &option],
+            };
+            let own = if mode == "pdsh" { &own } else { "" };
+            network.configure(own, "", "ProxyJump bastion");
+            let (success, output) = network.run(&[options, args].concat()).await;
+            let explained = output.matches(REFUSED_TEXT).count();
+            let is_explained = match mode {
+                "pdsh" => output.contains("CHANGED") || output.contains("REVOKED"),
+                _ => explained == 1 && output.contains(text),
+            };
+            if success || bastion.was_used() || !is_explained {
+                failures.push(format!("{mode}, {text}: {output}"));
+            }
+            if !network.read(DEFAULT).is_empty() || network.read(GIVEN) != line {
+                failures.push(format!("{mode}, {text}: a key was stored"));
+            }
+        }
+        failures
+    }))
+    .await;
+}
+
+/// `~`, tokens and variables stand for values of the jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_given_file_is_found_however_it_is_named() {
+    let network = Network::start().await;
+    let bastion = &network.bastion;
+    let port = bastion.port;
+    let other = bastion.line(&public(&new_key()));
+    let (file, relative) = (format!("given.{port}"), "given.127.0.0.1");
+    for (value, file) in [
+        ("~/given.%p", &*file),
+        ("%d/given.%p", &file),
+        ("${HOME}/given.%h", relative),
+        ("/dev/null ~/given.%h", relative),
+        ("~/missing ~/given.%h", relative),
+    ] {
+        for option in ["UserKnownHostsFile", "GlobalKnownHostsFile"] {
+            for (line, accepted) in [("", true), (&other, false)] {
+                network.write(file, line);
+                network.write(DEFAULT, "");
+                bastion.log.lock().unwrap().clear();
+                let option = format!("{option}={value}");
+                let (success, output) = network.jump(&["-o", &option], WAYS[0]).await;
+                assert_eq!(bastion.was_used(), accepted, "{option}: {output}");
+                assert_eq!(success, accepted, "{option}: {output}");
+                let place = format!("{}:1", network.path(file));
+                assert_eq!(output.contains(&place), !accepted, "{output}");
+            }
+        }
+    }
+}
+
+/// The destination is refused with such a file too. A named pipe without a
+/// writer must not block the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
+    let network = Network::start().await;
+    let bastion = &network.bastion;
+    let known = bastion.line(&bastion.key);
+    let pipe = network.work.root.join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fs::create_dir(network.path("directory")).unwrap();
+    fs::write(network.path("binary"), b"\xff\xfe\n").unwrap();
+    std::os::unix::fs::symlink("nowhere", network.path("dangling")).unwrap();
+    // The same is true without a jump host.
+    for file in [&network.path("pipe"), "/dev/zero"] {
+        let option = format!("UserKnownHostsFile={file}");
+        let (success, output) = network.run(&["-o", &option, "target", "true"]).await;
+        assert!(!success && !network.target.was_used(), "{file}: {output}");
+    }
+    for way in WAYS {
+        for file in ["pipe", "directory", "binary", "dangling"] {
+            for (own, mode) in [("", ""), (&known, ""), ("", "StrictHostKeyChecking no")] {
+                network.configure(mode, "", "");
+                network.write(DEFAULT, own);
+                bastion.log.lock().unwrap().clear();
+                let option = format!("UserKnownHostsFile={}", network.path(file));
+                let (success, output) = network.jump(&["-o", &option], way).await;
+                assert!(!success && !bastion.was_used(), "{file}: {output}");
+                let place = format!("{} (-o UserKnownHostsFile)", network.path(file));
+                for part in [REFUSED_TEXT, &place] {
+                    assert!(output.contains(part), "{part}: {output}");
+                }
+                assert_eq!(network.read(DEFAULT), own, "{file}: {output}");
+            }
+        }
+        // An entry that cannot be read is no reason once the key is known.
+        for (own, mode, accepted) in [
+            ("", "", false),
+            (known.as_str(), "", true),
+            ("", "StrictHostKeyChecking no", true),
+        ] {
+            network.configure(mode, "", "");
+            network.write(DEFAULT, own);
+            network.write(GIVEN, &bastion.line("ssh-ed25519 AAAA"));
+            bastion.log.lock().unwrap().clear();
+            let option = format!("UserKnownHostsFile={}", network.path(GIVEN));
+            let (success, output) = network.jump(&["-o", &option], way).await;
+            assert_eq!(success, accepted, "{output}");
+            assert_eq!(bastion.was_used(), accepted, "{output}");
+            assert_eq!(output.contains(REFUSED_TEXT), !accepted, "{output}");
+        }
+    }
+}
+
+/// With `CheckHostIP yes` of the jump host, the address counts like the name.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_address_of_a_jump_host_is_looked_up_if_its_settings_say_so() {
+    let network = Network::start().await;
+    let bastion = &network.bastion;
+    let other = bastion.line(&public(&new_key()));
+    let revoked = format!("@revoked {}", bastion.line(&bastion.key));
+    let given = format!("UserKnownHostsFile={}", network.path(GIVEN));
+    let name = format!("[localhost]:{} {}\n", bastion.port, bastion.key);
+    for way in WAYS {
+        for (check, line, own, accepted) in [
+            ("no", &other, "", true),
+            ("yes", &other, "", false),
+            ("yes", &revoked, "", false),
+            // The jump host is known by its name.
+            ("yes", &other, &name, true),
+            ("yes", &revoked, &name, false),
+        ] {
+            network.configure(&format!("CheckHostIP {check}"), "", "");
+            let config = network.read(".ssh/config");
+            let config = config.replacen("HostName 127.0.0.1", "HostName localhost", 1);
+            network.write(".ssh/config", &format!("AddressFamily inet\n{config}"));
+            network.write(GIVEN, line);
+            network.write(DEFAULT, own);
+            bastion.log.lock().unwrap().clear();
+            let (success, output) = network.jump(&["-o", &given], way).await;
+            assert_eq!(success, accepted, "{check} {line} {own}: {output}");
+            assert_eq!(bastion.was_used(), accepted, "{output}");
+            assert_eq!(output.contains(REFUSED_TEXT), !accepted, "{output}");
+        }
+    }
+}
+
+/// The jump host and the destination with its name have their own files.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_host_can_be_jump_host_and_destination_in_a_run() {
+    let network = Network::start().await;
+    let (bastion, target) = (&network.bastion, &network.target);
+    let given = format!("UserKnownHostsFile={}", network.path(GIVEN));
+    let args = [
+        "-J",
+        "bastion",
+        "-o",
+        &given,
+        "-H",
+        "bastion,target",
+        "true",
+    ];
+    // The second run finds every key.
+    for _ in 0..2 {
+        let (success, output) = network.run(&args).await;
+        assert!(success, "{output}");
+        assert_eq!(
+            network.read(DEFAULT),
+            bastion.line(&bastion.key),
+            "{output}"
+        );
+        let stored = network.read(GIVEN);
+        let mut stored: Vec<_> = stored.split_inclusive('\n').collect();
+        let mut expected = [bastion, target].map(|host| host.line(&host.key));
+        stored.sort();
+        expected.sort();
+        assert_eq!(stored, expected, "{output}");
+    }
+
+    // A key that is revoked for the destination is revoked for the jump host.
+    network.write(GIVEN, &format!("@revoked {}", bastion.line(&bastion.key)));
+    bastion.log.lock().unwrap().clear();
+    let (success, output) = network.run(&args).await;
+    assert!(!success && !bastion.was_used(), "{output}");
+    assert_eq!(output.matches(REFUSED_TEXT).count(), 1, "{output}");
 }
 
 /// Also for a later hop, and once for all hosts behind the same jump host.
@@ -687,18 +987,9 @@ async fn a_refused_jump_host_is_explained_once_in_a_run() {
     const HOSTS: usize = 6;
 
     let network = Network::start().await;
-    let config: String = (0..HOSTS)
-        .map(|index| {
-            let port = network.target.port;
-            format!("Host t{index}\n HostName 127.0.0.1\n Port {port}\n")
-        })
-        .collect();
-    let config = config + &network.read(".ssh/config");
-    network.write(".ssh/config", &config);
+    let hosts = add_targets(&network, HOSTS);
     network.write(GIVEN, &network.inner.line(&public(&new_key())));
     let given = format!("UserKnownHostsFile={}", network.path(GIVEN));
-    let hosts: Vec<_> = (0..HOSTS).map(|index| format!("t{index}")).collect();
-    let hosts = hosts.join(",");
     let args = ["-J", "bastion,inner", "-o", &given, "-H", &hosts, "true"];
     let (success, output) = network.run(&args).await;
     assert!(!success, "{output}");
@@ -746,6 +1037,76 @@ async fn a_new_jump_host_is_reported_if_only_the_destination_is_strict() {
             let (success, output) = network.jump(options, way).await;
             assert!(success, "{output}");
             assert!(!output.contains(TEXT), "{output}");
+        }
+    }
+}
+
+/// Blocks of `count` more destinations with the address of `target`.
+fn add_targets(network: &Network, count: usize) -> String {
+    let port = network.target.port;
+    let blocks: String = (0..count)
+        .map(|index| format!("Host t{index}\n HostName 127.0.0.1\n Port {port}\n"))
+        .collect();
+    network.write(".ssh/config", &(blocks + &network.read(".ssh/config")));
+    let hosts: Vec<_> = (0..count).map(|index| format!("t{index}")).collect();
+    hosts.join(",")
+}
+
+/// The parts of the output before, on and after the alternate screen.
+fn around_the_tui(output: &str) -> (String, String) {
+    let (mut outside, mut inside) = (String::new(), String::new());
+    for (index, part) in output.split("\x1b[?1049h").enumerate() {
+        match part.split_once("\x1b[?1049l") {
+            Some((shown, rest)) if index > 0 => {
+                inside += shown;
+                outside += rest;
+            }
+            _ => outside += part,
+        }
+    }
+    (outside, inside)
+}
+
+/// A message for the user is neither lost with the screen of the TUI, nor drawn
+/// into it, nor repeated for each host.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_about_a_jump_host_appear_once_in_the_tui_and_with_files() {
+    const ACCEPTED: &str = "of jump host 'bastion' is accepted as new. StrictHostKeyChecking yes";
+    const HOSTS: usize = 4;
+
+    for (given, text) in [("", ACCEPTED), ("other", REFUSED_TEXT)] {
+        for mode in ["tui", "--output-dir"] {
+            let network = Network::start().await;
+            let (bastion, target) = (&network.bastion, &network.target);
+            let hosts = add_targets(&network, HOSTS);
+            let config = network.read(".ssh/config");
+            let strict = "Host t*\n StrictHostKeyChecking yes\n UserKnownHostsFile";
+            let targets = network.path("targets");
+            network.write(".ssh/config", &format!("{strict} {targets}\n{config}"));
+            network.write("targets", &target.line(&target.key));
+            let line = bastion.line(&public(&new_key()));
+            network.write(GIVEN, if given.is_empty() { "" } else { &line });
+            let option = format!("GlobalKnownHostsFile={}", network.path(GIVEN));
+            let args = ["-J", "bastion", "-o", &option, "-H", &hosts];
+            let directory = network.path("results");
+            let (success, output) = if mode == "tui" {
+                let command = network.command(&[&args[..], &["true"]].concat());
+                let replies = vec![("All tasks completed", Reply::Type("q"))];
+                let work = &network.work;
+                let (success, output) = work.run_command_on_tty(command, replies).await;
+                let (outside, inside) = around_the_tui(&output);
+                assert!(inside.contains("All tasks completed"), "{output:?}");
+                assert!(!inside.contains("ump host 'bastion' is"), "{output:?}");
+                assert!(!inside.contains("Permanently added"), "{output:?}");
+                (success, outside)
+            } else {
+                let args = [&args[..], &["--output-dir", &directory, "true"]].concat();
+                network.run(&args).await
+            };
+            assert_eq!(success, given.is_empty(), "{output}");
+            assert_eq!(output.matches(text).count(), 1, "{mode}: {output}");
+            let added = output.matches("Permanently added").count();
+            assert_eq!(added, usize::from(given.is_empty()), "{mode}: {output}");
         }
     }
 }
@@ -1084,6 +1445,47 @@ async fn the_password_is_not_asked_for_if_batch_mode_covers_the_jump_host() {
                 .await;
             assert!(success, "{option} {own}: {screen}");
             assert_eq!(screen.contains("Enter SSH password"), asked, "{screen}");
+        }
+    }
+}
+
+/// `--password` and the keys of the user go to a jump host only as far as these
+/// options allow, although they stand on the command line.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_mode_and_identities_only_limit_what_a_jump_host_gets() {
+    let bastion = Host::start(Mode::Code, new_key(), None).await;
+    let network = Network::start_with(bastion, Host::plain().await).await;
+    let bastion = &network.bastion;
+    network.work.write_key(".ssh/id_ed25519", &new_key());
+    for way in WAYS {
+        for (option, own, expected) in [
+            // The key of the configuration and the default one, then the password.
+            (
+                "Compression=no",
+                "",
+                &["key", "key", "password fallback", "jump"][..],
+            ),
+            ("BatchMode=yes", "", &["key", "key"]),
+            ("BatchMode=yes", "BatchMode no", &["key", "key"]),
+            (
+                "IdentitiesOnly=yes",
+                "",
+                &["key", "password fallback", "jump"],
+            ),
+            ("IdentitiesOnly=yes", "BatchMode yes", &["key"]),
+            (
+                "IdentitiesOnly=yes",
+                "BatchMode yes\n IdentitiesOnly no",
+                &["key"],
+            ),
+        ] {
+            network.configure(own, "", "");
+            bastion.log.lock().unwrap().clear();
+            let args = jump_args(&["--password", "-o", option], way);
+            let mut command = network.command(&args);
+            command.env("BSSH_PASSWORD", "fallback");
+            let (_, output) = network.work.run_without_tty(command, Stdio::null()).await;
+            assert_eq!(bastion.events(), expected, "{option} {own}: {output}");
         }
     }
 }
