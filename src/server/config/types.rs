@@ -101,7 +101,7 @@ pub struct ServerSettings {
     #[serde(default)]
     pub host_keys: Vec<PathBuf>,
 
-    /// Maximum number of concurrent connections.
+    /// Maximum number of concurrent connections with a login.
     ///
     /// Default: 100
     #[serde(
@@ -602,11 +602,9 @@ pub struct SecurityConfig {
     )]
     pub ban_time: u64,
 
-    /// IP addresses that are never banned (whitelist).
+    /// Addresses and networks that are never banned (whitelist).
     ///
-    /// These IPs are exempt from rate limiting and banning.
-    ///
-    /// Example: ["127.0.0.1", "::1"]
+    /// Example: ["127.0.0.1", "::1", "10.0.0.0/8"]
     #[serde(default)]
     pub whitelist_ips: Vec<String>,
 

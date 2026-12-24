@@ -95,12 +95,9 @@ pub fn load_config(config_path: Option<&Path>) -> Result<ServerFileConfig> {
         tracing::info!(path = %path.display(), "Loaded configuration from file");
     } else {
         // Try default locations
-        for path in default_config_paths() {
-            if path.exists() {
-                config = load_config_file(&path).context("Failed to load configuration file")?;
-                tracing::info!(path = %path.display(), "Loaded configuration from file");
-                break;
-            }
+        if let Some(path) = default_config_file() {
+            config = load_config_file(&path).context("Failed to load configuration file")?;
+            tracing::info!(path = %path.display(), "Loaded configuration from file");
         }
     }
 
@@ -187,6 +184,14 @@ fn check_config_file_permissions(path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The configuration file that is used when none is named. One that cannot be
+/// looked at counts as existing, so that it is not skipped.
+pub fn default_config_file() -> Option<PathBuf> {
+    default_config_paths()
+        .into_iter()
+        .find(|path| path.try_exists().unwrap_or(true))
 }
 
 /// Get default configuration file search paths.

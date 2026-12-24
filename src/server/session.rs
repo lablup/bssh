@@ -69,6 +69,7 @@ use thiserror::Error;
 use tokio::task::AbortHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::program_io::ClientInput;
 use super::pty::PtyMaster;
 
 /// Configuration for session management.
@@ -275,9 +276,6 @@ pub struct SessionInfo {
 
     /// Whether the user has been authenticated.
     pub authenticated: bool,
-
-    /// Number of authentication attempts.
-    pub auth_attempts: u32,
 }
 
 impl SessionInfo {
@@ -291,7 +289,6 @@ impl SessionInfo {
             started_at: now,
             last_activity: now,
             authenticated: false,
-            auth_attempts: 0,
         }
     }
 
@@ -300,11 +297,6 @@ impl SessionInfo {
         self.user = Some(username.into());
         self.authenticated = true;
         self.last_activity = Instant::now();
-    }
-
-    /// Increment the authentication attempt counter.
-    pub fn increment_auth_attempts(&mut self) {
-        self.auth_attempts += 1;
     }
 
     /// Update the last activity timestamp.
@@ -485,7 +477,10 @@ impl ChannelState {
     /// without input can still use the channel.
     pub fn drop_reader(&mut self) {
         if let Some(channel) = self.channel.take() {
-            self.writer = Some(channel.split().1);
+            let (reader, writer) = channel.split();
+            // This also frees what has arrived already.
+            drop(ClientInput::new(reader));
+            self.writer = Some(writer);
         }
     }
 
@@ -934,7 +929,6 @@ mod tests {
         assert!(info.user.is_none());
         assert_eq!(info.peer_addr, Some(addr));
         assert!(!info.authenticated);
-        assert_eq!(info.auth_attempts, 0);
     }
 
     #[test]
@@ -945,18 +939,6 @@ mod tests {
         info.authenticate("testuser");
         assert!(info.authenticated);
         assert_eq!(info.user, Some("testuser".to_string()));
-    }
-
-    #[test]
-    fn test_session_info_auth_attempts() {
-        let mut info = SessionInfo::new(Some(test_addr()));
-        assert_eq!(info.auth_attempts, 0);
-
-        info.increment_auth_attempts();
-        assert_eq!(info.auth_attempts, 1);
-
-        info.increment_auth_attempts();
-        assert_eq!(info.auth_attempts, 2);
     }
 
     #[test]

@@ -47,6 +47,7 @@
 pub mod audit;
 pub mod auth;
 pub mod config;
+mod connections;
 pub mod exec;
 pub mod filter;
 pub mod handler;
@@ -59,19 +60,18 @@ pub mod sftp;
 pub mod sftp_loop;
 pub mod shell;
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use russh::server::Server;
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::RwLock;
 
 use crate::shared::rate_limit::RateLimiter;
 
 pub use self::config::{ServerConfig, ServerConfigBuilder};
+use self::connections::{Connections, LOGIN_TIME};
 pub use self::exec::{CommandExecutor, ExecConfig};
 pub use self::handler::SshHandler;
 pub use self::pty::{PtyConfig as PtyMasterConfig, PtyMaster};
@@ -280,6 +280,7 @@ impl BsshServer {
         russh_config: Arc<russh::server::Config>,
         addr: impl ToSocketAddrs,
     ) -> Result<()> {
+        let auth_provider = self.config.create_auth_provider()?;
         let socket = TcpListener::bind(addr)
             .await
             .context("Failed to bind to address")?;
@@ -295,16 +296,15 @@ impl BsshServer {
         let rate_limiter = RateLimiter::with_simple_config(100, 10.0);
 
         // Create auth rate limiter with configuration
-        // Parse whitelist IPs from config
-        let whitelist_ips: Vec<std::net::IpAddr> = self
-            .config
-            .whitelist_ips
-            .iter()
-            .filter_map(|s| {
-                s.parse().map_err(|e| {
-                    tracing::warn!(ip = %s, error = %e, "Invalid whitelist IP address in config, skipping");
-                    e
-                }).ok()
+        let whitelist = self.config.whitelist_ips.iter();
+        let whitelist: Vec<ipnetwork::IpNetwork> = whitelist
+            .filter_map(|entry| {
+                entry
+                    .parse()
+                    .inspect_err(|error| {
+                        tracing::warn!(%entry, %error, "Skipping an invalid entry of whitelist_ips");
+                    })
+                    .ok()
             })
             .collect();
 
@@ -313,7 +313,7 @@ impl BsshServer {
             self.config.auth_window_secs,
             self.config.ban_time_secs,
         )
-        .with_whitelist(whitelist_ips);
+        .with_whitelist(whitelist);
 
         let auth_rate_limiter = AuthRateLimiter::new(auth_config);
 
@@ -342,19 +342,17 @@ impl BsshServer {
             }
         });
 
-        let mut server = BsshServerRunner {
+        let connections = Connections {
             config: Arc::clone(&self.config),
+            russh_config,
             sessions: Arc::clone(&self.sessions),
+            auth_provider,
             rate_limiter,
             auth_rate_limiter,
             ip_access_control: shared_ip_access,
+            login_time: LOGIN_TIME,
         };
-
-        // Use run_on_socket which handles the server loop
-        server
-            .run_on_socket(russh_config, &socket)
-            .await
-            .map_err(|e| anyhow::anyhow!("Server error: {}", e))
+        connections.serve(&socket).await
     }
 
     /// Get the number of active sessions.
@@ -366,117 +364,6 @@ impl BsshServer {
     pub async fn is_at_capacity(&self) -> bool {
         self.sessions.read().await.is_at_capacity()
     }
-}
-
-/// Internal struct that implements the russh::server::Server trait.
-///
-/// This is separate from BsshServer to allow BsshServer to be !Clone
-/// while still implementing the Server trait which requires Clone.
-#[derive(Clone)]
-struct BsshServerRunner {
-    config: Arc<ServerConfig>,
-    sessions: Arc<RwLock<SessionManager>>,
-    /// Shared rate limiter for authentication attempts across all handlers
-    rate_limiter: RateLimiter<String>,
-    /// Auth rate limiter with ban support (fail2ban-like)
-    auth_rate_limiter: AuthRateLimiter,
-    /// IP-based access control
-    ip_access_control: SharedIpAccessControl,
-}
-
-impl russh::server::Server for BsshServerRunner {
-    type Handler = SshHandler;
-
-    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
-        // Check IP access control before creating handler
-        if let Some(addr) = peer_addr {
-            let ip = addr.ip();
-
-            // Check IP access control (synchronous to avoid blocking)
-            if self.ip_access_control.check_sync(&ip) == AccessPolicy::Deny {
-                tracing::info!(
-                    ip = %ip,
-                    "Connection rejected by IP access control"
-                );
-                // Return a handler that will immediately reject
-                // We can't return None here due to trait constraints,
-                // so we'll mark it for rejection in the handler
-                return SshHandler::rejected(
-                    peer_addr,
-                    Arc::clone(&self.config),
-                    Arc::clone(&self.sessions),
-                );
-            }
-
-            // Check if banned by auth rate limiter
-            // Use try_is_banned to avoid blocking the async runtime
-            if self.auth_rate_limiter.try_is_banned(&ip).unwrap_or(false) {
-                tracing::info!(
-                    ip = %ip,
-                    "Connection rejected from banned IP"
-                );
-                return SshHandler::rejected(
-                    peer_addr,
-                    Arc::clone(&self.config),
-                    Arc::clone(&self.sessions),
-                );
-            }
-        }
-
-        tracing::info!(
-            peer = ?peer_addr,
-            "New client connection"
-        );
-
-        SshHandler::with_rate_limiters(
-            peer_addr,
-            Arc::clone(&self.config),
-            Arc::clone(&self.sessions),
-            self.rate_limiter.clone(),
-            self.auth_rate_limiter.clone(),
-        )
-    }
-
-    fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
-        if is_client_disconnect_error(&error) {
-            tracing::debug!(
-                error = %error,
-                "Session ended by client disconnect"
-            );
-        } else {
-            tracing::error!(
-                error = %error,
-                "Session error"
-            );
-        }
-    }
-}
-
-/// Whether a session error is an ordinary client-side disconnect (abrupt
-/// client exit, network cut) rather than a server fault. Logging these expected
-/// disconnects at ERROR would create operational noise. russh's `Error::IO` is
-/// `#[error(transparent)]`, which forwards `source()` past the contained
-/// io::Error, so the io::Error never appears in the anyhow chain on its own;
-/// it has to be matched through `russh::Error` as well.
-fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
-    fn is_disconnect_io(io: &std::io::Error) -> bool {
-        matches!(
-            io.kind(),
-            std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::UnexpectedEof
-        )
-    }
-    error.chain().any(|cause| {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            return is_disconnect_io(io);
-        }
-        if let Some(russh_error) = cause.downcast_ref::<russh::Error>() {
-            return matches!(russh_error, russh::Error::IO(io) if is_disconnect_io(io));
-        }
-        false
-    })
 }
 
 /// Load an SSH host key from a file.
@@ -759,25 +646,5 @@ mod tests {
         }
 
         assert_eq!(server.session_count().await, 1);
-    }
-
-    #[test]
-    fn client_disconnect_errors_are_classified() {
-        // russh wraps disconnect I/O errors in its transparent `IO` variant.
-        let reset = anyhow::Error::from(russh::Error::IO(std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset,
-        )));
-        assert!(is_client_disconnect_error(&reset));
-
-        // A bare io::Error in the chain must be recognized too.
-        let pipe = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        assert!(is_client_disconnect_error(&pipe));
-
-        // Genuine server faults stay at ERROR.
-        let decrypt = anyhow::Error::from(russh::Error::DecryptionError);
-        assert!(!is_client_disconnect_error(&decrypt));
-        let denied =
-            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(!is_client_disconnect_error(&denied));
     }
 }

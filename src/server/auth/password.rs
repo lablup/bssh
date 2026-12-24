@@ -170,12 +170,6 @@ impl PasswordVerifier {
                         users.insert(user.name.clone(), user);
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "Users file not found, using only inline users"
-                    );
-                }
                 Err(e) => {
                     return Err(e)
                         .with_context(|| format!("Failed to read users file: {}", path.display()));
