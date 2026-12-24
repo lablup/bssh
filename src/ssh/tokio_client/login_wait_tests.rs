@@ -346,8 +346,10 @@ async fn others_may_ask_if_the_second_connection_takes_too_long() {
     let (result, waited) = on_own_terminal(async { tokio::join!(login, other) }).await;
     result.unwrap();
     assert_eq!(count.into_inner(), 2);
+    // The time for the turn started shortly before `other` looked at the clock.
+    let least = KEPT_TURN - Duration::from_secs(1);
     assert!(
-        (KEPT_TURN..KEPT_TURN * 2).contains(&waited),
+        (least..KEPT_TURN * 2).contains(&waited),
         "{waited:?} is not the time for which the turn is kept"
     );
 }
