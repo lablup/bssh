@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bssh refuses session, X11, direct-tcpip and direct-streamlocal channels that a server opens. They used to be accepted and kept without a use. Remote and agent forwarding are not affected (#400).
 - **A pattern of `--exclude` or `-x` without a wildcard means the whole name of a host, as in pdsh.** `-x node1` also left out `node10`. A warning lists hosts that have the pattern as a part of their names and are used now. `'*node1*'` gives the old result. The same applies to `--filter` (#417).
 - **A pattern of `--filter`, `--exclude` or `-x` that matches no host is an error with status 1** before any connection. `--exclude` with a typing error ran the command on the host that should be left out. Of the entries of a file, one has to match. `--exclude 'web[12]'` is an error if it is not clear whether `web12` or `web1` and `web2` are meant (#417).
-- **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. The README has the order (#417).
+- **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. `Host *` counts too, but `config.yaml` wins. The README has the order (#417).
 - Files in `--output-dir` have the user in their names if hosts have the same address and port. It was a number (#417).
 - `upload` refuses two files with the same target, and `upload -r` and `download -r` use SFTP only, so they need no shell on the host. `download` of a directory without `-r` is an error that names the option (#417).
 - Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `AtPath` and `SameLocalName`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
@@ -241,9 +241,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `upload` creates missing directories of the destination, as its help says, and shows the reason if it cannot. The summary of a transfer counts hosts and files separately (#417).
 - A warning has the number of links and special files that `upload -r` and `download -r` leave out. An error in a directory names the file. Downloading a pipe or a device is an error, instead of an empty file or a timeout (#417).
 - Files without a size, such as those in `/proc`, are downloaded completely. The local file was empty, and the download was reported as a success (#417).
+- **`--exclude` and `-x` leave out a host under all its names.** With `-w a1,a2 -x a1`, the command ran on `a2` also if ssh_config gives both names the same address and port. A warning lists such hosts. Other forms of an address, such as `127.1`, and names with a dot at the end are recognized (#417).
+- A warning lists hosts that a wildcard such as `'*2'` leaves out only because of their port or user. `--filter Alice@host` does not mean `alice@host` any more (#417).
 - `-q` of the pdsh mode prints exactly the hosts that a run uses. It resolved them on its own, and could leave out hosts that the run did not (#417).
-- A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names (#417).
-- `--stream` and the TUI show the port, and if needed the user, of hosts with the same address (#417).
+- A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names, and so is port 0 (#417).
+- `--stream` and the TUI show the port of hosts with the same address, and if needed the user and the name as given (#417).
 - `ping`, `network-ping`, `list`, `cache-stats`, `upload` and `download` end with status 141 instead of a panic if standard output is closed, as by `| head`. Transfers are finished first (#417).
 - Wrong examples in the documentation are corrected, and a test runs all examples with lists of hosts (#417).
 

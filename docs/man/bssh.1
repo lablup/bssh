@@ -410,7 +410,7 @@ IPv6 address literals must be enclosed in brackets. They may have a zone, as in 
 .TP
 .BR \-\-cluster " " \fICLUSTER\fR
 Cluster name from the bssh configuration file.
-The port and the user of a node each come from the first of these that has a value: the entry of the node, the command line (\-p, \-l, \-o Port and \-o User), the cluster, the defaults section, ssh_config for the name of the entry, and then port 22 and the local user. HostName of ssh_config applies to the name of the entry. The nodes of Backend.AI keep their user and port.
+The port and the user of a node each come from the first of these that has a value: the entry of the node, the command line (\-p, \-l, \-o Port and \-o User), the cluster, the defaults section, ssh_config for the name of the entry, and then port 22 and the local user. HostName of ssh_config applies to the name of the entry. Blocks such as \fBHost *\fR count too, so write the port and the user in the configuration file if a node must not take them from there. The nodes of Backend.AI keep their user and port.
 
 .TP
 .BR \-\-config " " \fIFILE\fR
@@ -510,6 +510,10 @@ A pattern of \fB\-\-filter\fR, \fB\-\-exclude\fR or \fB-x\fR is compared with th
 \fB\-\-filter\fR looks at the address only if the pattern matches no name as you wrote it, or has a user or a port. \fB\-\-exclude\fR and \fB-x\fR always look at both. ssh_config is not evaluated for a host that is left out by its name, so an error or a \fBMatch exec\fR command for it does not matter.
 .IP \[bu] 2
 A pattern without a wildcard means the whole name, in upper or lower case. \fBnode1\fR does not mean \fBnode10\fR, but \fB'*node1*'\fR does. If hosts remain that have the pattern of \fB\-\-exclude\fR or \fB-x\fR as a part of their names, a warning lists them.
+.IP \[bu] 2
+A host that is excluded by one name is left out under its other names too: if another host of the list has the same address and port, and the same jump host and proxy, a warning lists it. A pattern with a user, as in \fBuser@web1\fR, means only the logins of this user. bssh compares addresses in all their forms, such as \fB127.1\fR and \fB127.0.0.1\fR, but does not ask DNS. A name and its address are the same host only if ssh_config or \fBconfig.yaml\fR says so.
+.IP \[bu] 2
+An exclusion with a wildcard is also compared with \fBuser@name:port\fR as a whole, so \fB'*2'\fR leaves out all hosts with port 22. A warning lists them. \fB'*@*2:*'\fR compares each part separately. A filter compares the user and the port only if the pattern has \fB@\fR or \fB:\fR, and tells upper and lower case of the user apart.
 .IP \[bu] 2
 A pattern that matches no host is an error with status 1 before any connection. An entry of a file may match none, but one entry of the file has to match.
 .IP \[bu] 2

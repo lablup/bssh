@@ -62,6 +62,7 @@ pub use error::HostlistError;
 pub use expander::{expand_host_spec, expand_hostlist};
 pub use list::{HostLists, parse_host};
 pub use parser::{HostPattern, parse_host_pattern};
+pub(crate) use select::comparable;
 pub use select::{HostSelector, Selection};
 
 /// Check if a pattern is a hostlist expression (contains numeric range brackets)

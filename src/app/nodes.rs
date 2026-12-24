@@ -14,13 +14,18 @@
 
 //! Node resolution and filtering functionality
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands},
     config::{CommandLineLogin, Config},
     hostlist::{HostLists, HostSelector, Selection, parse_host},
     node::Node,
-    ssh::{SshConfig, ssh_config::HostToEvaluate},
+    ssh::{
+        SshConfig,
+        ssh_config::{HostToEvaluate, SshHostConfig},
+    },
 };
 
 /// The node that `[user@]host[:port]` names, without ssh_config.
@@ -253,10 +258,55 @@ pub async fn resolve_nodes(
         cluster_name = Some(name.to_string());
     }
 
-    let nodes = select_nodes(given, ssh_config, nodes).await?;
+    // A connection that the command line leads elsewhere does so for all nodes.
+    let is_one_way =
+        cli.jump_hosts.is_some() || matches!(cli.command, Some(Commands::NetworkPing { .. }));
+    let way = |index: usize, settings: &SshHostConfig| {
+        if is_one_way {
+            return Way::default();
+        }
+        let is_set = |value: &String| !value.is_empty() && !value.eq_ignore_ascii_case("none");
+        let way = Way {
+            jump_host: None,
+            proxy_jump: settings.proxy_jump.clone().filter(is_set),
+            proxy_command: settings.proxy_command.clone().filter(is_set),
+        };
+        if settings.proxy_jump.is_some() || settings.proxy_command.is_some() {
+            return way;
+        }
+        let jump_host = config.configured_jump_host(cluster_name.as_deref(), index);
+        let jump_host = jump_host.ok().flatten().map(|jump_host| jump_host.hosts);
+        Way {
+            jump_host: jump_host.filter(is_set),
+            ..way
+        }
+    };
+    let nodes = select_nodes(given, ssh_config, nodes, way).await?;
     let nodes =
         with_configured_jump_hosts(cli, config, ssh_config, cluster_name.as_deref(), nodes)?;
     Ok((nodes, cluster_name))
+}
+
+/// How a connection gets to an address, which can be another host elsewhere.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+struct Way {
+    jump_host: Option<String>,
+    proxy_jump: Option<String>,
+    proxy_command: Option<String>,
+}
+
+impl Way {
+    /// Whether the proxy only gets the address and the port. With another token,
+    /// such as `%n`, it can lead to another host for each name.
+    fn depends_on_address_only(&self) -> bool {
+        let mut texts = [&self.proxy_jump, &self.proxy_command]
+            .into_iter()
+            .flatten();
+        texts.all(|text| {
+            let text = text.replace("%%", "").replace("%h", "").replace("%p", "");
+            !text.contains('%')
+        })
+    }
 }
 
 /// The nodes that the filter keeps and that are not excluded, resolved, with their
@@ -269,6 +319,7 @@ async fn select_nodes(
     given: &GivenHosts,
     ssh_config: &SshConfig,
     mut nodes: Vec<Node>,
+    way: impl Fn(usize, &SshHostConfig) -> Way,
 ) -> Result<Vec<(usize, Node)>> {
     if nodes.is_empty() {
         // The caller says that there are no hosts.
@@ -288,30 +339,59 @@ async fn select_nodes(
     }
     let needs_all = filter.as_mut().is_some_and(Selection::finish_names);
 
-    let mut is_wanted: Vec<_> = is_excluded
+    let is_wanted: Vec<_> = is_excluded
         .iter()
         .zip(&is_kept)
         .map(|(is_excluded, is_kept)| !is_excluded && (*is_kept || needs_all))
         .collect();
-    loop {
-        let resolved = resolve(&mut nodes, &is_wanted, ssh_config).await?;
-        for index in resolved {
-            let node = &nodes[index];
-            is_excluded[index] |= is_meant(&mut exclude, node);
-            is_kept[index] |= is_meant(&mut filter, node);
-        }
-        // Both options are compared with all hosts, so that a pattern of
-        // `--exclude` for a host that the filter has left out is no mistake.
-        let is_open = exclude.as_ref().is_some_and(Selection::has_unused_item);
-        let is_left = |(is_excluded, is_wanted): (&bool, &bool)| !is_excluded && !is_wanted;
-        if !is_open || !is_excluded.iter().zip(&is_wanted).any(is_left) {
-            break;
-        }
-        is_wanted = is_excluded.iter().map(|is_excluded| !is_excluded).collect();
+    resolve(&mut nodes, &is_wanted, ssh_config).await?;
+    for (index, node) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| is_wanted[*index])
+    {
+        is_excluded[index] |= is_meant(&mut exclude, node);
+        is_kept[index] |= is_meant(&mut filter, node);
     }
 
+    // What `--exclude` means among the others, too: a pattern for a host that the
+    // filter has left out is no mistake, and an excluded host can have another name.
+    let mut excluded_hosts = Vec::new();
+    if let Some(exclude) = &mut exclude {
+        let unresolved = nodes.iter().filter(|node| !node.is_resolved()).cloned();
+        let previews = ssh_config.preview_nodes(unresolved.collect()).await;
+        let mut previews = previews.into_iter();
+        for (index, node) in nodes.iter().enumerate() {
+            let (node, settings) = if !node.is_resolved() {
+                match previews.next().flatten() {
+                    Some(preview) => preview,
+                    None => continue,
+                }
+            } else if is_excluded[index] {
+                (node.clone(), ssh_config.find_node_config(node))
+            } else {
+                continue;
+            };
+            is_excluded[index] |= exclude.means(&node);
+            if is_excluded[index] {
+                let is_one_user = exclude.means_one_user(&node);
+                excluded_hosts.push((node, is_one_user, way(index, &settings)));
+            }
+        }
+    }
     for selection in [&filter, &exclude].into_iter().flatten() {
         selection.check(&nodes)?;
+    }
+    let excluded_by_pattern: Vec<_> = nodes
+        .iter()
+        .zip(&is_excluded)
+        .filter(|(_, is_excluded)| **is_excluded)
+        .map(|(node, _)| node)
+        .collect();
+    if let Some(exclude) = &given.exclude {
+        for message in exclude.login_matches(&excluded_by_pattern) {
+            bssh::warningln!("Warning: {message}");
+        }
     }
     let kept = is_kept.iter().filter(|is_kept| **is_kept).count();
     // Each pattern matches a host, unless the patterns come from a file.
@@ -319,11 +399,19 @@ async fn select_nodes(
         kept > 0 || filter.is_none(),
         "No hosts matched the patterns of --filter"
     );
-    let left: Vec<_> = nodes
+    let mut left: Vec<_> = nodes
         .into_iter()
         .enumerate()
         .filter(|(index, _)| is_kept[*index] && !is_excluded[*index])
         .collect();
+    let other_names = take_other_names(ssh_config, &mut left, &excluded_hosts, way);
+    if let Some(message) = given
+        .exclude
+        .as_ref()
+        .and_then(|exclude| exclude.other_names(&other_names))
+    {
+        bssh::warningln!("Warning: {message}");
+    }
     anyhow::ensure!(
         !left.is_empty() || exclude.is_none(),
         "All {kept} hosts were excluded"
@@ -337,13 +425,46 @@ async fn select_nodes(
     Ok(left)
 }
 
-/// Resolve the `nodes` at the positions where `is_wanted` is set, unless they are
-/// already. Returns the positions.
-async fn resolve(
-    nodes: &mut [Node],
-    is_wanted: &[bool],
+/// Take out the `nodes` that are one of the `excluded` hosts under another name: the
+/// same address and port, reached in the same way. The second value of an
+/// excluded host tells whether only its user is meant.
+fn take_other_names(
     ssh_config: &SshConfig,
-) -> Result<Vec<usize>> {
+    nodes: &mut Vec<(usize, Node)>,
+    excluded: &[(Node, bool, Way)],
+    way: impl Fn(usize, &SshHostConfig) -> Way,
+) -> Vec<Node> {
+    let mut hosts: HashMap<_, Vec<_>> = HashMap::new();
+    for (node, is_one_user, way) in excluded {
+        if way.depends_on_address_only() {
+            let user = is_one_user.then_some(node.username.as_str());
+            hosts.entry((node.endpoint(), way)).or_default().push(user);
+        }
+    }
+    let mut other_names = Vec::new();
+    if hosts.is_empty() {
+        return other_names;
+    }
+    nodes.retain(|(index, node)| {
+        let way = way(*index, &ssh_config.find_node_config(node));
+        let users = hosts.get(&(node.endpoint(), &way));
+        let is_other_name = users.is_some_and(|users| {
+            let is_meant = |user: &Option<&str>| {
+                user.is_none_or(|user| user.eq_ignore_ascii_case(&node.username))
+            };
+            users.iter().any(is_meant)
+        });
+        if is_other_name {
+            other_names.push(node.clone());
+        }
+        !is_other_name
+    });
+    other_names
+}
+
+/// Resolve the `nodes` at the positions where `is_wanted` is set, unless they are
+/// already.
+async fn resolve(nodes: &mut [Node], is_wanted: &[bool], ssh_config: &SshConfig) -> Result<()> {
     let positions: Vec<_> = (0..nodes.len())
         .filter(|index| is_wanted[*index] && !nodes[*index].is_resolved())
         .collect();
@@ -355,5 +476,5 @@ async fn resolve(
     for index in &positions {
         nodes[*index] = nodes[*index].clone().resolve(ssh_config)?;
     }
-    Ok(positions)
+    Ok(())
 }

@@ -366,6 +366,8 @@ A pattern of `--filter`, `--exclude` or `-x` is compared with the name of each h
 
 - `--filter` looks at the address only if the pattern matches no name as you wrote it, or has a user or a port. `--exclude` and `-x` always look at both. ssh_config is not evaluated for a host that is left out by its name, so an error or a `Match exec` command for it does not matter.
 - A pattern without a wildcard means the whole name, in upper or lower case. `node1` does not mean `node10`, but `'*node1*'` does. If hosts remain that have the pattern of `--exclude` or `-x` as a part of their names, a warning lists them.
+- A host that is excluded by one name is left out under its other names too: if another host of the list has the same address and port, and the same jump host and proxy, a warning lists it. A pattern with a user, as in `user@web1`, means only the logins of this user. bssh compares addresses in all their forms, such as `127.1` and `127.0.0.1`, but does not ask DNS. A name and its address are the same host only if ssh_config or `config.yaml` says so.
+- An exclusion with a wildcard is also compared with `user@name:port` as a whole, so `'*2'` leaves out all hosts with port 22. A warning lists them. `'*@*2:*'` compares each part separately. A filter compares the user and the port only if the pattern has `@` or `:`, and tells upper and lower case of the user apart.
 - A pattern that matches no host is an error with status 1 before any connection. An entry of a file may match none, but one entry of the file has to match.
 - Brackets with numbers are ranges: `web[1,2]` means `web1` and `web2`, and `web[12]` means `web12`. If `--filter` or `--exclude` has the latter and there is a `web1` or `web2`, bssh asks for a clear form with an error. Other brackets, as in `web[a-c]`, are sets of characters.
 
@@ -920,7 +922,7 @@ The first of these that has a value sets the port of a node of `--cluster`, and 
 5. ssh_config, for the name that the entry has
 6. Port 22 and the local user
 
-`HostName` of ssh_config also applies to the name of the entry. The nodes of Backend.AI keep their user and port.
+`HostName` of ssh_config also applies to the name of the entry. Blocks such as `Host *` count too, so write the port and the user in `config.yaml` if a node must not take them from there. The nodes of Backend.AI keep their user and port.
 
 ### Backend.AI Multi-node Session Support
 

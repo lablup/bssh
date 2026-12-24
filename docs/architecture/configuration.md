@@ -149,7 +149,7 @@ The first of these that has a value counts, for the port and the user separately
 5. ssh_config, for the name that the entry has
 6. Port 22 and the local user
 
-`Config::resolve_nodes` skips the defaults of the file if the command line has a value, and `Node::resolve` completes the node with ssh_config, which includes the command line, as for the hosts of `-H`. `HostName` applies to the name of the entry. The nodes of Backend.AI keep their user and port.
+Blocks such as `Host *` count too. `Config::resolve_nodes` skips the defaults of the file if the command line has a value, and `Node::resolve` completes the node with ssh_config, which includes the command line, as for the hosts of `-H`. `HostName` applies to the name of the entry. Tokens such as `%r` and `%p` have the user and port of this order. The nodes of Backend.AI keep their user and port.
 
 ### Jump Host Resolution
 

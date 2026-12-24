@@ -453,6 +453,223 @@ async fn a_host_is_left_out_by_its_name_and_its_address() {
 }
 
 /// Each of these needs its own list of hosts, or gets it in its own way.
+/// A machine that is named twice is left out twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_is_left_out_under_all_its_names() {
+    let setup = Setup::new(&["a1", "b1"]).await;
+    let [port, other_port] = setup.ports[..] else {
+        unreachable!()
+    };
+    setup.write(
+        "config.yaml",
+        "clusters:\n  web:\n    nodes: [a1, alias, b1]\n  far:\n    nodes: [{host: a1, jump_host: gate}, alias, b1]\n",
+    );
+    let host = |names: &str, port: u16, more: &str| {
+        format!("Host {names}\n  HostName 127.0.0.1\n  Port {port}\n{more}")
+    };
+    setup.ssh_config(&format!(
+        "{}{}{}{}Host *\n  User tester",
+        host("a1 alias", port, ""),
+        host("b1", other_port, ""),
+        host("other", port, "  User other\n"),
+        host("tunnel", port, "  ProxyCommand nc %h %p # %n\n"),
+    ));
+    let address = format!("127.0.0.1:{port}");
+    let short = format!("127.1:{port}");
+    let mapped = format!("[::ffff:127.0.0.1]:{port}");
+    let hosts = format!("a1,alias,{address},b1");
+    // The hosts that remain, and those that go although no pattern names them.
+    for (hosts, exclude, expected, others) in [
+        (hosts.as_str(), "a1", &["b1"][..], &["alias", &address][..]),
+        (&hosts, "alias", &["b1"], &["a1", &address]),
+        (&hosts, "a[1]", &["b1"], &["alias", &address]),
+        (&hosts, &address, &["b1"], &[]),
+        (&hosts, "b1", &["a1", "alias", &address], &[]),
+        ("a1,alias,other,b1", "a1", &["b1"], &["alias", "other"]),
+        // With a user, only this login is meant.
+        (
+            "a1,alias,other,b1",
+            "tester@a1",
+            &["other", "b1"],
+            &["alias"],
+        ),
+        ("a1,alias,other,b1", "other@*", &["a1", "alias", "b1"], &[]),
+        (&format!("{short},b1"), &address, &["b1"], &[]),
+        (&format!("{address},b1"), &short, &["b1"], &[]),
+        (
+            &format!("{address},b1"),
+            &format!("0x7f.1:{port}"),
+            &["b1"],
+            &[],
+        ),
+        (&format!("{address},b1"), &mapped, &["b1"], &[]),
+        // The proxy may lead to another host for each name.
+        ("a1,tunnel,b1", "a1", &["tunnel", "b1"], &[]),
+    ] {
+        let query = setup
+            .run(&["--pdsh-compat", "-w", hosts, "-x", exclude, "-q"])
+            .await;
+        let what = format!("{hosts} without {exclude}: {query}");
+        let shown: Vec<_> = query.stdout.lines().collect();
+        assert_eq!(shown, expected, "{what}");
+        let warning = format!("of an excluded one: {}. ", others.join(", "));
+        assert_eq!(
+            query.stderr.contains("of an excluded one"),
+            !others.is_empty(),
+            "{what}"
+        );
+        assert!(
+            others.is_empty() || query.stderr.contains(&warning),
+            "{what}"
+        );
+        let run = setup
+            .run(&["-H", hosts, "--exclude", exclude, "true"])
+            .await;
+        let machines = expected.iter().map(|name| match *name {
+            "b1" => "b1",
+            _ => "a1",
+        });
+        if !expected.contains(&"tunnel") {
+            let mut machines: Vec<_> = machines.collect();
+            machines.sort();
+            assert_eq!(run.contacted, machines, "{what} {run}");
+        }
+    }
+    // Behind another jump host, the same address is another host.
+    for (cluster, expected) in [("web", &["b1"][..]), ("far", &["a1", "b1"])] {
+        let args = ["--config", "config.yaml", "--cluster", cluster];
+        let run = setup
+            .run(&[&args[..], &["--exclude", "a1", "true"]].concat())
+            .await;
+        assert_eq!(run.contacted, expected, "{cluster}: {run}");
+    }
+}
+
+/// Numbers that look random and are the same in each run.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: usize) -> usize {
+        // SplitMix64
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut number = self.0;
+        number = (number ^ (number >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        number = (number ^ (number >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (number ^ (number >> 31)) as usize % limit
+    }
+}
+
+/// The query of the pdsh mode, a run of it and a run of bssh use the same hosts for
+/// any lists, and none of them is one that a pattern names.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_query_shows_the_hosts_that_are_contacted() {
+    let setup = Setup::new(&["node1", "node2", "node3"]).await;
+    // The ways to write a host, with its server and its user.
+    let mut names = Vec::new();
+    let mut config = String::new();
+    for (index, (name, port)) in setup.names.iter().zip(&setup.ports).enumerate() {
+        let number = index + 1;
+        config.push_str(&format!(
+            "Host {name} db{number}\n  HostName 127.0.0.1\n  Port {port}\n"
+        ));
+        for (text, user) in [
+            (name.to_string(), "tester"),
+            (format!("db{number}"), "tester"),
+            (format!("{name}:{port}"), "tester"),
+            (format!("other@{name}"), "other"),
+            (format!("127.0.0.1:{port}"), "tester"),
+            (format!("127.1:{port}"), "tester"),
+            (format!("other@127.0.0.1:{port}"), "other"),
+        ] {
+            names.push((text, index, user));
+        }
+    }
+    setup.ssh_config(&format!("{config}Host *\n  User tester"));
+    let find = |text: &str| names.iter().find(|(name, ..)| name == text).unwrap();
+    let wildcards = [
+        "node*",
+        "*1",
+        "db?",
+        "other@*",
+        "*@node2:*",
+        "node[1,3]",
+        "db[1-2]",
+    ];
+    let seed = std::env::var("BSSH_TEST_SEED").map_or(417, |seed| seed.parse().unwrap());
+    let mut numbers = Numbers(seed);
+    let mut outcomes = [0; 3];
+    for _ in 0..40 {
+        let count = 1 + numbers.below(6);
+        let hosts: Vec<_> = (0..count)
+            .map(|_| &names[numbers.below(names.len())])
+            .collect();
+        let excluded: Vec<_> = (0..numbers.below(3))
+            .map(|_| match numbers.below(4) {
+                0 => wildcards[numbers.below(wildcards.len())].to_string(),
+                1 => names[numbers.below(names.len())].0.clone(),
+                // Most patterns should mean one of the hosts.
+                _ => hosts[numbers.below(hosts.len())].0.clone(),
+            })
+            .collect();
+        let list: Vec<_> = hosts.iter().map(|(name, ..)| name.as_str()).collect();
+        let list = list.join([",", ", "][numbers.below(2)]);
+        let (mut bssh, mut pdsh) = (vec!["-H", &list], vec!["--pdsh-compat", "-w", &list]);
+        for pattern in &excluded {
+            bssh.extend(["--exclude", pattern]);
+            pdsh.extend(["-x", pattern]);
+        }
+        let what = format!("{pdsh:?}, seed {seed}");
+
+        let query = setup.run(&[&pdsh[..], &["-q"]].concat()).await;
+        assert!(query.contacted.is_empty(), "{what}: {query}");
+        let shown: Vec<_> = query.stdout.lines().map(find).collect();
+        let mut expected: Vec<_> = shown.iter().map(|host| setup.names[host.1]).collect();
+        expected.sort();
+        assert_eq!(
+            query.code,
+            Some(i32::from(shown.is_empty())),
+            "{what}: {query}"
+        );
+        for args in [bssh, pdsh] {
+            let run = setup.run(&[&args[..], &["true"]].concat()).await;
+            assert_eq!(run.contacted, expected, "{args:?}: {query}\n{run}");
+            assert_eq!(run.code, query.code, "{args:?}: {query}\n{run}");
+        }
+
+        let plain = excluded
+            .iter()
+            .filter(|pattern| !pattern.contains(['*', '?', '[']));
+        let is_left_out = |server: usize, user: &str| {
+            plain.clone().any(|pattern| {
+                let named = find(pattern);
+                named.1 == server && (!pattern.contains('@') || named.2 == user)
+            })
+        };
+        for (name, server, user) in &shown {
+            assert!(!is_left_out(*server, user), "{name}, {what}: {query}");
+        }
+        // Nothing else is missing.
+        if !shown.is_empty() && plain.clone().count() == excluded.len() {
+            for host in &hosts {
+                let is_shown = shown.contains(host);
+                assert_ne!(
+                    is_shown,
+                    is_left_out(host.1, host.2),
+                    "{}, {what}: {query}",
+                    host.0
+                );
+            }
+        }
+        outcomes[if shown.is_empty() {
+            0
+        } else {
+            excluded.len().min(1) + 1
+        }] += 1;
+    }
+    // All kinds of lists have to appear.
+    assert!(outcomes.iter().all(|count| *count > 3), "{outcomes:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_mode_contacts_a_host_that_is_left_out() {
     let setup = Setup::new(&["a1", "b1"]).await;

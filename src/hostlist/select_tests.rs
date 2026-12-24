@@ -156,9 +156,101 @@ fn wildcards_and_ranges_select_hosts() {
 /// Such a pattern has left out `user@host:port` as a whole so far.
 #[test]
 fn an_exclusion_also_matches_the_port_without_naming_it() {
-    let nodes = [node("a", "a", 2201), node("b", "b", 22)];
-    assert_eq!(select("--exclude", &["*1"], &nodes).unwrap(), ["a"]);
-    assert!(select("--filter", &["*1"], &nodes).is_err());
+    let nodes = [
+        node("a", "a", 2201),
+        node("b", "b", 22),
+        node("c1", "c1", 22),
+    ];
+    assert_eq!(select("--exclude", &["*1"], &nodes).unwrap(), ["a", "c1"]);
+    assert_eq!(select("--filter", &["*1"], &nodes).unwrap(), ["c1"]);
+
+    // The user is told why.
+    let selector = selector("--exclude", &["*1", "a*"]).unwrap();
+    let all: Vec<_> = nodes.iter().collect();
+    let messages = selector.login_matches(&all);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("'*1' is also compared") && messages[0].contains(": a."));
+    // All users are called `admin`.
+    assert!(messages[1].contains("'a*' is also compared") && messages[1].contains(": b, c1."));
+    assert_eq!(select("--exclude", &["*@*1:*"], &nodes).unwrap(), ["c1"]);
+}
+
+#[test]
+fn a_filter_tells_the_case_of_users_apart() {
+    let nodes = [node("a", "a", 22)];
+    for pattern in ["Admin@a", "Admin@*", "[A-Z]*@a"] {
+        assert!(select("--filter", &[pattern], &nodes).is_err(), "{pattern}");
+        assert_eq!(select("--exclude", &[pattern], &nodes).unwrap(), ["a"]);
+    }
+    for pattern in ["admin@A", "admin@A:22", "adm*@[A]", "*@A:2?"] {
+        assert_eq!(excluded(&[pattern], &nodes), ["a"], "{pattern}");
+    }
+    // Host names have no case.
+    assert!(select("--filter", &["[!A]"], &nodes).is_err());
+}
+
+#[test]
+fn an_address_is_the_same_in_each_form() {
+    for (names, other) in [
+        (
+            &[
+                "127.0.0.1",
+                "127.1",
+                "0x7f.0.0.1",
+                "0177.1",
+                "2130706433",
+                "::ffff:7f00:1",
+            ][..],
+            "127.0.0.2",
+        ),
+        (&["10.0.0.8", "10.8", "10.0.8", "10.0.0.010"], "10.0.0.10"),
+        (&["::1", "0:0::1", "0:0:0:0:0:0:0:1"], "::2"),
+        (&["FE80::A%en0", "fe80:0::a%en0"], "fe80::a%en1"),
+        (
+            &["web1.example.com", "WEB1.example.com."],
+            "web10.example.com",
+        ),
+    ] {
+        for name in names {
+            for pattern in names {
+                let nodes = named(&[*name, other]);
+                let pattern = match pattern.contains(':') {
+                    true => format!("[{pattern}]"),
+                    false => pattern.to_string(),
+                };
+                assert_eq!(excluded(&[&pattern], &nodes), [*name], "{pattern}");
+            }
+        }
+    }
+    for text in [
+        "",
+        ".",
+        "1.2.3.4.5",
+        "256.1",
+        "1.2.3.256",
+        "1.2.65536",
+        "08",
+        "0x",
+        "+1",
+        "1..2",
+        "4294967296",
+    ] {
+        assert_eq!(comparable(&format!("{text}x")), format!("{text}x"));
+        assert_eq!(parse_short_ipv4(text), None, "{text}");
+    }
+}
+
+#[test]
+fn a_wildcard_matches_the_usual_form_of_a_name() {
+    let nodes = named(&["web1.example.com.", "FE80:0::1", "127.1"]);
+    for (pattern, name) in [
+        ("*.com", "web1.example.com."),
+        ("*.com.", "web1.example.com."),
+        ("fe80::?", "FE80:0::1"),
+        ("127.0.0.*", "127.1"),
+    ] {
+        assert_eq!(excluded(&[pattern], &nodes), [name], "{pattern}");
+    }
 }
 
 #[test]

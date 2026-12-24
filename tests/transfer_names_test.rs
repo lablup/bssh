@@ -753,6 +753,15 @@ async fn nodes_with_the_same_address_have_their_own_labels() {
         let line = format!("[{user}@127.0.0.1:{a}] out");
         assert!(outcome.1.contains(&line), "{outcome:#?}");
     }
+    // An alias has the address, port and user of another name.
+    let hosts = format!("a,127.0.0.1:{a}");
+    let outcome = setup
+        .run(&["-H", &hosts, "-l", "x", "--stream", "both"])
+        .await;
+    for name in ["a".to_string(), format!("127.0.0.1:{a}")] {
+        let line = format!("[x@127.0.0.1:{a} ({name})] out");
+        assert!(outcome.1.contains(&line), "{outcome:#?}");
+    }
     let outcome = setup.run(&["-H", "a", "--stream", "both"]).await;
     assert!(outcome.1.contains("[127.0.0.1] out"), "{outcome:#?}");
 

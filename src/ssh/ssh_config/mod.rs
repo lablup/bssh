@@ -492,7 +492,55 @@ impl SshConfig {
 
     /// Evaluate a host with these `options` of the command line.
     fn evaluate_with(&self, target: &Target, options: &[SshHostConfig]) -> Result<SshHostConfig> {
-        evaluation::evaluate(target, options, &self.sources, &self.session, &self.run)
+        let commands = evaluation::Commands::Run;
+        evaluation::evaluate(
+            target,
+            options,
+            &self.sources,
+            &self.session,
+            &self.run,
+            commands,
+        )
+    }
+
+    /// The nodes with what ssh_config says about them if no `Match exec` applies,
+    /// and the settings of each. For nodes that are not used: no command runs, and
+    /// an error only means that nothing is known.
+    pub async fn preview_nodes(&self, nodes: Vec<Node>) -> Vec<Option<(Node, SshHostConfig)>> {
+        let config = self.clone();
+        let count = nodes.len();
+        let preview = run_blocking(move || {
+            let options: Vec<_> = config.command_line().cloned().collect();
+            Ok(nodes
+                .into_iter()
+                .map(|node| config.preview_node(node, &options))
+                .collect())
+        });
+        preview.await.unwrap_or_else(|_| vec![None; count])
+    }
+
+    fn preview_node(&self, node: Node, options: &[SshHostConfig]) -> Option<(Node, SshHostConfig)> {
+        let target = Target {
+            host: node.config_host().to_string(),
+            user: node.config_user().map(str::to_string),
+            port: node.config_port(),
+            ..Default::default()
+        };
+        let settings = evaluation::evaluate(
+            &target,
+            options,
+            &self.sources,
+            &self.session,
+            &self.run,
+            evaluation::Commands::Skip,
+        )
+        .ok()?;
+        let destination = (
+            resolver::effective_hostname(&settings, &target.host),
+            target.user.or_else(|| settings.user.clone()),
+            target.port.or(settings.port).unwrap_or(22),
+        );
+        Some((node.with_destination(destination), settings))
     }
 
     /// The settings of a destination, with the user and port that were given for

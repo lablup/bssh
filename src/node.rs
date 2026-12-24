@@ -18,7 +18,9 @@ use std::fmt;
 use anyhow::{Context, Result};
 
 use crate::config::get_current_username;
+use crate::hostlist::comparable;
 use crate::ssh::SshConfig;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::utils::sanitize::is_ipv6_address;
 
 /// Parsed components of a `[user@]host[:port]` node specification.
@@ -55,7 +57,7 @@ pub fn parse_node_spec(node_str: &str) -> Result<NodeSpec<'_>> {
             let port_str = suffix
                 .strip_prefix(':')
                 .context("Unexpected text after bracketed IPv6 address")?;
-            Some(port_str.parse::<u16>().context("Invalid port number")?)
+            Some(parse_port(port_str)?)
         };
 
         return Ok(NodeSpec { user, host, port });
@@ -66,13 +68,19 @@ pub fn parse_node_spec(node_str: &str) -> Result<NodeSpec<'_>> {
     }
 
     let (host, port) = if let Some((host, port_str)) = host_part.rsplit_once(':') {
-        let port = port_str.parse::<u16>().context("Invalid port number")?;
-        (host, Some(port))
+        (host, Some(parse_port(port_str)?))
     } else {
         (host_part, None)
     };
 
     Ok(NodeSpec { user, host, port })
+}
+
+fn parse_port(text: &str) -> Result<u16> {
+    let port = text.parse::<u16>().context("Invalid port number")?;
+    // No server listens there. `-p` refuses it too.
+    anyhow::ensure!(port != 0, "Invalid port number: 0");
+    Ok(port)
 }
 
 /// The jump host that the configuration file of bssh gives a node.
@@ -144,17 +152,24 @@ impl Node {
 
     /// Take the address from ssh_config, and the user and the port if they are not
     /// given. This evaluates the host.
-    pub fn resolve(mut self, ssh_config: &SshConfig) -> Result<Self> {
-        let (address, user, port) = ssh_config.resolve_destination(
+    pub fn resolve(self, ssh_config: &SshConfig) -> Result<Self> {
+        let destination = ssh_config.resolve_destination(
             self.config_host(),
             self.config_user(),
             self.config_port(),
         )?;
+        Ok(self.with_destination(destination))
+    }
+
+    pub(crate) fn with_destination(
+        mut self,
+        (address, user, port): (String, Option<String>, u16),
+    ) -> Self {
         self.host = address;
         self.port = port;
         self.username = user.unwrap_or(self.username);
         self.is_resolved = true;
-        Ok(self)
+        self
     }
 
     /// Whether the address, the user and the port are those of the login. Before,
@@ -218,12 +233,16 @@ impl Node {
     }
 
     /// Give nodes with the same address a label with the port, and also with the
-    /// user if the port is the same too.
+    /// user if the port is the same too. If this is still the same, for example
+    /// with two aliases in ssh_config, the name as given follows.
     pub fn tell_apart(nodes: &mut [Self]) {
         let mut addresses = HashMap::new();
         let mut ports = HashMap::new();
+        let mut logins = HashMap::new();
         for node in nodes.iter() {
             let address = node.host.to_lowercase();
+            let login = (address.clone(), node.port, node.username.clone());
+            *logins.entry(login).or_insert(0) += 1;
             *ports.entry((address.clone(), node.port)).or_insert(0) += 1;
             *addresses.entry(address).or_insert(0) += 1;
         }
@@ -231,10 +250,12 @@ impl Node {
             let address = node.host.to_lowercase();
             node.label = if addresses[&address] == 1 {
                 None
-            } else if ports[&(address, node.port)] == 1 {
+            } else if ports[&(address.clone(), node.port)] == 1 {
                 Some(node.address())
-            } else {
+            } else if logins[&(address, node.port, node.username.clone())] == 1 {
                 Some(node.to_string())
+            } else {
+                Some(format!("{node} ({})", escape_field(node.given_name())))
             };
         }
     }
@@ -266,6 +287,11 @@ impl Node {
     /// `ssh -p`. Without one, it is the `Port` of ssh_config or 22.
     pub fn config_port(&self) -> Option<u16> {
         (!self.has_default_port).then_some(self.port)
+    }
+
+    /// The address and the port, in a form that is equal for all ways to write them.
+    pub fn endpoint(&self) -> (String, u16) {
+        (comparable(&self.host), self.port)
     }
 
     pub fn parse(node_str: &str, default_user: Option<&str>) -> Result<Self> {
@@ -398,6 +424,20 @@ mod tests {
             labels(&["a:1", "a:2", "v@A:2", "[::1]:1", "[::1]:2", "b"]),
             ["a:1", "u@a:2", "v@A:2", "[::1]:1", "[::1]:2", "b"]
         );
+        let mut nodes = ["one", "two"].map(|name| {
+            Node::new("a".to_string(), 22, "u".to_string()).with_original_host(name.to_string())
+        });
+        Node::tell_apart(&mut nodes);
+        assert_eq!(nodes[0].label(), "u@a:22 (one)");
+        assert_eq!(nodes[1].label(), "u@a:22 (two)");
+    }
+
+    #[test]
+    fn port_zero_is_no_port() {
+        for text in ["a:0", "u@a:00", "[::1]:0"] {
+            let error = Node::parse(text, None).unwrap_err();
+            assert!(error.to_string().contains("Invalid port number"), "{error}");
+        }
     }
 
     #[test]

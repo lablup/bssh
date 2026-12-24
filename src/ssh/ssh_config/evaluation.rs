@@ -138,6 +138,14 @@ impl Target {
     }
 }
 
+/// Whether a `Match exec` command may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Commands {
+    Run,
+    /// Without a result that is known already, the block does not apply.
+    Skip,
+}
+
 /// Evaluate `sources` for `target`. `options` are the blocks of the command line
 /// that apply to it.
 pub(super) fn evaluate(
@@ -146,6 +154,7 @@ pub(super) fn evaluate(
     sources: &[ConfigSource],
     session: &SessionContext,
     run: &RunResults,
+    commands: Commands,
 ) -> Result<SshHostConfig> {
     let mut config = SshHostConfig {
         proxy_jump: target.previous_jump_host.clone(),
@@ -169,6 +178,7 @@ pub(super) fn evaluate(
         given_user,
         session,
         run,
+        commands,
         config,
         final_host: None,
         requests_final: false,
@@ -198,6 +208,7 @@ struct Evaluation<'a> {
     given_user: Option<String>,
     session: &'a SessionContext,
     run: &'a RunResults,
+    commands: Commands,
     /// The settings obtained so far.
     config: SshHostConfig,
     /// The name of the host in the final pass.
@@ -342,6 +353,9 @@ impl Evaluation<'_> {
         let expanded = self.trusted_tokens()?.expand(command)?;
         if let Some(result) = self.session.exec_results.get(&expanded) {
             return Ok(*result);
+        }
+        if self.commands == Commands::Skip {
+            return Ok(false);
         }
         let result = self.run.commands.get_or_compute(expanded.clone(), || {
             execute_match_command(&expanded).map_err(SharedError::from)
