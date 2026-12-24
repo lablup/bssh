@@ -36,6 +36,7 @@ use super::proxy_command::{
 };
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
+use crate::jump::JumpHost;
 use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -250,7 +251,8 @@ impl Default for SshConnectionConfig {
 /// [`resolve_for_host`](Self::resolve_for_host) at the last responsible moment
 /// so `Host <name>` blocks apply to the actual destination instead of a
 /// once-per-dispatch fallback. A `JumpHostChain` resolves its jump hosts in the
-/// same way, but without a `HostKeyAlias` from the command line.
+/// same way, but without the `HostName`, `User`, `Port` and `HostKeyAlias` of the
+/// command line, which mean the destination.
 #[derive(Debug, Clone, Default)]
 pub struct SshConnectionConfigResolver {
     fixed_config: Option<SshConnectionConfig>,
@@ -426,18 +428,33 @@ impl SshConnectionConfigResolver {
         self.resolve(hostname, host_config, self.cli_host_key_alias.clone())
     }
 
-    /// Resolve the settings of a jump host. As in OpenSSH, a command-line
-    /// `HostKeyAlias` means the destination, so a jump host has only the alias
-    /// that the configuration files give it.
-    pub(crate) fn resolve_for_jump_host(&self, hostname: &str) -> SshConnectionConfig {
-        if let Some(config) = &self.fixed_config {
-            return config.clone().into_jump_host_config(hostname);
-        }
-        let host_config = self
+    /// Resolve the settings of a jump host. `user` is the one of the jump
+    /// specification, if any. As in OpenSSH, it selects `Match user` blocks, and
+    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
+    /// destination, so they are not used here.
+    ///
+    /// `Match` blocks that were already evaluated for a single destination while
+    /// the ssh_config was loaded keep that result.
+    pub fn resolve_for_jump_host(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
+        let hop = JumpHost::new(hostname.to_string(), user.map(str::to_string), None);
+        self.resolve_hop(&hop).0
+    }
+
+    /// The settings of a jump host, as in [`Self::resolve_for_jump_host`], and the
+    /// address, user and port to connect to. Both come from one lookup, so
+    /// `Match exec` runs once and selects the same blocks for both. Without an
+    /// ssh_config, the specification `hop` is returned unchanged.
+    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshConnectionConfig, JumpHost) {
+        let (host_config, endpoint) = self
             .ssh_config
             .as_ref()
-            .map(|config| config.find_host_config_for_jump_host(hostname));
-        self.resolve(hostname, host_config, None)
+            .map(|config| config.resolve_hop(hop))
+            .unzip();
+        let settings = match &self.fixed_config {
+            Some(config) => config.clone().into_jump_host_config(&hop.host),
+            None => self.resolve(&hop.host, host_config, None),
+        };
+        (settings, endpoint.unwrap_or_else(|| hop.clone()))
     }
 
     /// Combine the ssh_config settings of a host with the other sources.
@@ -450,10 +467,10 @@ impl SshConnectionConfigResolver {
         let keepalive_interval = self
             .cli_keepalive_interval
             .or_else(|| {
-                self.ssh_config
+                host_config
                     .as_ref()
-                    .and_then(|config| config.get_int_option(Some(hostname), "serveraliveinterval"))
-                    .map(|v| v as u64)
+                    .and_then(|config| config.server_alive_interval)
+                    .map(u64::from)
             })
             .or(self.yaml_keepalive_interval)
             .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL);
@@ -461,27 +478,25 @@ impl SshConnectionConfigResolver {
         let keepalive_max = self
             .cli_keepalive_max
             .or_else(|| {
-                self.ssh_config
+                host_config
                     .as_ref()
-                    .and_then(|config| config.get_int_option(Some(hostname), "serveralivecountmax"))
+                    .and_then(|config| config.server_alive_count_max)
                     .map(|v| v as usize)
             })
             .or(self.yaml_keepalive_max)
             .unwrap_or(DEFAULT_KEEPALIVE_MAX);
 
-        let compression = self
-            .ssh_config
+        let compression = host_config
             .as_ref()
-            .and_then(|config| config.get_compression(hostname))
+            .and_then(|config| config.compression)
             .unwrap_or(false);
 
-        let config_address_family = self
-            .ssh_config
+        let config_address_family = host_config
             .as_ref()
-            .and_then(|config| config.get_address_family(hostname));
-        let address_family = self.cli_address_family.unwrap_or_else(|| {
-            AddressFamily::resolve(false, false, config_address_family.as_deref())
-        });
+            .and_then(|config| config.address_family.as_deref());
+        let address_family = self
+            .cli_address_family
+            .unwrap_or_else(|| AddressFamily::resolve(false, false, config_address_family));
 
         let connection_attempts = host_config
             .as_ref()
@@ -771,15 +786,6 @@ impl SshConnectionConfigResolver {
             .with_rekey_limit(rekey_limit)
     }
 
-    /// Resolve an ssh_config alias used as one hop of a ProxyJump chain.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn resolve_jump_host(
-        &self,
-        alias: &str,
-    ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
-        self.ssh_config.as_ref()?.resolve_jump_host(alias)
-    }
-
     /// Warn about unimplemented ssh_config options in effect for `hosts` and
     /// for every jump host on their paths, each looked up by its alias.
     pub fn warn_unsupported_options<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) {
@@ -799,11 +805,12 @@ impl SshConnectionConfigResolver {
             {
                 // An invalid specification is reported by the connection itself.
                 let hops = crate::jump::parse_jump_hosts(&spec).unwrap_or_default();
-                jump_hosts.extend(hops.into_iter().map(|hop| hop.host));
+                jump_hosts.extend(hops.into_iter().map(|hop| (hop.host, hop.user)));
             }
         }
-        for host in jump_hosts {
-            crate::ssh::ssh_config::warn_unsupported_options(&ssh_config.find_host_config(&host));
+        for (host, user) in jump_hosts {
+            let host_config = ssh_config.find_host_config_for_jump_host(&host, user.as_deref());
+            crate::ssh::ssh_config::warn_unsupported_options(&host_config);
         }
     }
 

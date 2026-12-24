@@ -76,7 +76,7 @@ pub struct Cli {
     #[arg(
         short = 'l',
         long = "login",
-        help = "Specifies the user to log in as on the remote machine (SSH-compatible)"
+        help = "User to log in as on the remote host, not on jump hosts (SSH-compatible)"
     )]
     pub user: Option<String>,
 
@@ -119,10 +119,10 @@ pub struct Cli {
                Format: [user@]hostname[:port]\n\
                Examples:\n  \
                  bai@bastion:4300          (user 'bai' on port 4300)\n  \
-                 bastion.example.com       (current local user, port 22)\n  \
+                 bastion.example.com       (user and port from ssh_config)\n  \
                  user@hop1:22,admin@hop2   (multi-hop chain)\n\
-               Note: If no username specified, your current local username is used.\n\
-               This is separate from -u/--user which sets the destination server user."
+               Without a user or port, ssh_config decides, else your local username and port 22.\n\
+               -p, -l and -o Port/User/HostName set the destination only."
     )]
     pub jump_hosts: Option<String>,
 
@@ -139,7 +139,7 @@ pub struct Cli {
         long = "port",
         value_name = "port",
         value_parser = clap::value_parser!(u16).range(1..=u16::MAX as i64),
-        help = "Port to connect to on the remote host (SSH-compatible)"
+        help = "Port to connect to on the remote host, not on jump hosts (SSH-compatible)"
     )]
     pub port: Option<u16>,
 

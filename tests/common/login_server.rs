@@ -49,6 +49,8 @@ struct TestServer {
     mode: Mode,
     /// Authentication and session events of all connections, in order.
     log: Arc<Mutex<Vec<String>>>,
+    /// The user name of each verified key, in order.
+    users: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -96,10 +98,11 @@ impl server::Handler for TestServer {
 
     async fn auth_publickey(
         &mut self,
-        _user: &str,
+        user: &str,
         _key: server::VerifiedPublicKey<'_>,
     ) -> anyhow::Result<Auth> {
         self.log("key");
+        self.users.lock().unwrap().push(user.to_owned());
         match self.mode {
             Mode::KeyThenCode => Ok(Auth::Reject {
                 // Keys stay listed, so the client has to skip used ones.
@@ -249,14 +252,33 @@ pub async fn start_server_with_key(
     host_key: PrivateKey,
     certificate: Option<Certificate>,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let server = start_recording_server(mode, host_key, certificate).await;
+    (server.port, server.log)
+}
+
+pub struct RunningServer {
+    pub port: u16,
+    pub log: Arc<Mutex<Vec<String>>>,
+    /// The user names of logins with a key. They are not in `log`.
+    pub users: Arc<Mutex<Vec<String>>>,
+}
+
+/// Like [`start_server_with_key`], for tests that look at the user name.
+pub async fn start_recording_server(
+    mode: Mode,
+    host_key: PrivateKey,
+    certificate: Option<Certificate>,
+) -> RunningServer {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::default();
+    let users = Arc::default();
     let mut server = TestServer {
         mode,
         log: Arc::clone(&log),
+        users: Arc::clone(&users),
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
@@ -275,7 +297,7 @@ pub async fn start_server_with_key(
         ..Default::default()
     });
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
-    (port, log)
+    RunningServer { port, log, users }
 }
 
 pub fn new_key() -> PrivateKey {
