@@ -23,7 +23,7 @@ use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Broadcast SSH Server - A lightweight SSH server for containers
 #[derive(Parser, Debug)]
@@ -167,32 +167,21 @@ async fn run_server(cli: &Cli) -> Result<()> {
         "Server configuration loaded"
     );
 
-    // Write PID file if requested
-    if let Some(pid_file) = &cli.pid_file {
-        write_pid_file(pid_file)?;
-    }
-
-    // Create and run server
-    let server = BsshServer::new(config);
-
-    // Setup signal handlers for graceful shutdown
+    // Before anything that a signal could leave behind
     let shutdown_signal = setup_signal_handlers()?;
 
-    tracing::info!("SSH server started successfully");
+    // Kept until the end, because it shows that this server runs
+    let pid_file = cli.pid_file.as_deref().map(write_pid_file).transpose()?;
 
     // Run server with graceful shutdown
-    let result = tokio::select! {
-        result = server.run() => result.context("Server error"),
-        _ = shutdown_signal => {
-            tracing::info!("Received shutdown signal");
-            Ok(())
-        }
-    };
+    let server = BsshServer::new(config);
+    let result = server.run_until(shutdown_signal).await;
+    let result = result.context("Server error");
 
-    // Cleanup PID file
-    if let Some(pid_file) = &cli.pid_file {
-        let _ = fs::remove_file(pid_file);
+    if let Some(path) = &cli.pid_file {
+        let _ = fs::remove_file(path);
     }
+    drop(pid_file);
 
     tracing::info!("Server stopped");
     result
@@ -563,78 +552,84 @@ fn show_version() -> Result<()> {
     Ok(())
 }
 
-/// Setup signal handlers for graceful shutdown
-fn setup_signal_handlers() -> Result<impl std::future::Future<Output = ()>> {
-    use tokio::signal;
+/// Setup signal handlers for graceful shutdown. The result is done when the
+/// server has to end.
+#[cfg(unix)]
+fn setup_signal_handlers() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
 
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
+    let handle = |kind| signal(kind).context("Cannot handle signals");
+    let mut interrupt = handle(SignalKind::interrupt())?;
+    let mut terminate = handle(SignalKind::terminate())?;
+    let mut hangup = handle(SignalKind::hangup())?;
     Ok(async move {
-        tokio::select! {
-            _ = ctrl_c => {
-                tracing::info!("Received SIGINT (Ctrl+C)");
-            }
-            _ = terminate => {
-                tracing::info!("Received SIGTERM");
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => return tracing::info!("Received SIGINT"),
+                _ = terminate.recv() => return tracing::info!("Received SIGTERM"),
+                // Other servers read their configuration again. Ending this one
+                // would cut off everybody's work for that.
+                _ = hangup.recv() => tracing::warn!(
+                    "Received SIGHUP. Nothing changes: the server reads its configuration \
+                     only when it starts"
+                ),
             }
         }
     })
 }
 
-/// Write the current process ID to a PID file
-fn write_pid_file(path: &PathBuf) -> Result<()> {
-    // Check if PID file already exists and refers to a running process
-    if path.exists()
-        && let Ok(existing_pid_str) = fs::read_to_string(path)
-        && let Ok(existing_pid) = existing_pid_str.trim().parse::<i32>()
-    {
-        // Check if process is still running
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::kill;
-            use nix::unistd::Pid;
-
-            let pid = Pid::from_raw(existing_pid);
-            // Use signal 0 (None) to check if process exists without sending actual signal
-            if kill(pid, None).is_ok() {
-                anyhow::bail!(
-                    "Another instance is already running with PID {}. \
-                             If this is incorrect, remove {} and try again.",
-                    existing_pid,
-                    path.display()
-                );
-            }
+#[cfg(not(unix))]
+fn setup_signal_handlers() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("Received Ctrl+C"),
+            Err(_) => std::future::pending().await,
         }
+    })
+}
 
-        #[cfg(not(unix))]
-        {
-            // On non-Unix systems, warn but allow overwrite
-            tracing::warn!(
-                "PID file exists with PID {}. Overwriting (process check not available on this platform).",
-                existing_pid
+/// Write the current process ID to a PID file.
+///
+/// The server keeps the result as long as it runs, because the lock on it tells
+/// other instances so. The ID in the file does not: after a crash it may belong
+/// to another process, and in a container that starts again even to this one.
+#[cfg(unix)]
+fn write_pid_file(path: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    let options = options.read(true).write(true).create(true).truncate(false);
+    let file = options.open(path);
+    let file = file.with_context(|| format!("Cannot open the PID file {}", path.display()))?;
+    let mut file = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(file) => file,
+        Err((mut file, nix::errno::Errno::EWOULDBLOCK)) => {
+            let mut pid = String::new();
+            let _ = file.read_to_string(&mut pid);
+            anyhow::bail!(
+                "Another instance is already running with PID {} (PID file {})",
+                pid.trim(),
+                path.display()
             );
         }
-    }
-
+        Err((_, error)) => {
+            return Err(error)
+                .with_context(|| format!("Cannot lock the PID file {}", path.display()));
+        }
+    };
     let pid = std::process::id();
-    fs::write(path, pid.to_string()).context("Failed to write PID file")?;
-    tracing::debug!(path = %path.display(), pid = pid, "PID file written");
-    Ok(())
+    file.set_len(0)
+        .and_then(|()| file.write_all(pid.to_string().as_bytes()))
+        .context("Failed to write PID file")?;
+    tracing::debug!(path = %path.display(), pid, "PID file written");
+    Ok(file)
+}
+
+/// Write the current process ID to a PID file.
+#[cfg(not(unix))]
+fn write_pid_file(path: &Path) -> Result<()> {
+    fs::write(path, std::process::id().to_string()).context("Failed to write PID file")
 }
 
 #[cfg(test)]
@@ -1057,50 +1052,33 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// What is in the file does not matter, only whether an instance holds it.
     #[test]
-    fn test_write_pid_file() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
-
-        // Verify file was created with current PID
-        let content = fs::read_to_string(&pid_path).unwrap();
-        let pid: u32 = content.parse().unwrap();
-        assert_eq!(pid, std::process::id());
-    }
-
-    #[test]
-    fn test_write_pid_file_overwrite_stale() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        // Write a stale PID (non-existent process)
-        // PID 1 is init and always exists, so use a very high unlikely PID
-        fs::write(&pid_path, "999999999").unwrap();
-
-        // Should succeed because the process doesn't exist
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
-
-        // Verify file was updated with current PID
-        let content = fs::read_to_string(&pid_path).unwrap();
-        let pid: u32 = content.parse().unwrap();
-        assert_eq!(pid, std::process::id());
-    }
-
-    #[test]
-    fn test_write_pid_file_invalid_content() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        // Write invalid content
-        fs::write(&pid_path, "not-a-pid").unwrap();
-
-        // Should succeed because the content is not a valid PID
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
+    #[cfg(unix)]
+    fn a_pid_file_has_one_owner() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("test.pid");
+        let own = std::process::id().to_string();
+        // Process 1 runs, but is no instance.
+        for before in [
+            None,
+            Some("999999999"),
+            Some("1"),
+            Some(&*own),
+            Some("no-pid"),
+        ] {
+            if let Some(before) = before {
+                fs::write(&path, before).unwrap();
+            }
+            let file = write_pid_file(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), own);
+            let error = write_pid_file(&path).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("running with PID {own}")),
+                "{error}"
+            );
+            drop(file);
+        }
     }
 
     #[test]

@@ -120,7 +120,8 @@ pub struct ServerConfig {
     pub auth_timeout_secs: u64,
 
     /// The time in seconds after which a connection without requests, input
-    /// and output ends. 0 means no limit.
+    /// and output ends, unless it runs something without a terminal. 0 means no
+    /// limit.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
 

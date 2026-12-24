@@ -32,7 +32,8 @@ use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
 use super::exec::CommandExecutor;
-use super::limits::{Activity, ConnectionState};
+use super::limits::{Activity, ConnectionState, as_work};
+use super::program::shell_problem;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream, run_with_pipes};
 use super::pty::PtyConfig as PtyMasterConfig;
 use super::scp::{ScpCommand, ScpHandler};
@@ -238,6 +239,9 @@ impl SshHandler {
         let ip = peer.map(|peer| peer.ip());
         match result {
             Ok(result) if result.is_accepted() => {
+                if !has_usable_account(&*self.auth_provider, user).await {
+                    return reject(MethodSet::empty());
+                }
                 let activity = self.state.activity.clone();
                 let Some(info) = register_login(&self.sessions, peer, user, activity).await else {
                     return reject(MethodSet::empty());
@@ -288,6 +292,9 @@ impl Credential<'_> {
     }
 }
 
+/// What a client is told. The reason may contain paths of the server.
+const CANNOT_START: &str = "The server cannot start the shell of this user";
+
 /// The terminal that a client asked for.
 fn terminal_config(pty: &PtyConfig) -> PtyMasterConfig {
     PtyMasterConfig::new(
@@ -312,6 +319,20 @@ async fn lookup_user(auth_provider: &dyn AuthProvider, username: &str) -> Option
             None
         }
     }
+}
+
+/// Whether `username` can use the server. OpenSSH also refuses the login of a
+/// user whose shell cannot be started, even if it would use SFTP only.
+async fn has_usable_account(auth_provider: &dyn AuthProvider, username: &str) -> bool {
+    let Some(info) = lookup_user(auth_provider, username).await else {
+        return false;
+    };
+    if let Some(problem) = shell_problem(&info.shell) {
+        let shell = info.shell.display();
+        tracing::warn!(user = %username, "Login not allowed, because the shell {problem}: {shell}");
+        return false;
+    }
+    true
 }
 
 /// Report the end of the SFTP subsystem and close its channel. Clients such as
@@ -655,6 +676,9 @@ impl russh::server::Handler for SshHandler {
             return async { Ok(()) }.boxed();
         };
         state.set_exec(command.clone());
+        // A silent command may do its work. At a terminal, somebody may have
+        // forgotten it.
+        let is_work = scp.is_some() || !state.has_pty();
 
         let auth_provider = Arc::clone(&self.auth_provider);
         let exec_config = self.config.exec.clone();
@@ -669,7 +693,8 @@ impl russh::server::Handler for SshHandler {
         // The connection waits for this function, so the program runs in its
         // own task. Otherwise it would stop all channels, and also itself once
         // its output fills the queue of the connection.
-        let task = tokio::spawn(async move {
+        let work = output.clone();
+        let program = async move {
             let exit_code = async {
                 let user_info = lookup_user(&*auth_provider, &username).await?;
                 if let Some((scp_command, input)) = scp {
@@ -694,18 +719,20 @@ impl russh::server::Handler for SshHandler {
                     command = %command,
                     "Executing command"
                 );
-                CommandExecutor::new(exec_config)
-                    .execute(&command, &user_info, &output)
-                    .await
-                    .inspect_err(|error| {
+                let executor = CommandExecutor::new(exec_config);
+                match executor.execute(&command, &user_info, &output).await {
+                    Ok(exit_code) => Some(exit_code),
+                    Err(error) => {
                         tracing::error!(
                             user = %username,
                             command = %command,
-                            %error,
-                            "Command execution failed"
+                            "Command execution failed: {error:#}"
                         );
-                    })
-                    .ok()
+                        let message = format!("{CANNOT_START}\n");
+                        let _ = output.send(OutputStream::Stderr, message).await;
+                        None
+                    }
+                }
             }
             .await
             .unwrap_or(1);
@@ -716,7 +743,12 @@ impl russh::server::Handler for SshHandler {
                 "Command completed"
             );
             output.finish(exit_code).await;
-        });
+        };
+        let task = if is_work {
+            tokio::spawn(async move { work.as_work(program).await })
+        } else {
+            tokio::spawn(program)
+        };
         if let Some(state) = self.channels.get_mut(&channel_id) {
             state.set_task(&task);
         }
@@ -769,7 +801,9 @@ impl russh::server::Handler for SshHandler {
 
         // The connection waits for this function and must go on, to send the
         // output, so the shell has its own task.
-        let task = tokio::spawn(async move {
+        let has_terminal = terminal.is_some();
+        let work = output.clone();
+        let program = async move {
             let run = async {
                 let user_info = lookup_user(&*auth_provider, &username).await?;
                 tracing::info!(
@@ -778,32 +812,40 @@ impl russh::server::Handler for SshHandler {
                     terminal = ?terminal.as_ref().map(|terminal| terminal.pty().config()),
                     "Starting shell session"
                 );
-                let Some(mut terminal) = terminal.take() else {
-                    let mut child = spawn_without_terminal(&user_info, &config.exec.env)
-                        .inspect_err(|error| {
-                            tracing::error!(user = %username, %error, "Failed to spawn shell process");
-                        })
-                        .ok()?;
+                let env = &config.exec.env;
+                let started = match &mut terminal {
+                    Some(terminal) => terminal
+                        .spawn_shell_process(&user_info, env)
+                        .await
+                        .map(|()| terminal.take_child()),
+                    None => spawn_without_terminal(&user_info, env).map(Some),
+                };
+                let mut child = match started {
+                    Ok(child) => child?,
+                    Err(error) => {
+                        tracing::error!(user = %username, "Cannot start the shell: {error:#}");
+                        let message = format!("{CANNOT_START}\r\n");
+                        let _ = output.send(OutputStream::Stderr, message).await;
+                        return None;
+                    }
+                };
+                // This holds the terminal, which has to end with the client.
+                let Some(pty) = terminal.take().map(|terminal| Arc::clone(terminal.pty())) else {
                     let status = run_with_pipes(&mut child, Some(input), &output, None).await;
                     return status.ok().flatten()?.code();
                 };
-                if let Err(error) = terminal
-                    .spawn_shell_process(&user_info, &config.exec.env)
-                    .await
-                {
-                    tracing::error!(user = %username, %error, "Failed to spawn shell process");
-                    return None;
-                }
-                let child = terminal.take_child()?;
-                let pty = Arc::clone(terminal.pty());
-                // It holds the terminal, which has to end with the client.
-                drop(terminal);
                 Some(run_shell_io(input, pty, child, &output).await)
             };
             let exit_code = run.await.unwrap_or(1);
             tracing::info!(channel = ?channel_id, exit_code, "Shell session completed");
             output.finish(exit_code).await;
-        });
+        };
+        // Without a terminal, it runs a script of the client.
+        let task = if has_terminal {
+            tokio::spawn(program)
+        } else {
+            tokio::spawn(async move { work.as_work(program).await })
+        };
         if let Some(state) = self.channels.get_mut(&channel_id) {
             state.set_task(&task);
         }
@@ -833,11 +875,11 @@ impl russh::server::Handler for SshHandler {
         } else if name == "sftp" {
             let program = self
                 .start_program(channel_id)
-                .and_then(|(state, _closed, username)| {
+                .and_then(|(state, closed, username)| {
                     state.set_sftp();
-                    Some((state.take_channel()?, username))
+                    Some((state.take_channel()?, closed, username))
                 });
-            let Some((channel, username)) = program else {
+            let Some((channel, closed, username)) = program else {
                 self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             };
@@ -848,12 +890,13 @@ impl russh::server::Handler for SshHandler {
             let sftp_root = self.config.sftp_root.clone();
             let peer_addr = self.peer_addr;
             let handle = session.handle();
-            let stop = self.state.stop.clone();
+            let connection = self.state.clone();
+            let activity = connection.activity.clone();
 
             // Signal success before spawning the SFTP handler
             let _ = session.channel_success(channel_id);
 
-            let task = tokio::spawn(async move {
+            let program = async move {
                 let Some(user_info) = lookup_user(&*auth_provider, &username).await else {
                     drop(channel);
                     finish_sftp(&handle, channel_id, 1).await;
@@ -886,9 +929,11 @@ impl russh::server::Handler for SshHandler {
                 );
                 tokio::select! {
                     () = serve => {}
-                    () = stop.cancelled() => {}
+                    () = connection.stop.cancelled() => {}
                 }
-            });
+            };
+            // Clients keep it open for a transfer, or while they prepare one.
+            let task = tokio::spawn(as_work(activity, closed, program));
             if let Some(state) = self.channels.get_mut(&channel_id) {
                 state.set_task(&task);
             }

@@ -110,8 +110,6 @@ auth:
     authorized_keys_dir: $AUTH_DIR
 shell:
   default: /bin/sh
-logging:
-  level: info
 EOF
 
     echo "Configuration file created: $CONFIG_FILE"

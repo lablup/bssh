@@ -24,6 +24,7 @@ use std::path::Path;
 use super::{ServerConfig, ServerFileConfig};
 use crate::server::auth::password::{is_supported_hash_format, load_users};
 use crate::server::environment;
+use crate::server::program::shell_problem;
 
 /// What is wrong with a configuration. Each message names its setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -232,9 +233,20 @@ impl ServerConfig {
                      log in with a password; generate a hash with: bssh-server hash-password"
                 ));
             }
+            // Nobody else is kept out because of it.
+            if let Some((shell, problem)) = user
+                .shell
+                .as_deref()
+                .and_then(|shell| Some((shell, shell_problem(shell)?)))
+            {
+                report.warn(format!(
+                    "{name}: shell {problem}, so the user cannot log in: {}",
+                    shell.display()
+                ));
+            }
             if let Some(home) = user.home.as_deref().filter(|home| !home.is_dir()) {
                 report.warn(format!(
-                    "{name}: home is not a directory: {}",
+                    "{name}: home is not a directory, so the user cannot run programs: {}",
                     home.display()
                 ));
             }
@@ -244,8 +256,8 @@ impl ServerConfig {
 
     fn check_programs(&self, report: &mut ConfigReport) {
         let shell = &self.exec.default_shell;
-        if !shell.exists() {
-            report.error(format!("shell.default does not exist: {}", shell.display()));
+        if let Some(problem) = shell_problem(shell) {
+            report.error(format!("shell.default {problem}: {}", shell.display()));
         }
         report.environment("shell.env", &self.exec.env);
         let scp_uses_sftp_root = self.scp_enabled && self.scp_root.is_none();

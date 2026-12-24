@@ -484,15 +484,9 @@ fn merge_users(
     Ok(users)
 }
 
-/// Check the settings of a user that its programs depend on.
+/// Check the settings of a user that can never be right. The shell may still
+/// come, and the login looks for it.
 fn check_user(user: &UserDefinition) -> Result<()> {
-    if let Some(shell) = user.shell.as_deref().filter(|shell| !shell.exists()) {
-        anyhow::bail!(
-            "user {}: shell does not exist: {}",
-            user.name,
-            shell.display()
-        );
-    }
     for (name, value) in &user.env {
         if let Some(problem) = environment::problem(name, value) {
             anyhow::bail!("user {}: env: {name:?} {problem}", user.name);

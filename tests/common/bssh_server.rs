@@ -304,10 +304,17 @@ impl Server {
     }
 
     pub fn start_with(files: Files, change: Value) -> Self {
+        Self::start_prepared(files, change, |_| {})
+    }
+
+    /// `prepare` changes how the program is started.
+    pub fn start_prepared(files: Files, change: Value, prepare: impl FnOnce(&mut Command)) -> Self {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
         files.configure(change);
         let port = address.port().to_string();
-        let mut program = Running::start(files.program(&["-v", "-c", "config", "-p", &port]));
+        let mut program = files.program(&["-v", "-c", "config", "-p", &port]);
+        prepare(&mut program);
+        let mut program = Running::start(program);
         program.wait_for("the start", |program| {
             program.stderr.text().contains("SSH server listening")
         });

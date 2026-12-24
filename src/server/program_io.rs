@@ -33,7 +33,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
-use super::limits::{ConnectionState, end_program};
+use super::limits::{ConnectionState, as_work, end_program};
 
 /// The size of one read from a program.
 const BUFFER_SIZE: usize = 32 * 1024;
@@ -99,6 +99,13 @@ impl ChannelOutput {
         self.connection.stop.is_cancelled()
     }
 
+    /// Run `program`, which works for this client also while it is silent. See
+    /// [`as_work`].
+    pub(super) async fn as_work(&self, program: impl Future<Output = ()>) {
+        let activity = self.connection.activity.clone();
+        as_work(activity, self.closed.clone(), program).await;
+    }
+
     /// Send `data`, and wait while the client has no room for it.
     pub async fn send(
         &self,
@@ -125,10 +132,19 @@ impl ChannelOutput {
 
     /// Send everything from `source` until it ends or the channel is gone, and
     /// close it. That ends a program which goes on printing.
+    ///
+    /// If the program was told to end, it may print until it has done so.
     async fn send_all(&self, stream: OutputStream, source: Option<impl AsyncRead + Unpin>) {
         let Some(mut source) = source else {
             return;
         };
+        self.send_open(stream, &mut source).await;
+        if self.is_stopped() {
+            let _ = tokio::io::copy(&mut source, &mut tokio::io::sink()).await;
+        }
+    }
+
+    async fn send_open(&self, stream: OutputStream, source: &mut (impl AsyncRead + Unpin)) {
         let mut buffer = vec![0; BUFFER_SIZE];
         loop {
             let read = tokio::select! {

@@ -270,7 +270,8 @@ security:
   # Max concurrent sessions per user
   max_sessions_per_user: 10    # Default: 10
 
-  # Seconds without a request, input or output (0 to disable)
+  # Seconds without a request, input or output (0 to disable). Commands without
+  # a terminal, SFTP and SCP may be silent for longer.
   idle_timeout: 3600           # Default: 3600 (1 hour)
 
   # Seconds from the login after which a connection ends with its programs,
@@ -337,19 +338,49 @@ These connections do not count for `max_connections`. The numbers 100 and 50 are
 | `security.idle_timeout` | after this time without activity | `Idle time limit reached` |
 | `security.session_timeout` | this long after the login, with or without activity | `Session time limit reached` |
 
-Activity is a request, input, or output that the client takes. Packets that only keep the connection open are none, neither those of the server nor those of the client (`ServerAliveInterval`). A command that runs without output for longer than `idle_timeout` loses its connection.
+Activity is a request, input, or output that the client takes. Packets that only keep the connection open are none, neither those of the server nor those of the client (`ServerAliveInterval`).
+
+A connection is not idle while it works for the client, even if that is silent for longer than `idle_timeout`. The time starts when the last work ends.
+
+| The client has | Without input and output |
+|----------------|--------------------------|
+| a command without a terminal, as with `ssh host command` | works |
+| a script for the shell without a terminal, as with `ssh host < script` or `ssh -T host` | works |
+| an SFTP session or an SCP transfer | works |
+| a shell on a terminal | idle |
+| a command on a terminal, as with `ssh -t host command` | idle |
+| no channel, as with `ssh -N host` or a shared connection that nobody uses | idle |
+
+An open SFTP session counts as work also between two files, because programs prepare the next one meanwhile. That includes an `sftp` prompt that somebody has left open. `session_timeout` is the hard limit: it ends everything, and is off by default. Set it if no connection may stay for longer than some time. A client that is gone is found by `keepalive_interval`, whatever its connection does.
+
+A command has a limit of its own, `shell.command_timeout`, which is 3600 seconds by default, whether it prints or not. The client then gets the message `Command timed out after 3600 seconds` and status 124. Set it to 0 or a higher value for long jobs. It does not hold for shells, SFTP and SCP.
 
 A client that does not take output for `keepalive_interval` seconds is asked as well, and is disconnected if it stays that way. The server asks nothing before the login, so that a user has all of `server.timeout` to type a password.
 
 When `session_timeout` ends a connection, its programs end too. They get SIGHUP, and SIGKILL if they still run 5 seconds later. This includes every program of their process group and the one in the foreground of a terminal. A program that has started a session of its own goes on. In the other cases programs go on or end as when the client leaves: a shell on a terminal gets SIGHUP, and a command ends when it reads or prints.
 
+### Signals and the PID File
+
+| Signal | Effect |
+|--------|--------|
+| SIGTERM, SIGINT | The server accepts no more connections, tells each client `The server is stopping`, and ends all programs that it has started as `session_timeout` does, also those whose clients have left. It ends itself with status 0 when all have ended, after less than 10 seconds, which is the time that `docker stop` waits. |
+| SIGHUP | Nothing but a warning in the log. The server reads its configuration only when it starts, so a change needs a restart, which ends all connections. The only exception is `users_file`, which it reads again when it has changed. |
+| SIGKILL | The server ends at once. Shells and programs on terminals get SIGHUP from the system. A command without a terminal ends when it reads or prints. |
+
+With `--pid-file`, the server writes its process ID to this file, locks it as long as it runs, and removes it at the end. A second server with the same file does not start. A file that was left by a crash does not matter, whatever process has its ID now.
+
 ### Shell and Environment
 
-A command runs as `<shell> -c <command>`, and a shell as `<shell> -l`, with the same shell and environment:
+A command runs as `<shell> -c <command>`, which is not a login shell. The shell gets the text of the client unchanged. Without a command, the shell runs as a login shell: as with OpenSSH, its name (`argv[0]`) starts with `-`, as in `-bash`, and it has no options, so every kind of shell works. Both have the same shell and environment:
 
-- The shell is `shell` of the user, or else `shell.default`. A user whose shell is `nologin` can neither run commands nor get a shell. SFTP and SCP need no shell.
-- The environment has a default `PATH`, and `TERM` with a terminal. Then come the variables of `shell.env`, then those of the `env` of the user. `HOME`, `USER`, `LOGNAME` and `SHELL` always describe the user. Nothing comes from the environment of the server.
+- The shell is `shell` of the user, or else `shell.default`. A user whose shell is `nologin` can neither run commands nor get a shell. SFTP and SCP do not start it.
+- As with OpenSSH, a user whose shell does not exist or is not an executable file cannot log in, not even for SFTP. The client sees a failed login, and the log has the reason. All other users can log in. The start and `check-config` warn about such users.
+- Programs start in the home of the user. If it does not exist, commands and shells fail with a message, and the reason is in the log. OpenSSH would start them in `/` instead.
+- The environment has a default `PATH`, and `TERM` with a terminal. Then come the variables of `shell.env`, then those of the `env` of the user. `HOME`, `USER`, `LOGNAME` and `SHELL` always describe the user. Nothing comes from the environment of the server, or from the client (`SendEnv`). `SSH_CLIENT`, `SSH_CONNECTION` and `SSH_TTY` are not set, unlike with OpenSSH.
+- Each program leads a session of its own, without the terminal that the server was started from. It gets its own three descriptors only (standard input, output and error), and signals have their default action, also if the server was started with `nohup`.
 - `LD_PRELOAD`, `LD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `PERL5LIB`, `PYTHONPATH` and `RUBYLIB` cannot be set. The server does not start with them.
+
+Unlike OpenSSH, the server refuses a command with status 126 if its text has one of `;`, `&`, `||`, `<`, a backquote, a line break, a variable such as `$HOME`, `$(...)`, or `>` together with `/dev/`, also inside of quotes. The message names the character. A single `|` and other uses of `>` are allowed. Put such commands into a script on the server, or give them to a shell as its input, as in `ssh host < script`. This check prevents mistakes. It does not confine anybody, because a shell without a command takes everything.
 
 A user that is not in the configuration and logs in with a key has the default home and `shell.default`.
 
@@ -400,7 +431,7 @@ Users and files:
 - `authorized_keys_pattern` must not contain `..` (path traversal prevention)
 - `authorized_keys_pattern` must use absolute paths
 - `users_file` must be readable and valid
-- `shell.default` and the `shell` of each user must exist
+- `shell.default` must be an executable file
 - `shell.env` and the `env` of each user must have valid names that may be set
 - `sftp.root` and `scp.root` must be existing directories
 
@@ -409,7 +440,7 @@ Users and files:
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
 - Channel sizes that are out of range, with the value that is used instead
-- Users whose password hash has an unknown format, or whose home is not a directory
+- Users whose password hash has an unknown format, whose shell is not an executable file, or whose home is not a directory. Only these users are affected
 
 ## Data Model
 
@@ -621,7 +652,7 @@ let pty = PtyMaster::open(config)?;
 The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 
 **Features:**
-- Spawns the login shell of the user with `-l` flag
+- Spawns the shell of the user as a login shell
 - Sets the environment of the configuration, see [Shell and Environment](#shell-and-environment)
 - Creates new session and sets controlling terminal (setsid, TIOCSCTTY)
 - Bidirectional I/O forwarding between SSH channel and PTY
@@ -732,7 +763,11 @@ The SCP handler implements multiple security measures:
 
 SCP is enabled by default. If it is disabled, a command that starts with `scp` fails with status 1 and the message `scp is disabled on this server`. Current versions of the OpenSSH `scp` use SFTP, which `sftp.enabled` controls: a disabled SFTP subsystem is refused.
 
-The server never starts the `scp` program of the system for such a command. If SCP is enabled, only the commands that a client sends for a transfer (`scp -t` and `scp -f`) are served, and others such as `scp a b` fail with a message. A command with a path, such as `/usr/bin/scp a b`, is an ordinary command. Users who may run commands have other ways to copy files, so these settings do not confine them.
+The server never starts the `scp` program of the system for such a command. If SCP is enabled, only the commands that a client sends for a transfer (`scp -t` and `scp -f`) are served, and others such as `scp a b` fail with a message.
+
+A command is an SCP command if its first word is `scp`, also in quotes. Its words are split and unquoted as in a shell, so that `scp -t 'my file'` has one path, and `~/` is the home of the user. Nothing else is expanded: `scp -f *.txt` asks for a file with this name. There must be one path. A client that sends several, such as `scp -O host:"a b" .` for two files, gets an error.
+
+Everything else is an ordinary command that the shell of the user runs, such as `/usr/bin/scp a b`, `env scp a b`, `command scp a b` or `sh -c 'scp a b'`. **`scp.enabled`, `sftp.enabled`, `scp.root` and `sftp.root` are therefore no boundary for users who may run commands.** They can start the `scp` of the system, or copy with `cat`. To confine users to transfers, give them a shell such as `/usr/sbin/nologin`, and set `sftp.root`.
 
 To disable it:
 
@@ -1039,13 +1074,13 @@ let config = SessionConfig::new()
 ### Session Timeouts
 
 **Idle Timeout:**
-- Sessions with no activity for the configured duration are marked as idle
-- The `cleanup_idle_sessions()` method removes idle unauthenticated sessions
+- Sessions with no activity for the configured duration, and no work without a terminal, are counted as idle
+- The connections end themselves, see [Limits after the Login](#limits-after-the-login)
 - Default: 1 hour (3600 seconds)
 
 **Session Timeout:**
 - Optional maximum session duration regardless of activity
-- Sessions exceeding this duration are eligible for termination
+- Connections end themselves after this duration
 - Default: disabled (0)
 
 ### Session Activity Tracking
@@ -1073,7 +1108,7 @@ println!("Idle sessions: {}", stats.idle_sessions);
 
 ### Admin Operations
 
-The session manager supports administrative operations:
+The session manager supports administrative operations. `kill_session` and `kill_user_sessions` only forget sessions, so that they do not count for the limits anymore. They do not close the connections:
 
 ```rust
 // List all sessions
@@ -1082,10 +1117,10 @@ let sessions = manager.list_sessions();
 // List sessions for a specific user
 let user_sessions = manager.list_user_sessions("username");
 
-// Force disconnect a session
+// Forget a session
 manager.kill_session(session_id);
 
-// Force disconnect all sessions for a user
+// Forget all sessions of a user
 let count = manager.kill_user_sessions("username");
 ```
 

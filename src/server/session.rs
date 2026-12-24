@@ -803,7 +803,8 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
-    /// Force disconnect a session (admin operation).
+    /// Forget a session, which then does not count for the limits anymore. Its
+    /// connection stays open.
     ///
     /// Returns true if the session existed and was removed.
     pub fn kill_session(&mut self, session_id: SessionId) -> bool {
@@ -812,15 +813,15 @@ impl SessionManager {
             self.remove(session_id);
             tracing::info!(
                 session_id = %session_id,
-                "Session killed by admin"
+                "Session removed"
             );
         }
         existed
     }
 
-    /// Kill all sessions for a specific user (admin operation).
+    /// Forget all sessions of a user, as with [`Self::kill_session`].
     ///
-    /// Returns the number of sessions killed.
+    /// Returns the number of sessions.
     pub fn kill_user_sessions(&mut self, username: &str) -> usize {
         let session_ids: Vec<SessionId> = self
             .user_sessions
@@ -837,7 +838,7 @@ impl SessionManager {
             tracing::info!(
                 user = %username,
                 count = count,
-                "User sessions killed by admin"
+                "Sessions of a user removed"
             );
         }
 

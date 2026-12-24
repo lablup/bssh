@@ -45,8 +45,8 @@ auth:
     authorized_keys_dir: /etc/bssh/authorized_keys
     # Structure: /etc/bssh/authorized_keys/{username}/authorized_keys
 
-    # OR pattern-based (for existing systems)
-    authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
+    # OR pattern-based (for existing systems), instead of authorized_keys_dir
+    # authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
 ```
 
 **Best Practices:**
@@ -187,7 +187,8 @@ security:
   # Maximum sessions per user
   max_sessions_per_user: 10
 
-  # Time without a request, input or output (1 hour)
+  # Time without a request, input or output (1 hour). Commands without a
+  # terminal, SFTP and SCP may be silent for longer.
   idle_timeout: 3600
 
   # Maximum session duration (24 hours, 0 = disabled)
@@ -204,7 +205,7 @@ server:
   keepalive_interval: 60
 ```
 
-`session_timeout` also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
+`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. Only `session_timeout` limits every connection, and it also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -233,7 +234,7 @@ auth:
         shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
 
-The shell of a user holds for commands and shells, also after a login with a key, and must exist. SFTP and SCP do not use it. The variables of `shell.env` and of the `env` of a user hold for both as well.
+The shell of a user holds for commands and shells, also after a login with a key. SFTP and SCP do not start it, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 
@@ -248,7 +249,9 @@ scp:
   enabled: false
 ```
 
-Clients get a failure for a disabled transfer method. This does not confine users who may run commands. Give them a shell such as `nologin` if they should not.
+Clients get a failure for a disabled transfer method.
+
+These settings and the roots below are no boundary for users who may run commands. Only a command whose first word is `scp` counts as SCP. `/usr/bin/scp`, `env scp`, `sh -c 'scp ...'` or `cat` are ordinary commands. Give users a shell such as `nologin` if they should only transfer files.
 
 ```yaml
 # Or enable with chroot. SCP falls back to sftp.root when scp.root is unset,

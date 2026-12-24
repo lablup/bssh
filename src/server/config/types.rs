@@ -645,7 +645,9 @@ pub struct SecurityConfig {
     /// Idle session timeout in seconds.
     ///
     /// A connection with a login ends after this time without a request, input
-    /// or output. Keepalive messages are no activity. Set to 0 to disable.
+    /// or output. Keepalive messages are no activity. Commands and shells
+    /// without a terminal, SFTP and SCP may be silent for longer. Set to 0 to
+    /// disable.
     ///
     /// Default: 3600 (1 hour)
     #[serde(

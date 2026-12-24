@@ -47,8 +47,8 @@ use russh::ChannelId;
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
-use super::environment;
 use super::limits::{HANGUP_GRACE, end_program};
+use super::program;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use super::pty::{PtyConfig, PtyMaster};
 use crate::shared::auth_types::UserInfo;
@@ -64,36 +64,19 @@ const QUIET_AFTER_EXIT: Duration = Duration::from_millis(250);
 const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
 
 /// The login shell of a user in its home directory, without its input and
-/// output. It leads a session of its own. `env` is the environment of all
-/// users, `term` the type of the terminal.
+/// output. `env` is the environment of all users, `term` the type of the
+/// terminal.
 fn login_shell(
     user_info: &UserInfo,
     env: &HashMap<String, String>,
     term: Option<&str>,
 ) -> Result<Command> {
-    let (shell, home_dir) = (&user_info.shell, &user_info.home_dir);
-    if !shell.exists() {
-        anyhow::bail!("Shell does not exist: {}", shell.display());
-    }
-    let mut command = Command::new(shell);
-    environment::set(&mut command, user_info, env, term);
-    command
-        // Login shell flag
-        .arg("-l")
-        .current_dir(home_dir)
-        .kill_on_drop(true);
-    // SAFETY: setsid() is async-signal-safe and the closure allocates nothing.
-    unsafe {
-        command.pre_exec(|| {
-            nix::unistd::setsid()?;
-            Ok(())
-        });
-    }
-    Ok(command)
+    let home = &user_info.home_dir;
+    program::shell(user_info, env, term, home, program::Use::Login)
 }
 
-fn spawn(mut command: Command, user_info: &UserInfo) -> Result<Child> {
-    let child = command.spawn().context("Failed to spawn shell process")?;
+fn spawn(command: Command, user_info: &UserInfo) -> Result<Child> {
+    let child = program::spawn(command).context("Failed to spawn shell process")?;
     tracing::info!(
         shell = %user_info.shell.display(),
         home = %user_info.home_dir.display(),
@@ -174,7 +157,7 @@ impl ShellSession {
         command.stdin(copy()?).stdout(copy()?).stderr(copy()?);
 
         // SAFETY: ioctl() and last_os_error() are async-signal-safe. This runs
-        // after the setsid() of `login_shell`.
+        // after the start of the session in `program::shell`.
         unsafe {
             command.pre_exec(|| {
                 // TIOCSCTTY with arg 0 means don't steal from another session

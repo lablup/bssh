@@ -54,6 +54,7 @@ pub mod exec;
 pub mod filter;
 pub mod handler;
 pub mod limits;
+mod program;
 pub mod program_io;
 pub mod pty;
 pub mod scp;
@@ -70,6 +71,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::shared::rate_limit::RateLimiter;
 
@@ -162,12 +164,27 @@ impl BsshServer {
     /// }
     /// ```
     pub async fn run(&self) -> Result<()> {
-        self.check_config()?;
-        let addr = &self.config.listen_address;
-        tracing::info!(address = %addr, "Starting SSH server");
+        self.run_until(std::future::pending()).await
+    }
 
-        let russh_config = self.build_russh_config()?;
-        self.run_on_address(Arc::new(russh_config), addr).await
+    /// Like [`Self::run`], until `stop` is done.
+    ///
+    /// The server then accepts no more connections and ends those that it has,
+    /// with their programs: they get SIGHUP, and SIGKILL if they still run after
+    /// 5 seconds. This returns when all have ended, after less than 10 seconds.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::run`].
+    pub async fn run_until(&self, stop: impl Future<Output = ()>) -> Result<()> {
+        let token = CancellationToken::new();
+        let run = self.run_on_address(&self.config.listen_address, token.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => return result,
+            () = stop => token.cancel(),
+        }
+        run.await
     }
 
     /// Run the SSH server on a specific address.
@@ -178,11 +195,7 @@ impl BsshServer {
     ///
     /// * `addr` - The address to listen on
     pub async fn run_at(&self, addr: impl ToSocketAddrs + std::fmt::Debug) -> Result<()> {
-        self.check_config()?;
-        tracing::info!(address = ?addr, "Starting SSH server");
-
-        let russh_config = self.build_russh_config()?;
-        self.run_on_address(Arc::new(russh_config), addr).await
+        self.run_on_address(addr, CancellationToken::new()).await
     }
 
     /// Refuse to start with settings that cannot take effect, and tell about
@@ -245,7 +258,9 @@ impl BsshServer {
         config.preferred = preferred;
         config.auth_rejection_time = Duration::from_secs(3);
         config.auth_rejection_time_initial = Some(Duration::from_secs(0));
-        config.max_auth_attempts = self.config.max_auth_attempts as usize;
+        // Clients begin with the method `none`, to learn the others. Here this
+        // counts as an attempt, for OpenSSH and `SshHandler` it does not.
+        config.max_auth_attempts = (self.config.max_auth_attempts as usize).saturating_add(1);
         // See `limits` for the timers that are used instead.
         config.inactivity_timeout = None;
         config.keepalive_interval = None;
@@ -259,12 +274,16 @@ impl BsshServer {
         Ok(config)
     }
 
-    /// Internal method to run the server on an address.
+    /// Internal method to run the server on an address, until `stop` is
+    /// cancelled.
     async fn run_on_address(
         &self,
-        russh_config: Arc<russh::server::Config>,
-        addr: impl ToSocketAddrs,
+        addr: impl ToSocketAddrs + std::fmt::Debug,
+        stop: CancellationToken,
     ) -> Result<()> {
+        self.check_config()?;
+        tracing::info!(address = ?addr, "Starting SSH server");
+        let russh_config = Arc::new(self.build_russh_config()?);
         let auth_provider = self.config.create_auth_provider()?;
         let socket = TcpListener::bind(addr)
             .await
@@ -314,15 +333,14 @@ impl BsshServer {
 
         let shared_ip_access = SharedIpAccessControl::new(ip_access_control);
 
-        // Start background cleanup task for auth rate limiter
         let cleanup_limiter = auth_rate_limiter.clone();
-        tokio::spawn(async move {
+        let cleanup = async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
                 cleanup_limiter.cleanup().await;
             }
-        });
+        };
 
         let connections = Connections {
             config: Arc::clone(&self.config),
@@ -333,7 +351,10 @@ impl BsshServer {
             auth_rate_limiter,
             ip_access_control: shared_ip_access,
         };
-        connections.serve(&socket).await
+        tokio::select! {
+            result = connections.serve(socket, stop) => result,
+            () = cleanup => Ok(()),
+        }
     }
 
     /// Get the number of active sessions.
@@ -360,7 +381,10 @@ fn load_host_key(path: impl AsRef<Path>) -> Result<russh::keys::PrivateKey> {
     let path = path.as_ref();
     tracing::debug!(path = %path.display(), "Loading host key");
 
-    russh::keys::PrivateKey::read_openssh_file(path)
+    // The error of the system says more than the one of the key format.
+    std::fs::File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| Ok(russh::keys::PrivateKey::read_openssh_file(path)?))
         .with_context(|| format!("Failed to load host key from {}", path.display()))
 }
 

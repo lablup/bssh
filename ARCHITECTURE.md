@@ -528,8 +528,9 @@ SSH server implementation using the russh library for accepting incoming connect
 - `config/check.rs` - Finds settings that are wrong or have no effect, for the start and `check-config`
 - `config/template.yaml` - The output of `gen-config`
 - `handler.rs` - `SshHandler` implementing `russh::server::Handler` trait
-- `connections.rs` - Accept loop: IP rules, bans, the limits for connections without a login, and the end of connections at their time limits
-- `limits.rs` - Activity, keepalive requests, and the end of programs at the session limit
+- `connections.rs` - Accept loop: IP rules, bans, the limits for connections without a login, and the end of connections at their time limits and with the server
+- `limits.rs` - Activity and silent work, keepalive requests, and the end of programs at the session limit and with the server
+- `program.rs` - Starts the shell of a user, for a session or one command: its name, session, signals and descriptors
 - `environment.rs` - The environment of commands and shells
 - `session.rs` - Session state management (`SessionManager`, `SessionInfo`, `ChannelState`)
 - `confine.rs` - Resolves paths inside the root directory of SFTP and SCP
@@ -586,7 +587,7 @@ SSH server implementation using the russh library for accepting incoming connect
   - Implements `AsyncRead` and `AsyncWrite` for PTY I/O
 
 - **Shell Session Module** (`src/server/shell.rs`): Interactive shell session handler
-  - Shell process spawning with login shell configuration (-l flag)
+  - The shell of the user as a login shell, whose name starts with `-`
   - The same environment as for commands, with TERM
   - Bidirectional I/O forwarding between SSH channel and PTY master
   - Window resize event handling forwarded to PTY

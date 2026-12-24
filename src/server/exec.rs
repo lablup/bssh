@@ -20,7 +20,7 @@
 //! # Features
 //!
 //! - Command execution via the shell of the user with `-c` flag
-//! - Environment variable configuration, see [`super::environment`]
+//! - Environment variable configuration, see `environment.rs`
 //! - Stdout/stderr streaming to SSH channel
 //! - Command timeout support
 //! - Command allow/block list validation
@@ -51,14 +51,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
-use super::environment;
+use super::program;
 use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
 use crate::shared::auth_types::UserInfo;
 
@@ -262,35 +262,20 @@ impl CommandExecutor {
             "Executing command"
         );
 
-        // Build the command
-        let mut cmd = Command::new(&user_info.shell);
-        cmd.arg("-c").arg(command);
-        environment::set(&mut cmd, user_info, &self.config.env, None);
-
-        // Set working directory
-        let work_dir = self
-            .config
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| user_info.home_dir.clone());
-        cmd.current_dir(&work_dir);
-
-        // Configure stdio
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        // Enable kill_on_drop to ensure child processes are terminated
-        cmd.kill_on_drop(true);
-
-        // On Unix systems, create a new process group for better cleanup
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        // Spawn process
-        let mut child = cmd.spawn().context("Failed to spawn command")?;
+        let directory = self.config.working_dir.as_ref();
+        let mut child = program::shell(
+            user_info,
+            &self.config.env,
+            None,
+            directory.unwrap_or(&user_info.home_dir),
+            program::Use::Command(command),
+        )
+        .and_then(|mut command| {
+            command.stdin(Stdio::null());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            Ok(program::spawn(command)?)
+        })
+        .context("Failed to spawn command")?;
 
         let limit = self.config.timeout();
         let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {

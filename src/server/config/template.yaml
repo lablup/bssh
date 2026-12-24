@@ -96,6 +96,7 @@ security:
   # The most connections with a login of one user.
   max_sessions_per_user: 10
   # Seconds without a request, input or output, after which a connection ends.
+  # Commands without a terminal, SFTP and SCP may be silent for longer.
   # 0: no limit.
   idle_timeout: 3600
   # Seconds from the login after which a connection ends, with its programs.

@@ -255,7 +255,6 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/bssh-server -c /etc/bssh/server.yaml
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5
 User=root
@@ -271,6 +270,12 @@ sudo systemctl daemon-reload
 sudo systemctl enable bssh-server
 sudo systemctl start bssh-server
 sudo systemctl status bssh-server
+```
+
+The server reads its configuration only when it starts, except for the users in `users_file`. After a change, check it and restart the server. This ends all connections and their programs:
+
+```bash
+sudo bssh-server check-config -c /etc/bssh/server.yaml && sudo systemctl restart bssh-server
 ```
 
 View logs:

@@ -152,10 +152,8 @@ Use logrotate for log rotation:
     missingok
     notifempty
     create 0600 root root
-    postrotate
-        # Signal bssh-server to reopen log files if needed
-        systemctl reload bssh-server 2>/dev/null || true
-    endscript
+    # bssh-server has no signal to open its log files again
+    copytruncate
 }
 ```
 

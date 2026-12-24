@@ -101,6 +101,8 @@ a container starts it.
 .TP
 .BR \-\-pid-file " " \fIFILE\fR
 Write process ID to specified file. Used for init systems and process management.
+The server locks the file while it runs and removes it at the end. A second server
+with the same file does not start. A file that was left by a crash does not matter.
 
 .SS gen-config Options
 .TP
@@ -235,10 +237,19 @@ start without a valid \fBusers_file\fR, if one is set.
 .TP
 .B shell
 Shell execution settings (default, command_timeout, env). Commands and shells run
-with the shell of the user, or else with \fBdefault\fR, which must exist. Both get the
+with the shell of the user, or else with \fBdefault\fR, which must exist. A user whose
+own shell does not exist or is not an executable file cannot log in, as with
+.BR sshd (8).
+Commands and shells get the
 variables of \fBenv\fR, and then those of the \fBenv\fR of the user. \fBHOME\fR,
 \fBUSER\fR, \fBLOGNAME\fR and \fBSHELL\fR always describe the user. Variables that make
 programs load or run other code, such as \fBLD_PRELOAD\fR and \fBBASH_ENV\fR, are errors.
+.IP
+Unlike
+.BR sshd (8),
+the server refuses commands whose text has one of ; & || < or a backquote, a line
+break, a variable, a command substitution, or > together with /dev/. Give them to a
+shell as its input instead, as in \fBssh host < script\fR.
 .TP
 .B sftp
 SFTP subsystem settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR sets a chroot
@@ -257,6 +268,10 @@ semantics as \fBsftp.root\fR. When \fBscp.root\fR is unset, it falls back to
 \fBsftp.root\fR so a single setting governs both subsystems. If \fBenabled\fR is
 false, an \fBscp\fR command fails with a message. The \fBscp\fR of the system is not
 started instead, also not for commands other than \fBscp -t\fR and \fBscp -f\fR.
+Only a command whose first word is \fBscp\fR counts. \fB/usr/bin/scp\fR, \fBenv scp\fR
+or \fBsh -c 'scp ...'\fR are ordinary commands, so the settings of SFTP and SCP are no
+boundary for users who may run commands. Give users a shell such as \fBnologin\fR if
+they should only transfer files.
 .TP
 .B filter
 File transfer filtering (enabled, default_action, rules). This version has no filter:
@@ -274,6 +289,9 @@ that are never banned.
 .IP
 \fBidle_timeout\fR (default 3600) ends a connection after this many seconds without a
 request, input or output. Packets that only keep the connection open do not count.
+A command or shell without a terminal, an SFTP session and an SCP transfer keep the
+connection while they run, even if they are silent. A silent shell or command on a
+terminal does not, and neither does a connection without channels.
 \fBsession_timeout\fR (default 0) ends it this many seconds after the login, with its
 programs: they get SIGHUP, and SIGKILL 5 seconds later. 0 means no limit for both.
 .IP
@@ -381,6 +399,17 @@ When \fBsftp.root\fR or \fBscp.root\fR is set, symlinks are followed before a
 file is opened, also when they lead to a place that does not exist yet, and the
 result must be inside the root. This is not a \fBchroot\fR(2): users who may run
 commands are not confined.
+
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+The server tells its clients that it is stopping and ends all programs that it has
+started: they get SIGHUP, and SIGKILL 5 seconds later. It ends after less than 10
+seconds.
+.TP
+.B SIGHUP
+Has no effect but a warning in the log. The server reads its configuration only when
+it starts.
 
 .SH EXIT STATUS
 .TP

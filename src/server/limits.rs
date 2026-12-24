@@ -18,9 +18,10 @@
 //! keepalive packet, and the packets start before the login, which ends the
 //! OpenSSH client while its user still types a password.
 
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ use futures::FutureExt as _;
 use russh::server::Handle;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::Child;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// How long a program may take to end after it was told to.
@@ -36,7 +38,8 @@ pub(super) const HANGUP_GRACE: Duration = Duration::from_secs(5);
 /// How many keepalive packets in a row a client may leave without an answer.
 const MAX_UNANSWERED: u32 = 3;
 
-/// When something was used last. All clones are the same.
+/// When something was used last, and whether it is in use without a pause. All
+/// clones are the same.
 #[derive(Clone, Debug)]
 pub struct Activity(Arc<Inner>);
 
@@ -45,6 +48,8 @@ struct Inner {
     start: Instant,
     /// In milliseconds after the start.
     last: AtomicU64,
+    /// How many [`Work`] there is.
+    works: AtomicUsize,
 }
 
 impl Default for Activity {
@@ -53,6 +58,7 @@ impl Default for Activity {
         Self(Arc::new(Inner {
             start: Instant::now(),
             last: AtomicU64::new(0),
+            works: AtomicUsize::new(0),
         }))
     }
 }
@@ -69,8 +75,18 @@ impl Activity {
         self.0.last.load(Ordering::Relaxed)
     }
 
+    /// It is in use until the result is dropped, also if nothing touches it.
+    fn start_work(&self) -> Work {
+        self.0.works.fetch_add(1, Ordering::AcqRel);
+        Work(self.clone())
+    }
+
     /// The time since it was used.
     pub fn idle(&self) -> Duration {
+        // First, because the end of the last work is also a use.
+        if self.0.works.load(Ordering::Acquire) > 0 {
+            return Duration::ZERO;
+        }
         let last = Duration::from_millis(self.last());
         self.0.start.elapsed().saturating_sub(last)
     }
@@ -87,6 +103,34 @@ impl Activity {
     }
 }
 
+/// Uses an [`Activity`] until this is dropped.
+struct Work(Activity);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.0.works.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run `program`, which keeps its connection from being idle although it may be
+/// silent for long. That ends when the channel is `closed`: a program that goes
+/// on then does not need the connection anymore.
+pub(super) async fn as_work(
+    activity: Activity,
+    closed: CancellationToken,
+    program: impl Future<Output = ()>,
+) {
+    let work = activity.start_work();
+    tokio::pin!(program);
+    tokio::select! {
+        biased;
+        () = &mut program => return,
+        () = closed.cancelled() => drop(work),
+    }
+    program.await;
+}
+
 /// What a connection shares with its programs.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionState {
@@ -95,6 +139,10 @@ pub struct ConnectionState {
     pub activity: Activity,
     /// Cancelled when the programs of this connection have to end.
     pub stop: CancellationToken,
+    /// The other end sees when the connection and its programs have ended,
+    /// because all copies are gone then.
+    #[expect(dead_code, reason = "nothing is sent")]
+    pub(super) running: Option<mpsc::Sender<Infallible>>,
 }
 
 /// The stream of a client. Remembers when the client sent something, or took
@@ -250,6 +298,34 @@ mod tests {
         let (touched, ()) = tokio::join!(touch, activity.idle_for(limit));
         // The time is kept in milliseconds.
         assert!(start.elapsed() + Duration::from_millis(1) >= touched + limit);
+    }
+
+    /// Silent work counts, and the time starts again after it.
+    #[tokio::test]
+    async fn work_is_never_idle() {
+        let limit = Duration::from_millis(100);
+        let activity = Activity::default();
+        let closed = CancellationToken::new();
+        let sleep = || tokio::time::sleep(3 * limit);
+
+        let work = as_work(activity.clone(), closed.clone(), sleep());
+        tokio::select! {
+            biased;
+            () = work => {}
+            () = activity.idle_for(limit) => panic!("idle during the work"),
+        }
+        let end = Instant::now();
+        assert!(activity.idle() < limit);
+        activity.idle_for(limit).await;
+        assert!(end.elapsed() + Duration::from_millis(1) >= limit);
+
+        // Not anymore without its channel.
+        closed.cancel();
+        let work = as_work(activity.clone(), closed, std::future::pending());
+        tokio::select! {
+            () = work => {}
+            () = activity.idle_for(limit) => {}
+        }
     }
 
     /// Output that the client does not take is no sign of it.

@@ -138,7 +138,8 @@ fn an_idle_session_ends() {
     );
     let busy = Running::start(server.ssh(&[], "./busy"));
     let start = Instant::now();
-    let (status, output, errors) = run(server.ssh(&["-o", "ServerAliveInterval=1"], "./idle"));
+    let options = ["-tt", "-o", "ServerAliveInterval=1"];
+    let (status, output, errors) = run(server.ssh(&options, "./idle"));
     let _ = kill(pid(files, "pid"), Signal::SIGKILL);
     assert_eq!((status, &*output), (Some(255), "in\n"), "{errors}");
     assert!(errors.contains("Idle time limit reached"), "{errors}");
@@ -413,10 +414,6 @@ fn settings_without_an_effect_end_the_start() {
         ),
         (user(json!({ "shel": "/bin/sh" })), &["shel"]),
         (
-            user(json!({ "shell": nowhere })),
-            &["users", "tester", "shell"],
-        ),
-        (
             user(json!({ "env": { "LD_PRELOAD": "x" } })),
             &["tester", "env", "LD_PRELOAD"],
         ),
@@ -435,6 +432,10 @@ fn settings_without_an_effect_end_the_start() {
         (
             json!({ "shell": { "default": nowhere } }),
             &["shell.default"],
+        ),
+        (
+            json!({ "shell": { "default": a_file } }),
+            &["shell.default", "executable"],
         ),
         (
             json!({ "server": { "host_keys": [files.text("bad-key")] } }),
@@ -514,8 +515,11 @@ fn settings_that_are_not_used_are_reported() {
     let files = Files::new();
     let directory = files.text("home");
     let nowhere = files.text("nowhere");
-    let mut homeless = files.user();
-    homeless["home"] = json!(nowhere);
+    let [homeless, shellless] = ["home", "shell"].map(|key| {
+        let mut user = files.user();
+        user[key] = json!(nowhere);
+        user
+    });
     for (change, key) in [
         (
             json!({ "filter": { "rules": [{ "pattern": "*", "action": "deny" }] } }),
@@ -552,7 +556,11 @@ fn settings_that_are_not_used_are_reported() {
         ),
         (
             json!({ "auth": { "password": { "users": [homeless] } } }),
-            "home",
+            "home is not a directory",
+        ),
+        (
+            json!({ "auth": { "password": { "users": [shellless] } } }),
+            "shell does not exist, so the user cannot log in",
         ),
         (
             json!({ "server": { "maximum_packet_size": 100 } }),
@@ -638,6 +646,63 @@ fn the_template_is_valid() {
     assert_eq!((status, &*errors), (Some(0), ""), "{output}");
 }
 
+/// Whoever copies an example from the documentation gets a server that starts,
+/// once there are the files that it names.
+#[test]
+fn the_examples_of_the_documentation_are_valid() {
+    const SECTIONS: &[&str] = &[
+        "server:",
+        "auth:",
+        "shell:",
+        "sftp:",
+        "scp:",
+        "filter:",
+        "audit:",
+        "security:",
+    ];
+    /// The documentation says that these have to wait for another version.
+    const NOT_YET: &[&str] = &["filter.enabled", "audit.enabled"];
+    const NO_FILE: &[&str] = &["No such file", "does not exist", "is not a directory"];
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let documents = [
+        "ARCHITECTURE.md",
+        "docs/architecture/server-configuration.md",
+        "docs/audit-logging.md",
+        "docs/container-deployment.md",
+        "docs/quick-start.md",
+        "docs/security.md",
+    ];
+    let files = Files::new();
+    let host_key = files.text("host");
+    let mut count = 0;
+    for document in documents {
+        let text = std::fs::read_to_string(root.join(document)).unwrap();
+        for example in text.split("```yaml\n").skip(1) {
+            let example = example.split("```").next().unwrap();
+            let is_config = |line: &str| SECTIONS.iter().any(|name| line.starts_with(name));
+            if !example.lines().any(is_config) {
+                continue;
+            }
+            count += 1;
+            files.write("example", example);
+            // For those that show one section only.
+            let mut arguments = vec!["check-config", "-c", "example"];
+            if !example.contains("host_keys:") {
+                arguments.extend(["-k", &host_key]);
+            }
+            let (_, _, errors) = run(files.program(&arguments));
+            for line in errors.lines().filter(|line| !line.starts_with("Warning: ")) {
+                let is_expected = NOT_YET.iter().chain(NO_FILE);
+                let is_expected = line == "Error: Invalid configuration:"
+                    || is_expected.into_iter().any(|text| line.contains(text));
+                assert!(is_expected, "{document}: {errors}\n{example}");
+            }
+        }
+    }
+    assert!(count > 20, "only {count} examples");
+}
+
 /// Settings that the client can see, or that need no test of their own.
 #[test]
 fn the_other_settings_take_effect() {
@@ -664,7 +729,8 @@ fn the_other_settings_take_effect() {
         "shell": { "command_timeout": 1 },
         "sftp": { "root": files.text("sftp-root") },
         "scp": { "root": files.text("scp-root") },
-        "security": { "max_sessions_per_user": 1 },
+        // The question for the methods, with which `ssh` begins, is no attempt.
+        "security": { "max_sessions_per_user": 1, "max_auth_attempts": 1 },
     });
     let server = Server::start_with(files, change);
 
