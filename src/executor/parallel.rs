@@ -27,7 +27,7 @@ use crate::diagnosticln as eprintln;
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::tokio_client::file_transfer::Created;
+use crate::ssh::tokio_client::local_files::Created;
 use crate::ssh::tokio_client::{
     AddressFamily, CommandOutput, SftpClient, SshConnectionConfig, SshConnectionConfigResolver,
 };

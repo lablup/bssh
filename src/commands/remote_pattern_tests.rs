@@ -134,6 +134,30 @@ async fn a_directory_that_cannot_be_read_has_a_reason() {
     }
 }
 
+/// Each directory is small enough, but there are many of them.
+#[tokio::test]
+async fn names_of_all_directories_together_have_a_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = "x".repeat(200);
+    for index in 0..60 {
+        let path = directory.path().join(format!("{parent}{index}"));
+        std::fs::create_dir(&path).unwrap();
+        for file in 0..100 {
+            std::fs::write(path.join(file.to_string()), "").unwrap();
+        }
+    }
+    let list = async |pattern| {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let home = directory.path().to_path_buf();
+        let handler = SftpHandler::new(UserInfo::new("user"), None, home);
+        crate::server::sftp_loop::run(server, handler).await;
+        find(&SftpClient::new(client).await.unwrap(), pattern).await
+    };
+    assert_eq!(list("*/1*").await.unwrap().files.len(), 60 * 11);
+    let error = list("*/*").await.unwrap_err().to_string();
+    assert!(error.contains("too many names"), "{error}");
+}
+
 #[test]
 fn components_match_as_in_a_shell() {
     for (pattern, name) in [

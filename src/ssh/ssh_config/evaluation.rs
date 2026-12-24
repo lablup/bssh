@@ -339,7 +339,14 @@ impl Evaluation<'_> {
                     session_type: self.session_type(command),
                     final_pass: self.final_host.is_some(),
                 };
-                matches_all(conditions, &context, |command| self.run_command(command))
+                let mut is_known = true;
+                let applies = matches_all(conditions, &context, |command| {
+                    let result = self.run_command(command)?;
+                    is_known &= result.is_some();
+                    Ok(result.unwrap_or_default())
+                })?;
+                // Not even with a negated condition.
+                Ok(applies && is_known)
             }
             Some(ConfigBlock::Host(patterns)) => {
                 let host = self.final_host.as_deref().unwrap_or(&self.target.host);
@@ -349,18 +356,21 @@ impl Evaluation<'_> {
         }
     }
 
-    fn run_command(&self, command: &str) -> Result<bool> {
+    /// The result of a command, or none if it is not known and must not run.
+    fn run_command(&self, command: &str) -> Result<Option<bool>> {
         let expanded = self.trusted_tokens()?.expand(command)?;
         if let Some(result) = self.session.exec_results.get(&expanded) {
-            return Ok(*result);
+            return Ok(Some(*result));
         }
         if self.commands == Commands::Skip {
-            return Ok(false);
+            return Ok(None);
         }
         let result = self.run.commands.get_or_compute(expanded.clone(), || {
             execute_match_command(&expanded).map_err(SharedError::from)
         });
-        result.with_context(|| format!("Match exec '{}' failed", escape_field(&expanded)))
+        let result =
+            result.with_context(|| format!("Match exec '{}' failed", escape_field(&expanded)));
+        result.map(Some)
     }
 
     /// The name to connect to, as far as it is known.

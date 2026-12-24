@@ -27,6 +27,7 @@ mod terminal;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
@@ -348,6 +349,23 @@ async fn names_from_a_server_neither_collide_nor_lead_elsewhere() {
     }
 }
 
+/// A name with a line break could show a message that bssh did not write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_in_an_error_stays_on_its_line() {
+    let server = TestServer {
+        names: &["a\nforged.log", "a\nforged.log"],
+        ..Default::default()
+    };
+    let work = ssh_server::workspace(server.start().await, 1);
+    let args = ["-H", "a", "download", "-r", "/logs", "output"];
+    let (code, stdout, stderr) = Client::start(&work, &args).finish().await;
+    let shown = String::from_utf8(stdout).unwrap() + &stderr;
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("/logs/a\\nforged.log and "), "{shown}");
+    let is_forged = |line: &str| line.trim_start().starts_with("forged");
+    assert!(!shown.lines().any(is_forged), "{shown}");
+}
+
 /// Files such as those in `/proc` say that they have no size.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_without_a_size_is_complete() {
@@ -415,8 +433,6 @@ async fn links_and_special_files_are_left_out_with_a_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_error_names_the_file_in_the_directory() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let setup = Setup::new().await;
     let secret = setup.work.root.join("a/logs/sub/three.log");
     let set_mode = |mode| {
@@ -642,6 +658,41 @@ async fn check_transfers(work: &Workspace, user: &str, port: u16, files: &Path, 
     let outcome = run(&["upload", "new.log", &target]).await;
     assert_eq!(outcome.0, Some(0), "{outcome:#?}");
     assert_tree(&files.join("new/dir"), &[("new.log", "new")], &outcome);
+
+    // The modes, there and back.
+    let modes = [
+        ("sub/one", 0o600),
+        ("sub/two", 0o4755),
+        ("sub", 0o555),
+        ("", 0o700),
+    ];
+    write(work.root.join("source/sub/one"), "one");
+    write(work.root.join("source/sub/two"), "two");
+    for (name, mode) in modes {
+        set_mode(&work.root.join("source").join(name), mode);
+    }
+    let copy = format!("{shown}/copy");
+    let outcome = run(&["upload", "-r", "source", &copy]).await;
+    assert_eq!(outcome.0, Some(0), "{outcome:#?}");
+    let outcome = run(&["download", "-r", &copy, "output"]).await;
+    assert_eq!(outcome.0, Some(0), "{outcome:#?}");
+    let roots = [files.join("copy"), output.join(&host)];
+    for root in &roots {
+        for (name, mode) in modes {
+            let path = root.join(name);
+            let actual = path.metadata().unwrap().permissions().mode() & 0o7777;
+            // The usual mask takes nothing else away.
+            assert_eq!(actual, mode & 0o755, "{}: {outcome:#?}", path.display());
+        }
+    }
+    // So that all can be removed.
+    for root in roots.into_iter().chain([work.root.join("source")]) {
+        set_mode(&root.join("sub"), 0o700);
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// A client whose key is also in `authorized_keys`, and a host key.
@@ -656,15 +707,12 @@ fn server_workspace() -> (Workspace, PrivateKey) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn transfers_work_with_the_server_of_this_project() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     for has_root in [false, true] {
         let (work, key) = server_workspace();
         let root = work.root.display();
         for name in ["home", "keys", "keys/tester", "files"] {
             std::fs::create_dir(work.root.join(name)).unwrap();
-            let mode = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(work.root.join(name), mode).unwrap();
+            set_mode(&work.root.join(name), 0o700);
         }
         let public = key.public_key().to_openssh().unwrap();
         work.write_private("keys/tester/authorized_keys", &public);

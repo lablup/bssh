@@ -559,115 +559,246 @@ impl Numbers {
     }
 }
 
+/// A way to write a host, as an item of a list or as a pattern.
+#[derive(Debug, PartialEq)]
+struct Name {
+    text: String,
+    /// The part of the host, with an address in its usual form.
+    host: String,
+    server: usize,
+    user: &'static str,
+    has_user: bool,
+    has_port: bool,
+    /// Whether the connection goes through the jump host.
+    is_far: bool,
+}
+
+impl Name {
+    /// Whether this pattern means `host` by one of its names.
+    fn means(&self, host: &Self) -> bool {
+        (self.host == host.host || self.host == "127.0.0.1")
+            && (!self.has_port || self.server == host.server)
+            && (!self.has_user || self.user == host.user)
+    }
+
+    /// Whether this pattern leaves out `host` of the list `hosts`.
+    fn excludes(&self, host: &Self, hosts: &[&Self]) -> bool {
+        // Another name of a host that is left out.
+        let is_same = |other: &&&Self| {
+            (other.server, other.is_far) == (host.server, host.is_far)
+                && (!self.has_user || other.user == host.user)
+        };
+        self.means(host) || hosts.iter().filter(is_same).any(|other| self.means(other))
+    }
+}
+
 /// The query of the pdsh mode, a run of it and a run of bssh use the same hosts for
-/// any lists, and none of them is one that a pattern names.
+/// any lists, on the command line and in files. They are those that the patterns
+/// leave, and a jump host has a connection only for a host behind it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_query_shows_the_hosts_that_are_contacted() {
-    let setup = Setup::new(&["node1", "node2", "node3"]).await;
-    // The ways to write a host, with its server and its user.
+    let setup = Setup::new(&["node1", "node2", "node3", "gate"]).await;
     let mut names = Vec::new();
-    let mut config = String::new();
-    for (index, (name, port)) in setup.names.iter().zip(&setup.ports).enumerate() {
-        let number = index + 1;
+    let mut config = format!(
+        "Host gate\n  HostName 127.0.0.1\n  Port {}\n",
+        setup.ports[3]
+    );
+    for (server, port) in setup.ports[..3].iter().enumerate() {
+        let number = server + 1;
+        let address = format!("  HostName 127.0.0.1\n  Port {port}\n");
         config.push_str(&format!(
-            "Host {name} db{number}\n  HostName 127.0.0.1\n  Port {port}\n"
+            "Host node{number} db{number}\n{address}Host far{number}\n{address}  ProxyJump gate\n"
         ));
-        for (text, user) in [
-            (name.to_string(), "tester"),
-            (format!("db{number}"), "tester"),
-            (format!("{name}:{port}"), "tester"),
-            (format!("other@{name}"), "other"),
-            (format!("127.0.0.1:{port}"), "tester"),
-            (format!("127.1:{port}"), "tester"),
-            (format!("other@127.0.0.1:{port}"), "other"),
+        for host in ["node", "db", "far"].map(|name| format!("{name}{number}")) {
+            for (text, has_user, has_port) in [
+                (host.clone(), false, false),
+                (format!("{host}:{port}"), false, true),
+                (format!("other@{host}"), true, false),
+            ] {
+                names.push(Name {
+                    text,
+                    host: host.clone(),
+                    server,
+                    user: if has_user { "other" } else { "tester" },
+                    has_user,
+                    has_port,
+                    is_far: host.starts_with("far"),
+                });
+            }
+        }
+        for (text, has_user) in [
+            (format!("127.0.0.1:{port}"), false),
+            (format!("127.1:{port}"), false),
+            (format!("other@127.0.0.1:{port}"), true),
         ] {
-            names.push((text, index, user));
+            names.push(Name {
+                text,
+                host: "127.0.0.1".to_string(),
+                server,
+                user: if has_user { "other" } else { "tester" },
+                has_user,
+                has_port: true,
+                is_far: false,
+            });
         }
     }
     setup.ssh_config(&format!("{config}Host *\n  User tester"));
-    let find = |text: &str| names.iter().find(|(name, ..)| name == text).unwrap();
-    let wildcards = [
-        "node*",
-        "*1",
-        "db?",
-        "other@*",
-        "*@node2:*",
-        "node[1,3]",
-        "db[1-2]",
+    let find = |text: &str| names.iter().find(|name| name.text == text).unwrap();
+    // Each with the hosts that it means at least.
+    let wildcards: [(&str, fn(&Name) -> bool); 8] = [
+        ("node*", |name| name.host.starts_with("node")),
+        ("*1", |_| true),
+        ("db?", |name| name.host.starts_with("db")),
+        ("other@*", |name| name.user == "other"),
+        ("*@node2:*", |name| name.host == "node2"),
+        ("node[1,3]", |name| {
+            ["node1", "node3"].contains(&&*name.host)
+        }),
+        ("db[1-2]", |name| ["db1", "db2"].contains(&&*name.host)),
+        ("far*", |name| name.is_far),
     ];
     let seed = std::env::var("BSSH_TEST_SEED").map_or(417, |seed| seed.parse().unwrap());
     let mut numbers = Numbers(seed);
-    let mut outcomes = [0; 3];
-    for _ in 0..40 {
-        let count = 1 + numbers.below(6);
-        let hosts: Vec<_> = (0..count)
-            .map(|_| &names[numbers.below(names.len())])
-            .collect();
-        let excluded: Vec<_> = (0..numbers.below(3))
-            .map(|_| match numbers.below(4) {
-                0 => wildcards[numbers.below(wildcards.len())].to_string(),
-                1 => names[numbers.below(names.len())].0.clone(),
-                // Most patterns should mean one of the hosts.
-                _ => hosts[numbers.below(hosts.len())].0.clone(),
-            })
-            .collect();
-        let list: Vec<_> = hosts.iter().map(|(name, ..)| name.as_str()).collect();
-        let list = list.join([",", ", "][numbers.below(2)]);
-        let (mut bssh, mut pdsh) = (vec!["-H", &list], vec!["--pdsh-compat", "-w", &list]);
-        for pattern in &excluded {
-            bssh.extend(["--exclude", pattern]);
-            pdsh.extend(["-x", pattern]);
+    // How often no host is left, all are, some are, and the jump host is used.
+    let mut outcomes = [0; 4];
+    for _ in 0..60 {
+        let mut hosts: Vec<&Name> = Vec::new();
+        for _ in 0..=numbers.below(6) {
+            let name = &names[numbers.below(names.len())];
+            if !hosts.contains(&name) {
+                hosts.push(name);
+            }
         }
-        let what = format!("{pdsh:?}, seed {seed}");
+        let mut patterns = Vec::new();
+        let mut has_wildcard = false;
+        let mut is_wild: Vec<fn(&Name) -> bool> = Vec::new();
+        for _ in 0..numbers.below(3) {
+            match numbers.below(4) {
+                0 => {
+                    let (text, means) = wildcards[numbers.below(wildcards.len())];
+                    has_wildcard = true;
+                    is_wild.push(means);
+                    patterns.push(text.to_string());
+                }
+                1 => patterns.push(names[numbers.below(names.len())].text.clone()),
+                // Most patterns should mean one of the hosts.
+                _ => patterns.push(hosts[numbers.below(hosts.len())].text.clone()),
+            }
+        }
+        let plain: Vec<_> = patterns
+            .iter()
+            .filter(|text| !text.contains(['*', '?', '[']))
+            .map(|text| find(text))
+            .collect();
+
+        let texts: Vec<_> = hosts.iter().map(|name| name.text.as_str()).collect();
+        let is_host_file = numbers.below(3) == 0;
+        let list = if is_host_file {
+            setup.write("hosts", format!("# hosts\n{}\n", texts.join("\n")));
+            "^hosts".to_string()
+        } else {
+            texts.join([",", ", "][numbers.below(2)])
+        };
+        let is_exclude_file = !patterns.is_empty() && numbers.below(3) == 0;
+        let items = if is_exclude_file {
+            setup.write("excluded", patterns.join(" # one\n\n"));
+            vec!["^excluded".to_string()]
+        } else {
+            patterns.clone()
+        };
+        let (mut bssh, mut pdsh) = (vec!["-H", &list], vec!["--pdsh-compat", "-w", &list]);
+        for item in &items {
+            bssh.extend(["--exclude", item]);
+            pdsh.extend(["-x", item]);
+        }
+        let what = format!("{texts:?} without {patterns:?}, {pdsh:?}, seed {seed}");
+
+        // A pattern of the command line that means no host is an error, as is a file
+        // in which none does.
+        let is_used = |pattern: &&Name| hosts.iter().any(|host| pattern.means(host));
+        let used = plain.iter().filter(|pattern| is_used(pattern)).count();
+        let is_error = match is_exclude_file {
+            true => used == 0 && !has_wildcard,
+            false => used < plain.len(),
+        };
+        let mut left: Vec<&Name> = hosts.clone();
+        left.retain(|host| {
+            let is_named = plain.iter().any(|pattern| pattern.excludes(host, &hosts));
+            !is_error && !is_named && !is_wild.iter().any(|means| means(host))
+        });
 
         let query = setup.run(&[&pdsh[..], &["-q"]].concat()).await;
         assert!(query.contacted.is_empty(), "{what}: {query}");
         let shown: Vec<_> = query.stdout.lines().map(find).collect();
-        let mut expected: Vec<_> = shown.iter().map(|host| setup.names[host.1]).collect();
-        expected.sort();
-        assert_eq!(
-            query.code,
-            Some(i32::from(shown.is_empty())),
-            "{what}: {query}"
-        );
-        for args in [bssh, pdsh] {
-            let run = setup.run(&[&args[..], &["true"]].concat()).await;
-            assert_eq!(run.contacted, expected, "{args:?}: {query}\n{run}");
-            assert_eq!(run.code, query.code, "{args:?}: {query}\n{run}");
-        }
-
-        let plain = excluded
-            .iter()
-            .filter(|pattern| !pattern.contains(['*', '?', '[']));
-        let is_left_out = |server: usize, user: &str| {
-            plain.clone().any(|pattern| {
-                let named = find(pattern);
-                named.1 == server && (!pattern.contains('@') || named.2 == user)
-            })
-        };
-        for (name, server, user) in &shown {
-            assert!(!is_left_out(*server, user), "{name}, {what}: {query}");
-        }
-        // Nothing else is missing.
-        if !shown.is_empty() && plain.clone().count() == excluded.len() {
-            for host in &hosts {
-                let is_shown = shown.contains(host);
-                assert_ne!(
-                    is_shown,
-                    is_left_out(host.1, host.2),
-                    "{}, {what}: {query}",
-                    host.0
-                );
-            }
-        }
-        outcomes[if shown.is_empty() {
-            0
+        if has_wildcard {
+            // It can also mean an address or be an error.
+            assert!(
+                shown.iter().all(|host| left.contains(host)),
+                "{what}: {query}"
+            );
         } else {
-            excluded.len().min(1) + 1
-        }] += 1;
+            assert_eq!(shown, left, "{what}: {query}");
+        }
+        let code = i32::from(shown.is_empty());
+        assert_eq!(query.code, Some(code), "{what}: {query}");
+
+        let check = |args: &[&str], hosts: &[&Name], run: Outcome| {
+            let (gate, servers): (Vec<&str>, Vec<&str>) =
+                run.contacted.iter().partition(|name| **name == "gate");
+            let mut expected: Vec<_> = hosts.iter().map(|host| setup.names[host.server]).collect();
+            expected.sort();
+            assert_eq!(servers, expected, "{args:?}, {what}: {run}");
+            let is_gate_needed = hosts.iter().any(|host| host.is_far);
+            assert_eq!(!gate.is_empty(), is_gate_needed, "{args:?}, {what}: {run}");
+            let code = i32::from(hosts.is_empty());
+            assert_eq!(run.code, Some(code), "{args:?}, {what}: {run}");
+        };
+        for args in [&bssh, &pdsh] {
+            let run = setup.run(&[&args[..], &["true"]].concat()).await;
+            check(args, &shown, run);
+        }
+        // With another pattern for the hosts to keep.
+        let kept = hosts[numbers.below(hosts.len())];
+        let args = [&bssh[..], &["--filter", &kept.text]].concat();
+        let run = setup.run(&[&args[..], &["true"]].concat()).await;
+        let mut filtered = shown.clone();
+        filtered.retain(|host| kept.means(host));
+        check(&args, &filtered, run);
+
+        let outcome = match (shown.len(), hosts.len()) {
+            (0, _) => 0,
+            (shown, given) if shown == given => 1,
+            _ => 2,
+        };
+        outcomes[outcome] += 1;
+        outcomes[3] += usize::from(shown.iter().any(|host| host.is_far));
     }
     // All kinds of lists have to appear.
-    assert!(outcomes.iter().all(|count| *count > 3), "{outcomes:?}");
+    assert!(outcomes.iter().all(|count| *count > 5), "{outcomes:?}");
+}
+
+/// The commands of `Match exec` do not run for a host that is left out. What depends
+/// on them is not known, so it must not decide which other hosts are left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_of_an_excluded_host_that_is_not_known_does_not_count() {
+    let setup = Setup::new(&["a1", "b1"]).await;
+    let [port, other_port] = setup.ports[..] else {
+        unreachable!()
+    };
+    for negation in ["", "!"] {
+        // The command fails in the first case and would succeed in the second one.
+        let command = if negation.is_empty() { "false" } else { "true" };
+        setup.ssh_config(&format!(
+            "Match originalhost a1 {negation}exec \"touch ran; {command}\"\n  Port {other_port}\n\
+             Host a1 alias\n  Port {port}\n\
+             Host b1\n  Port {other_port}\n\
+             Host *\n  HostName 127.0.0.1\n  User tester"
+        ));
+        let args = ["-H", "a1,alias,b1", "--exclude", "a1", "true"];
+        let run = setup.run(&args).await;
+        assert_eq!(run.contacted, ["b1"], "{negation}: {run}");
+        assert!(!setup.work.root.join("ran").exists(), "{negation}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

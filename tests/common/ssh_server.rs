@@ -51,8 +51,8 @@ impl Drop for Connection {
 #[derive(Clone)]
 pub struct TestServer {
     /// The command or subsystem that does not end by itself, by its start. With
-    /// [`OPEN_DIRECTORY`] and [`OPEN_FILE`], SFTP with `names` works until this
-    /// request.
+    /// [`OPEN_DIRECTORY`], [`OPEN_FILE`] and [`READ_REST`], SFTP with `names` works
+    /// until this request.
     pub busy_with: &'static str,
     /// Ends the busy command after this time.
     pub limit: Option<Duration>,
@@ -77,9 +77,14 @@ pub struct TestServer {
 
 pub const OPEN_DIRECTORY: &str = "opendir";
 pub const OPEN_FILE: &str = "open a file";
+/// Read a file that is not at its start any more.
+pub const READ_REST: &str = "read the rest";
 
 /// A file as in `/proc`, which has no size and comes in small pieces.
 pub const UNSIZED: &str = "unsized.log";
+
+/// The same, with a mode that lets nobody else read it.
+pub const PRIVATE_UNSIZED: &str = "private-unsized.log";
 
 /// Directories with the same files, whatever names a real file system allows. A
 /// client can wait for the answer to one request until it ends.
@@ -104,7 +109,13 @@ impl Names {
         } else {
             path.len()
         };
-        let permissions = if is_file { 0o100644 } else { 0o040755 };
+        let permissions = if path.ends_with(PRIVATE_UNSIZED) {
+            0o100600
+        } else if is_file {
+            0o100644
+        } else {
+            0o040755
+        };
         FileAttributes {
             permissions: Some(permissions),
             size: Some(size as u64),
@@ -175,6 +186,9 @@ impl russh_sftp::server::Handler for Names {
         offset: u64,
         _length: u32,
     ) -> Result<Data, StatusCode> {
+        if offset > 0 {
+            self.reach(READ_REST).await;
+        }
         let mut data = handle
             .as_bytes()
             .get(offset as usize..)
@@ -315,6 +329,26 @@ impl server::Handler for TestServer {
     ) -> anyhow::Result<Auth> {
         self.users.lock().unwrap().push(user.to_string());
         Ok(Auth::Accept)
+    }
+
+    /// Works as a jump host.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        let mut tcp = tokio::net::TcpStream::connect((host, u16::try_from(port)?)).await?;
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut ssh = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh).await;
+        });
+        Ok(())
     }
 
     async fn channel_open_session(

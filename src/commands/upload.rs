@@ -16,9 +16,11 @@ use crate::ui::Colorize;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::commands::error_format::format_connection_error;
 use crate::executor::{CtrlC, ParallelExecutor, UploadResult};
 use crate::node::Node;
 use crate::security::Password;
@@ -158,6 +160,74 @@ fn check_targets<'a>(
     Ok(similar)
 }
 
+/// The modes of the remote directories that a recursive upload makes from local ones.
+/// Those that are only named by the destination have none.
+fn directory_modes(
+    files: &[PathBuf],
+    source: &Path,
+    remote_paths: &[String],
+) -> HashMap<String, u32> {
+    let base = base_directory(source);
+    let is_tree = source.is_dir();
+    let mut modes = HashMap::new();
+    for (file, remote_path) in files.iter().zip(remote_paths) {
+        let (mut local, mut remote) = (file.as_path(), remote_path.as_str());
+        // From the file up to the source.
+        while let (Some(directory), Some((parent, _))) = (local.parent(), remote.rsplit_once('/')) {
+            let is_base = directory == base;
+            let is_source = is_tree || !is_base;
+            if !is_source || !directory.starts_with(&base) || modes.contains_key(parent) {
+                break;
+            }
+            // Reading the files in it shows the reason of an error.
+            if let Ok(metadata) = std::fs::metadata(directory) {
+                modes.insert(parent.to_string(), metadata.permissions().mode() & 0o777);
+            }
+            if is_base {
+                break;
+            }
+            (local, remote) = (directory, parent);
+        }
+    }
+    modes
+}
+
+/// Give directories that nobody could write to during the upload their modes. The
+/// nodes with the same directories have one entry.
+async fn set_final_modes(
+    params: &FileTransferParams<'_>,
+    final_modes: HashMap<Vec<(String, u32)>, Vec<Node>>,
+    ctrl_c: &mut CtrlC,
+) -> Result<()> {
+    for (directories, nodes) in final_modes {
+        let set = move |sftp: SftpClient| {
+            let directories = directories.clone();
+            async move {
+                // The inner ones first, as the others may not let them be reached
+                // afterwards.
+                for (directory, mode) in directories.iter().rev() {
+                    let set = sftp.set_mode(directory, *mode).await;
+                    set.with_context(|| {
+                        format!("Cannot set the mode of {}", escape_field(directory))
+                    })?;
+                }
+                Ok(())
+            }
+        };
+        let executor = params.executor(nodes.clone());
+        let results = executor.run_sftp("uploads", set, ctrl_c).await?;
+        for (node, result) in nodes.iter().zip(results) {
+            if let Err(error) = result {
+                crate::warningln!(
+                    "Warning: the owner can write to more directories on {node} than to their sources: {}",
+                    format_connection_error(&error)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The directories that hold `remote_paths`, each one once.
 fn parents(remote_paths: &[String]) -> Vec<String> {
     let mut parents: Vec<_> = remote_paths
@@ -262,14 +332,24 @@ pub async fn upload_file(
     let mut ready_nodes = params.nodes.clone();
     // One file takes care of its directory during its own login.
     let directories = parents(&remote_paths);
-    if files.len() > 1 && !directories.is_empty() {
+    let modes = if params.recursive {
+        directory_modes(&files, &validated_source, &remote_paths)
+    } else {
+        HashMap::new()
+    };
+    // The modes that directories get when their files are there.
+    let mut final_modes: HashMap<_, Vec<_>> = HashMap::new();
+    if !directories.is_empty() && (files.len() > 1 || !modes.is_empty()) {
+        let work = Arc::new((directories, modes));
         let create = move |sftp: SftpClient| {
-            let directories = directories.clone();
+            let work = Arc::clone(&work);
             async move {
-                for directory in &directories {
-                    sftp.create_directories(directory).await?;
+                let (directories, modes) = &*work;
+                let mut final_modes = Vec::new();
+                for directory in directories {
+                    final_modes.extend(sftp.create_directories(directory, modes).await?);
                 }
-                Ok(())
+                Ok(final_modes)
             }
         };
         let results = params
@@ -278,12 +358,20 @@ pub async fn upload_file(
             .await?;
         ready_nodes.clear();
         for (node, result) in params.nodes.iter().zip(results) {
-            if result.is_ok() {
-                ready_nodes.push(node.clone());
-            } else {
-                failed_nodes += 1;
-                let node = node.clone();
-                UploadResult { node, result }.print_summary();
+            let node = node.clone();
+            match result {
+                Ok(directories) => {
+                    if !directories.is_empty() {
+                        let nodes = final_modes.entry(directories).or_default();
+                        nodes.push(node.clone());
+                    }
+                    ready_nodes.push(node);
+                }
+                Err(error) => {
+                    failed_nodes += 1;
+                    let result = Err(error);
+                    UploadResult { node, result }.print_summary();
+                }
             }
         }
     }
@@ -320,6 +408,7 @@ pub async fn upload_file(
         total_success += success_count;
         total_failed += failed_count;
     }
+    set_final_modes(&params, final_modes, &mut ctrl_c).await?;
 
     crate::outln!(
         "{}",

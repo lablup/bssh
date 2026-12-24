@@ -31,7 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. `Host *` counts too, but `config.yaml` wins. The README has the order (#417).
 - Files in `--output-dir` have the user in their names if hosts have the same address and port. It was a number (#417).
 - `upload` refuses two files with the same target, and `upload -r` and `download -r` use SFTP only, so they need no shell on the host. `download` of a directory without `-r` is an error that names the option (#417).
-- Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `AtPath` and `SameLocalName`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
+- **`upload` and `download` keep the access mode of a file or directory, as `scp` does without `-p`.** A new one has the mode of its source, less what the umask takes away, from its start. It had the default mode, so for example a program was not executable. One that exists keeps its mode (#417).
+- `download` does not write through a local link in the place of a file or directory that it saves. This is an error now that names the link. The destination itself can be a link (#417).
+- bssh-server creates the files and directories of SFTP clients with the mode that the client asks for, less what its umask takes away, as OpenSSH does (#417).
+- Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `LocalLink`, `AtPath` and `SameLocalName`. `SftpClient` has `open_with_mode`, `upload_with_mode`, `stat` and `set_mode`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
 
 ### Improvements
 
@@ -240,6 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `download -r` and patterns work with bssh-server, which refused the commands that they ran. An error of the server is shown instead of "No files found" (#417).
 - `upload` creates missing directories of the destination, as its help says, and shows the reason if it cannot. The summary of a transfer counts hosts and files separately (#417).
 - A warning has the number of links and special files that `upload -r` and `download -r` leave out. An error in a directory names the file. Downloading a pipe or a device is an error, instead of an empty file or a timeout (#417).
+- A transfer of a directory whose list has no end stops with an error. It did not end (#417).
 - Files without a size, such as those in `/proc`, are downloaded completely. The local file was empty, and the download was reported as a success (#417).
 - **`--exclude` and `-x` leave out a host under all its names.** With `-w a1,a2 -x a1`, the command ran on `a2` also if ssh_config gives both names the same address and port. A warning lists such hosts. Other forms of an address, such as `127.1`, and names with a dot at the end are recognized (#417).
 - A warning lists hosts that a wildcard such as `'*2'` leaves out only because of their port or user. `--filter Alice@host` does not mean `alice@host` any more (#417).

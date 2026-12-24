@@ -233,7 +233,8 @@ chroot root: absolute and relative client paths are both re-anchored under it
 is confined to \fB<root>/etc/passwd\fR and \fB..\fR cannot escape. When unset
 (default), absolute client paths are honored verbatim and relative paths
 resolve from the user's home directory, matching OpenSSH \fBsftp-server\fR
-behavior.
+behavior. A new file or directory has the mode that the client asks for, less
+what the umask of the server takes away.
 .TP
 .B scp
 SCP protocol settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR has the same

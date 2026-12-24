@@ -730,6 +730,7 @@ DESTINATION is a directory if it ends with /, if several files are uploaded, or 
 Missing directories are created. If one cannot be created, nothing is uploaded to this host.
 Two files with the same target are an error before the first upload.
 In a directory, symbolic links and special files are left out, and a warning has their number.
+A new file or directory has the mode of its source, less what the umask of the server takes away, and without the setuid, setgid and sticky bits. One that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR. Directories without write permission get their modes after the last file, with one more login.
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE
 
@@ -747,6 +748,10 @@ A file from an earlier run is replaced.
 With \fB-r\fR, a directory is saved in \fIuser\fR@\fIaddress\fR:\fIport\fR, and a file as without \fB-r\fR. Without \fB-r\fR, a directory is an error. Two remote names that are one name on the local file system end the download from this host with an error.
 .PP
 In a directory, symbolic links, pipes, sockets and devices are left out, and a warning has their number. A link that you name yourself is followed. A remote pipe or device is an error.
+.PP
+A new file or directory has the mode of its source, less what the umask takes away, and without the setuid, setgid and sticky bits. You can always write to a new file. A file or directory that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR.
+.PP
+A local link in the place of a file or directory is an error, and nothing is written to what it leads to. DESTINATION, and the directories above it, can be links.
 .PP
 The first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
 .PP

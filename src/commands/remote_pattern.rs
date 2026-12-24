@@ -17,6 +17,7 @@
 use russh_sftp::client::error::Error;
 use russh_sftp::protocol::StatusCode;
 
+use crate::ssh::tokio_client::sftp_client::MAX_DIRECTORY_SIZE;
 use crate::ssh::tokio_client::{RemoteKind, SftpClient};
 
 /// Longest path that Linux accepts, and more than any other system does.
@@ -228,7 +229,7 @@ pub(super) struct Listing {
 ///
 /// All hosts are asked for these files, so a name counts only if the pattern
 /// matches it. Names with control characters are left out, as they could forge
-/// messages.
+/// messages. All names together are not longer than one directory may be.
 pub(super) async fn find(sftp: &SftpClient, pattern: &str) -> anyhow::Result<Listing> {
     let mut listing = Listing::default();
     let (start, rest) = match pattern.strip_prefix('/') {
@@ -239,6 +240,7 @@ pub(super) async fn find(sftp: &SftpClient, pattern: &str) -> anyhow::Result<Lis
     let mut paths = vec![start.to_string()];
     // After a wildcard, paths may stand for directories that lack the next name.
     let mut has_wildcard = false;
+    let mut size = 0;
     for (index, component) in components.iter().enumerate() {
         let is_last = index + 1 == components.len();
         let mut found = Vec::new();
@@ -271,7 +273,12 @@ pub(super) async fn find(sftp: &SftpClient, pattern: &str) -> anyhow::Result<Lis
             for entry in entries {
                 if component_matches(component, &entry.name) {
                     let kind = RemoteKind::of(&entry.attrs);
-                    found.push((join(path, &entry.name), Some(kind)));
+                    let path = join(path, &entry.name);
+                    size += size_of::<(String, Option<RemoteKind>)>() + path.len();
+                    if size > MAX_DIRECTORY_SIZE {
+                        anyhow::bail!("too many names match the pattern");
+                    }
+                    found.push((path, Some(kind)));
                 }
             }
         }

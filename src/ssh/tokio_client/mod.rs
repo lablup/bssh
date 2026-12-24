@@ -36,6 +36,7 @@ mod jump_host_key;
 mod keyboard_interactive;
 mod known_hosts_command;
 mod known_hosts_file;
+pub(crate) mod local_files;
 pub(crate) mod login_prompt;
 pub(crate) mod login_wait;
 mod process_stdin;
