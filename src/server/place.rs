@@ -40,9 +40,9 @@ use nix::sys::stat::{
     utimensat,
 };
 use nix::sys::time::TimeSpec;
-use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, fchownat, linkat, symlinkat, unlinkat};
 
-use super::audit::Audit;
+use super::audit::FileReporter;
 use super::filter::gate::{Names, Refused, Review};
 use super::filter::path::normalize_path;
 use super::filter::{Operation, TransferGate};
@@ -118,7 +118,7 @@ pub(super) async fn blocking<T: Send + 'static>(
 pub(super) struct Area {
     pub root: Option<PathBuf>,
     pub gate: TransferGate,
-    pub audit: Audit,
+    pub audit: FileReporter,
 }
 
 impl Area {
@@ -186,7 +186,13 @@ impl Area {
 
     /// Move something. What is in a directory moves with it, so each entry is
     /// checked before.
-    pub(super) fn rename(&self, old: &Path, new: &Path) -> Result<(), Problem> {
+    ///
+    /// # Errors
+    ///
+    /// Something has the new name, unless `replaces`. Then it is gone afterwards,
+    /// so the filter has to allow that too.
+    pub(super) fn rename(&self, old: &Path, new: &Path, replaces: bool) -> Result<(), Problem> {
+        let mut replaces = replaces;
         let operation = Operation::Rename;
         let old = self.find(operation, old, Last::Keep)?;
         let new = self.find(operation, new, Last::Keep)?;
@@ -199,6 +205,16 @@ impl Area {
             let mut review = self.gate.review();
             let size = self.size(operation, &old)?;
             check(&mut review, &old.names, &new.names, size)?;
+            if replaces {
+                match new.stat(Last::Keep) {
+                    Ok(stat) => {
+                        review.check(Operation::Delete, &new.names, None, regular_size(&stat))?;
+                    }
+                    // What appears there from now on was not checked.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => replaces = false,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let entries = old.each_below(|path, stat| {
                 let (old, new) = (old.names.join(path), new.names.join(path));
                 // No request can use such a path, and rules for it take long.
@@ -219,7 +235,10 @@ impl Area {
             }
             review.finish();
         }
-        old.rename_to(&new)?;
+        match replaces {
+            true => old.rename_to(&new)?,
+            false => old.rename_to_new(&new)?,
+        }
         Ok(())
     }
 }
@@ -238,21 +257,6 @@ pub(super) fn mode_bits(mode: u32) -> Mode {
     // 16 bits hold them on each system.
     #[allow(clippy::unnecessary_cast)]
     Mode::from_bits_truncate((mode & 0o7777) as nix::sys::stat::mode_t)
-}
-
-/// Seconds since 1970, as clients send them.
-fn time(seconds: u64) -> TimeSpec {
-    // The limit is far in the future, and keeps the number positive.
-    TimeSpec::from_duration(Duration::from_secs(seconds.min(1 << 40)))
-}
-
-/// Set the times of an open file.
-pub(super) fn set_times(file: impl AsFd, accessed: u64, modified: u64) -> io::Result<()> {
-    Ok(nix::sys::stat::futimens(
-        file,
-        &time(accessed),
-        &time(modified),
-    )?)
 }
 
 /// The place that opening `path` reaches, which need not exist. Unlike
@@ -658,6 +662,41 @@ impl Place {
         Ok(renameat(old_directory, old, new_directory, new)?)
     }
 
+    /// Like [`Self::rename_to`], but fail if something has the new name. As in
+    /// OpenSSH, a second name for a file cannot replace anything. Other things can
+    /// only be looked at before.
+    fn rename_to_new(&self, new: &Self) -> io::Result<()> {
+        // Two of them are the same on Linux.
+        const NO_LINK: [Errno; 5] = [
+            Errno::EPERM,
+            Errno::EMLINK,
+            Errno::ENOSYS,
+            Errno::ENOTSUP,
+            Errno::EOPNOTSUPP,
+        ];
+        if is_type(&self.stat(Last::Keep)?, SFlag::S_IFREG) {
+            let ((old_directory, old), (new_directory, name)) = (self.at()?, new.at()?);
+            match linkat(old_directory, old, new_directory, name, AtFlags::empty()) {
+                Ok(()) => {
+                    let removed = self.remove(UnlinkatFlags::NoRemoveDir);
+                    if removed.is_err() {
+                        let _ = new.remove(UnlinkatFlags::NoRemoveDir);
+                    }
+                    return removed;
+                }
+                // Not each file system has links, and Linux may refuse them for the
+                // files of others.
+                Err(error) if NO_LINK.contains(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match new.stat(Last::Keep) {
+            Ok(_) => Err(Errno::EEXIST.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.rename_to(new),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn create_link(&self, target: &Path) -> io::Result<()> {
         let (directory, name) = self.at()?;
         Ok(symlinkat(target, directory, name)?)
@@ -686,14 +725,22 @@ impl Place {
         }
     }
 
-    pub(super) fn set_times(&self, accessed: u64, modified: u64) -> io::Result<()> {
+    pub(super) fn set_times(&self, accessed: TimeSpec, modified: TimeSpec) -> io::Result<()> {
         let (directory, name) = self.at()?;
         let flags = match self.is_followed() {
             true => UtimensatFlags::NoFollowSymlink,
             false => UtimensatFlags::FollowSymlink,
         };
-        let (accessed, modified) = (time(accessed), time(modified));
         Ok(utimensat(directory, name, &accessed, &modified, flags)?)
+    }
+
+    pub(super) fn set_owner(&self, user: Uid, group: Gid) -> io::Result<()> {
+        let (directory, name) = self.at()?;
+        let flags = match self.is_followed() {
+            true => AtFlags::AT_SYMLINK_NOFOLLOW,
+            false => AtFlags::empty(),
+        };
+        Ok(fchownat(directory, name, Some(user), Some(group), flags)?)
     }
 
     pub(super) fn set_size(&self, size: u64) -> io::Result<()> {
@@ -889,7 +936,7 @@ mod tests {
         assert!(place.stat(Last::Follow).is_err());
         assert!(place.set_size(0).is_err());
         let _ = place.set_mode(0o777);
-        let _ = place.set_times(1, 1);
+        let _ = place.set_times(TimeSpec::new(1, 0), TimeSpec::new(1, 0));
         let after = secret.metadata().unwrap();
         assert_eq!(after.permissions(), before.permissions());
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
@@ -939,7 +986,7 @@ mod tests {
             let area = Area {
                 root: has_root.then(|| base.join("root")),
                 gate,
-                audit: Audit::default(),
+                audit: FileReporter::default(),
             };
             let is_over = AtomicBool::new(false);
             let (reached, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -977,11 +1024,12 @@ mod tests {
                         Ok(String::new())
                     }));
                     let _ = find(Operation::SetStat, &file).map(|place| {
-                        let _ = (place.set_mode(0o640), place.set_times(1, 1));
+                        let time = TimeSpec::new(1, 0);
+                        let _ = (place.set_mode(0o640), place.set_times(time, time));
                         place.set_size(6)
                     });
                     let _ = find(Operation::Upload, &new).map(|place| place.open(write));
-                    let _ = area.rename(&new, &directory.join("new-2"));
+                    let _ = area.rename(&new, &directory.join("new-2"), true);
                     let _ = area
                         .find_allowed(Operation::Delete, &directory.join("new-2"), Last::Keep)
                         .map(|place| place.remove(UnlinkatFlags::NoRemoveDir));
@@ -1028,7 +1076,7 @@ mod tests {
         let area = Area {
             root: Some(root.clone()),
             gate: TransferGate::default(),
-            audit: Audit::default(),
+            audit: FileReporter::default(),
         };
         let find = |path: PathBuf| area.find(Operation::Stat, &path, Last::Follow);
         for path in [root.clone(), root.join("file"), base.join("data")] {
@@ -1195,7 +1243,8 @@ mod tests {
         set("closed/file", 0);
         set("closed", 0o300);
         let place = Place::find(&base.join("closed/file"), Last::Follow).unwrap();
-        place.set_times(1, 2).unwrap();
+        let times = [1, 2].map(|seconds| TimeSpec::new(seconds, 0));
+        place.set_times(times[0], times[1]).unwrap();
         place.set_mode(0o600).unwrap();
         assert_eq!(place.stat(Last::Follow).unwrap().st_mtime, 2);
         let content = std::io::read_to_string(place.open(OFlag::O_RDONLY).unwrap()).unwrap();
@@ -1277,7 +1326,7 @@ mod tests {
             let area = Area {
                 root: Some(root.clone()),
                 gate: TransferGate::default(),
-                audit: Audit::default(),
+                audit: FileReporter::default(),
             };
             for _ in 0..200 {
                 let top = [&base, &root][random.random_range(0..2)];

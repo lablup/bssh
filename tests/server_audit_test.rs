@@ -296,6 +296,17 @@ fn commands_and_shells() {
             _ => assert!(end["details"].as_str().unwrap().contains("command_timeout")),
         }
     }
+    // At a terminal, and one that needs most of the limit.
+    let long = format!("true {}", "a".repeat(8000));
+    run(server.ssh(&["-tt"], &long));
+    assert_eq!(
+        ended(&server, "command_started", Some(&long))["result"],
+        "success"
+    );
+    assert_eq!(
+        ended(&server, "command_executed", Some(&long))["exit_status"],
+        0
+    );
     // The text of a refused command is one line, whatever it has.
     let forged = "true\n{\"event_type\":\"auth_success\"}\u{202e}\\n";
     run(server.ssh(&[], forged));
@@ -318,6 +329,10 @@ fn commands_and_shells() {
     let records = records_until(&server, |it| is(it, "shell_ended") && session(it) != first);
     let last = records.iter().rfind(|it| is(it, "shell_ended")).unwrap();
     assert_eq!(last["exit_status"], 5);
+    server.shell(&["-tt"], "kill -9 $$\n");
+    let records = records_until(&server, |it| is(it, "shell_ended") && it["signal"] == 9);
+    let last = records.iter().rfind(|it| is(it, "shell_ended")).unwrap();
+    assert_eq!(last["result"], "failure");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -406,6 +421,21 @@ async fn operations_of_sftp() {
     session.opendir(path("none")).await.unwrap_err();
     session.rename(path("new"), path("d/moved")).await.unwrap();
     session.rename(path("new"), path("x")).await.unwrap_err();
+    // Only the extension replaces a file.
+    session
+        .rename(path("old"), path("d/moved"))
+        .await
+        .unwrap_err();
+    let link = path("replaced");
+    session.symlink("x", &*link).await.unwrap();
+    let (from, to) = (path("d/moved"), path("replaced"));
+    let names: Vec<u8> = [&from, &to]
+        .into_iter()
+        .flat_map(|name| [&(name.len() as u32).to_be_bytes()[..], name.as_bytes()].concat())
+        .collect();
+    let replace = session.extended("posix-rename@openssh.com", names);
+    replace.await.unwrap();
+    session.rename(&*to, &*from).await.unwrap();
     session.symlink("old", path("link")).await.unwrap();
     session.symlink("old", path("link")).await.unwrap_err();
     session.setstat(path("old"), mode.clone()).await.unwrap();
@@ -440,6 +470,10 @@ async fn operations_of_sftp() {
         "directory_listed failure none",
         "file_renamed success new moved",
         "file_renamed failure new x",
+        "file_renamed failure old moved",
+        "link_created success replaced x",
+        "file_renamed success moved replaced",
+        "file_renamed success replaced moved",
         "link_created success link old",
         "link_created failure link old",
         "attributes_changed success old",
@@ -524,6 +558,44 @@ fn operations_of_scp() {
     for record in transfers {
         assert_eq!(record["protocol"], "scp", "{record}");
     }
+}
+
+/// Links are followed, and what cannot be sent has an event too.
+#[test]
+fn a_tree_with_links_and_other_things() {
+    if !has_openssh() {
+        return;
+    }
+    let server = start(json!({}));
+    let files = &server.files;
+    files.write("outside", "12");
+    let make = |command: &str, arguments: &[&str]| {
+        let done = std::process::Command::new(command)
+            .args(arguments)
+            .current_dir(files.path("home"))
+            .status();
+        assert!(done.unwrap().success());
+    };
+    make("mkdir", &["tree"]);
+    make("ln", &["-s", &files.text("outside"), "tree/link"]);
+    make("ln", &["-s", "missing", "tree/dangling"]);
+    make("ln", &["-s", ".", "tree/loop"]);
+    make("mkfifo", &["tree/pipe"]);
+    let (status, _, errors) = run(server.copy("scp", &["-O", "-r", "{host}:tree", "back"]));
+    assert_eq!(status, Some(1), "{errors}");
+    let records = records_until(&server, |it| is(it, "command_executed"));
+    let mut found = operations(&records);
+    found.sort();
+    let expected = [
+        "directory_listed success tree",
+        "file_close success link",
+        "file_downloaded success link 2",
+        "file_open_read failure dangling",
+        "file_open_read failure loop",
+        "file_open_read failure pipe",
+        "file_open_read success link",
+    ];
+    assert_eq!(found, expected, "{records:#?}");
 }
 
 /// The filter refuses, or allows and the operation has a result of its own.

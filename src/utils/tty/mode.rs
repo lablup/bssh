@@ -25,6 +25,8 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
 use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, OutputFlags, SetArg, Termios};
 
+use crate::utils::interruption::Interruption;
+
 // -------------------------------------------------------------- terminal mode
 
 enum Terminal {
@@ -183,6 +185,7 @@ impl SignalWatch {
         for caught in &CAUGHT {
             caught.store(false, Ordering::SeqCst);
         }
+        Interruption::of_process().question_starts();
         let previous = WATCHED.map(|signal| {
             if !signals.contains(&signal) {
                 return None;
@@ -215,6 +218,9 @@ impl SignalWatch {
     /// Stop watching, let the signals that arrived take effect, and return them.
     pub(crate) fn release_and_raise(self) -> io::Result<Vec<Signal>> {
         let caught = self.release();
+        if caught.iter().any(|caught| caught.signal == Signal::SIGINT) {
+            Interruption::of_process().question_ends();
+        }
         for caught in &caught {
             if caught.signal == Signal::SIGTSTP && super::session::is_active() {
                 // The action of a session would only take effect later.

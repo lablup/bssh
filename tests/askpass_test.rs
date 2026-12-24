@@ -812,9 +812,10 @@ async fn a_signal_ends_a_hanging_program_and_then_the_client() {
             hanging.wait_for(2);
             client.signal(signal);
             let (status, errors) = client.end();
-            // While commands run, the client handles Ctrl+C itself.
+            // While commands run, the client handles Ctrl+C itself. The status is
+            // the one that a shell gives for a program that SIGINT ended.
             if flag.is_none() && signal == Signal::SIGINT {
-                assert_eq!(status.code(), Some(255), "{errors}");
+                assert_eq!(status.code(), Some(130), "{errors}");
             } else {
                 assert_eq!(status.signal(), Some(signal as i32), "{flag:?}: {errors}");
             }
@@ -825,11 +826,7 @@ async fn a_signal_ends_a_hanging_program_and_then_the_client() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_on_the_terminal_ends_a_hanging_program() {
-    for (flag, status) in [
-        (Some("--password"), "status=130\r\n"),
-        (Some("--sudo-password"), "status=130\r\n"),
-        (None, "status=255\r\n"),
-    ] {
+    for flag in [Some("--password"), Some("--sudo-password"), None] {
         let work = Workspace::new();
         askpass(&work, &format!("printf 'asked.' >&2\n{HANG}"));
         let hanging = Hanging(&work);
@@ -839,7 +836,7 @@ async fn ctrl_c_on_the_terminal_ends_a_hanging_program() {
         let client = set_up(&work, work.command(&args), &[FORCE]);
         let replies = vec![("asked.", Reply::Type("\x03"))];
         let output = work.run_program_in_shell(RUN_CLIENT, client, replies).await;
-        assert!(output.contains(status), "{output}");
+        assert!(output.contains("status=130\r\n"), "{output}");
         assert!(echoes(&output), "{output}");
         hanging.assert_gone();
     }

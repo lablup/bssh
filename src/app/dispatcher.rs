@@ -1342,8 +1342,7 @@ pub async fn dispatch_command_with_background(
                 work_dir.as_deref(),
                 ssh_password.clone(),
             )
-            .await?;
-            Ok(EXIT_SUCCESS)
+            .await
         }
         Some(Commands::CacheStats { .. }) => {
             // This is handled in main.rs before node resolution
@@ -1377,7 +1376,7 @@ async fn handle_interactive_command(
     history_file: &Path,
     work_dir: Option<&str>,
     ssh_password: Option<Arc<Password>>,
-) -> Result<()> {
+) -> Result<i32> {
     // Get interactive config from configuration file (with cluster-specific overrides)
     let cluster_name = cli.cluster.as_deref();
     let interactive_config = ctx.config.get_interactive_config(cluster_name);
@@ -1487,7 +1486,18 @@ async fn handle_interactive_command(
     bssh::outln!("Duration: {}", format_duration(result.duration));
     bssh::outln!("Commands executed: {}", result.commands_executed);
     bssh::outln!("Nodes connected: {}", result.nodes_connected);
-    Ok(())
+    Ok(shell_exit_code(result.exit_status))
+}
+
+/// The exit code for a remote shell. One without a status has lost its connection,
+/// or a signal has ended it.
+fn shell_exit_code(status: Option<u32>) -> i32 {
+    if status.is_none() {
+        eprintln!("The remote shell ended without an exit status");
+    }
+    status
+        .and_then(|status| i32::try_from(status).ok())
+        .unwrap_or(SSH_CLIENT_FAILURE)
 }
 
 /// The type of the user's terminal, for the remote one.
@@ -1662,15 +1672,8 @@ async fn handle_exec_command(
             eprintln!("Commands executed: {}", result.commands_executed);
         }
 
-        // Also ensures proper termination. A shell without a status has lost its
-        // connection, or a signal has ended it.
-        if result.exit_status.is_none() {
-            eprintln!("The remote shell ended without an exit status");
-        }
-        let status = result.exit_status.map(i32::try_from);
-        std::process::exit(status.map_or(SSH_CLIENT_FAILURE, |status| {
-            status.unwrap_or(SSH_CLIENT_FAILURE)
-        }));
+        // Also ensures proper termination.
+        std::process::exit(shell_exit_code(result.exit_status));
     } else {
         // Regular command execution
         let timeout = if let Some(t) = cli.timeout {

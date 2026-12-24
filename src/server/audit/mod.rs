@@ -25,8 +25,9 @@
 //! - [`AuditManager`]: Takes the events of all connections, and gives them to the
 //!   exporters. This never waits.
 //! - [`AuditExporter`]: Trait for implementing audit event destinations
-//! - `ConnectionAudit`, `Audit` and the types they make: write the events of one
+//! - `ConnectionAudit`, `Audit` and `ProgramAudit`: write the events of one
 //!   connection
+//! - `FileReporter` and `FileAudit`: what the SFTP and SCP handlers report
 //!
 //! # Example
 //!
@@ -50,6 +51,7 @@ mod connection;
 pub mod event;
 pub mod exporter;
 pub mod file;
+mod files;
 pub mod logstash;
 pub mod otel;
 mod queue;
@@ -63,10 +65,11 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokio::task::JoinHandle;
 
-pub(super) use connection::{Audit, ConnectionAudit, FileAudit, ProgramAudit};
+pub(super) use connection::{Audit, ConnectionAudit, ProgramAudit};
 pub use event::{AuditEvent, EventResult, EventType};
 pub use exporter::{AuditExporter, NullExporter, Unsent};
 pub use file::FileExporter;
+pub(super) use files::{FileAudit, FileReporter};
 pub use logstash::LogstashExporter;
 pub use otel::OtelExporter;
 use queue::{Queue, Worker};

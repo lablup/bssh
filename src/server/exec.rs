@@ -21,7 +21,8 @@
 //!
 //! - Command execution via the shell of the user with `-c` flag
 //! - Environment variable configuration, see `environment.rs`
-//! - Stdout/stderr streaming to SSH channel
+//! - Input from the SSH channel, and stdout/stderr to it, through pipes or a
+//!   terminal
 //! - Command timeout support
 //! - Command allow/block list validation
 //! - Exit code propagation
@@ -50,25 +51,43 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::process::Child;
 
 use super::audit::ProgramAudit;
 use super::program;
-use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
+use super::program_io::{
+    ChannelOutput, ClientInput, OUTPUT_GRACE, OutputStream, ProgramEnd, run_with_pipes,
+};
+use super::shell::{ShellSession, run_shell_io};
 use crate::shared::auth_types::UserInfo;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Standard exit code for timeout
 const EXIT_CODE_TIMEOUT: i32 = 124;
 
 /// Standard exit code for permission denied / command rejected
 const EXIT_CODE_REJECTED: i32 = 126;
+
+/// A text of a client for the log, on one line and of limited length. A command can
+/// be as long as a packet, and contain a whole script.
+pub(super) fn loggable(text: &str) -> String {
+    const MOST: usize = 500;
+
+    let end = text.char_indices().nth(MOST).map(|(end, _)| end);
+    let shown = escape_field(&text[..end.unwrap_or(text.len())]);
+    match end {
+        None => shown.into_owned(),
+        Some(_) => format!("{shown}... ({} bytes)", text.len()),
+    }
+}
 
 /// Compiled only once, because that takes longer than everything else that the
 /// check of a command does.
@@ -242,17 +261,19 @@ impl CommandExecutor {
         self
     }
 
-    /// Execute a command and stream output to the SSH channel.
+    /// Execute a command with the input and output of the SSH channel.
     ///
     /// # Arguments
     ///
     /// * `command` - The command string to execute
     /// * `user_info` - Information about the authenticated user
+    /// * `terminal` - The terminal of the command, if the client asked for one
+    /// * `input` - What the client sends
     /// * `output` - The SSH channel to send output to
     ///
     /// # Returns
     ///
-    /// Returns the command's exit code, or an error if execution failed.
+    /// Returns how the command has ended, or an error if execution failed.
     ///
     /// # Exit Codes
     ///
@@ -265,55 +286,53 @@ impl CommandExecutor {
         &self,
         command: &str,
         user_info: &UserInfo,
+        terminal: Option<ShellSession>,
+        input: ClientInput,
         output: &ChannelOutput,
-    ) -> Result<i32> {
+    ) -> Result<ProgramEnd> {
+        let logged = loggable(command);
         // Validate command against blocked/allowed lists
         if let Err(e) = self.validate_command(command) {
             tracing::warn!(
                 user = %user_info.username,
-                command = %command,
+                command = %logged,
                 "Command validation failed: {}",
-                e
+                loggable(&e.to_string())
             );
             self.audit.blocked(&e);
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
             let _ = output.send(OutputStream::Stderr, error_msg).await;
-            return Ok(EXIT_CODE_REJECTED);
+            return Ok(EXIT_CODE_REJECTED.into());
         }
 
         tracing::info!(
             user = %user_info.username,
-            command = %command,
+            command = %logged,
             "Executing command"
         );
 
-        let directory = self.config.working_dir.as_ref();
-        let mut child = program::shell(
-            user_info,
-            &self.config.env,
-            None,
-            directory.unwrap_or(&user_info.home_dir),
-            program::Use::Command(command),
-        )
-        .and_then(|mut command| {
-            command.stdin(Stdio::null());
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            Ok(program::spawn(command)?)
-        })
-        .context("Failed to spawn command")?;
-        self.audit.started();
-
         let limit = self.config.timeout();
-        let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {
+        let end = match terminal {
+            Some(terminal) => {
+                self.run_on_terminal(command, user_info, terminal, input, output, limit)
+                    .await?
+            }
+            None => {
+                let mut child = self.spawn_with_pipes(command, user_info)?;
+                let status = run_with_pipes(&mut child, Some(input), output, limit).await?;
+                status.map(ProgramEnd::from)
+            }
+        };
+        let Some(end) = end else {
             if output.is_stopped() {
-                return Ok(EXIT_CODE_TIMEOUT);
+                return Ok(EXIT_CODE_TIMEOUT.into());
             }
             self.audit
                 .failed("It took longer than shell.command_timeout");
             tracing::warn!(
                 user = %user_info.username,
-                command = %command,
+                command = %logged,
                 "Command timed out after {} seconds",
                 self.config.timeout_secs
             );
@@ -323,19 +342,59 @@ impl CommandExecutor {
             );
             let send = output.send(OutputStream::Stderr, message);
             let _ = tokio::time::timeout(OUTPUT_GRACE, send).await;
-            return Ok(EXIT_CODE_TIMEOUT);
+            return Ok(EXIT_CODE_TIMEOUT.into());
         };
 
-        self.audit.ended(exit_status);
-        let exit_code = exit_status.code().unwrap_or(1);
-        tracing::debug!(
-            user = %user_info.username,
-            command = %command,
-            exit_code = %exit_code,
-            "Command completed"
-        );
+        self.audit.ended(end);
+        tracing::debug!(user = %user_info.username, command = %logged, ?end, "Command completed");
+        Ok(end)
+    }
 
-        Ok(exit_code)
+    /// Where commands of `user_info` start.
+    fn directory<'a>(&'a self, user_info: &'a UserInfo) -> &'a Path {
+        let configured = self.config.working_dir.as_deref();
+        configured.unwrap_or(&user_info.home_dir)
+    }
+
+    fn spawn_with_pipes(&self, command: &str, user_info: &UserInfo) -> Result<Child> {
+        let mut command = program::shell(
+            user_info,
+            &self.config.env,
+            None,
+            self.directory(user_info),
+            program::Use::Command(command),
+        )?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = program::spawn(command).context("Failed to spawn command")?;
+        self.audit.started();
+        Ok(child)
+    }
+
+    /// `None` if the time is over.
+    async fn run_on_terminal(
+        &self,
+        command: &str,
+        user_info: &UserInfo,
+        mut terminal: ShellSession,
+        input: ClientInput,
+        output: &ChannelOutput,
+        limit: Option<Duration>,
+    ) -> Result<Option<ProgramEnd>> {
+        let directory = self.directory(user_info);
+        terminal
+            .spawn_command(user_info, &self.config.env, directory, command)
+            .await?;
+        self.audit.started();
+        let child = terminal
+            .take_child()
+            .context("The command has no process")?;
+        // This holds the terminal, which has to end with the client.
+        let pty = Arc::clone(terminal.pty());
+        drop(terminal);
+        Ok(run_shell_io(input, pty, child, output, limit).await)
     }
 
     /// Validate command against allowed/blocked lists.
@@ -378,12 +437,12 @@ impl CommandExecutor {
             if command.contains(pattern) {
                 // Allow pipe for legitimate use cases, but log it
                 if *pattern == "|" && !command.contains("||") {
-                    tracing::info!("Command contains pipe operator: {}", command);
+                    tracing::info!("Command contains pipe operator: {}", loggable(command));
                     continue;
                 }
                 // Allow redirection for legitimate cases but be cautious
                 if (*pattern == ">" || *pattern == ">>") && !command.contains("/dev/") {
-                    tracing::info!("Command contains redirection: {}", command);
+                    tracing::info!("Command contains redirection: {}", loggable(command));
                     continue;
                 }
                 anyhow::bail!(
@@ -449,6 +508,19 @@ impl CommandExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_in_the_log_is_one_short_line() {
+        assert_eq!(loggable("echo 'ä'"), "echo 'ä'");
+        assert_eq!(
+            loggable("a\nb\t\x1b[2J\r\u{9b}"),
+            "a\\nb\\t\\u{1b}[2J\\r\\u{9b}"
+        );
+        let long = "ä".repeat(501);
+        let expected = format!("{}... (1002 bytes)", "ä".repeat(500));
+        assert_eq!(loggable(&long), expected);
+        assert_eq!(loggable(&long[2..]), &long[2..]);
+    }
 
     #[test]
     fn test_exec_config_default() {

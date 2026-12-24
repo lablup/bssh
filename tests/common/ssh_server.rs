@@ -394,6 +394,22 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    /// A shell that does nothing and ends with its input.
+    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        session.channel_success(id)?;
+        Ok(())
+    }
+
+    async fn channel_eof(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        // The other programs have taken their channel.
+        if self.channels.lock().unwrap().remove(&id).is_some() {
+            session.exit_status_request(id, 0)?;
+            session.eof(id)?;
+            session.close(id)?;
+        }
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         id: ChannelId,

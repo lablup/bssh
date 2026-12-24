@@ -411,6 +411,11 @@ pub enum Error {
     NoAddressForFamily { host: String, family: AddressFamily },
     #[error("Remote command failed: server did not send an exit status")]
     CommandDidntExit,
+    #[error("The command was ended by signal {0}")]
+    CommandEndedBySignal(String),
+    /// The text of the server, without control characters.
+    #[error("The server closed the connection: {0}")]
+    ClosedByServer(String),
     /// The server refused what the session is for, such as a subsystem that it
     /// does not have, or a terminal that was asked for.
     #[error("{0} request failed: the server refused it")]
@@ -665,6 +670,8 @@ impl Error {
                 | Self::ProxyUseFdpassUnsupported { .. }
                 | Self::NoAddressForFamily { .. }
                 | Self::CommandDidntExit
+                | Self::CommandEndedBySignal(_)
+                | Self::ClosedByServer(_)
                 | Self::RequestRefused(_)
                 | Self::SharedSessionFailed(_)
                 | Self::ServerCheckFailed

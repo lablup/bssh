@@ -116,7 +116,7 @@ impl Certificate {
         files.write("authority", authority);
         let path = files.path("authority");
         Server::start_prepared(files, change, |command| {
-            command.env("SSL_CERT_FILE", path);
+            command.env("SSL_CERT_FILE", &path);
         })
     }
 }

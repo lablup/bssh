@@ -25,27 +25,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::FutureExt;
 use russh::keys::ssh_key;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
-use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, Sig};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use super::audit::{Audit, EventResult, EventType, ProgramAudit};
+use super::audit::{Audit, EventResult, EventType, FileReporter, ProgramAudit};
 use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
-use super::exec::CommandExecutor;
+use super::exec::{CommandExecutor, loggable};
 use super::filter::{FilterPolicy, FilterResult, TransferGate};
+use super::input::Backlog;
 use super::limits::{Activity, ConnectionState, as_work};
 use super::program::shell_problem;
-use super::program_io::{ChannelOutput, ClientInput, OutputStream, run_with_pipes};
+use super::program_io::{ChannelOutput, ClientInput, OutputStream, ProgramEnd, run_with_pipes};
 use super::pty::PtyConfig as PtyMasterConfig;
+use super::reason::reason_of_system;
 use super::scp::{ScpCommand, ScpHandler};
 use super::security::AuthRateLimiter;
-use super::session::{ChannelState, PtyConfig, SessionId, SessionInfo, SessionManager};
+use super::session::{
+    ChannelState, PtyConfig, SessionError, SessionId, SessionInfo, SessionManager,
+};
 use super::sftp::SftpHandler;
 use super::shell::{ShellSession, run_shell_io, spawn_without_terminal};
-use crate::shared::auth_types::UserInfo;
+use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::rate_limit::RateLimiter;
+use crate::ssh::tokio_client::rsa_size::bits_above_maximum;
 use crate::utils::descriptors::is_from_shortage;
 
 /// SSH handler for a single client connection.
@@ -84,7 +89,7 @@ pub struct SshHandler {
     pending_login: Option<PendingLogin>,
 
     /// Why the connection ends right after a login with valid credentials.
-    refusal: Option<&'static str>,
+    refusal: Option<String>,
 
     /// The log has told that the connection has too many sessions.
     has_refused_session: bool,
@@ -249,6 +254,16 @@ impl SshHandler {
             .map_or_else(|| "unknown".to_string(), |peer| peer.ip().to_string())
     }
 
+    /// Why no RSA key of this size can log in.
+    fn size_problem(&self, key: &ssh_key::PublicKey) -> Option<String> {
+        super::rsa_size_problem(key, self.config.required_rsa_size).or_else(|| {
+            let bits = bits_above_maximum(key.key_data())?;
+            Some(format!(
+                "an RSA key with {bits} bits, because its signature cannot be verified"
+            ))
+        })
+    }
+
     /// Log `user` in with `credential`, or refuse that.
     async fn log_in(&mut self, user: &str, credential: Credential<'_>) -> Auth {
         let reject = |methods| Auth::Reject {
@@ -287,7 +302,13 @@ impl SshHandler {
 
         let result = match credential {
             _ if length > MAX_USER_NAME => Err(anyhow::anyhow!("The user name has {length} bytes")),
-            Credential::PublicKey(key) => self.auth_provider.verify_publickey(user, key).await,
+            Credential::PublicKey(key) => match self.size_problem(key) {
+                Some(problem) => {
+                    tracing::info!(%user, ?peer, "Refusing {problem}");
+                    Ok(AuthResult::Reject)
+                }
+                None => self.auth_provider.verify_publickey(user, key).await,
+            },
             Credential::Password(password) => {
                 self.auth_provider.verify_password(user, password).await
             }
@@ -308,8 +329,8 @@ impl SshHandler {
                     Err(reason) => {
                         // A refused login has no text. The connection ends with
                         // the reason instead, and has no user until then.
+                        refused(EventType::AuthFailure, EventResult::Denied, &reason);
                         self.refusal = Some(reason);
-                        refused(EventType::AuthFailure, EventResult::Denied, reason);
                         return Auth::Accept;
                     }
                 };
@@ -398,6 +419,37 @@ fn terminal_config(pty: &PtyConfig) -> PtyMasterConfig {
     )
 }
 
+/// The terminal for the program of a channel, if its client asked for one. An
+/// error is in the log.
+fn open_terminal(
+    channel_id: ChannelId,
+    config: Option<&PtyConfig>,
+) -> Result<Option<ShellSession>, ()> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    match ShellSession::new(channel_id, terminal_config(config)) {
+        Ok(terminal) => Ok(Some(terminal)),
+        Err(error) => {
+            tracing::error!(channel = ?channel_id, "Cannot open a terminal: {error:#}");
+            Err(())
+        }
+    }
+}
+
+/// Why a program does not run, for the client. Only the reason of the system
+/// goes to it, because everything else may contain paths of the server.
+fn start_problem(error: &anyhow::Error) -> String {
+    let reason = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(reason_of_system);
+    match reason {
+        Some(reason) => format!("{CANNOT_START}: {reason}"),
+        None => CANNOT_START.to_string(),
+    }
+}
+
 /// The authenticated user of a request, or `None` after an error was logged.
 async fn lookup_user(auth_provider: &dyn AuthProvider, username: &str) -> Option<UserInfo> {
     match auth_provider.get_user_info(username).await {
@@ -442,11 +494,27 @@ async fn finish_sftp(
 }
 
 impl SshHandler {
+    fn backlog(&self, channel_id: ChannelId) -> Option<&Backlog> {
+        self.channels.get(&channel_id).map(ChannelState::backlog)
+    }
+
+    /// Count a request that has `length` bytes of strings.
+    ///
+    /// # Errors
+    ///
+    /// These are too many for one channel, which ends the connection.
+    fn count_request(&self, channel_id: ChannelId, length: usize) -> anyhow::Result<()> {
+        let Some(backlog) = self.backlog(channel_id) else {
+            return Ok(());
+        };
+        backlog.add_request(length)
+    }
+
     /// Refuse a request. The channel gets no program, so nothing would read
     /// what the client sends to it.
     fn refuse(&mut self, channel_id: ChannelId, session: &mut Session) {
         if let Some(state) = self.channels.get_mut(&channel_id) {
-            state.drop_reader();
+            state.drop_input_until_use();
         }
         let _ = session.channel_failure(channel_id);
     }
@@ -460,12 +528,12 @@ impl SshHandler {
 
     /// What the SFTP and SCP handlers of `user` ask before each operation, and
     /// tell their results.
-    fn transfer_gate(&self, user: &str, protocol: &'static str) -> (TransferGate, Audit) {
-        let audit = self.audit.of(protocol);
-        (self.gate(user, audit.clone()), audit)
+    fn transfer_gate(&self, user: &str, protocol: &'static str) -> (TransferGate, FileReporter) {
+        let files = self.audit.files(protocol);
+        (self.gate(user, files.clone()), files)
     }
 
-    fn gate(&self, user: &str, audit: Audit) -> TransferGate {
+    fn gate(&self, user: &str, files: FileReporter) -> TransferGate {
         let config = &self.config.filter;
         if !config.enabled {
             return TransferGate::default();
@@ -477,7 +545,7 @@ impl SshHandler {
             });
             Arc::new(policy)
         });
-        TransferGate::new(policy, user, Arc::new(audit))
+        TransferGate::new(policy, user, Arc::new(files))
     }
 
     /// The transfer that `command` asks for, or `None` if it is another command.
@@ -500,12 +568,13 @@ impl SshHandler {
 
     /// Answer a command with `message` and a failure instead of a program.
     fn fail_scp(&mut self, channel_id: ChannelId, message: String, session: &mut Session) {
-        tracing::info!(peer = ?self.peer_addr, "Refusing a command: {message}");
+        tracing::info!(peer = ?self.peer_addr, "Refusing a command: {}", loggable(&message));
         let connection = self.state.clone();
         let output = self
             .start_program(channel_id)
             .and_then(|(state, closed, _)| {
-                let output = ChannelOutput::new(state.take_writer()?, closed, connection);
+                let writer = state.take_writer()?;
+                let output = ChannelOutput::new(writer, session.handle(), closed, connection);
                 Some(output.with_closing_mark(state.closing_mark()))
             });
         let Some(output) = output else {
@@ -543,21 +612,18 @@ impl SshHandler {
     }
 
     /// Like [`Self::start_program`], for a program that gets input. Returns both
-    /// directions of the channel, or `None` also after a refused request.
-    fn start_program_with_input(
+    /// directions of the channel.
+    async fn start_program_with_input(
         &mut self,
         channel_id: ChannelId,
+        handle: Handle,
     ) -> Option<(&mut ChannelState, ClientInput, ChannelOutput, String)> {
         let connection = self.state.clone();
         let (state, closed, username) = self.start_program(channel_id)?;
-        let Some(channel) = state.take_channel() else {
-            tracing::warn!(channel = ?channel_id, "The channel had a refused request");
-            return None;
-        };
-        let (reader, writer) = channel.split();
-        let output =
-            ChannelOutput::new(writer, closed, connection).with_closing_mark(state.closing_mark());
-        Some((state, ClientInput::new(reader), output, username))
+        let (input, writer) = state.take_input().await?;
+        let output = ChannelOutput::new(writer, handle, closed, connection)
+            .with_closing_mark(state.closing_mark());
+        Some((state, input, output, username))
     }
 }
 
@@ -568,16 +634,22 @@ async fn register_login(
     peer_addr: Option<SocketAddr>,
     user: &str,
     activity: Activity,
-) -> Result<SessionInfo, &'static str> {
+) -> Result<SessionInfo, String> {
     let mut sessions = sessions.write().await;
     let Some(mut info) = sessions.create_session_with(peer_addr, activity) else {
         tracing::warn!(peer = ?peer_addr, "Session limit reached, rejecting authentication");
-        return Err(TOO_MANY_CONNECTIONS);
+        return Err(TOO_MANY_CONNECTIONS.into());
     };
     if let Err(error) = sessions.authenticate_session(info.id, user) {
         sessions.remove(info.id);
         tracing::warn!(user = %user, peer = ?peer_addr, %error, "Rejecting authentication");
-        return Err("Too many connections of this user");
+        let user: String = user.chars().filter(|c| !c.is_control()).collect();
+        return Err(match error {
+            SessionError::TooManyUserSessions { limit, .. } => {
+                format!("Too many sessions for user {user} (limit {limit})")
+            }
+            _ => TOO_MANY_CONNECTIONS.into(),
+        });
     }
     info.authenticate(user);
     Ok(info)
@@ -631,23 +703,83 @@ impl russh::server::Handler for SshHandler {
     /// The client sends input, or a request to a program such as SFTP.
     async fn data(
         &mut self,
-        _channel_id: ChannelId,
-        _data: &[u8],
+        channel_id: ChannelId,
+        data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_data(data.len());
+        }
         Ok(())
+    }
+
+    /// Nothing reads this, but russh keeps it like input.
+    async fn extended_data(
+        &mut self,
+        channel_id: ChannelId,
+        _code: u32,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.data(channel_id, data, session).await?;
+        self.count_request(channel_id, 0)
     }
 
     /// The client has taken output.
     async fn window_adjusted(
         &mut self,
-        _channel_id: ChannelId,
+        channel_id: ChannelId,
         _new_size: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_message();
+        }
         Ok(())
+    }
+
+    /// Variables of the client are not used. OpenSSH ignores this answer, and
+    /// other clients may wait for it.
+    async fn env_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, name.len() + value.len())?;
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+
+    /// The server forwards no graphical programs.
+    async fn x11_request(
+        &mut self,
+        channel_id: ChannelId,
+        _single_connection: bool,
+        protocol: &str,
+        cookie: &str,
+        _screen: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, protocol.len() + cookie.len())?;
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+
+    /// Signals of the client are ignored. There is no answer to this request.
+    async fn signal(
+        &mut self,
+        channel_id: ChannelId,
+        signal: Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match signal {
+            Sig::Custom(name) => self.count_request(channel_id, name.len()),
+            _ => self.count_request(channel_id, 0),
+        }
     }
 
     /// The message that clients show before the login.
@@ -701,12 +833,26 @@ impl russh::server::Handler for SshHandler {
 
     /// The connection has a login, and no longer counts as one without.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
-        if let Some(reason) = self.refusal {
+        if let Some(reason) = &self.refusal {
             session.disconnect(russh::Disconnect::TooManyConnections, reason, "")?;
             return Ok(());
         }
         self.pending_login = None;
         Ok(())
+    }
+
+    /// The client asks whether to sign with this key. One that is too small or
+    /// too large is refused here, because russh may not be able to verify its
+    /// signature, and would not say so.
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        match self.size_problem(offer.public_key) {
+            Some(_) => self.authenticate_publickey(user, offer.public_key).await,
+            None => Ok(Auth::Accept),
+        }
     }
 
     /// Handle public key authentication.
@@ -739,7 +885,7 @@ impl russh::server::Handler for SshHandler {
         row_height: u32,
         pix_width: u32,
         pix_height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(
@@ -748,6 +894,7 @@ impl russh::server::Handler for SshHandler {
             rows = %row_height,
             "PTY request"
         );
+        let counted = self.count_request(channel_id, term.len() + size_of_val(modes));
 
         if let Some(channel_state) = self.channels.get_mut(&channel_id) {
             let pty_config = PtyConfig::new(
@@ -764,7 +911,7 @@ impl russh::server::Handler for SshHandler {
             let _ = session.channel_failure(channel_id);
         }
 
-        async { Ok(()) }
+        async { counted }
     }
 
     /// Handle exec request.
@@ -775,12 +922,13 @@ impl russh::server::Handler for SshHandler {
     ///
     /// Special handling is provided for SCP commands, which require bidirectional
     /// communication with the client.
-    fn exec_request(
+    async fn exec_request(
         &mut self,
         channel_id: ChannelId,
         data: &[u8],
         session: &mut Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+    ) -> Result<(), Self::Error> {
+        self.count_request(channel_id, data.len())?;
         // Parse command from data
         let command = match std::str::from_utf8(data) {
             Ok(cmd) => cmd.to_string(),
@@ -792,13 +940,14 @@ impl russh::server::Handler for SshHandler {
                 );
                 self.audit.blocked(data, "The command is not UTF-8");
                 self.refuse(channel_id, session);
-                return async { Ok(()) }.boxed();
+                return Ok(());
             }
         };
 
+        let logged = loggable(&command);
         tracing::debug!(
             channel = ?channel_id,
-            command = %command,
+            command = %logged,
             "Exec request received"
         );
 
@@ -810,34 +959,32 @@ impl russh::server::Handler for SshHandler {
             Err(message) => {
                 self.audit.of("scp").blocked(data, &message);
                 self.fail_scp(channel_id, message, session);
-                return async { Ok(()) }.boxed();
+                return Ok(());
             }
         };
-        let connection = self.state.clone();
-        let program = match scp_command {
-            Some(scp_command) => {
-                self.start_program_with_input(channel_id)
-                    .map(|(state, input, output, username)| {
-                        (state, Some((scp_command, input)), output, username)
-                    })
-            }
-            // Other commands get no input.
-            None => self
-                .start_program(channel_id)
-                .and_then(|(state, closed, username)| {
-                    let output = ChannelOutput::new(state.take_writer()?, closed, connection)
-                        .with_closing_mark(state.closing_mark());
-                    Some((state, None, output, username))
-                }),
-        };
-        let Some((state, scp, output, username)) = program else {
+        let program = self
+            .start_program_with_input(channel_id, session.handle())
+            .await;
+        let Some((state, input, output, username)) = program else {
             self.refuse(channel_id, session);
-            return async { Ok(()) }.boxed();
+            return Ok(());
         };
         state.set_exec(command.clone());
+        // A transfer has none, also if the client asked for one.
+        let config = state.pty.as_ref().filter(|_| scp_command.is_none());
+        let terminal = match open_terminal(channel_id, config) {
+            Ok(terminal) => terminal,
+            Err(()) => {
+                self.refuse(channel_id, session);
+                return Ok(());
+            }
+        };
+        if let Some(terminal) = &terminal {
+            state.shell_pty = Arc::downgrade(terminal.pty());
+        }
         // A silent command may do its work. At a terminal, somebody may have
         // forgotten it.
-        let is_work = scp.is_some() || !state.has_pty();
+        let is_work = scp_command.is_some() || !state.has_pty();
 
         let auth_provider = Arc::clone(&self.auth_provider);
         let exec_config = self.config.exec.clone();
@@ -845,11 +992,11 @@ impl russh::server::Handler for SshHandler {
         // matching OpenSSH semantics.
         let scp_root = self.config.effective_scp_root().cloned();
         let (gate, transfers) = self.transfer_gate(&username, "scp");
-        let audit = match scp {
-            Some(_) => &transfers,
-            None => &self.audit,
+        let audit = match scp_command {
+            Some(_) => self.audit.of("scp"),
+            None => self.audit.clone(),
         };
-        let audit = ProgramAudit::new(audit, Some(&command));
+        let audit = ProgramAudit::new(&audit, Some(&command));
         let peer_addr = self.peer_addr;
 
         // Signal channel success before executing
@@ -860,14 +1007,14 @@ impl russh::server::Handler for SshHandler {
         // its output fills the queue of the connection.
         let work = output.clone();
         let program = async move {
-            let exit_code = async {
+            let end = async {
                 let user_info = lookup_user(&*auth_provider, &username).await?;
-                if let Some((scp_command, input)) = scp {
+                if let Some(scp_command) = scp_command {
                     tracing::info!(
                         user = %username,
                         peer = ?peer_addr,
                         mode = %scp_command.mode,
-                        path = %scp_command.path.display(),
+                        path = %loggable(&scp_command.path.to_string_lossy()),
                         recursive = %scp_command.recursive,
                         "Executing SCP command"
                     );
@@ -878,8 +1025,9 @@ impl russh::server::Handler for SshHandler {
                     audit.started();
                     return tokio::select! {
                         status = scp.run(input, &output) => {
-                            audit.exited(Some(status), None);
-                            Some(status)
+                            let end = ProgramEnd::Status(status);
+                            audit.ended(end);
+                            Some(end)
                         }
                         () = output.stopped() => None,
                     };
@@ -887,33 +1035,29 @@ impl russh::server::Handler for SshHandler {
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
-                    command = %command,
+                    command = %logged,
                     "Executing command"
                 );
                 let executor = CommandExecutor::new(exec_config).with_audit(audit);
-                match executor.execute(&command, &user_info, &output).await {
-                    Ok(exit_code) => Some(exit_code),
+                let run = executor.execute(&command, &user_info, terminal, input, &output);
+                match run.await {
+                    Ok(end) => Some(end),
                     Err(error) => {
                         tracing::error!(
                             user = %username,
-                            command = %command,
+                            command = %logged,
                             "Command execution failed: {error:#}"
                         );
-                        let message = format!("{CANNOT_START}\n");
+                        let message = format!("{}\n", start_problem(&error));
                         let _ = output.send(OutputStream::Stderr, message).await;
                         None
                     }
                 }
             }
             .await
-            .unwrap_or(1);
-            tracing::debug!(
-                user = %username,
-                command = %command,
-                exit_code = %exit_code,
-                "Command completed"
-            );
-            output.finish(exit_code).await;
+            .unwrap_or(ProgramEnd::Status(1));
+            tracing::debug!(user = %username, command = %logged, ?end, "Command completed");
+            output.finish(end).await;
         };
         let task = if is_work {
             tokio::spawn(async move { work.as_work(program).await })
@@ -923,40 +1067,33 @@ impl russh::server::Handler for SshHandler {
         if let Some(state) = self.channels.get_mut(&channel_id) {
             state.set_task(&task);
         }
-        async { Ok(()) }.boxed()
+        Ok(())
     }
 
     /// Handle shell request.
     ///
     /// Starts an interactive shell session for the authenticated user. See
     /// [`crate::server::shell`] for how it moves the data.
-    fn shell_request(
+    async fn shell_request(
         &mut self,
         channel_id: ChannelId,
         session: &mut Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+    ) -> Result<(), Self::Error> {
         tracing::debug!(channel = ?channel_id, "Shell request");
 
-        let program = self.start_program_with_input(channel_id);
+        let program = self
+            .start_program_with_input(channel_id, session.handle())
+            .await;
         let Some((state, input, output, username)) = program else {
             self.refuse(channel_id, session);
-            return async { Ok(()) }.boxed();
+            return Ok(());
         };
-        // Create the terminal, if the client asked for one
-        let mut terminal = match state.pty.as_ref().map(terminal_config) {
-            Some(config) => match ShellSession::new(channel_id, config) {
-                Ok(terminal) => Some(terminal),
-                Err(e) => {
-                    tracing::error!(
-                        channel = ?channel_id,
-                        error = %e,
-                        "Failed to create shell session"
-                    );
-                    self.refuse(channel_id, session);
-                    return async { Ok(()) }.boxed();
-                }
-            },
-            None => None,
+        let mut terminal = match open_terminal(channel_id, state.pty.as_ref()) {
+            Ok(terminal) => terminal,
+            Err(()) => {
+                self.refuse(channel_id, session);
+                return Ok(());
+            }
         };
         match &terminal {
             Some(terminal) => state.set_shell_pty(terminal.pty()),
@@ -996,7 +1133,7 @@ impl russh::server::Handler for SshHandler {
                     Ok(child) => child?,
                     Err(error) => {
                         tracing::error!(user = %username, "Cannot start the shell: {error:#}");
-                        let message = format!("{CANNOT_START}\r\n");
+                        let message = format!("{}\r\n", start_problem(&error));
                         let _ = output.send(OutputStream::Stderr, message).await;
                         return None;
                     }
@@ -1005,20 +1142,19 @@ impl russh::server::Handler for SshHandler {
                 // This holds the terminal, which has to end with the client.
                 let Some(pty) = terminal.take().map(|terminal| Arc::clone(terminal.pty())) else {
                     let status = run_with_pipes(&mut child, Some(input), &output, None).await;
-                    let status = status.ok().flatten()?;
-                    audit.ended(status);
-                    return status.code();
+                    let end = ProgramEnd::from(status.ok().flatten()?);
+                    audit.ended(end);
+                    return Some(end);
                 };
-                let exit_code = run_shell_io(input, pty, child, &output).await;
-                match output.is_stopped() {
-                    true => drop(audit),
-                    false => audit.exited(Some(exit_code), None),
+                let end = run_shell_io(input, pty, child, &output, None).await?;
+                if !output.is_stopped() {
+                    audit.ended(end);
                 }
-                Some(exit_code)
+                Some(end)
             };
-            let exit_code = run.await.unwrap_or(1);
-            tracing::info!(channel = ?channel_id, exit_code, "Shell session completed");
-            output.finish(exit_code).await;
+            let end = run.await.unwrap_or(ProgramEnd::Status(1));
+            tracing::info!(channel = ?channel_id, ?end, "Shell session completed");
+            output.finish(end).await;
         };
         // Without a terminal, it runs a script of the client.
         let task = if has_terminal {
@@ -1029,7 +1165,7 @@ impl russh::server::Handler for SshHandler {
         if let Some(state) = self.channels.get_mut(&channel_id) {
             state.set_task(&task);
         }
-        async { Ok(()) }.boxed()
+        Ok(())
     }
 
     /// Handle subsystem request.
@@ -1043,11 +1179,14 @@ impl russh::server::Handler for SshHandler {
         session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(
-            subsystem = %name,
+            subsystem = %loggable(name),
             channel = ?channel_id,
             peer = ?self.peer_addr,
             "Subsystem request"
         );
+        if let Err(error) = self.count_request(channel_id, name.len()) {
+            return async { Err(error) }.boxed();
+        }
 
         // Handle SFTP subsystem
         if name == "sftp" && !self.config.sftp_enabled {
@@ -1136,7 +1275,7 @@ impl russh::server::Handler for SshHandler {
             self.audit.blocked(name.as_bytes(), reason);
         }
         tracing::debug!(
-            subsystem = %name,
+            subsystem = %loggable(name),
             "Rejecting the subsystem"
         );
         self.refuse(channel_id, session);
@@ -1164,6 +1303,9 @@ impl russh::server::Handler for SshHandler {
         );
 
         self.state.activity.touch();
+        if let Some(backlog) = self.backlog(channel_id) {
+            backlog.add_message();
+        }
         if let Some(state) = self.channels.get_mut(&channel_id)
             && let Some(ref mut pty) = state.pty
         {
@@ -1238,7 +1380,6 @@ impl Drop for SshHandler {
 pub(super) mod tests {
     use super::*;
     use crate::server::security::AuthRateLimitConfig;
-    use crate::shared::auth_types::{AuthResult, UserInfo};
     use async_trait::async_trait;
     use russh::keys::PrivateKey;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1405,6 +1546,33 @@ pub(super) mod tests {
                 let answer = handler.log_in("user", credential).await;
                 assert!(matches!(answer, Auth::Reject { .. }), "{answer:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn small_rsa_keys_are_refused() {
+        use crate::ssh::tokio_client::rsa_size::tests::rsa_key;
+
+        for (bits, required, is_accepted) in [
+            (1023, 0, false),
+            (1024, 0, true),
+            (1024, 1025, false),
+            // The length of the modulus counts, not that of its bytes.
+            (2041, 2048, false),
+            (2048, 2048, true),
+            // The transport could not verify its signature.
+            (8193, 0, false),
+        ] {
+            let config = ServerConfig::builder().required_rsa_size(required).build();
+            let mut handler = SshHandler::with_auth_provider(
+                Some(test_addr()),
+                Arc::new(config),
+                test_sessions(),
+                Arc::new(AcceptAllAuthProvider),
+            );
+            let key = rsa_key(bits);
+            let answer = handler.authenticate_publickey("user", &key).await.unwrap();
+            assert_eq!(answer == Auth::Accept, is_accepted, "{bits}, {required}");
         }
     }
 

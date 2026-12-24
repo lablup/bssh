@@ -51,9 +51,10 @@ use std::sync::Arc;
 
 use nix::fcntl::OFlag;
 use nix::sys::stat::{FileStat, fstat};
+use nix::sys::time::TimeSpec;
 use nix::unistd::UnlinkatFlags;
 use russh_sftp::{
-    extensions::{self, LimitsExtension},
+    extensions::{self, LimitsExtension, PosixRenameExtension},
     protocol::{
         self, Attrs, Data, ExtendedReply, FileAttributes, Handle, Name, OpenFlags, Packet,
         SftpHandle, Status, StatusCode, Version,
@@ -63,13 +64,12 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use super::audit::{Audit, EventType, FileAudit};
+use super::attributes::{Changed, Changes};
+use super::audit::{EventType, FileAudit, FileReporter};
 use super::confine::resolve_inside;
 use super::filter::gate::Names;
 use super::filter::{FilterResult, Operation, TransferGate};
-use super::place::{
-    Area, Last, Listing, Place, Problem, blocking, mode_bits, regular_size, set_times,
-};
+use super::place::{Area, Last, Listing, Place, Problem, blocking, regular_size};
 use crate::shared::auth_types::UserInfo;
 
 /// Error type for SFTP operations.
@@ -217,6 +217,9 @@ const MAX_READ_SIZE: u32 = 261120;
 /// Version string required by OpenSSH's `limits@openssh.com` extension.
 const LIMITS_EXTENSION_VERSION: &str = "1";
 
+/// The one of `posix-rename@openssh.com`, without which `sftp` does not use it.
+const POSIX_RENAME_VERSION: &str = "1";
+
 /// Maximum write payload size advertised to clients via `limits@openssh.com`.
 ///
 /// The server's packet reader still enforces the true frame ceiling from
@@ -359,30 +362,16 @@ fn review_attributes(
     Ok(())
 }
 
-/// Set each attribute on its own, as the server of OpenSSH: after an error, the
-/// others are still set.
-///
-/// # Errors
-///
-/// The last one.
-fn set_attributes(
-    attrs: &FileAttributes,
-    set_size: impl FnOnce(u64) -> std::io::Result<()>,
-    set_mode: impl FnOnce(u32) -> std::io::Result<()>,
-    set_times: impl FnOnce(u64, u64) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let results = [
-        attrs.size.map(set_size),
-        attrs.permissions.map(set_mode),
-        times(attrs).map(|(accessed, modified)| set_times(accessed, modified)),
-    ];
-    let error = results.into_iter().flatten().rfind(Result::is_err);
-    error.unwrap_or(Ok(()))
-}
-
-/// Both times that a client sent. The protocol has them only together.
-fn times(attrs: &FileAttributes) -> Option<(u64, u64)> {
-    Some((attrs.atime?.into(), attrs.mtime?.into()))
+/// The changes that a client asks for. The protocol has both times only together,
+/// and the user only with the group.
+fn changes(attrs: &FileAttributes) -> Changes {
+    let time = |seconds: u32| TimeSpec::new(seconds.into(), 0);
+    Changes {
+        size: attrs.size,
+        mode: attrs.permissions,
+        times: attrs.atime.map(time).zip(attrs.mtime.map(time)),
+        owner: attrs.uid.zip(attrs.gid),
+    }
 }
 
 /// The reply for a request that was done.
@@ -575,7 +564,7 @@ impl SftpHandler {
             area: Area {
                 root: root_dir,
                 gate: TransferGate::default(),
-                audit: Audit::default(),
+                audit: FileReporter::default(),
             },
             cwd,
             handles: Arc::new(Mutex::new(HashMap::new())),
@@ -590,7 +579,7 @@ impl SftpHandler {
     }
 
     /// Write the results of operations to the audit log.
-    pub(super) fn with_audit(mut self, audit: Audit) -> Self {
+    pub(super) fn with_audit(mut self, audit: FileReporter) -> Self {
         self.area.audit = audit;
         self
     }
@@ -631,7 +620,38 @@ impl SftpHandler {
             extensions::LIMITS.to_owned(),
             LIMITS_EXTENSION_VERSION.to_owned(),
         );
+        version.extensions.insert(
+            extensions::POSIX_RENAME.to_owned(),
+            POSIX_RENAME_VERSION.to_owned(),
+        );
         version
+    }
+
+    /// Rename a file or directory.
+    async fn move_to(
+        &self,
+        id: u32,
+        oldpath: &str,
+        newpath: &str,
+        replaces: bool,
+    ) -> Result<Status, SftpError> {
+        let (area, old) = self.host_path(oldpath)?;
+        let (_, new) = self.host_path(newpath)?;
+        let user = self.user_info.username.clone();
+        let audit = area.audit.clone();
+        let (asked, target) = (old.clone(), new.clone());
+        let work = move || {
+            area.rename(&old, &new, replaces)?;
+            tracing::info!(
+                user = %user,
+                from = %old.display(),
+                to = %new.display(),
+                "Renamed file/directory"
+            );
+            Ok(done(id))
+        };
+        let work = audit.record(EventType::FileRenamed, asked, Some(target), work);
+        Ok(blocking(work).await?)
     }
 
     /// Build the limits advertised through OpenSSH's `limits@openssh.com`.
@@ -847,8 +867,15 @@ impl russh_sftp::server::Handler for SftpHandler {
         &mut self,
         id: u32,
         request: String,
-        _data: Vec<u8>,
+        data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        if request == extensions::POSIX_RENAME {
+            let paths = russh_sftp::de::from_bytes(&mut data.into());
+            let PosixRenameExtension { oldpath, newpath } =
+                paths.map_err(|_| SftpError::new(StatusCode::BadMessage, "Invalid request"))?;
+            let status = self.move_to(id, &oldpath, &newpath, true).await?;
+            return Ok(Packet::Status(status));
+        }
         if request != extensions::LIMITS {
             return Err(SftpError::not_supported());
         }
@@ -1394,34 +1421,19 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(blocking(work).await?)
     }
 
-    /// Rename a file or directory.
+    /// Rename a file or directory. As with OpenSSH, only the extension
+    /// `posix-rename@openssh.com` replaces what has the new name.
     async fn rename(
         &mut self,
         id: u32,
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
-        let (area, old) = self.host_path(&oldpath)?;
-        let (_, new) = self.host_path(&newpath)?;
-        let user = self.user_info.username.clone();
-        let audit = area.audit.clone();
-        let (asked, target) = (old.clone(), new.clone());
-        let work = move || {
-            area.rename(&old, &new)?;
-            tracing::info!(
-                user = %user,
-                from = %old.display(),
-                to = %new.display(),
-                "Renamed file/directory"
-            );
-            Ok(done(id))
-        };
-        let work = audit.record(EventType::FileRenamed, asked, Some(target), work);
-        Ok(blocking(work).await?)
+        self.move_to(id, &oldpath, &newpath, false).await
     }
 
-    /// Set file attributes by path: the size, the permissions and the times. The
-    /// owner stays as it is.
+    /// Set file attributes by path: the size, the permissions, the times and the
+    /// owner. SFTP has no way to say that only some of them were set.
     async fn setstat(
         &mut self,
         id: u32,
@@ -1434,12 +1446,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             let place = area.find(Operation::SetStat, &path, Last::Follow)?;
             let size = area.size(Operation::SetStat, &place)?;
             review_attributes(&area.gate, &place.names, size, &attrs)?;
-            set_attributes(
-                &attrs,
-                |size| place.set_size(size),
-                |mode| place.set_mode(mode),
-                |accessed, modified| place.set_times(accessed, modified),
-            )?;
+            changes(&attrs).apply(&Changed::Place(&place))?;
             Ok(done(id))
         };
         let work = audit.record(EventType::AttributesChanged, asked, None, work);
@@ -1456,16 +1463,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         // The file that was opened, also if its name belongs to another one now.
         let change = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
             review_attributes(gate, names, regular_size(&fstat(file)?), &attrs)?;
-            let set_size = |size| {
-                let size = i64::try_from(size).map_err(|_| nix::errno::Errno::EFBIG)?;
-                Ok(nix::unistd::ftruncate(file, size)?)
-            };
-            set_attributes(
-                &attrs,
-                set_size,
-                |mode| Ok(nix::sys::stat::fchmod(file, mode_bits(mode))?),
-                |accessed, modified| set_times(file, accessed, modified),
-            )?;
+            changes(&attrs).apply(&Changed::File(file))?;
             Ok(())
         };
         let audit = self.area.audit.clone();

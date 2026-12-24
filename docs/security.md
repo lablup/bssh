@@ -361,6 +361,19 @@ bssh-server gen-host-key -t ed25519 -o /etc/bssh/ssh_host_ed25519_key
 bssh-server gen-host-key -t rsa -o /etc/bssh/ssh_host_rsa_key --bits 4096
 ```
 
+### Size of RSA Keys
+
+`security.required_rsa_size` is the fewest bits of an RSA key, as `RequiredRSASize` of `sshd`. The default is 1024, and a lower value has no effect. Set 2048 if no old client needs less:
+
+```yaml
+security:
+  required_rsa_size: 2048
+```
+
+- A user cannot log in with a smaller key. The client gets `Permission denied`, and the log has the reason: `Refusing an RSA key with 1024 bits, and at least 2048 are needed (security.required_rsa_size)`. The next key of the user is tried as usual.
+- The server does not start with a smaller host key, and `bssh-server check-config` names it. `sshd` leaves out such a key and starts if it has another one.
+- RSA keys of users with more than 8192 bits are refused as well, because the server cannot verify their signatures. OpenSSH accepts up to 16384.
+
 ### Key Permissions
 
 ```bash

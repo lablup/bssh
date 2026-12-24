@@ -32,8 +32,10 @@
 //!   - Supports both traditional and PTY-enabled channels
 //!
 //! ### Session Management
+//! - `lines`: Lines of the user, read while the remote shells go on
+//!
 //! - `single_node`: Single node interactive session handling
-//!   - Rustyline-based command input
+//!   - Input by lines, for sessions without a terminal
 //!   - Real-time SSH output streaming
 //!   - Command history management
 //!
@@ -55,6 +57,7 @@
 mod commands;
 pub mod connection;
 mod execution;
+mod lines;
 mod multiplex;
 mod single_node;
 mod types;

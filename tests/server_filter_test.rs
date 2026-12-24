@@ -30,7 +30,9 @@ use serde_json::{Value, json};
 #[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
-// Not a file of its own in `tests`, because each of them is another large program.
+// Not files of their own in `tests`, because each of them is another large program.
+#[path = "server_filter/like_openssh.rs"]
+mod like_openssh;
 #[path = "server_filter/robustness.rs"]
 mod robustness;
 #[path = "common/unused_port.rs"]
@@ -356,7 +358,6 @@ async fn extensions_that_change_files_are_not_served() {
     };
     let two = [string(&path("a.key")), string(&path("b.txt"))].concat();
     for name in [
-        "posix-rename@openssh.com",
         "hardlink@openssh.com",
         "copy-data",
         "copy-file",

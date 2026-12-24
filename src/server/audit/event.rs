@@ -24,10 +24,11 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use super::files::FileEvent;
 use crate::ssh::tokio_client::keyboard_interactive::is_deceptive;
 
 /// The most bytes of a name or a reason in a record.
-const MAX_NAME: usize = 1024;
+pub(super) const MAX_NAME: usize = 1024;
 
 /// The same for a path, which no system has longer.
 const MAX_PATH: usize = 4096;
@@ -45,7 +46,7 @@ const MAX_COMMAND: usize = 8192;
 ///
 /// A longer text ends after about `limit` bytes with `\[N more bytes]`, which no
 /// input can write.
-fn text(input: &[u8], limit: usize) -> String {
+pub(super) fn text(input: &[u8], limit: usize) -> String {
     let mut text = String::with_capacity(input.len().min(limit));
     let mut used = 0;
     for chunk in input.utf8_chunks() {
@@ -388,10 +389,15 @@ impl AuditEvent {
         self
     }
 
-    /// Set what the filter has decided about, and the rule for it.
-    pub fn with_decision(mut self, operation: &str, rule: Option<&str>) -> Self {
-        self.operation = Some(text(operation.as_bytes(), MAX_NAME));
-        self.rule = rule.map(|rule| text(rule.as_bytes(), MAX_NAME));
+    /// Take over what happened to a file.
+    pub(super) fn with_file(mut self, event: FileEvent) -> Self {
+        self.path = Some(event.path);
+        self.dest_path = event.target;
+        self.result = event.result;
+        self.bytes = event.bytes;
+        self.details = event.details;
+        self.operation = event.operation;
+        self.rule = event.rule;
         self
     }
 
@@ -420,13 +426,13 @@ impl AuditEvent {
 }
 
 #[cfg(unix)]
-fn path_text(path: &Path) -> String {
+pub(super) fn path_text(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
     text(path.as_os_str().as_bytes(), MAX_PATH)
 }
 
 #[cfg(not(unix))]
-fn path_text(path: &Path) -> String {
+pub(super) fn path_text(path: &Path) -> String {
     text(path.to_string_lossy().as_bytes(), MAX_PATH)
 }
 

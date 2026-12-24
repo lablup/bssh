@@ -4206,6 +4206,7 @@ dependencies = [
  "memchr",
  "nix 0.31.4",
  "radix_trie",
+ "signal-hook 0.4.6",
  "unicode-segmentation",
  "unicode-width",
  "utf8parse",

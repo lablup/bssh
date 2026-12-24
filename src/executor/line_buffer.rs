@@ -31,7 +31,7 @@ pub(super) const MAX_HELD: usize = 1024 * 1024;
 
 /// The lines of one stream of one host, each printed with `prefix` and ended by
 /// a line feed. Keeps bytes, because a character may be split as well.
-pub(super) struct LineBuffer {
+pub(crate) struct LineBuffer {
     prefix: String,
     /// The start of a line whose end did not arrive yet.
     held: Vec<u8>,
@@ -44,7 +44,7 @@ pub(super) struct LineBuffer {
 }
 
 impl LineBuffer {
-    pub(super) fn new(prefix: String, now: Instant) -> Self {
+    pub(crate) fn new(prefix: String, now: Instant) -> Self {
         Self {
             prefix,
             held: Vec::new(),
@@ -56,7 +56,7 @@ impl LineBuffer {
 
     /// Take `bytes` that arrived `now` and append the lines they complete to
     /// `output`.
-    pub(super) fn push(&mut self, mut bytes: &[u8], now: Instant, output: &mut Vec<u8>) {
+    pub(crate) fn push(&mut self, mut bytes: &[u8], now: Instant, output: &mut Vec<u8>) {
         while !bytes.is_empty() {
             let room = MAX_HELD - self.held.len();
             let window = &bytes[..bytes.len().min(room)];
@@ -78,7 +78,7 @@ impl LineBuffer {
     /// Print the held part if it waited long enough. Bytes that have arrived
     /// have to be pushed before, or a line is split only because the caller was
     /// late.
-    pub(super) fn print_due(&mut self, now: Instant, output: &mut Vec<u8>) {
+    pub(crate) fn print_due(&mut self, now: Instant, output: &mut Vec<u8>) {
         if let Some(since) = self.since
             && (now.duration_since(self.latest) >= MAX_PAUSE
                 || now.duration_since(since) >= MAX_AGE)
@@ -88,7 +88,7 @@ impl LineBuffer {
     }
 
     /// Print what is left at the end of the stream.
-    pub(super) fn finish(&mut self, output: &mut Vec<u8>) {
+    pub(crate) fn finish(&mut self, output: &mut Vec<u8>) {
         let rest = std::mem::take(&mut self.held);
         if !rest.is_empty() && !self.is_end_of_printed_line(&rest) {
             self.print(&rest, output);

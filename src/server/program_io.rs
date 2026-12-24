@@ -27,13 +27,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::FutureExt as _;
-use russh::server::Msg;
-use russh::{ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use russh::server::{Handle, Msg};
+use russh::{ChannelId, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
+pub use super::input::ClientInput;
 use super::limits::{ConnectionState, as_work, end_program};
 
 /// The size of one read from a program.
@@ -57,10 +57,76 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// How a program has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramEnd {
+    /// It has returned this status, or the server gives it one.
+    Status(i32),
+    /// A signal has ended it.
+    Signal {
+        /// The number in this system.
+        number: i32,
+        /// It has left an image of its memory.
+        core_dumped: bool,
+    },
+}
+
+impl From<i32> for ProgramEnd {
+    fn from(status: i32) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl From<ExitStatus> for ProgramEnd {
+    fn from(status: ExitStatus) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            if let Some(number) = status.signal() {
+                return Self::Signal {
+                    number,
+                    core_dumped: status.core_dumped(),
+                };
+            }
+        }
+        Self::Status(status.code().unwrap_or(1))
+    }
+}
+
+/// The name of a signal in the SSH protocol. The server of OpenSSH gives the
+/// others the same one.
+fn signal_name(number: i32) -> Sig {
+    #[cfg(unix)]
+    {
+        use nix::libc;
+        match number {
+            libc::SIGABRT => return Sig::ABRT,
+            libc::SIGALRM => return Sig::ALRM,
+            libc::SIGFPE => return Sig::FPE,
+            libc::SIGHUP => return Sig::HUP,
+            libc::SIGILL => return Sig::ILL,
+            libc::SIGINT => return Sig::INT,
+            libc::SIGKILL => return Sig::KILL,
+            libc::SIGPIPE => return Sig::PIPE,
+            libc::SIGQUIT => return Sig::QUIT,
+            libc::SIGSEGV => return Sig::SEGV,
+            libc::SIGTERM => return Sig::TERM,
+            libc::SIGUSR1 => return Sig::USR1,
+            libc::SIGUSR2 => return Sig::Custom("USR2".into()),
+            _ => {}
+        }
+    }
+    tracing::debug!(number, "The signal has no name in the SSH protocol");
+    Sig::Custom("SIG@openssh.com".into())
+}
+
 /// Sends the output of a program to its client.
 #[derive(Clone)]
 pub struct ChannelOutput {
     writer: Arc<ChannelWriteHalf<Msg>>,
+    /// Puts messages into the same queue as `writer`, and has some that
+    /// `writer` lacks.
+    handle: Handle,
     closed: CancellationToken,
     connection: ConnectionState,
     closing_mark: Arc<AtomicBool>,
@@ -68,14 +134,17 @@ pub struct ChannelOutput {
 
 impl ChannelOutput {
     /// Send to `writer` until `closed` is cancelled, which happens when the
-    /// channel or the connection is gone, or `connection` stops.
+    /// channel or the connection is gone, or `connection` stops. `handle` is
+    /// that of the connection of `writer`.
     pub fn new(
         writer: ChannelWriteHalf<Msg>,
+        handle: Handle,
         closed: CancellationToken,
         connection: ConnectionState,
     ) -> Self {
         Self {
             writer: Arc::new(writer),
+            handle,
             closed,
             connection,
             closing_mark: Arc::default(),
@@ -178,58 +247,29 @@ impl ChannelOutput {
 
     /// Report the end of the program and close its channel. Without this, the
     /// client waits forever or reports a failure.
-    pub async fn finish(&self, exit_code: i32) {
-        let _ = self.writer.exit_status(exit_code as u32).await;
+    pub async fn finish(&self, end: impl Into<ProgramEnd>) {
+        match end.into() {
+            ProgramEnd::Status(status) => {
+                let _ = self.writer.exit_status(status as u32).await;
+            }
+            ProgramEnd::Signal {
+                number,
+                core_dumped,
+            } => {
+                let (id, name) = (self.id(), signal_name(number));
+                let request = self.handle.exit_signal_request(
+                    id,
+                    name,
+                    core_dumped,
+                    String::new(),
+                    String::new(),
+                );
+                let _ = request.await;
+            }
+        }
         let _ = self.writer.eof().await;
         self.closing_mark.store(true, Ordering::Release);
         let _ = self.writer.close().await;
-    }
-}
-
-/// What the client sends to a program. It is read from the channel as the
-/// program takes it, so the client cannot send more than one window ahead.
-pub struct ClientInput {
-    reader: ChannelReadHalf,
-    /// The client sends no more. It waits for the end of the program then, so
-    /// nothing else would come.
-    is_over: bool,
-}
-
-impl ClientInput {
-    /// Read from `reader`.
-    pub fn new(reader: ChannelReadHalf) -> Self {
-        Self {
-            reader,
-            is_over: false,
-        }
-    }
-
-    /// The next part, or `None` when the client sends no more. Its length says
-    /// nothing: parts that arrive before they are read become one.
-    pub async fn next(&mut self) -> Option<Bytes> {
-        while !self.is_over {
-            match self.reader.wait().await {
-                Some(ChannelMsg::Data { data }) => return Some(data),
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => self.is_over = true,
-                Some(_) => {}
-            }
-        }
-        None
-    }
-}
-
-impl Drop for ClientInput {
-    /// russh drops what arrives from now on. What is there already would stay
-    /// in its memory until the end of the connection, up to one window for each
-    /// program, if the server closes the channel first.
-    fn drop(&mut self) {
-        /// Far more than there can be without new data.
-        const MAX_MESSAGES: usize = 1000;
-        for _ in 0..MAX_MESSAGES {
-            if !matches!(self.reader.wait().now_or_never(), Some(Some(_))) {
-                break;
-            }
-        }
     }
 }
 
@@ -260,7 +300,7 @@ pub async fn run_with_pipes(
         if let (Some(mut input), Some(mut stdin)) = (input, stdin) {
             while let Some(data) = input.next().await {
                 // The program may take no more input and still go on.
-                if stdin.write_all(&data).await.is_err() {
+                if input.during(stdin.write_all(&data)).await.is_err() {
                     break;
                 }
             }

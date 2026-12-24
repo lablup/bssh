@@ -28,7 +28,7 @@ use russh::client;
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde_json::{Value, json};
 
-use crate::unused_port::unused_port;
+use crate::unused_port::{is_taken, unused_port};
 
 /// Far more than everything here takes, for busy machines.
 pub const LIMIT: Duration = Duration::from_secs(100);
@@ -263,7 +263,12 @@ impl Running {
             if let Some(status) = self.process.try_wait().unwrap() {
                 break status;
             }
-            assert!(Instant::now() < end, "it does not end: {}", self.shown());
+            assert!(
+                Instant::now() < end,
+                "it does not end after {} bytes: {}",
+                self.stdout.0.lock().unwrap().len(),
+                self.stderr.text()
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         for reader in self.readers.drain(..) {
@@ -306,21 +311,37 @@ impl Server {
     }
 
     /// `prepare` changes how the program is started.
-    pub fn start_prepared(files: Files, change: Value, prepare: impl FnOnce(&mut Command)) -> Self {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
+    pub fn start_prepared(files: Files, change: Value, prepare: impl Fn(&mut Command)) -> Self {
         files.configure(change);
-        let port = address.port().to_string();
-        let mut program = files.program(&["-v", "-c", "config", "-p", &port]);
-        prepare(&mut program);
-        let mut program = Running::start(program);
-        program.wait_for("the start", |program| {
-            program.stderr.text().contains("SSH server listening")
-        });
+        let start = |_| {
+            let port = unused_port();
+            Self::start_on(port, &files, &prepare).map(|program| (port, program))
+        };
+        let (port, program) = (0..5)
+            .find_map(start)
+            .expect("the server found no free port");
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         Self {
             files,
             program,
             address,
         }
+    }
+
+    /// `None` if another process has taken the port. A connection does not tell
+    /// that, because that process may accept it.
+    pub fn start_on(port: u16, files: &Files, prepare: impl Fn(&mut Command)) -> Option<Running> {
+        let mut program = files.program(&["-v", "-c", "config", "-p", &port.to_string()]);
+        prepare(&mut program);
+        let mut program = Running::start(program);
+        let is_listening = |program: &Running| {
+            let log = program.stderr.text();
+            log.contains("SSH server listening")
+        };
+        program.wait_for("the start", |program| {
+            is_listening(program) || is_taken(&program.stderr.text())
+        });
+        is_listening(&program).then_some(program)
     }
 
     /// What has arrived here. Use [`Self::log_with`] for a line that must be

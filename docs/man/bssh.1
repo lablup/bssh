@@ -245,6 +245,10 @@ there, also if it is empty, and does not apply to jump hosts.
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
 .IP
+A jump host must allow TCP forwarding.
+.BR bssh-server (8)
+does not forward, so it can only be the destination.
+.IP
 An IPv6 address must be in brackets, as in
 .IR "\-J [2001:db8::1]" ,
 because its last group could otherwise be a port.
@@ -454,6 +458,10 @@ Disable X11 forwarding
 Local port forwarding. Binds a local port to forward connections to a remote destination via SSH.
 Multiple -L options can be specified for multiple forwards.
 Example: -L 8080:example.com:80 (localhost:8080 → example.com:80)
+.br
+With
+.BR bssh-server (8)
+as the destination, each connection fails, because that server does not forward.
 .br
 A Unix-domain socket path (any field containing a slash) may replace either side, as in OpenSSH:
 .I local_socket:host:hostport ,
@@ -768,7 +776,8 @@ Example: bssh -H host1,host2 --stream --no-prefix "uname -a"
 .BR \-\-batch
 Use single-stage interrupt handling: the first Ctrl+C terminates all jobs.
 The default multi-server behavior reports status on the first Ctrl+C and
-terminates on a second Ctrl+C within one second. This covers commands,
+terminates on a second Ctrl+C within one second. Ctrl+C at the question of the last
+host that is not done ends the run without a second one. This covers commands,
 .BR upload ,
 .B download
 and
@@ -921,7 +930,10 @@ Start an interactive shell session on cluster nodes
 Usage: bssh interactive [\fIOPTIONS\fR]
 .br
 Opens an interactive shell session with one or more remote hosts. Supports both single-node
-and multiplex modes. In multiplex mode, commands are sent to all active nodes simultaneously.
+and multiplex modes. With one host, every key goes to the remote shell, and the session ends
+with it. In multiplex mode with several hosts, also at a terminal, whole lines are read and
+sent to all active nodes simultaneously. \fBexit\fR or Ctrl+D ends the session, and so does
+the end of all remote shells.
 .PP
 Options:
 .IP "\-\-single\-node"
@@ -2841,6 +2853,9 @@ Common exit codes:
 .IP \(bu 2
 .B 143
 \- Terminated by SIGTERM
+.IP \(bu 2
+.B 255
+\- The connection failed, or a signal ended the command itself. The message names the signal
 .RE
 
 .SS All-Nodes Mode (--require-all-success)
@@ -2872,6 +2887,16 @@ Main rank succeeded but other nodes failed
 .TP
 .B 2-255
 Main rank failed with this exit code
+
+.SS Interactive Sessions
+.B bssh interactive
+with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
+main rank if all shells have ended, and with 255 if no host can be connected or all
+connections are lost. With one host, it ends with the exit code of the
+remote shell. Ctrl+C at a running command, or SIGINT, ends it with 130. After the end of a
+redirected input, it waits until the remote shells have ended, as
+.BR ssh (1)
+does.
 
 .SS Largest Exit Code (--any-failure)
 With
