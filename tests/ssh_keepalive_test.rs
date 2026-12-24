@@ -673,7 +673,6 @@ fn test_interactive_mode_ssh_connection_config_default() {
     use bssh::commands::interactive::InteractiveCommand;
     use bssh::config::{Config, InteractiveConfig};
     use bssh::pty::PtyConfig;
-    use bssh::ssh::known_hosts::StrictHostKeyChecking;
     use std::path::PathBuf;
 
     let cmd = InteractiveCommand {
@@ -692,7 +691,6 @@ fn test_interactive_mode_ssh_connection_config_default() {
         ssh_password: None,
         #[cfg(target_os = "macos")]
         use_keychain: false,
-        strict_mode: StrictHostKeyChecking::AcceptNew,
         jump_hosts: None,
         pty_config: PtyConfig::default(),
         use_pty: None,
@@ -720,7 +718,6 @@ fn test_interactive_mode_ssh_connection_config_custom() {
     use bssh::commands::interactive::InteractiveCommand;
     use bssh::config::{Config, InteractiveConfig};
     use bssh::pty::PtyConfig;
-    use bssh::ssh::known_hosts::StrictHostKeyChecking;
     use std::path::PathBuf;
 
     let custom_config = SshConnectionConfig::new()
@@ -743,7 +740,6 @@ fn test_interactive_mode_ssh_connection_config_custom() {
         ssh_password: None,
         #[cfg(target_os = "macos")]
         use_keychain: false,
-        strict_mode: StrictHostKeyChecking::AcceptNew,
         jump_hosts: None,
         pty_config: PtyConfig::default(),
         use_pty: None,
@@ -771,7 +767,6 @@ fn test_interactive_mode_ssh_connection_config_disabled_keepalive() {
     use bssh::commands::interactive::InteractiveCommand;
     use bssh::config::{Config, InteractiveConfig};
     use bssh::pty::PtyConfig;
-    use bssh::ssh::known_hosts::StrictHostKeyChecking;
     use std::path::PathBuf;
 
     let disabled_config = SshConnectionConfig::new().with_keepalive_interval(None);
@@ -792,7 +787,6 @@ fn test_interactive_mode_ssh_connection_config_disabled_keepalive() {
         ssh_password: None,
         #[cfg(target_os = "macos")]
         use_keychain: false,
-        strict_mode: StrictHostKeyChecking::AcceptNew,
         jump_hosts: None,
         pty_config: PtyConfig::default(),
         use_pty: None,

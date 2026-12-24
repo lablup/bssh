@@ -23,6 +23,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ConnectionConfig<'a> {
     pub key_path: Option<&'a Path>,
+    /// Overrides the mode in `ssh_connection_config`.
     pub strict_mode: Option<StrictHostKeyChecking>,
     pub use_agent: bool,
     pub use_password: bool,
@@ -45,4 +46,16 @@ pub struct ConnectionConfig<'a> {
     /// falls back to its in-task prompt (used for the OpenSSH-style
     /// password-fallback path only).
     pub ssh_password: Option<Arc<Password>>,
+}
+
+impl ConnectionConfig<'_> {
+    /// How the host key of the destination is checked.
+    pub(super) fn effective_strict_mode(&self) -> StrictHostKeyChecking {
+        self.strict_mode
+            .or_else(|| {
+                self.ssh_connection_config
+                    .map(|config| config.strict_host_key_checking)
+            })
+            .unwrap_or_default()
+    }
 }

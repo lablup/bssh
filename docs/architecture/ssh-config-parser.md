@@ -221,7 +221,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `PreferredAuthentications` - Authentication method priority
 
 **Security Options:**
-- `StrictHostKeyChecking` - Host key verification (yes/no/accept-new)
+- `StrictHostKeyChecking` - Host key verification (yes/true, no/off/false, accept-new/ask; other values are an error)
 - `UserKnownHostsFile` - Known hosts file path
 - `HashKnownHosts` - Hash hostnames in known_hosts
 - `CASignatureAlgorithms` - CA signature algorithms (max 50)
@@ -315,6 +315,8 @@ SSH configuration files are frequently accessed and parsed during bssh operation
 - **File Modification Detection:** Automatic cache invalidation via file mtime comparison
 - **Thread Safety:** `Arc<RwLock<LruCache>>` for concurrent access
 - **Global Instance:** Lazy-initialized singleton via `once_cell`
+
+- **Default Files:** `load_default_cached` does not use cache entries. It reads `~/.ssh/config` and then `/etc/ssh/ssh_config` on each call and checks the owner and permissions of the user's file, which an entry says nothing about. Only a missing file is skipped
 
 **Cache Entry Structure:**
 ```rust

@@ -193,28 +193,12 @@ impl SshConfigCache {
         Ok(())
     }
 
-    /// Load SSH config from default locations with caching
+    /// Load the default files, as [`SshConfig::load_default`] does.
+    ///
+    /// They are read each time. An entry of the cache stands for one file, and
+    /// says nothing about its owner and permissions, which count here.
     pub async fn load_default(&self) -> Result<SshConfig> {
-        if !self.config.enabled {
-            return SshConfig::load_default().await;
-        }
-
-        // Try user-specific SSH config first
-        if let Some(home_dir) = dirs::home_dir() {
-            let user_config = home_dir.join(".ssh").join("config");
-            if tokio::fs::try_exists(&user_config).await.unwrap_or(false) {
-                return self.get_or_load(&user_config).await;
-            }
-        }
-
-        // Try system-wide SSH config
-        let system_config = Path::new("/etc/ssh/ssh_config");
-        if tokio::fs::try_exists(system_config).await.unwrap_or(false) {
-            return self.get_or_load(system_config).await;
-        }
-
-        // Return empty config if no files found
-        Ok(SshConfig::new())
+        SshConfig::load_default().await
     }
 
     /// Clear all entries from the cache

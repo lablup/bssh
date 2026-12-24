@@ -29,13 +29,14 @@ mod options;
 mod tests;
 
 // Re-export public items from core module
-#[cfg(test)]
-pub(super) use core::{parse, parse_from_file_for_host_at_with_diagnostics};
 pub(super) use core::{
-    parse_cli_options, parse_cli_options_silently,
+    add_final_pass_configs, parse_cli_options, parse_cli_options_silently,
+    parse_first_pass_from_file_at_with_diagnostics,
     parse_from_file_for_host_pass_at_with_diagnostics, parse_from_file_with_diagnostics,
     parse_with_diagnostics,
 };
+#[cfg(test)]
+pub(super) use core::{parse, parse_from_file_for_host_at_with_diagnostics};
 
 // Re-export helper functions that might be used elsewhere
 

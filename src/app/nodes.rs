@@ -59,12 +59,9 @@ pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Res
     }
 
     // Now resolve using SSH config with CLI taking precedence
-    let effective_hostname = ssh_config.get_effective_hostname(&validated_host);
-    let effective_user = if let Some(user) = user_part {
-        user.to_string()
-    } else if let Some(ssh_user) = ssh_config.get_effective_user(raw_host, None) {
-        ssh_user
-    } else {
+    let (effective_hostname, user, effective_port) =
+        ssh_config.resolve_destination(&validated_host, user_part, cli_port);
+    let effective_user = user.unwrap_or_else(|| {
         std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .or_else(|_| std::env::var("LOGNAME"))
@@ -72,12 +69,12 @@ pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Res
                 // Try to get current user from system
                 whoami::username().unwrap_or_else(|_| "user".to_string())
             })
-    };
-    let effective_port = ssh_config.get_effective_port(raw_host, cli_port);
+    });
 
     Ok(
         Node::new(effective_hostname, effective_port, effective_user)
-            .with_original_host(validated_host),
+            .with_original_host(validated_host)
+            .with_default_user(user_part.is_none()),
     )
 }
 
@@ -212,7 +209,9 @@ pub async fn resolve_nodes(
             ssh_config.get_effective_port(host, port.or_else(|| cli.get_effective_port()));
 
         let node = Node::new(effective_hostname, effective_port, effective_user)
-            .with_original_host(host.to_string());
+            .with_original_host(host.to_string())
+            // The user of the command line is part of `ssh_config` here.
+            .with_default_user(true);
         nodes.push(node);
     } else if let Some(hosts) = &cli.hosts {
         // Parse hosts from CLI with hostlist expression expansion

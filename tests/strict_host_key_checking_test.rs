@@ -1,0 +1,702 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end tests of `StrictHostKeyChecking`, and of errors in the default
+//! configuration files: the real program against in-process servers.
+//!
+//! The configuration is always the default one, `~/.ssh/config` of a temporary
+//! `HOME`, unless a test is about something else.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+#[path = "common/login_server.rs"]
+mod login_server;
+#[path = "common/terminal.rs"]
+mod terminal;
+
+use login_server::{Mode as Login, events, new_key, start_server_with_key};
+use russh::keys::PrivateKey;
+use terminal::{Reply, Workspace};
+
+/// Where the tests find a system-wide file. Only debug builds read the variable.
+const SYSTEM_CONFIG: &str = "BSSH_TEST_SYSTEM_SSH_CONFIG";
+
+/// The ways to run something on several hosts.
+const MODES: [&str; 10] = [
+    "exec",
+    "stream",
+    "output-dir",
+    "tui",
+    "interactive",
+    "upload",
+    "download",
+    "download -r",
+    "ping",
+    "pdsh",
+];
+
+/// Algorithm and key, as in known_hosts.
+fn public(key: &PrivateKey) -> String {
+    let public = key.public_key().to_openssh().unwrap();
+    let fields: Vec<_> = public.split_whitespace().take(2).collect();
+    fields.join(" ")
+}
+
+struct Host {
+    port: u16,
+    key: String,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Host {
+    async fn start() -> Self {
+        let key = new_key();
+        let (port, log) = start_server_with_key(Login::AcceptKey, key.clone(), None).await;
+        Self {
+            port,
+            key: public(&key),
+            log,
+        }
+    }
+
+    fn was_used(&self) -> bool {
+        !events(&self.log).is_empty()
+    }
+}
+
+/// The servers `one` and `two`. In a cluster they are named `127.0.0.1` and
+/// `localhost`, because ssh_config gives no address to the nodes of a cluster.
+struct Network {
+    work: Workspace,
+    one: Host,
+    two: Host,
+}
+
+impl Network {
+    /// `one` and `two` are lines for the block of each host.
+    async fn start(one: &str, two: &str) -> Self {
+        let network = Self {
+            work: Workspace::new(),
+            one: Host::start().await,
+            two: Host::start().await,
+        };
+        network.configure("", one, two);
+        let cluster = format!(
+            "clusters:\n  web:\n    nodes:\n      - tester@127.0.0.1:{}\n      - tester@localhost:{}\n",
+            network.one.port, network.two.port
+        );
+        network.work.write_private("cluster.yaml", &cluster);
+        network.work.write_private("payload", "data");
+        network
+    }
+
+    fn configure(&self, first: &str, one: &str, two: &str) {
+        let identity = self.work.write_key("identity", &new_key());
+        let config = format!(
+            "{first}\nHost one 127.0.0.1\n HostName 127.0.0.1\n Port {}\n {one}\nHost two localhost\n HostName 127.0.0.1\n Port {}\n {two}\nHost *\n User tester\n IdentityFile {}\n",
+            self.one.port,
+            self.two.port,
+            identity.display()
+        );
+        fs::create_dir_all(self.work.root.join(".ssh")).unwrap();
+        self.work.write_private(".ssh/config", &config);
+    }
+
+    /// Run bssh in `mode` on both hosts.
+    async fn run(&self, mode: &str, from_cluster: bool, options: &[&str]) -> (bool, String) {
+        run_mode(&self.work, mode, from_cluster, "one,two", options).await
+    }
+
+    async fn run_args(&self, args: &[&str]) -> (bool, String) {
+        run_args(&self.work, args).await
+    }
+
+    fn known_hosts(&self) -> String {
+        fs::read_to_string(self.work.root.join(".ssh/known_hosts")).unwrap_or_default()
+    }
+
+    /// Store wrong keys for both hosts, under all of their names.
+    fn store_other_keys(&self) {
+        let mut lines = String::new();
+        for host in [&self.one, &self.two] {
+            for name in ["127.0.0.1", "localhost"] {
+                lines += &format!("[{name}]:{} {}\n", host.port, public(&new_key()));
+            }
+        }
+        self.work.write_private(".ssh/known_hosts", &lines);
+    }
+
+    /// Whether the last run used `host` and stored its key. Forgets both.
+    fn take_result(&self) -> [(bool, bool); 2] {
+        let stored = self.known_hosts();
+        let _ = fs::remove_file(self.work.root.join(".ssh/known_hosts"));
+        [&self.one, &self.two].map(|host| {
+            let result = (host.was_used(), stored.contains(&host.key));
+            host.log.lock().unwrap().clear();
+            result
+        })
+    }
+}
+
+/// Compare, and describe a difference. All modes run before a test fails.
+fn compare<T: PartialEq + std::fmt::Debug>(actual: T, expected: T, context: &str) -> Vec<String> {
+    if actual == expected {
+        return Vec::new();
+    }
+    vec![format!("{actual:?} instead of {expected:?}: {context}")]
+}
+
+fn assert_no_failures(failures: Vec<Vec<String>>) {
+    let failures = failures.concat();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const REFUSED: (bool, bool) = (false, false);
+const STORED: (bool, bool) = (true, true);
+/// Connected although another key is stored.
+const UNCHECKED: (bool, bool) = (true, false);
+
+async fn run_args(work: &Workspace, args: &[&str]) -> (bool, String) {
+    let mut command = work.program(env!("CARGO_BIN_EXE_bssh"));
+    // The file of this machine must not change the result.
+    command.env(SYSTEM_CONFIG, work.root.join("system_config"));
+    command.args(args);
+    work.run_without_tty(command, Stdio::null()).await
+}
+
+async fn run_mode(
+    work: &Workspace,
+    mode: &str,
+    from_cluster: bool,
+    hosts: &str,
+    options: &[&str],
+) -> (bool, String) {
+    let path = |name: &str| work.root.join(name).to_str().unwrap().to_string();
+    let (cluster, payload, root) = (path("cluster.yaml"), path("payload"), path(""));
+    let mut args = match (mode, from_cluster) {
+        ("pdsh", _) => vec!["--pdsh-compat", "-w", hosts],
+        (_, false) => vec!["-H", hosts],
+        (_, true) => vec!["--config", &cluster, "--cluster", "web"],
+    };
+    args.extend(options);
+    args.extend(match mode {
+        "exec" | "tui" | "pdsh" => vec!["true"],
+        "stream" => vec!["--stream", "true"],
+        "output-dir" => vec!["--output-dir", "output", "true"],
+        "interactive" => vec!["interactive"],
+        "upload" => vec!["upload", &payload, "/tmp/unused"],
+        "download" => vec!["download", "/tmp/unused", &root],
+        "download -r" => vec!["download", "-r", "/tmp/unused", &root],
+        "ping" => vec!["ping"],
+        _ => unreachable!(),
+    });
+    if mode != "tui" {
+        return run_args(work, &args).await;
+    }
+    let mut command = work.program(env!("CARGO_BIN_EXE_bssh"));
+    command
+        .env(SYSTEM_CONFIG, work.root.join("system_config"))
+        .args(&args);
+    let replies = vec![("All tasks completed", Reply::Type("q"))];
+    work.run_command_on_tty(command, replies).await
+}
+
+/// All modes with `-H`, and with a YAML cluster where that is possible.
+fn every_mode() -> impl Iterator<Item = (&'static str, bool)> {
+    let with_cluster = MODES.into_iter().filter(|mode| *mode != "pdsh");
+    MODES
+        .into_iter()
+        .map(|mode| (mode, false))
+        .chain(with_cluster.map(|mode| (mode, true)))
+}
+
+// ------------------------------------------------- each host has its own value
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_mode_uses_the_value_of_each_host() {
+    let runs = every_mode().map(|(mode, from_cluster)| async move {
+        let network = Network::start(
+            "StrictHostKeyChecking yes",
+            "StrictHostKeyChecking accept-new",
+        )
+        .await;
+        let (_, output) = network.run(mode, from_cluster, &[]).await;
+        let result = network.take_result();
+        let context = format!("{mode}, cluster {from_cluster}: {output}");
+        compare(result, [REFUSED, STORED], &context)
+    });
+    assert_no_failures(futures::future::join_all(runs).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_mode_refuses_unknown_hosts_with_strict_checking() {
+    let runs = every_mode().map(|(mode, from_cluster)| async move {
+        let network = Network::start("", "").await;
+        let from_option = ["-o", "StrictHostKeyChecking=yes"];
+        let mut failures = Vec::new();
+        for from_config in [true, false] {
+            let options = match (from_config, mode) {
+                (true, _) => {
+                    network.configure("StrictHostKeyChecking yes", "", "");
+                    &[][..]
+                }
+                // pdsh has no such option.
+                (false, "pdsh") => continue,
+                (false, _) => {
+                    network.configure("", "", "");
+                    &from_option
+                }
+            };
+            let (success, output) = network.run(mode, from_cluster, options).await;
+            let result = network.take_result();
+            let context = format!("{mode}, cluster {from_cluster}, config {from_config}: {output}");
+            failures.extend(compare(result, [REFUSED, REFUSED], &context));
+            failures.extend(compare(success, false, &context));
+        }
+        failures
+    });
+    assert_no_failures(futures::future::join_all(runs).await);
+}
+
+/// `no` turns the check off for one host, and the other one still refuses a
+/// changed key.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_mode_checks_changed_keys_unless_the_host_has_no() {
+    let runs = every_mode().map(|(mode, from_cluster)| async move {
+        let network = Network::start("StrictHostKeyChecking no", "").await;
+        network.store_other_keys();
+        let (_, output) = network.run(mode, from_cluster, &[]).await;
+        let context = format!("{mode}, cluster {from_cluster}: {output}");
+        let mut failures = compare(network.take_result(), [UNCHECKED, REFUSED], &context);
+
+        network.configure("", "", "");
+        network.store_other_keys();
+        let (_, output) = network.run(mode, from_cluster, &[]).await;
+        let context = format!("{mode}, cluster {from_cluster}: {output}");
+        failures.extend(compare(network.take_result(), [REFUSED, REFUSED], &context));
+        failures
+    });
+    assert_no_failures(futures::future::join_all(runs).await);
+}
+
+/// The same name with two users has two values, as `Match user` says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_match_block_for_the_user_selects_the_value() {
+    let network = Network::start("", "").await;
+    network.configure(
+        "Match user careful\n StrictHostKeyChecking yes\nMatch user tester\n StrictHostKeyChecking accept-new",
+        "",
+        "",
+    );
+    let hosts = "careful@one,tester@two";
+    let (_, output) = run_mode(&network.work, "exec", false, hosts, &[]).await;
+    assert_eq!(network.take_result(), [REFUSED, STORED], "{output}");
+
+    let cluster = format!(
+        "clusters:\n  web:\n    nodes:\n      - careful@127.0.0.1:{}\n      - host: 127.0.0.1\n        port: {}\n        user: tester\n",
+        network.one.port, network.two.port
+    );
+    network.work.write_private("cluster.yaml", &cluster);
+    for mode in ["exec", "interactive", "download -r"] {
+        let (_, output) = network.run(mode, true, &[]).await;
+        let context = format!("{mode}: {output}");
+        assert_eq!(network.take_result(), [REFUSED, STORED], "{context}");
+    }
+}
+
+/// The value belongs to the name that was typed, the alias only to known_hosts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_key_alias_does_not_select_the_value() {
+    let network = Network::start("HostKeyAlias relaxed", "HostKeyAlias strict").await;
+    network.configure(
+        "Host relaxed two\n StrictHostKeyChecking accept-new\nHost strict one\n StrictHostKeyChecking yes",
+        "HostKeyAlias relaxed",
+        "HostKeyAlias strict",
+    );
+    let (_, output) = network.run("exec", false, &[]).await;
+    assert!(network.known_hosts().starts_with("strict "), "{output}");
+    assert_eq!(network.take_result(), [REFUSED, STORED], "{output}");
+}
+
+// ------------------------------------------------------------ order and values
+
+/// The hosts of a run with one destination, and of one with several hosts.
+const TARGETS: [&[&str]; 2] = [&["one"], &["-H", "one"]];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_flag_wins_over_the_option_and_the_option_over_ssh_config() {
+    let network = Network::start("", "").await;
+    for target in TARGETS {
+        for (flag, option, config, expected) in [
+            (Some("accept-new"), Some("yes"), "yes", STORED),
+            (Some("tofu"), None, "yes", STORED),
+            (Some("yes"), Some("accept-new"), "no", REFUSED),
+            (Some("no"), Some("yes"), "yes", UNCHECKED),
+            (None, Some("accept-new"), "yes", STORED),
+            (None, Some("yes"), "accept-new", REFUSED),
+            (None, Some("no"), "yes", UNCHECKED),
+            (None, None, "yes", REFUSED),
+        ] {
+            network.configure(&format!("StrictHostKeyChecking {config}"), "", "");
+            let flag = flag.map(|value| format!("--strict-host-key-checking={value}"));
+            let option = option.map(|value| format!("-oStrictHostKeyChecking={value}"));
+            let mut args: Vec<_> = flag.iter().chain(&option).map(String::as_str).collect();
+            args.extend(target);
+            args.push("true");
+            if expected == UNCHECKED {
+                network.store_other_keys();
+            }
+            let (_, output) = network.run_args(&args).await;
+            let [result, _] = network.take_result();
+            assert_eq!(result, expected, "{args:?} over {config}: {output}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_spelling_has_its_meaning_in_all_places() {
+    let network = Network::start("", "").await;
+    for target in TARGETS {
+        for (value, unknown, changed) in [
+            ("yes", REFUSED, REFUSED),
+            ("true", REFUSED, REFUSED),
+            ("True", REFUSED, REFUSED),
+            ("no", STORED, UNCHECKED),
+            ("off", STORED, UNCHECKED),
+            ("false", STORED, UNCHECKED),
+            ("accept-new", STORED, REFUSED),
+            ("ask", STORED, REFUSED),
+        ] {
+            for place in ["flag", "option", "config"] {
+                network.configure("", "", "");
+                let mut args = Vec::new();
+                match place {
+                    "flag" => args.push(format!("--strict-host-key-checking={value}")),
+                    "option" => args.push(format!("-oStrictHostKeyChecking={value}")),
+                    _ => network.configure(&format!("StrictHostKeyChecking {value}"), "", ""),
+                }
+                let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+                args.extend(target);
+                args.push("true");
+                let (_, output) = network.run_args(&args).await;
+                let [result, _] = network.take_result();
+                assert_eq!(result, unknown, "{place} {value} {target:?}: {output}");
+
+                network.store_other_keys();
+                let (_, output) = network.run_args(&args).await;
+                let [result, _] = network.take_result();
+                assert_eq!(result, changed, "{place} {value} {target:?}: {output}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_value_is_an_error_that_names_its_source() {
+    let network = Network::start("", "").await;
+    for target in TARGETS {
+        // `tofu` is only for the flag.
+        for (place, value, source) in [
+            ("flag", "bogus", "--strict-host-key-checking"),
+            ("flag", "", "--strict-host-key-checking"),
+            ("option", "bogus", "-o option #1"),
+            ("option", "tofu", "-o option #1"),
+            ("config", "bogus", "/.ssh/config, line 1"),
+            ("config", "tofu", "/.ssh/config, line 1"),
+            // The block is for a host that is not used.
+            ("other", "bogus", "/.ssh/config, line 2"),
+        ] {
+            network.configure("", "", "");
+            let mut args = Vec::new();
+            match place {
+                "flag" => args.push(format!("--strict-host-key-checking={value}")),
+                "option" => args.push(format!("-oStrictHostKeyChecking={value}")),
+                "config" => network.configure(&format!("StrictHostKeyChecking {value}"), "", ""),
+                _ => {
+                    let block = format!("Host other\n StrictHostKeyChecking {value}");
+                    network.configure(&block, "", "");
+                }
+            }
+            let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+            args.extend(target);
+            args.push("true");
+            let (success, output) = network.run_args(&args).await;
+            let context = format!("{place} {value} {target:?}: {output}");
+            assert_eq!(network.take_result(), [REFUSED, REFUSED], "{context}");
+            assert!(!success, "{context}");
+            assert!(output.contains(source), "{context}");
+            assert!(output.contains("accept-new"), "{context}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ jump hosts
+
+/// With several hosts, a jump host was never less strict than `accept-new`
+/// without the flag. With one destination it has the value of the destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_is_not_less_strict_than_before() {
+    let network = Network::start("", "").await;
+    for (value, flag, target, unknown, changed) in [
+        ("no", None, "-H", STORED, REFUSED),
+        ("no", Some("no"), "-H", STORED, UNCHECKED),
+        ("yes", None, "-H", REFUSED, REFUSED),
+        ("yes", None, "", REFUSED, REFUSED),
+        ("no", None, "", STORED, UNCHECKED),
+    ] {
+        // `two` is the jump host of `one`.
+        for option in [true, false] {
+            let line = format!("StrictHostKeyChecking {value}");
+            network.configure("", if option { "" } else { &line }, "");
+            let mut args = vec!["-J", "two"];
+            if option {
+                args.extend(["-o", &line]);
+            }
+            if flag.is_some() {
+                args.push("--strict-host-key-checking=no");
+            }
+            args.extend([target, "one", "true"].iter().filter(|arg| !arg.is_empty()));
+            let (_, output) = network.run_args(&args).await;
+            let [_, result] = network.take_result();
+            assert_eq!(result, unknown, "{args:?}: {output}");
+
+            network.store_other_keys();
+            let (_, output) = network.run_args(&args).await;
+            let [_, result] = network.take_result();
+            assert_eq!(result, changed, "{args:?}: {output}");
+        }
+    }
+}
+
+// ------------------------------------------------------------- broken defaults
+
+/// A port that takes connections, for clients that must not make one.
+struct Untouched(TcpListener);
+
+impl Untouched {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+
+    /// The system keeps connections until they are accepted.
+    fn is_untouched(&self) -> bool {
+        let would_block = std::io::ErrorKind::WouldBlock;
+        self.0
+            .accept()
+            .is_err_and(|error| error.kind() == would_block)
+    }
+}
+
+/// Files that break the default configuration, and what the message says.
+struct Broken {
+    name: &'static str,
+    files: &'static [(&'static str, &'static str, u32)],
+    message: &'static [&'static str],
+}
+
+const BROKEN: [Broken; 9] = [
+    Broken {
+        name: "invalid line",
+        files: &[(".ssh/config", "# comment\nPort notaport\n", 0o600)],
+        message: &["/.ssh/config, line 2", "Port notaport"],
+    },
+    Broken {
+        name: "invalid line in an included file",
+        files: &[
+            (".ssh/config", "Host *\n Include extra\n", 0o600),
+            (".ssh/extra", "\n\nPort notaport\n", 0o600),
+        ],
+        message: &["/.ssh/extra, line 3", "Port notaport"],
+    },
+    Broken {
+        name: "invalid Include",
+        files: &[(".ssh/config", "\nInclude \"extra\n", 0o600)],
+        message: &["/.ssh/config, line 2"],
+    },
+    Broken {
+        name: "unreadable file",
+        files: &[(".ssh/config", "", 0o000)],
+        message: &["/.ssh/config", "Permission denied"],
+    },
+    Broken {
+        name: "unreadable included file",
+        files: &[
+            (".ssh/config", "Include extra\n", 0o600),
+            (".ssh/extra", "", 0o000),
+        ],
+        message: &["/.ssh/extra", "Permission denied"],
+    },
+    Broken {
+        name: "writable for others",
+        files: &[(".ssh/config", "", 0o666)],
+        message: &["Bad permissions", "/.ssh/config"],
+    },
+    Broken {
+        name: "unreadable directory",
+        files: &[(".ssh/config", "", 0o600), (".ssh", "", 0o000)],
+        message: &["/.ssh/config", "Permission denied"],
+    },
+    Broken {
+        name: "invalid line in the system-wide file",
+        files: &[
+            (".ssh/config", "", 0o600),
+            ("system_config", "Port notaport\n", 0o644),
+        ],
+        message: &["/system_config, line 1", "Port notaport"],
+    },
+    Broken {
+        name: "unreadable system-wide file",
+        files: &[("system_config", "", 0o000)],
+        message: &["/system_config", "Permission denied"],
+    },
+];
+
+impl Broken {
+    fn applies(&self) -> bool {
+        // The system-wide path is fixed in release builds, and root reads all.
+        // SAFETY: the call has no arguments and cannot fail.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let system = self.files.iter().any(|(name, ..)| *name == "system_config");
+        let unreadable = self.files.iter().any(|(_, _, mode)| *mode == 0);
+        !(system && !cfg!(debug_assertions) || unreadable && is_root)
+    }
+
+    fn write(&self) -> Workspace {
+        let work = Workspace::new();
+        fs::create_dir(work.root.join(".ssh")).unwrap();
+        for (name, content, mode) in self.files {
+            let path = work.root.join(name);
+            if !path.is_dir() {
+                fs::write(&path, content).unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        work
+    }
+
+    /// Allow the removal of the workspace.
+    fn restore(work: &Workspace) {
+        let mode = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(work.root.join(".ssh"), mode).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_default_configuration_stops_every_mode_before_a_connection() {
+    let mut failures = Vec::new();
+    for broken in BROKEN.iter().filter(|broken| broken.applies()) {
+        let single = ("single", false);
+        let runs = every_mode()
+            .chain([single])
+            .map(|(mode, from_cluster)| async move {
+                let work = broken.write();
+                let server = Untouched::new();
+                let host = format!("tester@127.0.0.1:{}", server.port());
+                let cluster = format!("clusters:\n  web:\n    nodes:\n      - {host}\n");
+                work.write_private("cluster.yaml", &cluster);
+                work.write_private("payload", "data");
+                let (success, output) = match mode {
+                    "single" => run_args(&work, &[&host, "true"]).await,
+                    _ => run_mode(&work, mode, from_cluster, &host, &[]).await,
+                };
+                Broken::restore(&work);
+                let context = format!("{}: {mode}, cluster {from_cluster}: {output}", broken.name);
+                let mut failures = compare(server.is_untouched(), true, &context);
+                failures.extend(compare(success, false, &context));
+                for part in broken.message {
+                    let context = format!("{part:?} in {context}");
+                    failures.extend(compare(output.contains(part), true, &context));
+                }
+                failures
+            });
+        failures.extend(futures::future::join_all(runs).await);
+    }
+    assert_no_failures(failures);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_of_clusters_does_not_need_an_ssh_config() {
+    for broken in BROKEN.iter().filter(|broken| broken.applies()) {
+        let work = broken.write();
+        let cluster = "clusters:\n  web:\n    nodes:\n      - node.invalid\n";
+        let cluster = work.write_private("cluster.yaml", cluster);
+        let args = ["--config", cluster.to_str().unwrap(), "list"];
+        let (success, output) = run_args(&work, &args).await;
+        Broken::restore(&work);
+        assert!(success && output.contains("web"), "{output}");
+    }
+}
+
+/// Neither a missing file nor a missing `~/.ssh` is an error, and neither is an
+/// `Include` that finds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_files_are_no_errors() {
+    let network = Network::start("", "").await;
+    let config = network.work.root.join(".ssh/config");
+    let with_include = format!(
+        "Include missing /nonexistent/*\n{}",
+        fs::read_to_string(&config).unwrap()
+    );
+    network.work.write_private(".ssh/config", &with_include);
+    let (success, output) = network.run("exec", false, &[]).await;
+    assert!(success, "{output}");
+
+    let identity = network.work.root.join("identity");
+    for path in [".ssh/config", ".ssh"] {
+        let _ = network.take_result();
+        let path = network.work.root.join(path);
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+        let options = ["-i", identity.to_str().unwrap()];
+        let (success, output) = network.run("exec", true, &options).await;
+        assert!(success, "{output}");
+    }
+}
+
+// ------------------------------------------------------------ system-wide file
+
+/// `~/.ssh/config` used to hide the system-wide file from runs with several
+/// hosts. The first value counts, so the one of the user wins.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_system_wide_file_applies_after_the_one_of_the_user() {
+    let network = Network::start("", "StrictHostKeyChecking accept-new").await;
+    let system = "Host *\n StrictHostKeyChecking yes\n";
+    network.work.write_private("system_config", system);
+    for (mode, from_cluster) in every_mode() {
+        let (_, output) = network.run(mode, from_cluster, &[]).await;
+        let context = format!("{mode}, cluster {from_cluster}: {output}");
+        assert_eq!(network.take_result(), [REFUSED, STORED], "{context}");
+    }
+
+    // A `Match final` block of one file counts after the blocks of both.
+    network.configure("Match final\n StrictHostKeyChecking accept-new", "", "");
+    let (_, output) = network.run("exec", false, &[]).await;
+    assert_eq!(network.take_result(), [REFUSED, REFUSED], "{output}");
+}

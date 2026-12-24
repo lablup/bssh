@@ -1024,6 +1024,7 @@ These options provide enhanced security and host key management features:
 
 | Option | Description | Example |
 |--------|-------------|---------|
+| **StrictHostKeyChecking** | How to check host keys, for each host (yes/no/accept-new, default: accept-new). See [How host keys are checked](#how-host-keys-are-checked) | `StrictHostKeyChecking yes` |
 | **NoHostAuthenticationForLocalhost** | Skip host key verification for localhost (yes/no, default: no) | `NoHostAuthenticationForLocalhost yes` |
 | **HashKnownHosts** | Hash hostnames in known_hosts file for security (yes/no, default: no) | `HashKnownHosts yes` |
 | **CheckHostIP** | Check host IP address in known_hosts (yes/no, **deprecated** in OpenSSH 8.5+) | `CheckHostIP no` |
@@ -1031,6 +1032,27 @@ These options provide enhanced security and host key management features:
 | **HostKeyAlias** | Alias for host key lookup in known_hosts. `-o HostKeyAlias` applies to the destination only; a jump host uses the alias of its own `Host` block | `HostKeyAlias lb.example.com` |
 | **VerifyHostKeyDNS** | Verify host keys using DNS SSHFP records (yes/no/ask, default: no) | `VerifyHostKeyDNS ask` |
 | **UpdateHostKeys** | Accept updated host keys from server (yes/no/ask, default: no) | `UpdateHostKeys ask` |
+
+#### How host keys are checked
+
+| Mode | Unknown host | Changed key |
+|------|--------------|-------------|
+| `yes`, `true` | refused | refused |
+| `accept-new`, `ask` | key is stored in known_hosts, then accepted | refused |
+| `no`, `off`, `false` | accepted | accepted |
+
+bssh never asks about a host key, so `ask` means `accept-new`. The flag also takes `tofu` for `accept-new`. The first of these that is set decides:
+
+1. `--strict-host-key-checking MODE`, for all hosts
+2. `-o StrictHostKeyChecking=MODE`, for all hosts
+3. `StrictHostKeyChecking` in the first `Host` or `Match` block of ssh_config that applies to the host and sets it
+4. `accept-new`
+
+This is the same for one host and for several, with `-H`, `--cluster`, in pdsh mode and for file transfers, so hosts in one run can have different modes. With `yes`, add the keys of all hosts to known_hosts before the run. **`no` turns off the protection against a man in the middle**, also with several hosts.
+
+Jump hosts use the mode of the destination. The one exception: with `-H`, `--cluster` or in pdsh mode, `no` from `-o` or ssh_config does not apply to jump hosts, which stay at `accept-new`. The flag applies to them.
+
+Any other value is an error, and so are a line that bssh cannot parse and a file that it cannot read. bssh then ends before it connects to a host, and names the file and the line. This also applies to `~/.ssh/config`, `/etc/ssh/ssh_config` and the files they include. OpenSSH silently skips a default file that it cannot open, but bssh does not, because the file may contain `StrictHostKeyChecking yes`. A file that does not exist is not an error.
 
 ### Additional Authentication Options
 
@@ -1289,7 +1311,7 @@ bssh -F ~/custom-ssh-config user@host.prod.example.com
 # SSH config works with cluster operations
 bssh --cluster production "uptime"
 
-# Config options apply to all cluster nodes
+# Each cluster node uses the Host and Match blocks that apply to it
 bssh -F ~/.ssh/prod-config --cluster production upload app.tar.gz /opt/
 ```
 
@@ -1318,7 +1340,7 @@ Options:
   -L, --local-forward <SPEC>              Local port forwarding [bind_address:]port:host:hostport
   -R, --remote-forward <SPEC>             Remote port forwarding [bind_address:]port:host:hostport
   -D, --dynamic-forward <SPEC>            Dynamic port forwarding (SOCKS) [bind_address:]port[/version]
-  --strict-host-key-checking <MODE>       Host key checking mode (yes/no/accept-new) [default: accept-new]
+  --strict-host-key-checking <MODE>       Host key checking mode for all hosts (yes/no/accept-new) [default: -o, then ssh_config, then accept-new]
   --parallel <PARALLEL>                   Maximum parallel connections [default: 10]
   --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300]
   --connect-timeout <SECONDS>             SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)

@@ -39,7 +39,7 @@ pub(super) async fn connect_direct(
         .with_context(|| format!("Rate limited for host {host}"))?;
 
     let check_method = crate::ssh::known_hosts::get_check_method_for_target(
-        strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
+        strict_mode.unwrap_or(ssh_connection_config.strict_host_key_checking),
         ssh_connection_config,
         host,
         port,

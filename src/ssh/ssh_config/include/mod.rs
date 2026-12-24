@@ -20,7 +20,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::diagnostic::{escape_field, escape_path};
+use super::diagnostic::{escape_field, escape_path, invalid_line};
 
 mod resolver;
 mod validation;
@@ -135,11 +135,13 @@ pub struct IncludedFile {
 
 /// Resolve Include directives and collect all configuration files
 /// Processes files in the order they appear, inserting included files at Include directive locations
+#[cfg(test)]
 pub async fn resolve_includes(config_path: &Path, content: &str) -> Result<Vec<IncludedFile>> {
     resolve_includes_for_host(config_path, content, None).await
 }
 
 /// Resolve Includes with `%h` bound to the destination being inspected.
+#[cfg(test)]
 pub async fn resolve_includes_for_host(
     config_path: &Path,
     content: &str,
@@ -153,6 +155,7 @@ pub async fn resolve_includes_for_host(
 }
 
 /// Resolve Includes relative to an immutable OpenSSH origin directory.
+#[cfg(test)]
 pub(crate) async fn resolve_includes_for_host_at(
     config_path: &Path,
     content: &str,
@@ -264,9 +267,10 @@ async fn process_file_with_includes(
     for (line_number, line) in content.lines().enumerate() {
         let line_number = line_number + 1; // 1-indexed for error messages
         let trimmed = line.trim();
+        let position = || invalid_line(file_path, line_number);
 
         // Check for Include directive
-        if let Some(patterns) = parse_include_line(trimmed)? {
+        if let Some(patterns) = parse_include_line(trimmed).with_context(position)? {
             // Save current accumulated content as an IncludedFile (if not empty)
             if !current_content.is_empty() {
                 result.push(IncludedFile {
@@ -289,8 +293,10 @@ async fn process_file_with_includes(
 
             // Process each Include pattern
             for pattern in patterns {
-                let expanded_environment = expand_include_environment(&pattern)?;
-                let expanded_pattern = expand_include_percent(&expanded_environment, expansion)?;
+                let expanded_environment =
+                    expand_include_environment(&pattern).with_context(position)?;
+                let expanded_pattern = expand_include_percent(&expanded_environment, expansion)
+                    .with_context(position)?;
                 let resolved_files = resolve_include_pattern(&expanded_pattern, context)
                     .await
                     .with_context(|| {
@@ -400,7 +406,7 @@ async fn process_file_with_includes(
                 active_scope = trimmed.to_string();
                 let is_match = lower.starts_with("match ") || lower.starts_with("match=");
                 let evaluation = if inherited_active {
-                    scope_evaluation(trimmed, expansion)?
+                    scope_evaluation(trimmed, expansion).with_context(position)?
                 } else {
                     ScopeEvaluation::default()
                 };
@@ -413,7 +419,8 @@ async fn process_file_with_includes(
                 precomputed_match = active_match_result;
                 precomputed_final_request = active_final_request;
             } else if scope_active {
-                update_expansion_state(trimmed, expansion)?;
+                update_expansion_state(trimmed, expansion)
+                    .with_context(|| format!("{}: {}", position(), escape_field(trimmed)))?;
             }
             current_precomputed_matches.push(precomputed_match);
             current_precomputed_final_requests.push(precomputed_final_request);

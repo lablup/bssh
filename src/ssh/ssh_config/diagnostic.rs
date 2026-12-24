@@ -37,6 +37,14 @@ pub(crate) fn escape_path(path: &Path) -> Cow<'_, str> {
     }
 }
 
+/// Where an error in a configuration file is.
+pub(crate) fn invalid_line(path: &Path, line_number: usize) -> String {
+    format!(
+        "Invalid SSH config: {}, line {line_number}",
+        escape_path(path)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ui::ColorMode;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -196,10 +197,11 @@ pub struct Cli {
 
     #[arg(
         long,
-        default_value = "accept-new",
-        help = "Host key checking mode (yes/no/accept-new) [default: accept-new]\n  yes        - Strict checking against known_hosts (most secure)\n  no         - Accept all host keys (insecure, testing only)\n  accept-new - Accept new hosts, reject changed keys; falls back to process-only pinning when no known_hosts path is available. host certificates are accepted only when a matching @cert-authority line validates them"
+        value_name = "MODE",
+        value_parser = <StrictHostKeyChecking as std::str::FromStr>::from_str,
+        help = "Host key checking mode for all hosts (yes/no/accept-new). Without it, -o StrictHostKeyChecking, then ssh_config decide for each host [default: accept-new]\n  yes        - Refuse unknown hosts and changed keys (most secure). Also: true\n  no         - Accept all host keys (insecure, testing only). Also: off, false\n  accept-new - Accept new hosts, reject changed keys; falls back to process-only pinning when no known_hosts path is available. host certificates are accepted only when a matching @cert-authority line validates them. Also: tofu, and ask, because bssh does not ask about host keys"
     )]
-    pub strict_host_key_checking: String,
+    pub strict_host_key_checking: Option<StrictHostKeyChecking>,
 
     #[arg(
         long,

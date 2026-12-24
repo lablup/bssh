@@ -164,25 +164,34 @@ impl SshConfig {
         crate::ssh::GLOBAL_CACHE.get_or_load(path).await
     }
 
-    /// Load SSH configuration from the default locations
+    /// Load the user's file and then the system-wide one, for any number of hosts.
+    ///
+    /// Only a file that does not exist is skipped. The user's file needs the
+    /// same owner and permissions as for a single destination.
     pub async fn load_default() -> Result<Self> {
         let mut config = Self::new();
-        if let Some(home_dir) = dirs::home_dir() {
-            let user_config = home_dir.join(".ssh").join("config");
-            if path_exists(&user_config).await? {
-                config.append(Self::load_from_file(&user_config).await?);
-            }
+        for source in default_sources().await? {
+            let content = include::read_config_file(&source.path, source.is_user, false)
+                .await?
+                .context("Top-level SSH config disappeared after selection")?;
+            let hosts = parser::parse_first_pass_from_file_at_with_diagnostics(
+                &source.path,
+                &content,
+                source.anchor,
+                source.is_user,
+                &mut config.reported_diagnostics,
+            )
+            .await?;
+            config.hosts.extend(hosts);
         }
-
-        let system_config = Path::new("/etc/ssh/ssh_config");
-        if path_exists(system_config).await? {
-            config.append(Self::load_from_file(system_config).await?);
-        }
+        // A final pass that one file asks for covers both.
+        config.hosts = parser::add_final_pass_configs(config.hosts);
         Ok(config)
     }
 
-    /// Load SSH configuration from the default locations with caching
-    /// Uses the global cache to improve performance for repeated access
+    /// Like [`Self::load_default`], through the global cache. It reads the
+    /// default files each time, see
+    /// [`SshConfigCache::load_default`](crate::ssh::SshConfigCache::load_default).
     pub async fn load_default_cached() -> Result<Self> {
         crate::ssh::GLOBAL_CACHE.load_default().await
     }
@@ -375,70 +384,35 @@ impl SshConfig {
         if let Some(user) = initial.user.as_deref() {
             validate_trusted_shell_remote_user(user)?;
         }
-        let user_source = if let Some(home_dir) = dirs::home_dir() {
-            let path = home_dir.join(".ssh").join("config");
-            path_exists(&path)
-                .await?
-                .then_some((path, home_dir.join(".ssh")))
-        } else {
-            None
-        };
-        if let Some((path, anchor)) = &user_source {
-            config
-                .append_file_for_host_pass(
-                    path,
-                    hostname,
-                    &initial,
-                    anchor.clone(),
-                    true,
-                    false,
-                    true,
-                )
-                .await?;
-        }
-        let system_config = Path::new("/etc/ssh/ssh_config");
-        let has_system_config = path_exists(system_config).await?;
-        if has_system_config {
+        let sources = default_sources().await?;
+        for source in &sources {
+            // Without a file before it, this is `initial` again.
             let accumulated = resolver::find_host_config_first_pass(&config.hosts, hostname);
             config
                 .append_file_for_host_pass(
-                    system_config,
+                    &source.path,
                     hostname,
                     &accumulated,
-                    PathBuf::from("/etc/ssh"),
+                    source.anchor.clone(),
+                    source.is_user,
                     false,
-                    false,
-                    false,
+                    source.is_user,
                 )
                 .await?;
         }
 
         if resolver::requests_final_pass_for_host(&config.hosts, hostname) {
-            let first_pass = config.find_host_config(hostname);
-            if let Some((path, anchor)) = &user_source {
-                config
-                    .append_file_for_host_pass(
-                        path,
-                        hostname,
-                        &first_pass,
-                        anchor.clone(),
-                        true,
-                        true,
-                        true,
-                    )
-                    .await?;
-            }
-            if has_system_config {
+            for source in &sources {
                 let accumulated = config.find_host_config(hostname);
                 config
                     .append_file_for_host_pass(
-                        system_config,
+                        &source.path,
                         hostname,
                         &accumulated,
-                        PathBuf::from("/etc/ssh"),
-                        false,
+                        source.anchor.clone(),
+                        source.is_user,
                         true,
-                        false,
+                        source.is_user,
                     )
                     .await?;
             }
@@ -510,11 +484,6 @@ impl SshConfig {
         Ok(())
     }
 
-    fn append(&mut self, other: Self) {
-        self.hosts.extend(other.hosts);
-        self.reported_diagnostics.extend(other.reported_diagnostics);
-    }
-
     /// Find configuration for a specific hostname
     pub fn find_host_config(&self, hostname: &str) -> SshHostConfig {
         resolver::find_host_config(&self.hosts, hostname)
@@ -571,6 +540,23 @@ impl SshConfig {
         remote_user: Option<&str>,
     ) -> SshHostConfig {
         resolver::find_host_config_with_user(&self.hosts, hostname, remote_user)
+    }
+
+    /// The address, user and port of a destination, from one lookup. `user` and
+    /// `port` are what was given for this destination. They win, and `user` also
+    /// selects `Match user` blocks.
+    pub fn resolve_destination(
+        &self,
+        hostname: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+    ) -> (String, Option<String>, u16) {
+        let config = self.find_host_config_with_user(hostname, user);
+        (
+            resolver::effective_hostname(&config, hostname),
+            user.map(str::to_string).or(config.user),
+            port.or(config.port).unwrap_or(22),
+        )
     }
 
     /// Get the effective hostname (resolves HostName directive)
@@ -733,6 +719,47 @@ impl SshConfig {
 
         Some((connection, identity_file))
     }
+}
+
+/// A default configuration file that exists.
+struct DefaultSource {
+    path: PathBuf,
+    /// Where relative Includes start.
+    anchor: PathBuf,
+    /// Whether this is the user's file. Its owner and permissions are checked,
+    /// and its Includes may use `~`.
+    is_user: bool,
+}
+
+/// The default files that exist, in the order in which OpenSSH reads them.
+async fn default_sources() -> Result<Vec<DefaultSource>> {
+    let mut sources = Vec::new();
+    if let Some(home_dir) = dirs::home_dir() {
+        sources.push((home_dir.join(".ssh").join("config"), true));
+    }
+    sources.push((system_config_path(), false));
+
+    let mut existing = Vec::new();
+    for (path, is_user) in sources {
+        if path_exists(&path).await? {
+            let anchor = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+            existing.push(DefaultSource {
+                path,
+                anchor,
+                is_user,
+            });
+        }
+    }
+    Ok(existing)
+}
+
+fn system_config_path() -> PathBuf {
+    // For tests. A release build must not take the path from its environment.
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("BSSH_TEST_SYSTEM_SSH_CONFIG") {
+        return path.into();
+    }
+    PathBuf::from("/etc/ssh/ssh_config")
 }
 
 async fn path_exists(path: &Path) -> Result<bool> {

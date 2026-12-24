@@ -191,6 +191,15 @@ impl JumpHostChain {
         (config, endpoint)
     }
 
+    /// The mode for every jump host of a destination with the mode `destination`.
+    fn jump_host_strict_mode(&self, destination: StrictHostKeyChecking) -> StrictHostKeyChecking {
+        self.ssh_connection_config_resolver
+            .as_ref()
+            .map_or(destination, |resolver| {
+                resolver.jump_host_strict_mode(destination)
+            })
+    }
+
     pub(crate) fn destination_connection_config(&self) -> SshConnectionConfig {
         self.ssh_connection_config
             .clone()
@@ -261,7 +270,10 @@ impl JumpHostChain {
         cleanup::get_active_connection_count(&self.connections).await
     }
 
-    /// Connect to the destination through the jump host chain
+    /// Connect to the destination through the jump host chain.
+    ///
+    /// Without a `dest_strict_mode`, the one of the destination's configuration
+    /// applies.
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
@@ -330,11 +342,15 @@ impl JumpHostChain {
             anyhow::bail!("No jump hosts specified for jump connection");
         }
 
+        let dest_strict_mode =
+            dest_strict_mode.unwrap_or(self.ssh_connection_config.strict_host_key_checking);
+        let hop_strict_mode = self.jump_host_strict_mode(dest_strict_mode);
+
         // Step 1: Connect to the first jump host directly
         let mut current_client = self
             .connect_to_first_jump(
                 dest_key_path,
-                dest_strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
+                hop_strict_mode,
                 dest_use_agent,
                 dest_use_password,
             )
@@ -366,7 +382,7 @@ impl JumpHostChain {
                 dest_use_agent,
                 dest_use_password,
                 self.ssh_password.clone(),
-                dest_strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
+                hop_strict_mode,
                 &self.rate_limiter,
                 &ssh_connection_config,
             )
@@ -384,7 +400,7 @@ impl JumpHostChain {
             destination_port,
             destination_user,
             dest_auth_method,
-            dest_strict_mode.unwrap_or(StrictHostKeyChecking::AcceptNew),
+            dest_strict_mode,
             &self.rate_limiter,
             &ssh_connection_config,
         )

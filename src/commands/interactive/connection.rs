@@ -102,7 +102,7 @@ fn interactive_target_connection_config(
 ) -> SshConnectionConfig {
     resolver.map_or_else(
         || fixed_config.clone(),
-        |resolver| resolver.resolve_for_host(node.config_host()),
+        |resolver| resolver.resolve_for_node(node),
     )
 }
 
@@ -255,7 +255,7 @@ impl InteractiveCommand {
             &node.username,
             auth_method,
             self.key_path.as_deref(),
-            Some(self.strict_mode),
+            Some(target_config.strict_host_key_checking),
             self.use_agent,
             self.use_password,
         );
@@ -421,9 +421,9 @@ impl InteractiveCommand {
         // consume the same destination policy.
         let auth_method = self.determine_auth_method(&node, &target_config).await?;
 
-        // Set up host key checking using the configured strict mode
+        // Set up host key checking using the mode of this host
         let check_method = get_check_method_for_target(
-            self.strict_mode,
+            target_config.strict_host_key_checking,
             &target_config,
             &node.host,
             node.port,
@@ -546,9 +546,9 @@ impl InteractiveCommand {
         // host verification and the direct or jump transport.
         let auth_method = self.determine_auth_method(&node, &target_config).await?;
 
-        // Set up host key checking using the configured strict mode
+        // Set up host key checking using the mode of this host
         let check_method = get_check_method_for_target(
-            self.strict_mode,
+            target_config.strict_host_key_checking,
             &target_config,
             &node.host,
             node.port,
@@ -695,7 +695,6 @@ mod tests {
     use super::*;
     use crate::config::{Config, InteractiveConfig};
     use crate::pty::PtyConfig;
-    use crate::ssh::known_hosts::StrictHostKeyChecking;
     use crate::ssh::ssh_config::{IpQosPolicy, IpQosValue, SshConfig};
     use crate::ssh::tokio_client::ProxyMode;
     use std::path::PathBuf;
@@ -749,7 +748,6 @@ Host beta
             ssh_password: None,
             #[cfg(target_os = "macos")]
             use_keychain: false,
-            strict_mode: StrictHostKeyChecking::No,
             jump_hosts: None,
             pty_config: PtyConfig::default(),
             use_pty: None,

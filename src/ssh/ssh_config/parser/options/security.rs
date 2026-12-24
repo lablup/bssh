@@ -17,6 +17,7 @@
 //! Handles security-related configuration options including host key
 //! verification, known hosts files, and cryptographic algorithms.
 
+use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::ssh_config::parser::helpers::parse_yes_no;
 use crate::ssh::ssh_config::types::SshHostConfig;
 use anyhow::{Context, Result};
@@ -34,6 +35,8 @@ pub(super) fn parse_security_option(
                 anyhow::bail!("StrictHostKeyChecking requires a value at line {line_number}");
             }
             let value = &args[0];
+            StrictHostKeyChecking::from_config_value(value)
+                .with_context(|| format!("Invalid StrictHostKeyChecking at line {line_number}"))?;
             tracing::debug!(
                 "Setting StrictHostKeyChecking to '{}' at line {} (security-sensitive)",
                 value,

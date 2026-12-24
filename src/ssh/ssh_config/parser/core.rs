@@ -17,9 +17,7 @@
 //! This module contains the main parsing logic for SSH configurations,
 //! including the 2-pass parsing strategy for Include and Match directives.
 
-use crate::ssh::ssh_config::include::{
-    IncludedFile, resolve_includes, resolve_includes_for_host_at_pass,
-};
+use crate::ssh::ssh_config::include::{IncludedFile, resolve_includes_for_host_at_pass};
 use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
@@ -30,7 +28,7 @@ use std::path::Path;
 
 use super::diagnostic::DiagnosticSource;
 use super::options;
-use crate::ssh::ssh_config::diagnostic::escape_path;
+use crate::ssh::ssh_config::diagnostic::{escape_path, invalid_line};
 
 /// Parse SSH configuration content with Include and Match support
 #[cfg(test)]
@@ -54,14 +52,43 @@ pub(crate) async fn parse_from_file_with_diagnostics(
     content: &str,
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    // Pass 1: Resolve all Include directives
-    let included_files = resolve_includes(path, content)
-        .await
-        .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
-    parse_included_files(&included_files, reported_diagnostics).map(add_final_pass_configs)
+    let anchor = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    parse_first_pass_from_file_at_with_diagnostics(
+        path,
+        content,
+        anchor,
+        true,
+        reported_diagnostics,
+    )
+    .await
+    .map(add_final_pass_configs)
 }
 
-fn add_final_pass_configs(mut configs: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
+/// Parse one of several files for any number of hosts. The caller adds the
+/// final pass for all of them with [`add_final_pass_configs`].
+pub(crate) async fn parse_first_pass_from_file_at_with_diagnostics(
+    path: &Path,
+    content: &str,
+    anchor: std::path::PathBuf,
+    allow_tilde: bool,
+    reported_diagnostics: &mut HashSet<String>,
+) -> Result<Vec<SshHostConfig>> {
+    let initial_config = SshHostConfig::default();
+    let included_files = resolve_includes_for_host_at_pass(
+        path,
+        content,
+        None,
+        anchor,
+        &initial_config,
+        false,
+        allow_tilde,
+    )
+    .await
+    .with_context(|| format!("Failed to resolve includes for {}", escape_path(path)))?;
+    parse_included_files(&included_files, reported_diagnostics)
+}
+
+pub(crate) fn add_final_pass_configs(mut configs: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
     let canonicalization_present = configs.iter().any(|config| {
         config
             .unimplemented_options
@@ -288,8 +315,11 @@ fn parse_included_files(
     files: &[IncludedFile],
     reported_diagnostics: &mut HashSet<String>,
 ) -> Result<Vec<SshHostConfig>> {
-    parse_lines(
-        files.iter().flat_map(|file| {
+    // Lines are parsed one by one, so an error belongs to the last one.
+    let position = std::cell::Cell::new(None);
+    let lines = files
+        .iter()
+        .flat_map(|file| {
             file.content.lines().enumerate().map(move |(index, line)| {
                 (
                     Some(file.path.as_path()),
@@ -304,9 +334,12 @@ fn parse_included_files(
                         .flatten(),
                 )
             })
-        }),
-        reported_diagnostics,
-    )
+        })
+        .inspect(|(path, line_number, ..)| position.set(path.map(|path| (path, *line_number))));
+    parse_lines(lines, reported_diagnostics).map_err(|error| match position.get() {
+        Some((path, line_number)) => error.context(invalid_line(path, line_number)),
+        None => error,
+    })
 }
 
 fn parse_lines<'a>(
