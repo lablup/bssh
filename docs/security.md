@@ -386,8 +386,6 @@ Rotate host keys periodically (annually) or when:
 
 ### Enable Audit Logging
 
-This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
-
 ```yaml
 audit:
   enabled: true
@@ -398,27 +396,32 @@ audit:
 
     # Send to SIEM via OpenTelemetry
     - type: otel
-      endpoint: http://otel-collector:4317
+      endpoint: https://otel-collector.example.com:4317
 
     # Send to Logstash
     - type: logstash
       host: logstash.example.com
       port: 5044
+      tls: true
 ```
+
+The server does not start if it cannot open the file. If a disk is full or a collector is away later, sessions go on, and the events wait in a queue. When that is full, further events are lost and counted, and the log of the server and an event `events_lost` have the number. See [Audit Logging](./audit-logging.md#when-events-cannot-be-written).
 
 ### Audit Events
 
 The following events are logged:
-- **Authentication**: Success, failure, rate limiting
+- **Authentication**: Success, failure, rate limiting, with the method, the address and the fingerprint of the key
 - **Sessions**: Start, end, duration
-- **Commands**: Executed commands (can contain sensitive data)
-- **File Operations**: Read, write, delete, rename
-- **Security**: IP blocks, suspicious activity
+- **Commands and shells**: Start, end, exit status, refusals
+- **File operations** of SFTP and SCP: Open, transfer, delete, rename and others, with their result and the number of bytes
+- **Security**: Refusals of the filter, bans and refused addresses, attempts to leave the root
+
+**Commands are recorded as the client gave them and can contain passwords.** Passwords of logins, keys and values of environment variables are never recorded. Names, paths and commands are escaped, so that no client can forge a record.
 
 ### Log Protection
 
 ```bash
-# Protect audit logs
+# The server creates the file with mode 0600. For one that was there before:
 chmod 600 /var/log/bssh/audit.log
 chown root:root /var/log/bssh/audit.log
 
@@ -431,10 +434,12 @@ cat > /etc/logrotate.d/bssh << EOF
     delaycompress
     missingok
     notifempty
-    create 0600 root root
+    nocreate
 }
 EOF
 ```
+
+The programs of users have the account of the server. If that is an ordinary user, everybody with a shell, with commands or with SFTP outside a root can change or delete the file. Send the events to a collector on another host if they must be safe from the users. Use `https` or `tls: true` for it, because the events are not encrypted otherwise.
 
 ## Hardening Checklist
 

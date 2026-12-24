@@ -237,17 +237,23 @@ filter:
       action: deny
       users: ["guest", "readonly"]
 
-# Audit logging configuration
+# Audit logging configuration. Commands can contain passwords, so protect the log.
+# See docs/audit-logging.md for the events, and for what happens if they cannot be
+# written.
 audit:
-  enabled: false               # Default: false
+  enabled: false               # Default: false. true needs at least one exporter
   exporters:
+    # Lines of JSON. Created with mode 0600. No symbolic link.
     - type: file
       path: /var/log/bssh/audit.log
+    # OTLP over gRPC. https checks the certificate.
     - type: otel
-      endpoint: http://otel-collector:4317
+      endpoint: https://otel-collector.example.com:4317
+    # Lines of JSON over TCP
     - type: logstash
       host: logstash.example.com
       port: 5044
+      tls: true                # Default: false. Checks the certificate
 
 # Security and access control
 security:
@@ -452,7 +458,7 @@ Settings that are valid and have no effect are warnings in the log. `bssh-server
 
 - A setting in the configuration file or in `users_file` that does not exist, for example because of a typing error
 - With `filter.enabled: true`, a rule without a condition, with a pattern, path, extension, directory, size or composite that is wrong or could never match, or with an unknown operation
-- `audit.enabled: true`, which this version does not implement
+- With `audit.enabled: true`: no exporter, a file that cannot be opened or is a symbolic link, the same file twice, an `endpoint` that is not `http://HOST:PORT` or `https://HOST:PORT`, a `host` or `port` that cannot be right, and `tls: true` on a system without root certificates
 - An environment variable of the server, such as `BSSH_PORT`, with a value that is wrong or not UTF-8
 
 An error in the YAML has the line, the column and the key, but not the text of the file, which may have a password hash or a token there.
@@ -479,7 +485,8 @@ Users and files:
 
 ### Warnings
 
-- With `filter.enabled: true`: what the filter cannot cover, a filter without rules, and the action `log`, which writes only to the log of the server
+- With `filter.enabled: true`: what the filter cannot cover, a filter without rules, and the action `log` without an audit log, which writes only to the log of the server
+- An audit log that other users have access to, and events that are sent to another host without encryption
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
 - Channel sizes that are out of range, with the value that is used instead
@@ -520,7 +527,7 @@ pub enum FilterAction {
 pub enum AuditExporterConfig {
     File { path: PathBuf },
     Otel { endpoint: String },
-    Logstash { host: String, port: u16 },
+    Logstash { host: String, port: u16, tls: bool },
 }
 ```
 

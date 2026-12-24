@@ -543,7 +543,7 @@ readinessProbe:
 
 ### Log Collection with Audit
 
-This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
+The file needs a volume to outlive the container. A server that cannot open it does not start. See [Audit Logging](./audit-logging.md).
 
 ```yaml
 # server.yaml

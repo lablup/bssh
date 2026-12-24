@@ -314,8 +314,22 @@ rules that must hold for commands and shells too, use the file permissions of th
 operating system.
 .TP
 .B audit
-Audit logging settings (enabled, exporters). This version writes no audit log: the
-server does not start if \fBenabled\fR is true.
+Audit logging settings. With \fBenabled\fR, logins, sessions, commands, shells, file
+operations of SFTP and SCP, refusals of the filter and bans are written to all
+\fBexporters\fR: \fBfile\fR (\fBpath\fR, lines of JSON), \fBotel\fR (\fBendpoint\fR,
+OTLP over gRPC at \fBhttp://\fR or \fBhttps://\fR) and \fBlogstash\fR (\fBhost\fR,
+\fBport\fR, and \fBtls\fR, default false). Certificates are checked with the root
+certificates of the system, or those in the file that the environment variable
+\fBSSL_CERT_FILE\fR names.
+.IP
+Commands are recorded as the client gave them, and can contain passwords. The
+file is created with mode 0600 and must not be a symbolic link. When it is moved, the
+server creates a new one, so a program such as \fBlogrotate\fR(8) needs no signal.
+.IP
+The server does not start if it cannot open the file. If events cannot be written
+later, sessions go on, and the events wait in a queue. When that is full, further ones
+are lost, and the log of the server and an event \fBevents_lost\fR have their number.
+On SIGTERM, the server writes the waiting events for up to 5 seconds.
 .TP
 .B security
 Security and access control (max_auth_attempts, ban_time, allowed_ips, blocked_ips,
