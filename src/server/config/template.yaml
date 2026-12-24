@@ -73,11 +73,21 @@ scp:
   # As for sftp. The default is the root of sftp.
   root: null
 
-# This version has no filter. The server does not start with "enabled: true".
+# The filter covers the built-in SFTP subsystem and the built-in SCP. The
+# server cannot look into programs that it starts: scp called by its path or
+# inside a longer command, sftp-server started as a command, rsync, cat, and
+# everything in a shell. Those have the rights of the account that runs the
+# server. For rules that must hold for commands and shells too, use the file
+# permissions of the operating system.
 filter:
   enabled: false
-  # allow, deny or log.
+  # allow, deny or log, for what no rule matches. The default is allow.
   default_action: null
+  # The first rule whose conditions all match decides. For example:
+  # - name: no-keys
+  #   pattern: "*.key"
+  #   operations: [upload, download]
+  #   action: deny
   rules: []
 
 # This version has no audit log. The server does not start with "enabled: true".

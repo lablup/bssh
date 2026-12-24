@@ -29,6 +29,10 @@
 //! 2. **Matchers** - Pattern matching against file paths (glob, prefix, regex)
 //! 3. **Policies** - Ordered sets of rules that determine allow/deny/log actions
 //!
+//! The SFTP and SCP handlers ask a [`TransferGate`], which has the policy and the
+//! user, and tells a [`DecisionLog`] what it decided. Neither of them knows the
+//! server.
+//!
 //! # Example
 //!
 //! ```rust
@@ -40,26 +44,30 @@
 //! // Create a policy that blocks *.key files
 //! let policy = FilterPolicy::new()
 //!     .with_default(FilterResult::Allow)
-//!     .add_rule(FilterRule {
-//!         name: Some("block-keys".to_string()),
-//!         matcher: Box::new(GlobMatcher::new("*.key").unwrap()),
-//!         action: FilterResult::Deny,
-//!         operations: None,
-//!         users: None,
-//!     });
+//!     .add_rule(
+//!         FilterRule::new(
+//!             Box::new(GlobMatcher::new("*.key").unwrap()),
+//!             FilterResult::Deny,
+//!         )
+//!         .with_name("block-keys"),
+//!     );
 //!
 //! // Check if operation is allowed
 //! let result = policy.check(Path::new("/etc/secret.key"), Operation::Download, "alice");
 //! assert_eq!(result, FilterResult::Deny);
 //! ```
 
+mod compile;
+pub mod gate;
 pub mod path;
 pub mod pattern;
 pub mod policy;
+mod spelling;
 
 use std::fmt;
 use std::path::Path;
 
+pub use self::gate::{Decision, DecisionLog, ServerLog, TransferGate};
 pub use self::path::{
     ComponentMatcher, ExactMatcher, ExtensionMatcher, MultiExtensionMatcher, PrefixMatcher,
     SizeMatcher, normalize_path,
@@ -67,7 +75,15 @@ pub use self::path::{
 pub use self::pattern::{
     AllMatcher, CombinedMatcher, CompositeMatcher, GlobMatcher, NotMatcher, RegexMatcher,
 };
-pub use self::policy::{FilterPolicy, FilterRule, Matcher, SharedFilterPolicy};
+pub use self::policy::{FilterPolicy, FilterRule, Matcher, SharedFilterPolicy, Verdict};
+
+/// What the filter cannot do. The start of the server and the documentation
+/// say this in the same words.
+pub const LIMITS: &str = "The filter covers the built-in SFTP subsystem and the built-in SCP. \
+    The server cannot look into programs that it starts: scp called by its path or inside a \
+    longer command, sftp-server started as a command, rsync, cat, and everything in a shell. \
+    Those have the rights of the account that runs the server. For rules that must hold for \
+    commands and shells too, use the file permissions of the operating system.";
 
 /// File transfer operation type.
 ///
@@ -166,6 +182,22 @@ pub enum FilterResult {
     Log,
 }
 
+impl FilterResult {
+    /// The stricter one: deny, then log, then allow.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |result| match result {
+            Self::Allow => 0,
+            Self::Log => 1,
+            Self::Deny => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 impl fmt::Display for FilterResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -219,12 +251,7 @@ pub trait TransferFilter: Send + Sync {
         let src_result = self.check(src, operation, user);
         let dest_result = self.check(dest, operation, user);
 
-        // Return most restrictive result
-        match (src_result, dest_result) {
-            (FilterResult::Deny, _) | (_, FilterResult::Deny) => FilterResult::Deny,
-            (FilterResult::Log, _) | (_, FilterResult::Log) => FilterResult::Log,
-            _ => FilterResult::Allow,
-        }
+        src_result.stricter(dest_result)
     }
 
     /// Returns true if filtering is enabled.
@@ -325,11 +352,7 @@ pub trait SizeAwareFilter: TransferFilter {
         let src_result = self.check_with_size(src, src_size, operation, user);
         let dest_result = self.check(dest, operation, user);
 
-        match (src_result, dest_result) {
-            (FilterResult::Deny, _) | (_, FilterResult::Deny) => FilterResult::Deny,
-            (FilterResult::Log, _) | (_, FilterResult::Log) => FilterResult::Log,
-            _ => FilterResult::Allow,
-        }
+        src_result.stricter(dest_result)
     }
 }
 
