@@ -139,7 +139,7 @@ fn canonical_unimplemented_and_unknown_diagnostics_use_real_source_and_log_file(
     let log = directory.path().join("bssh.log");
     fs::write(
         &included,
-        "# Source: /spoofed/config:9000\nHostbasedKeyTypes ssh-ed25519\nHostbasedAcceptedAlgorithms ssh-ed25519\nVisualHostKey yes\nDefinitelyUnknownOption yes\nSecurityKeyProvider /usr/lib/ssh/ssh-sk-helper\n",
+        "# Source: /spoofed/config:9000\nHostbasedKeyTypes ssh-ed25519\nHostbasedAcceptedAlgorithms ssh-ed25519\nVisualHostKey yes\nDefinitelyUnknownOption yes\nSecurityKeyProvider /usr/lib/ssh/ssh-sk-helper\nHostbasedAuthentication yes\n",
     )
     .expect("included ssh config should be written");
     #[cfg(unix)]
@@ -262,16 +262,19 @@ fn config_diagnostics_escape_control_characters_in_paths_and_keywords() {
 
     let diagnostics = fs::read_to_string(log).expect("diagnostic log should exist");
     let escaped_path = config.to_string_lossy().replace('\n', "\\n");
-    let expected =
-        format!("Unknown SSH config option 'bad\\u{{1b}}[31mkeyword' at {escaped_path}:2");
-    assert_eq!(
-        diagnostics
-            .lines()
-            .filter(|line| line.starts_with("Unknown SSH config option"))
-            .collect::<Vec<_>>(),
-        [expected],
-        "untrusted diagnostic fields must remain on one escaped line: {diagnostics:?}"
-    );
+    for expected in [
+        format!("Invalid SSH config: {escaped_path}, line 2"),
+        "Invalid keyword 'bad\\u{1b}[31mkeyword' at line 2".to_string(),
+    ] {
+        assert_eq!(
+            diagnostics
+                .lines()
+                .filter(|line| line.ends_with(&expected))
+                .count(),
+            1,
+            "untrusted diagnostic fields must remain on one escaped line: {diagnostics:?}"
+        );
+    }
     assert!(!diagnostics.contains('\u{1b}'));
     assert!(
         !diagnostics

@@ -22,7 +22,6 @@ use crate::executor::{
 };
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
-use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::{Error as SshError, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
@@ -33,7 +32,6 @@ pub struct ExecuteCommandParams<'a> {
     pub max_parallel: usize,
     pub key_path: Option<&'a Path>,
     pub verbose: bool,
-    pub strict_mode: StrictHostKeyChecking,
     pub use_agent: bool,
     pub use_password: bool,
     /// Pre-collected SSH password collected once by the dispatcher and shared
@@ -168,7 +166,7 @@ async fn execute_in_mode(
         params.nodes,
         params.max_parallel,
         key_path,
-        params.strict_mode,
+        None,
         params.use_agent,
         params.use_password,
     )

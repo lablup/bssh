@@ -172,7 +172,7 @@ async fn upload_to_node(node: Node,
  local_path: &Path,
  remote_path: &str,
  key_path: Option<&str>,
- strict_mode: StrictHostKeyChecking,
+ strict_mode: Option<StrictHostKeyChecking>,
  use_agent: bool,
  use_password: bool,
  jump_hosts: Option<&str>, // Added parameter) -> Result<>
@@ -219,7 +219,7 @@ async fn upload_to_node(node: Node,
 **Parameters:**
 1. `local_path`/`remote_path` - Transfer locations
 2. `key_path` - SSH key authentication
-3. `strict_mode` - Host key verification
+3. `strict_mode` - Host key verification, `None` for the mode in `SshConnectionConfig`
 4. `use_agent` - SSH agent authentication
 5. `use_password` - Password authentication
 6. `jump_hosts_spec` - Jump host chain specification
@@ -286,7 +286,7 @@ pub fn get_max_jump_hosts -> usize {
 - No credential forwarding between hops (security by default)
 
 **Host Key Verification:**
-- Each hop verified independently according to `strict_mode`
+- Each hop verified independently with the mode of the destination. With several destinations, `no` from `-o` or ssh_config leaves the hops at `accept-new`
 - Known_hosts checked for each intermediate host
 - Prevents MITM attacks at any hop in the chain
 

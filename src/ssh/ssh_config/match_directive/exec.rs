@@ -17,12 +17,52 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::MatchContext;
 
 /// Maximum timeout for exec commands
 const EXEC_TIMEOUT_SECS: u64 = 5;
+
+/// The results of the `Match exec` commands of one configuration for several
+/// hosts, by command and variables.
+///
+/// Each host is looked up several times in a run. With one result for all of
+/// them, every lookup sees the same blocks, and the command runs once per host.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExecResults(Arc<Mutex<HashMap<ExecKey, bool>>>);
+
+type ExecKey = (String, Vec<(String, String)>);
+
+impl ExecResults {
+    /// The stored result, or the one of `run`. An error is not stored.
+    fn get_or_run(
+        &self,
+        command: &str,
+        context: &MatchContext,
+        run: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let mut variables: Vec<_> = context.variables.clone().into_iter().collect();
+        variables.sort_unstable();
+        let key = (command.to_string(), variables);
+        let results = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(result) = results().get(&key) {
+            return Ok(*result);
+        }
+        // Not locked meanwhile, so the hosts do not wait for each other.
+        let result = run()?;
+        // Another lookup of the same host may have been faster.
+        Ok(*results().entry(key).or_insert(result))
+    }
+}
+
+/// These are results, not settings.
+impl PartialEq for ExecResults {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
 
 /// Execute a command for Match exec condition
 pub fn execute_match_command(command: &str, context: &MatchContext) -> Result<bool> {
@@ -57,25 +97,33 @@ pub fn execute_match_command(command: &str, context: &MatchContext) -> Result<bo
             return Ok(false);
         }
     };
+    wait_for_match_command(&mut child)
+}
+
+/// Wait for the result of a command, up to [`EXEC_TIMEOUT_SECS`].
+fn wait_for_match_command(child: &mut std::process::Child) -> Result<bool> {
     let started = std::time::Instant::now();
     let timeout = Duration::from_secs(EXEC_TIMEOUT_SECS);
+    // Most commands are short, and there can be one for each of many hosts.
+    let mut pause = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
             }
             Ok(None) => {
                 tracing::warn!(
                     "Match exec command exceeded timeout of {}s; terminating process group",
                     EXEC_TIMEOUT_SECS
                 );
-                kill_match_process(&mut child);
+                kill_match_process(child);
                 return Ok(false);
             }
             Err(error) => {
-                tracing::debug!("Failed while waiting for Match exec shell: {error}");
-                kill_match_process(&mut child);
+                tracing::debug!("Failed while waiting for Match exec command: {error}");
+                kill_match_process(child);
                 return Ok(false);
             }
         }
@@ -88,6 +136,12 @@ pub fn execute_match_command(command: &str, context: &MatchContext) -> Result<bo
 /// the explicitly authorized OpenSSH shell behavior must not leak out of the
 /// host-aware `-G` preprocessing path.
 pub(super) fn execute_match_command_direct(command: &str, context: &MatchContext) -> Result<bool> {
+    context.exec_results.get_or_run(command, context, || {
+        run_match_command_direct(command, context)
+    })
+}
+
+fn run_match_command_direct(command: &str, context: &MatchContext) -> Result<bool> {
     let parts = direct_exec_argv(command, context)?;
     let Some((program, args)) = parts.split_first() else {
         anyhow::bail!("Empty Match exec command");
@@ -125,29 +179,54 @@ pub(super) fn execute_match_command_direct(command: &str, context: &MatchContext
             return Ok(false);
         }
     };
-    let started = std::time::Instant::now();
-    let timeout = Duration::from_secs(EXEC_TIMEOUT_SECS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                tracing::warn!(
-                    "Match exec command exceeded timeout of {}s; terminating process group",
-                    EXEC_TIMEOUT_SECS
-                );
-                kill_match_process(&mut child);
-                return Ok(false);
-            }
-            Err(error) => {
-                tracing::debug!("Failed while waiting for Match exec command: {error}");
-                kill_match_process(&mut child);
-                return Ok(false);
-            }
-        }
+    wait_for_match_command(&mut child)
+}
+
+/// Why `command` does not work without a shell as it does in OpenSSH.
+pub(super) fn direct_exec_problem(command: &str) -> Option<String> {
+    if let Err(error) = validate_direct_exec_command(command) {
+        return Some(format!("{error:#}"));
     }
+    has_shell_syntax(command)
+        .then(|| "it has shell syntax, but bssh only uses a shell for one destination".to_string())
+}
+
+/// Whether a shell would do more with `command` than split it into words and
+/// run a program. The syntax that [`validate_direct_exec_command`] refuses is
+/// not looked for.
+fn has_shell_syntax(command: &str) -> bool {
+    // First words that a shell runs itself, although there may be no program.
+    const SHELL_WORDS: &[&str] = &[
+        "!", ".", ":", "command", "eval", "exec", "hash", "source", "type", "[[",
+    ];
+    let first_word = command.split_whitespace().next().unwrap_or_default();
+    if SHELL_WORDS.contains(&first_word) || first_word.contains('=') {
+        return true;
+    }
+
+    let mut quote = None;
+    let mut starts_word = true;
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (Some(open), _) if open == character => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                characters.next();
+            }
+            (_, '$') => return true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '*' | '?') => return true,
+            (None, '[') if characters.peek().is_some_and(|next| !next.is_whitespace()) => {
+                return true;
+            }
+            (None, '~' | '#') if starts_word => return true,
+            (None, _) => {}
+        }
+        starts_word = quote.is_none() && character.is_whitespace();
+    }
+    false
 }
 
 fn direct_exec_argv(command: &str, context: &MatchContext) -> Result<Vec<String>> {
@@ -306,6 +385,57 @@ pub fn expand_variables(command: &str, variables: &HashMap<String, String>) -> S
 mod tests {
     use super::*;
     use crate::ssh::ssh_config::match_directive::MatchContext;
+
+    #[test]
+    fn simultaneous_lookups_of_a_host_get_one_result() {
+        let results = ExecResults::default();
+        let context = MatchContext::new("one".to_string(), None).unwrap();
+        let lookup = |result| results.get_or_run("command", &context, || result);
+
+        assert!(lookup(Err(anyhow::anyhow!("not evaluated"))).is_err());
+        // The other lookup starts while this one waits for its command.
+        let slow = results.get_or_run("command", &context, || {
+            assert!(!lookup(Ok(false)).unwrap());
+            Ok(true)
+        });
+        assert!(!slow.unwrap());
+        assert!(!lookup(Ok(true)).unwrap());
+
+        let other = MatchContext::new("two".to_string(), None).unwrap();
+        assert!(results.get_or_run("command", &other, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn commands_that_need_a_shell_are_found() {
+        for command in [
+            "test -d $HOME",
+            "test -d \"$HOME\"",
+            "test -d ~",
+            "~/bin/check",
+            "! false",
+            "test -e /tmp/a*",
+            "test -e /tmp/a?",
+            "test -e /tmp/[ab]",
+            "test -e /tmp/a # comment",
+            "command -v true",
+            "LANG=C true",
+            "true | cat",
+            "nc -z host 22",
+        ] {
+            assert!(direct_exec_problem(command).is_some(), "{command}");
+        }
+        for command in [
+            "true",
+            "/usr/bin/test -f /tmp/file",
+            "[ %h = one ]",
+            "test 1 != 2",
+            "test a~ = 'a*$b?~'",
+            "test a = \\$b",
+            "grep -q \"it's\" /tmp/file",
+        ] {
+            assert_eq!(direct_exec_problem(command), None, "{command}");
+        }
+    }
 
     #[test]
     fn validation_preserves_shell_grammar_and_bounds_untrusted_size() {

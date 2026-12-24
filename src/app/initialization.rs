@@ -16,11 +16,7 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::Cli,
-    config::Config,
-    jump::parse_jump_hosts,
-    node::Node,
-    ssh::{SshConfig, known_hosts::StrictHostKeyChecking},
+    cli::Cli, config::Config, jump::parse_jump_hosts, node::Node, ssh::SshConfig,
     utils::init_logging,
 };
 use std::path::PathBuf;
@@ -31,7 +27,6 @@ pub struct AppContext {
     pub ssh_config: SshConfig,
     pub nodes: Vec<Node>,
     pub cluster_name: Option<String>,
-    pub strict_mode: StrictHostKeyChecking,
     #[allow(dead_code)] // Will be used when jump hosts are fully integrated
     pub jump_hosts: Option<Vec<bssh::jump::JumpHost>>,
     pub max_parallel: usize,
@@ -230,10 +225,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
                 .await
                 .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
         } else {
-            SshConfig::load_default_cached().await.unwrap_or_else(|_| {
-                tracing::debug!("No SSH config found or failed to load, using empty config");
-                SshConfig::new()
-            })
+            SshConfig::load_default_cached().await?
         };
         (config, false)
     };
@@ -281,14 +273,6 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         }
     }
 
-    // Parse strict host key checking mode with SSH config integration
-    let hostname = if cli.is_ssh_mode() {
-        cli.parse_destination().map(|(_, host, _)| host)
-    } else {
-        None
-    };
-    let strict_mode = determine_strict_host_key_checking(cli, &ssh_config, hostname.as_deref());
-
     // Determine max_parallel: CLI argument takes precedence over config
     // For SSH mode (single host), parallel is always 1
     let max_parallel = if cli.is_ssh_mode() {
@@ -306,37 +290,9 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         ssh_config,
         nodes,
         cluster_name: actual_cluster_name,
-        strict_mode,
         jump_hosts,
         max_parallel,
     })
-}
-
-/// Determine strict host key checking mode with SSH config integration
-pub fn determine_strict_host_key_checking(
-    cli: &Cli,
-    ssh_config: &SshConfig,
-    hostname: Option<&str>,
-) -> StrictHostKeyChecking {
-    // CLI argument takes precedence
-    if cli.strict_host_key_checking != "accept-new" {
-        return cli.strict_host_key_checking.parse().unwrap_or_default();
-    }
-
-    // SSH config value for specific hostname
-    if let Some(host) = hostname
-        && let Some(ssh_config_value) = ssh_config.get_strict_host_key_checking(host)
-    {
-        return match ssh_config_value.to_lowercase().as_str() {
-            "yes" => StrictHostKeyChecking::Yes,
-            "no" => StrictHostKeyChecking::No,
-            "ask" | "accept-new" => StrictHostKeyChecking::AcceptNew,
-            _ => StrictHostKeyChecking::AcceptNew,
-        };
-    }
-
-    // Default from CLI (already parsed)
-    cli.strict_host_key_checking.parse().unwrap_or_default()
 }
 
 /// Determine SSH key path with integration of SSH config

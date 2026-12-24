@@ -54,6 +54,18 @@ pub fn parse_option(
 ) -> Result<()> {
     let line_number = source.number();
     let Some(spec) = support::keyword_spec(accepted_keyword) else {
+        // No version of OpenSSH has such a keyword. A `Host` or `Match` line may
+        // be meant, for example after a byte order mark. Without it, the next
+        // lines would apply to the hosts of the block before.
+        if !accepted_keyword
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        {
+            anyhow::bail!(
+                "Invalid keyword '{}' at line {line_number}",
+                accepted_keyword.escape_debug()
+            );
+        }
         host.unknown_options
             .entry(accepted_keyword.to_string())
             .or_insert_with(|| args.to_vec());
@@ -202,7 +214,13 @@ pub fn parse_option(
         | "sessiontype"
         | "stdinnull" => command::parse_command_option(host, keyword, args, line_number),
 
-        "cipher"
+        "gssapikeyexchange"
+        | "gssapikexalgorithms"
+        | "gssapiclientidentity"
+        | "gssapiserveridentity"
+        | "gssapirenewalforcesrekey"
+        | "gssapitrustdns"
+        | "cipher"
         | "fallbacktorsh"
         | "globalknownhostsfile2"
         | "rhostsauthentication"
@@ -270,7 +288,12 @@ fn validate_retained_option(keyword: &str, args: &[String], line_number: usize) 
                 anyhow::bail!("{keyword} requires at least one value at line {line_number}");
             }
         }
-        "enableescapecommandline" | "streamlocalbindunlink" | "warnweakcrypto" => boolean()?,
+        "enableescapecommandline"
+        | "gssapikeyexchange"
+        | "gssapirenewalforcesrekey"
+        | "gssapitrustdns"
+        | "streamlocalbindunlink"
+        | "warnweakcrypto" => boolean()?,
         "tunnel" => {
             one()?;
             if !matches!(
@@ -312,7 +335,10 @@ fn validate_retained_option(keyword: &str, args: &[String], line_number: usize) 
                 anyhow::bail!("Invalid obscurekeystroketiming at line {line_number}");
             }
         }
-        "xauthlocation" => one()?,
+        "gssapiclientidentity"
+        | "gssapikexalgorithms"
+        | "gssapiserveridentity"
+        | "xauthlocation" => one()?,
         "channeltimeout" | "logverbose" if args.is_empty() => {
             anyhow::bail!("{keyword} expects at least one value at line {line_number}");
         }

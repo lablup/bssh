@@ -317,7 +317,7 @@ impl PdshCli {
             output_dir: None,
             log_file: None,
             verbose: 0,
-            strict_host_key_checking: "accept-new".to_string(),
+            strict_host_key_checking: None,
             require_all_success: false,
             check_all_nodes: false,
             ssh_options: Vec::new(),
@@ -591,8 +591,8 @@ mod tests {
         assert_eq!(bssh_cli.timeout, None);
         // Default parallel (32 from pdsh fanout)
         assert_eq!(bssh_cli.parallel, 32);
-        // Default strict host key checking
-        assert_eq!(bssh_cli.strict_host_key_checking, "accept-new");
+        // ssh_config decides about host keys
+        assert_eq!(bssh_cli.strict_host_key_checking, None);
     }
 
     #[test]

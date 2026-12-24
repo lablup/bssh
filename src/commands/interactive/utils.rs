@@ -75,7 +75,6 @@ mod tests {
     use super::*;
     use crate::config::{Config, InteractiveConfig};
     use crate::pty::PtyConfig;
-    use crate::ssh::known_hosts::StrictHostKeyChecking;
     use crate::ssh::tokio_client::SshConnectionConfig;
 
     #[test]
@@ -97,7 +96,6 @@ mod tests {
             ssh_password: None,
             #[cfg(target_os = "macos")]
             use_keychain: false,
-            strict_mode: StrictHostKeyChecking::AcceptNew,
             jump_hosts: None,
             pty_config: PtyConfig {
                 disable_pty: true,
@@ -140,7 +138,6 @@ mod tests {
             ssh_password: None,
             #[cfg(target_os = "macos")]
             use_keychain: false,
-            strict_mode: StrictHostKeyChecking::AcceptNew,
             jump_hosts: None,
             pty_config: PtyConfig::default(),
             use_pty: None,
@@ -179,7 +176,6 @@ mod tests {
             ssh_password: None,
             #[cfg(target_os = "macos")]
             use_keychain: false,
-            strict_mode: StrictHostKeyChecking::AcceptNew,
             jump_hosts: None,
             pty_config: PtyConfig::default(),
             use_pty: None,

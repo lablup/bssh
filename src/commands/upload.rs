@@ -20,7 +20,6 @@ use std::sync::Arc;
 use crate::executor::{CtrlC, ParallelExecutor};
 use crate::node::Node;
 use crate::security::Password;
-use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::SshConnectionConfigResolver;
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
@@ -30,7 +29,6 @@ pub struct FileTransferParams<'a> {
     pub nodes: Vec<Node>,
     pub max_parallel: usize,
     pub key_path: Option<&'a Path>,
-    pub strict_mode: StrictHostKeyChecking,
     pub use_agent: bool,
     pub use_password: bool,
     /// Pre-collected SSH password (collected once by the dispatcher and shared
@@ -58,7 +56,7 @@ impl FileTransferParams<'_> {
             nodes,
             self.max_parallel,
             self.key_path.map(|path| path.to_string_lossy().to_string()),
-            self.strict_mode,
+            None,
             self.use_agent,
             self.use_password,
         )

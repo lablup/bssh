@@ -30,6 +30,27 @@ fn dedicated_forwarding_flags_preserve_argv_order() {
     );
 }
 
+/// The options of ssh_config accept all of these.
+#[test]
+fn a_forward_option_may_have_blanks_tabs_and_quotes() {
+    for option in [
+        " LocalForward 8080 localhost:80",
+        "LocalForward\t8080 localhost:80",
+        "LocalForward \t=\t 8080 localhost:80",
+        "\"LocalForward\" 8080 localhost:80",
+        "LOCALFORWARD=8080 localhost:80",
+    ] {
+        let args = ["bssh", "-o", option, "target"].map(String::from);
+        let mut cli = Cli::try_parse_from(&args).unwrap();
+        cli.record_forwarding_order(&args);
+        assert_eq!(
+            cli.forwarding_order,
+            [ForwardingDirective::Local("8080 localhost:80".into())],
+            "{option:?}"
+        );
+    }
+}
+
 #[test]
 fn generic_and_dedicated_cli_forwards_preserve_one_argv_order() {
     let args: Vec<String> = [

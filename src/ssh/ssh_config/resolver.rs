@@ -17,10 +17,20 @@
 //! This module handles finding matching host configurations and merging them
 //! according to SSH configuration precedence rules, including Match blocks.
 
-use super::match_directive::MatchContext;
+use super::match_directive::{
+    MatchCondition, MatchContext, MatchEvaluation, evaluate_conditions, local_identity,
+};
 use super::pattern::matches_host_pattern;
-use super::types::{ConfigBlock, ConfigPass, SshHostConfig};
+use super::types::{ConfigBlock, ConfigPass, ScopeId, SshHostConfig};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// The results of the `Match` lines in one pass, for one host.
+///
+/// As in OpenSSH, a line is evaluated once, where it stands. The lines of its
+/// block, for example a `HostName`, do not change whether the block applies.
+type ScopeResults = HashMap<ScopeId, MatchEvaluation>;
 
 /// Find configuration for a specific hostname
 pub(super) fn find_host_config(hosts: &[SshHostConfig], hostname: &str) -> SshHostConfig {
@@ -41,11 +51,19 @@ pub(super) fn find_host_config_with_user(
         // reparsing. A Match final block therefore cannot obtain HostName when
         // it was otherwise unset during pass one.
         merged_config.hostname = Some(effective_hostname(&merged_config, hostname));
+        let mut scopes = ScopeResults::new();
         for host_config in hosts
             .iter()
             .filter(|config| config.pass == ConfigPass::FinalOnly)
         {
-            apply_source_block(&mut merged_config, host_config, hostname, remote_user, true);
+            apply_source_block(
+                &mut merged_config,
+                host_config,
+                hostname,
+                remote_user,
+                true,
+                &mut scopes,
+            );
         }
     }
 
@@ -69,6 +87,7 @@ fn resolve_first_pass_with_user(
 ) -> (SshHostConfig, bool) {
     let mut merged_config = SshHostConfig::default();
     let mut requests_final = false;
+    let mut scopes = ScopeResults::new();
     for host_config in hosts.iter().filter(|config| config.pass == ConfigPass::Any) {
         requests_final |= apply_source_block(
             &mut merged_config,
@@ -76,6 +95,7 @@ fn resolve_first_pass_with_user(
             hostname,
             remote_user,
             false,
+            &mut scopes,
         );
     }
     (merged_config, requests_final)
@@ -87,48 +107,86 @@ fn apply_source_block(
     original_hostname: &str,
     remote_user: Option<&str>,
     final_pass: bool,
+    scopes: &mut ScopeResults,
 ) -> bool {
-    let current_hostname = effective_hostname(merged, original_hostname);
-    let current_user = remote_user
-        .map(str::to_string)
-        .or_else(|| merged.user.clone())
-        .or_else(|| whoami::username().ok());
-    let context = MatchContext::with_original_hostname(
-        current_hostname,
-        original_hostname.to_string(),
-        current_user,
-    )
-    .map(|context| context.with_config(merged).with_final_pass(final_pass));
-    let Ok(context) = context else {
-        return false;
+    // Most blocks need no context, and it takes much longer than their patterns.
+    let context = OnceCell::new();
+    let mut evaluate = |scope: Option<ScopeId>, conditions: &[MatchCondition]| {
+        if let Some(known) = scope.and_then(|scope| scopes.get(&scope)) {
+            return *known;
+        }
+        let context = context.get_or_init(|| {
+            block_context(merged, source, original_hostname, remote_user, final_pass)
+        });
+        let evaluation = context
+            .as_ref()
+            .and_then(|context| evaluate_conditions(conditions, context).ok())
+            .unwrap_or(MatchEvaluation {
+                matched: false,
+                requests_final: false,
+            });
+        if let Some(scope) = scope {
+            scopes.insert(scope, evaluation);
+        }
+        evaluation
     };
-    if !scopes_match(source, original_hostname, Some(&context)) {
+    let is_active = source.precomputed_scope_active.unwrap_or_else(|| {
+        source
+            .scope_guards
+            .iter()
+            .all(|(scope, guard)| match guard {
+                ConfigBlock::Host(patterns) => matches_host_pattern(original_hostname, patterns),
+                ConfigBlock::Match(conditions) => evaluate(Some(*scope), conditions).matched,
+            })
+    });
+    if !is_active {
         return false;
     }
+    let host_evaluation = |patterns: &[String]| MatchEvaluation {
+        matched: matches_host_pattern(original_hostname, patterns),
+        requests_final: false,
+    };
     let evaluation = match &source.block_type {
-        Some(ConfigBlock::Host(patterns)) => super::match_directive::MatchEvaluation {
-            matched: matches_host_pattern(original_hostname, patterns),
-            requests_final: false,
+        Some(ConfigBlock::Host(patterns)) => host_evaluation(patterns),
+        Some(ConfigBlock::Match(conditions)) => match source.precomputed_match {
+            Some(matched) => MatchEvaluation {
+                matched,
+                requests_final: source.precomputed_requests_final.unwrap_or(false),
+            },
+            None => evaluate(source.scope_id, conditions),
         },
-        Some(ConfigBlock::Match(conditions)) => {
-            if let Some(matched) = source.precomputed_match {
-                super::match_directive::MatchEvaluation {
-                    matched,
-                    requests_final: source.precomputed_requests_final.unwrap_or(false),
-                }
-            } else {
-                conditions_match(conditions, &context)
-            }
-        }
-        None => super::match_directive::MatchEvaluation {
-            matched: matches_host_pattern(original_hostname, &source.host_patterns),
-            requests_final: false,
-        },
+        None => host_evaluation(&source.host_patterns),
     };
     if evaluation.matched {
         merge_host_config(merged, source);
     }
     evaluation.requests_final
+}
+
+/// The values that the conditions of `source` see after the blocks before it.
+fn block_context(
+    merged: &SshHostConfig,
+    source: &SshHostConfig,
+    original_hostname: &str,
+    remote_user: Option<&str>,
+    final_pass: bool,
+) -> Option<MatchContext> {
+    let user = remote_user
+        .map(str::to_string)
+        .or_else(|| merged.user.clone())
+        .or_else(|| local_identity().user.clone());
+    let context = MatchContext::with_original_hostname(
+        effective_hostname(merged, original_hostname),
+        original_hostname.to_string(),
+        user,
+    )
+    .ok()?;
+    Some(
+        context
+            .with_config(merged)
+            .with_final_pass(final_pass)
+            .with_exec_results(source.exec_results.clone()),
+    )
 }
 
 pub(super) fn effective_hostname(config: &SshHostConfig, original_hostname: &str) -> String {
@@ -159,33 +217,25 @@ pub(super) fn expand_hostname_value(value: &str, original_hostname: &str) -> Str
     output
 }
 
-fn conditions_match(
-    conditions: &[super::match_directive::MatchCondition],
-    context: &MatchContext,
-) -> super::match_directive::MatchEvaluation {
-    let block = super::match_directive::MatchBlock {
-        conditions: conditions.to_vec(),
-        config: SshHostConfig::default(),
-        line_number: 0,
-    };
-    block
-        .evaluate(context)
-        .unwrap_or(super::match_directive::MatchEvaluation {
-            matched: false,
-            requests_final: false,
-        })
+pub(super) fn requests_final_pass(hosts: &[SshHostConfig]) -> bool {
+    has_match_condition(hosts, MatchCondition::requests_final_pass)
 }
 
-pub(super) fn requests_final_pass(hosts: &[SshHostConfig]) -> bool {
-    hosts.iter().any(|config| {
-        (match &config.block_type {
-            Some(ConfigBlock::Match(conditions)) => conditions.iter().any(requests_final),
-            _ => false,
-        }) || config.scope_guards.iter().any(|guard| match guard {
-            ConfigBlock::Match(conditions) => conditions.iter().any(requests_final),
+/// Whether `test` is true for a condition of any block, applicable or not.
+pub(super) fn has_match_condition(
+    hosts: &[SshHostConfig],
+    test: impl Fn(&MatchCondition) -> bool,
+) -> bool {
+    hosts
+        .iter()
+        .flat_map(|config| {
+            let guards = config.scope_guards.iter().map(|(_, block)| block);
+            config.block_type.iter().chain(guards)
+        })
+        .any(|block| match block {
+            ConfigBlock::Match(conditions) => conditions.iter().any(&test),
             ConfigBlock::Host(_) => false,
         })
-    })
 }
 
 pub(super) fn requests_final_pass_for_host(hosts: &[SshHostConfig], hostname: &str) -> bool {
@@ -204,31 +254,6 @@ fn canonicalization_requested(config: &SshHostConfig) -> bool {
                 "yes" | "true" | "always"
             )
         })
-}
-
-fn requests_final(condition: &super::match_directive::MatchCondition) -> bool {
-    condition.requests_final_pass()
-}
-
-fn scopes_match(
-    config: &SshHostConfig,
-    original_hostname: &str,
-    context: Option<&MatchContext>,
-) -> bool {
-    if let Some(active) = config.precomputed_scope_active {
-        return active;
-    }
-    config.scope_guards.iter().all(|guard| match guard {
-        ConfigBlock::Host(patterns) => matches_host_pattern(original_hostname, patterns),
-        ConfigBlock::Match(conditions) => context.is_some_and(|context| {
-            let block = super::match_directive::MatchBlock {
-                conditions: conditions.clone(),
-                config: SshHostConfig::default(),
-                line_number: 0,
-            };
-            block.matches(context).unwrap_or(false)
-        }),
-    })
 }
 
 /// Merge a matching block using OpenSSH's first-obtained-value rule.

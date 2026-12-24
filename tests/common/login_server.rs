@@ -195,9 +195,13 @@ impl server::Handler for TestServer {
     async fn exec_request(
         &mut self,
         id: ChannelId,
-        _command: &[u8],
+        command: &[u8],
         session: &mut Session,
     ) -> anyhow::Result<()> {
+        // What a recursive download asks first.
+        if command.starts_with(b"test -d ") {
+            session.data(id, b"dir\n".to_vec())?;
+        }
         if self.mode == Mode::CodeThenInput {
             session.channel_success(id)?;
             return Ok(());

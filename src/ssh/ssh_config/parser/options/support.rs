@@ -84,6 +84,25 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
         "gssapidelegatecredentials",
         Unimplemented,
     ),
+    // From the GSSAPI key exchange patch of Debian, Fedora, RHEL and openSUSE.
+    ("gssapikeyexchange", "gssapikeyexchange", Unimplemented),
+    ("gssapikexalgorithms", "gssapikexalgorithms", Unimplemented),
+    (
+        "gssapiclientidentity",
+        "gssapiclientidentity",
+        Unimplemented,
+    ),
+    (
+        "gssapiserveridentity",
+        "gssapiserveridentity",
+        Unimplemented,
+    ),
+    (
+        "gssapirenewalforcesrekey",
+        "gssapirenewalforcesrekey",
+        Unimplemented,
+    ),
+    ("gssapitrustdns", "gssapitrustdns", Unimplemented),
     (
         "preferredauthentications",
         "preferredauthentications",
@@ -315,9 +334,9 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ACCEPTED_SPELLING_COUNT: usize = 109;
+    const ACCEPTED_SPELLING_COUNT: usize = 115;
     const RUNTIME_SPELLING_COUNT: usize = 68;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 41;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 47;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -448,6 +467,12 @@ mod tests {
             "identityagent",
             "gssapiauthentication",
             "gssapidelegatecredentials",
+            "gssapikeyexchange",
+            "gssapikexalgorithms",
+            "gssapiclientidentity",
+            "gssapiserveridentity",
+            "gssapirenewalforcesrekey",
+            "gssapitrustdns",
             "hostbasedauthentication",
             "hostbasedacceptedalgorithms",
             "enablesshkeysign",

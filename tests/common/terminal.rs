@@ -113,6 +113,12 @@ impl Workspace {
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("TERM", "xterm")
+            // The settings of this machine must not change a result. Ubuntu,
+            // for example, has `HashKnownHosts yes`.
+            .env(
+                "BSSH_TEST_SYSTEM_SSH_CONFIG",
+                self.root.join("no_system_config"),
+            )
             .current_dir(&self.root);
         command
     }

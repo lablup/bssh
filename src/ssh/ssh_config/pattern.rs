@@ -48,66 +48,39 @@ pub(super) fn matches_pattern(hostname: &str, pattern: &str) -> bool {
     }
 }
 
-/// Simple wildcard matching for patterns
+/// Simple wildcard matching for patterns.
+///
+/// Only the last `*` is ever tried again, so the time does not grow
+/// exponentially with the number of `*`.
 pub(super) fn wildcard_match(text: &str, pattern: &str) -> bool {
-    wildcard_match_impl(text, pattern)
-}
-
-/// Internal recursive implementation for wildcard matching
-fn wildcard_match_impl(text: &str, pattern: &str) -> bool {
-    let text_chars: Vec<char> = text.chars().collect();
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-
-    match_recursive(&text_chars, &pattern_chars, 0, 0)
-}
-
-/// Recursive helper for wildcard matching
-pub(super) fn match_recursive(
-    text_chars: &[char],
-    pattern_chars: &[char],
-    text_idx: usize,
-    pattern_idx: usize,
-) -> bool {
-    // Base cases
-    if pattern_idx >= pattern_chars.len() {
-        return text_idx >= text_chars.len();
-    }
-
-    if text_idx >= text_chars.len() {
-        // Check if remaining pattern is all '*'
-        return pattern_chars[pattern_idx..].iter().all(|&c| c == '*');
-    }
-
-    let pattern_char = pattern_chars[pattern_idx];
-    let text_char = text_chars[text_idx];
-
-    match pattern_char {
-        '*' => {
-            // Try matching zero characters (skip the *)
-            if match_recursive(text_chars, pattern_chars, text_idx, pattern_idx + 1) {
-                return true;
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut text_index, mut pattern_index) = (0, 0);
+    // Where to continue in both when the characters after the last `*` differ.
+    let mut retry = None;
+    while text_index < text.len() {
+        match pattern.get(pattern_index) {
+            Some('*') => {
+                retry = Some((text_index, pattern_index + 1));
+                pattern_index += 1;
+                continue;
             }
-
-            // Try matching one or more characters
-            if match_recursive(text_chars, pattern_chars, text_idx + 1, pattern_idx) {
-                return true;
+            Some(&ch) if ch == '?' || ch.eq_ignore_ascii_case(&text[text_index]) => {
+                text_index += 1;
+                pattern_index += 1;
+                continue;
             }
-
-            false
+            _ => {}
         }
-        '?' => {
-            // Match any single character
-            match_recursive(text_chars, pattern_chars, text_idx + 1, pattern_idx + 1)
-        }
-        _ => {
-            // Exact character match (case insensitive)
-            if text_char.eq_ignore_ascii_case(&pattern_char) {
-                match_recursive(text_chars, pattern_chars, text_idx + 1, pattern_idx + 1)
-            } else {
-                false
-            }
-        }
+        let Some((start, after_star)) = retry else {
+            return false;
+        };
+        // The `*` takes one more character.
+        retry = Some((start + 1, after_star));
+        text_index = start + 1;
+        pattern_index = after_star;
     }
+    pattern[pattern_index..].iter().all(|&ch| ch == '*')
 }
 
 #[cfg(test)]
@@ -122,6 +95,30 @@ mod tests {
         assert!(wildcard_match("test", "?est"));
         assert!(!wildcard_match("testing", "?est"));
         assert!(wildcard_match("anything", "*"));
+    }
+
+    #[test]
+    fn wildcards_match_as_in_openssh_in_a_short_time() {
+        for (text, pattern, expected) in [
+            ("", "", true),
+            ("", "*", true),
+            ("", "?", false),
+            ("a", "", false),
+            ("a", "a*", true),
+            ("a", "**", true),
+            ("abc", "a*c", true),
+            ("abcbc", "a*bc", true),
+            ("abcbd", "a*bc", false),
+            ("abc", "*b", false),
+            ("abc", "?*?", true),
+            ("ab", "?*??", false),
+            ("ABC", "*b?", true),
+            ("aXbXc", "a*X*c", true),
+        ] {
+            assert_eq!(wildcard_match(text, pattern), expected, "{text} {pattern}");
+        }
+        let text = "a".repeat(200);
+        assert!(!wildcard_match(&text, &("*a".repeat(60) + "*b")));
     }
 
     #[test]

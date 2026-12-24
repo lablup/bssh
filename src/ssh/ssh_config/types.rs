@@ -17,10 +17,24 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::forwarding::ForwardingDirective;
 
+use super::match_directive::ExecResults;
 use super::{AddKeysToAgent, IpQosPolicy, RekeyLimit};
+
+/// Identifies one `Host` or `Match` line in the files of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScopeId(u64);
+
+impl ScopeId {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Configuration block type
 #[derive(Debug, Clone, PartialEq)]
@@ -62,8 +76,12 @@ pub struct SshHostConfig {
     pub(crate) precomputed_scope_active: Option<bool>,
     /// Whether this block holds the command-line `-o` options.
     pub(crate) from_command_line: bool,
+    /// Results of `Match exec`, shared by all blocks of one parse.
+    pub(crate) exec_results: ExecResults,
     /// Parent Host/Match scopes active at an Include directive.
-    pub(crate) scope_guards: Vec<ConfigBlock>,
+    pub(crate) scope_guards: Vec<(ScopeId, ConfigBlock)>,
+    /// The line of the source that this block belongs to.
+    pub(crate) scope_id: Option<ScopeId>,
     /// Block type (Host patterns or Match conditions)
     pub block_type: Option<ConfigBlock>,
     /// Host patterns (for backward compatibility and Host blocks)
