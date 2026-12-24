@@ -64,6 +64,11 @@ pub fn print_line(arguments: fmt::Arguments<'_>) {
 /// Print a text. Use [`out!`](crate::out).
 #[doc(hidden)]
 pub fn print(arguments: fmt::Arguments<'_>) {
+    print_bytes(arguments.to_string().as_bytes());
+}
+
+/// Print `bytes`, which may be anything.
+pub(crate) fn print_bytes(bytes: &[u8]) {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let is_lost = |state: &State| matches!(state, State::GoOn { exit_code: Some(_) });
     if is_lost(&state) {
@@ -71,8 +76,7 @@ pub fn print(arguments: fmt::Arguments<'_>) {
     }
     // What a library has printed with `println!` comes first.
     let _ = io::stdout().flush();
-    let text = arguments.to_string();
-    let Err(error) = Descriptor(libc::STDOUT_FILENO).write_all(text.as_bytes()) else {
+    let Err(error) = Descriptor(libc::STDOUT_FILENO).write_all(bytes) else {
         return;
     };
     let lost_with = if error.kind() == io::ErrorKind::BrokenPipe {

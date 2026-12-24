@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bssh names the signal that ended a command, and shows why a server closes the connection, for example `Too many sessions for user NAME (limit N)` (#411).
 - `bssh interactive` at a terminal without `--single-node` reacts to the keys, and ends with the remote shells. It used to hang after it had connected (#411).
 - `bssh interactive` with several hosts, or with redirected input, ends with a status that describes the session: that of the shell or of the main rank, or 255 without a connection. It was 0, or 1 without a connection. The session also ends when the last connection is lost (#411).
+- `bssh interactive` with redirected input shows the output as it arrives, not only after the next line, and waits after the end of the input until the remote shells have ended. The output of the last commands used to get lost with several hosts, and with one host if it took longer than a moment. Much input and output at once no longer stops the session, and lines and characters that arrive in parts stay whole (#411).
+- SIGINT ends `bssh interactive` with 130 also while it waits for a line. It used to have no effect, for example in `bssh interactive | tee log` (#411).
 - Ctrl+C at a question could end with status 1 instead of 130 on a slow machine (#411).
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).

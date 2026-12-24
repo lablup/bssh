@@ -15,13 +15,16 @@
 //! Core types and structures for interactive mode
 
 use anyhow::Result;
+use bytes::Bytes;
 use russh::Channel;
 use russh::client::Msg;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::time::Duration;
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::{Duration, Instant};
 
 use crate::config::{Config, InteractiveConfig};
+use crate::executor::LineBuffer;
 use crate::node::Node;
 use crate::pty::PtyConfig;
 use crate::security::Password;
@@ -29,12 +32,6 @@ use crate::ssh::SessionPolicy;
 use crate::ssh::tokio_client::{
     AgentForwardingLease, Client, SshConnectionConfig, SshConnectionConfigResolver,
 };
-
-/// SSH output polling interval for responsive display
-/// - 10ms provides very responsive output display
-/// - Short enough to appear instantaneous to users
-/// - Balances CPU usage with terminal responsiveness
-pub const SSH_OUTPUT_POLL_INTERVAL_MS: u64 = 10;
 
 /// Number of nodes to show in compact display format
 /// - 3 nodes provides enough context without overwhelming output
@@ -82,9 +79,6 @@ pub struct InteractiveCommand {
 /// What `ssh` and `bssh` end with if the connection fails.
 pub(super) const SSH_FAILURE: i32 = 255;
 
-/// How long a shell may take to end when the user leaves.
-const END_LIMIT: Duration = Duration::from_secs(5);
-
 /// Result of an interactive session
 #[derive(Debug)]
 pub struct InteractiveResult {
@@ -106,6 +100,8 @@ pub(super) struct NodeSession {
     pub working_dir: String,
     pub is_connected: bool,
     pub is_active: bool, // Whether this node is currently active for commands
+    /// Puts the lines of the output together.
+    pub lines: LineBuffer,
     /// What the remote shell ended with. A signal or a lost connection leaves none.
     exit_status: Option<u32>,
 }
@@ -127,20 +123,23 @@ impl NodeSession {
             working_dir,
             is_connected: true,
             is_active: true,
+            lines: LineBuffer::new(String::new(), Instant::now()),
             exit_status: None,
         }
     }
 
-    /// Send a command to this node's shell
-    pub async fn send_command(&mut self, command: &str) -> Result<()> {
+    /// Send a command to this node's shell. The output has to be read meanwhile:
+    /// a shell whose output nobody reads may take no input.
+    pub fn send(&self, command: &str) -> impl Future<Output = Result<()>> + 'static {
+        let mut writer = Box::pin(self.channel.make_writer());
         let data = format!("{command}\n");
-        self.channel.data(data.as_bytes()).await?;
-        Ok(())
+        async move { Ok(writer.write_all(data.as_bytes()).await?) }
     }
 
     /// Read available output from this node. `None` if there is none now, or if
-    /// the session has ended, which `is_connected` tells.
-    pub async fn read_output(&mut self) -> Result<Option<String>> {
+    /// the session has ended, which `is_connected` tells. Nothing gets lost if
+    /// this is dropped before its end.
+    pub async fn read_output(&mut self) -> Result<Option<Bytes>> {
         // SSH channel read timeout design:
         // - 100ms prevents blocking while waiting for output
         // - Short enough to maintain interactive responsiveness
@@ -152,7 +151,7 @@ impl NodeSession {
                     Some(
                         russh::ChannelMsg::Data { data }
                         | russh::ChannelMsg::ExtendedData { data, ext: 1 },
-                    ) => return Some(String::from_utf8_lossy(&data).to_string()),
+                    ) => return Some(data),
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                         self.exit_status = Some(exit_status);
                     }
@@ -188,24 +187,9 @@ impl NodeSession {
         })
     }
 
-    /// The user leaves. Give the shell the time to end, and pass what it still
-    /// prints to `show`. Returns the exit code for the session.
-    pub async fn end(&mut self, mut show: impl FnMut(&str)) -> i32 {
-        // The remote shell has no terminal in this mode, so it ends with its input.
+    /// The user sends no more. The remote shell has no terminal in this mode, so
+    /// it ends after what it still runs.
+    pub async fn end_input(&self) {
         let _ = self.channel.eof().await;
-        let end = async {
-            while self.is_connected {
-                if let Ok(Some(output)) = self.read_output().await {
-                    show(&output);
-                }
-            }
-        };
-        if tokio::time::timeout(END_LIMIT, end).await.is_ok() {
-            return self.status();
-        }
-        // Something still runs there, and the user has left it.
-        let _ = self.channel.close().await;
-        self.is_connected = false;
-        0
     }
 }

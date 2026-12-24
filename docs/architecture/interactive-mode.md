@@ -9,8 +9,9 @@
 **Module Structure :**
 - `interactive/types.rs` - Type definitions and enums (142 lines)
 - `interactive/connection.rs` - Connection establishment (363 lines)
-- `interactive/single_node.rs` - Single node interactive mode (228 lines)
-- `interactive/multiplex.rs` - Multi-node multiplexing (331 lines)
+- `interactive/lines.rs` - Lines of the user, and the output that waits while a line is typed
+- `interactive/single_node.rs` - Single node interactive mode
+- `interactive/multiplex.rs` - Multi-node multiplexing
 - `interactive/commands.rs` - Command processing (152 lines)
 - `interactive/execution.rs` - Command execution (158 lines)
 - `interactive/utils.rs` - Helper functions (135 lines)
@@ -44,6 +45,14 @@ Interactive mode provides persistent shell sessions with single-node or multiple
  - Customizable prompts and prefixes
  - Color schemes and timestamps
  - CLI arguments override config values
+
+### Sessions That Read Lines
+
+Several hosts, and one host without a local terminal or with `-T`, get whole lines. `rustyline` blocks until it has one, so `LineReader` runs it in a thread of its own, and the session reads the output of the remote shells, SIGINT and the end of the shells meanwhile.
+
+- While a user types at the terminal, output waits in `Screen` until the line is complete, up to 1 MiB. Then the remote shells wait. Without a terminal, output is printed at once.
+- A line is sent while the output is read, because a shell whose output nobody reads may take no input.
+- If the session ends while the user types, the terminal gets its mode back, and the thread ends with the process.
 
 ## PTY Implementation Design
 
@@ -115,7 +124,6 @@ All timeouts and buffer sizes have been carefully chosen based on empirical test
 
 **Channel and Buffer Sizing:**
 - **PTY Message Channel**: 256 messages - Handles burst I/O without delays (~16KB memory)
-- **SSH Output Channel**: 128 messages - Smooths bursty shell command output
 - **Session Switch Channel**: 32 messages - Sufficient for user switching actions
 - **Resize Signal Channel**: 16 messages - Handles rapid window resizing events
 

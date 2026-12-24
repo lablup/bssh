@@ -32,6 +32,7 @@ pub mod rank_detector;
 pub use connection_manager::download_dir_from_node;
 pub(crate) use ctrl_c::{CtrlC, Jobs, wait_for};
 pub use exit_strategy::ExitCodeStrategy;
+pub(crate) use line_buffer::LineBuffer;
 pub use output_mode::{OutputMode, is_tty, should_use_colors};
 pub(crate) use output_writer::Descriptor;
 pub use output_writer::StdoutClosed;

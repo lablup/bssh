@@ -17,6 +17,7 @@
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::signal;
 use tracing::{debug, info};
 
@@ -28,6 +29,15 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// Check if an interrupt signal has been received
 pub fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
+}
+
+/// Wait until an interrupt signal has been received
+pub async fn interrupted() {
+    /// Short enough that nobody notices it after Ctrl+C.
+    const INTERVAL: Duration = Duration::from_millis(50);
+    while !is_interrupted() {
+        tokio::time::sleep(INTERVAL).await;
+    }
 }
 
 /// Reset the interrupt flag

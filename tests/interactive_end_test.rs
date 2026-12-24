@@ -18,7 +18,8 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt as _;
+use std::process::{ChildStdin, Command, Stdio};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -36,6 +37,10 @@ use terminal::{RUN_CLIENT, Reply, Workspace};
 
 /// `hosts` are names and ports. The files are those of the first server.
 fn interactive(files: &Files, hosts: &[(&str, u16)]) -> Command {
+    interactive_with(files, hosts, &[])
+}
+
+fn interactive_with(files: &Files, hosts: &[(&str, u16)], options: &[&str]) -> Command {
     let hosts: Vec<_> = hosts
         .iter()
         .map(|(host, port)| format!("{USER}@{host}:{port}"))
@@ -46,6 +51,7 @@ fn interactive(files: &Files, hosts: &[(&str, u16)]) -> Command {
     bssh.env("TERM", "xterm")
         .args(["-F", "/dev/null", "-o", &known_hosts])
         .args(["-o", "StrictHostKeyChecking=no", "-i", &files.text("id")])
+        .args(options)
         .args(["-H", &hosts.join(","), "interactive"]);
     bssh
 }
@@ -113,6 +119,113 @@ fn one_host_without_a_terminal_has_the_status_of_its_shell() {
     }
 }
 
+/// With a pipe for the input, which stays open until it is dropped.
+fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
+    let mut client = interactive(&server.files, hosts);
+    client.stdin(Stdio::piped());
+    // SAFETY: `signal` may be called after `fork`.
+    unsafe {
+        client.pre_exec(|| {
+            // Who starts the tests may ignore it.
+            nix::libc::signal(nix::libc::SIGINT, nix::libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut client = Running::start(client);
+    let stdin = client.process.stdin.take().unwrap();
+    (client, stdin)
+}
+
+/// As with `ssh`, the end of the input does not cut off what still runs.
+#[test]
+fn a_busy_shell_ends_after_its_input() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for (hosts, status) in [(&hosts[..1], 7), (&hosts, 0)] {
+        for leave in ["", "exit\n"] {
+            let (client, mut stdin) = with_pipe(&server, hosts);
+            let input = format!("sleep 6; echo d''one; test -n '{leave}' || exit 7\n{leave}");
+            stdin.write_all(input.as_bytes()).unwrap();
+            drop(stdin);
+            let output = client.finish();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(shown.matches("done\n").count(), hosts.len(), "{shown}");
+            let status = if leave.is_empty() { status } else { 0 };
+            assert_eq!(output.status.code(), Some(status), "{shown}");
+        }
+    }
+}
+
+/// The output does not wait for the next line, and nothing of it gets lost.
+#[test]
+fn output_is_shown_while_the_input_waits() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for hosts in [&hosts[..1], &hosts] {
+        let (mut client, mut stdin) = with_pipe(&server, hosts);
+        // In many small pieces.
+        let pieces = "i=0; while [ $i -lt 300 ]; do echo piece $i; i=$((i+1)); sleep 0.01; done";
+        writeln!(stdin, "{pieces}; echo d''one").unwrap();
+        client.wait_for("the output", |client| {
+            client.stdout.text().matches("done\n").count() == hosts.len()
+        });
+        writeln!(stdin, "echo sec''ond").unwrap();
+        client.wait_for("the next output", |client| {
+            client.stdout.text().matches("second\n").count() == hosts.len()
+        });
+        writeln!(stdin, "exit 7").unwrap();
+        let output = client.finish();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        for piece in 0..300 {
+            let line = format!("piece {piece}\n");
+            assert_eq!(shown.matches(&line).count(), hosts.len(), "{piece}");
+        }
+        assert_eq!(output.status.code(), Some(7), "{shown}");
+        drop(stdin);
+    }
+}
+
+/// A shell that waits until its output is read takes no input meanwhile.
+#[test]
+fn much_input_and_output_at_once() {
+    let server = Server::start(json!({}));
+    let (client, mut stdin) = with_pipe(&server, &both_names(&server)[..1]);
+    let line = format!("{}\n", "x".repeat(1023));
+    let lines = 12 * 1024;
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(b"cat\n").unwrap();
+        for _ in 0..lines {
+            stdin.write_all(line.as_bytes()).unwrap();
+        }
+    });
+    let output = client.finish();
+    writer.join().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let copied = output.stdout.iter().filter(|byte| **byte == b'x').count();
+    assert!(copied >= lines * 1023, "{copied}");
+}
+
+#[test]
+fn sigint_ends_a_session_without_a_terminal() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for hosts in [&hosts[..1], &hosts] {
+        for has_input in [true, false] {
+            let (mut client, mut stdin) = with_pipe(&server, hosts);
+            writeln!(stdin, "echo st''arted; sleep 100").unwrap();
+            let stdin = has_input.then_some(stdin);
+            client.wait_for("the shells", |client| {
+                client.stdout.text().matches("started\n").count() == hosts.len()
+            });
+            let pid = Pid::from_raw(i32::try_from(client.process.id()).unwrap());
+            kill(pid, Signal::SIGINT).unwrap();
+            let status = client.finish().status.code();
+            assert_eq!(status, Some(130), "{has_input}: {}", hosts.len());
+            drop(stdin);
+        }
+    }
+}
+
 /// The user has seen the failures of single commands.
 #[tokio::test(flavor = "multi_thread")]
 async fn several_hosts_get_each_line_until_the_user_leaves() {
@@ -168,6 +281,22 @@ async fn several_hosts_end_with_their_shells() {
         let output = at_terminal(client, vec![type_at("bssh> ", end)], status).await;
         assert_eq!(output.matches("] last").count(), 2, "{output}");
         assert!(output.contains("All nodes disconnected"), "{output}");
+    }
+}
+
+/// Nobody has to press a key to learn that the shells are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_at_a_terminal_ends_as_soon_as_its_shells() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    // Without a remote terminal, one host gets whole lines as well.
+    for (hosts, options) in [(&hosts[..1], &["-T"][..]), (&hosts, &[])] {
+        let client = interactive_with(&server.files, hosts, options);
+        let question = if hosts.len() == 1 { "quit." } else { "bssh> " };
+        // Long after the next prompt.
+        let end = type_at(question, "sleep 2; echo l''ast; exit 3\n");
+        let output = at_terminal(client, vec![end], 3).await;
+        assert_eq!(output.matches("last\r\n").count(), hosts.len(), "{output}");
     }
 }
 

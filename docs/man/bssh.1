@@ -2747,7 +2747,10 @@ Main rank failed with this exit code
 with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
 main rank if all shells have ended, and with 255 if no host can be connected or all
 connections are lost. With one host and redirected input, it ends with the exit code of the
-remote shell, or with 0 if the shell is still busy 5 seconds after the end of the input.
+remote shell. Ctrl+C at a running command, or SIGINT, ends it with 130. After the end of a
+redirected input, it waits until the remote shells have ended, as
+.BR ssh (1)
+does.
 
 .SS Largest Exit Code (--any-failure)
 With
