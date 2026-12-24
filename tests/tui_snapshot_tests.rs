@@ -389,6 +389,26 @@ fn test_split_view_four_nodes() {
 }
 
 #[test]
+fn the_split_view_shows_the_end_of_long_lines() {
+    let mut manager = create_simple_test_manager();
+    let (sender, receiver) = mpsc::channel(1);
+    manager.add_stream(Node::new("long".into(), 22, "user".into()), receiver);
+    let output = format!("start {}\n{}end", "short\n".repeat(50), "x ".repeat(5000));
+    sender
+        .try_send(CommandOutput::StdOut(output.into_bytes().into()))
+        .unwrap();
+    manager.poll_all();
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| bssh::ui::tui::views::split::render(f, &manager, &[0, 3]))
+        .unwrap();
+    let output = buffer_to_string(terminal.backend().buffer());
+    assert!(output.contains("x end"), "{output}");
+    assert!(!output.contains("short"), "{output}");
+}
+
+#[test]
 fn test_split_view_single_node_error() {
     // Test split view with only 1 node (should show error)
     let backend = TestBackend::new(80, 24);

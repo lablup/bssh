@@ -29,6 +29,8 @@ pub mod views;
 use crate::executor::MultiNodeStreamManager;
 use crate::ssh::tokio_client::login_prompt::{prompt_is_due, try_lock_terminal};
 use crate::utils::get_log_buffer;
+#[cfg(unix)]
+use crate::utils::tty::{ENDING, SignalWatch};
 use anyhow::Result;
 use app::{TuiApp, ViewMode};
 use log_buffer::LogBuffer;
@@ -85,23 +87,66 @@ pub async fn run_tui_with_log_buffer(
 }
 
 /// The terminal while the TUI uses it. Dropping it restores the terminal and
-/// then, because fields are dropped in order, passes the turn on.
+/// then, because fields are dropped in order, lets signals take effect and
+/// passes the turn on.
 struct Screen {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
     _guard: TerminalGuard,
+    signals: EndingSignals,
     _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Screen {
     fn enter(turn: tokio::sync::MutexGuard<'static, ()>) -> Result<Self> {
+        let signals = EndingSignals::hold();
         let guard = TerminalGuard::new()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         terminal.hide_cursor()?;
         Ok(Self {
             terminal,
             _guard: guard,
+            signals,
             _turn: turn,
         })
+    }
+}
+
+/// Holds back the signals that end the process, which would otherwise leave the
+/// user's shell in raw mode and on the alternate screen.
+#[cfg(unix)]
+struct EndingSignals(Option<SignalWatch>);
+
+#[cfg(unix)]
+impl EndingSignals {
+    fn hold() -> Self {
+        Self(Some(SignalWatch::install(&ENDING)))
+    }
+
+    fn have_arrived(&self) -> bool {
+        self.0.as_ref().is_some_and(SignalWatch::has_caught)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EndingSignals {
+    fn drop(&mut self) {
+        if let Some(signals) = self.0.take() {
+            let _ = signals.release_and_raise();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct EndingSignals;
+
+#[cfg(not(unix))]
+impl EndingSignals {
+    fn hold() -> Self {
+        Self
+    }
+
+    fn have_arrived(&self) -> bool {
+        false
     }
 }
 
@@ -130,6 +175,14 @@ async fn run_event_loop(
 
         // Check if there are new log entries
         let log_changed = app.check_log_updates();
+
+        // Such a signal usually ends the process here.
+        if screen
+            .as_ref()
+            .is_some_and(|screen| screen.signals.have_arrived())
+        {
+            screen = None;
+        }
 
         // Connections may still have to ask for a password or a code. The TUI
         // would take the keys typed in reply, so it leaves the screen until
