@@ -69,7 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - `GSSAPIAuthentication yes`, which most Linux distributions set for all hosts, is reported only with `-v`. Options that only change a feature that is off, such as `ForwardX11Trusted` without `ForwardX11`, and `no` for a feature that bssh does not have, are not reported (#401).
 - The README and man page state that `IdentityAgent` and `FingerprintHash` are parsed but not applied yet (#384).
-- Library: `Error` has the variants `HostKeyTooSmall` and `RsaKeyTooSmall`, and `SshConnectionConfig` has the public field `required_rsa_size`, which code that lists all fields has to set (#407).
+- Library: `Error` has the variants `HostKeyTooSmall`, `RsaKeyTooSmall` and `KeyEncryptionUnsupported`, and `SshConnectionConfig` has the public field `required_rsa_size`, which code that lists all fields has to set (#407).
 
 ### Bug Fixes
 
@@ -212,6 +212,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The TUI stays usable with large outputs that have very long lines or many characters without a width. The split view could need more than a second for each update. It now also shows the end of the last line if this line is long, and breaks lines as the other views do. A row with emoji is no longer cut at its end (#403).
 - SIGTERM, SIGHUP and SIGINT restore the terminal when they end the TUI. The shell was left in raw mode on the alternate screen (#403).
 - Library: `ExitCodeStrategy::LargestExitCode` and `utils::diagnostics::restore_ctrl_c` are new, and `ExecuteCommandParams` has a new public field `any_failure`, which code that builds the struct has to set. The render functions of the detail and the diff view return the row that they show at the top, and `TuiApp` has the new field `diff_scroll` (#403).
+- **Encrypted keys in the PKCS#8 format (`BEGIN ENCRYPTED PRIVATE KEY`) work.** They failed with `unexpected ASN.1 DER tag`, and bssh did not ask for the passphrase. It now reads what `openssl` and `ssh-keygen -m PKCS8` write: RSA, ECDSA and Ed25519 keys with AES-CBC or 3DES and PBKDF2 or scrypt. A key with another encryption, also in the older PEM formats, is named together with the command that converts it, and the next key is tried. The time and memory that a file can ask for have a limit (#407).
+- ECDSA keys that `ssh-keygen -m PKCS8` of macOS wrote can be read, also without encryption. They describe their curve instead of naming it (#407).
+- A key file that cannot be read, or whose passphrase was wrong, is named when the login goes on with the next key or method, as in `Load key "/home/user/.ssh/id_rsa": Could not read key`. It was passed over without a message (#407).
 - An encrypted key no longer ends the login when there is neither a terminal nor an askpass program to ask for its passphrase. It is skipped, and the next key or method is tried, as in OpenSSH. The same applies to a security key that needs a PIN (#389).
 - A login that fails after passwords or keyboard-interactive prompts were skipped, because nobody could be asked, says so and names `SSH_ASKPASS`, without `-v` (#389).
 - A terminal that is closed during a question cancels it. On macOS, an empty answer used to be sent (#389).

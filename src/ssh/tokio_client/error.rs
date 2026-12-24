@@ -219,6 +219,10 @@ pub enum Error {
         key: String,
         problem: RsaSizeProblem,
     },
+    /// bssh cannot decrypt a private key, whatever the passphrase is. `key` is its
+    /// file.
+    #[error("The key {key} is not used: {reason}. This converts it: ssh-keygen -p -f FILE")]
+    KeyEncryptionUnsupported { key: String, reason: String },
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
     #[error("SSH authentication policy rejected the configured credential: {0}")]
@@ -608,6 +612,7 @@ impl Error {
                 | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
                 | Self::RsaKeyTooSmall { .. }
+                | Self::KeyEncryptionUnsupported { .. }
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }

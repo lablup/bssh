@@ -65,6 +65,12 @@ pub fn write_as_pem(path: &Path, passphrase: &str) {
     write_again(path, passphrase, &["-m", "PEM"]);
 }
 
+/// Write the key in the file `path` in the PKCS#8 format, which does not show the
+/// public key if there is a passphrase. It has to be RSA or ECDSA.
+pub fn write_as_pkcs8(path: &Path, passphrase: &str) {
+    write_again(path, passphrase, &["-m", "PKCS8"]);
+}
+
 fn write_again(path: &Path, passphrase: &str, options: &[&str]) {
     let output = program("ssh-keygen")
         .args(["-q", "-p", "-P", "", "-N", passphrase])

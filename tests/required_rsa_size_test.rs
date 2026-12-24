@@ -579,16 +579,23 @@ async fn a_small_key_is_not_offered_however_it_is_named() {
 /// may be of another key. bssh has to look at the private key then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_private_key_is_found_behind_another_public_key() {
-    for (is_encrypted, other) in [(false, true), (true, true), (true, false)] {
+    type Write = fn(&std::path::Path, &str);
+    let (pem, pkcs8): (Write, Write) = (openssh::write_as_pem, openssh::write_as_pkcs8);
+    for (write_key, is_encrypted, other) in [
+        (pem, false, true),
+        (pem, true, true),
+        (pem, true, false),
+        (pkcs8, false, false),
+        (pkcs8, true, true),
+        (pkcs8, true, false),
+    ] {
         let server = host(&new_key()).await;
         let limit = "RequiredRSASize 2048\n PreferredAuthentications publickey";
         let hosts = [("one", server.port, limit)];
         let site = Site::new(&hosts, "");
         let identity = site.identity("small", key(1024));
-        openssh::write_as_pem(
-            &site.path("small"),
-            if is_encrypted { "secret" } else { "" },
-        );
+        let passphrase = if is_encrypted { "secret" } else { "" };
+        write_key(&site.path("small"), passphrase);
         if other {
             write_public(&site, "small.pub", key(2048));
         }

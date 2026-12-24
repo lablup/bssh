@@ -2821,6 +2821,14 @@ Files with the keys of known hosts. New keys go to the first one.
 .I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa
 Default SSH private keys (checked in order of preference). If a key is
 encrypted, bssh will prompt for the passphrase.
+.IP
+PKCS#8 files
+.RB ( "BEGIN ENCRYPTED PRIVATE KEY" )
+can be encrypted with AES-CBC or 3DES, with a key from PBKDF2 (up to 10,000,000 iterations) or scrypt (up to 32 MiB). In the older PEM formats
+.RB ( "BEGIN RSA PRIVATE KEY" )
+only RSA keys with AES-128-CBC can be read. A key with another encryption is named and not used.
+.B ssh\-keygen \-p \-f FILE
+converts it to the OpenSSH format.
 
 .TP
 .I $SSH_AUTH_SOCK

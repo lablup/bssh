@@ -43,6 +43,7 @@ use super::login_prompt::{
     ensure_available,
 };
 use super::login_wait::{ConnectionEnd, note_possible_question, take_turn};
+use crate::ssh::private_key;
 use crate::ssh::ssh_config::AddKeysToAgent;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
@@ -411,6 +412,27 @@ impl AuthMethod {
             } => Some(certificate_file_path),
             _ => None,
         }
+    }
+
+    /// What to say if `error` means that the private key could not be read.
+    fn load_problem(&self, error: &super::Error) -> Option<String> {
+        use russh::keys::{Error as KeyError, ssh_key};
+
+        let path = match self {
+            Self::PrivateKeyFile { key_file_path, .. }
+            | Self::PrivateKeyFileWithPolicy { key_file_path, .. }
+            | Self::OpenSshCertificateFile { key_file_path, .. } => key_file_path,
+            _ => return None,
+        };
+        let problem = match error {
+            super::Error::KeyEncryptionUnsupported { .. } => return Some(error.to_string()),
+            super::Error::KeyInvalid(KeyError::SshKey(ssh_key::Error::Crypto)) => {
+                "incorrect passphrase supplied to decrypt private key".to_string()
+            }
+            super::Error::KeyInvalid(problem) => problem.to_string(),
+            _ => return None,
+        };
+        Some(format!("Load key \"{}\": {problem}", escape_path(path)))
     }
 
     fn identity_description(&self) -> Option<String> {
@@ -875,15 +897,13 @@ async fn load_policy_private_key(
     allow_passphrase_prompt: bool,
     use_keychain: bool,
 ) -> Result<russh::keys::PrivateKey, super::Error> {
-    if let Some(passphrase) = key_pass {
-        return russh::keys::load_secret_key(key_file_path, Some(&passphrase))
-            .map_err(super::Error::KeyInvalid);
+    if key_pass.is_some() {
+        return private_key::load(key_file_path, key_pass.as_ref()).await;
     }
 
-    match russh::keys::load_secret_key(key_file_path, None) {
-        Ok(key) => return Ok(key),
-        Err(russh::keys::Error::KeyIsEncrypted) => {}
-        Err(error) => return Err(super::Error::KeyInvalid(error)),
+    match private_key::load(key_file_path, None).await {
+        Err(super::Error::KeyInvalid(russh::keys::Error::KeyIsEncrypted)) => {}
+        result => return result,
     }
 
     // BatchMode must reject before even consulting macOS Keychain: a locked
@@ -980,7 +1000,7 @@ where
     SF: std::future::Future<Output = Result<(), super::Error>>,
 {
     if let Some(passphrase) = cached_passphrase {
-        match russh::keys::load_secret_key(key_file_path, Some(&passphrase)) {
+        match private_key::load(key_file_path, Some(&passphrase)).await {
             Ok(key) => return Ok(key),
             Err(error) => tracing::warn!(
                 "Stored Keychain passphrase could not decrypt '{}': {error}; prompting for a replacement",
@@ -990,8 +1010,7 @@ where
     }
 
     let passphrase = prompt().await?;
-    let key = russh::keys::load_secret_key(key_file_path, Some(&passphrase))
-        .map_err(super::Error::KeyInvalid)?;
+    let key = private_key::load(key_file_path, Some(&passphrase)).await?;
     if let Err(error) = store(passphrase).await {
         tracing::warn!(
             "Failed to store passphrase for '{}' in Keychain: {error}",
@@ -2016,6 +2035,11 @@ async fn run_plan<H: Handler>(
             ) {
                 unasked.push(error.to_string());
             }
+            // OpenSSH also names a key that it cannot load.
+            if let Some(problem) = plan[index].load_problem(&error) {
+                crate::utils::diagnostics::write_warning_line_once(&problem);
+                unasked.push(problem);
+            }
         }
         break;
     }
@@ -2064,6 +2088,7 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
             | super::Error::KeyboardInteractiveNotOffered
             | super::Error::KeyAuthFailed
             | super::Error::RsaKeyTooSmall { .. }
+            | super::Error::KeyEncryptionUnsupported { .. }
             | super::Error::KeyInvalid(_)
             | super::Error::KeyPassphrasePromptDisabled { .. }
             | super::Error::KeyPassphraseUnavailable { .. }
@@ -2099,9 +2124,7 @@ async fn authenticate_single<H: Handler>(
             Ok(session.record(result, super::Error::PasswordWrong))
         }
         AuthMethod::PrivateKey { key_data, key_pass } => {
-            let cprivk =
-                russh::keys::decode_secret_key(&key_data, key_pass.as_ref().map(|p| &***p))
-                    .map_err(super::Error::KeyInvalid)?;
+            let cprivk = private_key::decode(key_data, key_pass).await?;
             let public_key = cprivk.public_key().key_data().clone();
             ensure_usable(session, &public_key)?;
             let result = handle
@@ -2119,9 +2142,7 @@ async fn authenticate_single<H: Handler>(
             key_file_path,
             key_pass,
         } => {
-            let cprivk =
-                russh::keys::load_secret_key(key_file_path, key_pass.as_ref().map(|p| &***p))
-                    .map_err(super::Error::KeyInvalid)?;
+            let cprivk = private_key::load(&key_file_path, key_pass.as_ref()).await?;
             let public_key = cprivk.public_key().key_data().clone();
             ensure_usable(session, &public_key)?;
             let result = handle
