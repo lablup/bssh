@@ -29,12 +29,14 @@ use super::types::{InteractiveCommand, InteractiveResult};
 
 impl InteractiveCommand {
     /// Main entry point for interactive session execution
-    pub async fn execute(self) -> Result<InteractiveResult> {
-        let use_raw_session = self.should_use_raw_session()?;
-
+    pub async fn execute(mut self) -> Result<InteractiveResult> {
         // SSH-compatible shells always use the raw byte-stream runner. Regular
         // bssh interactive sessions retain their traditional line UI fallback.
-        if use_raw_session {
+        // The keys can go to one remote shell only, so several hosts always get
+        // whole lines.
+        let has_one_host = self.single_node || self.nodes.len() == 1;
+        if has_one_host && self.should_use_raw_session()? {
+            self.single_node = true;
             self.execute_with_pty().await
         } else {
             // Use traditional rustyline-based interactive mode (existing implementation)

@@ -126,43 +126,32 @@ impl NodeSession {
         Ok(())
     }
 
-    /// Read available output from this node
+    /// Read available output from this node. `None` if there is none now, or if
+    /// the session has ended, which `is_connected` tells.
     pub async fn read_output(&mut self) -> Result<Option<String>> {
         // SSH channel read timeout design:
         // - 100ms prevents blocking while waiting for output
         // - Short enough to maintain interactive responsiveness
         // - Allows polling loop to check for other events (shutdown, input)
         const SSH_OUTPUT_READ_TIMEOUT_MS: u64 = 100;
-        match tokio::time::timeout(
-            Duration::from_millis(SSH_OUTPUT_READ_TIMEOUT_MS),
-            self.channel.wait(),
-        )
-        .await
-        {
-            Ok(Some(msg)) => match msg {
-                russh::ChannelMsg::Data { ref data } => {
-                    Ok(Some(String::from_utf8_lossy(data).to_string()))
+        let next = async {
+            loop {
+                match self.channel.wait().await {
+                    Some(
+                        russh::ChannelMsg::Data { data }
+                        | russh::ChannelMsg::ExtendedData { data, ext: 1 },
+                    ) => return Some(String::from_utf8_lossy(&data).to_string()),
+                    // The connection may also end without any of them.
+                    None | Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) => return None,
+                    Some(_) => {}
                 }
-                russh::ChannelMsg::ExtendedData { ref data, ext } => {
-                    if ext == 1 {
-                        // stderr
-                        Ok(Some(String::from_utf8_lossy(data).to_string()))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                russh::ChannelMsg::Eof => {
-                    self.is_connected = false;
-                    Ok(None)
-                }
-                russh::ChannelMsg::Close => {
-                    self.is_connected = false;
-                    Ok(None)
-                }
-                _ => Ok(None),
-            },
-            Ok(None) => Ok(None),
-            Err(_) => Ok(None), // Timeout, no data available
-        }
+            }
+        };
+        let timeout = Duration::from_millis(SSH_OUTPUT_READ_TIMEOUT_MS);
+        let Ok(output) = tokio::time::timeout(timeout, next).await else {
+            return Ok(None);
+        };
+        self.is_connected = output.is_some();
+        Ok(output)
     }
 }
