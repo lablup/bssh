@@ -445,21 +445,36 @@ impl SftpHandler {
         root_dir: Option<&Path>,
         cwd: &Path,
     ) -> Result<PathBuf, SftpError> {
-        let requested = Path::new(path);
+        let resolved = Self::resolve_lexically(path, root_dir, cwd)?;
+        Self::ensure_inside(root_dir, &resolved, &resolved)?;
+        Ok(resolved)
+    }
 
-        let resolved = match root_dir {
-            Some(root) => resolve_chroot(requested, root)?,
-            None => return Ok(resolve_no_chroot(requested, cwd)),
-        };
+    /// The path without a look at links on the disk.
+    fn resolve_lexically(
+        path: &str,
+        root_dir: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<PathBuf, SftpError> {
+        match root_dir {
+            Some(root) => resolve_chroot(Path::new(path), root),
+            None => Ok(resolve_no_chroot(Path::new(path), cwd)),
+        }
+    }
 
-        // Links inside the root may lead out of it, which the text of the path
-        // does not show.
-        let root = root_dir.expect("chroot branch implies Some(root)");
-        if resolve_inside(root, &resolved).is_none() {
+    /// Links inside the root may lead out of it, which the text of a path does
+    /// not show. Refuse `requested` if `place` is outside.
+    fn ensure_inside(
+        root_dir: Option<&Path>,
+        place: &Path,
+        requested: &Path,
+    ) -> Result<(), SftpError> {
+        if let Some(root) = root_dir
+            && resolve_inside(root, place).is_none()
+        {
             tracing::warn!(
                 event = "symlink_escape_attempt",
-                requested = %path,
-                resolved = %resolved.display(),
+                requested = %requested.display(),
                 root = %root.display(),
                 "Security: symlink escape attempt blocked"
             );
@@ -467,7 +482,19 @@ impl SftpHandler {
                 "Access denied: path outside root",
             ));
         }
+        Ok(())
+    }
 
+    /// Resolve the path of a request that works with a link itself and does not
+    /// follow it. The link may lead anywhere, but must be inside the root.
+    fn resolve_link(&self, path: &str) -> Result<PathBuf, SftpError> {
+        let root = self.root_dir.as_deref();
+        let resolved = Self::resolve_lexically(path, root, &self.cwd)?;
+        let directory = match resolved.parent() {
+            Some(parent) if root != Some(&resolved) => parent,
+            _ => &resolved,
+        };
+        Self::ensure_inside(root, directory, &resolved)?;
         Ok(resolved)
     }
 
@@ -1015,7 +1042,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
 
         async move {
             let path = resolved?;
@@ -1179,7 +1206,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
         let user = self.user_info.username.clone();
 
         async move {
@@ -1209,8 +1236,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         oldpath: String,
         newpath: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let old_resolved = self.resolve_path(&oldpath);
-        let new_resolved = self.resolve_path(&newpath);
+        let old_resolved = self.resolve_link(&oldpath);
+        let new_resolved = self.resolve_link(&newpath);
         let user = self.user_info.username.clone();
 
         async move {
@@ -1302,7 +1329,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
         let root_dir = self.root_dir.clone();
 
         async move {
@@ -1315,25 +1342,23 @@ impl russh_sftp::server::Handler for SftpHandler {
             // way OpenSSH does.
             let safe_target = match (root_dir.as_ref(), target.is_absolute()) {
                 (Some(root), true) => {
-                    let resolved_target =
-                        if let Ok(canonical) = tokio::fs::canonicalize(&target).await {
-                            canonical
-                        } else {
-                            target.clone()
-                        };
-
-                    if !resolved_target.starts_with(root) {
-                        tracing::warn!(
-                            symlink = %path.display(),
-                            target = %resolved_target.display(),
-                            "readlink: Symlink target outside root, redacting"
-                        );
-                        PathBuf::from("[target outside root]")
-                    } else {
-                        resolved_target
-                            .strip_prefix(root)
-                            .map(PathBuf::from)
-                            .unwrap_or(target)
+                    let real = |path: &Path| std::fs::canonicalize(path).ok();
+                    let roots = [Some(root.clone()), real(root)];
+                    let targets = [Some(target.clone()), real(&target)];
+                    let inside = targets.iter().flatten().find_map(|target| {
+                        let mut roots = roots.iter().flatten();
+                        roots.find_map(|root| target.strip_prefix(root).ok())
+                    });
+                    match inside {
+                        Some(inside) => Path::new("/").join(inside),
+                        None => {
+                            tracing::warn!(
+                                symlink = %path.display(),
+                                target = %target.display(),
+                                "readlink: Symlink target outside root, redacting"
+                            );
+                            PathBuf::from("[target outside root]")
+                        }
                     }
                 }
                 // Without chroot, or for relative targets: pass the link
@@ -1370,7 +1395,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         linkpath: String,
         targetpath: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let link_resolved = self.resolve_path(&linkpath);
+        let link_resolved = self.resolve_link(&linkpath);
         let user = self.user_info.username.clone();
         let root_dir = self.root_dir.clone();
         let cwd = self.cwd.clone();

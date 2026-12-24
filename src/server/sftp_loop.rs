@@ -131,6 +131,13 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+/// The memory that a queued frame takes. Its place in the queue and its
+/// allocation count as well, because many frames can be small or empty.
+fn memory_of(frame: &Bytes) -> usize {
+    const OVERHEAD: usize = 64;
+    frame.len() + OVERHEAD
+}
+
 /// Read one length-prefixed SFTP frame, rejecting frames above `max_length`.
 async fn read_packet<S: AsyncRead + Unpin>(
     stream: &mut S,
@@ -367,7 +374,7 @@ pub(crate) async fn serve<S, H, F>(
             // desynchronized, so reading on would only misparse what follows
             // (the same fix as russh-sftp 4.0, upstream issue #104).
             let stop = item.is_err();
-            let len = item.as_ref().map_or(0, Bytes::len);
+            let len = item.as_ref().map_or(0, memory_of);
             if reader_gate.queued.fetch_add(len, Ordering::SeqCst) + len > budget {
                 // Only reachable while responses are blocked: the client
                 // keeps sending without reading its replies.
@@ -381,10 +388,10 @@ pub(crate) async fn serve<S, H, F>(
         }
     });
 
-    // Return a dequeued item's framed length to the byte budget.
+    // Return the memory of a dequeued item to the byte budget.
     let release = |item: &Result<Bytes, ReadError>| {
         if let Ok(bytes) = item {
-            gate.release(bytes.len());
+            gate.release(memory_of(bytes));
         }
     };
     let mut write_half = ResponseWriter {
@@ -1217,6 +1224,28 @@ mod tests {
             "every READ must be answered"
         );
 
+        session.await.unwrap();
+    }
+
+    /// Frames without content take memory as well.
+    #[tokio::test]
+    async fn empty_frames_count_for_the_backlog() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let cfg = Config {
+            read_ahead_bytes: 256,
+            max_buffered_request_bytes: 16 * 1024,
+            ..Config::default()
+        };
+        let (mut client, server) = tokio::io::duplex(8192);
+        let session = tokio::spawn(async move {
+            let mut handler = MockHandler { shared };
+            serve(server, &mut handler, &cfg, |_| std::future::ready(())).await;
+        });
+        // Nobody reads the replies.
+        let flood = async { while client.write_all(&[0; 4 * 256]).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(30), flood)
+            .await
+            .expect("the server takes any number of frames");
         session.await.unwrap();
     }
 

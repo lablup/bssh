@@ -510,7 +510,7 @@ impl ScpHandler {
                 root = %root.display(),
                 "Security: symlink escape attempt blocked"
             );
-            anyhow::anyhow!("Access denied: path outside root")
+            anyhow::anyhow!("Access denied: symlink target outside root")
         })
     }
 
@@ -585,8 +585,8 @@ impl ScpHandler {
                 Ok(Some(line)) => line,
                 Ok(None) => break, // EOF
                 Err(e) => {
-                    tracing::warn!("Error reading SCP command: {}", e);
-                    break;
+                    self.send_error(output, &e.to_string()).await?;
+                    return Err(e);
                 }
             };
 
@@ -650,11 +650,12 @@ impl ScpHandler {
                     }
                     self.send_ok(output).await?;
                 }
-                SCP_WARNING | SCP_ERROR => {
-                    // Error from client
-                    tracing::warn!("SCP client error: {}", line);
-                    break;
+                SCP_WARNING => {
+                    // The client could not open a file and goes on with the next.
+                    tracing::warn!("SCP client error: {}", &line[1..]);
+                    self.is_incomplete = true;
                 }
+                SCP_ERROR => anyhow::bail!("Client error: {}", &line[1..]),
                 _ => {
                     tracing::warn!("Unknown SCP command: {:?}", line);
                     self.send_error(output, "Unknown command").await?;

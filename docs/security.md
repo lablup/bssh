@@ -266,7 +266,8 @@ way:
   never the host file.
 - `..` traversal is clamped at the chroot boundary and can never escape.
 - Symlinks are followed before a file is opened, also when they lead to a place
-  that does not exist yet, and the result must be inside `root`. An absolute
+  that does not exist yet, and the result must be inside `root`. SFTP requests
+  that remove, rename or show a symlink itself do not follow it. An absolute
   SFTP symlink target is itself re-anchored under `root`.
 - The server checks a path and then opens it. It does not use `chroot(2)`, so
   the directory must not be changed at the same time by other programs of

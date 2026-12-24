@@ -914,9 +914,16 @@ async fn scp_goes_on_after_a_file_that_the_client_cannot_read() {
     assert_eq!(status, Some(1));
     assert_eq!(std::fs::read(server.home().join("good")).unwrap(), b"abc");
 
-    let input = b"C0644 3 bad\nabc\x02lost\n";
-    let (status, _) = upload(&handle, "-t .", input.to_vec()).await;
+    let input = b"\x01no such file\nC0644 3 next\nabc\0";
+    let (status, answers) = upload(&handle, "-t .", input.to_vec()).await;
+    assert_eq!(answers, vec![0; 3]);
     assert_eq!(status, Some(1));
+    assert_eq!(std::fs::read(server.home().join("next")).unwrap(), b"abc");
+
+    for input in [&b"C0644 3 bad\nabc\x02lost\n"[..], b"\x02lost\n"] {
+        let (status, _) = upload(&handle, "-t .", input.to_vec()).await;
+        assert_eq!(status, Some(1));
+    }
 }
 
 /// A name with a line break is one name for the client, as with OpenSSH.
@@ -998,6 +1005,17 @@ async fn scp_and_sftp_stay_inside_their_root() {
         assert!(sftp.metadata(name).await.is_err(), "{name}");
     }
     sftp.create("dir/inside").await.unwrap();
+
+    // Requests for a link itself do not follow it.
+    assert_eq!(sftp.read_link("dir/top").await.unwrap(), "/");
+    let target = sftp.read_link("dir/link").await.unwrap();
+    assert_eq!(target, "[target outside root]");
+    sftp.rename("dir/file", "dir/renamed").await.unwrap();
+    for name in ["dir/link", "dir/new", "dir/renamed"] {
+        let metadata = sftp.symlink_metadata(name).await.unwrap();
+        assert!(metadata.is_symlink(), "{name}");
+        sftp.remove_file(name).await.unwrap();
+    }
 
     let names: Vec<_> = std::fs::read_dir(&other).unwrap().collect();
     assert_eq!(names.len(), 1, "{names:?}");
