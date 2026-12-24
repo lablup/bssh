@@ -18,7 +18,9 @@
 
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
-use bssh::server::config::{ServerFileConfig, generate_config_template, load_config};
+use bssh::server::config::{
+    ServerFileConfig, default_config_file, generate_config_template, load_config,
+};
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
@@ -161,10 +163,16 @@ async fn run_server(cli: &Cli) -> Result<()> {
         load_config(Some(config_path))
             .with_context(|| format!("Failed to load config from {}", config_path.display()))?
     } else {
-        load_config(None).unwrap_or_else(|_| {
-            tracing::warn!("No configuration file found, using defaults");
-            ServerFileConfig::default()
-        })
+        match (load_config(None), default_config_file()) {
+            (Ok(config), _) => config,
+            (Err(error), Some(path)) => {
+                return Err(error.context(format!("Failed to load config from {}", path.display())));
+            }
+            (Err(_), None) => {
+                tracing::warn!("No configuration file found, using defaults");
+                ServerFileConfig::default()
+            }
+        }
     };
 
     // Apply CLI overrides

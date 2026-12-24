@@ -23,22 +23,23 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use russh::keys::ssh_key;
-use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
+use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use tokio::sync::RwLock;
-use zeroize::Zeroizing;
+use tokio_util::sync::CancellationToken;
 
 use super::auth::AuthProvider;
 use super::config::ServerConfig;
+use super::connections::PendingLogin;
 use super::exec::CommandExecutor;
+use super::program_io::{ChannelOutput, ClientInput, run_with_pipes};
 use super::pty::PtyConfig as PtyMasterConfig;
 use super::scp::{ScpCommand, ScpHandler};
 use super::security::AuthRateLimiter;
-use super::session::{
-    ChannelState, PtyConfig, SessionError, SessionId, SessionInfo, SessionManager,
-};
+use super::session::{ChannelState, PtyConfig, SessionId, SessionInfo, SessionManager};
 use super::sftp::SftpHandler;
-use super::shell::ShellSession;
+use super::shell::{ShellSession, run_shell_io, spawn_without_terminal};
+use crate::shared::auth_types::UserInfo;
 use crate::shared::rate_limit::RateLimiter;
 
 /// SSH handler for a single client connection.
@@ -70,136 +71,73 @@ pub struct SshHandler {
     /// Active channels for this connection.
     channels: HashMap<ChannelId, ChannelState>,
 
-    /// Whether this connection should be immediately rejected.
-    /// Set when IP access control denies the connection.
-    rejected: bool,
+    /// Counts this connection as one without a login.
+    pending_login: Option<PendingLogin>,
+
+    /// Number of attempts to log in.
+    auth_attempts: u32,
 }
 
 impl SshHandler {
     /// Create a new SSH handler for a client connection.
+    ///
+    /// # Errors
+    ///
+    /// The users of the configuration cannot be loaded.
     pub fn new(
         peer_addr: Option<SocketAddr>,
         config: Arc<ServerConfig>,
         sessions: Arc<RwLock<SessionManager>>,
-    ) -> Self {
-        let auth_provider = config.create_auth_provider();
-        // Rate limiter: allow burst of 5 attempts, refill 1 attempt per second
-        // Note: This creates a per-handler rate limiter. For production use,
-        // prefer with_rate_limiter() to share a rate limiter across handlers.
-        let rate_limiter = RateLimiter::with_simple_config(5, 1.0);
-
-        Self {
+    ) -> anyhow::Result<Self> {
+        let auth_provider = config.create_auth_provider()?;
+        Ok(Self::with_auth_provider(
             peer_addr,
             config,
             sessions,
             auth_provider,
-            rate_limiter,
-            auth_rate_limiter: None,
-            session_info: None,
-            channels: HashMap::new(),
-            rejected: false,
-        }
-    }
-
-    /// Create a new SSH handler with a shared rate limiter.
-    ///
-    /// This is the preferred constructor for production use as it shares
-    /// the rate limiter across all handlers, providing server-wide rate limiting.
-    pub fn with_rate_limiter(
-        peer_addr: Option<SocketAddr>,
-        config: Arc<ServerConfig>,
-        sessions: Arc<RwLock<SessionManager>>,
-        rate_limiter: RateLimiter<String>,
-    ) -> Self {
-        let auth_provider = config.create_auth_provider();
-
-        Self {
-            peer_addr,
-            config,
-            sessions,
-            auth_provider,
-            rate_limiter,
-            auth_rate_limiter: None,
-            session_info: None,
-            channels: HashMap::new(),
-            rejected: false,
-        }
-    }
-
-    /// Create a new SSH handler with shared rate limiters including auth ban support.
-    ///
-    /// This is the preferred constructor for production use as it shares
-    /// both rate limiters across all handlers, providing server-wide rate limiting
-    /// and fail2ban-like functionality.
-    pub fn with_rate_limiters(
-        peer_addr: Option<SocketAddr>,
-        config: Arc<ServerConfig>,
-        sessions: Arc<RwLock<SessionManager>>,
-        rate_limiter: RateLimiter<String>,
-        auth_rate_limiter: AuthRateLimiter,
-    ) -> Self {
-        let auth_provider = config.create_auth_provider();
-
-        Self {
-            peer_addr,
-            config,
-            sessions,
-            auth_provider,
-            rate_limiter,
-            auth_rate_limiter: Some(auth_rate_limiter),
-            session_info: None,
-            channels: HashMap::new(),
-            rejected: false,
-        }
+        ))
     }
 
     /// Create a new SSH handler with a custom auth provider.
     ///
-    /// This is useful for testing or when you need a different auth provider.
+    /// It limits only its own attempts to log in, until
+    /// [`Self::with_rate_limiters`] is called.
     pub fn with_auth_provider(
         peer_addr: Option<SocketAddr>,
         config: Arc<ServerConfig>,
         sessions: Arc<RwLock<SessionManager>>,
         auth_provider: Arc<dyn AuthProvider>,
     ) -> Self {
-        let rate_limiter = RateLimiter::with_simple_config(5, 1.0);
-
         Self {
             peer_addr,
             config,
             sessions,
             auth_provider,
-            rate_limiter,
+            // A burst of 5 attempts, and then 1 for each second.
+            rate_limiter: RateLimiter::with_simple_config(5, 1.0),
             auth_rate_limiter: None,
             session_info: None,
             channels: HashMap::new(),
-            rejected: false,
+            pending_login: None,
+            auth_attempts: 0,
         }
     }
 
-    /// Create a handler for a rejected connection.
-    ///
-    /// This handler will immediately reject all authentication attempts.
-    /// Used when IP access control denies a connection.
-    pub fn rejected(
-        peer_addr: Option<SocketAddr>,
-        config: Arc<ServerConfig>,
-        sessions: Arc<RwLock<SessionManager>>,
+    /// Share the limits of attempts, and the bans, with other connections.
+    pub fn with_rate_limiters(
+        mut self,
+        rate_limiter: RateLimiter<String>,
+        auth_rate_limiter: AuthRateLimiter,
     ) -> Self {
-        let auth_provider = config.create_auth_provider();
-        let rate_limiter = RateLimiter::with_simple_config(1, 0.1);
+        self.rate_limiter = rate_limiter;
+        self.auth_rate_limiter = Some(auth_rate_limiter);
+        self
+    }
 
-        Self {
-            peer_addr,
-            config,
-            sessions,
-            auth_provider,
-            rate_limiter,
-            auth_rate_limiter: None,
-            session_info: None, // No session for rejected connections
-            channels: HashMap::new(),
-            rejected: true,
-        }
+    /// Count this connection as one without a login until its login or its end.
+    pub(super) fn with_pending_login(mut self, pending_login: PendingLogin) -> Self {
+        self.pending_login = Some(pending_login);
+        self
     }
 
     /// Get the peer address of the connected client.
@@ -239,248 +177,205 @@ impl SshHandler {
         methods
     }
 
-    /// Check if the maximum authentication attempts has been exceeded.
-    fn auth_attempts_exceeded(&self) -> bool {
-        self.session_info
-            .as_ref()
-            .is_some_and(|s| s.auth_attempts >= self.config.max_auth_attempts)
+    /// Count an attempt to log in, and tell whether it may be made. Every login
+    /// method asks this first, so that a ban also ends the attempts of
+    /// connections that were there before it.
+    async fn may_attempt(&mut self, user: &str) -> bool {
+        self.auth_attempts += 1;
+        let peer = self.peer_addr;
+        if let (Some(limiter), Some(peer)) = (&self.auth_rate_limiter, peer)
+            && limiter.is_banned(&peer.ip()).await
+        {
+            tracing::warn!(%user, %peer, "Rejected authentication from banned IP");
+            return false;
+        }
+        if self.auth_attempts > self.config.max_auth_attempts {
+            tracing::warn!(%user, ?peer, "Max authentication attempts exceeded");
+            return false;
+        }
+        let key = peer.map_or_else(|| "unknown".to_string(), |peer| peer.ip().to_string());
+        if self.rate_limiter.try_acquire(&key).await.is_err() {
+            tracing::warn!(%user, ?peer, "Rate limited authentication attempt");
+            return false;
+        }
+        true
+    }
+
+    /// Log `user` in with `credential`, or refuse that.
+    async fn log_in(&mut self, user: &str, credential: Credential<'_>) -> Auth {
+        let reject = |methods| Auth::Reject {
+            proceed_with_methods: Some(methods),
+            partial_success: false,
+        };
+        let peer = self.peer_addr;
+        let method = credential.method();
+        tracing::debug!(%user, ?peer, ?method, "Authentication attempt");
+        if !self.may_attempt(user).await {
+            return reject(MethodSet::empty());
+        }
+        // Also the method of this attempt: the client may have another key, or
+        // ask for the password again.
+        let methods = self.allowed_methods();
+        if !methods.contains(&method) {
+            tracing::debug!(%user, ?method, "This authentication method is disabled");
+            return reject(methods);
+        }
+
+        let result = match credential {
+            Credential::PublicKey(key) => self.auth_provider.verify_publickey(user, key).await,
+            Credential::Password(password) => {
+                self.auth_provider.verify_password(user, password).await
+            }
+        };
+        let ip = peer.map(|peer| peer.ip());
+        match result {
+            Ok(result) if result.is_accepted() => {
+                let Some(info) = register_login(&self.sessions, peer, user).await else {
+                    return reject(MethodSet::empty());
+                };
+                tracing::info!(%user, ?peer, ?method, "Authentication successful");
+                self.session_info = Some(info);
+                if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, &ip) {
+                    limiter.record_success(ip).await;
+                }
+                return Auth::Accept;
+            }
+            Ok(_) => tracing::debug!(%user, ?peer, ?method, "Authentication rejected"),
+            Err(error) => {
+                tracing::error!(%user, ?peer, ?method, %error, "Error during authentication");
+            }
+        }
+        if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, ip) {
+            limiter.record_failure(ip).await;
+        }
+        reject(methods)
     }
 
     /// Authorize a public key whose signature the transport has verified.
     ///
     /// Verifies the public key against the user's authorized_keys file.
-    pub fn authenticate_publickey(
+    pub async fn authenticate_publickey(
         &mut self,
         user: &str,
         public_key: &ssh_key::PublicKey,
-    ) -> impl std::future::Future<Output = Result<Auth, anyhow::Error>> + Send {
-        tracing::debug!(
-            user = %user,
-            peer = ?self.peer_addr,
-            key_type = %public_key.algorithm(),
-            "Public key authentication attempt"
-        );
+    ) -> Result<Auth, anyhow::Error> {
+        Ok(self.log_in(user, Credential::PublicKey(public_key)).await)
+    }
+}
 
-        // Increment auth attempts
-        if let Some(ref mut info) = self.session_info {
-            info.increment_auth_attempts();
-        }
+/// What a client logs in with.
+enum Credential<'a> {
+    /// The transport has verified its signature.
+    PublicKey(&'a ssh_key::PublicKey),
+    Password(&'a str),
+}
 
-        // Check if max attempts exceeded
-        let exceeded = self.auth_attempts_exceeded();
-        let mut methods = self.allowed_methods();
-        methods.remove(MethodKind::PublicKey);
-
-        // Clone what we need for the async block
-        let auth_provider = Arc::clone(&self.auth_provider);
-        let sessions = Arc::clone(&self.sessions);
-        let rate_limiter = self.rate_limiter.clone();
-        let auth_rate_limiter = self.auth_rate_limiter.clone();
-        let peer_addr = self.peer_addr;
-        let user = user.to_string();
-        let public_key = public_key.clone();
-
-        // Get mutable reference to session_info for authentication update
-        let mut session_info = &mut self.session_info;
-
-        async move {
-            // Check if IP is banned (fail2ban-like check)
-            if let Some(ref limiter) = auth_rate_limiter
-                && let Some(ip) = peer_addr.map(|a| a.ip())
-                && limiter.is_banned(&ip).await
-            {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rejected auth from banned IP"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            if exceeded {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Max authentication attempts exceeded"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Check rate limiting based on peer address
-            let rate_key = peer_addr
-                .map(|addr| addr.ip().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-
-            if rate_limiter.is_rate_limited(&rate_key).await {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rate limited authentication attempt"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Try to acquire a rate limit token
-            if rate_limiter.try_acquire(&rate_key).await.is_err() {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rate limit exceeded"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Verify public key using auth provider
-            match auth_provider.verify_publickey(&user, &public_key).await {
-                Ok(result) if result.is_accepted() => {
-                    tracing::info!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        key_type = %public_key.algorithm(),
-                        "Public key authentication successful"
-                    );
-
-                    // Ensure session is registered with SessionManager
-                    {
-                        let mut sessions_guard = sessions.write().await;
-                        if session_info.is_none() {
-                            if let Some(info) = sessions_guard.create_session(peer_addr) {
-                                tracing::debug!(
-                                    session_id = %info.id,
-                                    peer = ?peer_addr,
-                                    "Session created during pubkey auth"
-                                );
-                                *session_info = Some(info);
-                            } else {
-                                tracing::warn!(
-                                    peer = ?peer_addr,
-                                    "Session limit reached, rejecting authentication"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                        }
-
-                        // Try to authenticate session with per-user limits
-                        let info = session_info.as_ref().unwrap();
-                        match sessions_guard.authenticate_session(info.id, &user) {
-                            Ok(()) => {
-                                drop(sessions_guard);
-                                if let Some(local_info) = &mut session_info {
-                                    local_info.authenticate(&user);
-                                }
-                            }
-                            Err(SessionError::TooManyUserSessions { user: u, limit }) => {
-                                tracing::warn!(
-                                    user = %u,
-                                    limit = limit,
-                                    peer = ?peer_addr,
-                                    "Per-user session limit reached, rejecting authentication"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    user = %user,
-                                    error = %e,
-                                    "Failed to authenticate session"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                        }
-                    }
-
-                    // Record success to reset failure counter
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        limiter.record_success(&ip).await;
-                    }
-
-                    Ok(Auth::Accept)
-                }
-                Ok(_) => {
-                    tracing::debug!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        key_type = %public_key.algorithm(),
-                        "Public key authentication rejected"
-                    );
-
-                    // Record failure for ban tracking
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        let banned = limiter.record_failure(ip).await;
-                        if banned {
-                            tracing::warn!(
-                                user = %user,
-                                peer = ?peer_addr,
-                                "IP banned due to too many failed auth attempts"
-                            );
-                        }
-                    }
-
-                    let proceed = if methods.is_empty() {
-                        None
-                    } else {
-                        Some(methods)
-                    };
-
-                    Ok(Auth::Reject {
-                        proceed_with_methods: proceed,
-                        partial_success: false,
-                    })
-                }
-                Err(e) => {
-                    tracing::error!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        error = %e,
-                        "Error during public key verification"
-                    );
-
-                    // Record failure for ban tracking
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        limiter.record_failure(ip).await;
-                    }
-
-                    let proceed = if methods.is_empty() {
-                        None
-                    } else {
-                        Some(methods)
-                    };
-
-                    Ok(Auth::Reject {
-                        proceed_with_methods: proceed,
-                        partial_success: false,
-                    })
-                }
-            }
+impl Credential<'_> {
+    fn method(&self) -> MethodKind {
+        match self {
+            Self::PublicKey(_) => MethodKind::PublicKey,
+            Self::Password(_) => MethodKind::Password,
         }
     }
+}
+
+/// The terminal that a client asked for.
+fn terminal_config(pty: &PtyConfig) -> PtyMasterConfig {
+    PtyMasterConfig::new(
+        pty.term.clone(),
+        pty.col_width,
+        pty.row_height,
+        pty.pix_width,
+        pty.pix_height,
+    )
+}
+
+/// The authenticated user of a request, or `None` after an error was logged.
+async fn lookup_user(auth_provider: &dyn AuthProvider, username: &str) -> Option<UserInfo> {
+    match auth_provider.get_user_info(username).await {
+        Ok(Some(info)) => Some(info),
+        Ok(None) => {
+            tracing::error!(user = %username, "User not found after authentication");
+            None
+        }
+        Err(error) => {
+            tracing::error!(user = %username, %error, "Failed to get user info");
+            None
+        }
+    }
+}
+
+/// Report the end of the SFTP subsystem and close its channel. Clients such as
+/// `scp` report a failure without a status.
+async fn finish_sftp(handle: &Handle, channel_id: ChannelId, exit_code: u32) {
+    let _ = handle.exit_status_request(channel_id, exit_code).await;
+    let _ = handle.eof(channel_id).await;
+    let _ = handle.close(channel_id).await;
+}
+
+impl SshHandler {
+    /// Refuse a request. The channel gets no program, so nothing would read
+    /// what the client sends to it.
+    fn refuse(&mut self, channel_id: ChannelId, session: &mut Session) {
+        if let Some(state) = self.channels.get_mut(&channel_id) {
+            state.drop_reader();
+        }
+        let _ = session.channel_failure(channel_id);
+    }
+
+    /// Start the only program of a channel. Returns the channel, a token that
+    /// is cancelled when the channel or the connection is gone, and the user.
+    fn start_program(
+        &mut self,
+        channel_id: ChannelId,
+    ) -> Option<(&mut ChannelState, CancellationToken, String)> {
+        let Some(username) = self.session_info.as_ref().and_then(|s| s.user.clone()) else {
+            tracing::warn!(channel = ?channel_id, "Request without authenticated user");
+            return None;
+        };
+        let state = self.channels.get_mut(&channel_id)?;
+        let Some(closed) = state.start_program() else {
+            tracing::warn!(channel = ?channel_id, "The channel already runs a program");
+            return None;
+        };
+        Some((state, closed, username))
+    }
+
+    /// Like [`Self::start_program`], for a program that gets input. Returns both
+    /// directions of the channel, or `None` also after a refused request.
+    fn start_program_with_input(
+        &mut self,
+        channel_id: ChannelId,
+    ) -> Option<(&mut ChannelState, ClientInput, ChannelOutput, String)> {
+        let (state, closed, username) = self.start_program(channel_id)?;
+        let Some(channel) = state.take_channel() else {
+            tracing::warn!(channel = ?channel_id, "The channel had a refused request");
+            return None;
+        };
+        let (reader, writer) = channel.split();
+        let output = ChannelOutput::new(writer, closed);
+        Some((state, ClientInput::new(reader), output, username))
+    }
+}
+
+/// Register a login. `None` if there are too many of all users or of this one.
+async fn register_login(
+    sessions: &RwLock<SessionManager>,
+    peer_addr: Option<SocketAddr>,
+    user: &str,
+) -> Option<SessionInfo> {
+    let mut sessions = sessions.write().await;
+    let Some(mut info) = sessions.create_session(peer_addr) else {
+        tracing::warn!(peer = ?peer_addr, "Session limit reached, rejecting authentication");
+        return None;
+    };
+    if let Err(error) = sessions.authenticate_session(info.id, user) {
+        sessions.remove(info.id);
+        tracing::warn!(user = %user, peer = ?peer_addr, %error, "Rejecting authentication");
+        return None;
+    }
+    info.authenticate(user);
+    Some(info)
 }
 
 impl russh::server::Handler for SshHandler {
@@ -500,7 +395,10 @@ impl russh::server::Handler for SshHandler {
             "Channel opened for session"
         );
 
-        // Store the channel itself so we can use it for subsystems like SFTP
+        // russh reports no close for a channel that this side closed first, as
+        // it does at the end of every program.
+        self.channels.retain(|_, state| !state.is_finished());
+        // Kept until a request starts a program, which reads or drops it.
         self.channels
             .insert(channel_id, ChannelState::with_channel(channel));
         async move {
@@ -522,61 +420,33 @@ impl russh::server::Handler for SshHandler {
             "Auth none attempt"
         );
 
-        // If connection was rejected by IP access control, immediately reject
-        if self.rejected {
-            tracing::debug!(
-                peer = ?self.peer_addr,
-                "Rejecting auth for IP-blocked connection"
-            );
-            return std::future::ready(Ok(Auth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            }))
-            .left_future();
-        }
-
-        // Create session info if not already created
-        let peer_addr = self.peer_addr;
         let sessions = Arc::clone(&self.sessions);
         let methods = self.allowed_methods();
-
-        // We need to handle session creation
-        let session_info_ref = &mut self.session_info;
-
         async move {
-            if session_info_ref.is_none() {
-                let mut sessions_guard = sessions.write().await;
-                if let Some(info) = sessions_guard.create_session(peer_addr) {
-                    tracing::info!(
-                        session_id = %info.id,
-                        peer = ?peer_addr,
-                        "New session created"
-                    );
-                    *session_info_ref = Some(info);
-                } else {
-                    tracing::warn!(
-                        peer = ?peer_addr,
-                        "Session limit reached, rejecting connection"
-                    );
-                    return Ok(Auth::Reject {
-                        proceed_with_methods: None,
-                        partial_success: false,
-                    });
-                }
+            // Ask nobody for a password in vain.
+            if sessions.read().await.is_at_capacity() {
+                tracing::warn!("Session limit reached, rejecting connection");
+                return Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                });
             }
 
-            // Reject with available methods
             tracing::debug!(
                 methods = ?methods,
                 "Rejecting auth_none, advertising methods"
             );
-
             Ok(Auth::Reject {
                 proceed_with_methods: Some(methods),
                 partial_success: false,
             })
         }
-        .right_future()
+    }
+
+    /// The connection has a login, and no longer counts as one without.
+    async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
+        self.pending_login = None;
+        Ok(())
     }
 
     /// Handle public key authentication.
@@ -584,265 +454,17 @@ impl russh::server::Handler for SshHandler {
     /// russh has verified the request signature before calling this, and
     /// `VerifiedPublicKey` cannot be constructed elsewhere, so the policy lives
     /// in [`SshHandler::authenticate_publickey`].
-    fn auth_publickey(
+    async fn auth_publickey(
         &mut self,
         user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
-    ) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
-        self.authenticate_publickey(user, key.public_key)
+    ) -> Result<Auth, Self::Error> {
+        self.authenticate_publickey(user, key.public_key).await
     }
 
     /// Handle password authentication.
-    ///
-    /// Verifies the password against configured users using the auth provider.
-    /// Implements rate limiting and tracks failed authentication attempts.
-    fn auth_password(
-        &mut self,
-        user: &str,
-        password: &str,
-    ) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
-        tracing::debug!(
-            user = %user,
-            peer = ?self.peer_addr,
-            "Password authentication attempt"
-        );
-
-        // Increment auth attempts
-        if let Some(ref mut info) = self.session_info {
-            info.increment_auth_attempts();
-        }
-
-        // Check if max attempts exceeded
-        let exceeded = self.auth_attempts_exceeded();
-        let mut methods = self.allowed_methods();
-        methods.remove(MethodKind::Password);
-
-        // Clone what we need for the async block
-        let auth_provider = Arc::clone(&self.auth_provider);
-        let sessions = Arc::clone(&self.sessions);
-        let rate_limiter = self.rate_limiter.clone();
-        let auth_rate_limiter = self.auth_rate_limiter.clone();
-        let peer_addr = self.peer_addr;
-        let user = user.to_string();
-        // Use Zeroizing to ensure password is securely cleared from memory when dropped
-        let password = Zeroizing::new(password.to_string());
-        let allow_password = self.config.allow_password_auth;
-
-        // Get mutable reference to session_info for authentication update
-        let mut session_info = &mut self.session_info;
-
-        async move {
-            // Check if IP is banned (fail2ban-like check)
-            if let Some(ref limiter) = auth_rate_limiter
-                && let Some(ip) = peer_addr.map(|a| a.ip())
-                && limiter.is_banned(&ip).await
-            {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rejected password auth from banned IP"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Check if password auth is enabled
-            if !allow_password {
-                tracing::debug!(
-                    user = %user,
-                    "Password authentication disabled"
-                );
-                let proceed = if methods.is_empty() {
-                    None
-                } else {
-                    Some(methods)
-                };
-                return Ok(Auth::Reject {
-                    proceed_with_methods: proceed,
-                    partial_success: false,
-                });
-            }
-
-            if exceeded {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Max authentication attempts exceeded"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Check rate limiting based on peer address
-            let rate_key = peer_addr
-                .map(|addr| addr.ip().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-
-            if rate_limiter.is_rate_limited(&rate_key).await {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rate limited password authentication attempt"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Try to acquire a rate limit token
-            if rate_limiter.try_acquire(&rate_key).await.is_err() {
-                tracing::warn!(
-                    user = %user,
-                    peer = ?peer_addr,
-                    "Rate limit exceeded for password authentication"
-                );
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-
-            // Verify password using auth provider
-            match auth_provider.verify_password(&user, &password).await {
-                Ok(result) if result.is_accepted() => {
-                    tracing::info!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        "Password authentication successful"
-                    );
-
-                    // Ensure session is registered with SessionManager
-                    {
-                        let mut sessions_guard = sessions.write().await;
-                        if session_info.is_none() {
-                            if let Some(info) = sessions_guard.create_session(peer_addr) {
-                                tracing::debug!(
-                                    session_id = %info.id,
-                                    peer = ?peer_addr,
-                                    "Session created during password auth"
-                                );
-                                *session_info = Some(info);
-                            } else {
-                                tracing::warn!(
-                                    peer = ?peer_addr,
-                                    "Session limit reached, rejecting authentication"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                        }
-
-                        // Try to authenticate session with per-user limits
-                        let info = session_info.as_ref().unwrap();
-                        match sessions_guard.authenticate_session(info.id, &user) {
-                            Ok(()) => {
-                                drop(sessions_guard);
-                                if let Some(local_info) = &mut session_info {
-                                    local_info.authenticate(&user);
-                                }
-                            }
-                            Err(SessionError::TooManyUserSessions { user: u, limit }) => {
-                                tracing::warn!(
-                                    user = %u,
-                                    limit = limit,
-                                    peer = ?peer_addr,
-                                    "Per-user session limit reached, rejecting authentication"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    user = %user,
-                                    error = %e,
-                                    "Failed to authenticate session"
-                                );
-                                return Ok(Auth::Reject {
-                                    proceed_with_methods: None,
-                                    partial_success: false,
-                                });
-                            }
-                        }
-                    }
-
-                    // Record success to reset failure counter
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        limiter.record_success(&ip).await;
-                    }
-
-                    Ok(Auth::Accept)
-                }
-                Ok(_) => {
-                    tracing::debug!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        "Password authentication rejected"
-                    );
-
-                    // Record failure for ban tracking
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        let banned = limiter.record_failure(ip).await;
-                        if banned {
-                            tracing::warn!(
-                                user = %user,
-                                peer = ?peer_addr,
-                                "IP banned due to too many failed password auth attempts"
-                            );
-                        }
-                    }
-
-                    let proceed = if methods.is_empty() {
-                        None
-                    } else {
-                        Some(methods)
-                    };
-
-                    Ok(Auth::Reject {
-                        proceed_with_methods: proceed,
-                        partial_success: false,
-                    })
-                }
-                Err(e) => {
-                    tracing::error!(
-                        user = %user,
-                        peer = ?peer_addr,
-                        error = %e,
-                        "Error during password verification"
-                    );
-
-                    // Record failure for ban tracking
-                    if let Some(ref limiter) = auth_rate_limiter
-                        && let Some(ip) = peer_addr.map(|a| a.ip())
-                    {
-                        limiter.record_failure(ip).await;
-                    }
-
-                    let proceed = if methods.is_empty() {
-                        None
-                    } else {
-                        Some(methods)
-                    };
-
-                    Ok(Auth::Reject {
-                        proceed_with_methods: proceed,
-                        partial_success: false,
-                    })
-                }
-            }
-        }
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(self.log_in(user, Credential::Password(password)).await)
     }
 
     /// Handle PTY request.
@@ -908,7 +530,7 @@ impl russh::server::Handler for SshHandler {
                     error = %e,
                     "Invalid UTF-8 in exec command"
                 );
-                let _ = session.channel_failure(channel_id);
+                self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             }
         };
@@ -919,186 +541,102 @@ impl russh::server::Handler for SshHandler {
             "Exec request received"
         );
 
-        // Update channel state
-        if let Some(channel_state) = self.channels.get_mut(&channel_id) {
-            channel_state.set_exec(command.clone());
-        }
-
-        // Get authenticated user info
-        let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-            Some(user) => user,
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Exec request without authenticated user"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
-        };
-
-        // Clone what we need for the async block
-        let auth_provider = Arc::clone(&self.auth_provider);
-        let exec_config = self.config.exec.clone();
-        let scp_enabled = self.config.scp_enabled;
-        let handle = session.handle();
-        let peer_addr = self.peer_addr;
-
-        // Check if this is an SCP command
-        let scp_command = if scp_enabled && ScpCommand::is_scp_command(&command) {
+        // Check if this is an SCP command, which gets the input of the client.
+        let scp_command = if self.config.scp_enabled && ScpCommand::is_scp_command(&command) {
             ScpCommand::parse(&command).ok()
         } else {
             None
         };
-
-        // If SCP, we need to set up data forwarding
-        let scp_data_rx = if scp_command.is_some() {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-            // Store the sender in channel state for data forwarding
-            if let Some(state) = self.channels.get_mut(&channel_id) {
-                state.shell_data_tx = Some(tx);
+        let program = match scp_command {
+            Some(scp_command) => {
+                self.start_program_with_input(channel_id)
+                    .map(|(state, input, output, username)| {
+                        (state, Some((scp_command, input)), output, username)
+                    })
             }
-            Some(rx)
-        } else {
-            None
+            // Other commands get no input.
+            None => self
+                .start_program(channel_id)
+                .and_then(|(state, closed, username)| {
+                    let output = ChannelOutput::new(state.take_writer()?, closed);
+                    Some((state, None, output, username))
+                }),
         };
+        let Some((state, scp, output, username)) = program else {
+            self.refuse(channel_id, session);
+            return async { Ok(()) }.boxed();
+        };
+        state.set_exec(command.clone());
+
+        let auth_provider = Arc::clone(&self.auth_provider);
+        let exec_config = self.config.exec.clone();
+        // Honor the configured chroot. SCP falls back to sftp_root (already
+        // merged in into_server_config). When None, no chroot is applied,
+        // matching OpenSSH semantics.
+        let scp_root = self.config.scp_root.clone();
+        let peer_addr = self.peer_addr;
 
         // Signal channel success before executing
         let _ = session.channel_success(channel_id);
 
-        async move {
-            // Get user info from auth provider
-            let user_info = match auth_provider.get_user_info(&username).await {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    tracing::error!(
+        // The connection waits for this function, so the program runs in its
+        // own task. Otherwise it would stop all channels, and also itself once
+        // its output fills the queue of the connection.
+        let task = tokio::spawn(async move {
+            let exit_code = async {
+                let user_info = lookup_user(&*auth_provider, &username).await?;
+                if let Some((scp_command, input)) = scp {
+                    tracing::info!(
                         user = %username,
-                        "User not found after authentication"
+                        peer = ?peer_addr,
+                        mode = %scp_command.mode,
+                        path = %scp_command.path.display(),
+                        recursive = %scp_command.recursive,
+                        "Executing SCP command"
                     );
-                    let _ = handle.exit_status_request(channel_id, 1).await;
-                    let _ = handle.eof(channel_id).await;
-                    let _ = handle.close(channel_id).await;
-                    return Ok(());
+                    let home = user_info.home_dir.clone();
+                    let scp = ScpHandler::from_command(&scp_command, user_info, scp_root, home);
+                    return Some(scp.run(input, &output).await);
                 }
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        error = %e,
-                        "Failed to get user info"
-                    );
-                    let _ = handle.exit_status_request(channel_id, 1).await;
-                    let _ = handle.eof(channel_id).await;
-                    let _ = handle.close(channel_id).await;
-                    return Ok(());
-                }
-            };
-
-            // Handle SCP commands specially
-            if let Some(scp_cmd) = scp_command {
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
-                    mode = %scp_cmd.mode,
-                    path = %scp_cmd.path.display(),
-                    recursive = %scp_cmd.recursive,
-                    "Executing SCP command"
+                    command = %command,
+                    "Executing command"
                 );
-
-                // Get the receiver that was set up earlier
-                let data_rx = match scp_data_rx {
-                    Some(rx) => rx,
-                    None => {
-                        tracing::error!("SCP data receiver not set up");
-                        let _ = handle.exit_status_request(channel_id, 1).await;
-                        let _ = handle.eof(channel_id).await;
-                        let _ = handle.close(channel_id).await;
-                        return Ok(());
-                    }
-                };
-
-                let handle_clone = handle.clone();
-
-                // Honor the configured chroot. SCP falls back to sftp_root
-                // (already merged in into_server_config). When None, no
-                // chroot is applied, matching OpenSSH semantics.
-                let scp_handler = ScpHandler::from_command(
-                    &scp_cmd,
-                    user_info.clone(),
-                    self.config.scp_root.clone(),
-                    user_info.home_dir.clone(),
-                );
-
-                // Run SCP in a spawned task so the session loop can process incoming data
-                // The data() handler will forward data to shell_data_tx which the SCP handler
-                // will receive via data_rx
-                tokio::spawn(async move {
-                    let exit_code = scp_handler
-                        .run(channel_id, handle_clone.clone(), data_rx)
-                        .await;
-
-                    // Send exit status, EOF, and close channel
-                    let _ = handle_clone
-                        .exit_status_request(channel_id, exit_code as u32)
-                        .await;
-                    let _ = handle_clone.eof(channel_id).await;
-                    let _ = handle_clone.close(channel_id).await;
-                });
-
-                return Ok(());
+                CommandExecutor::new(exec_config)
+                    .execute(&command, &user_info, &output)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::error!(
+                            user = %username,
+                            command = %command,
+                            %error,
+                            "Command execution failed"
+                        );
+                    })
+                    .ok()
             }
-
-            tracing::info!(
-                user = %username,
-                peer = ?peer_addr,
-                command = %command,
-                "Executing command"
-            );
-
-            // Create executor and run command
-            let executor = CommandExecutor::new(exec_config);
-            let exit_code = match executor
-                .execute(&command, &user_info, channel_id, handle.clone())
-                .await
-            {
-                Ok(code) => code,
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        command = %command,
-                        error = %e,
-                        "Command execution failed"
-                    );
-                    1 // Default error exit code
-                }
-            };
-
+            .await
+            .unwrap_or(1);
             tracing::debug!(
                 user = %username,
                 command = %command,
                 exit_code = %exit_code,
                 "Command completed"
             );
-
-            // Send exit status, EOF, and close channel
-            let _ = handle
-                .exit_status_request(channel_id, exit_code as u32)
-                .await;
-            let _ = handle.eof(channel_id).await;
-            let _ = handle.close(channel_id).await;
-
-            Ok(())
+            output.finish(exit_code).await;
+        });
+        if let Some(state) = self.channels.get_mut(&channel_id) {
+            state.set_task(&task);
         }
-        .boxed()
+        async { Ok(()) }.boxed()
     }
 
     /// Handle shell request.
     ///
-    /// Starts an interactive shell session for the authenticated user.
-    /// Uses Handle-based I/O for PTY output to avoid notify_waiters() race conditions.
-    /// The key insight is that Handle::data() uses notify_one() which stores a permit
-    /// if no task is waiting, while ChannelTx uses notify_waiters() which only wakes
-    /// tasks that are currently waiting. This causes intermittent failures with rapid
-    /// connections when using ChannelStream-based I/O.
+    /// Starts an interactive shell session for the authenticated user. See
+    /// [`crate::server::shell`] for how it moves the data.
     fn shell_request(
         &mut self,
         channel_id: ChannelId,
@@ -1106,165 +644,76 @@ impl russh::server::Handler for SshHandler {
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         tracing::debug!(channel = ?channel_id, "Shell request");
 
-        // Get authenticated user info
-        let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-            Some(user) => user,
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Shell request without authenticated user"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
+        let program = self.start_program_with_input(channel_id);
+        let Some((state, input, output, username)) = program else {
+            self.refuse(channel_id, session);
+            return async { Ok(()) }.boxed();
         };
-
-        // Get PTY configuration
-        let pty_config = match self.channels.get_mut(&channel_id) {
-            Some(state) => {
-                let config = state
-                    .pty
-                    .as_ref()
-                    .map(|pty| {
-                        PtyMasterConfig::new(
-                            pty.term.clone(),
-                            pty.col_width,
-                            pty.row_height,
-                            pty.pix_width,
-                            pty.pix_height,
-                        )
-                    })
-                    .unwrap_or_default();
-                state.set_shell();
-                config
-            }
-            None => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    "Shell request but channel state not found"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
+        // Create the terminal, if the client asked for one
+        let mut terminal = match state.pty.as_ref().map(terminal_config) {
+            Some(config) => match ShellSession::new(channel_id, config) {
+                Ok(terminal) => Some(terminal),
+                Err(e) => {
+                    tracing::error!(
+                        channel = ?channel_id,
+                        error = %e,
+                        "Failed to create shell session"
+                    );
+                    self.refuse(channel_id, session);
+                    return async { Ok(()) }.boxed();
+                }
+            },
+            None => None,
         };
-
-        // Create shell session (sync) to get the PTY
-        let shell_session = match ShellSession::new(channel_id, pty_config.clone()) {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::error!(
-                    channel = ?channel_id,
-                    error = %e,
-                    "Failed to create shell session"
-                );
-                let _ = session.channel_failure(channel_id);
-                return async { Ok(()) }.boxed();
-            }
-        };
-
-        // Get PTY reference for window_change_request
-        let pty = Arc::clone(shell_session.pty());
-
-        // Create channel for SSH -> PTY data (client input)
-        let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-
-        // Store handles in channel state for window_change callbacks and data forwarding
-        if let Some(state) = self.channels.get_mut(&channel_id) {
-            state.set_shell_handles(data_tx, Arc::clone(&pty));
+        match &terminal {
+            Some(terminal) => state.set_shell_pty(terminal.pty()),
+            None => state.set_shell(),
         }
 
-        // Clone what we need for the async block
         let auth_provider = Arc::clone(&self.auth_provider);
         let peer_addr = self.peer_addr;
-        let handle = session.handle();
 
         // Signal success before starting shell
         let _ = session.channel_success(channel_id);
 
-        async move {
-            // Get user info from auth provider
-            let user_info = match auth_provider.get_user_info(&username).await {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    tracing::error!(
-                        user = %username,
-                        "User not found after authentication for shell"
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    tracing::error!(
-                        user = %username,
-                        error = %e,
-                        "Failed to get user info for shell"
-                    );
-                    return Ok(());
-                }
-            };
-
-            tracing::info!(
-                user = %username,
-                peer = ?peer_addr,
-                term = %pty_config.term,
-                size = %format!("{}x{}", pty_config.col_width, pty_config.row_height),
-                "Starting shell session"
-            );
-
-            // Spawn shell process (async part)
-            let mut shell_session = shell_session;
-            if let Err(e) = shell_session.spawn_shell_process(&user_info).await {
-                tracing::error!(
-                    user = %username,
-                    error = %e,
-                    "Failed to spawn shell process"
-                );
-                return Ok(());
-            }
-
-            // Get child process for the I/O loop
-            let child = shell_session.take_child();
-
-            tracing::debug!(
-                channel = ?channel_id,
-                "Spawning shell I/O task with Handle-based approach"
-            );
-
-            // IMPORTANT: Spawn the I/O loop instead of awaiting it!
-            // The session loop needs to keep running to flush Handle::data() messages
-            // to the network. If we await here, the session loop is blocked.
-            tokio::spawn(async move {
-                let exit_code = crate::server::shell::run_shell_io_loop_with_handle(
-                    channel_id,
-                    pty,
-                    child,
-                    handle.clone(),
-                    data_rx,
-                )
-                .await;
-
+        // The connection waits for this function and must go on, to send the
+        // output, so the shell has its own task.
+        let task = tokio::spawn(async move {
+            let run = async {
+                let user_info = lookup_user(&*auth_provider, &username).await?;
                 tracing::info!(
-                    channel = ?channel_id,
-                    exit_code = exit_code,
-                    "Shell session completed"
+                    user = %username,
+                    peer = ?peer_addr,
+                    terminal = ?terminal.as_ref().map(|terminal| terminal.pty().config()),
+                    "Starting shell session"
                 );
-
-                // Send exit status, EOF, and close channel (same as exec_request)
-                // This is critical - without these, the SSH client waits indefinitely
-                let _ = handle
-                    .exit_status_request(channel_id, exit_code as u32)
-                    .await;
-                let _ = handle.eof(channel_id).await;
-                let _ = handle.close(channel_id).await;
-            });
-
-            tracing::debug!(
-                channel = ?channel_id,
-                "Shell I/O task spawned, handler returning"
-            );
-
-            Ok(())
+                let Some(mut terminal) = terminal.take() else {
+                    let mut child = spawn_without_terminal(&user_info)
+                        .inspect_err(|error| {
+                            tracing::error!(user = %username, %error, "Failed to spawn shell process");
+                        })
+                        .ok()?;
+                    let status = run_with_pipes(&mut child, Some(input), &output, None).await;
+                    return status.ok().flatten()?.code();
+                };
+                if let Err(error) = terminal.spawn_shell_process(&user_info).await {
+                    tracing::error!(user = %username, %error, "Failed to spawn shell process");
+                    return None;
+                }
+                let child = terminal.take_child()?;
+                let pty = Arc::clone(terminal.pty());
+                // It holds the terminal, which has to end with the client.
+                drop(terminal);
+                Some(run_shell_io(input, pty, child, &output).await)
+            };
+            let exit_code = run.await.unwrap_or(1);
+            tracing::info!(channel = ?channel_id, exit_code, "Shell session completed");
+            output.finish(exit_code).await;
+        });
+        if let Some(state) = self.channels.get_mut(&channel_id) {
+            state.set_task(&task);
         }
-        .boxed()
+        async { Ok(()) }.boxed()
     }
 
     /// Handle subsystem request.
@@ -1289,92 +738,59 @@ impl russh::server::Handler for SshHandler {
             // Check if SFTP is enabled (default: enabled)
             // In future, this should check config.sftp.enabled
 
-            // Get the channel from our stored channels
-            let channel = self.channels.get_mut(&channel_id).and_then(|state| {
-                state.set_sftp();
-                state.take_channel()
-            });
-
-            let channel = match channel {
-                Some(ch) => ch,
-                None => {
-                    tracing::warn!(
-                        channel = ?channel_id,
-                        "SFTP request but channel not found or already taken"
-                    );
-                    let _ = session.channel_failure(channel_id);
-                    return async { Ok(()) }.boxed();
-                }
+            let program = self
+                .start_program(channel_id)
+                .and_then(|(state, _closed, username)| {
+                    state.set_sftp();
+                    Some((state.take_channel()?, username))
+                });
+            let Some((channel, username)) = program else {
+                self.refuse(channel_id, session);
+                return async { Ok(()) }.boxed();
             };
 
-            // Get authenticated user info
-            let username = match self.session_info.as_ref().and_then(|s| s.user.clone()) {
-                Some(user) => user,
-                None => {
-                    tracing::warn!(
-                        channel = ?channel_id,
-                        "SFTP request without authenticated user"
-                    );
-                    let _ = session.channel_failure(channel_id);
-                    return async { Ok(()) }.boxed();
-                }
-            };
-
-            // Clone what we need for the async block
             let auth_provider = Arc::clone(&self.auth_provider);
+            // Honor the configured chroot. When `sftp_root` is None, run
+            // without chroot, matching OpenSSH `sftp-server` defaults.
+            let sftp_root = self.config.sftp_root.clone();
             let peer_addr = self.peer_addr;
+            let handle = session.handle();
 
             // Signal success before spawning the SFTP handler
             let _ = session.channel_success(channel_id);
 
-            return async move {
-                // Get user info from auth provider
-                let user_info = match auth_provider.get_user_info(&username).await {
-                    Ok(Some(info)) => info,
-                    Ok(None) => {
-                        tracing::error!(
-                            user = %username,
-                            "User not found after authentication for SFTP"
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            user = %username,
-                            error = %e,
-                            "Failed to get user info for SFTP"
-                        );
-                        return Ok(());
-                    }
+            let task = tokio::spawn(async move {
+                let Some(user_info) = lookup_user(&*auth_provider, &username).await else {
+                    drop(channel);
+                    finish_sftp(&handle, channel_id, 1).await;
+                    return;
                 };
-
                 tracing::info!(
                     user = %username,
                     peer = ?peer_addr,
                     home = %user_info.home_dir.display(),
                     "Starting SFTP session"
                 );
-
-                // Honor the configured chroot. When `sftp_root` is None,
-                // run without chroot, matching OpenSSH `sftp-server` defaults.
-                let sftp_handler = SftpHandler::new(
-                    user_info.clone(),
-                    self.config.sftp_root.clone(),
-                    user_info.home_dir,
-                );
-
-                // Run SFTP server on the channel stream
-                super::sftp_loop::run(channel.into_stream(), sftp_handler).await;
-
-                tracing::info!(
-                    user = %username,
-                    peer = ?peer_addr,
-                    "SFTP session ended"
-                );
-
-                Ok(())
+                let home = user_info.home_dir.clone();
+                let mut sftp_handler = SftpHandler::new(user_info, sftp_root, home);
+                let config = super::sftp_loop::Config::default();
+                // The stream closes the channel when it is dropped, so the
+                // status is sent before. Clients such as `scp` report a
+                // failure without one.
+                super::sftp_loop::serve(channel.into_stream(), &mut sftp_handler, &config, |end| async move {
+                    tracing::info!(user = %username, peer = ?peer_addr, ?end, "SFTP session ended");
+                    let exit_code = match end {
+                        super::sftp_loop::End::Client => 0,
+                        super::sftp_loop::End::Failure => 255,
+                    };
+                    finish_sftp(&handle, channel_id, exit_code).await;
+                })
+                .await;
+            });
+            if let Some(state) = self.channels.get_mut(&channel_id) {
+                state.set_task(&task);
             }
-            .boxed();
+            return async { Ok(()) }.boxed();
         }
 
         // Unknown subsystem - reject
@@ -1382,61 +798,7 @@ impl russh::server::Handler for SshHandler {
             subsystem = %name,
             "Unknown subsystem, rejecting"
         );
-        let _ = session.channel_failure(channel_id);
-        async { Ok(()) }.boxed()
-    }
-
-    /// Handle incoming data from the client.
-    ///
-    /// Forwards data to the active shell session if one exists.
-    fn data(
-        &mut self,
-        channel_id: ChannelId,
-        data: &[u8],
-        _session: &mut Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        tracing::debug!(
-            channel = ?channel_id,
-            bytes = %data.len(),
-            "Received data from client"
-        );
-
-        // Get the data sender if there's an active shell session
-        let data_sender = self
-            .channels
-            .get(&channel_id)
-            .and_then(|state| state.shell_data_tx.clone());
-
-        if let Some(tx) = data_sender {
-            tracing::debug!(
-                channel = ?channel_id,
-                bytes = %data.len(),
-                "Forwarding data to shell via mpsc"
-            );
-            let data = data.to_vec();
-            return async move {
-                if let Err(e) = tx.send(data).await {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        error = %e,
-                        "Error forwarding data to shell"
-                    );
-                } else {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        "Data forwarded to shell successfully"
-                    );
-                }
-                Ok(())
-            }
-            .boxed();
-        } else {
-            tracing::debug!(
-                channel = ?channel_id,
-                "No shell_data_tx found for channel, dropping data"
-            );
-        }
-
+        self.refuse(channel_id, session);
         async { Ok(()) }.boxed()
     }
 
@@ -1460,7 +822,6 @@ impl russh::server::Handler for SshHandler {
             "Window change request"
         );
 
-        // Update stored PTY config
         if let Some(state) = self.channels.get_mut(&channel_id)
             && let Some(ref mut pty) = state.pty
         {
@@ -1468,30 +829,16 @@ impl russh::server::Handler for SshHandler {
             pty.row_height = row_height;
             pty.pix_width = pix_width;
             pty.pix_height = pix_height;
-        }
-
-        // Get the PTY mutex if there's an active shell session
-        let pty_mutex = self
-            .channels
-            .get(&channel_id)
-            .and_then(|state| state.shell_pty.clone());
-
-        if let Some(pty) = pty_mutex {
-            return async move {
-                let mut pty_guard = pty.write().await;
-                if let Err(e) = pty_guard.resize(col_width, row_height) {
-                    tracing::debug!(
-                        channel = ?channel_id,
-                        error = %e,
-                        "Error resizing shell PTY"
-                    );
-                }
-                Ok(())
+            let config = terminal_config(pty);
+            // This must not wait for the reads and writes of the shell.
+            if let Some(shell_pty) = state.shell_pty.upgrade()
+                && let Err(error) = shell_pty.set_window_size(&config)
+            {
+                tracing::debug!(channel = ?channel_id, %error, "Error resizing shell PTY");
             }
-            .boxed();
         }
 
-        async { Ok(()) }.boxed()
+        async { Ok(()) }
     }
 
     /// Handle channel EOF from the client.
@@ -1535,46 +882,23 @@ impl Drop for SshHandler {
                 "Session ended"
             );
 
-            // Remove session from manager with retry mechanism
-            // We use try_write with retries to ensure cleanup even under contention.
-            // This is important to prevent session leaks that could exhaust limits.
-            let mut retries = 0;
-            const MAX_RETRIES: u32 = 5;
-
-            loop {
-                if let Ok(mut sessions_guard) = self.sessions.try_write() {
-                    sessions_guard.remove(session_id);
-                    tracing::debug!(
-                        session_id = %session_id,
-                        retries = retries,
-                        "Session removed from manager"
-                    );
-                    break;
-                }
-
-                retries += 1;
-                if retries >= MAX_RETRIES {
-                    tracing::error!(
-                        session_id = %session_id,
-                        retries = retries,
-                        "Failed to remove session after max retries - session may leak"
-                    );
-                    break;
-                }
-
-                // Brief delay before retry (exponential backoff in microseconds)
-                // This is safe in Drop as we're in a sync context
-                std::thread::sleep(std::time::Duration::from_micros(100 * (1 << retries)));
+            if let Ok(mut sessions) = self.sessions.try_write() {
+                sessions.remove(session_id);
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let sessions = Arc::clone(&self.sessions);
+                runtime.spawn(async move { sessions.write().await.remove(session_id) });
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::server::security::AuthRateLimitConfig;
     use crate::shared::auth_types::{AuthResult, UserInfo};
     use async_trait::async_trait;
+    use russh::keys::PrivateKey;
     use std::net::{IpAddr, Ipv4Addr};
 
     fn test_addr() -> SocketAddr {
@@ -1595,7 +919,7 @@ mod tests {
     }
 
     /// Test auth provider that always accepts
-    struct AcceptAllAuthProvider;
+    pub(in crate::server) struct AcceptAllAuthProvider;
 
     #[async_trait]
     impl AuthProvider for AcceptAllAuthProvider {
@@ -1657,7 +981,7 @@ mod tests {
 
     #[test]
     fn test_handler_creation() {
-        let handler = SshHandler::new(Some(test_addr()), test_config(), test_sessions());
+        let handler = SshHandler::new(Some(test_addr()), test_config(), test_sessions()).unwrap();
 
         assert_eq!(handler.peer_addr(), Some(test_addr()));
         // Session is registered with SessionManager during auth, not at construction
@@ -1687,7 +1011,7 @@ mod tests {
                 .allow_keyboard_interactive(true)
                 .build(),
         );
-        let handler = SshHandler::new(Some(test_addr()), config, test_sessions());
+        let handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
         let methods = handler.allowed_methods();
 
         assert!(methods.contains(&MethodKind::Password));
@@ -1704,23 +1028,49 @@ mod tests {
                 .allow_keyboard_interactive(false)
                 .build(),
         );
-        let handler = SshHandler::new(Some(test_addr()), config, test_sessions());
+        let handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
         let methods = handler.allowed_methods();
 
         assert!(methods.is_empty());
     }
 
-    #[test]
-    fn test_auth_attempts_not_exceeded() {
+    #[tokio::test]
+    async fn attempts_are_limited_and_end_with_a_ban() {
         let config = Arc::new(ServerConfig::builder().max_auth_attempts(3).build());
-        let handler = SshHandler::new(Some(test_addr()), config, test_sessions());
+        let mut handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
+        for expected in [true, true, true, false] {
+            assert_eq!(handler.may_attempt("user").await, expected);
+        }
 
-        assert!(!handler.auth_attempts_exceeded());
+        let limiter = AuthRateLimiter::new(AuthRateLimitConfig::new(3, 300, 300));
+        let provider = Arc::new(AcceptAllAuthProvider);
+        let connect = || {
+            SshHandler::with_auth_provider(
+                Some(test_addr()),
+                test_config(),
+                test_sessions(),
+                Arc::clone(&provider) as Arc<dyn AuthProvider>,
+            )
+            .with_rate_limiters(RateLimiter::new(), limiter.clone())
+        };
+        let mut before = connect();
+        assert!(before.may_attempt("user").await);
+        limiter.ban(test_addr().ip()).await;
+        for mut handler in [before, connect()] {
+            let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+            for credential in [
+                Credential::PublicKey(key.public_key()),
+                Credential::Password("password"),
+            ] {
+                let answer = handler.log_in("user", credential).await;
+                assert!(matches!(answer, Auth::Reject { .. }), "{answer:?}");
+            }
+        }
     }
 
     #[test]
     fn test_handler_no_peer_addr() {
-        let handler = SshHandler::new(None, test_config(), test_sessions());
+        let handler = SshHandler::new(None, test_config(), test_sessions()).unwrap();
 
         assert!(handler.peer_addr().is_none());
         // Session is registered with SessionManager during auth, not at construction
@@ -1737,7 +1087,7 @@ mod tests {
                 .allow_keyboard_interactive(false)
                 .build(),
         );
-        let handler = SshHandler::new(Some(test_addr()), config, test_sessions());
+        let handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
         let methods = handler.allowed_methods();
 
         assert!(methods.contains(&MethodKind::PublicKey));
@@ -1754,7 +1104,7 @@ mod tests {
                 .allow_keyboard_interactive(false)
                 .build(),
         );
-        let handler = SshHandler::new(Some(test_addr()), config, test_sessions());
+        let handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
         let methods = handler.allowed_methods();
 
         assert!(!methods.contains(&MethodKind::PublicKey));

@@ -29,12 +29,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bssh::server::BsshServer;
+use bssh::server::auth::hash_password;
+use bssh::server::config::{ServerConfig, UserDefinition};
 use russh::keys::PrivateKey;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{KeypairData, SkEd25519};
 use russh::keys::ssh_key::public::{Ed25519PublicKey, SkEd25519 as SkEd25519Public};
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 #[path = "common/door.rs"]
 mod door;
@@ -42,10 +45,13 @@ mod door;
 mod login_server;
 #[path = "common/terminal.rs"]
 mod terminal;
+#[path = "common/unused_port.rs"]
+mod unused_port;
 
 use door::{Door, Fate};
 use login_server::{Mode, events, new_key, start_server, start_server_with_key};
 use terminal::{Reply, Workspace};
+use unused_port::unused_port;
 
 const CODE: &str = "(tester@127.0.0.1) Code: ";
 const PASSWORD: &str = "tester@bee's password: ";
@@ -117,7 +123,15 @@ impl Hosts {
     }
 
     async fn run(&self, replies: Vec<(&'static str, Reply)>) -> (bool, String) {
-        let args = ["-H", "a,b", "--stream", "--require-all-success", "true"];
+        self.run_command("true", replies).await
+    }
+
+    async fn run_command(
+        &self,
+        command: &str,
+        replies: Vec<(&'static str, Reply)>,
+    ) -> (bool, String) {
+        let args = ["-H", "a,b", "--stream", "--require-all-success", command];
         self.work
             .run_command_on_tty(self.work.command(&args), replies)
             .await
@@ -147,6 +161,60 @@ async fn a_host_hung_up_on_while_it_waits_connects_once_more() {
     assert!(!terminal.contains(ADVICE), "{terminal}");
     let ran = std::fs::read_to_string(hosts.work.root.join("local_command"));
     assert_eq!(ran.unwrap(), "ran\n", "{terminal}");
+}
+
+/// bssh-server closes a login that takes too long as well. The second connection
+/// to it exchanges its keys again right after the login and during the output,
+/// because the limits of `RekeyLimit` are lower than the wait and the output.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_connection_to_bssh_server_exchanges_keys_again() {
+    const LINES: usize = 50_000;
+    let work = Workspace::new();
+    let script = format!("#!/bin/sh\nseq {LINES}\nsleep 2\necho finished\n");
+    write_script(&work.root.join("script"), &script);
+    let host_key = work.write_key("host", &new_key());
+    let user = UserDefinition {
+        name: "tester".into(),
+        password_hash: hash_password("fallback").unwrap(),
+        shell: Some("/bin/sh".into()),
+        home: Some(work.root.clone()),
+        env: Default::default(),
+    };
+    let config = ServerConfig::builder()
+        .host_key(host_key)
+        .allow_publickey_auth(false)
+        .allow_password_auth(true)
+        .password_users(vec![user])
+        .build();
+    let port = unused_port();
+    let address = (Ipv4Addr::LOCALHOST, port);
+    tokio::spawn(async move { BsshServer::new(config).run_at(address).await });
+    let start = async {
+        while TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let limit = Duration::from_secs(60);
+    tokio::time::timeout(limit, start).await.expect("no server");
+
+    let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+    let extra = format!("{ONLY_PASSWORD}\n    RekeyLimit 16K 1");
+    let hosts = Hosts::with(work, door, Log::default(), &extra).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (PASSWORD, Reply::Type("fallback\n")),
+    ];
+    let (success, terminal) = hosts.run_command("./script", replies).await;
+    let end = &terminal[terminal.len().saturating_sub(2000)..];
+    assert!(success, "{end}");
+    assert_eq!(hosts.door.connections(), 2, "{end}");
+    assert_eq!(terminal.matches(PASSWORD).count(), 1);
+    // The terminal driver of macOS repeats a carriage return when its queue is full.
+    let lines = terminal.replace('\r', "");
+    for number in 1..=LINES {
+        assert!(lines.contains(&format!("] {number}\n")), "{number}");
+    }
+    assert!(end.contains("finished"), "{end}");
 }
 
 fn write_encrypted_key(work: &Workspace, key: &PrivateKey) {
@@ -523,13 +591,6 @@ async fn a_pin_asked_too_late_names_the_wait_as_a_possible_cause() {
     assert_eq!(terminal.matches(ADVICE).count(), 1, "{terminal}");
 }
 
-/// Two different ports that nobody uses.
-async fn unused_ports() -> [u16; 2] {
-    let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
-    let listeners = [bind().await.unwrap(), bind().await.unwrap()];
-    listeners.map(|listener| listener.local_addr().unwrap().port())
-}
-
 /// Forwards belong to the connection that has logged in. `LocalCommand` uses
 /// them, because it runs before the command.
 #[tokio::test(flavor = "multi_thread")]
@@ -543,7 +604,7 @@ async fn forwards_start_once_and_work_on_the_second_connection() {
             client.write_all(b"hello\n").await.unwrap();
         }
     });
-    let [local, dynamic] = unused_ports().await;
+    let [local, dynamic] = [unused_port(), unused_port()];
     write_script(
         &work.root.join("use_forwards"),
         &format!(

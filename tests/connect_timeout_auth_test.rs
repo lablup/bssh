@@ -66,12 +66,11 @@ async fn start_slow_auth_server() -> (SocketAddr, tokio::task::JoinHandle<std::i
     let address = listener.local_addr().expect("SSH server address");
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .expect("generate SSH test host key");
-    let config = Arc::new(server::Config {
-        keys: vec![key],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![key];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     let server = tokio::spawn(async move { SlowAuthServer.run_on_socket(config, &listener).await });
     (address, server)
 }

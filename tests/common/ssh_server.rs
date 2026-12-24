@@ -50,6 +50,8 @@ pub struct TestServer {
     pub status: u32,
     /// Lets the command `ask` go on.
     pub answer: Arc<AtomicBool>,
+    /// Sent before the login.
+    pub banner: Option<&'static str>,
     pub log: Log,
     pub _connection: Option<Arc<Connection>>,
 }
@@ -61,6 +63,7 @@ impl Default for TestServer {
             limit: None,
             status: 0,
             answer: Arc::default(),
+            banner: None,
             log: Log::default(),
             _connection: None,
         }
@@ -77,12 +80,11 @@ impl TestServer {
     pub async fn start_at(&self, address: IpAddr) -> std::io::Result<u16> {
         let listener = tokio::net::TcpListener::bind((address, 0)).await?;
         let port = listener.local_addr().unwrap().port();
-        let config = Arc::new(server::Config {
-            keys: vec![new_key()],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![new_key()];
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
         let mut server = self.clone();
         tokio::spawn(async move { server.run_on_socket(config, &listener).await });
         Ok(port)
@@ -151,6 +153,10 @@ impl server::Server for TestServer {
 
 impl server::Handler for TestServer {
     type Error = anyhow::Error;
+
+    async fn authentication_banner(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(self.banner.map(str::to_owned))
+    }
 
     async fn auth_publickey_offered(
         &mut self,

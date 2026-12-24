@@ -201,14 +201,13 @@ impl server::Handler for Server {
 
 async fn connect(script: Script) -> (Handle<ClientHandler>, Log) {
     let log = Log::default();
-    let config = Arc::new(server::Config {
-        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
-        methods: MethodSet::from(script.methods),
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        inactivity_timeout: script.patience,
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()];
+    config.methods = MethodSet::from(script.methods);
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.inactivity_timeout = script.patience;
+    let config = Arc::new(config);
     let server = Server {
         script,
         round: 0,

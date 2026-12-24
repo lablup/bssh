@@ -67,14 +67,13 @@ mod loader;
 mod types;
 
 // Re-export the new configuration types and functions
-pub use loader::{generate_config_template, load_config};
+pub use loader::{default_config_file, generate_config_template, load_config};
 pub use types::*;
 
 // Re-export the original config types for backward compatibility
-use super::auth::{
-    AuthProvider, CompositeAuthProvider, PasswordAuthConfig, PublicKeyAuthConfig, PublicKeyVerifier,
-};
+use super::auth::{AuthProvider, CompositeAuthProvider, PasswordAuthConfig, PublicKeyAuthConfig};
 use super::exec::ExecConfig;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -434,75 +433,29 @@ impl ServerConfig {
         self.host_keys.push(path.into());
     }
 
-    /// Create an auth provider based on the configuration.
+    /// Create an auth provider with the login methods that are enabled.
     ///
-    /// This creates a composite auth provider that supports:
-    /// - Public key authentication (if `allow_publickey_auth` is true)
-    /// - Password authentication (if `allow_password_auth` is true)
+    /// # Errors
     ///
-    /// The provider is created synchronously using a blocking runtime.
-    /// For async creation, use `create_auth_provider_async`.
-    pub fn create_auth_provider(&self) -> Arc<dyn AuthProvider> {
-        // If neither method is enabled, return a public key only provider (will reject all)
-        if !self.allow_publickey_auth && !self.allow_password_auth {
-            let config: PublicKeyAuthConfig = self.publickey_auth.clone().into();
-            return Arc::new(PublicKeyVerifier::new(config));
+    /// The users for password authentication cannot be loaded.
+    pub fn create_auth_provider(&self) -> Result<Arc<dyn AuthProvider>> {
+        let publickey = self
+            .allow_publickey_auth
+            .then(|| self.publickey_auth.clone().into());
+        if !self.allow_password_auth {
+            return Ok(Arc::new(CompositeAuthProvider::without_passwords(
+                publickey,
+            )));
         }
-
-        // If only public key auth is enabled, use simple provider
-        if self.allow_publickey_auth && !self.allow_password_auth {
-            let config: PublicKeyAuthConfig = self.publickey_auth.clone().into();
-            return Arc::new(PublicKeyVerifier::new(config));
-        }
-
-        // If password auth is enabled, we need to create a composite provider
-        // Use blocking call since this is called during server startup
-        let publickey_config = if self.allow_publickey_auth {
-            Some(self.publickey_auth.clone().into())
-        } else {
-            None
+        let provider =
+            CompositeAuthProvider::new(publickey, Some(self.password_auth.clone().into()));
+        let provider = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => tokio::task::block_in_place(|| runtime.block_on(provider)),
+            Err(_) => tokio::runtime::Runtime::new()?.block_on(provider),
         };
-
-        let password_config = if self.allow_password_auth {
-            Some(self.password_auth.clone().into())
-        } else {
-            None
-        };
-
-        // Create the composite provider using blocking runtime
-        // This is safe because this is only called during server initialization
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                match tokio::task::block_in_place(|| {
-                    handle.block_on(CompositeAuthProvider::new(
-                        publickey_config,
-                        password_config,
-                    ))
-                }) {
-                    Ok(provider) => Arc::new(provider),
-                    Err(e) => {
-                        tracing::error!(error = %e, "Failed to create composite auth provider, falling back to publickey only");
-                        let config: PublicKeyAuthConfig = self.publickey_auth.clone().into();
-                        Arc::new(PublicKeyVerifier::new(config))
-                    }
-                }
-            }
-            Err(_) => {
-                // No async runtime, create a new one
-                let rt = tokio::runtime::Runtime::new().expect("Failed to create runtime");
-                match rt.block_on(CompositeAuthProvider::new(
-                    publickey_config,
-                    password_config,
-                )) {
-                    Ok(provider) => Arc::new(provider),
-                    Err(e) => {
-                        tracing::error!(error = %e, "Failed to create composite auth provider, falling back to publickey only");
-                        let config: PublicKeyAuthConfig = self.publickey_auth.clone().into();
-                        Arc::new(PublicKeyVerifier::new(config))
-                    }
-                }
-            }
-        }
+        Ok(Arc::new(provider.context(
+            "Cannot load the users for password authentication",
+        )?))
     }
 }
 

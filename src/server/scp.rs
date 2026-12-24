@@ -60,12 +60,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
-use russh::ChannelId;
-use russh::server::Handle;
+use bytes::{Buf as _, Bytes};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
+use super::confine::resolve_inside;
+use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use crate::shared::auth_types::UserInfo;
 
 /// SCP protocol status codes.
@@ -82,6 +82,76 @@ const BUFFER_SIZE: usize = 64 * 1024;
 /// Maximum line length for SCP protocol headers (64 KB).
 /// This prevents DoS via unbounded buffer growth.
 const MAX_LINE_LENGTH: usize = 64 * 1024;
+
+/// The data from the client, in lines, answers and file contents. One part of
+/// [`ClientInput`] can hold many of them, or a piece of one.
+struct Reader {
+    input: ClientInput,
+    /// Has arrived and is not used yet.
+    data: Bytes,
+}
+
+impl Reader {
+    /// Wait until there is unused data. `false` when the client sends no more.
+    async fn fill(&mut self) -> bool {
+        while self.data.is_empty() {
+            match self.input.next().await {
+                Some(data) => self.data = data,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Between 1 and `max` bytes, or `None` when the client sends no more.
+    async fn take(&mut self, max: usize) -> Option<Bytes> {
+        if !self.fill().await {
+            return None;
+        }
+        Some(self.data.split_to(self.data.len().min(max)))
+    }
+
+    /// A line without its end, or `None` when the client sends no more.
+    async fn line(&mut self) -> Result<Option<String>> {
+        let mut line = Vec::new();
+        while self.fill().await {
+            let end = self.data.iter().position(|byte| *byte == b'\n');
+            line.extend_from_slice(&self.data.split_to(end.unwrap_or(self.data.len())));
+            if line.len() > MAX_LINE_LENGTH {
+                anyhow::bail!("Line too long (max {MAX_LINE_LENGTH} bytes)");
+            }
+            if end.is_some() {
+                self.data.advance(1);
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+        }
+        // The rest without a line end counts as well.
+        let has_rest = !line.is_empty();
+        Ok(has_rest.then(|| String::from_utf8_lossy(&line).into_owned()))
+    }
+
+    /// The answer of the client, or the message if it could not read or write one
+    /// file. Any other error ends the transfer.
+    async fn answer(&mut self) -> Result<Option<String>> {
+        let answer = self.take(1).await.context("Connection closed")?;
+        if answer[..] == [SCP_OK] {
+            return Ok(None);
+        }
+        let message = self.line().await?.unwrap_or_default();
+        if answer[..] == [SCP_WARNING] {
+            return Ok(Some(message));
+        }
+        anyhow::bail!("Client error: {message}")
+    }
+
+    /// Wait until the client agrees.
+    async fn confirmation(&mut self) -> Result<()> {
+        match self.answer().await? {
+            None => Ok(()),
+            Some(message) => anyhow::bail!("Client error: {message}"),
+        }
+    }
+}
 
 /// SCP operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,33 +347,6 @@ fn resolve_chroot_scp(requested: &Path, root: &Path, user: &str) -> Result<PathB
     Ok(resolved)
 }
 
-/// Find the closest existing ancestor of `path` and return both the ancestor
-/// and its canonicalized form.
-///
-/// Walks up `path` (popping one component at a time) until a path that exists
-/// on the filesystem is found, then canonicalizes it. Used by chroot
-/// resolution to detect intermediate-directory symlinks pointing outside the
-/// chroot — without this check, `OpenOptions::open(...)` on a non-existent
-/// final path would happily follow a parent-symlink and write outside the
-/// chroot.
-///
-/// Returns `None` when no ancestor exists or canonicalization fails for every
-/// candidate.
-fn closest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let mut cur = path.to_path_buf();
-    loop {
-        if cur.exists() {
-            if let Ok(canonical) = std::fs::canonicalize(&cur) {
-                return Some((cur, canonical));
-            }
-            return None;
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
-}
-
 /// Resolve a client-supplied SCP path without a chroot.
 ///
 /// Absolute paths are used verbatim. Relative paths join with `cwd`
@@ -316,6 +359,11 @@ fn resolve_no_chroot_scp(requested: &Path, cwd: &Path) -> PathBuf {
         cwd.join(requested)
     };
     normalize_components(&joined)
+}
+
+/// A line break would end the header, so it is written as `scp` of OpenSSH does.
+fn name_for_header(name: &str) -> String {
+    name.replace('\n', "\\^J")
 }
 
 /// SCP server handler.
@@ -351,6 +399,8 @@ pub struct ScpHandler {
     target_is_directory: bool,
     /// Stored times for the next file (mtime, atime).
     stored_times: Option<(u64, u64)>,
+    /// The client could not read all of a file that it sent.
+    is_incomplete: bool,
 }
 
 impl ScpHandler {
@@ -392,6 +442,7 @@ impl ScpHandler {
             preserve_times: false,
             target_is_directory: false,
             stored_times: None,
+            is_incomplete: false,
         }
     }
 
@@ -420,90 +471,47 @@ impl ScpHandler {
     ///   `<root>/subdir`, and a host-looking `/etc/passwd` is confined to
     ///   `<root>/etc/passwd`.
     /// - `..` traversal is clamped to `root` (cannot escape).
-    /// - Existing paths are canonicalized to catch symlink-escape attempts.
-    /// - For non-existent paths (typical for new-file creates), the closest
-    ///   existing ancestor is canonicalized and verified to stay inside
-    ///   `root`. This blocks intermediate-directory symlinks pointing outside
-    ///   the chroot.
+    /// - Symbolic links are followed, also to a place that does not exist, and
+    ///   the result must be inside `root`.
     ///
     /// ## Without chroot (`root_dir = None`):
     /// - Absolute paths are used verbatim.
     /// - Relative paths are joined with `cwd` (user home directory).
     /// - Filesystem permissions remain the access boundary, matching OpenSSH.
     pub fn resolve_path(&self, path: &Path) -> Result<PathBuf> {
-        let path_str = path.to_string_lossy();
         let resolved = match self.root_dir.as_deref() {
-            Some(root) => resolve_chroot_scp(path, root, &self.user_info.username)?,
-            None => resolve_no_chroot_scp(path, &self.cwd),
+            Some(root) => {
+                self.inside_root(resolve_chroot_scp(path, root, &self.user_info.username)?)?
+            }
+            None => {
+                let resolved = resolve_no_chroot_scp(path, &self.cwd);
+                std::fs::canonicalize(&resolved).unwrap_or(resolved)
+            }
         };
-
-        // Canonicalize existing paths to catch symlink-escape attempts. Only
-        // enforce the in-root invariant when chroot is enabled; without
-        // chroot, canonicalization is purely informational.
-        if resolved.exists() {
-            match std::fs::canonicalize(&resolved) {
-                Ok(canonical) => {
-                    if let Some(root) = self.root_dir.as_deref()
-                        && !canonical.starts_with(root)
-                    {
-                        tracing::warn!(
-                            event = "symlink_escape_attempt",
-                            user = %self.user_info.username,
-                            requested = %path_str,
-                            resolved = %resolved.display(),
-                            canonical = %canonical.display(),
-                            root = %root.display(),
-                            "Security: symlink escape attempt blocked"
-                        );
-                        anyhow::bail!("Access denied: symlink target outside root");
-                    }
-                    return Ok(canonical);
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        path = %resolved.display(),
-                        error = %e,
-                        "Canonicalization failed, using resolved path"
-                    );
-                }
-            }
-        } else if let Some(root) = self.root_dir.as_deref() {
-            // Path does not exist (typical for new-file create/upload). Walk
-            // up to the closest existing ancestor and verify its canonical
-            // form stays inside the chroot. This catches the case where an
-            // intermediate parent is a symlink pointing outside the chroot;
-            // without this check, `OpenOptions::open(...)` would follow the
-            // symlink and create the file outside the chroot.
-            //
-            // Compare canonical-vs-canonical: an unresolved root might itself
-            // contain symlinks, so we canonicalize both sides. If the chroot
-            // root does not exist on disk, the operator config is bad and we
-            // can only fall back to the lexical check above (skip enforcement).
-            if let Some(canonical_root) = std::fs::canonicalize(root).ok()
-                && let Some((ancestor, canonical_ancestor)) = closest_existing_canonical(&resolved)
-                && !canonical_ancestor.starts_with(&canonical_root)
-            {
-                tracing::warn!(
-                    event = "symlink_escape_attempt",
-                    user = %self.user_info.username,
-                    requested = %path_str,
-                    resolved = %resolved.display(),
-                    ancestor = %ancestor.display(),
-                    canonical_ancestor = %canonical_ancestor.display(),
-                    canonical_root = %canonical_root.display(),
-                    "Security: parent-directory symlink escape blocked"
-                );
-                anyhow::bail!("Access denied: symlink target outside root");
-            }
-        }
-
         tracing::trace!(
-            requested = %path_str,
+            requested = %path.display(),
             resolved = %resolved.display(),
             "Resolved path"
         );
-
         Ok(resolved)
+    }
+
+    /// The place that `path` reaches, which must be inside the root if there is
+    /// one.
+    fn inside_root(&self, path: PathBuf) -> Result<PathBuf> {
+        let Some(root) = self.root_dir.as_deref() else {
+            return Ok(path);
+        };
+        resolve_inside(root, &path).ok_or_else(|| {
+            tracing::warn!(
+                event = "symlink_escape_attempt",
+                user = %self.user_info.username,
+                path = %path.display(),
+                root = %root.display(),
+                "Security: symlink escape attempt blocked"
+            );
+            anyhow::anyhow!("Access denied: symlink target outside root")
+        })
     }
 
     /// Run the SCP protocol.
@@ -513,19 +521,17 @@ impl ScpHandler {
     ///
     /// # Arguments
     ///
-    /// * `channel_id` - The SSH channel ID
-    /// * `handle` - The russh session handle for sending data
-    /// * `data_rx` - Receiver for data from the SSH client
+    /// * `input` - The data from the client
+    /// * `output` - The SSH channel for the data to the client
     ///
     /// # Returns
     ///
     /// Returns the exit code (0 for success, non-zero for failure).
-    pub async fn run(
-        mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        mut data_rx: mpsc::Receiver<Vec<u8>>,
-    ) -> i32 {
+    pub async fn run(mut self, input: ClientInput, output: &ChannelOutput) -> i32 {
+        let mut input = Reader {
+            input,
+            data: Bytes::new(),
+        };
         tracing::info!(
             user = %self.user_info.username,
             mode = %self.mode,
@@ -535,14 +541,8 @@ impl ScpHandler {
         );
 
         let result = match self.mode {
-            ScpMode::Sink => {
-                self.run_sink(channel_id, handle.clone(), &mut data_rx)
-                    .await
-            }
-            ScpMode::Source => {
-                self.run_source(channel_id, handle.clone(), &mut data_rx)
-                    .await
-            }
+            ScpMode::Sink => self.run_sink(output, &mut input).await,
+            ScpMode::Source => self.run_source(output, &mut input).await,
         };
 
         match result {
@@ -567,20 +567,13 @@ impl ScpHandler {
     }
 
     /// Run sink mode (receive files from client).
-    async fn run_sink(
-        &mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> Result<()> {
+    async fn run_sink(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
         // Resolve the target path
         let target = self.resolve_path(&self.target_path)?;
 
         // Send initial ready signal
-        self.send_ok(channel_id, &handle).await?;
+        self.send_ok(output).await?;
 
-        // Create a buffered reader from the data stream
-        let mut buffer = Vec::new();
         let mut current_dir = target.clone();
 
         // Stack for tracking directory nesting
@@ -588,12 +581,12 @@ impl ScpHandler {
 
         loop {
             // Read until we have a complete line or command
-            let line = match self.read_line(&mut buffer, data_rx).await {
+            let line = match input.line().await {
                 Ok(Some(line)) => line,
                 Ok(None) => break, // EOF
                 Err(e) => {
-                    tracing::warn!("Error reading SCP command: {}", e);
-                    break;
+                    self.send_error(output, &e.to_string()).await?;
+                    return Err(e);
                 }
             };
 
@@ -612,26 +605,18 @@ impl ScpHandler {
                     // joins to the current directory.
                     let at_top_level = dir_stack.len() == 1;
                     if let Err(e) = self
-                        .receive_file(
-                            &line,
-                            &current_dir,
-                            at_top_level,
-                            channel_id,
-                            &handle,
-                            &mut buffer,
-                            data_rx,
-                        )
+                        .receive_file(&line, &current_dir, at_top_level, output, input)
                         .await
                     {
                         tracing::error!("Error receiving file: {}", e);
-                        self.send_error(channel_id, &handle, &e.to_string()).await?;
+                        self.send_error(output, &e.to_string()).await?;
                         return Err(e);
                     }
                 }
                 b'D' => {
                     // Directory: D<mode> 0 <dirname>
                     if !self.recursive {
-                        self.send_error(channel_id, &handle, "Recursive mode not enabled")
+                        self.send_error(output, "Recursive mode not enabled")
                             .await?;
                         anyhow::bail!("Recursive mode not enabled");
                     }
@@ -640,10 +625,10 @@ impl ScpHandler {
                         Ok(new_dir) => {
                             dir_stack.push(new_dir.clone());
                             current_dir = new_dir;
-                            self.send_ok(channel_id, &handle).await?;
+                            self.send_ok(output).await?;
                         }
                         Err(e) => {
-                            self.send_error(channel_id, &handle, &e.to_string()).await?;
+                            self.send_error(output, &e.to_string()).await?;
                             return Err(e);
                         }
                     }
@@ -654,7 +639,7 @@ impl ScpHandler {
                         dir_stack.pop();
                         current_dir = dir_stack.last().cloned().unwrap_or(target.clone());
                     }
-                    self.send_ok(channel_id, &handle).await?;
+                    self.send_ok(output).await?;
                 }
                 b'T' => {
                     // Preserve times: T<mtime> 0 <atime> 0
@@ -663,21 +648,24 @@ impl ScpHandler {
                     {
                         tracing::warn!("Error parsing times: {}", e);
                     }
-                    self.send_ok(channel_id, &handle).await?;
+                    self.send_ok(output).await?;
                 }
-                SCP_WARNING | SCP_ERROR => {
-                    // Error from client
-                    tracing::warn!("SCP client error: {}", line);
-                    break;
+                SCP_WARNING => {
+                    // The client could not open a file and goes on with the next.
+                    tracing::warn!("SCP client error: {}", &line[1..]);
+                    self.is_incomplete = true;
                 }
+                SCP_ERROR => anyhow::bail!("Client error: {}", &line[1..]),
                 _ => {
                     tracing::warn!("Unknown SCP command: {:?}", line);
-                    self.send_error(channel_id, &handle, "Unknown command")
-                        .await?;
+                    self.send_error(output, "Unknown command").await?;
                 }
             }
         }
 
+        if self.is_incomplete {
+            anyhow::bail!("The client could not read all files");
+        }
         Ok(())
     }
 
@@ -689,16 +677,13 @@ impl ScpHandler {
     /// (e.g. `scp local.bin host:/tmp/dest.bin`) or a directory (e.g.
     /// `scp local.bin host:/tmp/dest/`); the source filename should only be
     /// appended in the directory case.
-    #[allow(clippy::too_many_arguments)]
     async fn receive_file(
         &mut self,
         header: &str,
         target_dir: &Path,
         at_top_level: bool,
-        channel_id: ChannelId,
-        handle: &Handle,
-        buffer: &mut Vec<u8>,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        output: &ChannelOutput,
+        input: &mut Reader,
     ) -> Result<()> {
         // Parse header: C<mode> <size> <filename>
         // Remove the 'C' prefix
@@ -752,13 +737,9 @@ impl ScpHandler {
                 target_dir.join(filename)
             };
 
-        // When chroot is configured, ensure the final path stays inside the
-        // chroot. Without chroot, the OS handles access checks.
-        if let Some(root) = self.root_dir.as_deref()
-            && !target_path.starts_with(root)
-        {
-            anyhow::bail!("Access denied: path outside root");
-        }
+        // The name may be that of a link. Without chroot, the OS handles access
+        // checks.
+        let target_path = self.inside_root(target_path)?;
 
         tracing::info!(
             user = %self.user_info.username,
@@ -769,7 +750,7 @@ impl ScpHandler {
         );
 
         // Send ready signal
-        self.send_ok(channel_id, handle).await?;
+        self.send_ok(output).await?;
 
         // Create/open the file
         let mut file = OpenOptions::new()
@@ -782,30 +763,14 @@ impl ScpHandler {
 
         // Receive file data
         let mut remaining = size;
-
-        // First, use any data already in buffer
-        let buffered = buffer.len().min(remaining as usize);
-        if buffered > 0 {
-            file.write_all(&buffer[..buffered]).await?;
-            buffer.drain(..buffered);
-            remaining -= buffered as u64;
-        }
-
-        // Read remaining data
         while remaining > 0 {
-            let data = match data_rx.recv().await {
-                Some(data) => data,
-                None => anyhow::bail!("Connection closed while receiving file"),
-            };
-
-            let to_write = data.len().min(remaining as usize);
-            file.write_all(&data[..to_write]).await?;
-            remaining -= to_write as u64;
-
-            // Store any extra data in buffer
-            if to_write < data.len() {
-                buffer.extend_from_slice(&data[to_write..]);
-            }
+            let max = usize::try_from(remaining).unwrap_or(usize::MAX);
+            let data = input
+                .take(max)
+                .await
+                .context("Connection closed while receiving file")?;
+            file.write_all(&data).await?;
+            remaining -= data.len() as u64;
         }
 
         file.flush().await?;
@@ -829,30 +794,15 @@ impl ScpHandler {
             );
         }
 
-        // Read the trailing null byte (after file data)
-        // This might already be in the buffer
-        if !buffer.is_empty() && buffer[0] == 0 {
-            buffer.remove(0);
-        } else {
-            // Wait for the null byte
-            while let Some(data) = data_rx.recv().await {
-                if data.is_empty() {
-                    continue;
-                }
-                if data[0] == 0 {
-                    // Store any remaining data
-                    if data.len() > 1 {
-                        buffer.extend_from_slice(&data[1..]);
-                    }
-                    break;
-                }
-                // Unexpected data
-                buffer.extend_from_slice(&data);
-            }
+        // After the data, the client tells whether it could read the whole file,
+        // and goes on with the next one.
+        if let Some(message) = input.answer().await? {
+            tracing::warn!(path = %target_path.display(), %message, "The client could not read all");
+            self.is_incomplete = true;
         }
 
         // Send success
-        self.send_ok(channel_id, handle).await?;
+        self.send_ok(output).await?;
 
         tracing::info!(
             user = %self.user_info.username,
@@ -883,14 +833,9 @@ impl ScpHandler {
         }
 
         let new_dir = current_dir.join(dirname);
-
-        // When chroot is configured, ensure the new directory stays inside
-        // it. Without chroot, the OS enforces access via filesystem perms.
-        if let Some(root) = self.root_dir.as_deref()
-            && !new_dir.starts_with(root)
-        {
-            anyhow::bail!("Access denied: path outside root");
-        }
+        // The name may be that of a link. Without chroot, the OS enforces access
+        // via filesystem perms.
+        let new_dir = self.inside_root(new_dir)?;
 
         // Mask mode to only allow standard permission bits (no setuid/setgid/sticky)
         let safe_mode = mode & 0o777;
@@ -937,36 +882,27 @@ impl ScpHandler {
     }
 
     /// Run source mode (send files to client).
-    async fn run_source(
-        &mut self,
-        channel_id: ChannelId,
-        handle: Handle,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> Result<()> {
+    async fn run_source(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
         // Resolve the source path
         let source = self.resolve_path(&self.target_path)?;
 
         // Wait for ready signal from client
-        self.wait_for_ok(data_rx).await?;
+        input.confirmation().await?;
 
         // Check if source exists
         let metadata = fs::symlink_metadata(&source).await?;
 
         if metadata.is_dir() {
             if self.recursive {
-                self.send_directory(channel_id, &handle, &source, data_rx)
-                    .await?;
+                self.send_directory(output, &source, input).await?;
             } else {
-                self.send_error(channel_id, &handle, "Is a directory")
-                    .await?;
+                self.send_error(output, "Is a directory").await?;
                 anyhow::bail!("Source is a directory but recursive mode not enabled");
             }
         } else if metadata.is_file() {
-            self.send_file(channel_id, &handle, &source, data_rx)
-                .await?;
+            self.send_file(output, &source, input).await?;
         } else {
-            self.send_error(channel_id, &handle, "Not a regular file")
-                .await?;
+            self.send_error(output, "Not a regular file").await?;
             anyhow::bail!("Source is not a regular file");
         }
 
@@ -976,10 +912,9 @@ impl ScpHandler {
     /// Send a single file to the client.
     async fn send_file(
         &self,
-        channel_id: ChannelId,
-        handle: &Handle,
+        output: &ChannelOutput,
         path: &Path,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        input: &mut Reader,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
         let size = metadata.len();
@@ -991,7 +926,7 @@ impl ScpHandler {
 
         let filename = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
+            .map(|name| name_for_header(&name.to_string_lossy()))
             .unwrap_or_default();
 
         tracing::info!(
@@ -1018,36 +953,35 @@ impl ScpHandler {
                 .unwrap_or(0);
 
             let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(channel_id, handle, time_header.as_bytes())
-                .await?;
-            self.wait_for_ok(data_rx).await?;
+            self.send_data(output, time_header.as_bytes()).await?;
+            input.confirmation().await?;
         }
 
         // Send file header
         let header = format!("C{:04o} {} {}\n", mode, size, filename);
-        self.send_data(channel_id, handle, header.as_bytes())
-            .await?;
+        self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        input.confirmation().await?;
 
-        // Send file data
-        let mut file = File::open(path).await?;
+        // Exactly as many bytes as announced, also if the file changes meanwhile
+        let mut file = File::open(path).await?.take(size);
         let mut buffer = vec![0u8; BUFFER_SIZE];
-
-        loop {
+        let mut remaining = size;
+        while remaining > 0 {
             let n = file.read(&mut buffer).await?;
             if n == 0 {
-                break;
+                anyhow::bail!("The file became shorter while it was sent");
             }
-            self.send_data(channel_id, handle, &buffer[..n]).await?;
+            self.send_data(output, &buffer[..n]).await?;
+            remaining -= n as u64;
         }
 
         // Send trailing null byte
-        self.send_data(channel_id, handle, &[0]).await?;
+        self.send_data(output, &[SCP_OK]).await?;
 
         // Wait for final acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        input.confirmation().await?;
 
         tracing::info!(
             user = %self.user_info.username,
@@ -1061,10 +995,9 @@ impl ScpHandler {
     /// Send a directory and its contents recursively.
     async fn send_directory(
         &self,
-        channel_id: ChannelId,
-        handle: &Handle,
+        output: &ChannelOutput,
         path: &Path,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
+        input: &mut Reader,
     ) -> Result<()> {
         let metadata = fs::metadata(path).await?;
 
@@ -1075,7 +1008,7 @@ impl ScpHandler {
 
         let dirname = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
+            .map(|name| name_for_header(&name.to_string_lossy()))
             .unwrap_or_default();
 
         tracing::debug!(
@@ -1101,18 +1034,16 @@ impl ScpHandler {
                 .unwrap_or(0);
 
             let time_header = format!("T{} 0 {} 0\n", mtime, atime);
-            self.send_data(channel_id, handle, time_header.as_bytes())
-                .await?;
-            self.wait_for_ok(data_rx).await?;
+            self.send_data(output, time_header.as_bytes()).await?;
+            input.confirmation().await?;
         }
 
         // Send directory header
         let header = format!("D{:04o} 0 {}\n", mode, dirname);
-        self.send_data(channel_id, handle, header.as_bytes())
-            .await?;
+        self.send_data(output, header.as_bytes()).await?;
 
         // Wait for acknowledgment
-        self.wait_for_ok(data_rx).await?;
+        input.confirmation().await?;
 
         // Send directory contents
         let mut entries = fs::read_dir(path).await?;
@@ -1132,98 +1063,36 @@ impl ScpHandler {
             if entry_meta.is_dir() {
                 // Recurse into subdirectory
                 // Use Box::pin to allow recursion
-                Box::pin(self.send_directory(channel_id, handle, &entry_path, data_rx)).await?;
+                Box::pin(self.send_directory(output, &entry_path, input)).await?;
             } else if entry_meta.is_file() {
-                self.send_file(channel_id, handle, &entry_path, data_rx)
-                    .await?;
+                self.send_file(output, &entry_path, input).await?;
             }
         }
 
         // Send end of directory marker
-        self.send_data(channel_id, handle, b"E\n").await?;
-        self.wait_for_ok(data_rx).await?;
+        self.send_data(output, b"E\n").await?;
+        input.confirmation().await?;
 
         Ok(())
-    }
-
-    /// Read a line from the data stream.
-    async fn read_line(
-        &self,
-        buffer: &mut Vec<u8>,
-        data_rx: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> Result<Option<String>> {
-        loop {
-            // Check if we have a complete line in buffer
-            if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&buffer[..newline_pos]).to_string();
-                buffer.drain(..=newline_pos);
-                return Ok(Some(line));
-            }
-
-            // Check for buffer size limit to prevent DoS via memory exhaustion
-            if buffer.len() > MAX_LINE_LENGTH {
-                anyhow::bail!(
-                    "Line too long (max {} bytes) - possible DoS attempt",
-                    MAX_LINE_LENGTH
-                );
-            }
-
-            // Read more data
-            match data_rx.recv().await {
-                Some(data) => {
-                    buffer.extend_from_slice(&data);
-                }
-                None => {
-                    // EOF - return any remaining data as a line
-                    if !buffer.is_empty() {
-                        let line = String::from_utf8_lossy(buffer).to_string();
-                        buffer.clear();
-                        return Ok(Some(line));
-                    }
-                    return Ok(None);
-                }
-            }
-        }
     }
 
     /// Send data to the channel.
-    async fn send_data(&self, channel_id: ChannelId, handle: &Handle, data: &[u8]) -> Result<()> {
-        handle
-            .data(channel_id, bytes::Bytes::copy_from_slice(data))
+    async fn send_data(&self, output: &ChannelOutput, data: &[u8]) -> Result<()> {
+        output
+            .send(OutputStream::Stdout, Bytes::copy_from_slice(data))
             .await
-            .map_err(|_| anyhow::anyhow!("Failed to send data"))?;
-        Ok(())
+            .context("Failed to send data")
     }
 
     /// Send OK status.
-    async fn send_ok(&self, channel_id: ChannelId, handle: &Handle) -> Result<()> {
-        self.send_data(channel_id, handle, &[SCP_OK]).await
+    async fn send_ok(&self, output: &ChannelOutput) -> Result<()> {
+        self.send_data(output, &[SCP_OK]).await
     }
 
     /// Send error status with message.
-    async fn send_error(
-        &self,
-        channel_id: ChannelId,
-        handle: &Handle,
-        message: &str,
-    ) -> Result<()> {
+    async fn send_error(&self, output: &ChannelOutput, message: &str) -> Result<()> {
         let error_msg = format!("{}{}\n", char::from(SCP_ERROR), message);
-        self.send_data(channel_id, handle, error_msg.as_bytes())
-            .await
-    }
-
-    /// Wait for OK status from client.
-    async fn wait_for_ok(&self, data_rx: &mut mpsc::Receiver<Vec<u8>>) -> Result<()> {
-        match data_rx.recv().await {
-            Some(data) => {
-                if !data.is_empty() && data[0] != SCP_OK {
-                    let msg = String::from_utf8_lossy(&data[1..]).to_string();
-                    anyhow::bail!("Client error: {}", msg);
-                }
-                Ok(())
-            }
-            None => anyhow::bail!("Connection closed"),
-        }
+        self.send_data(output, error_msg.as_bytes()).await
     }
 }
 
