@@ -20,6 +20,9 @@
 //! written by ordinary function calls, which cannot wait without their thread.
 //! What the thread here adds is that such a wait can be ended: Ctrl+C lets all
 //! writers go on, and their lines stay queued.
+//!
+//! Until writers wait again, nothing slows them down. The queue then takes up to
+//! [`MAX_RELEASED_BYTES`], drops what comes afterwards and says so in the log.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -30,6 +33,10 @@ use std::time::Duration;
 
 /// How long an exit waits for lines whose writers it cuts off.
 const EXIT_LIMIT: Duration = Duration::from_millis(200);
+
+/// How much of the lines whose writers have gone on may be queued. Far more than
+/// is logged between a press of Ctrl+C and its handling.
+const MAX_RELEASED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Where a line goes. `None` is standard error.
 pub(super) type Destination = Option<Arc<File>>;
@@ -55,11 +62,17 @@ struct Line {
 struct State {
     lines: VecDeque<Line>,
     is_writing: bool,
+    /// The size of the line that is being written.
+    writing: usize,
     /// Of the line that is being written.
     answer: Option<(Wait, Answer)>,
     is_released: bool,
     /// How many unwritten lines have a writer that has gone on.
     released: usize,
+    /// The size of these lines.
+    released_bytes: usize,
+    /// Lines for which there was no room, and where they would have gone.
+    dropped: Option<(usize, Destination)>,
 }
 
 struct Queue {
@@ -79,9 +92,12 @@ impl Queue {
             state: Mutex::new(State {
                 lines: VecDeque::new(),
                 is_writing: false,
+                writing: 0,
                 answer: None,
                 is_released: false,
                 released: 0,
+                released_bytes: 0,
+                dropped: None,
             }),
             added: Condvar::new(),
             written: Condvar::new(),
@@ -102,14 +118,21 @@ impl Queue {
     ) -> mpsc::Receiver<io::Result<()>> {
         let (answer, is_written) = mpsc::sync_channel(1);
         let mut state = self.state();
-        let waits = wait == Wait::UntilWritten || !state.is_released;
-        let answer = waits.then_some((wait, answer));
-        state.released += usize::from(!waits);
-        state.lines.push_back(Line {
-            destination,
-            bytes: bytes.to_vec(),
-            answer,
-        });
+        if wait == Wait::UntilReleased && state.is_released {
+            if state.released_bytes + bytes.len() > MAX_RELEASED_BYTES {
+                state.dropped.get_or_insert((0, destination)).0 += 1;
+                return is_written;
+            }
+            state.note_dropped();
+            state.push_released(destination, bytes.to_vec());
+        } else {
+            state.note_dropped();
+            state.lines.push_back(Line {
+                destination,
+                bytes: bytes.to_vec(),
+                answer: Some((wait, answer)),
+            });
+        }
         self.added.notify_one();
         is_written
     }
@@ -118,17 +141,22 @@ impl Queue {
         let mut state = self.state();
         let State {
             lines,
+            writing,
             answer,
             released,
+            released_bytes,
             ..
         } = &mut *state;
-        for answer in lines
+        for (size, answer) in lines
             .iter_mut()
-            .map(|line| &mut line.answer)
-            .chain([answer])
+            .map(|line| (line.bytes.len(), &mut line.answer))
+            .chain([(*writing, answer)])
         {
             let has_gone_on = answer.take_if(|(wait, _)| *wait == Wait::UntilReleased);
-            *released += usize::from(has_gone_on.is_some());
+            if has_gone_on.is_some() {
+                *released += 1;
+                *released_bytes += size;
+            }
         }
         state.is_released = true;
     }
@@ -147,6 +175,7 @@ impl Queue {
                 let mut line = state.lines.pop_front().expect("a line was added");
                 state.answer = line.answer.take();
                 state.is_writing = true;
+                state.writing = line.bytes.len();
                 line
             };
             let result = write(&line.destination, &line.bytes);
@@ -156,6 +185,10 @@ impl Queue {
                 let _ = answer.send(result);
             } else {
                 state.released -= 1;
+                state.released_bytes -= line.bytes.len();
+            }
+            if state.lines.is_empty() {
+                state.note_dropped();
             }
             self.written.notify_all();
         }
@@ -185,6 +218,26 @@ impl Queue {
 impl State {
     fn is_empty(&self) -> bool {
         self.lines.is_empty() && !self.is_writing
+    }
+
+    fn push_released(&mut self, destination: Destination, bytes: Vec<u8>) {
+        self.released += 1;
+        self.released_bytes += bytes.len();
+        self.lines.push_back(Line {
+            destination,
+            bytes,
+            answer: None,
+        });
+    }
+
+    /// Say in the log where lines are missing.
+    fn note_dropped(&mut self) {
+        if let Some((count, destination)) = self.dropped.take() {
+            let note = format!(
+                "bssh: {count} log messages are missing here, because nobody read the log\n"
+            );
+            self.push_released(destination, note.into_bytes());
+        }
     }
 }
 
@@ -319,6 +372,57 @@ mod tests {
         queue.wait_until_empty(LIMIT);
         assert!(queue.is_empty());
         assert_eq!(written.try_iter().collect::<String>(), "3");
+    }
+
+    /// Nobody reads the log, and nothing slows its writers down.
+    #[test]
+    fn released_lines_need_limited_memory_and_the_log_says_what_is_missing() {
+        const SIZE: usize = 1024 * 1024;
+
+        let (queue, reader, written) = blocked_queue();
+        let is_waiting = queue.add(None, b"first", Wait::UntilReleased);
+        queue.release();
+        assert!(is_waiting.recv_timeout(LIMIT).is_err());
+        let line = "x".repeat(SIZE);
+        for _ in 0..100 {
+            // Nobody waits, whether there is room or not.
+            let answer = queue.add(None, line.as_bytes(), Wait::UntilReleased);
+            assert!(answer.recv_timeout(LIMIT).is_err());
+        }
+        let fitting = (MAX_RELEASED_BYTES - "first".len()) / SIZE;
+        {
+            let state = queue.state();
+            assert_eq!(state.released, 1 + fitting);
+            assert!(state.released_bytes <= MAX_RELEASED_BYTES);
+        }
+        // A message of Ctrl+C is never dropped.
+        let message = queue.add(None, b"message", Wait::UntilWritten);
+        let next = || {
+            reader.send(()).unwrap();
+            written.recv_timeout(LIMIT).unwrap()
+        };
+        assert_eq!(next(), "first");
+        for _ in 0..fitting {
+            assert_eq!(next().len(), SIZE);
+        }
+        let note = |count| {
+            format!("bssh: {count} log messages are missing here, because nobody read the log\n")
+        };
+        assert_eq!(next(), note(100 - fitting));
+        assert_eq!(next(), "message");
+        message.recv_timeout(LIMIT).unwrap().unwrap();
+        assert_eq!(queue.state().released_bytes, 0);
+
+        // Also if no line follows, before an exit goes on.
+        for _ in 0..=fitting + 1 {
+            queue.add(None, line.as_bytes(), Wait::UntilReleased);
+        }
+        for _ in 0..=fitting + 1 {
+            reader.send(()).unwrap();
+        }
+        queue.wait_for_released();
+        assert_eq!(written.try_iter().last().unwrap(), note(1));
+        assert!(queue.is_empty());
     }
 
     /// Also for the line that is being written when Ctrl+C is pressed.
