@@ -634,8 +634,7 @@ fn the_home_is_that_of_the_system_account() {
         .unwrap()
         .unwrap();
     let keys = format!("keys/{}", account.name);
-    // The account may have the name that all tests use.
-    std::fs::create_dir_all(files.path(&keys)).unwrap();
+    std::fs::create_dir(files.path(&keys)).unwrap();
     files.set_mode(&keys, 0o700);
     let key = std::fs::read_to_string(files.path("keys/tester/authorized_keys")).unwrap();
     files.write(&format!("{keys}/authorized_keys"), &key);
