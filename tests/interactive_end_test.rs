@@ -109,7 +109,7 @@ fn one_host_without_a_terminal_has_the_status_of_its_shell() {
         let output = client.finish();
         let shown = String::from_utf8_lossy(&output.stdout);
         assert_eq!(output.status.code(), Some(status), "{input}: {shown}");
-        assert!(shown.contains("\none\r"), "{input}: {shown}");
+        assert!(shown.contains("\none\n"), "{input}: {shown}");
     }
 }
 

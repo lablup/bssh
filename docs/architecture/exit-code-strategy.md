@@ -249,6 +249,20 @@ A unit test asserts that `PingOutcome::exit_code()` equals `ExitCodeStrategy::Re
 
 **Exit code plumbing**: `dispatch_command` returns `Result<i32>` and `main::dispatch_and_exit` is the single place that turns a nonzero command-level code into the process exit status. The `exec` path predates this and still calls `std::process::exit` itself from `src/commands/exec.rs` after applying its `ExitCodeStrategy`.
 
+## Interactive Sessions
+
+The strategies are for commands. `bssh interactive` with several hosts, or with redirected input, reads whole lines, and its exit code describes the session:
+
+| Session | Exit code |
+|---------|-----------|
+| Several hosts, and the user leaves with `exit` or Ctrl+D | 0. The user has seen how each command ended |
+| Several hosts, and all remote shells have ended | That of the main rank (see [Main Rank Detection](#main-rank-detection)) among the connected hosts, 255 if a signal ended its shell or its connection was lost |
+| One host with redirected input | That of the remote shell, 255 if a signal ended it. 0 if it is still busy 5 seconds after the end of the input |
+| No host can be connected, or all connections are lost | 255 |
+| SIGINT ends the program | 130 |
+
+A host that cannot be connected at the start is reported and changes nothing, as long as there is another one.
+
 ## Implementation Details
 
 ### File Structure

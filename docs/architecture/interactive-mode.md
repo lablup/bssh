@@ -256,7 +256,7 @@ struct NodeSession {
 2. **Multiplex Mode (default):**
  - With one host, the same as a single node, also at a terminal
  - With several hosts, always the line editor, because the keys can go to one remote shell only
- - Ends with `exit`, Ctrl+D, or when no remote shell is left
+ - Ends with `exit`, Ctrl+D, or when no remote shell is left, with the status in [Exit Code Strategy](./exit-code-strategy.md#interactive-sessions)
  - Commands sent to all nodes
  - Synchronized output display
  - Node status tracking

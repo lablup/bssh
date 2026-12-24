@@ -191,9 +191,8 @@ impl NodeSession {
     /// The user leaves. Give the shell the time to end, and pass what it still
     /// prints to `show`. Returns the exit code for the session.
     pub async fn end(&mut self, mut show: impl FnMut(&str)) -> i32 {
-        // The remote shell always has a terminal, where this is the end of the
-        // input.
-        let _ = self.channel.data(&b"\x04"[..]).await;
+        // The remote shell has no terminal in this mode, so it ends with its input.
+        let _ = self.channel.eof().await;
         let end = async {
             while self.is_connected {
                 if let Ok(Some(output)) = self.read_output().await {
