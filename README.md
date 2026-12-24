@@ -1304,7 +1304,7 @@ Options:
   --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
   --exclude <HOSTS>                       Exclude hosts from target list (comma-separated, supports wildcards)
   --config <CONFIG>                       Configuration file path [default: ~/.config/bssh/config.yaml]
-  -u, --user <USER>                       Default username for SSH connections
+  -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
   -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)
   -A                                      Enable authentication-agent forwarding
   --use-agent                             Use SSH agent for authentication (Unix/Linux/macOS only)

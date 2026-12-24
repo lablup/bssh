@@ -390,7 +390,7 @@ bssh -H db.internal "uptime"  # Uses db-gateway.example.com
 
 ### Address, User and Port of Jump Hosts
 
-**Implementation:** `JumpHostChain::resolved_jump_host` in `src/jump/chain.rs`, `SshConfig::find_host_config_for_jump_host` and `SshConfig::jump_host_endpoint` in `src/ssh/ssh_config/mod.rs`
+**Implementation:** `JumpHostChain::resolve_hop` in `src/jump/chain.rs`, `SshConfig::resolve_hop` and `SshConfig::find_host_config_for_jump_host` in `src/ssh/ssh_config/mod.rs`
 
 As in OpenSSH, the port, user and `HostName` on the command line mean the destination only. This covers `-p`, `-l`, `user@host`, `host:port`, `ssh://user@host:port`, `-o Port=`, `-o User=` and `-o HostName=`. For each hop, separately for user and port, the order is:
 
@@ -400,7 +400,7 @@ As in OpenSSH, the port, user and `HostName` on the command line mean the destin
 
 `HostName` comes from ssh_config with `%h` expanded, else it is the name in the specification.
 
-The command-line values are part of one `Host *` block in front of the ssh_config blocks (`SshHostConfig::from_command_line`). `find_host_config_for_jump_host` resolves a hop without `hostname`, `user`, `port` and `host_key_alias` of that block. All settings of a hop come from this one lookup, also keepalive, compression, address family, the warnings about unsupported options, and the decision whether `--password` asks. A `Match user` or `Match host` block is therefore not selected for a hop by the values of the destination. The lookup gets the user of the jump specification, so `spec@bastion` selects `Match user spec`, as with the `ssh -l spec bastion` that OpenSSH starts. For a single destination, `Match` blocks are evaluated once for the destination while the ssh_config is loaded, and its jump hosts reuse the results.
+The command-line values are part of one `Host *` block in front of the ssh_config blocks (`SshHostConfig::from_command_line`). `find_host_config_for_jump_host` resolves a hop without `hostname`, `user`, `port` and `host_key_alias` of that block, so the values of the destination select no `Match user` or `Match host` block for a hop. A connection takes the endpoint and all settings of a hop, also keepalive, compression and address family, from one call of it, so `Match exec` runs once and cannot give the endpoint and the host key settings different blocks. The warnings about unsupported options and the decision whether `--password` asks use the same function. The lookup gets the user of the jump specification, so `spec@bastion` selects `Match user spec`, as with the `ssh -l spec bastion` that OpenSSH starts. In `Match exec`, `%r`, `%h` and `%n` describe the hop, and `%p` is its port in ssh_config, not one from the specification. For a single destination, `Match` blocks are evaluated once for the destination while the ssh_config is loaded, and its jump hosts reuse the results.
 
 If a host is both a jump host and the destination, the command line applies to it only as the destination. Other `-o` options still reach jump hosts.
 
@@ -408,7 +408,7 @@ If a host is both a jump host and the destination, the command line applies to i
 
 **Implementation:** `SshConnectionConfigResolver::resolve_for_jump_host` in `src/ssh/tokio_client/connection.rs`, `SshConfig::find_host_config_for_jump_host` in `src/ssh/ssh_config/mod.rs`
 
-As in OpenSSH, `-o HostKeyAlias` means the destination. A jump host uses only the `HostKeyAlias` that ssh_config gives it, in its own `Host` block or in one that also matches it, such as `Host *`. `JumpHostChain::connection_config_for_jump_host` therefore resolves jump hosts separately from the destination. `resolve_for_jump_host` ignores the alias in the block made from the `-o` options (`SshHostConfig::from_command_line`) and the one set with `with_cli_host_key_alias`.
+As in OpenSSH, `-o HostKeyAlias` means the destination. A jump host uses only the `HostKeyAlias` that ssh_config gives it, in its own `Host` block or in one that also matches it, such as `Host *`. `JumpHostChain::resolve_hop` therefore resolves jump hosts separately from the destination. `resolve_for_jump_host` ignores the alias in the block made from the `-o` options (`SshHostConfig::from_command_line`) and the one set with `with_cli_host_key_alias`.
 
 The result is one value for host key lookup and recording, `CheckHostIP`, `UpdateHostKeys`, `%k`, `%H`, `RevokedHostKeys`, and the name in login questions. A chain with a fixed configuration or without a resolver has only the configuration of the destination, so its jump hosts have no alias.
 

@@ -17,6 +17,7 @@
 //! This module provides functionality to parse SSH configuration files, resolve host-specific
 //! configurations, and provide a clean API for SSH connection setup.
 
+use crate::jump::JumpHost;
 use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
@@ -550,16 +551,17 @@ impl SshConfig {
         resolver::find_host_config_with_user(&hosts, hostname, user)
     }
 
-    /// The address, user and port that the configuration files give a jump host
-    /// with this `user` in its specification.
-    pub(crate) fn jump_host_endpoint(
-        &self,
-        hostname: &str,
-        user: Option<&str>,
-    ) -> (String, Option<String>, Option<u16>) {
-        let config = self.find_host_config_for_jump_host(hostname, user);
-        let address = resolver::effective_hostname(&config, hostname);
-        (address, config.user, config.port)
+    /// The configuration of a jump host, and the address, user and port to connect
+    /// to. What the specification `hop` names wins over the configuration files.
+    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshHostConfig, JumpHost) {
+        let config = self.find_host_config_for_jump_host(&hop.host, hop.user.as_deref());
+        let endpoint = JumpHost::with_ssh_key(
+            resolver::effective_hostname(&config, &hop.host),
+            hop.user.clone().or_else(|| config.user.clone()),
+            hop.port.or(config.port),
+            hop.ssh_key.clone(),
+        );
+        (config, endpoint)
     }
 
     /// Find configuration for a destination with an explicit remote user.
@@ -677,10 +679,7 @@ impl SshConfig {
         let config = self.find_host_config_for_jump_host(host_alias, None);
 
         // Get the effective hostname (HostName directive or the alias itself)
-        let hostname = config
-            .hostname
-            .clone()
-            .unwrap_or_else(|| host_alias.to_string());
+        let hostname = resolver::effective_hostname(&config, host_alias);
 
         // If no configuration was found (empty config), return None
         // This happens when the alias doesn't match any Host pattern
@@ -722,26 +721,17 @@ impl SshConfig {
     ///
     /// # Returns
     /// A tuple of (connection_string, optional_ssh_key_path) where:
-    /// - `connection_string` is in format `[user@]hostname[:port]`
+    /// - `connection_string` is in format `[user@]hostname[:port]`, with an IPv6
+    ///   address in brackets
     /// - `optional_ssh_key_path` is the first IdentityFile if specified
     pub fn resolve_jump_host_connection(
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>)> {
         let (hostname, user, port, identity_file) = self.resolve_jump_host(host_alias)?;
+        let connection = JumpHost::new(hostname, user, port).to_connection_string();
 
-        let mut conn_str = String::new();
-        if let Some(u) = user {
-            conn_str.push_str(&u);
-            conn_str.push('@');
-        }
-        conn_str.push_str(&hostname);
-        if let Some(p) = port {
-            conn_str.push(':');
-            conn_str.push_str(&p.to_string());
-        }
-
-        Some((conn_str, identity_file))
+        Some((connection, identity_file))
     }
 }
 

@@ -36,6 +36,7 @@ use super::proxy_command::{
 };
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
+use crate::jump::JumpHost;
 use crate::ssh::ssh_config::{AddKeysToAgent, IpQosPolicy, IpQosValue, RekeyLimit, SshHostConfig};
 use crate::ssh::{SessionPurpose, SshConfig};
 
@@ -435,14 +436,25 @@ impl SshConnectionConfigResolver {
     /// `Match` blocks that were already evaluated for a single destination while
     /// the ssh_config was loaded keep that result.
     pub fn resolve_for_jump_host(&self, hostname: &str, user: Option<&str>) -> SshConnectionConfig {
-        if let Some(config) = &self.fixed_config {
-            return config.clone().into_jump_host_config(hostname);
-        }
-        let host_config = self
+        let hop = JumpHost::new(hostname.to_string(), user.map(str::to_string), None);
+        self.resolve_hop(&hop).0
+    }
+
+    /// The settings of a jump host, as in [`Self::resolve_for_jump_host`], and the
+    /// address, user and port to connect to. Both come from one lookup, so
+    /// `Match exec` runs once and selects the same blocks for both. Without an
+    /// ssh_config, the specification `hop` is returned unchanged.
+    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshConnectionConfig, JumpHost) {
+        let (host_config, endpoint) = self
             .ssh_config
             .as_ref()
-            .map(|config| config.find_host_config_for_jump_host(hostname, user));
-        self.resolve(hostname, host_config, None)
+            .map(|config| config.resolve_hop(hop))
+            .unzip();
+        let settings = match &self.fixed_config {
+            Some(config) => config.clone().into_jump_host_config(&hop.host),
+            None => self.resolve(&hop.host, host_config, None),
+        };
+        (settings, endpoint.unwrap_or_else(|| hop.clone()))
     }
 
     /// Combine the ssh_config settings of a host with the other sources.
@@ -772,16 +784,6 @@ impl SshConnectionConfigResolver {
             .with_auth_policy(auth_policy)
             .with_forwarding_plan(forwarding_plan)
             .with_rekey_limit(rekey_limit)
-    }
-
-    /// The address, user and port that ssh_config gives one hop of a ProxyJump
-    /// chain with this `user` in its specification. `None` without an ssh_config.
-    pub(crate) fn jump_host_endpoint(
-        &self,
-        alias: &str,
-        user: Option<&str>,
-    ) -> Option<(String, Option<String>, Option<u16>)> {
-        Some(self.ssh_config.as_ref()?.jump_host_endpoint(alias, user))
     }
 
     /// Warn about unimplemented ssh_config options in effect for `hosts` and

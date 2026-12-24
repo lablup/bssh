@@ -76,7 +76,7 @@ pub struct Cli {
     #[arg(
         short = 'l',
         long = "login",
-        help = "Specifies the user to log in as on the remote machine (SSH-compatible)"
+        help = "User to log in as on the remote host, not on jump hosts (SSH-compatible)"
     )]
     pub user: Option<String>,
 
@@ -122,7 +122,7 @@ pub struct Cli {
                  bastion.example.com       (user and port from ssh_config)\n  \
                  user@hop1:22,admin@hop2   (multi-hop chain)\n\
                Without a user or port, ssh_config decides, else your local username and port 22.\n\
-               -p, -l, -u/--user and -o Port/User/HostName set the destination only."
+               -p, -l and -o Port/User/HostName set the destination only."
     )]
     pub jump_hosts: Option<String>,
 

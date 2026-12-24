@@ -167,40 +167,28 @@ impl JumpHostChain {
         host: &str,
         user: Option<&str>,
     ) -> SshConnectionConfig {
-        self.ssh_connection_config_resolver
-            .as_ref()
-            .map_or_else(
-                || {
-                    self.ssh_connection_config
-                        .clone()
-                        .into_jump_host_config(host)
-                },
-                |resolver| resolver.resolve_for_jump_host(host, user),
-            )
-            .with_session_purpose(self.session_purpose)
-            .with_connect_timeout_override(self.connect_timeout)
+        let hop = JumpHost::new(host.to_string(), user.map(str::to_string), None);
+        self.resolve_hop(&hop).0
     }
 
-    /// Materialize a ProxyJump alias without losing fields explicitly supplied
-    /// by `-J`. The alias remains the resolver lookup key while `HostName`,
-    /// `User`, and `Port` become the actual hop endpoint. The ones on the
-    /// command line mean the destination and are not used.
-    fn resolved_jump_host(&self, jump_host: &JumpHost) -> JumpHost {
-        let Some(resolver) = self.ssh_connection_config_resolver.as_ref() else {
-            return jump_host.clone();
+    /// The settings of a jump host, and the host with its actual endpoint.
+    ///
+    /// The alias remains the lookup key while `HostName`, `User` and `Port` of
+    /// ssh_config fill in what `-J` does not name. The ones on the command line
+    /// mean the destination and are not used.
+    fn resolve_hop(&self, jump_host: &JumpHost) -> (SshConnectionConfig, JumpHost) {
+        let (config, endpoint) = match &self.ssh_connection_config_resolver {
+            Some(resolver) => resolver.resolve_hop(jump_host),
+            None => {
+                let config = self.ssh_connection_config.clone();
+                let config = config.into_jump_host_config(&jump_host.host);
+                (config, jump_host.clone())
+            }
         };
-        let Some((host, user, port)) =
-            resolver.jump_host_endpoint(&jump_host.host, jump_host.user.as_deref())
-        else {
-            return jump_host.clone();
-        };
-
-        JumpHost::with_ssh_key(
-            host,
-            jump_host.user.clone().or(user),
-            jump_host.port.or(port),
-            jump_host.ssh_key.clone(),
-        )
+        let config = config
+            .with_session_purpose(self.session_purpose)
+            .with_connect_timeout_override(self.connect_timeout);
+        (config, endpoint)
     }
 
     pub(crate) fn destination_connection_config(&self) -> SshConnectionConfig {
@@ -362,10 +350,8 @@ impl JumpHostChain {
 
         // Step 2: Chain through intermediate jump hosts
         for (i, jump_alias) in self.jump_hosts.iter().skip(1).enumerate() {
-            let ssh_connection_config = self
-                .connection_config_for_jump_host(&jump_alias.host, jump_alias.user.as_deref())
-                .without_forwarding();
-            let jump_host = self.resolved_jump_host(jump_alias);
+            let (ssh_connection_config, jump_host) = self.resolve_hop(jump_alias);
+            let ssh_connection_config = ssh_connection_config.without_forwarding();
             debug!(
                 "Connecting to intermediate jump host {} of {}: {}",
                 i + 2,
@@ -439,10 +425,8 @@ impl JumpHostChain {
         use_password: bool,
     ) -> Result<crate::ssh::tokio_client::Client> {
         let jump_alias = &self.jump_hosts[0];
-        let ssh_connection_config = self
-            .connection_config_for_jump_host(&jump_alias.host, jump_alias.user.as_deref())
-            .without_forwarding();
-        let jump_host = self.resolved_jump_host(jump_alias);
+        let (ssh_connection_config, jump_host) = self.resolve_hop(jump_alias);
+        let ssh_connection_config = ssh_connection_config.without_forwarding();
 
         debug!(
             "Connecting to first jump host: {} ({}:{})",
@@ -493,7 +477,7 @@ impl JumpHostChain {
         );
 
         // The hop's own ConnectTimeout (with the CLI override applied by
-        // connection_config_for_jump_host) bounds its TCP connect and its
+        // resolve_hop) bounds its TCP connect and its
         // banner and key exchange inside the client; authentication is not
         // bounded.
         let client = crate::ssh::tokio_client::Client::connect_with_ssh_config(
@@ -618,7 +602,7 @@ Host templated
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
         let chain = JumpHostChain::new(vec![]).with_ssh_connection_config_resolver(resolver);
 
-        let from_alias = chain.resolved_jump_host(&JumpHost::new("bastion".into(), None, None));
+        let (_, from_alias) = chain.resolve_hop(&JumpHost::new("bastion".into(), None, None));
         assert_eq!(from_alias.host, "127.0.0.1");
         assert_eq!(from_alias.user.as_deref(), Some("config-user"));
         assert_eq!(from_alias.port, Some(2200));
@@ -627,7 +611,7 @@ Host templated
             "auth policy owns config identities"
         );
 
-        let explicit = chain.resolved_jump_host(&JumpHost::new(
+        let (_, explicit) = chain.resolve_hop(&JumpHost::new(
             "bastion".into(),
             Some("cli-user".into()),
             Some(2222),
@@ -636,7 +620,7 @@ Host templated
         assert_eq!(explicit.user.as_deref(), Some("cli-user"));
         assert_eq!(explicit.port, Some(2222));
 
-        let templated = chain.resolved_jump_host(&JumpHost::new("templated".into(), None, None));
+        let (_, templated) = chain.resolve_hop(&JumpHost::new("templated".into(), None, None));
         assert_eq!(templated.host, "templated.internal");
     }
 
@@ -743,7 +727,7 @@ Host effective-target
                 ("unknown", "unknown", None, None),
             ] {
                 let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
-                let hop = chain.resolved_jump_host(&hop);
+                let (_, hop) = chain.resolve_hop(&hop);
                 assert_eq!(
                     (hop.host.as_str(), hop.user.as_deref(), hop.port),
                     (host, user, port),
@@ -818,12 +802,56 @@ Host effective-target
                 ("bastion", "hopuser@bastion:1202", Some(2)),
             ] {
                 let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
-                let resolved = chain.resolved_jump_host(&hop);
+                let (config, resolved) = chain.resolve_hop(&hop);
                 assert_eq!(resolved.to_string(), endpoint, "{options:?}");
-                let config = chain.connection_config_for_jump_host(&hop.host, hop.user.as_deref());
                 assert_eq!(config.connect_timeout, timeout, "{spec} {options:?}");
             }
         }
+    }
+
+    /// `Match exec` runs without a shell here, and its tokens describe the jump
+    /// host, not the destination.
+    #[test]
+    #[cfg(unix)]
+    fn match_exec_tokens_describe_the_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let options = ["User=cliuser", "Port=1299", "HostName=elsewhere"];
+        for (spec, tokens, matched) in [
+            ("spec@bastion", "spec first.example bastion 1201", true),
+            ("bastion", "hopuser first.example bastion 1201", true),
+            ("bastion", "cliuser first.example bastion 1201", false),
+            ("bastion", "hopuser elsewhere bastion 1201", false),
+            ("bastion", "hopuser first.example bastion 1299", false),
+        ] {
+            let config = format!(
+                "Host bastion\n    HostName first.example\n    User hopuser\n    Port 1201\nMatch exec \"test '%r %h %n %p' = '{tokens}'\"\n    ConnectTimeout 1\n"
+            );
+            let (chain, _) = chain_with_options(&config, &options);
+            let hop = crate::jump::parse_jump_hosts(spec).unwrap().remove(0);
+            let (config, _) = chain.resolve_hop(&hop);
+            assert_eq!(config.connect_timeout.is_some(), matched, "{spec} {tokens}");
+        }
+        // A user name that could be read as an option or a command is refused
+        // before any lookup.
+        for spec in ["-x@bastion", "$(id)@bastion", "a;b@bastion", "a b@bastion"] {
+            assert!(crate::jump::parse_jump_hosts(spec).is_err(), "{spec}");
+        }
+    }
+
+    /// `mkdir` succeeds only once, so a second lookup would not select the block.
+    #[test]
+    #[cfg(unix)]
+    fn one_lookup_gives_the_settings_and_the_endpoint_of_a_jump_host() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let directory = tempfile::tempdir().unwrap();
+        let config = format!(
+            "Match exec \"mkdir {}/%n\"\n    HostName first.example\n    Port 1201\n    HostKeyAlias first\n",
+            directory.path().display()
+        );
+        let (chain, _) = chain_with_options(&config, &["User=cliuser"]);
+        let (config, hop) = chain.resolve_hop(&JumpHost::new("bastion".into(), None, None));
+        assert_eq!(hop.to_string(), "first.example:1201");
+        assert_eq!(config.host_key_alias.as_deref(), Some("first"));
     }
 
     /// The other options are not changed by this rule.
@@ -855,6 +883,38 @@ Host effective-target
         let (connection, _) = config.resolve_jump_host_connection("bastion").unwrap();
         assert_eq!(connection, "hopuser@first.example");
         assert_eq!(config.resolve_jump_host("unknown"), None);
+    }
+
+    /// The connection string is parsed again, so it has to name the same host.
+    #[test]
+    fn public_jump_host_connection_names_the_configured_address() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let config = SshConfig::parse(
+            "Host templated\n    HostName %h.internal\nHost six\n    HostName 2001:db8::1:22\nHost six-port\n    HostName 2001:db8::1\n    User hopuser\n    Port 2222\n",
+        )
+        .expect("valid ssh_config");
+        for (alias, text, host, port) in [
+            (
+                "templated",
+                "templated.internal",
+                "templated.internal",
+                None,
+            ),
+            ("six", "[2001:db8::1:22]", "2001:db8::1:22", None),
+            (
+                "six-port",
+                "hopuser@[2001:db8::1]:2222",
+                "2001:db8::1",
+                Some(2222),
+            ),
+        ] {
+            let (connection, _) = config.resolve_jump_host_connection(alias).unwrap();
+            assert_eq!(connection, text);
+            let hop = crate::jump::parse_jump_hosts(&connection)
+                .unwrap()
+                .remove(0);
+            assert_eq!((hop.host.as_str(), hop.port), (host, port));
+        }
     }
 
     /// The one alias in all places that use it.

@@ -43,6 +43,7 @@ use bssh::{
         tokio_client::{AddressFamily, ProxyMode, SshConnectionConfigResolver},
     },
 };
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -670,34 +671,29 @@ fn all_targets_use_batch_mode(resolver: &SshConnectionConfigResolver, hosts: &[&
 }
 
 /// Whether a destination or one of its jump hosts may use a password.
+///
+/// Resolving a host may run `Match exec`, so each one is resolved only once,
+/// also a jump host that many destinations share.
 fn any_login_may_use_password(
     resolver: &SshConnectionConfigResolver,
     destinations: &[String],
 ) -> Result<bool> {
-    let hosts: Vec<_> = destinations.iter().map(String::as_str).collect();
-    let jump_hosts = jump_hosts_of(resolver, destinations)?;
-    Ok(!all_targets_use_batch_mode(resolver, &hosts)
+    let mut may_use_password = destinations.is_empty();
+    let mut jump_hosts = HashSet::new();
+    for destination in destinations {
+        let config = resolver.resolve_for_host(destination);
+        may_use_password |= !config.auth_policy.batch_mode;
+        // ProxyCommand is an external carrier, not an SSH authentication
+        // hop owned by bssh, and Direct adds no target.
+        if let Some(ProxyMode::Jump(jump_spec)) = config.proxy_mode {
+            jump_hosts.extend(parse_jump_hosts(&jump_spec)?);
+        }
+    }
+    Ok(may_use_password
         || jump_hosts.iter().any(|JumpHost { host, user, .. }| {
             let config = resolver.resolve_for_jump_host(host, user.as_deref());
             !config.auth_policy.batch_mode
         }))
-}
-
-fn jump_hosts_of(
-    resolver: &SshConnectionConfigResolver,
-    destinations: &[String],
-) -> Result<Vec<JumpHost>> {
-    let mut jump_hosts = Vec::new();
-    for destination in destinations {
-        let Some(ProxyMode::Jump(jump_spec)) = resolver.resolve_for_host(destination).proxy_mode
-        else {
-            // ProxyCommand is an external carrier, not an SSH authentication
-            // hop owned by bssh, and Direct adds no target.
-            continue;
-        };
-        jump_hosts.extend(parse_jump_hosts(&jump_spec)?);
-    }
-    Ok(jump_hosts)
 }
 
 fn collect_ssh_password_with<F>(collect: bool, prompt: F) -> Result<Option<Arc<Password>>>
@@ -1648,10 +1644,6 @@ mod tests {
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(mixed));
-        assert_eq!(
-            jump_hosts_of(&resolver, &target).unwrap(),
-            [JumpHost::new("jump".into(), None, None)]
-        );
         assert!(any_login_may_use_password(&resolver, &target).unwrap());
 
         let all_batch = bssh::ssh::SshConfig::parse(
@@ -1666,8 +1658,26 @@ mod tests {
         )
         .unwrap();
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(proxy_command));
-        assert!(jump_hosts_of(&resolver, &target).unwrap().is_empty());
         assert!(!any_login_may_use_password(&resolver, &target).unwrap());
+    }
+
+    /// `mkdir` succeeds only once for each name, so a second lookup of a host
+    /// would not select the block.
+    #[test]
+    #[cfg(unix)]
+    fn the_password_decision_resolves_each_host_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = bssh::ssh::SshConfig::parse(&format!(
+            "Host one two\n    ProxyJump jump\nMatch exec \"mkdir {}/%n\"\n    BatchMode yes\n",
+            directory.path().display()
+        ))
+        .unwrap();
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(config));
+        let targets = ["one".to_string(), "two".to_string()];
+        assert!(!any_login_may_use_password(&resolver, &targets).unwrap());
+        for host in ["one", "two", "jump"] {
+            assert!(directory.path().join(host).is_dir(), "{host}");
+        }
     }
 
     /// The jump host logs in as its own user, so that one selects `Match` blocks.

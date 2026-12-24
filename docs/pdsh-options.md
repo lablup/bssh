@@ -421,7 +421,7 @@ results/
 
 **pdsh**: Specify remote username
 
-**bssh Native**: `-l <user>` or `--user <user>`
+**bssh Native**: `-l <user>` or `--login <user>`
 
 **pdsh Compat**: `-l <user>`
 
