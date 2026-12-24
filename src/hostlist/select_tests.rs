@@ -33,9 +33,10 @@ fn selector(option: &'static str, patterns: &[&str]) -> Result<HostSelector, Str
 
 /// The names of the `nodes` that `patterns` mean.
 fn select(option: &'static str, patterns: &[&str], nodes: &[Node]) -> Result<Vec<String>, String> {
-    let selected = selector(option, patterns)?
-        .select(nodes)
-        .map_err(|error| error.to_string())?;
+    let selector = selector(option, patterns)?;
+    let mut selection = selector.start();
+    let selected: Vec<_> = nodes.iter().map(|node| selection.means(node)).collect();
+    selection.check(nodes).map_err(|error| error.to_string())?;
     let names = nodes.iter().zip(selected);
     Ok(names
         .filter(|(_, is_selected)| *is_selected)
@@ -102,7 +103,7 @@ fn a_name_without_a_wildcard_is_a_whole_name() {
 
     let messages = selector("-x", &["node1"])
         .unwrap()
-        .similar_hosts(&nodes[1..]);
+        .similar_hosts(&[&nodes[1], &nodes[2]]);
     assert_eq!(messages.len(), 1);
     assert!(messages[0].contains("node10, node11"), "{messages:?}");
     assert!(messages[0].contains("'*node1*'"), "{messages:?}");
@@ -115,7 +116,9 @@ fn a_name_without_a_wildcard_is_a_whole_name() {
 fn a_message_names_only_the_first_hosts() {
     let names: Vec<_> = (10..100).map(|number| format!("node{number}")).collect();
     let nodes: Vec<_> = names.iter().map(|name| node(name, name, 22)).collect();
-    let messages = selector("-x", &["node"]).unwrap().similar_hosts(&nodes);
+    let messages = selector("-x", &["node"])
+        .unwrap()
+        .similar_hosts(&nodes.iter().collect::<Vec<_>>());
     assert!(messages[0].contains("node29 and 70 more"), "{messages:?}");
 }
 

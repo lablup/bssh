@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use super::Error;
+use crate::ssh::tokens::canonical_host;
 
 const MAX_CAPTURED_STDERR: usize = 64 * 1024;
 
@@ -99,6 +100,7 @@ impl ProxyCommandConfig {
             .host_key_alias
             .as_deref()
             .unwrap_or(&self.original_host);
+        let host = canonical_host(host);
         let port = port.to_string();
         let mut expanded = String::with_capacity(self.command.len());
         let mut chars = self.command.chars();
@@ -120,7 +122,7 @@ impl ProxyCommandConfig {
                 'p' => expanded.push_str(&port),
                 'h' | 'k' | 'n' | 'r' => {
                     let (token, value) = match token {
-                        'h' => ("%h", host),
+                        'h' => ("%h", host.as_str()),
                         'k' => ("%k", key_alias),
                         'n' => ("%n", self.original_host.as_str()),
                         _ => ("%r", remote_user),
@@ -551,9 +553,7 @@ mod tests {
                 yaml.replace("        user: alice\n", "")
             };
             let inventory: crate::config::Config = serde_saphyr::from_str(&yaml).unwrap();
-            let nodes = inventory
-                .resolve_nodes("test", &crate::ssh::SshConfig::new(), Default::default())
-                .unwrap();
+            let nodes = inventory.resolve_nodes("test", Default::default()).unwrap();
             let node = &nodes[0];
             let proxy = ProxyCommandConfig::new("cat %h %r", "inventory-alias");
             assert!(matches!(
@@ -579,9 +579,7 @@ mod tests {
                     )
                 };
                 let inventory: crate::config::Config = serde_saphyr::from_str(&yaml).unwrap();
-                let nodes = inventory
-                    .resolve_nodes("test", &crate::ssh::SshConfig::new(), Default::default())
-                    .unwrap();
+                let nodes = inventory.resolve_nodes("test", Default::default()).unwrap();
                 let node = &nodes[0];
                 assert_eq!(
                     if field == "host" {

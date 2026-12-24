@@ -107,6 +107,9 @@ pub struct Node {
     /// Whether nothing named the user, so that ssh_config or the environment
     /// supplied it.
     has_default_user: bool,
+    /// Whether nothing named the port, as for the user.
+    has_default_port: bool,
+    is_resolved: bool,
     jump_host: Option<ConfiguredJumpHost>,
 }
 
@@ -121,33 +124,72 @@ impl Node {
             port,
             username,
             has_default_user: false,
+            has_default_port: false,
+            is_resolved: true,
             jump_host: None,
         }
     }
 
-    /// The node `host`, where `ssh_config` supplies its address, and the user and
-    /// the port if they are not given. The local user and port 22 are the last
-    /// choice.
-    pub fn resolve(
-        host: &str,
-        user: Option<&str>,
-        port: Option<u16>,
-        ssh_config: &SshConfig,
-    ) -> Self {
-        let (address, resolved_user, port) = ssh_config.resolve_destination(host, user, port);
-        Self::new(
-            address,
-            port,
-            resolved_user.unwrap_or_else(get_current_username),
-        )
-        .with_original_host(host.to_string())
+    /// The node `host` as the user or `config.yaml` names it. The local user and
+    /// port 22 stand for what is not given, until [`Self::resolve`] asks ssh_config.
+    pub fn given(host: &str, user: Option<&str>, port: Option<u16>) -> Self {
+        let username = user.map_or_else(get_current_username, str::to_string);
+        Self {
+            is_resolved: false,
+            ..Self::new(host.to_string(), port.unwrap_or(22), username)
+        }
         .with_default_user(user.is_none())
+        .with_default_port(port.is_none())
+    }
+
+    /// Take the address from ssh_config, and the user and the port if they are not
+    /// given. This evaluates the host.
+    pub fn resolve(mut self, ssh_config: &SshConfig) -> Result<Self> {
+        let (address, user, port) = ssh_config.resolve_destination(
+            self.config_host(),
+            self.config_user(),
+            self.config_port(),
+        )?;
+        self.host = address;
+        self.port = port;
+        self.username = user.unwrap_or(self.username);
+        self.is_resolved = true;
+        Ok(self)
+    }
+
+    /// Whether the address, the user and the port are those of the login. Before,
+    /// only what is given is known.
+    pub fn is_resolved(&self) -> bool {
+        self.is_resolved
+    }
+
+    /// The user of the login, if it is known already.
+    pub(crate) fn known_user(&self) -> Option<&str> {
+        match self.is_resolved {
+            true => Some(&self.username),
+            false => self.config_user(),
+        }
+    }
+
+    /// The port of the login, if it is known already.
+    pub(crate) fn known_port(&self) -> Option<u16> {
+        match self.is_resolved {
+            true => Some(self.port),
+            false => self.config_port(),
+        }
     }
 
     /// Say whether ssh_config or the environment supplied the user name.
     #[must_use]
     pub fn with_default_user(mut self, is_default: bool) -> Self {
         self.has_default_user = is_default;
+        self
+    }
+
+    /// Say whether ssh_config or the default supplied the port.
+    #[must_use]
+    pub fn with_default_port(mut self, is_default: bool) -> Self {
+        self.has_default_port = is_default;
         self
     }
 
@@ -220,6 +262,12 @@ impl Node {
         (!self.has_default_user).then_some(self.username.as_str())
     }
 
+    /// Port for the `%p` of `Match exec` and `Include` from the start, as with
+    /// `ssh -p`. Without one, it is the `Port` of ssh_config or 22.
+    pub fn config_port(&self) -> Option<u16> {
+        (!self.has_default_port).then_some(self.port)
+    }
+
     pub fn parse(node_str: &str, default_user: Option<&str>) -> Result<Self> {
         // Parse formats:
         // - host
@@ -245,6 +293,9 @@ impl Node {
             port: spec.port.unwrap_or(22),
             username,
             has_default_user: given_user.is_none(),
+            // The connection does not take one from ssh_config.
+            has_default_port: false,
+            is_resolved: true,
             jump_host: None,
         })
     }
@@ -284,6 +335,14 @@ mod tests {
         let node = Node::parse("example.com:2222", None).unwrap();
         assert_eq!(node.host, "example.com");
         assert_eq!(node.port, 2222);
+    }
+
+    #[test]
+    fn a_default_port_is_not_a_port_for_the_configuration() {
+        let node = Node::parse("example.com:2222", None).unwrap();
+        assert_eq!(node.config_port(), Some(2222));
+        let node = node.with_default_port(true);
+        assert_eq!((node.port, node.config_port()), (2222, None));
     }
 
     #[test]

@@ -540,13 +540,11 @@ impl RemoteFile {
                         }
 
                         let got_end = off.saturating_add(data.len() as u64);
-                        if let Some(end) = file_end {
-                            if got_end > end {
-                                return Err(Error::UnexpectedBehavior(format!(
-                                    "read returned data past known EOF at offset {off}: requested {len} bytes, received {} bytes",
-                                    data.len()
-                                )));
-                            }
+                        if file_end.is_some_and(|end| got_end > end) {
+                            return Err(Error::UnexpectedBehavior(format!(
+                                "read returned data past known EOF at offset {off}: requested {len} bytes, received {} bytes",
+                                data.len()
+                            )));
                         }
                         window = max_inflight.min(window.saturating_mul(2));
                         // This is at most `len`, as checked above.

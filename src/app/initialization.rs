@@ -14,13 +14,17 @@
 
 //! Application initialization and configuration loading
 
+use super::background::BackgroundWorker;
 use anyhow::{Context, Result};
 use bssh::{
-    cli::{Cli, PdshCli},
+    cli::{Cli, Commands, PdshCli},
     config::Config,
     jump::parse_jump_hosts,
     node::Node,
-    ssh::SshConfig,
+    ssh::{
+        SshConfig,
+        ssh_config::{HostToEvaluate, SessionContext},
+    },
     utils::{env_vars::warn_about_wrong_values, init_logging},
 };
 use std::path::PathBuf;
@@ -187,51 +191,39 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     };
     let ssh_config_overrides = cli.ssh_config_overrides()?;
 
-    // A single OpenSSH-style destination is an explicit trust boundary for
-    // on-disk ssh_config. Resolve it through the host-aware loader so Match
-    // exec runs exactly once during preprocessing and the generic resolver
-    // never gains shell authority. Cluster/library config remains on the
-    // cached direct-exec path.
     let ssh_config_disabled = cli
         .ssh_config
         .as_deref()
         .is_some_and(|path| path.as_os_str() == "none");
-    let (mut ssh_config, overrides_preprocessed) = if ssh_config_disabled {
-        (SshConfig::new(), false)
-    } else if let Some(hostname) = ssh_destination.as_deref() {
-        let config = if let Some(ref ssh_config_path) = cli.ssh_config {
-            SshConfig::load_explicit_for_config_dump_with_option_sources(
-                ssh_config_path,
-                hostname,
-                &ssh_config_overrides,
-                &cli.ssh_options,
-            )
-            .await
-            .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
-        } else {
-            SshConfig::load_default_for_config_dump_with_option_sources(
-                hostname,
-                &ssh_config_overrides,
-                &cli.ssh_options,
-            )
-            .await?
-        };
-        (config, true)
+    let mut session = session_context(cli);
+    if let Some(worker) = BackgroundWorker::from_environment()? {
+        session.exec_results = worker.exec_results()?;
+    }
+    let ssh_config = if let Some(hostname) = ssh_destination.as_deref() {
+        SshConfig::load_for_destination(
+            cli.ssh_config.as_deref(),
+            hostname,
+            &ssh_config_overrides,
+            &cli.ssh_options,
+            session,
+        )
+        .await?
     } else {
-        let config = if let Some(ref ssh_config_path) = cli.ssh_config {
+        let mut config = if ssh_config_disabled {
+            SshConfig::new()
+        } else if let Some(ref ssh_config_path) = cli.ssh_config {
             SshConfig::load_from_file_cached(ssh_config_path)
                 .await
                 .with_context(|| format!("Failed to load SSH config from {ssh_config_path:?}"))?
         } else {
             SshConfig::load_default_cached().await?
         };
-        (config, false)
-    };
-    if !overrides_preprocessed {
-        ssh_config
+        config
             .apply_cli_options_with_sources(&ssh_config_overrides, &cli.ssh_options)
             .context("Failed to apply command-line SSH options")?;
-    }
+        config.set_session(session);
+        config
+    };
 
     // Determine nodes to execute on
     let (nodes, actual_cluster_name) =
@@ -283,14 +275,45 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
             .unwrap_or(cli.parallel) // Fall back to CLI default (10)
     };
 
-    Ok(AppContext {
+    let context = AppContext {
         config,
         ssh_config,
         nodes,
         cluster_name: actual_cluster_name,
         jump_hosts,
         max_parallel,
-    })
+    };
+    if matches!(cli.command, Some(Commands::NetworkPing { .. })) {
+        // This one makes no login, so jump hosts do not matter to it.
+        let destinations = context.nodes.iter().map(HostToEvaluate::destination);
+        let ssh_config = &context.ssh_config;
+        ssh_config.evaluate_hosts(destinations.collect()).await?;
+    } else {
+        super::dispatcher::evaluate_ssh_config(cli, &context).await?;
+    }
+    Ok(context)
+}
+
+/// What this run starts on the destinations, as `Match` lines see it. The
+/// options that set `SessionType` are part of the ssh_config.
+fn session_context(cli: &Cli) -> SessionContext {
+    let (command, fixed_type) = match cli.command {
+        _ if cli.stdio_forward.is_some() => (cli.get_command(), Some("none")),
+        // As `sftp`, which starts `ssh -s host sftp`.
+        Some(Commands::Upload { .. } | Commands::Download { .. }) => {
+            ("sftp".to_string(), Some("subsystem"))
+        }
+        Some(Commands::Ping) => ("true".to_string(), None),
+        Some(Commands::NetworkPing { .. }) => (String::new(), Some("none")),
+        Some(_) => (String::new(), None),
+        None => (cli.get_command(), None),
+    };
+    SessionContext {
+        command,
+        fixed_type,
+        has_empty_tag: cli.tag.as_deref() == Some(""),
+        ..Default::default()
+    }
 }
 
 /// Determine SSH key path with integration of SSH config
@@ -394,6 +417,33 @@ mod tests {
         assert_eq!(host_config.user.as_deref(), Some("override-user"));
         assert_eq!(context.nodes.len(), 1);
         assert_eq!(context.nodes[0].username, "override-user");
+    }
+
+    /// OpenSSH has no `upload` or `ping`, so these are the closest sessions.
+    #[test]
+    fn every_mode_has_a_session_for_match_lines() {
+        for (args, command, fixed_type) in [
+            (&["h"][..], "", None),
+            (&["h", "uname", "-a"], "uname -a", None),
+            (&["-W", "x:22", "h"], "", Some("none")),
+            (&["-H", "h", "ping"], "true", None),
+            (&["-H", "h", "interactive"], "", None),
+            (&["-H", "h", "network-ping"], "", Some("none")),
+            (&["-H", "h", "upload", "a", "b"], "sftp", Some("subsystem")),
+            (
+                &["-H", "h", "download", "a", "b"],
+                "sftp",
+                Some("subsystem"),
+            ),
+        ] {
+            let cli = Cli::parse_from(["bssh"].iter().chain(args));
+            let session = session_context(&cli);
+            assert_eq!(session.command, command, "{args:?}");
+            assert_eq!(session.fixed_type, fixed_type, "{args:?}");
+            assert!(!session.has_empty_tag);
+        }
+        let cli = Cli::parse_from(["bssh", "-P", "", "h"]);
+        assert!(session_context(&cli).has_empty_tag);
     }
 
     #[test]

@@ -6,11 +6,11 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use sha1::{Digest, Sha1};
 use thiserror::Error;
+
+use crate::ssh::tokens::{canonical_host, connection_hash};
 
 /// Deterministic values used to expand an OpenSSH `ControlPath` template.
 ///
@@ -55,15 +55,15 @@ impl ControlPathContext {
             home_dir: home_dir.into(),
             original_remote_host: remote_host.clone(),
             host_key_alias: remote_host.clone(),
-            remote_host,
+            remote_host: canonical_host(&remote_host),
             remote_port,
             remote_user: remote_user.into(),
             jump_host: String::new(),
         }
     }
 
-    /// Include the resolved ProxyJump spelling in `%C`, matching OpenSSH's
-    /// connection-hash identity.
+    /// Set `%j`, which is also a part of `%C`: the name that
+    /// [`last_jump_host`](crate::ssh::tokens::last_jump_host) gives.
     #[must_use]
     pub fn with_jump_host(mut self, jump_host: impl Into<String>) -> Self {
         self.jump_host = jump_host.into();
@@ -125,18 +125,13 @@ impl ControlPathContext {
     }
 
     fn connection_hash(&self) -> String {
-        let mut digest = Sha1::new();
-        digest.update(self.local_host.as_bytes());
-        digest.update(self.remote_host.as_bytes());
-        digest.update(self.remote_port.to_string().as_bytes());
-        digest.update(self.remote_user.as_bytes());
-        digest.update(self.jump_host.as_bytes());
-
-        let mut output = String::with_capacity(40);
-        for byte in digest.finalize() {
-            let _ = write!(output, "{byte:02x}");
-        }
-        output
+        connection_hash(
+            &self.local_host,
+            &self.remote_host,
+            &self.remote_port.to_string(),
+            &self.remote_user,
+            &self.jump_host,
+        )
     }
 }
 
@@ -328,7 +323,7 @@ mod tests {
         .with_local_identity("alice", "1000")
         .with_original_remote_host("server-alias")
         .with_host_key_alias("known-host-alias")
-        .with_jump_host("jump.example:22")
+        .with_jump_host("jump.example")
     }
 
     #[test]

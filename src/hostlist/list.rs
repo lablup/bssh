@@ -37,6 +37,8 @@ pub(super) struct Item {
 #[derive(Debug)]
 pub(super) struct Entry {
     pub(super) text: String,
+    /// Which part of the lists this is. All numbers of a range have the same.
+    pub(super) part: usize,
     /// The file and line, for messages.
     pub(super) place: Option<(String, usize)>,
 }
@@ -124,7 +126,7 @@ impl HostLists {
     /// Split the values at the commas outside of brackets, read files and expand
     /// ranges.
     fn items(&mut self, values: &[String], kind: Kind<'_>) -> Result<Vec<Item>, HostlistError> {
-        let mut count = 0;
+        let mut size = Size::default();
         let mut items = Vec::new();
         for value in values {
             for text in split(value)? {
@@ -143,14 +145,14 @@ impl HostLists {
                                     });
                                 }
                                 check_start(part, kind)?;
-                                expand(part, kind, &place, &mut count, &mut entries)
+                                expand(part, kind, &place, &mut size, &mut entries)
                             })
                         });
                         expanded.map_err(|error| in_line(path, line.number, error))?;
                     }
                 } else {
                     check_start(&text, kind)?;
-                    expand(&text, kind, &None, &mut count, &mut entries)?;
+                    expand(&text, kind, &None, &mut size, &mut entries)?;
                 }
                 let is_file = path.is_some();
                 items.push(Item {
@@ -201,20 +203,27 @@ fn check_start(text: &str, kind: Kind<'_>) -> Result<(), HostlistError> {
     Err(HostlistError::Invalid { reason })
 }
 
+/// How much the lists of one option have so far.
+#[derive(Default)]
+struct Size {
+    parts: usize,
+    entries: usize,
+}
+
 /// Add what `text` stands for to `entries`. All lists together may have as many
 /// entries as one range.
 fn expand(
     text: &str,
     kind: Kind<'_>,
     place: &Option<(String, usize)>,
-    count: &mut usize,
+    size: &mut Size,
     entries: &mut Vec<Entry>,
 ) -> Result<(), HostlistError> {
     // In a pattern, another bracket belongs to an IPv6 address or a wildcard.
     let is_range = matches!(kind, Kind::Hosts { .. }) || is_hostlist_expression(text);
     let more = if is_range { expansion_count(text)? } else { 1 };
-    *count = count.saturating_add(more);
-    if *count > MAX_EXPANSION_SIZE {
+    size.entries = size.entries.saturating_add(more);
+    if size.entries > MAX_EXPANSION_SIZE {
         return Err(HostlistError::Invalid {
             reason: format!("the list has more than {MAX_EXPANSION_SIZE} hosts"),
         });
@@ -224,8 +233,11 @@ fn expand(
     } else {
         vec![text.to_string()]
     };
+    let part = size.parts;
+    size.parts += 1;
     entries.extend(texts.into_iter().map(|text| Entry {
         text,
+        part,
         place: place.clone(),
     }));
     Ok(())

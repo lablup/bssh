@@ -769,7 +769,9 @@ fn the_examples_of_the_documentation_work() {
                 // The options in the man page stand alone, with any host.
                 let nodes = nodes.as_ref().filter(|nodes| nodes[0].host != "any");
                 if let Some(nodes) = nodes {
-                    selector.select(nodes).map_err(|error| error.to_string())?;
+                    let mut selection = selector.start();
+                    nodes.iter().for_each(|node| _ = selection.means(node));
+                    selection.check(nodes).map_err(|error| error.to_string())?;
                 }
             }
             Ok(())

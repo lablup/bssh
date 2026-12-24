@@ -18,17 +18,15 @@ use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands},
     config::{CommandLineLogin, Config},
-    hostlist::{HostLists, HostSelector, parse_host},
+    hostlist::{HostLists, HostSelector, Selection, parse_host},
     node::Node,
-    ssh::SshConfig,
+    ssh::{SshConfig, ssh_config::HostToEvaluate},
 };
 
-/// Parse `[user@]host[:port]`, where ssh_config supplies the address and what is
-/// not given.
-pub fn parse_node_with_ssh_config(node_str: &str, ssh_config: &SshConfig) -> Result<Node> {
-    let spec = parse_host(node_str)?;
-    let node = Node::resolve(spec.host, spec.user, spec.port, ssh_config);
-    Ok(node.with_given_name(node_str.to_string()))
+/// The node that `[user@]host[:port]` names, without ssh_config.
+fn parse_given_node(text: &str) -> Result<Node> {
+    let spec = parse_host(text)?;
+    Ok(Node::given(spec.host, spec.user, spec.port).with_given_name(text.to_string()))
 }
 
 #[cfg(test)]
@@ -43,15 +41,13 @@ mod ipv6_tests {
 
     #[test]
     fn cli_node_parser_accepts_all_bracketed_ipv6_forms() {
-        let ssh_config = SshConfig::new();
-
         for (spec, expected_user, expected_port) in [
             ("[::1]", None, 22),
             ("[::1]:2222", None, 2222),
             ("user@[::1]", Some("user"), 22),
             ("user@[::1]:2222", Some("user"), 2222),
         ] {
-            let node = parse_node_with_ssh_config(spec, &ssh_config).unwrap();
+            let node = parse_given_node(spec).unwrap();
             assert_eq!(node.host, "::1");
             assert_eq!(node.port, expected_port);
             if let Some(user) = expected_user {
@@ -62,7 +58,7 @@ mod ipv6_tests {
 
     #[test]
     fn cli_node_parser_rejects_unbracketed_ipv6_with_guidance() {
-        let error = parse_node_with_ssh_config("::1", &SshConfig::new()).unwrap_err();
+        let error = parse_given_node("::1").unwrap_err();
         assert!(error.to_string().contains("must be enclosed in brackets"));
     }
 
@@ -124,36 +120,35 @@ mod ipv6_tests {
     }
 }
 
-/// Add the jump host of the configuration file to each node. A value that cannot
-/// be used is an error, unless something else is used in its place.
+/// Add the jump host of the configuration file to each node, which has its position
+/// in the cluster. A value that cannot be used is an error, unless something else
+/// is used in its place.
 fn with_configured_jump_hosts(
     cli: &Cli,
     config: &Config,
     ssh_config: &SshConfig,
-    cluster_name: &Option<String>,
-    nodes: Vec<Node>,
+    cluster_name: Option<&str>,
+    nodes: Vec<(usize, Node)>,
 ) -> Result<Vec<Node>> {
-    if cli.jump_hosts.is_some() {
-        return Ok(nodes);
-    }
     let is_unused = |node: &Node| {
         let is_direct = matches!(cli.command, Some(Commands::NetworkPing { .. }));
         is_direct || {
-            let options =
-                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
+            let options = ssh_config.find_node_config(node);
             options.proxy_jump.is_some() || options.proxy_command.is_some()
         }
     };
     nodes
         .into_iter()
-        .enumerate()
-        .map(
-            |(index, node)| match config.configured_jump_host(cluster_name.as_deref(), index) {
+        .map(|(index, node)| {
+            if cli.jump_hosts.is_some() {
+                return Ok(node);
+            }
+            match config.configured_jump_host(cluster_name, index) {
                 Ok(jump_host) => Ok(node.with_jump_host(jump_host)),
                 Err(_) if is_unused(&node) => Ok(node),
                 Err(error) => Err(error),
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -237,13 +232,14 @@ pub async fn resolve_nodes(
 
         let node = Node::new(effective_hostname, effective_port, effective_user)
             .with_original_host(host.to_string())
-            // The user of the command line is part of `ssh_config` here.
-            .with_default_user(true);
+            // The user and port of the command line are part of `ssh_config` here.
+            .with_default_user(true)
+            .with_default_port(true);
         nodes.push(node);
     } else if let Some(hosts) = &given.hosts {
         nodes = hosts
             .iter()
-            .map(|host| parse_node_with_ssh_config(host, ssh_config))
+            .map(|host| parse_given_node(host))
             .collect::<Result<_>>()?;
     } else if let Some(name) = cli.cluster.as_deref().or_else(|| {
         // Without a cluster on the command line, that of Backend.AI is used
@@ -253,50 +249,111 @@ pub async fn resolve_nodes(
             .then_some("bai_auto")
     }) {
         let login = CommandLineLogin::new(&cli.ssh_config_overrides()?)?;
-        nodes = config.resolve_nodes(name, ssh_config, login)?;
+        nodes = config.resolve_nodes(name, login)?;
         cluster_name = Some(name.to_string());
     }
 
-    // Before nodes are left out, while their positions are those in the cluster
-    let mut nodes = with_configured_jump_hosts(cli, config, ssh_config, &cluster_name, nodes)?;
-
-    // Both compare with all hosts, so that a pattern of `--exclude` for a host that
-    // the filter has left out is no mistake.
-    let select = |selector: &Option<HostSelector>| {
-        let selected = selector.as_ref().map(|selector| selector.select(&nodes));
-        selected.transpose()
-    };
-    let is_kept = select(&given.filter)?;
-    let is_excluded = select(&given.exclude)?;
-    if is_kept.is_some() || is_excluded.is_some() {
-        nodes = left_over(nodes, is_kept, is_excluded)?;
-    }
-    if let Some(exclude) = &given.exclude {
-        for message in exclude.similar_hosts(&nodes) {
-            bssh::warningln!("Warning: {message}");
-        }
-    }
-
+    let nodes = select_nodes(given, ssh_config, nodes).await?;
+    let nodes =
+        with_configured_jump_hosts(cli, config, ssh_config, cluster_name.as_deref(), nodes)?;
     Ok((nodes, cluster_name))
 }
 
-/// The nodes that the filter keeps and that are not excluded.
-fn left_over(
-    nodes: Vec<Node>,
-    is_kept: Option<Vec<bool>>,
-    is_excluded: Option<Vec<bool>>,
-) -> Result<Vec<Node>> {
-    let is_kept = is_kept.unwrap_or_else(|| vec![true; nodes.len()]);
+/// The nodes that the filter keeps and that are not excluded, resolved, with their
+/// positions in `nodes`.
+///
+/// A host that is left out by its name as given is not evaluated: an error in its
+/// settings must not stop the run, and its `Match exec` must not run. The others
+/// are only evaluated if they are used, or if a pattern needs it.
+async fn select_nodes(
+    given: &GivenHosts,
+    ssh_config: &SshConfig,
+    mut nodes: Vec<Node>,
+) -> Result<Vec<(usize, Node)>> {
+    if nodes.is_empty() {
+        // The caller says that there are no hosts.
+        return Ok(Vec::new());
+    }
+    let mut filter = given.filter.as_ref().map(HostSelector::start);
+    let mut exclude = given.exclude.as_ref().map(HostSelector::start);
+    let is_meant = |selection: &mut Option<Selection>, node: &Node| {
+        let selection = selection.as_mut();
+        selection.is_some_and(|selection| selection.means(node))
+    };
+    let mut is_excluded = Vec::with_capacity(nodes.len());
+    let mut is_kept = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        is_excluded.push(is_meant(&mut exclude, node));
+        is_kept.push(filter.is_none() || is_meant(&mut filter, node));
+    }
+    let needs_all = filter.as_mut().is_some_and(Selection::finish_names);
+
+    let mut is_wanted: Vec<_> = is_excluded
+        .iter()
+        .zip(&is_kept)
+        .map(|(is_excluded, is_kept)| !is_excluded && (*is_kept || needs_all))
+        .collect();
+    loop {
+        let resolved = resolve(&mut nodes, &is_wanted, ssh_config).await?;
+        for index in resolved {
+            let node = &nodes[index];
+            is_excluded[index] |= is_meant(&mut exclude, node);
+            is_kept[index] |= is_meant(&mut filter, node);
+        }
+        // Both options are compared with all hosts, so that a pattern of
+        // `--exclude` for a host that the filter has left out is no mistake.
+        let is_open = exclude.as_ref().is_some_and(Selection::has_unused_item);
+        let is_left = |(is_excluded, is_wanted): (&bool, &bool)| !is_excluded && !is_wanted;
+        if !is_open || !is_excluded.iter().zip(&is_wanted).any(is_left) {
+            break;
+        }
+        is_wanted = is_excluded.iter().map(|is_excluded| !is_excluded).collect();
+    }
+
+    for selection in [&filter, &exclude].into_iter().flatten() {
+        selection.check(&nodes)?;
+    }
     let kept = is_kept.iter().filter(|is_kept| **is_kept).count();
     // Each pattern matches a host, unless the patterns come from a file.
-    anyhow::ensure!(kept > 0, "No hosts matched the patterns of --filter");
-    let is_excluded = is_excluded.unwrap_or_else(|| vec![false; nodes.len()]);
+    anyhow::ensure!(
+        kept > 0 || filter.is_none(),
+        "No hosts matched the patterns of --filter"
+    );
     let left: Vec<_> = nodes
         .into_iter()
-        .zip(is_kept.into_iter().zip(is_excluded))
-        .filter(|(_, (is_kept, is_excluded))| *is_kept && !is_excluded)
-        .map(|(node, _)| node)
+        .enumerate()
+        .filter(|(index, _)| is_kept[*index] && !is_excluded[*index])
         .collect();
-    anyhow::ensure!(!left.is_empty(), "All {kept} hosts were excluded");
+    anyhow::ensure!(
+        !left.is_empty() || exclude.is_none(),
+        "All {kept} hosts were excluded"
+    );
+    if let Some(exclude) = &given.exclude {
+        let remaining: Vec<_> = left.iter().map(|(_, node)| node).collect();
+        for message in exclude.similar_hosts(&remaining) {
+            bssh::warningln!("Warning: {message}");
+        }
+    }
     Ok(left)
+}
+
+/// Resolve the `nodes` at the positions where `is_wanted` is set, unless they are
+/// already. Returns the positions.
+async fn resolve(
+    nodes: &mut [Node],
+    is_wanted: &[bool],
+    ssh_config: &SshConfig,
+) -> Result<Vec<usize>> {
+    let positions: Vec<_> = (0..nodes.len())
+        .filter(|index| is_wanted[*index] && !nodes[*index].is_resolved())
+        .collect();
+    // All at once, because each host may wait for its `Match exec`.
+    let hosts = positions
+        .iter()
+        .map(|index| HostToEvaluate::destination(&nodes[*index]));
+    ssh_config.evaluate_hosts(hosts.collect()).await?;
+    for index in &positions {
+        nodes[*index] = nodes[*index].clone().resolve(ssh_config)?;
+    }
+    Ok(positions)
 }

@@ -333,6 +333,15 @@ pub struct Cli {
     pub control_path: Option<PathBuf>,
 
     #[arg(
+        short = 'P',
+        long = "tag",
+        value_name = "tag",
+        allow_hyphen_values = true,
+        help = "Tag for the 'Match tagged' blocks of ssh_config, as 'Tag' sets it"
+    )]
+    pub tag: Option<String>,
+
+    #[arg(
         short = 'c',
         long = "cipher",
         value_name = "cipher_spec",
@@ -915,7 +924,8 @@ impl Cli {
                 + usize::from(self.disable_gssapi_credential_forwarding)
                 + usize::from(self.bind_address.is_some())
                 + usize::from(self.control_master > 0)
-                + usize::from(self.control_path.is_some()),
+                + usize::from(self.control_path.is_some())
+                + usize::from(self.tag.is_some()),
         );
         let destination_user = destination.and_then(|value| value.user);
         if let Some(user) = self.user.as_deref().or(destination_user) {
@@ -947,6 +957,9 @@ impl Cli {
         }
         if let Some(path) = &self.control_path {
             options.push(config_option("ControlPath", &path.to_string_lossy())?);
+        }
+        if let Some(tag) = self.tag.as_ref().filter(|text| !text.is_empty()) {
+            options.push(config_option("Tag", tag)?);
         }
         if self.compression {
             options.push("Compression=yes".to_string());
@@ -1190,6 +1203,7 @@ fn migration_short_takes_value(short: char) -> bool {
             | 'D'
             | 'o'
             | 'O'
+            | 'P'
             | 'S'
             | 'b'
             | 'c'
@@ -1221,6 +1235,7 @@ fn migration_long_takes_value(name: &str) -> bool {
             | "option"
             | "control-command"
             | "control-path"
+            | "tag"
             | "bind-address"
             | "cipher"
             | "macs"

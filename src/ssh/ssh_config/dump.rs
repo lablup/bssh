@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use std::fmt::Write as _;
 
 use super::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit, SshHostConfig};
+use crate::forwarding::spec::expand_socket_paths;
+use crate::ssh::tokens::canonical_host;
 
 mod tokens;
 use tokens::TokenContext;
@@ -15,11 +17,10 @@ use tokens::TokenContext;
 pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Result<String> {
     let mut output = DumpWriter::default();
     let mut tokens = TokenContext::new(original_host, config);
-    tokens.effective_host =
-        super::resolver::expand_hostname_value(&tokens.effective_host, original_host);
-    tokens.remote_user = tokens.expand(&tokens.remote_user)?;
+    let host = super::resolver::expand_hostname_value(&tokens.effective_host, original_host);
+    tokens.effective_host = canonical_host(&host);
     let jump = tokens.expand(config.proxy_jump.as_deref().unwrap_or(""))?;
-    tokens.refresh_hash(&jump);
+    tokens.set_jump_hosts(&jump)?;
 
     output.line("host", original_host)?;
     output.line("user", TokenContext::escape_for_dump(&tokens.remote_user))?;
@@ -56,8 +57,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     let forward_agent = config
         .forward_agent_socket_path
         .as_deref()
-        .map(|value| tokens.expand_path_for_dump(value))
-        .transpose()?
+        .map(|value| tokens.expand_home_for_dump(value))
         .unwrap_or_else(|| yes_no(config.forward_agent.unwrap_or(false)).to_string());
     output.line("forwardagent", forward_agent)?;
     output.line(
@@ -232,6 +232,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     output.optional_command("localcommand", config.local_command.as_deref())?;
     output.percent_expanded_command("remotecommand", config.remote_command.as_deref(), &tokens)?;
     output.optional_command("knownhostscommand", config.known_hosts_command.as_deref())?;
+    output.optional("tag", config.tag.as_deref())?;
     if let Some(proxy_jump) = config
         .proxy_jump
         .as_deref()
@@ -561,10 +562,6 @@ fn raw_option_args(config: &SshHostConfig, keyword: &str) -> Option<Vec<String>>
     config.unimplemented_options.get(keyword).cloned()
 }
 
-fn expanded_args(value: &str, tokens: &TokenContext) -> Result<Vec<String>> {
-    super::value::tokenize(&tokens.expand_for_dump(value)?, 0)
-}
-
 fn output_forwardings(
     output: &mut DumpWriter,
     keyword: &str,
@@ -576,7 +573,8 @@ fn output_forwardings(
         for arguments in argument_lists {
             let expanded = arguments
                 .iter()
-                .map(|argument| tokens.expand_for_dump(argument))
+                .map(|argument| expand_socket_paths(argument, |path| tokens.expand(path)))
+                .map(|argument| Ok(TokenContext::escape_for_dump(&argument?)))
                 .collect::<Result<Vec<_>>>()?;
             output.args(keyword, &expanded)?;
         }
@@ -584,7 +582,9 @@ fn output_forwardings(
         // Preserve the public programmatic API for configurations constructed
         // without the parser's structured argument metadata.
         for value in values {
-            output.args(keyword, &expanded_args(value, tokens)?)?;
+            let expanded = expand_socket_paths(value, |path| tokens.expand(path))?;
+            let expanded = TokenContext::escape_for_dump(&expanded);
+            output.args(keyword, &super::value::tokenize(&expanded, 0)?)?;
         }
     }
     Ok(())

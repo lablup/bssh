@@ -769,13 +769,7 @@ impl ParallelExecutor {
 
         let jobs = Jobs::new("downloads", &tasks);
         let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
-        let results = nodes.into_iter().zip(results).map(|(node, result)| {
-            result.unwrap_or_else(|error| DownloadResult {
-                node,
-                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
-            })
-        });
-        Ok(results.collect())
+        Ok(collect_download_results(nodes, results))
     }
 
     /// Run `work` in an SFTP session on every node, and return what it returns, in
@@ -1043,10 +1037,7 @@ impl ParallelExecutor {
                 let session_policy = match ssh_config
                     .as_ref()
                     .map(|ssh_config| {
-                        let effective = ssh_config.find_host_config_with_user(
-                            node_clone.config_host(),
-                            node_clone.config_user(),
-                        );
+                        let effective = ssh_config.find_node_config(&node_clone);
                         SessionPolicy::resolve_with_jump_spec(
                             &effective,
                             &node_clone,
@@ -1170,6 +1161,20 @@ impl ParallelExecutor {
     }
 }
 
+/// The result of the task of each node, also if it had a panic.
+fn collect_download_results(
+    nodes: Vec<Node>,
+    results: Vec<Result<DownloadResult, tokio::task::JoinError>>,
+) -> Vec<DownloadResult> {
+    let results = nodes.into_iter().zip(results).map(|(node, result)| {
+        result.unwrap_or_else(|error| DownloadResult {
+            node,
+            result: Err(anyhow::anyhow!("Task execution failed: {error}")),
+        })
+    });
+    results.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,9 +1294,7 @@ mod tests {
             }),
             tokio::spawn(async { panics() }),
         ];
-        let downloads = executor
-            .collect_download_results(join_all(downloads).await)
-            .unwrap();
+        let downloads = collect_download_results(nodes.clone(), join_all(downloads).await);
         let downloads: Vec<_> = downloads
             .iter()
             .map(|download| (&download.node, download.is_success()))

@@ -133,18 +133,15 @@ impl Config {
         self.clusters.get(name)
     }
 
-    /// Resolve nodes for a cluster.
+    /// The nodes of a cluster, as the configuration names them.
     ///
-    /// `ssh_config` has the address of the name in the configuration. The user and
-    /// the port come from the first of these that has one: the entry of the node,
-    /// the command line (`login` and `ssh_config`), the defaults of the cluster,
-    /// the global defaults, `ssh_config`. Otherwise they are the local user and 22.
-    pub fn resolve_nodes(
-        &self,
-        cluster_name: &str,
-        ssh_config: &SshConfig,
-        login: CommandLineLogin,
-    ) -> Result<Vec<Node>> {
+    /// [`Node::resolve`] completes them with ssh_config, which contains the options
+    /// of the command line. The user and the port come from the first of these that
+    /// has one: the entry of the node, the command line, the defaults of the
+    /// cluster, the global defaults, ssh_config. Otherwise they are the local user
+    /// and 22. If the command line has one, as `login` says, the defaults are left
+    /// out here.
+    pub fn resolve_nodes(&self, cluster_name: &str, login: CommandLineLogin) -> Result<Vec<Node>> {
         let cluster = self.get_cluster(cluster_name).ok_or_else(|| {
             let mut names: Vec<_> = self.clusters.keys().map(String::as_str).collect();
             names.sort_unstable();
@@ -194,7 +191,7 @@ impl Config {
                     };
 
                     let port = spec.port.or(default_port);
-                    Node::resolve(spec.host, user.as_deref(), port, ssh_config)
+                    Node::given(spec.host, user.as_deref(), port)
                 }
                 NodeConfig::Detailed {
                     host, port, user, ..
@@ -208,12 +205,7 @@ impl Config {
                         expanded_host
                     };
 
-                    Node::resolve(
-                        &normalized_host,
-                        user.as_deref(),
-                        port.or(default_port),
-                        ssh_config,
-                    )
+                    Node::given(&normalized_host, user.as_deref(), port.or(default_port))
                 }
             };
 

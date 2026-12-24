@@ -315,7 +315,10 @@ pub(super) async fn connect_to_destination(
         ssh_connection_config,
         destination_user,
         destination_host,
-        destination_host,
+        ssh_connection_config
+            .original_host
+            .as_deref()
+            .unwrap_or(destination_host),
         destination_port,
     );
     let mut config = ssh_connection_config.to_russh_config();

@@ -40,11 +40,12 @@ pub struct HostSelector {
     is_exclusion: bool,
     /// The items of the option as the user wrote them.
     items: Vec<(String, ItemKind)>,
+    parts: Vec<Part>,
     /// Patterns without a wildcard, by [`comparable`] host.
     hosts: HashMap<String, Vec<Host>>,
     wildcards: Vec<Wildcard>,
-    /// Ranges such as `web[12]`, read as a set of characters.
-    character_sets: Vec<Wildcard>,
+    /// Ranges such as `web[12]`, read as a set of characters, with their items.
+    character_sets: Vec<(usize, Wildcard)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,16 +56,24 @@ enum ItemKind {
     EmptyFile,
 }
 
+/// An item of the command line, or an entry of a file.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    item: usize,
+    /// Whether it has a user or a port.
+    has_login: bool,
+}
+
 #[derive(Debug)]
 struct Host {
-    item: usize,
+    part: usize,
     user: Option<String>,
     port: Option<u16>,
 }
 
 #[derive(Debug)]
 struct Wildcard {
-    item: usize,
+    part: usize,
     pattern: Pattern,
 }
 
@@ -78,6 +87,7 @@ impl HostSelector {
             option,
             is_exclusion,
             items: Vec::with_capacity(items.len()),
+            parts: Vec::new(),
             hosts: HashMap::new(),
             wildcards: Vec::new(),
             character_sets: Vec::new(),
@@ -89,7 +99,9 @@ impl HostSelector {
                     .map_err(|error| entry.at_place(error))?;
             }
             if !item.is_file && has_digits_only(&item.text) {
-                selector.character_sets.push(wildcard(index, &item.text)?);
+                let part = selector.parts.len();
+                let set = wildcard(part, &item.text)?;
+                selector.character_sets.push((index, set));
             }
             let kind = match (item.is_file, item.entries.is_empty()) {
                 (false, _) => ItemKind::Given,
@@ -102,74 +114,81 @@ impl HostSelector {
     }
 
     fn add(&mut self, item: usize, entry: &Entry) -> Result<(), HostlistError> {
-        let text = entry.text.as_str();
+        let Entry { text, part, .. } = entry;
         check(text)?;
         let (user, host) = match text.split_once('@') {
             Some((user, host)) => (Some(user), host),
-            None => (None, text),
+            None => (None, text.as_str()),
         };
         // On the command line, an address without brackets can only be meant as
         // one. A file has the same rules in each option.
-        let (host, port) = if entry.place.is_none() && is_ipv6_address(host) {
-            (host, None)
+        let host = if entry.place.is_none() && is_ipv6_address(host) {
+            Some((host, None))
         } else if text.contains(['*', '?', '[']) && !has_bracketed_ipv6(host) {
-            self.wildcards.push(wildcard(item, text)?);
-            return Ok(());
+            self.wildcards.push(wildcard(*part, text)?);
+            None
         } else {
             let spec = parse_node_spec(text).map_err(|error| HostlistError::Invalid {
                 reason: format!("Invalid host '{}': {error:#}", escape_field(text)),
             })?;
-            (spec.host, spec.port)
+            Some((spec.host, spec.port))
         };
-        self.hosts.entry(comparable(host)).or_default().push(Host {
-            item,
-            user: user.map(str::to_lowercase),
-            port,
-        });
+        let has_login = match host {
+            Some((_, port)) => user.is_some() || port.is_some(),
+            None => names_login(text),
+        };
+        // The entries of a range are of the same kind.
+        if self.parts.len() == *part {
+            self.parts.push(Part { item, has_login });
+        }
+        if let Some((host, port)) = host {
+            self.hosts.entry(comparable(host)).or_default().push(Host {
+                part: *part,
+                user: user.map(str::to_lowercase),
+                port,
+            });
+        }
         Ok(())
     }
 
-    /// Whether each of `nodes` is meant.
-    ///
-    /// # Errors
-    /// An item of the command line that means none of them is probably a mistake,
-    /// so that hosts would be used that the user did not want. A file may name more
-    /// hosts than those of this run, so one of its entries has to mean a host.
-    pub fn select(&self, nodes: &[Node]) -> Result<Vec<bool>, HostlistError> {
-        let mut is_used = vec![false; self.items.len()];
-        let mut selected = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let items = self.items_that_mean(node);
-            self.check_character_sets(node, &items)?;
-            for item in &items {
-                is_used[*item] = true;
-            }
-            selected.push(!items.is_empty());
+    /// Begin to compare the patterns with the hosts of a run.
+    pub fn start(&self) -> Selection<'_> {
+        Selection {
+            selector: self,
+            is_used: vec![false; self.parts.len()],
+            is_done: vec![false; self.parts.len()],
         }
-        for ((text, kind), is_used) in self.items.iter().zip(is_used) {
-            if !is_used && *kind != ItemKind::EmptyFile {
-                let is_name = *kind == ItemKind::Given;
-                let has_similar = is_name && nodes.iter().any(|node| has_part(node, text));
-                let hint = if has_similar {
-                    format!(". Use '*{text}*' to match a part of the name")
-                } else {
-                    String::new()
+    }
+
+    /// The parts that mean `node`, as far as it is known.
+    fn parts_that_mean(&self, node: &Node) -> HashSet<usize> {
+        let mut parts = HashSet::new();
+        for name in [&node.original_host, &node.host] {
+            let hosts = self.hosts.get(&comparable(name)).into_iter().flatten();
+            let is_meant = |host: &&Host| {
+                let has_port = host.port.is_none_or(|port| node.known_port() == Some(port));
+                let has_user = |user: &String| {
+                    let known = node.known_user();
+                    known.is_some_and(|known| *user == known.to_lowercase())
                 };
-                return Err(HostlistError::Invalid {
-                    reason: format!(
-                        "{} '{}' matches no host{hint}",
-                        self.option,
-                        escape_field(text)
-                    ),
-                });
-            }
+                has_port && host.user.as_ref().is_none_or(has_user)
+            };
+            parts.extend(hosts.filter(is_meant).map(|host| host.part));
         }
-        Ok(selected)
+        if !self.wildcards.is_empty() {
+            let names = Names::of(node);
+            let matching = self
+                .wildcards
+                .iter()
+                .filter(|wildcard| names.match_wildcard(wildcard, self.is_exclusion));
+            parts.extend(matching.map(|wildcard| wildcard.part));
+        }
+        parts
     }
 
     /// A message for each item that is only a part of the names of `remaining`
     /// hosts. Older versions left these out too.
-    pub fn similar_hosts(&self, remaining: &[Node]) -> Vec<String> {
+    pub fn similar_hosts(&self, remaining: &[&Node]) -> Vec<String> {
         let mut messages = Vec::new();
         for (text, kind) in &self.items {
             if *kind != ItemKind::Given {
@@ -183,77 +202,138 @@ impl HostSelector {
             if names.is_empty() {
                 continue;
             }
-            let more = names.len().saturating_sub(MAX_NAMED);
-            let mut list = names[..names.len() - more].join(", ");
-            if more > 0 {
-                list.push_str(&format!(" and {more} more"));
-            }
             messages.push(format!(
                 "{} '{text}' means only the host with this name. These hosts are not left out: {}. Use '*{text}*' to leave them out too",
                 self.option,
-                escape_field(&list)
+                list_of(&names)
             ));
         }
         messages
     }
 
-    /// The items that mean `node`.
-    fn items_that_mean(&self, node: &Node) -> HashSet<usize> {
-        let mut items = HashSet::new();
-        for name in [&node.original_host, &node.host] {
-            let hosts = self.hosts.get(&comparable(name)).into_iter().flatten();
-            items.extend(
-                hosts
-                    .filter(|host| {
-                        host.port.is_none_or(|port| port == node.port)
-                            && host
-                                .user
-                                .as_ref()
-                                .is_none_or(|user| *user == node.username.to_lowercase())
-                    })
-                    .map(|host| host.item),
-            );
-        }
-        if !self.wildcards.is_empty() {
-            let names = Names::of(node);
-            let matching = self
-                .wildcards
-                .iter()
-                .filter(|wildcard| names.match_wildcard(wildcard, self.is_exclusion));
-            items.extend(matching.map(|wildcard| wildcard.item));
-        }
-        items
-    }
-
     /// `web[12]` is the host `web12` here and for pdsh, and `web1` and `web2` for
     /// a shell. If it matters, only the user knows.
-    fn check_character_sets(
-        &self,
-        node: &Node,
-        items: &HashSet<usize>,
-    ) -> Result<(), HostlistError> {
+    fn check_character_sets(&self, nodes: &[Node]) -> Result<(), HostlistError> {
         // Without the dashes, this is the option of pdsh, which knows only ranges.
         if self.character_sets.is_empty() || !self.option.starts_with("--") {
             return Ok(());
         }
-        let names = Names::of(node);
-        for set in &self.character_sets {
-            if !items.contains(&set.item) && names.match_wildcard(set, self.is_exclusion) {
-                return Err(HostlistError::Invalid {
-                    reason: format!(
-                        "{} '{}' is not clear. A bracket with digits is one number, but as a set of characters it would mean '{}'. Separate the numbers with commas, as in 'web[1,2]', or write the name without brackets",
-                        self.option,
-                        self.items[set.item].0,
-                        escape_field(node.given_name())
-                    ),
-                });
+        for node in nodes {
+            let names = Names::of(node);
+            let parts = self.parts_that_mean(node);
+            for (item, set) in &self.character_sets {
+                let is_meant = parts.iter().any(|part| self.parts[*part].item == *item);
+                if !is_meant && names.match_wildcard(set, self.is_exclusion) {
+                    return Err(HostlistError::Invalid {
+                        reason: format!(
+                            "{} '{}' is not clear. A bracket with digits is one number, but as a set of characters it would mean '{}'. Separate the numbers with commas, as in 'web[1,2]', or write the name without brackets",
+                            self.option,
+                            self.items[*item].0,
+                            escape_field(node.given_name())
+                        ),
+                    });
+                }
             }
         }
         Ok(())
     }
 }
 
-/// The ways to name a node.
+/// The comparison of a [`HostSelector`] with the hosts of a run.
+///
+/// The names that the user gave come first, because the settings of a host that is
+/// left out must not matter. [`Self::means`] compares a host again when ssh_config
+/// has completed it.
+#[derive(Debug)]
+pub struct Selection<'a> {
+    selector: &'a HostSelector,
+    /// The parts that mean a host.
+    is_used: Vec<bool>,
+    /// The parts that are not compared any more.
+    is_done: Vec<bool>,
+}
+
+impl Selection<'_> {
+    /// Whether `node` is meant, as far as it is known.
+    pub fn means(&mut self, node: &Node) -> bool {
+        let mut is_meant = false;
+        for part in self.selector.parts_that_mean(node) {
+            if !self.is_done[part] {
+                self.is_used[part] = true;
+                is_meant = true;
+            }
+        }
+        is_meant
+    }
+
+    /// After the comparison with all names as given: a pattern that means one of
+    /// them does not mean an address, unless it has a user or a port.
+    ///
+    /// Returns whether a pattern is left that needs more than these names.
+    pub fn finish_names(&mut self) -> bool {
+        for (part, is_done) in self.is_done.iter_mut().enumerate() {
+            *is_done = self.is_used[part] && !self.selector.parts[part].has_login;
+        }
+        self.is_done.iter().any(|is_done| !is_done)
+    }
+
+    /// Whether [`Self::check`] would fail, because an item means no host so far.
+    pub fn has_unused_item(&self) -> bool {
+        self.unused_item().is_some()
+    }
+
+    fn unused_item(&self) -> Option<usize> {
+        let mut is_used = vec![false; self.selector.items.len()];
+        for (part, _) in self.is_used.iter().enumerate().filter(|(_, used)| **used) {
+            is_used[self.selector.parts[part].item] = true;
+        }
+        let items = self.selector.items.iter().zip(is_used);
+        items
+            .enumerate()
+            .find(|(_, ((_, kind), is_used))| !is_used && *kind != ItemKind::EmptyFile)
+            .map(|(index, _)| index)
+    }
+
+    /// Check the patterns after the last comparison with one of `nodes`.
+    ///
+    /// # Errors
+    /// An item of the command line that means none of them is probably a mistake,
+    /// so that hosts would be used that the user did not want. A file may name more
+    /// hosts than those of this run, so one of its entries has to mean a host.
+    pub fn check(&self, nodes: &[Node]) -> Result<(), HostlistError> {
+        self.selector.check_character_sets(nodes)?;
+        let Some(item) = self.unused_item() else {
+            return Ok(());
+        };
+        let (text, kind) = &self.selector.items[item];
+        let is_name = *kind == ItemKind::Given;
+        let has_similar = is_name && nodes.iter().any(|node| has_part(node, text));
+        let hint = if has_similar {
+            format!(". Use '*{text}*' to match a part of the name")
+        } else {
+            String::new()
+        };
+        Err(HostlistError::Invalid {
+            reason: format!(
+                "{} '{}' matches no host{hint}",
+                self.selector.option,
+                escape_field(text)
+            ),
+        })
+    }
+}
+
+/// The first of `names`, for a message.
+fn list_of(names: &[&str]) -> String {
+    let more = names.len().saturating_sub(MAX_NAMED);
+    let mut list = escape_field(&names[..names.len() - more].join(", ")).into_owned();
+    if more > 0 {
+        list.push_str(&format!(" and {more} more"));
+    }
+    list
+}
+
+/// The ways to name a node, as far as it is known.
 struct Names<'a> {
     hosts: Vec<Cow<'a, str>>,
     /// The hosts with the port, the user, or both.
@@ -264,23 +344,25 @@ struct Names<'a> {
 
 impl<'a> Names<'a> {
     fn of(node: &'a Node) -> Self {
-        let Node { username, port, .. } = node;
+        let (user, port) = (node.known_user(), node.known_port());
         let mut hosts = Vec::new();
         let mut longer = Vec::new();
         let mut full = Vec::new();
         for name in [&node.original_host, &node.host] {
             hosts.push(Cow::Borrowed(name.as_str()));
-            longer.push(format!("{username}@{name}"));
+            longer.extend(user.map(|user| format!("{user}@{name}")));
             let name = if is_ipv6_address(name) {
                 let bracketed = format!("[{name}]");
                 hosts.push(Cow::Owned(bracketed.clone()));
-                longer.push(format!("{username}@{bracketed}"));
+                longer.extend(user.map(|user| format!("{user}@{bracketed}")));
                 bracketed
             } else {
                 name.clone()
             };
-            longer.push(format!("{name}:{port}"));
-            full.push(format!("{username}@{name}:{port}"));
+            if let Some(port) = port {
+                longer.push(format!("{name}:{port}"));
+                full.extend(user.map(|user| format!("{user}@{name}:{port}")));
+            }
         }
         Self {
             hosts,
@@ -296,11 +378,16 @@ impl<'a> Names<'a> {
     /// may be used that was left out so far. A filter would use this host.
     fn match_wildcard(&self, wildcard: &Wildcard, is_exclusion: bool) -> bool {
         let pattern = &wildcard.pattern;
-        let is_longer = pattern.as_str().contains(['@', ':']);
+        let is_longer = names_login(pattern.as_str());
         self.hosts.iter().any(|name| matches(pattern, name))
             || is_longer && self.longer.iter().any(|name| matches(pattern, name))
             || (is_longer || is_exclusion) && self.full.iter().any(|name| matches(pattern, name))
     }
+}
+
+/// Whether a pattern with a wildcard may have a user or a port.
+fn names_login(pattern: &str) -> bool {
+    pattern.contains(['@', ':'])
 }
 
 /// Host names have no case. A negated set such as `[!a]` could match fewer names
@@ -346,11 +433,11 @@ fn has_digits_only(text: &str) -> bool {
     })
 }
 
-fn wildcard(item: usize, text: &str) -> Result<Wildcard, HostlistError> {
+fn wildcard(part: usize, text: &str) -> Result<Wildcard, HostlistError> {
     let pattern = Pattern::new(text).map_err(|error| HostlistError::Invalid {
         reason: format!("Invalid pattern '{}': {error}", escape_field(text)),
     })?;
-    Ok(Wildcard { item, pattern })
+    Ok(Wildcard { part, pattern })
 }
 
 /// Refuse patterns that take long to match or cannot match a host.
