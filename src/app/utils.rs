@@ -19,7 +19,8 @@ use std::time::Duration;
 /// Show concise usage message (like SSH)
 pub fn show_usage() {
     bssh::outln!("usage: bssh [-46ACNfkMqtTvx] [-b bind_address] [-S control_path]");
-    bssh::outln!("           [-F ssh_configfile] [-H hosts] [--cluster cluster]");
+    bssh::outln!("           [-e escape_char] [-F ssh_configfile] [-H hosts]");
+    bssh::outln!("           [--cluster cluster]");
     bssh::outln!("           [-i identity_file] [-J destination] [-l login_name]");
     bssh::outln!("           [-o option] [-p port] [--config config] [--parallel N]");
     bssh::outln!("           [--filter pattern] [--output-dir dir] [--timeout seconds]");

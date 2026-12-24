@@ -461,6 +461,13 @@ async fn known_passwords_are_not_sent_if_the_key_has_changed() {
     let (success, output) = client.0.run_without_tty(command, Stdio::null()).await;
     assert!(!success && output.contains("sudo password"), "{output}");
     assert_eq!(one.take_events(), ["key"], "{output}");
+
+    // The terminal of the user makes no difference.
+    let mut command = client.command(&["--sudo-password", "-t", "one", "sudo true"]);
+    command.env("BSSH_SUDO_PASSWORD", "fallback");
+    let (success, output) = client.0.run_command_on_tty(command, vec![]).await;
+    assert!(!success && output.contains("sudo password"), "{output}");
+    assert_eq!(one.take_events(), ["key"], "{output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -505,6 +512,56 @@ async fn nothing_is_forwarded_if_the_key_has_changed() {
         let (success, output) = run([&no_agent_keys[..], &exit, &forwards].concat()).await;
         assert_eq!(success, !is_changed, "{output}");
         assert_eq!(one.take_events().is_empty(), is_changed, "{output}");
+    }
+}
+
+/// The master keeps in mind what it found out when it connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_master_forwards_nothing_later_if_the_key_has_changed() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], NO);
+    let socket = client.0.root.join("master");
+    let shared = ["-S", socket.to_str().unwrap()];
+    for is_changed in [true, false] {
+        let line = if is_changed {
+            one.other_line()
+        } else {
+            one.line()
+        };
+        client.write(STORE, &line);
+        let mut master = client
+            .command(&[&shared[..], &["-M", "-N", "one"]].concat())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !socket.exists() {
+            assert!(start.elapsed().as_secs() < 30 && master.try_wait().unwrap().is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        one.take_events();
+
+        let local = client.0.root.join("local").display().to_string() + ":127.0.0.1:9";
+        for forward in [["-R", "4711:127.0.0.1:9"], ["-L", &local]] {
+            let add = [&shared[..], &["-O", "forward"], &forward, &["one"]].concat();
+            let (success, output) = client.run(&add).await;
+            assert_eq!(success, !is_changed, "{forward:?}: {output}");
+            assert_eq!(output.contains(FORWARDING_OFF), is_changed, "{output}");
+        }
+        // This one falls back to a connection of its own, with the same check.
+        let session = [&shared[..], &["-R", "4712:127.0.0.1:9", "one", "true"]].concat();
+        let (success, output) = client.run(&session).await;
+        assert!(success, "{output}");
+        assert_eq!(output.contains(FORWARDING_OFF), is_changed, "{output}");
+
+        let events = one.take_events();
+        let is_forwarded = events.iter().any(|event| event.starts_with("forward "));
+        assert_eq!(is_forwarded, !is_changed, "{events:?}");
+        master.kill().unwrap();
+        master.wait().unwrap();
+        fs::remove_file(&socket).unwrap();
     }
 }
 

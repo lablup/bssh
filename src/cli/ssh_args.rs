@@ -105,7 +105,9 @@ fn scoped_second_pass_width(argument: &str, next: Option<&String>) -> Option<usi
         return match name {
             "subsystem" | "stdin-null" | "control-master" => Some(1),
             "cipher" | "macs" | "stdio-forward" | "ssh-config" | "option" | "control-command"
-            | "control-path" | "tag" => Some(usize::from(!attached && next.is_some()) + 1),
+            | "control-path" | "tag" | "escape-char" => {
+                Some(usize::from(!attached && next.is_some()) + 1)
+            }
             _ => None,
         };
     }
@@ -115,7 +117,7 @@ fn scoped_second_pass_width(argument: &str, next: Option<&String>) -> Option<usi
     for (position, short) in shorts.char_indices() {
         match short {
             '2' | 's' | 'n' | 'M' | 'N' | 'f' | 'C' | 'A' | 'k' => {}
-            'c' | 'm' | 'W' | 'F' | 'o' | 'O' | 'P' | 'S' | 'b' => {
+            'c' | 'e' | 'm' | 'W' | 'F' | 'o' | 'O' | 'P' | 'S' | 'b' => {
                 let attached = position + short.len_utf8() < shorts.len();
                 return Some(usize::from(!attached && next.is_some()) + 1);
             }
@@ -839,6 +841,12 @@ mod tests {
                 "host",
                 "remote-command",
             ])
+        );
+
+        let escape = args(&["bssh", "host", "-e", "none", "--escape-char", "%", "ls"]);
+        assert_eq!(
+            normalize_ssh_option_pass(&escape, "host", 5),
+            args(&["bssh", "-e", "none", "--escape-char", "%", "host", "ls"])
         );
 
         let terminated = args(&["bssh", "host", "-s", "--", "-literal-command"]);

@@ -150,13 +150,24 @@ bssh -o StrictHostKeyChecking=no user@host
 bssh -Q cipher
 ```
 
-**PTY Session Escape Sequences:**
+**Sessions with a remote terminal:**
 
-Like OpenSSH, bssh supports escape sequences in PTY sessions. These must be typed at the beginning of a line (after pressing Enter):
+With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command, or with 255 if there is none, for example because the connection is lost. `--timeout` and the timeout of the configuration file limit a command, but not a shell. Without them, a command on the local terminal has no time limit.
+
+If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
+
+The escape character, `~` by default, starts these commands at the beginning of a line (after pressing Enter):
 
 | Escape | Description |
 |--------|-------------|
-| `~.`   | Disconnect from the remote host |
+| `~.`   | Leave the session, also if the server does not answer anymore. The exit status is 255. In the first session of a control master, this ends the master too |
+| `~^Z`  | Suspend bssh (`fg` continues). Ctrl+Z itself goes to the remote side |
+| `~?`   | List these commands |
+| `~~`   | Send one `~` |
+
+Choose another character with `-e` or `EscapeChar`, for example `-e ^A`, or turn it off with `-e none`. It only counts on the local terminal: input from a pipe or a file is passed on unchanged, also with `-tt`, while `ssh` obeys `~.` there. The other escape commands of OpenSSH are not supported.
+
+With several hosts or `--output-dir`, remote terminals get no input, and what is typed meanwhile is neither shown nor passed on.
 
 ### Port Forwarding
 ```bash
@@ -193,6 +204,38 @@ bssh -L 5432:postgres:5432 user@host "psql -h localhost"
 # Port forwarding without opening a remote shell
 bssh -N -L 8080:internal:80 user@gateway
 ```
+
+### Connection Sharing (ControlMaster)
+
+```bash
+# Start a master in the background, use its connection, and end it
+bssh -M -S ~/.ssh/cm-%C -fN user@host
+bssh -S ~/.ssh/cm-%C user@host uptime
+bssh -S ~/.ssh/cm-%C -O exit user@host
+```
+
+As in OpenSSH, only the control path tells one master from another. With a path without tokens, a different host, `-l`, `-p` or `-J` still leads to the host and user of the running master, so use `%C` in the path.
+
+What options do when a master is already running:
+
+| Options | Effect |
+|---------|--------|
+| `-M`, `ControlMaster=yes` | Makes its own connection and does not share it, with the message `ControlSocket PATH already exists, disabling multiplexing` |
+| Command, `-s`, `-n`, `-t`, `-T`, `-f`, `RemoteCommand`, `SessionType`, `SendEnv`, `SetEnv` | As without a master |
+| `-A`, `ForwardAgent` | Forwards the agent of the master, if the master was started with it. Otherwise, bssh prints a warning and the session has no agent |
+| `-L`, `-R`, `-D` | Added to the master, until it ends or `-O cancel` removes them. If that fails, bssh prints a warning and makes its own connection. A master with `ControlMaster ask` asks first |
+| `-W` | Makes its own connection and never becomes a master |
+| `--sudo-password`, `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
+| `--timeout`, or a timeout in the configuration file | Limits the command. The master and its other sessions go on. Without either, a command over a shared connection has no limit, neither in the first session of the master |
+| `-N` | Makes its own connection and holds it. With `-f` or `ControlPersist`, it only adds the forwardings to the master and ends |
+| `--password` | Not used, with a warning, because the master is logged in |
+| Options for the connection and the login, such as `-i` and `-c` | Not used |
+
+A signal ends a master and removes its socket. One that arrives during the login of `-f` or with `ControlPersist` ends the login. A master with `ControlMaster ask` also asks before `-O stop` and `-O exit`.
+
+A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection. If nobody reads the output anymore, as with `bssh host command | head -1`, the session ends with 255.
+
+Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
 ### Jump Host Support (ProxyJump)
 ```bash
@@ -313,6 +356,7 @@ bssh --use-agent --cluster production "systemctl status nginx"
 bssh --password -H "user@host.com" "uptime"
 
 # Use sudo password for privileged commands (prompts securely)
+# The answer goes to a line such as "[sudo] password for me: " or "Password:" that waits for input
 bssh --sudo-password --cluster production "sudo apt update && sudo apt upgrade -y"
 
 # Combine sudo password with SSH agent authentication
@@ -712,7 +756,7 @@ These exit codes do not depend on the strategy:
 | 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
 | 130 | Ctrl+C terminated the run |
 | 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
-| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
+| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, or the shell ended without an exit status |
 
 A closed pipe is noticed when the next output is written.
 
@@ -814,8 +858,8 @@ bssh -i ~/.ssh/prod_key -J "jump1,jump2" --cluster production "df -h"
 
 bssh supports automatic sudo password injection for commands that require elevated privileges. When enabled, bssh will:
 1. Securely prompt for the sudo password on the terminal, or with an [askpass program](#askpass-programs), before command execution, without a time limit
-2. Detect sudo password prompts in command output
-3. Automatically inject the password when prompted
+2. Request a remote terminal for the command, because sudo asks only there. `-T` or `RequestTTY no` turns that off, for `sudo -S`
+3. Send the password when sudo asks for it, at most ten times for each host. Input of bssh is not passed on, except for a single host on the local terminal
 4. Clear the password from memory after use
 
 ```bash
@@ -831,6 +875,29 @@ bssh --sudo-password --cluster production "sudo apt update && sudo apt upgrade -
 # Sudo with specific SSH key
 bssh -i ~/.ssh/admin_key --sudo-password --cluster production "sudo reboot"
 ```
+
+**Which questions get the password:**
+
+Other programs ask for passwords as well, and some of them send the answer to another host. bssh only sees the text of a question, so it answers these:
+
+- A question with `[sudo]` or `[sudo: ...]`, which is what sudo of most Linux distributions and sudo-rs ask, in any language
+- `Password:` alone, as sudo asks on macOS and FreeBSD, but only as often as the command itself contains the word `sudo`, and not on a host whose sudo has asked with `[sudo]`
+
+Every other question about a password, such as `user@host's password:` of a nested ssh, `Password for 'https://...'` of git or `Enter password:` of a database client, gets no answer. bssh then prints one message for the host, and the command waits until its time limit.
+
+A program could still imitate the text of sudo. To make this certain, let the server accept the variable from which sudo takes its question. bssh always offers it to OpenSSH servers, with a random mark, and then only answers questions with this mark:
+
+```
+# /etc/ssh/sshd_config on the server
+AcceptEnv SUDO_PROMPT
+```
+
+If sudo is not recognized:
+
+- A script that calls sudo where it asks `Password:`: start it with `sudo -v && ./script.sh`, or accept `SUDO_PROMPT`
+- `sudo -p TEXT` with another text: use a text with `[sudo]` in it. This option wins over `SUDO_PROMPT`, so bssh does not answer such a question at all on a server that accepts the variable
+- `passprompt` in sudoers with a text of its own, on a server that does not accept `SUDO_PROMPT`: put `[sudo]` into that text
+- A PAM module with a question of its own, for example of Kerberos: set `Defaults passprompt_override` in sudoers
 
 **Environment Variable Alternative:**
 
@@ -1579,6 +1646,7 @@ Options:
   --use-agent                             Use SSH agent for authentication (Unix/Linux/macOS only)
   --password                              Use password authentication (will prompt for password)
   -S <CONTROL_PATH>                       Multiplexing control socket path
+  -e, --escape-char <CHAR>                Escape character of sessions with a remote terminal, or none [default: ~]
   --sudo-password                         Prompt for sudo password to auto-respond to sudo prompts
   -N                                      Do not execute a remote command
   -k                                      Disable GSSAPI credential delegation
@@ -1589,7 +1657,7 @@ Options:
   -D, --dynamic-forward <SPEC>            Dynamic port forwarding (SOCKS) [bind_address:]port[/version]
   --strict-host-key-checking <MODE>       Host key checking mode for all hosts (yes/no/accept-new) [default: -o, then ssh_config, then accept-new]
   --parallel <PARALLEL>                   Maximum parallel connections [default: 10]
-  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300]
+  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300, none with a local terminal or a shared connection]
   --connect-timeout <SECONDS>             SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)
   --server-alive-interval <SECONDS>       SSH keepalive interval in seconds (0 to disable) [default: 30]
   --server-alive-count-max <COUNT>        Max keepalive messages without response [default: 3]

@@ -146,8 +146,10 @@ fn session(command: &str) -> (SessionPolicy, SessionOpenRequest) {
         local_command: None,
         forward_agent: false,
         request_pty: false,
+        pty_required: false,
         stdin_null: true,
         request: SessionRequest::Exec(command.to_string()),
+        escape_char: Default::default(),
     };
     let request = SessionOpenRequest::new(policy.clone(), None).expect("wire-safe session");
     (policy, request)
@@ -595,7 +597,7 @@ async fn control_persist_detaches_master_but_keeps_initial_exit_status_and_one_a
         &ssh,
         Some(&path),
         "test",
-        &["-M", "-N", "-o", "ControlPersist=yes"],
+        &["-N", "-o", "ControlPersist=yes"],
     )
     .await;
     assert!(

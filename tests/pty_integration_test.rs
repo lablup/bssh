@@ -42,6 +42,7 @@ fn create_test_pty_config() -> PtyConfig {
         environment: Vec::new(),
         enable_mouse: false,
         timeout: Duration::from_millis(10),
+        escape_char: Default::default(),
     }
 }
 
@@ -82,6 +83,7 @@ fn test_pty_config_cloning() {
         environment: Vec::new(),
         enable_mouse: true,
         timeout: Duration::from_secs(1),
+        escape_char: Default::default(),
     };
 
     let config2 = config1.clone();

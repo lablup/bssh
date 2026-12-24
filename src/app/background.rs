@@ -24,17 +24,25 @@ use std::io::Write as _;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::{ExitStatus, Stdio};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use bssh::ssh::{SessionPolicy, SessionRequest, control::SessionOpenRequest};
+use bssh::ssh::{SessionPolicy, SessionRequest, TimeLimit, control::SessionOpenRequest};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
-use bssh::ssh::control::{AttachOutcome, attach_session, verify_same_user};
+use bssh::ssh::control::{AttachOutcome, attach_session_within, verify_same_user};
+#[cfg(unix)]
+use bssh::utils::HeldSignals;
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio_util::sync::CancellationToken;
 
 const WORKER_SOCKET_ENV: &str = "BSSH_INTERNAL_BACKGROUND_SOCKET";
 const WORKER_PARENT_ENV: &str = "BSSH_INTERNAL_BACKGROUND_PARENT";
@@ -61,6 +69,7 @@ pub enum BackgroundEvent {
         control_path: PathBuf,
         session_request: Box<SessionOpenRequest>,
         invoking_policy: SessionPolicy,
+        time_limit: Option<TimeLimit>,
     },
 }
 
@@ -112,9 +121,20 @@ impl KeptOutput {
 }
 
 /// Worker-side notification channel, present only in the re-executed process.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BackgroundWorker {
     socket_path: PathBuf,
+    #[cfg(unix)]
+    supervisor: Mutex<Option<Supervisor>>,
+}
+
+/// The connection to the process that the user has started.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Supervisor {
+    /// Ends this process with the other one, until `detaching`.
+    watch: tokio::task::JoinHandle<UnixStream>,
+    detaching: CancellationToken,
 }
 
 impl BackgroundWorker {
@@ -135,7 +155,47 @@ impl BackgroundWorker {
         }
         Ok(Some(Self {
             socket_path: PathBuf::from(socket_path),
+            #[cfg(unix)]
+            supervisor: Mutex::default(),
         }))
+    }
+
+    /// End this process when the supervisor ends, until [`Self::detach`]. For the
+    /// user, both are one program, so a signal for one of them ends the login.
+    #[cfg(unix)]
+    pub async fn follow_supervisor(&mut self) -> Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Could not connect to background supervisor '{}'",
+                    self.socket_path.display()
+                )
+            })?;
+        wait_for_supervisor_ack(&mut stream).await?;
+        let detaching = CancellationToken::new();
+        let watch = tokio::spawn({
+            let detaching = detaching.clone();
+            async move {
+                tokio::select! {
+                    biased;
+                    () = detaching.cancelled() => stream,
+                    // It never sends anything, so this is its end. Leaving with
+                    // `exit` restores the terminal.
+                    _ = stream.read_u8() => std::process::exit(255),
+                }
+            }
+        });
+        *self
+            .supervisor
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Supervisor { watch, detaching });
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub async fn follow_supervisor(&mut self) -> Result<()> {
+        Ok(())
     }
 
     /// The results of the `Match exec` commands that the supervisor ran to find
@@ -150,18 +210,14 @@ impl BackgroundWorker {
     /// The worker keeps what is in `kept` and prints nothing else from then on.
     #[cfg(unix)]
     pub async fn detach(&self, event: &BackgroundEvent, kept: KeptOutput) -> Result<()> {
-        // Connect before detaching so setup errors remain visible on the
-        // foreground terminal and an absent supervisor is never mistaken for
-        // successful backgrounding.
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Could not connect to background supervisor '{}'",
-                    self.socket_path.display()
-                )
-            })?;
-        wait_for_supervisor_ack(&mut stream).await?;
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("The background worker has no supervisor")?;
+        supervisor.detaching.cancel();
+        let mut stream = supervisor.watch.await?;
         detach_process(kept)?;
         write_event(&mut stream, event).await?;
         stream.shutdown().await?;
@@ -214,32 +270,98 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
         .spawn()
         .context("Could not start background worker")?;
 
-    tokio::select! {
-        status = child.wait() => exit_status_code(status.context("Could not wait for bssh worker")?),
-        accepted = listener.accept() => {
-            let (mut stream, _) = accepted.context("Could not accept background worker readiness")?;
-            verify_same_user(&stream).context("Rejected background worker owned by another user")?;
-            stream
-                .write_u8(SUPERVISOR_ACK)
-                .await
-                .context("Could not acknowledge authenticated background worker")?;
-            let event = read_event(&mut stream).await?;
-            match event {
-                BackgroundEvent::Detached { exit_code } => Ok(exit_code),
-                BackgroundEvent::PersistentMaster {
-                    control_path,
-                    session_request,
-                    invoking_policy,
-                } => match attach_session(&control_path, *session_request, &invoking_policy).await? {
-                    AttachOutcome::ExitStatus(status) => Ok(i32::try_from(status).unwrap_or(255)),
-                    AttachOutcome::Refused => {
-                        anyhow::bail!("The server refuses a session on the new connection")
-                    }
-                    AttachOutcome::NoMaster => anyhow::bail!(
-                        "Persistent control master disappeared before the initial session attached"
-                    ),
-                },
-            }
+    // The worker may have changed the terminal, so it has to end first.
+    let signals = HeldSignals::new();
+    let report = tokio::select! {
+        report = wait_for_worker(&listener, &mut child) => report?,
+        signal = signals.arrived() => {
+            end_worker(&mut child, signal).await;
+            signals.take_effect()?;
+            return Ok(255);
+        }
+    };
+    // One may have come at the same moment.
+    signals.take_effect()?;
+    match report {
+        WorkerReport::Ended(status) => exit_status_code(status),
+        WorkerReport::Event(BackgroundEvent::Detached { exit_code }) => Ok(exit_code),
+        WorkerReport::Event(BackgroundEvent::PersistentMaster {
+            control_path,
+            session_request,
+            invoking_policy,
+            time_limit,
+        }) => match attach_session_within(
+            &control_path,
+            *session_request,
+            &invoking_policy,
+            time_limit.as_ref(),
+        )
+        .await?
+        {
+            AttachOutcome::ExitStatus(status) => Ok(i32::try_from(status).unwrap_or(255)),
+            AttachOutcome::Refused(refusal) => anyhow::bail!("{refusal}"),
+            AttachOutcome::NoMaster => anyhow::bail!(
+                "Persistent control master disappeared before the initial session attached"
+            ),
+        },
+    }
+}
+
+#[cfg(unix)]
+enum WorkerReport {
+    Event(BackgroundEvent),
+    /// It has done everything in the foreground, or it has failed.
+    Ended(ExitStatus),
+}
+
+#[cfg(unix)]
+async fn wait_for_worker(
+    listener: &UnixListener,
+    child: &mut tokio::process::Child,
+) -> Result<WorkerReport> {
+    let accepted = tokio::select! {
+        accepted = listener.accept() => accepted,
+        status = child.wait() => {
+            let status = status.context("Could not wait for bssh worker")?;
+            return Ok(WorkerReport::Ended(status));
+        }
+    };
+    let (mut stream, _) = accepted.context("Could not accept the background worker")?;
+    verify_same_user(&stream).context("Rejected background worker owned by another user")?;
+    let event = async {
+        stream.write_u8(SUPERVISOR_ACK).await?;
+        read_event(&mut stream).await
+    }
+    .await;
+    match event {
+        Ok(event) => Ok(WorkerReport::Event(event)),
+        // It has closed the connection, so it is about to end.
+        Err(error) if error.is::<std::io::Error>() => {
+            let status = child.wait().await;
+            status
+                .context("Could not wait for bssh worker")
+                .map(WorkerReport::Ended)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// End the worker with `signal`, or with SIGKILL if that is not enough.
+#[cfg(unix)]
+async fn end_worker(child: &mut tokio::process::Child, signal: Signal) {
+    let steps = [
+        // A terminal sends its signals to the worker as well.
+        (None, Duration::from_millis(200)),
+        (Some(signal), Duration::from_secs(3)),
+        (Some(Signal::SIGKILL), Duration::from_secs(3)),
+    ];
+    for (signal, limit) in steps {
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        if let (Some(signal), Some(pid)) = (signal, pid) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+        }
+        if tokio::time::timeout(limit, child.wait()).await.is_ok() {
+            return;
         }
     }
 }
@@ -465,6 +587,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let worker = BackgroundWorker {
             socket_path: directory.path().join("s"),
+            supervisor: Mutex::default(),
         };
         let path = directory.path().join(EXEC_RESULTS_FILE);
         let results = BTreeMap::from([("test 'a b' = c".to_string(), true)]);
@@ -522,8 +645,10 @@ mod tests {
                         local_command: None,
                         forward_agent: false,
                         request_pty: false,
+                        pty_required: false,
                         stdin_null: true,
                         request: SessionRequest::Exec("true".into()),
+                        escape_char: Default::default(),
                     },
                     None,
                 )
@@ -534,9 +659,12 @@ mod tests {
                 local_command: Some("true".into()),
                 forward_agent: false,
                 request_pty: false,
+                pty_required: false,
                 stdin_null: false,
                 request: SessionRequest::Exec("true".into()),
+                escape_char: Default::default(),
             },
+            time_limit: TimeLimit::new(Some(5), "host", 22),
         };
         let expected = event.clone();
         let write = tokio::spawn(async move { write_event(&mut writer, &event).await });

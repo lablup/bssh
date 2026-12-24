@@ -74,6 +74,86 @@ Use the specified connection-multiplexing control socket path. Equivalent to
 the
 .I ControlPath
 SSH configuration directive.
+.IP
+If a control master already runs at this path, the session uses its connection. As in OpenSSH, only the path tells one master from another. With a path without tokens, a different host,
+.BR \-l ,
+.B \-p
+or
+.B \-J
+still leads to the host and user of the running master. Use
+.B %C
+in the path to get one master for each destination.
+.IP
+A session on a master keeps its command, subsystem,
+.BR \-n ,
+.BR \-t ,
+.BR \-T ,
+.B SendEnv
+and
+.BR SetEnv .
+.B \-A
+forwards the agent of the master, if the master was started with it, and otherwise gives a warning. Options for the connection and the login, such as
+.B \-i
+or
+.BR \-c ,
+do not apply, because the connection exists already, and
+.B \-\-password
+gives a warning. A session ends with its client, and
+.B ControlPersist
+counts from then. In addition:
+.RS
+.IP \[bu] 2
+.B \-M
+makes its own connection and does not share it, with the message "ControlSocket PATH already exists, disabling multiplexing".
+.IP \[bu] 2
+.BR \-L ,
+.B \-R
+and
+.B \-D
+are added to the master and stay until it ends or
+.B \-O cancel
+removes them. If the master cannot add one, bssh prints a warning and makes its own connection.
+.IP \[bu] 2
+.B \-W
+always makes its own connection and never becomes a master.
+.IP \[bu] 2
+Commands with
+.B \-\-sudo\-password
+or
+.B \-\-output\-dir
+make their own connection and do not become a master. With
+.BR "\-O proxy" ,
+these options are an error.
+.IP \[bu] 2
+.B \-\-timeout
+or a timeout in the configuration file limits the command. The master and its other sessions go on. Without either, a command has no limit here, neither in the first session of the master.
+.IP \[bu] 2
+A session without an exit status, for example because the master has lost its connection, ends with 255, and the command does not start again. If the master ends before the command has started, bssh makes its own connection.
+.IP \[bu] 2
+If nobody reads the output anymore, as with "bssh host command | head \-1", the session ends with 255.
+.IP \[bu] 2
+A signal ends a master and removes its socket. One that arrives during the login of
+.B \-f
+or with
+.B ControlPersist
+ends the login.
+.IP \[bu] 2
+.B \-N
+makes its own connection and holds it until it is interrupted. With
+.B \-f
+or
+.BR ControlPersist ,
+it only adds the forwardings to the master and ends.
+.IP \[bu] 2
+A master with
+.B ControlMaster ask
+or
+.B autoask
+also asks before it adds a forwarding that it has not allowed yet, and before
+.B "\-O stop"
+and
+.BR "\-O exit" .
+.RE
 
 .TP
 .BR \-k
@@ -120,7 +200,33 @@ Quiet mode (suppress non-error messages)
 
 .TP
 .BR \-t
-Force pseudo-terminal allocation
+Force pseudo-terminal allocation. With one destination, the local terminal is in raw mode during the session, and the remote one has its size and type. With several hosts or
+.BR \-\-output\-dir ,
+what is typed is neither shown nor passed on. If the server refuses to provide a terminal, the session ends with status 255. A shell without this option goes on without a remote terminal.
+.IP
+At the beginning of a line,
+.B ~.
+leaves the session with status 255,
+.B ~^Z
+suspends bssh,
+.B ~?
+lists these commands, and
+.B ~~
+sends one
+.BR ~ .
+
+.TP
+.BR \-e ", " \-\-escape\-char " " \fIescape_char\fR
+Use another escape character than
+.BR ~ :
+one character,
+.B ^
+and a letter for a control character, or
+.BR none .
+Equivalent to the
+.I EscapeChar
+SSH configuration directive. Input from a pipe or a file is passed on unchanged, also with
+.BR \-tt .
 
 .TP
 .BR \-T
@@ -462,10 +568,50 @@ When this option is specified, bssh will:
 .IP \[bu] 2
 Securely prompt for sudo password before execution (no terminal echo)
 .IP \[bu] 2
-Detect sudo password prompts in command output
+Request a remote terminal for the command, because sudo asks only there.
+.B \-T
+or
+.B RequestTTY no
+turns that off, for
+.BR "sudo \-S" .
 .IP \[bu] 2
-Automatically inject the password when prompted
+Send the password when sudo asks for it, at most ten times for each host. Input of bssh is not passed on, except for a single host on the local terminal
 .RE
+.IP
+Other programs ask for passwords as well, and some of them send the answer to another host. bssh only sees the text of a question, so it answers these:
+.RS
+.IP \[bu] 2
+A question with "[sudo]" or "[sudo: ...]", which is what sudo of most Linux distributions and sudo-rs ask, in any language
+.IP \[bu] 2
+"Password:" alone, as sudo asks on macOS and FreeBSD, but only as often as the command itself contains the word sudo, and not on a host whose sudo has asked with "[sudo]"
+.RE
+.IP
+Every other question about a password gets no answer. bssh then prints one message for the host, and the command waits until its time limit.
+.IP
+A program could still imitate the text of sudo. To make this certain, put
+.B AcceptEnv SUDO_PROMPT
+into the sshd_config of the server. sudo takes its question from this variable. bssh always offers it to OpenSSH servers, with a random mark, and then only answers questions with this mark.
+.IP
+If sudo is not recognized:
+.RS
+.IP \[bu] 2
+A script that calls sudo where it asks "Password:": start it with
+.BR "sudo \-v && ./script.sh" ,
+or accept SUDO_PROMPT
+.IP \[bu] 2
+.B sudo \-p
+with another text: use a text with "[sudo]" in it. This option wins over SUDO_PROMPT, so bssh does not answer such a question at all on a server that accepts the variable
+.IP \[bu] 2
+.B passprompt
+in sudoers with a text of its own, on a server that does not accept SUDO_PROMPT: put "[sudo]" into that text
+.IP \[bu] 2
+A PAM module with a question of its own, for example of Kerberos: set
+.B Defaults passprompt_override
+in sudoers
+.RE
+.IP
+It cannot be used for a command in the background
+.RB ( \-f ).
 .IP
 Alternatively, set the
 .B BSSH_SUDO_PASSWORD
@@ -564,7 +710,7 @@ Note: -p is now used for port (SSH compatibility)
 .TP
 .BR \-\-timeout " " \fISECONDS\fR
 Command execution timeout in seconds. Set to 0 for unlimited execution time.
-Default is 300 seconds (5 minutes).
+Default is 300 seconds (5 minutes), and unlimited for a command on the local terminal or on a shared connection. A shell has no limit.
 .br
 Example: --timeout 60 (1 minute timeout)
 
@@ -2761,11 +2907,13 @@ finish their transfers.
 
 .TP
 .B 255
-Only for
+For
 .BR "bssh host command" ,
 as in OpenSSH: the connection failed, also with
 .BR --output-dir ,
-or standard output was closed
+the server refused the command, or standard output was closed. For
+.BR "bssh host" :
+the connection failed, or the shell ended without an exit status
 
 .SS ping Subcommand
 The

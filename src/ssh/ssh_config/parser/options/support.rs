@@ -336,7 +336,7 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
     ("sendenv", "sendenv", Runtime(Session), Several),
     ("setenv", "setenv", Runtime(Session), Several),
     ("requesttty", "requesttty", Runtime(Session), One),
-    ("escapechar", "escapechar", Unimplemented, One),
+    ("escapechar", "escapechar", Runtime(Session), One),
     ("loglevel", "loglevel", Runtime(Session), One),
     ("syslogfacility", "syslogfacility", Unimplemented, One),
     ("protocol", "protocol", Unimplemented, Anything),
@@ -512,8 +512,8 @@ mod tests {
     use std::collections::HashSet;
 
     const ACCEPTED_SPELLING_COUNT: usize = 121;
-    const RUNTIME_SPELLING_COUNT: usize = 71;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 50;
+    const RUNTIME_SPELLING_COUNT: usize = 72;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 49;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -614,6 +614,7 @@ mod tests {
             ("sendenv", Session),
             ("setenv", Session),
             ("requesttty", Session),
+            ("escapechar", Session),
             ("loglevel", Session),
             ("permitlocalcommand", Session),
             ("localcommand", Session),
@@ -664,7 +665,6 @@ mod tests {
             "gatewayports",
             "forwardx11timeout",
             "forwardx11trusted",
-            "escapechar",
             "syslogfacility",
             "protocol",
             "cipher",

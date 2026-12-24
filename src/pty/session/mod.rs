@@ -18,10 +18,12 @@ mod constants;
 mod escape_filter;
 mod input;
 mod local_escape;
+mod local_terminal;
 mod output_delivery;
 pub(crate) mod raw_input;
-mod raw_input_task;
 mod session_manager;
 mod terminal_modes;
 
+pub(crate) use local_terminal::{LocalScreen, LocalTerminal, SessionInput, SilentTerminal};
 pub use session_manager::PtySession;
+pub(crate) use terminal_modes::configure_terminal_modes;

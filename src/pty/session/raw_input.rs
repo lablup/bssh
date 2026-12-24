@@ -35,7 +35,7 @@
 //!
 //! This approach matches OpenSSH's behavior.
 
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::io::AsRawFd;
 use std::time::Duration;
 
@@ -141,7 +141,8 @@ impl RawInputReader {
     /// }
     /// ```
     pub fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stdin.read(buffer)
+        // Without the buffer of `Stdin`, which `poll` knows nothing about.
+        nix::unistd::read(&self.stdin, buffer).map_err(io::Error::from)
     }
 }
 
