@@ -110,7 +110,7 @@ fn render_node_list(f: &mut Frame, area: Rect, manager: &MultiNodeStreamManager)
 
     for (i, stream) in streams.iter().enumerate() {
         let node_label = format!("[{}]", i + 1);
-        let node_name = &stream.node.host;
+        let node_name = stream.node.label();
 
         // Determine status icon and color
         let (icon, color) = match stream.status() {

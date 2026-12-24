@@ -313,13 +313,31 @@ impl OutputFormatter {
     }
 
     pub fn format_summary(total: usize, success: usize, failed: usize) -> String {
-        let mut parts = Vec::new();
+        let total = vec![format!("{} nodes", total.to_string().bold())];
+        Self::format_counts(total, "", success, failed)
+    }
 
-        parts.push(format!("{} nodes", total.to_string().bold()));
+    /// [`Self::format_summary`] for `files` that are copied to or from `nodes`.
+    /// With several files, `success` and `failed` count a file once for each node.
+    pub fn format_transfer_summary(
+        nodes: usize,
+        files: usize,
+        success: usize,
+        failed: usize,
+    ) -> String {
+        if files == 1 {
+            return Self::format_summary(nodes, success, failed);
+        }
+        let total = [(nodes, "nodes"), (files, "files")]
+            .map(|(count, what)| format!("{} {what}", count.to_string().bold()));
+        Self::format_counts(total.into(), "transfers ", success, failed)
+    }
 
+    /// `what` stands before the words for success and failure.
+    fn format_counts(mut parts: Vec<String>, what: &str, success: usize, failed: usize) -> String {
         if success > 0 {
             parts.push(format!(
-                "{} {}",
+                "{} {what}{}",
                 success.to_string().green().bold(),
                 "successful".green()
             ));
@@ -327,7 +345,7 @@ impl OutputFormatter {
 
         if failed > 0 {
             parts.push(format!(
-                "{} {}",
+                "{} {what}{}",
                 failed.to_string().red().bold(),
                 "failed".red()
             ));

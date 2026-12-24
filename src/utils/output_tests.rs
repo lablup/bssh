@@ -88,8 +88,8 @@ async fn hosts_with_the_same_name_have_their_own_files() {
     let expected = [
         ("a_1.stdout", '4'),
         ("a_1_2.stdout", '1'),
-        ("a_2.stdout", '2'),
-        ("a_2_2.stdout", '3'),
+        ("user@a_2.stdout", '2'),
+        ("user@a_2_2.stdout", '3'),
     ];
     assert_eq!(
         content,
@@ -97,31 +97,64 @@ async fn hosts_with_the_same_name_have_their_own_files() {
     );
 }
 
+fn node(host: &str, port: u16, user: &str) -> Node {
+    Node::new(host.to_string(), port, user.to_string())
+}
+
 /// The names that `hosts` get.
 fn names(hosts: &[&str]) -> Vec<String> {
-    let results: Vec<_> = hosts
-        .iter()
-        .map(|host| result(host, 22, Ok((0, "", ""))))
-        .collect();
-    file_names(&results)
+    let nodes: Vec<_> = hosts.iter().map(|host| node(host, 22, "user")).collect();
+    local_names(&nodes, &[""]).concat()
+}
+
+#[test]
+fn a_name_has_the_port_and_the_user_only_if_they_are_needed() {
+    let nodes = [
+        node("a", 22, "u"),
+        node("b", 1, "u"),
+        node("b", 2, "u"),
+        node("b", 2, "v"),
+        node("::1", 22, "u"),
+    ];
+    let expected = ["a_f", "b_1_f", "u@b_2_f", "v@b_2_f", "__1_f"];
+    assert_eq!(local_names(&nodes, &["f"]).concat(), expected);
+}
+
+#[test]
+fn a_number_stands_before_the_file() {
+    let nodes = [node("a", 1, "u"), node("a", 1, "u"), node("A", 1, "U")];
+    let expected = [
+        ["u@a_1_f", "u@a_1_g"],
+        ["u@a_1_2_f", "u@a_1_2_g"],
+        ["U@A_1_3_f", "U@A_1_3_g"],
+    ];
+    assert_eq!(local_names(&nodes, &["f", "g"]), expected);
+    let expected = ["u@a:1", "u@a:1_2", "U@A:1_3"];
+    assert_eq!(local_directories(&nodes), expected);
+
+    // The same name from different parts
+    let nodes = [node("a", 22, "u"), node("a_b", 22, "u")];
+    let expected = [["a_b_c", "a_C"], ["a_b_b_c", "a_b_2_C"]];
+    assert_eq!(local_names(&nodes, &["b_c", "C"]), expected);
 }
 
 #[test]
 fn file_names_are_valid_and_differ_also_without_case() {
-    assert_eq!(names(&["Host", "host"]), ["Host_22", "host_22_2"]);
+    assert_eq!(names(&["Host", "host"]), ["user@Host_22", "user@host_22_2"]);
     assert_eq!(names(&["::1", "a/../b", ".."]), ["__1", "a_.._b", ".."]);
     assert_eq!(names(&["a\n\u{1b}\0b"]), ["a___b"]);
-    assert_eq!(names(&["a\nb", "a_b"]), ["a_b_22", "a_b_22_2"]);
+    assert_eq!(names(&["a\nb", "a_b"]), ["user@a_b_22", "user@a_b_22_2"]);
 
     // Cut to the same start, and not through a character.
     let long = "\u{d55c}".repeat(100);
     let cut = &long[..198];
+    let shorter = &long[..195];
     let first = format!("{long}1");
     let second = format!("{long}2");
     assert_eq!(names(&[&first]), [cut]);
     assert_eq!(
         names(&[&first, &second]),
-        [format!("{cut}_22"), format!("{cut}_22_2")]
+        [format!("user@{shorter}_22"), format!("user@{shorter}_22_2")]
     );
 }
 

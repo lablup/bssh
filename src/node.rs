@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Context, Result};
 
+use crate::config::get_current_username;
+use crate::ssh::SshConfig;
 use crate::utils::sanitize::is_ipv6_address;
 
 /// Parsed components of a `[user@]host[:port]` node specification.
@@ -95,6 +98,10 @@ pub struct Node {
     pub host: String,
     /// Host name as supplied before ssh_config `HostName` expansion.
     pub original_host: String,
+    /// The node as the user wrote it, if this has more than the host name.
+    given_name: Option<String>,
+    /// What tells this node from the others of a run, if the address does not.
+    label: Option<String>,
     pub port: u16,
     pub username: String,
     /// Whether nothing named the user, so that ssh_config or the environment
@@ -109,11 +116,32 @@ impl Node {
         Self {
             host,
             original_host,
+            given_name: None,
+            label: None,
             port,
             username,
             has_default_user: false,
             jump_host: None,
         }
+    }
+
+    /// The node `host`, where `ssh_config` supplies its address, and the user and
+    /// the port if they are not given. The local user and port 22 are the last
+    /// choice.
+    pub fn resolve(
+        host: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+        ssh_config: &SshConfig,
+    ) -> Self {
+        let (address, resolved_user, port) = ssh_config.resolve_destination(host, user, port);
+        Self::new(
+            address,
+            port,
+            resolved_user.unwrap_or_else(get_current_username),
+        )
+        .with_original_host(host.to_string())
+        .with_default_user(user.is_none())
     }
 
     /// Say whether ssh_config or the environment supplied the user name.
@@ -127,6 +155,46 @@ impl Node {
     pub fn with_original_host(mut self, original_host: String) -> Self {
         self.original_host = original_host;
         self
+    }
+
+    /// Keep the text that named this node.
+    #[must_use]
+    pub fn with_given_name(mut self, name: String) -> Self {
+        self.given_name = Some(name);
+        self
+    }
+
+    /// The node as the user wrote it.
+    pub fn given_name(&self) -> &str {
+        self.given_name.as_deref().unwrap_or(&self.original_host)
+    }
+
+    /// What to call this node next to the others of its run: its address, unless
+    /// [`Self::tell_apart`] has found another node with the same one.
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.host)
+    }
+
+    /// Give nodes with the same address a label with the port, and also with the
+    /// user if the port is the same too.
+    pub fn tell_apart(nodes: &mut [Self]) {
+        let mut addresses = HashMap::new();
+        let mut ports = HashMap::new();
+        for node in nodes.iter() {
+            let address = node.host.to_lowercase();
+            *ports.entry((address.clone(), node.port)).or_insert(0) += 1;
+            *addresses.entry(address).or_insert(0) += 1;
+        }
+        for node in nodes {
+            let address = node.host.to_lowercase();
+            node.label = if addresses[&address] == 1 {
+                None
+            } else if ports[&(address, node.port)] == 1 {
+                Some(node.address())
+            } else {
+                Some(node.to_string())
+            };
+        }
     }
 
     /// Set the jump host of the configuration file. The command line and the
@@ -172,6 +240,8 @@ impl Node {
         Ok(Node {
             host: spec.host.to_string(),
             original_host: spec.host.to_string(),
+            given_name: None,
+            label: None,
             port: spec.port.unwrap_or(22),
             username,
             has_default_user: given_user.is_none(),
@@ -253,6 +323,22 @@ mod tests {
             let error = Node::parse(address, None).unwrap_err();
             assert!(error.to_string().contains("must be enclosed in brackets"));
         }
+    }
+
+    #[test]
+    fn nodes_with_the_same_address_are_told_apart() {
+        let labels = |specs: &[&str]| {
+            let nodes = specs.iter().map(|spec| Node::parse(spec, Some("u")));
+            let mut nodes: Vec<_> = nodes.map(Result::unwrap).collect();
+            Node::tell_apart(&mut nodes);
+            let labels = nodes.iter().map(|node| node.label().to_string());
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&["a", "b:23", "[::1]"]), ["a", "b", "::1"]);
+        assert_eq!(
+            labels(&["a:1", "a:2", "v@A:2", "[::1]:1", "[::1]:2", "b"]),
+            ["a:1", "u@a:2", "v@A:2", "[::1]:1", "[::1]:2", "b"]
+        );
     }
 
     #[test]

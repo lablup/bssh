@@ -428,6 +428,13 @@ pub enum Error {
     },
     #[error("SFTP error occurred: {0}")]
     SftpError(#[from] russh_sftp::client::error::Error),
+    #[error("Cannot create the remote directory {path}: {reason}")]
+    RemoteDirectory { path: String, reason: String },
+    #[error("{0} is a directory. Use -r to download it")]
+    RemoteIsDirectory(String),
+    /// Two names of a remote directory are the same for the local file system.
+    #[error("{first} and {second} would be saved under the same name")]
+    SameLocalName { first: String, second: String },
     #[error("I/O operation failed: {0}")]
     IoError(#[from] io::Error),
     #[error("SSH channel open failed: {source}")]

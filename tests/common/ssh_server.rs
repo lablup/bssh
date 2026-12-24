@@ -17,14 +17,22 @@
 // Each test binary uses its own part of this module.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bssh::server::{sftp::SftpHandler, sftp_loop};
+use bssh::shared::auth_types::UserInfo;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    Version,
+};
 
 use super::terminal::Workspace;
 
@@ -42,7 +50,9 @@ impl Drop for Connection {
 
 #[derive(Clone)]
 pub struct TestServer {
-    /// The command or subsystem that does not end by itself, by its start.
+    /// The command or subsystem that does not end by itself, by its start. With
+    /// [`OPEN_DIRECTORY`] and [`OPEN_FILE`], SFTP with `names` works until this
+    /// request.
     pub busy_with: &'static str,
     /// Ends the busy command after this time.
     pub limit: Option<Duration>,
@@ -52,8 +62,131 @@ pub struct TestServer {
     pub answer: Arc<AtomicBool>,
     /// Sent before the login.
     pub banner: Option<&'static str>,
+    /// The directory that clients see over SFTP as `/`.
+    pub files: Option<PathBuf>,
+    /// The names in every directory that clients see over SFTP. Each is a file
+    /// with its path as content.
+    pub names: &'static [&'static str],
+    /// The users that logged in.
+    pub users: Log,
     pub log: Log,
     pub _connection: Option<Arc<Connection>>,
+    /// The channels of a connection that may start SFTP.
+    pub channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+pub const OPEN_DIRECTORY: &str = "opendir";
+pub const OPEN_FILE: &str = "open a file";
+
+/// Directories with the same files, whatever names a real file system allows. A
+/// client can wait for the answer to one request until it ends.
+struct Names {
+    names: Vec<&'static str>,
+    stuck_at: &'static str,
+    log: Log,
+}
+
+impl Names {
+    async fn reach(&self, request: &str) {
+        self.log.lock().unwrap().push(request.to_string());
+        if self.stuck_at == request {
+            std::future::pending().await
+        }
+    }
+
+    fn attributes(path: &str) -> FileAttributes {
+        let is_file = path.ends_with(".log");
+        let size = path.len();
+        let permissions = if is_file { 0o100644 } else { 0o040755 };
+        FileAttributes {
+            permissions: Some(permissions),
+            size: Some(size as u64),
+            ..FileAttributes::empty()
+        }
+    }
+}
+
+impl russh_sftp::server::Handler for Names {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, StatusCode> {
+        Ok(Version::new())
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let attrs = Self::attributes(&path);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
+        self.stat(id, String::from_utf8_lossy(handle.as_bytes()).into_owned())
+            .await
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        self.reach(OPEN_DIRECTORY).await;
+        let handle = path.into();
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, _handle: SftpHandle) -> Result<Name, StatusCode> {
+        let names = std::mem::take(&mut self.names);
+        let files = names
+            .iter()
+            .map(|name| File::new(*name, Self::attributes(name)))
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        _flags: OpenFlags,
+        _attributes: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        self.reach(OPEN_FILE).await;
+        let handle = path.into();
+        Ok(Handle { id, handle })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        _length: u32,
+    ) -> Result<Data, StatusCode> {
+        let data = handle
+            .as_bytes()
+            .get(offset as usize..)
+            .unwrap_or_default()
+            .to_vec();
+        if data.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Data { id, data })
+    }
+
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
 }
 
 impl Default for TestServer {
@@ -64,6 +197,10 @@ impl Default for TestServer {
             status: 0,
             answer: Arc::default(),
             banner: None,
+            files: None,
+            names: &[],
+            users: Log::default(),
+            channels: Arc::default(),
             log: Log::default(),
             _connection: None,
         }
@@ -129,12 +266,6 @@ async fn print(command: &str, handle: &server::Handle, id: ChannelId, answer: &A
             }
             send(b"\nhello\n").await;
         }
-        ("test", _) => {
-            send(b"dir\n").await;
-        }
-        ("sh", _) => {
-            send(b"/unused1\n/unused2\n").await;
-        }
         _ => {}
     }
 }
@@ -146,6 +277,7 @@ impl server::Server for TestServer {
         self.log.lock().unwrap().push("connected".to_string());
         Self {
             _connection: Some(Arc::new(Connection(Arc::clone(&self.log)))),
+            channels: Arc::default(),
             ..self.clone()
         }
     }
@@ -168,18 +300,20 @@ impl server::Handler for TestServer {
 
     async fn auth_publickey(
         &mut self,
-        _user: &str,
+        user: &str,
         _key: server::VerifiedPublicKey<'_>,
     ) -> anyhow::Result<Auth> {
+        self.users.lock().unwrap().push(user.to_string());
         Ok(Auth::Accept)
     }
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> anyhow::Result<()> {
+        self.channels.lock().unwrap().insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
     }
@@ -190,6 +324,7 @@ impl server::Handler for TestServer {
         command: &[u8],
         session: &mut Session,
     ) -> anyhow::Result<()> {
+        self.channels.lock().unwrap().remove(&id);
         let command = String::from_utf8_lossy(command).into_owned();
         session.channel_success(id)?;
         self.log.lock().unwrap().push(command.clone());
@@ -225,6 +360,22 @@ impl server::Handler for TestServer {
         if name.starts_with(self.busy_with) {
             // The client waits for the version of the server.
             session.channel_success(id)?;
+            return Ok(());
+        }
+        let channel = self.channels.lock().unwrap().remove(&id).unwrap();
+        if let Some(root) = &self.files {
+            session.channel_success(id)?;
+            let user = UserInfo::new("tester");
+            let handler = SftpHandler::new(user, Some(root.clone()), root.clone());
+            sftp_loop::run(channel.into_stream(), handler).await;
+        } else if !self.names.is_empty() {
+            session.channel_success(id)?;
+            let names = Names {
+                names: self.names.to_vec(),
+                stuck_at: self.busy_with,
+                log: Arc::clone(&self.log),
+            };
+            sftp_loop::run(channel.into_stream(), names).await;
         } else {
             session.channel_failure(id)?;
             session.close(id)?;
@@ -241,6 +392,11 @@ pub async fn start_server(busy_with: &'static str, limit: Option<Duration>) -> (
     let server = TestServer {
         busy_with,
         limit,
+        names: if [OPEN_DIRECTORY, OPEN_FILE].contains(&busy_with) {
+            &["a.log"]
+        } else {
+            &[]
+        },
         ..Default::default()
     };
     (server.start().await, server.log)

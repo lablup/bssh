@@ -27,7 +27,7 @@
 //! - Multiple ranges (cartesian product): `rack[1-2]-node[1-3]` -> 6 hosts
 //! - Domain suffix: `web[1-3].example.com` -> 3 hosts
 //! - IPv6 literal: `[2001:db8::1]` -> one literal host (brackets required)
-//! - File input: `^/path/to/file` -> read hosts from file
+//! - File input: `^/path/to/file` -> read hosts from file, see [`HostLists`]
 //!
 //! A bracket group is treated as IPv6 only when its complete contents parse as
 //! an IPv6 address. Numeric groups such as `[1]` and `[1-3]` therefore retain
@@ -53,11 +53,16 @@
 
 mod error;
 pub mod expander;
+mod file;
+mod list;
 mod parser;
+mod select;
 
 pub use error::HostlistError;
-pub use expander::{expand_host_spec, expand_host_specs, expand_hostlist};
-pub use parser::{HostPattern, parse_host_pattern, parse_hostfile};
+pub use expander::{expand_host_spec, expand_hostlist};
+pub use list::{HostLists, parse_host};
+pub use parser::{HostPattern, parse_host_pattern};
+pub use select::HostSelector;
 
 /// Check if a pattern is a hostlist expression (contains numeric range brackets)
 ///
@@ -132,67 +137,6 @@ pub fn looks_like_hostlist_range(content: &str) -> bool {
     false
 }
 
-/// Expand a comma-separated list of host patterns
-///
-/// This function handles multiple patterns separated by commas,
-/// expanding each pattern and deduplicating the results.
-///
-/// # Arguments
-///
-/// * `expr` - A comma-separated list of host patterns
-///
-/// # Returns
-///
-/// A vector of expanded hostnames, deduplicated and in order.
-///
-/// # Examples
-///
-/// ```rust
-/// use bssh::hostlist::expand_hostlist_patterns;
-///
-/// let hosts = expand_hostlist_patterns("web[1-2],db[1-2]").unwrap();
-/// assert_eq!(hosts, vec!["web1", "web2", "db1", "db2"]);
-/// ```
-pub fn expand_hostlist_patterns(expr: &str) -> Result<Vec<String>, HostlistError> {
-    if expr.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Handle file input with ^ prefix
-    if let Some(path) = expr.strip_prefix('^') {
-        return parse_hostfile(std::path::Path::new(path));
-    }
-
-    // Split by comma, but be careful about commas inside brackets
-    let patterns = split_patterns(expr)?;
-
-    let mut all_hosts = Vec::new();
-    for pattern in patterns {
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-
-        // Handle file input within comma-separated list
-        if let Some(path) = pattern.strip_prefix('^') {
-            let file_hosts = parse_hostfile(std::path::Path::new(path))?;
-            all_hosts.extend(file_hosts);
-        } else {
-            let expanded = expand_hostlist(pattern)?;
-            all_hosts.extend(expanded);
-        }
-    }
-
-    // Deduplicate while preserving order
-    deduplicate_hosts(all_hosts)
-}
-
-/// The entries of a list whose text was split at every comma, also at those inside
-/// brackets as in `node[1,3]`. Without matching brackets the parts stay as they are.
-pub fn rejoin_brackets(parts: &[String]) -> Vec<String> {
-    split_patterns(&parts.join(",")).unwrap_or_else(|_| parts.to_vec())
-}
-
 /// Split a hostlist expression by commas, respecting bracket boundaries
 fn split_patterns(expr: &str) -> Result<Vec<String>, HostlistError> {
     let mut patterns = Vec::new();
@@ -237,53 +181,9 @@ fn split_patterns(expr: &str) -> Result<Vec<String>, HostlistError> {
     Ok(patterns)
 }
 
-/// Deduplicate hosts while preserving original order
-fn deduplicate_hosts(hosts: Vec<String>) -> Result<Vec<String>, HostlistError> {
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-
-    for host in hosts {
-        if seen.insert(host.clone()) {
-            result.push(host);
-        }
-    }
-
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_expand_hostlist_patterns_empty() {
-        let result = expand_hostlist_patterns("").unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_expand_hostlist_patterns_single() {
-        let result = expand_hostlist_patterns("node[1-3]").unwrap();
-        assert_eq!(result, vec!["node1", "node2", "node3"]);
-    }
-
-    #[test]
-    fn test_expand_hostlist_patterns_multiple() {
-        let result = expand_hostlist_patterns("web[1-2],db[1-2]").unwrap();
-        assert_eq!(result, vec!["web1", "web2", "db1", "db2"]);
-    }
-
-    #[test]
-    fn test_expand_hostlist_patterns_with_whitespace() {
-        let result = expand_hostlist_patterns("web[1-2], db[1-2]").unwrap();
-        assert_eq!(result, vec!["web1", "web2", "db1", "db2"]);
-    }
-
-    #[test]
-    fn test_expand_hostlist_patterns_deduplication() {
-        let result = expand_hostlist_patterns("node[1-3],node[2-4]").unwrap();
-        assert_eq!(result, vec!["node1", "node2", "node3", "node4"]);
-    }
 
     #[test]
     fn test_split_patterns_simple() {
@@ -307,5 +207,31 @@ mod tests {
     fn test_split_patterns_unmatched_bracket() {
         let result = split_patterns("node]1-3[");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_is_hostlist_expression_numeric_range() {
+        for text in [
+            "node[1-5]",
+            "node[01-05]",
+            "node[1,2,3]",
+            "node[1-3,5-7]",
+            "rack[1-2]-node[1-3]",
+        ] {
+            assert!(is_hostlist_expression(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_is_hostlist_expression_glob_pattern() {
+        for text in [
+            "web*",
+            "web[abc]",
+            "web[a-z]",
+            "web[!12]",
+            "simple.host.com",
+        ] {
+            assert!(!is_hostlist_expression(text), "{text}");
+        }
     }
 }

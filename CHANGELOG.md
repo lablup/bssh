@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Servers that require several methods, such as a public key followed by a code or a password, are supported. After a method succeeds partially, bssh continues with the methods the server still requires (#385).
 - `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts, so for a shared key the first host that tries to add it decides the lifetime and confirmation; problems with adding it never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error. It has no effect for a host whose `IdentityAgent` is `none` or a socket other than `SSH_AUTH_SOCK` (#384).
 - With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run. The file is used only when the agent is unreachable, does not list the key, or closes the connection before it answers (#384).
+- Host files work in `-H`, `--filter`, `--exclude`, and in `-w` and `-x` of the pdsh mode, as the documentation already said: `^PATH` stands for the entries of the file, also next to other items. An error names the file and the line, and stops the run before any connection (#417).
 
 ### Changed
 
@@ -25,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed login attempt, bssh-server still names the method, so that a client can try another key or ask for the password again, up to `max_auth_attempts`. With both methods enabled, clients such as `ssh` gave up after the first refused key or password (#400).
 - **A bssh-server shell without a request for a terminal, as with `ssh -T host` or `ssh host < script`, runs with pipes, as with OpenSSH.** It used to run on a terminal, which repeated the input, showed prompts, ended lines with CRLF, mixed both output streams and changed binary data. It is still a login shell, but not an interactive one: it shows no prompt, and does not read files such as `.bashrc` on its own. Request a terminal with `ssh -tt` if a script needs one (#400).
 - bssh refuses session, X11, direct-tcpip and direct-streamlocal channels that a server opens. They used to be accepted and kept without a use. Remote and agent forwarding are not affected (#400).
+- **A pattern of `--exclude` or `-x` without a wildcard means the whole name of a host, as in pdsh.** `-x node1` also left out `node10`. A warning lists hosts that have the pattern as a part of their names and are used now. `'*node1*'` gives the old result. The same applies to `--filter` (#417).
+- **A pattern of `--filter`, `--exclude` or `-x` that matches no host is an error with status 1** before any connection. `--exclude` with a typing error ran the command on the host that should be left out. Of the entries of a file, one has to match. `--exclude 'web[12]'` is an error if it is not clear whether `web12` or `web1` and `web2` are meant (#417).
+- **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. The README has the order (#417).
+- Files in `--output-dir` have the user in their names if hosts have the same address and port. It was a number (#417).
+- `upload` refuses two files with the same target, and `upload -r` and `download -r` use SFTP only, so they need no shell on the host. `download` of a directory without `-r` is an error that names the option (#417).
+- Library: `Config::resolve_nodes` takes the ssh_config and a `CommandLineLogin`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory` and `SameLocalName` (#417).
 
 ### Improvements
 
@@ -207,6 +214,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The files in `docs/shell-config` set variables that bssh never read, such as `BSSH_CONFIG` and `BSSH_PARALLEL`. The documentation names the options and settings to use instead, and `bssh-select` and `bssh-info` for fish work with the output of `bssh list` (#413).
 - Library: `Cli::config` is an `Option`, `Config::load_with_priority` takes an `Option<&Path>`, `Config::load` returns an error for a missing file, and `Config` has the new fields `path` and `skipped`, a `SkippedFile`. `Config::save`, the method that saved interactive preferences and `InteractiveConfigUpdate` are removed, because no command used them and saving lost all comments. `init_logging` has a parameter `quiet`, and `init_logging_tui_only`, `disable_fmt_logging` and `enable_fmt_logging` are removed (#413).
 - Library: `Config::configured_jump_host` selects and checks the jump host of a node, and `Node::with_jump_host` and `Node::jump_host` carry it as a `ConfiguredJumpHost`. `SshConnectionConfig` has a new field `proxy_jump_key`. `SshConnectionConfigResolver::with_yaml_proxy_jump` is removed, because it could not tell nodes apart (#413).
+- **Downloads from hosts with the same address no longer overwrite each other.** With two ports or users of one address, all of them wrote to one file, and each was reported as a success. The port and the user are part of the names now, and a number if this is not enough. Two remote names that are one name on the local file system are an error (#417).
+- `download -r` and patterns work with bssh-server, which refused the commands that they ran. An error of the server is shown instead of "No files found" (#417).
+- `upload` creates missing directories of the destination, as its help says, and shows the reason if it cannot. The summary of a transfer counts hosts and files separately (#417).
+- `-q` of the pdsh mode prints exactly the hosts that a run uses. It resolved them on its own, and could leave out hosts that the run did not (#417).
+- A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names (#417).
+- `--stream` and the TUI show the port, and if needed the user, of hosts with the same address (#417).
+- `ping`, `network-ping`, `list`, `cache-stats`, `upload` and `download` end with status 141 instead of a panic if standard output is closed, as by `| head`. Transfers are finished first (#417).
+- Wrong examples in the documentation are corrected, and a test runs all examples with lists of hosts (#417).
 
 ## [3.3.1] - 2026-12-21
 

@@ -18,13 +18,13 @@ use crate::config::{Config, NodeConfig};
 
 pub fn list_clusters(config: &Config) {
     if config.clusters.is_empty() {
-        println!("{}", "No clusters configured".dimmed());
+        crate::outln!("{}", "No clusters configured".dimmed());
         return;
     }
 
-    println!("\n{} {}\n", "▶".cyan(), "Available clusters".bold());
+    crate::outln!("\n{} {}\n", "▶".cyan(), "Available clusters".bold());
     for (name, cluster) in &config.clusters {
-        println!(
+        crate::outln!(
             "  {} {} ({} {})",
             "●".blue(),
             name.bold(),
@@ -40,8 +40,8 @@ pub fn list_clusters(config: &Config) {
                 NodeConfig::Simple(s) => s.clone(),
                 NodeConfig::Detailed { host, .. } => host.clone(),
             };
-            println!("    {} {}", "•".dimmed(), node_str.dimmed());
+            crate::outln!("    {} {}", "•".dimmed(), node_str.dimmed());
         }
     }
-    println!();
+    crate::outln!("");
 }

@@ -22,6 +22,7 @@ use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
 use crate::executor::{ExecutionResult, StdoutClosed};
+use crate::node::Node;
 use crate::ssh::client::CommandResult;
 use crate::ui::Colorize;
 
@@ -104,7 +105,9 @@ pub(crate) async fn save_outputs(
     } else {
         let summary = files.save_summary(results).await;
         let nothing = PartialOutput::default();
-        for (index, (result, name)) in results.iter().zip(file_names(results)).enumerate() {
+        let nodes: Vec<_> = results.iter().map(|result| result.node.clone()).collect();
+        let names = local_names(&nodes, &[""]).into_iter().flatten();
+        for (index, (result, name)) in results.iter().zip(names).enumerate() {
             let partial = partial.get(index).unwrap_or(&nothing);
             files.save_host(result, partial, &name).await;
         }
@@ -122,46 +125,102 @@ pub(crate) async fn save_outputs(
     }
 }
 
-/// `host` without what a file name cannot or should not contain.
-fn file_name_of(host: &str) -> String {
+/// `text` without what a file name cannot or should not contain, cut to `length`.
+fn file_name_of(text: &str, length: usize) -> String {
     let is_unfit = |character: char| matches!(character, ':' | '/') || character.is_control();
-    let mut name = host.replace(is_unfit, "_");
-    name.truncate(name.floor_char_boundary(MAX_NAME));
+    let mut name = text.replace(is_unfit, "_");
+    name.truncate(name.floor_char_boundary(length));
     name
 }
 
-/// The start of the file names of each host: the host, and if several results
-/// have the same name then, also the port and then a number. File systems may
-/// ignore case, so names that differ only by that count as the same.
-fn file_names(results: &[ExecutionResult]) -> Vec<String> {
-    let mut uses = HashMap::new();
-    for result in results {
-        let key = file_name_of(&result.node.host).to_lowercase();
-        *uses.entry(key).or_insert(0) += 1;
+/// The names of the local files for each of `files` from each of `nodes`, in this
+/// order. All of them differ, also for a file system that ignores case.
+///
+/// A name is `<address>_<file>`. If several nodes have the address, the port
+/// follows it, and if they have the same port, the user stands before it.
+pub(crate) fn local_names(nodes: &[Node], files: &[&str]) -> Vec<Vec<String>> {
+    let (hosts, is_plain): (Vec<_>, Vec<_>) = host_names(nodes).into_iter().unzip();
+    number_equal_names(&hosts, &is_plain, files)
+}
+
+/// The names of the local directories for a directory from each of `nodes`.
+pub(crate) fn local_directories(nodes: &[Node]) -> Vec<String> {
+    let names: Vec<_> = nodes
+        .iter()
+        .map(|node| node.to_string().replace('/', "_"))
+        .collect();
+    let names = number_equal_names(&names, &vec![true; names.len()], &[""]);
+    names.into_iter().flatten().collect()
+}
+
+/// The part of a file name that stands for each of `nodes`. It is the same for
+/// nodes with the same user, address and port. The second value tells whether it is
+/// the address alone.
+fn host_names(nodes: &[Node]) -> Vec<(String, bool)> {
+    let mut addresses = HashMap::new();
+    let mut ports = HashMap::new();
+    let key = |node: &Node| file_name_of(&node.host, MAX_NAME).to_lowercase();
+    for node in nodes {
+        *addresses.entry(key(node)).or_insert(0) += 1;
+        *ports.entry((key(node), node.port)).or_insert(0) += 1;
     }
-    // Names of hosts that need no port go first, so that they are never taken.
+    nodes
+        .iter()
+        .map(|node| {
+            let host = file_name_of(&node.host, MAX_NAME);
+            if addresses[&key(node)] == 1 {
+                (host, true)
+            } else if ports[&(key(node), node.port)] == 1 {
+                (format!("{host}_{}", node.port), false)
+            } else {
+                let user = file_name_of(&node.username, MAX_NAME / 4);
+                let host = file_name_of(&host, MAX_NAME - user.len());
+                (format!("{user}@{host}_{}", node.port), false)
+            }
+        })
+        .collect()
+}
+
+/// Join each of `hosts` with each of `files`. A number follows the host if the
+/// name exists already, which hosts where `goes_first` is set decide first.
+fn number_equal_names(hosts: &[String], goes_first: &[bool], files: &[&str]) -> Vec<Vec<String>> {
+    let join = |host: &str, file: &str| match file {
+        "" => host.to_string(),
+        _ => format!("{host}_{file}"),
+    };
+    let mut uses = HashMap::new();
+    for host in hosts {
+        for file in files {
+            *uses.entry(join(host, file).to_lowercase()).or_insert(0) += 1;
+        }
+    }
+    // Names that need no number go first, so that they are never taken.
     let mut taken: HashSet<String> = uses
         .iter()
         .filter(|(_, count)| **count == 1)
         .map(|(name, _)| name.clone())
         .collect();
-    results
-        .iter()
-        .map(|result| {
-            let host = file_name_of(&result.node.host);
-            if uses[&host.to_lowercase()] == 1 {
-                return host;
+    let mut name_of = |host: &str, file: &str| {
+        let mut name = join(host, file);
+        if uses[&name.to_lowercase()] == 1 {
+            return name;
+        }
+        let mut number = 2;
+        while !taken.insert(name.to_lowercase()) {
+            name = join(&format!("{host}_{number}"), file);
+            number += 1;
+        }
+        name
+    };
+    let mut names = vec![Vec::new(); hosts.len()];
+    for is_first in [true, false] {
+        for (index, host) in hosts.iter().enumerate() {
+            if goes_first[index] == is_first {
+                names[index] = files.iter().map(|file| name_of(host, file)).collect();
             }
-            let base = format!("{host}_{}", result.node.port);
-            let mut name = base.clone();
-            let mut number = 2;
-            while !taken.insert(name.to_lowercase()) {
-                name = format!("{base}_{number}");
-                number += 1;
-            }
-            name
-        })
-        .collect()
+        }
+    }
+    names
 }
 
 struct Files<'a> {

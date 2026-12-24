@@ -746,7 +746,7 @@ impl SshClient {
 
     /// Helper function to connect for file transfer with jump hosts
     #[allow(clippy::too_many_arguments)]
-    async fn connect_for_transfer_with_jump_hosts(
+    pub(crate) async fn connect_for_transfer_with_jump_hosts(
         &self,
         key_path: Option<&Path>,
         strict_mode: Option<StrictHostKeyChecking>,

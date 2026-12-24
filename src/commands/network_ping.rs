@@ -418,7 +418,7 @@ pub async fn network_ping_nodes(
         "--interval must be at least 0.2 seconds"
     );
 
-    println!(
+    crate::outln!(
         "{}",
         OutputFormatter::format_command_header("network-ping", nodes.len())
     );
@@ -448,11 +448,11 @@ pub async fn network_ping_nodes(
     .await;
     let outcome = NetworkPingOutcome::from_results(&results);
 
-    println!("\n{} {}\n", "▶".cyan(), "Network Ping Test Results".bold());
+    crate::outln!("\n{} {}\n", "▶".cyan(), "Network Ping Test Results".bold());
     for result in &results {
         print_result(result);
     }
-    println!(
+    crate::outln!(
         "{}",
         OutputFormatter::format_summary(outcome.total, outcome.reachable, outcome.unreachable)
     );
@@ -461,9 +461,10 @@ pub async fn network_ping_nodes(
     } else {
         outcome.reachable as f64 * 100.0 / outcome.total as f64
     };
-    println!(
+    crate::outln!(
         "Reachability: {} reachable, {} unreachable ({success_rate:.0}% success rate)",
-        outcome.reachable, outcome.unreachable
+        outcome.reachable,
+        outcome.unreachable
     );
     if outcome.reachable > 0 {
         let mean = results
@@ -471,7 +472,7 @@ pub async fn network_ping_nodes(
             .filter_map(|result| result.statistics.map(|statistics| statistics.avg_ms))
             .sum::<f64>()
             / outcome.reachable as f64;
-        println!("Average latency: {mean:.1} ms (mean of per-host averages)");
+        crate::outln!("Average latency: {mean:.1} ms (mean of per-host averages)");
     }
 
     Ok(outcome)
@@ -501,9 +502,9 @@ fn print_result(result: &HostNetworkPingResult) {
         } else {
             ("●".green(), line.green())
         };
-        println!("  {bullet} {styled}");
+        crate::outln!("  {bullet} {styled}");
     } else {
-        println!(
+        crate::outln!(
             "  {} {}{}  {}/{} packets - {}",
             "●".red(),
             host.bold(),
@@ -513,7 +514,7 @@ fn print_result(result: &HostNetworkPingResult) {
             "Unreachable".red()
         );
         if let Some(error) = &result.error {
-            println!("    {} {}", "└".dimmed(), error.dimmed());
+            crate::outln!("    {} {}", "└".dimmed(), error.dimmed());
         }
     }
 }

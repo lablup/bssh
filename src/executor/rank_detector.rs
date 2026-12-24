@@ -70,7 +70,10 @@ impl RankDetector {
             // Try to match by hostname
             if let Some(host) = Self::get_backendai_host() {
                 // Find node matching the Backend.AI host
-                if let Some(idx) = nodes.iter().position(|n| n.host == host) {
+                if let Some(idx) = nodes
+                    .iter()
+                    .position(|n| n.host == host || n.original_host == host)
+                {
                     return Some(idx);
                 }
             }

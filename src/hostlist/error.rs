@@ -69,6 +69,18 @@ pub enum HostlistError {
     #[error("failed to read hostfile '{path}': {reason}")]
     FileReadError { path: String, reason: String },
 
+    /// An entry of a hostfile that cannot be used
+    #[error("{path}:{line}: {reason}")]
+    InFile {
+        path: String,
+        line: usize,
+        reason: String,
+    },
+
+    /// An item of a host list or a list of patterns that cannot be used
+    #[error("{reason}")]
+    Invalid { reason: String },
+
     /// Nested brackets (e.g., `node[[1-2]]`)
     #[error("nested brackets are not supported in '{expression}'")]
     NestedBrackets { expression: String },

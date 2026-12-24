@@ -692,3 +692,52 @@ fn test_tui_app_scroll_position_limits() {
     app.scroll_down(100, 50);
     assert_eq!(app.get_scroll(0), 50, "Scroll should be limited to max");
 }
+
+// ============================================================================
+// Labels
+// ============================================================================
+
+/// Each view shows the port of nodes with the same address, and the user of those
+/// that also have the same port.
+#[test]
+fn every_view_tells_nodes_with_the_same_address_apart() {
+    use bssh::ui::tui::views::{detail, diff, split, summary};
+
+    let mut nodes = [
+        ("host", 1, "u"),
+        ("host", 2, "v"),
+        ("host", 2, "w"),
+        ("other", 1, "u"),
+    ]
+    .map(|(host, port, user)| Node::new(host.to_string(), port, user.to_string()));
+    Node::tell_apart(&mut nodes);
+    let mut manager = MultiNodeStreamManager::new();
+    for node in nodes {
+        manager.add_stream(node, mpsc::channel(1).1);
+    }
+    let labels = ["host:1", "v@host:2", "w@host:2", "other"];
+
+    let draw = |render: &dyn Fn(&mut ratatui::Frame<'_>)| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame)).unwrap();
+        buffer_to_string(terminal.backend().buffer())
+    };
+    let streams = manager.streams();
+    let shown = draw(&|frame| summary::render(frame, &manager, "c", "run", false));
+    assert!(labels.iter().all(|label| shown.contains(label)), "{shown}");
+    let shown = draw(&|frame| split::render(frame, &manager, &[0, 1, 2, 3]));
+    assert!(labels.iter().all(|label| shown.contains(label)), "{shown}");
+    let shown = draw(&|frame| _ = diff::render(frame, &streams[1], &streams[2], 1, 2, 0));
+    assert!(
+        labels[1..3].iter().all(|label| shown.contains(label)),
+        "{shown}"
+    );
+    // This view has always shown all of it.
+    let titles = ["host:1 (u)", "host:2 (v)", "host:2 (w)", "other:1 (u)"];
+    for (index, title) in titles.iter().enumerate() {
+        let shown = draw(&|frame| {
+            _ = detail::render(frame, &streams[index], index, 0, true, false);
+        });
+        assert!(shown.contains(title), "{shown}");
+    }
+}

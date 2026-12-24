@@ -302,7 +302,12 @@ async fn a_connection_that_persists_gives_the_terminal_back() {
 /// that hears Ctrl+C, and the others with the only one that serves connections.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_ends_a_run_whose_terminal_shows_nothing_more() {
-    let (work, _) = two_hosts(TestServer::default()).await;
+    let server = TestServer {
+        busy_with: ssh_server::OPEN_DIRECTORY,
+        names: &["a.log"],
+        ..Default::default()
+    };
+    let (work, _) = two_hosts(server).await;
     fs::create_dir(work.root.join("output")).unwrap();
     for (args, last_shown) in [
         (&["a", "flood"][..], "kex: algorithm:"),

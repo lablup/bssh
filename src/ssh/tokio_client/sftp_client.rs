@@ -61,6 +61,33 @@ pub struct DirEntry {
     pub attrs: FileAttributes,
 }
 
+/// What a remote path is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    File,
+    Directory,
+    /// A pipe, a socket, or a device.
+    Other,
+    /// A link in a directory listing, or an entry whose type the server does not
+    /// tell. [`SftpClient::kind`] never returns this.
+    Unknown,
+}
+
+impl RemoteKind {
+    pub fn of(attrs: &FileAttributes) -> Self {
+        let kind = attrs.file_type();
+        if attrs.permissions.is_none() || kind.is_symlink() {
+            Self::Unknown
+        } else if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_file() {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
+}
+
 impl SftpClient {
     /// Start an SFTP session on `stream` with russh-sftp's default client config.
     pub async fn new<S>(stream: S) -> SftpResult<Self>
@@ -162,6 +189,56 @@ impl SftpClient {
         file.sync_all().await?;
         file.close().await?;
         Ok(written)
+    }
+
+    /// What `path` is, or what it links to.
+    pub async fn kind(&self, path: &str) -> SftpResult<RemoteKind> {
+        let attrs = self.session.stat(path).await?.attrs;
+        Ok(match RemoteKind::of(&attrs) {
+            // Reading it as a file shows whether it is one.
+            RemoteKind::Unknown => RemoteKind::File,
+            kind => kind,
+        })
+    }
+
+    /// Create the directory `path` and its parents if they are missing. The error
+    /// names the path that is the reason.
+    pub async fn create_directories(&self, path: &str) -> Result<(), super::Error> {
+        let mut missing = Vec::new();
+        let mut current = path.trim_end_matches('/');
+        // The root and the directory where the session starts always exist.
+        while !current.is_empty() {
+            match self.kind(current).await {
+                Ok(RemoteKind::Directory) => break,
+                Ok(_) => {
+                    return Err(super::Error::RemoteDirectory {
+                        path: current.to_string(),
+                        reason: "it exists and is not a directory".to_string(),
+                    });
+                }
+                // It may exist if the server refuses to tell.
+                Err(Error::Status(status)) => {
+                    let is_refused = status.status_code == StatusCode::PermissionDenied;
+                    missing.push((current, is_refused));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
+            current = current.trim_end_matches('/');
+        }
+        for (directory, is_refused) in missing.into_iter().rev() {
+            if let Err(error) = self.create_dir(directory).await {
+                // Another client may have been faster. After a refusal, the
+                // upload shows whether the directory can be used.
+                if !is_refused && self.kind(directory).await.ok() != Some(RemoteKind::Directory) {
+                    return Err(super::Error::RemoteDirectory {
+                        path: directory.to_string(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Create a remote directory.

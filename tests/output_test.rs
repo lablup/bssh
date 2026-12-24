@@ -436,23 +436,25 @@ async fn a_line_that_arrives_in_parts_is_printed_once() {
     assert_eq!(code, Some(0));
     assert_eq!(stdout, b"par\xe2\x82\xactial\n\0\xff");
 
-    for (options, prefix) in [
-        (&["-H", "a"][..], "[127.0.0.1] "),
-        (&["-H", "a,b"], "[127.0.0.1] "),
-        (&["-H", "a,b", "--no-prefix"], ""),
+    for (options, start, end) in [
+        (&["-H", "a"][..], "\n[127.0.0.1", "] "),
+        // The port follows the address, as both hosts have the same one.
+        (&["-H", "a,b"], "\n[127.0.0.1:", "] "),
+        (&["-H", "a,b", "--no-prefix"], "\n", ""),
     ] {
         let args = [options, &["--stream", "parts"]].concat();
-        let line = format!("\n{prefix}par\u{20ac}tial\n");
+        let line = format!("{end}par\u{20ac}tial\n");
+        let has_line = |stdout: &str| stdout.contains(start) && stdout.contains(&line);
         // On a very busy machine the parts may arrive too far apart.
         let mut stdout = String::new();
         for _ in 0..5 {
             let output = Client::start(&work, &args).finish().await;
             stdout = String::from_utf8(output.1).unwrap();
-            if stdout.contains(&line) {
+            if has_line(&stdout) {
                 break;
             }
         }
-        assert!(stdout.contains(&line), "{args:?}: {stdout}");
+        assert!(has_line(&stdout), "{args:?}: {stdout}");
     }
 }
 

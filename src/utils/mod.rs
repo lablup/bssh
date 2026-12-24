@@ -25,6 +25,7 @@ pub mod logging;
 pub mod output;
 pub(crate) mod progress;
 pub mod sanitize;
+pub mod stdout;
 #[cfg(unix)]
 pub(crate) mod tty;
 pub mod yaml_scalar;

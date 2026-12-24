@@ -19,12 +19,15 @@
 //! - Recursive directory upload/download
 //! - Support for glob patterns
 
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::OpenFlags;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt as _, AsyncWriteExt};
 
 use super::connection::Client;
-use super::sftp_client::SftpClient;
+use super::sftp_client::{RemoteKind, SftpClient};
 
 /// Maximum number of concurrent SFTP `WRITE`/`READ` requests held in flight per
 /// transfer.  Mirrors OpenSSH `sftp(1)`'s default (`-R 64`) — large enough to
@@ -32,11 +35,48 @@ use super::sftp_client::SftpClient;
 /// keep peak buffer memory bounded (`MAX_INFLIGHT * MAX_WRITE_LENGTH ≈ 16 MiB`).
 const MAX_INFLIGHT_REQUESTS: usize = 64;
 
+/// The files and directories that a download has made, by the number that the
+/// file system gave them, with their remote paths. It finds two remote names that
+/// are one local name, whatever the rules of the file system are.
+#[derive(Default)]
+struct Created(HashMap<(u64, u64), String>);
+
+impl Created {
+    /// Fail if `local_path` exists because of another remote path.
+    async fn check(&self, local_path: &Path, remote_path: &str) -> Result<(), super::Error> {
+        let Ok(metadata) = tokio::fs::metadata(local_path).await else {
+            return Ok(());
+        };
+        match self.0.get(&(metadata.dev(), metadata.ino())) {
+            Some(first) => Err(super::Error::SameLocalName {
+                first: first.clone(),
+                second: remote_path.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    async fn add(&mut self, local_path: &Path, remote_path: &str) -> Result<(), super::Error> {
+        let metadata = tokio::fs::metadata(local_path).await?;
+        let key = (metadata.dev(), metadata.ino());
+        self.0.insert(key, remote_path.to_string());
+        Ok(())
+    }
+}
+
 impl Client {
+    /// Start an SFTP session.
+    pub(crate) async fn open_sftp(&self) -> Result<SftpClient, super::Error> {
+        let channel = self.get_channel().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        Ok(SftpClient::new(channel.into_stream()).await?)
+    }
+
     /// Upload a file with sftp to the remote server.
     ///
     /// `src_file_path` is the path to the file on the local machine.
-    /// `dest_file_path` is the path to the file on the remote machine.
+    /// `dest_file_path` is the path to the file on the remote machine. Its directory
+    /// is created if it does not exist.
     /// Some sshd_config does not enable sftp by default, so make sure it is enabled.
     /// A config line like a `Subsystem sftp internal-sftp` or
     /// `Subsystem sftp /usr/lib/openssh/sftp-server` is needed in the sshd_config in remote machine.
@@ -49,9 +89,7 @@ impl Client {
     ) -> Result<(), super::Error> {
         let transfer = async {
             // start sftp session
-            let channel = self.get_channel().await?;
-            channel.request_subsystem(true, "sftp").await?;
-            let sftp = SftpClient::new(channel.into_stream()).await?;
+            let sftp = self.open_sftp().await?;
 
             // Stream local file with multiple SFTP WRITE requests in flight to
             // hide per-request RTT and avoid loading the entire file in memory.
@@ -59,14 +97,30 @@ impl Client {
                 .await
                 .map_err(super::Error::IoError)?;
 
-            sftp.upload_from(
-                &mut local_file,
-                dest_file_path,
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE | OpenFlags::READ,
-                MAX_INFLIGHT_REQUESTS,
-            )
-            .await?;
-
+            let remote_path = dest_file_path.into();
+            let flags =
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE | OpenFlags::READ;
+            let result = sftp
+                .upload_from(&mut local_file, &remote_path, flags, MAX_INFLIGHT_REQUESTS)
+                .await;
+            // The directory is only looked at after a failure, because a server
+            // may allow the upload and not this. A second login just for it would
+            // ask for another one-time code.
+            if let Err(error @ SftpError::Status(_)) = result {
+                let parent = remote_path
+                    .rsplit_once('/')
+                    .map_or("", |(parent, _)| parent);
+                if parent.is_empty() || sftp.kind(parent).await.ok() == Some(RemoteKind::Directory)
+                {
+                    return Err(error.into());
+                }
+                sftp.create_directories(parent).await?;
+                local_file.rewind().await?;
+                sftp.upload_from(&mut local_file, &remote_path, flags, MAX_INFLIGHT_REQUESTS)
+                    .await?;
+                return Ok(());
+            }
+            result?;
             Ok(())
         }
         .await;
@@ -88,9 +142,14 @@ impl Client {
     ) -> Result<(), super::Error> {
         let transfer = async {
             // start sftp session
-            let channel = self.get_channel().await?;
-            channel.request_subsystem(true, "sftp").await?;
-            let sftp = SftpClient::new(channel.into_stream()).await?;
+            let sftp = self.open_sftp().await?;
+
+            // Some servers open a directory, and fail only after the local file
+            // exists.
+            let remote_file_path = remote_file_path.into();
+            if sftp.kind(&remote_file_path).await.ok() == Some(RemoteKind::Directory) {
+                return Err(super::Error::RemoteIsDirectory(remote_file_path));
+            }
 
             // Stream remote file with multiple SFTP READ requests in flight; chunks
             // are reassembled in offset order before being written to disk.
@@ -137,9 +196,7 @@ impl Client {
             }
 
             // Start SFTP session
-            let channel = self.get_channel().await?;
-            channel.request_subsystem(true, "sftp").await?;
-            let sftp = SftpClient::new(channel.into_stream()).await?;
+            let sftp = self.open_sftp().await?;
 
             // Create remote directory if it doesn't exist
             let _ = sftp.create_dir(&remote_dir).await; // Ignore error if already exists
@@ -218,9 +275,7 @@ impl Client {
             let remote_dir = remote_dir_path.into();
 
             // Start SFTP session
-            let channel = self.get_channel().await?;
-            channel.request_subsystem(true, "sftp").await?;
-            let sftp = SftpClient::new(channel.into_stream()).await?;
+            let sftp = self.open_sftp().await?;
 
             // Create local directory if it doesn't exist
             tokio::fs::create_dir_all(local_dir)
@@ -228,7 +283,7 @@ impl Client {
                 .map_err(super::Error::IoError)?;
 
             // Process directory recursively
-            self.download_dir_recursive(&sftp, &remote_dir, local_dir)
+            self.download_dir_recursive(&sftp, &remote_dir, local_dir, &mut Created::default())
                 .await?;
 
             Ok(())
@@ -245,6 +300,7 @@ impl Client {
         sftp: &'a SftpClient,
         remote_dir: &'a str,
         local_dir: &'a Path,
+        created: &'a mut Created,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), super::Error>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -258,15 +314,20 @@ impl Client {
                 let remote_path = format!("{remote_dir}/{name}");
                 let local_path = local_dir.join(&name);
 
-                if metadata.file_type().is_dir() {
+                let kind = metadata.file_type();
+                if kind.is_dir() || kind.is_file() {
+                    created.check(&local_path, &remote_path).await?;
+                }
+                if kind.is_dir() {
                     // Create local directory and recurse
                     tokio::fs::create_dir_all(&local_path)
                         .await
                         .map_err(super::Error::IoError)?;
+                    created.add(&local_path, &remote_path).await?;
 
-                    self.download_dir_recursive(sftp, &remote_path, &local_path)
+                    self.download_dir_recursive(sftp, &remote_path, &local_path, created)
                         .await?;
-                } else if metadata.file_type().is_file() {
+                } else if kind.is_file() {
                     // Stream remote file with pipelined SFTP READs.
                     let mut remote_file =
                         sftp.open_with_flags(&remote_path, OpenFlags::READ).await?;
@@ -274,6 +335,7 @@ impl Client {
                     let mut local_file = tokio::fs::File::create(&local_path)
                         .await
                         .map_err(super::Error::IoError)?;
+                    created.add(&local_path, &remote_path).await?;
                     remote_file
                         .read_to_writer_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
                         .await?;

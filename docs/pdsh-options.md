@@ -63,7 +63,20 @@ pdsh -w host1:2222,host2:2222 "command"
 pdsh -w host1 -w host2 "command"
 ```
 
-These forms of pdsh are not supported in `-w`: `^file` and `-` (hosts from a file or standard input), `-host` (exclude a host, use `-x`), `/regex/`, and `ssh:host` or `ssh:user@host`.
+These forms of pdsh are not supported in `-w`, and are errors: `-` (use `^/dev/stdin`), `-host` (exclude a host, use `-x`), `/regex/`, and `ssh:host` or `ssh:user@host`.
+
+**Host files**:
+```bash
+pdsh -w ^/etc/hosts.list "command"
+pdsh -w web1,^more-hosts "command"
+```
+
+An item `^PATH` in `-H`, `--filter`, `--exclude`, and `-w` and `-x` of the pdsh mode, stands for the entries of a file, at its place in the list. Quote it, because some shells change `^`.
+
+- **Path:** relative to the current directory. A leading `~/` is your home directory. The path cannot contain a comma. `^/dev/stdin` reads standard input.
+- **Lines:** each line has one entry or several with commas, in every form that the option takes. Empty lines, space at both ends, and everything after `#` are ignored.
+- **Errors:** a file that cannot be read and a line that cannot be parsed end bssh with status 1 before any connection. The message names the file and the line. `#include FILE` of pdsh is such an error, and so is `^` inside a file. A file without entries is an error for `-H` and `-w` only.
+- **Limits:** 1 MiB and 100,000 lines for a file, and 100,000 hosts for a list.
 
 **Examples**:
 ```bash
@@ -100,7 +113,16 @@ pdsh -w web1,web2,db1,db2 -x "db*" "command"
 
 # Exclude with range expressions
 pdsh -w node[1-100] -x "node[50-75]" "command"
+
+# Exclude the hosts of a file
+pdsh -w node[1-100] -x "^/etc/hosts.down" "command"
 ```
+
+A pattern of `--filter`, `--exclude` or `-x` is compared with the name of each host as you wrote it, or as `config.yaml` has it, and with its address after ssh_config. One match is enough. A pattern may also have the user, the port, or both, as in `admin@web1:22`.
+
+- A pattern without a wildcard means the whole name, in upper or lower case. `node1` does not mean `node10`, but `'*node1*'` does. If hosts remain that have the pattern of `--exclude` or `-x` as a part of their names, a warning lists them.
+- A pattern that matches no host is an error with status 1 before any connection. An entry of a file may match none, but one entry of the file has to match.
+- Brackets with numbers are ranges: `web[1,2]` means `web1` and `web2`, and `web[12]` means `web12`. If `--filter` or `--exclude` has the latter and there is a `web1` or `web2`, bssh asks for a clear form with an error. Other brackets, as in `web[a-c]`, are sets of characters.
 
 **Examples**:
 ```bash
@@ -754,7 +776,7 @@ These options are available in native bssh mode, not through the pdsh-compatible
 | `-D <spec>` | Dynamic forwarding (SOCKS) | `bssh -D 1080 -H hosts "cmd"` |
 | `-F <file>` | SSH config file | `bssh -F ~/.ssh/custom_config -H hosts "cmd"` |
 | `--cluster <cluster>` | Use cluster from config in native bssh mode | `bssh --cluster production "cmd"` |
-| `--filter <pattern>` | Filter hosts in native bssh mode | `bssh -H hosts --filter "web*" "cmd"` |
+| `--filter <pattern>` | Filter hosts in native bssh mode | `bssh -H web1,web2,db1 --filter "web*" "cmd"` |
 
 ### Verbosity Levels
 

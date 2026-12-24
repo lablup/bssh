@@ -21,11 +21,9 @@ use bssh::cli::{
     unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
-use bssh::hostlist;
 use bssh::utils::diagnostics::printable;
 use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
-use glob::Pattern;
 
 mod app;
 
@@ -201,11 +199,6 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
         std::process::exit(i32::from(error.use_stderr()));
     });
 
-    // Handle query mode (-q): show hosts and exit
-    if pdsh_cli.is_query_mode() {
-        return handle_pdsh_query_mode(&pdsh_cli).await;
-    }
-
     // Convert to bssh CLI
     let mut cli = pdsh_cli.to_bssh_cli();
     bssh::ui::configure_color(cli.color);
@@ -217,7 +210,15 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
         std::process::exit(1);
     }
 
-    // Check if we have a command (unless in query mode)
+    // Show the hosts of the run and exit
+    if pdsh_cli.is_query_mode() {
+        let ctx = initialize_app(&mut cli, args).await?;
+        for node in &ctx.nodes {
+            bssh::outln!("{}", node.given_name());
+        }
+        return Ok(());
+    }
+
     if cli.command_args.is_empty() {
         bssh::diagnosticln!("Error: No command specified.");
         bssh::diagnosticln!("Usage: pdsh -w hosts command");
@@ -228,110 +229,6 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
     let ctx = initialize_app(&mut cli, args).await?;
     warn_unsupported_ssh_options(&cli, &ctx);
     dispatch_and_exit(&cli, &ctx, None).await
-}
-
-/// Handle pdsh query mode (-q)
-///
-/// Shows the list of hosts that would be targeted and exits.
-/// Supports hostlist expression expansion (e.g., node[1-5], rack[1-2]-node[1-3])
-/// Uses the same glob pattern matching as the standard --exclude option
-/// for consistency.
-async fn handle_pdsh_query_mode(pdsh_cli: &PdshCli) -> Result<()> {
-    if let Some(ref hosts_str) = pdsh_cli.hosts {
-        // Expand hostlist expressions (e.g., node[1-5], rack[1-2]-node[1-3])
-        let hosts: Vec<String> = hostlist::expand_host_specs(hosts_str)
-            .map_err(|e| anyhow::anyhow!("Failed to expand host expression: {e}"))?;
-
-        // Process exclusion patterns (supports both glob patterns and hostlist expressions)
-        let (expanded_exclusions, glob_exclusions): (Vec<String>, Vec<Pattern>) = if let Some(
-            ref exclude_str,
-        ) =
-            pdsh_cli.exclude
-        {
-            let mut expanded = Vec::new();
-            let mut globs = Vec::new();
-
-            let parts: Vec<_> = exclude_str.split(',').map(str::to_string).collect();
-            for pattern in &hostlist::rejoin_brackets(&parts) {
-                let pattern = pattern.trim();
-                // Security: Validate pattern length
-                const MAX_PATTERN_LENGTH: usize = 256;
-                if pattern.len() > MAX_PATTERN_LENGTH {
-                    anyhow::bail!(
-                        "Exclusion pattern too long (max {MAX_PATTERN_LENGTH} characters)"
-                    );
-                }
-
-                // Security: Skip empty patterns
-                if pattern.is_empty() {
-                    continue;
-                }
-
-                // Check if it's a hostlist expression (contains numeric range brackets)
-                if hostlist::is_hostlist_expression(pattern) {
-                    // Expand hostlist expression
-                    let expanded_hosts = hostlist::expand_host_specs(pattern)
-                        .map_err(|e| anyhow::anyhow!("Failed to expand exclusion pattern: {e}"))?;
-                    expanded.extend(expanded_hosts);
-                } else {
-                    // Security: Prevent excessive wildcards for glob patterns
-                    let wildcard_count = pattern.chars().filter(|c| *c == '*' || *c == '?').count();
-                    const MAX_WILDCARDS: usize = 10;
-                    if wildcard_count > MAX_WILDCARDS {
-                        anyhow::bail!(
-                            "Exclusion pattern contains too many wildcards (max {MAX_WILDCARDS})"
-                        );
-                    }
-
-                    // Compile the glob pattern
-                    match Pattern::new(pattern) {
-                        Ok(p) => globs.push(p),
-                        Err(_) => {
-                            anyhow::bail!("Invalid exclusion pattern: {pattern}");
-                        }
-                    }
-                }
-            }
-            (expanded, globs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        // Create a set for O(1) lookup of expanded exclusions
-        let exclusion_set: std::collections::HashSet<&str> =
-            expanded_exclusions.iter().map(|s| s.as_str()).collect();
-
-        // Filter and display hosts
-        for host in &hosts {
-            // Check if host is in the expanded exclusion set
-            let is_excluded_by_hostlist = exclusion_set.contains(host.as_str());
-
-            // Check if host matches any glob exclusion pattern
-            let is_excluded_by_glob = glob_exclusions.iter().any(|pattern| {
-                // For patterns without wildcards, also do exact/contains matching
-                // (consistent with exclude_nodes in app/nodes.rs)
-                let pattern_str = pattern.as_str();
-                if !pattern_str.contains('*')
-                    && !pattern_str.contains('?')
-                    && !pattern_str.contains('[')
-                {
-                    host == pattern_str || host.contains(pattern_str)
-                } else {
-                    pattern.matches(host)
-                }
-            });
-
-            if !is_excluded_by_hostlist && !is_excluded_by_glob {
-                println!("{host}");
-            }
-        }
-    } else {
-        bssh::diagnosticln!("Error: No hosts specified for query mode.");
-        bssh::diagnosticln!("Usage: pdsh -w hosts -q");
-        std::process::exit(1);
-    }
-
-    Ok(())
 }
 
 /// Run in standard bssh mode

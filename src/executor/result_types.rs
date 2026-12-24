@@ -90,7 +90,7 @@ impl UploadResult {
     pub fn print_summary(&self) {
         match &self.result {
             Ok(()) => {
-                println!(
+                crate::outln!(
                     "{} {}: {}",
                     "●".green(),
                     self.node.to_string().bold(),
@@ -98,7 +98,7 @@ impl UploadResult {
                 );
             }
             Err(e) => {
-                println!(
+                crate::outln!(
                     "{} {}: {}",
                     "●".red(),
                     self.node.to_string().bold(),
@@ -107,7 +107,7 @@ impl UploadResult {
                 // Show full error chain
                 let error_chain = format_connection_error(e);
                 for line in error_chain.lines() {
-                    println!("    {}", line.dimmed());
+                    crate::outln!("    {}", line.dimmed());
                 }
             }
         }
@@ -129,7 +129,7 @@ impl DownloadResult {
     pub fn print_summary(&self) {
         match &self.result {
             Ok(path) => {
-                println!(
+                crate::outln!(
                     "{} {}: {} {:?}",
                     "●".green(),
                     self.node.to_string().bold(),
@@ -138,7 +138,7 @@ impl DownloadResult {
                 );
             }
             Err(e) => {
-                println!(
+                crate::outln!(
                     "{} {}: {}",
                     "●".red(),
                     self.node.to_string().bold(),
@@ -147,7 +147,7 @@ impl DownloadResult {
                 // Show full error chain
                 let error_chain = format_connection_error(e);
                 for line in error_chain.lines() {
-                    println!("    {}", line.dimmed());
+                    crate::outln!("    {}", line.dimmed());
                 }
             }
         }

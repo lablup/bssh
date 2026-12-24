@@ -284,7 +284,9 @@ clusters:
 "#;
 
     let config: Config = serde_saphyr::from_str(yaml).unwrap();
-    let nodes = config.resolve_nodes("ipv6").unwrap();
+    let nodes = config
+        .resolve_nodes("ipv6", &crate::ssh::SshConfig::new(), Default::default())
+        .unwrap();
 
     assert_eq!(
         nodes[0],

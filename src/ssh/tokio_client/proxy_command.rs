@@ -551,7 +551,9 @@ mod tests {
                 yaml.replace("        user: alice\n", "")
             };
             let inventory: crate::config::Config = serde_saphyr::from_str(&yaml).unwrap();
-            let nodes = inventory.resolve_nodes("test").unwrap();
+            let nodes = inventory
+                .resolve_nodes("test", &crate::ssh::SshConfig::new(), Default::default())
+                .unwrap();
             let node = &nodes[0];
             let proxy = ProxyCommandConfig::new("cat %h %r", "inventory-alias");
             assert!(matches!(
@@ -577,7 +579,9 @@ mod tests {
                     )
                 };
                 let inventory: crate::config::Config = serde_saphyr::from_str(&yaml).unwrap();
-                let nodes = inventory.resolve_nodes("test").unwrap();
+                let nodes = inventory
+                    .resolve_nodes("test", &crate::ssh::SshConfig::new(), Default::default())
+                    .unwrap();
                 let node = &nodes[0];
                 assert_eq!(
                     if field == "host" {

@@ -49,7 +49,7 @@ async fn test_backendai_env_auto_detection() {
 
     // Resolve nodes for the bai_auto cluster
     let nodes = config
-        .resolve_nodes("bai_auto")
+        .resolve_nodes("bai_auto", &bssh::ssh::SshConfig::new(), Default::default())
         .expect("Should resolve bai_auto nodes");
     assert_eq!(nodes.len(), 3);
 
@@ -85,7 +85,7 @@ async fn test_backendai_env_with_single_host() {
     assert!(config.clusters.contains_key("bai_auto"));
 
     let nodes = config
-        .resolve_nodes("bai_auto")
+        .resolve_nodes("bai_auto", &bssh::ssh::SshConfig::new(), Default::default())
         .expect("Should resolve nodes");
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].host, "single-node.ai");
