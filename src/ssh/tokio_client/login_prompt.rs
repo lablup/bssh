@@ -87,7 +87,8 @@ pub(crate) async fn timeout_except_prompts<T>(
     loop {
         let step = left.min(STEP);
         match tokio::time::timeout(step, &mut operation).await {
-            Err(_) if prompt_is_due() => {}
+            // The turn kept for a second connection asks nobody yet.
+            Err(_) if prompt_is_due() && !super::login_wait::keeps_turn() => {}
             Err(_) if step < left => left -= step,
             result => return result,
         }
@@ -305,7 +306,7 @@ where
         })
 }
 
-/// Run `ask` on a blocking thread, which holds `guard`, and stop it when the
+/// Run `ask`, which asks the user, on a blocking thread, which holds `guard`, and stop it when the
 /// returned future is dropped.
 async fn run_blocking<G, T>(
     guard: G,
@@ -315,6 +316,7 @@ where
     G: Send + 'static,
     T: Send + 'static,
 {
+    super::login_wait::note_question();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(Arc::clone(&cancelled));
     crate::utils::tty::blocking_with_guard(guard, move || {

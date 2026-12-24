@@ -32,6 +32,7 @@ use crate::ssh::{
         SshConnectionConfig, SshConnectionConfigResolver,
         authentication::password_question,
         login_prompt::{ask_password, timeout_except_prompts},
+        login_wait::connect_again_once,
         select_proxy_jump,
     },
 };
@@ -249,19 +250,21 @@ impl InteractiveCommand {
             target_config,
             self.connect_timeout,
         );
-        let connect = chain.connect(
-            &node.host,
-            node.port,
-            &node.username,
-            auth_method,
-            self.key_path.as_deref(),
-            Some(target_config.strict_host_key_checking),
-            self.use_agent,
-            self.use_password,
-        );
-        let connection = if configured {
-            connect.await
-        } else {
+        // A second connection gets the whole time again.
+        let connection = connect_again_once(|| async {
+            let connect = chain.connect(
+                &node.host,
+                node.port,
+                &node.username,
+                auth_method.clone(),
+                self.key_path.as_deref(),
+                Some(target_config.strict_host_key_checking),
+                self.use_agent,
+                self.use_password,
+            );
+            if configured {
+                return connect.await;
+            }
             let total = default_interactive_jump_timeout(hop_count);
             timeout_except_prompts(total, connect).await.map_err(|_| {
                 SshError::ConnectionTimeout {
@@ -271,7 +274,8 @@ impl InteractiveCommand {
                     stage: "jump-host chain setup",
                 }
             })?
-        }
+        })
+        .await
         .with_context(|| {
             format!(
                 "Failed to establish jump host connection to {}:{}",
@@ -1159,6 +1163,16 @@ Host effective-alpha
                 source: russh::Error::Disconnect,
             },
             SshError::PasswordNotOffered,
+            // The login was tried again already, or must not be.
+            SshError::DisconnectedWhileWaiting { seconds: 130 },
+            SshError::DisconnectedAfterWait {
+                failure: Box::new(russh::Error::Disconnect.into()),
+                seconds: 130,
+            },
+            SshError::SecondConnectionFailed {
+                failure: Box::new(russh::Error::Disconnect.into()),
+                seconds: 130,
+            },
         ] {
             assert!(!is_auth_error_for_password_fallback(&error), "{error:?}");
         }

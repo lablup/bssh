@@ -220,6 +220,7 @@ impl SecurityKeySigner {
         .validate()
         .map_err(|error| failed(error.to_string()))?;
         let notice = if self.identity.wants_user_presence() {
+            super::login_wait::note_question();
             touch_notice(!self.interactive)
         } else {
             TouchNotice::Silent
@@ -297,7 +298,9 @@ impl SecurityKeySigner {
             self.identity.algorithm.ssh_name(),
             crate::ssh::ssh_config::diagnostic::escape_path(&self.identity.path)
         );
-        let turn = Arc::new(super::login_prompt::lock_auth_prompt().await);
+        // russh does not read the connection before it has the signature, so an
+        // end during this wait is not seen.
+        let turn = Arc::new(super::login_wait::take_turn(|| false).await?);
         super::login_prompt::ask_secret(&turn, "security key PIN", prompt).await
     }
 }

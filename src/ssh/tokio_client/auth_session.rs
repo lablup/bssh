@@ -89,6 +89,9 @@ impl AuthSession {
             return AttemptOutcome::Success;
         };
         self.offered = Some(remaining.clone());
+        if !self.is_disconnected() {
+            super::login_wait::note_answer();
+        }
         if partial_success {
             AttemptOutcome::Partial { remaining }
         } else {

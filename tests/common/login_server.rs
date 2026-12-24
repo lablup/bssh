@@ -38,6 +38,10 @@ pub enum Mode {
     AcceptKey,
     /// Requires a public key first, then the right code.
     KeyThenCode,
+    /// The same, and asks for a password again after a wrong one.
+    PasswordAgain,
+    /// The same as `Code` with a banner before the login.
+    CodeAfterBanner(&'static str),
     /// Closes the connection when it receives a code.
     HangUpOnCode,
     /// Closes the connection when it receives a key. Offers no codes.
@@ -79,10 +83,22 @@ impl server::Server for TestServer {
 impl server::Handler for TestServer {
     type Error = anyhow::Error;
 
+    async fn authentication_banner(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(match self.mode {
+            Mode::CodeAfterBanner(banner) => Some(banner.to_string()),
+            _ => None,
+        })
+    }
+
     async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
         self.log(format!("password {password}"));
         Ok(if password == "fallback" {
             Auth::Accept
+        } else if self.mode == Mode::PasswordAgain {
+            Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            }
         } else {
             Auth::reject()
         })

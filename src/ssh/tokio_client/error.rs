@@ -30,6 +30,21 @@ impl std::fmt::Display for TransportIntegrityCause {
     }
 }
 
+/// What helps against a wait that is too long.
+const WAIT_ADVICE: &str = "Hosts ask one at a time; with a lower --parallel, fewer of them wait";
+
+fn in_seconds(seconds: u64) -> String {
+    format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
+}
+
+/// What precedes the failure of a second connection.
+pub(super) fn second_connection_failed(seconds: u64) -> String {
+    format!(
+        "The server closed the first connection while this host waited {} for its turn to ask, and connecting again failed. {WAIT_ADVICE}",
+        in_seconds(seconds)
+    )
+}
+
 /// This is the `thiserror` error for all crate errors.
 ///
 /// Most ssh related error is wrapped in the `SshError` variant,
@@ -56,6 +71,26 @@ pub enum Error {
         #[source]
         source: russh::Error,
     },
+    /// The server hung up while the login waited for its turn to ask, and it was
+    /// not connected again.
+    #[error(
+        "The server closed the connection while this host waited {} for its turn to ask\nbssh: {WAIT_ADVICE}", in_seconds(*.seconds)
+    )]
+    DisconnectedWhileWaiting { seconds: u64 },
+    /// The login ended with `failure` after the server had hung up. Whether that
+    /// was during the wait for the turn to ask is not known.
+    #[error(
+        "{failure}\nbssh: The server may have closed the connection because this host waited {} for its turn to ask. {WAIT_ADVICE}", in_seconds(*.seconds)
+    )]
+    DisconnectedAfterWait {
+        // Not named `source`: its text would be shown twice.
+        failure: Box<Error>,
+        seconds: u64,
+    },
+    /// The server hung up while the login waited for its turn to ask, and the
+    /// second connection ended with `failure`.
+    #[error("{}: {failure}", second_connection_failed(*.seconds))]
+    SecondConnectionFailed { failure: Box<Error>, seconds: u64 },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
     #[error("Unable to load key, bad format or passphrase: {0}")]
@@ -344,6 +379,9 @@ impl Error {
                 | Self::KeyboardInteractiveNotOffered
                 | Self::KeyboardInteractiveLimit { .. }
                 | Self::DisconnectedAfterPrompt { .. }
+                | Self::DisconnectedWhileWaiting { .. }
+                | Self::DisconnectedAfterWait { .. }
+                | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
@@ -422,6 +460,45 @@ impl Error {
             Self::MethodsSkipped { failure, .. } => failure,
             error => error,
         }
+    }
+
+    /// Whether the connection could not be made or was lost, as opposed to a
+    /// refusal of the host key or of the login.
+    pub(super) fn is_connection_failure(&self) -> bool {
+        matches!(
+            self.login_failure(),
+            Self::SshError(
+                russh::Error::Disconnect
+                    | russh::Error::HUP
+                    | russh::Error::IO(_)
+                    | russh::Error::RecvError
+                    | russh::Error::SendError
+                    | russh::Error::ConnectionTimeout
+            ) | Self::SendError(_)
+                | Self::AgentAuthError(russh::AgentAuthError::Send(_))
+                | Self::DisconnectedAfterPrompt { .. }
+                | Self::DisconnectedWhileWaiting { .. }
+                | Self::DisconnectedAfterWait { .. }
+                | Self::SecondConnectionFailed { .. }
+                | Self::DnsResolution { .. }
+                | Self::TcpConnect { .. }
+                | Self::ConnectionAttemptsExhausted { .. }
+                | Self::ConnectionTimeout { .. }
+                | Self::ProtocolNegotiation { .. }
+                | Self::ProxyCommandSpawn { .. }
+                | Self::ProxyCommandFailed { .. }
+                | Self::ChannelOpen { .. }
+        )
+    }
+
+    /// Whether the text already names the wait for the turn to ask.
+    pub(super) fn names_wait(&self) -> bool {
+        matches!(
+            self.login_failure(),
+            Self::DisconnectedWhileWaiting { .. }
+                | Self::DisconnectedAfterWait { .. }
+                | Self::SecondConnectionFailed { .. }
+        )
     }
 
     /// Add connection-target context only to transport-level handshake errors.

@@ -669,6 +669,14 @@ bssh supports multiple authentication methods:
 - A password given with `--password` is never sent as an answer to these questions
 - Turn it off with `KbdInteractiveAuthentication no`. It is also skipped in `BatchMode` and when there is neither a terminal nor an askpass program
 
+### Waiting for Other Hosts' Questions
+Parallel hosts ask one at a time, so with many hosts one of them can wait longer than its server allows for a login (`LoginGraceTime`, 120 seconds by default in OpenSSH).
+- If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or `ProxyCommand`, and then asks at once
+- There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched or an agent took longer than a second to sign, or if the server ended the connection with a message or right after it refused a login attempt
+- For keyboard-interactive questions, security key PINs and `AddKeysToAgent ask`, bssh notices the end of the connection only after the answer, because russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause
+- A question that is already visible stays until it is answered or its 30 seconds are over
+- If logins fail because of the wait, use a lower `--parallel`, so that fewer hosts wait
+
 ### Askpass Programs
 bssh can ask with a program instead of the terminal, for example when it is started from a desktop or a script. This works as in OpenSSH and covers every question: passwords, server prompts, key passphrases, security key PINs, `AddKeysToAgent ask` and `ControlMaster ask`. The program also shows the notice that a security key waits for a touch.
 
