@@ -182,6 +182,10 @@ pub struct FilterPolicy {
     /// file system takes several spellings for one name. Otherwise empty.
     respelled: Vec<FilterRule>,
 
+    /// Whether `respelled` matches all that `rules` match. Otherwise both decide,
+    /// and the stricter result holds.
+    respelled_is_enough: bool,
+
     /// Default action when no rules match.
     default_action: FilterResult,
 
@@ -201,6 +205,7 @@ impl FilterPolicy {
         Self {
             rules: Vec::new(),
             respelled: Vec::new(),
+            respelled_is_enough: false,
             default_action: FilterResult::Allow,
             enabled: true,
         }
@@ -224,6 +229,8 @@ impl FilterPolicy {
     pub fn add_rule(mut self, rule: FilterRule) -> Self {
         if spelling::MATTERS {
             self.respelled.push(rule.clone());
+            // Nothing is known about its matcher.
+            self.respelled_is_enough = false;
         }
         self.rules.push(rule);
         self
@@ -266,7 +273,6 @@ impl FilterPolicy {
         let rules = compile::rules(&config.rules, str::to_owned, &mut problems);
         let mut respelled = Vec::new();
         if spelling::MATTERS && problems.is_empty() {
-            // Rarely a pattern such as `[Z-a]` has a problem only here.
             respelled = compile::rules(&config.rules, spelling::same, &mut problems);
         }
         if !problems.is_empty() {
@@ -275,6 +281,7 @@ impl FilterPolicy {
         Ok(Self {
             rules,
             respelled,
+            respelled_is_enough: compile::can_be_respelled(&config.rules),
             default_action: config
                 .default_action
                 .as_ref()
@@ -316,12 +323,18 @@ impl FilterPolicy {
                 },
             }
         };
-        let verdict = first(&self.rules, &path);
         if !spelling::MATTERS {
+            return first(&self.rules, &path);
+        }
+        let text = path.to_string_lossy();
+        let same = spelling::same(&text);
+        let verdict = first(&self.respelled, Path::new(&same));
+        // Otherwise a name that is written differently from an `allow` rule would
+        // be refused.
+        if self.respelled_is_enough && spelling::keeps_count(&text, &same) {
             return verdict;
         }
-        let path = spelling::same(&path.to_string_lossy());
-        verdict.stricter(first(&self.respelled, Path::new(&path)))
+        verdict.stricter(first(&self.rules, &path))
     }
 }
 

@@ -36,8 +36,8 @@ use std::time::Duration;
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat, readlinkat, renameat};
 use nix::sys::stat::{
-    FchmodatFlags, FileStat, Mode, SFlag, UtimensatFlags, fchmod, fchmodat, fstat, fstatat,
-    mkdirat, utimensat,
+    FchmodatFlags, FileStat, Mode, SFlag, UtimensatFlags, fchmod, fchmodat, fstatat, mkdirat,
+    utimensat,
 };
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
@@ -48,6 +48,10 @@ use super::filter::{Operation, TransferGate};
 
 /// As many symbolic links as Linux follows in one path.
 const MAX_LINKS: usize = 40;
+
+/// The length that a path of the system cannot have, also after links.
+#[allow(clippy::unnecessary_cast)]
+const MAX_PATH: usize = libc::PATH_MAX as usize;
 
 /// Opens a directory only to find something in it, which needs no right to read
 /// it.
@@ -135,17 +139,9 @@ impl Area {
             Err(error) => return Err(error.into()),
         };
         if let Some(root) = &self.root {
-            let found = Place::find(root, Last::Follow)?;
-            let directory: OwnedFd = found.open(SEARCH | OFlag::O_DIRECTORY)?.into();
-            let real_root = path_on_disk(&directory, found.names.path().to_path_buf())?;
-            let is_root = || {
-                let stats = (place.stat(Last::Keep), fstat(&directory));
-                matches!(stats, (Ok(one), Ok(other))
-                    if (one.st_dev, one.st_ino) == (other.st_dev, other.st_ino))
-            };
-            // The last part of a path is as the client or the configuration has
-            // it, which on macOS may differ from the name on the disk.
-            if !place.names.path().starts_with(&real_root) && !is_root() {
+            let root = Place::find(root, Last::Follow)?;
+            let real_root = root.names.path();
+            if !place.names.path().starts_with(real_root) {
                 tracing::warn!(
                     event = "symlink_escape_attempt",
                     requested = ?path,
@@ -303,13 +299,33 @@ fn path_on_disk(_directory: &OwnedFd, path: PathBuf) -> nix::Result<PathBuf> {
     Ok(path)
 }
 
-/// Directories of macOS in which files have other names than their own.
-fn has_other_names(name: &OsStr) -> bool {
-    const NAMES: [&str; 4] = [".vol", ".file", ".nofollow", ".resolve"];
-    cfg!(target_os = "macos")
-        && NAMES
-            .iter()
-            .any(|other| name.to_string_lossy().eq_ignore_ascii_case(other))
+/// Like [`path_on_disk`], for the last name of a path if it is a directory that
+/// can be opened. For all else, only the spelling can differ, which the filter
+/// knows.
+#[cfg(target_os = "macos")]
+fn last_path_on_disk(directory: &OwnedFd, name: &OsStr) -> nix::Result<Option<PathBuf>> {
+    let flags = SEARCH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
+    let last = open_at(directory.as_fd(), name, flags).ok();
+    last.map(|last| path_on_disk(&last, PathBuf::new()))
+        .transpose()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn last_path_on_disk(_directory: &OwnedFd, _name: &OsStr) -> nix::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// Whether files have other names than their own in here: by their number, as in
+/// `/.vol` of macOS, or as the open files of this server, as in `/dev/fd`. On
+/// Linux the latter are links, which are followed as all others.
+fn has_other_names(parent: &Path, name: &OsStr) -> bool {
+    let names: &[&str] = match parent.to_str() {
+        Some("/") if cfg!(target_os = "macos") => &[".vol", ".file", ".nofollow", ".resolve"],
+        Some("/dev") if cfg!(not(any(target_os = "linux", target_os = "android"))) => &["fd"],
+        _ => &[],
+    };
+    let name = name.to_string_lossy();
+    names.iter().any(|other| name.eq_ignore_ascii_case(other))
 }
 
 impl Place {
@@ -339,14 +355,17 @@ impl Place {
                 continue;
             }
             let is_last = pending.is_empty();
-            let is_top = directories.len() == 1;
             let Some((directory, parent)) = directories.last() else {
                 return Err(Errno::ENOENT.into());
             };
-            if is_top && has_other_names(&name) {
+            if has_other_names(parent, &name) {
                 return Err(Errno::EACCES.into());
             }
             let here = parent.join(&name);
+            // Each directory on the way takes a descriptor.
+            if here.as_os_str().len() >= MAX_PATH {
+                return Err(Errno::ENAMETOOLONG.into());
+            }
             let mut is_missing = false;
             if !is_last {
                 let flags = SEARCH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
@@ -407,6 +426,9 @@ impl Place {
             }
             names.push(here);
             let (directory, _) = directories.pop().ok_or(Errno::ENOENT)?;
+            if let Some(path) = last_path_on_disk(&directory, &name)? {
+                names.push(path);
+            }
             return Ok(Self {
                 directory: Directory::Open(Arc::new(directory)),
                 name,
@@ -445,13 +467,22 @@ impl Place {
         !matches!(self.directory, Directory::Any)
     }
 
-    /// Open it, and never a link that took its place after the check.
+    /// Open it, and never a link that took its place after the check. A pipe or a
+    /// device never waits for its other end, neither here nor when it is used.
     pub(super) fn open(&self, mut flags: OFlag) -> io::Result<File> {
         if self.is_followed() {
             flags |= OFlag::O_NOFOLLOW;
         }
         let (directory, name) = self.at()?;
-        Ok(open_at(directory, name, flags)?.into())
+        let file = match open_at(directory, name, flags | OFlag::O_NONBLOCK) {
+            // Another program has a lease on this file, which the system takes
+            // back while we wait.
+            Err(Errno::EWOULDBLOCK) if regular_size(&self.stat(Last::Follow)?).is_some() => {
+                open_at(directory, name, flags)
+            }
+            result => result,
+        };
+        Ok(file?.into())
     }
 
     pub(super) fn open_directory(&self) -> io::Result<Arc<OwnedFd>> {
@@ -509,7 +540,7 @@ impl Place {
         match fchmodat(directory, name, mode, FchmodatFlags::NoFollowSymlink) {
             // Old versions of Linux cannot do this without /proc.
             Err(Errno::EOPNOTSUPP | Errno::ENOSYS | Errno::EINVAL | Errno::ENOENT) => {
-                let file = self.open(OFlag::O_RDONLY | OFlag::O_NONBLOCK)?;
+                let file = self.open(OFlag::O_RDONLY)?;
                 Ok(fchmod(&file, mode)?)
             }
             result => Ok(result?),
@@ -693,6 +724,120 @@ mod tests {
         assert_eq!(std::fs::read_to_string(secret).unwrap(), "secret");
     }
 
+    /// Two threads exchange a directory and a file with links that lead out of what
+    /// is allowed, while two others use both. No request may reach the outside.
+    #[test]
+    fn a_race_with_links_leads_nowhere_else() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const ROUNDS: usize = 400;
+
+        for has_root in [true, false] {
+            let (_guard, base) = directory();
+            for name in ["root/dir", "root/files", "outside"] {
+                std::fs::create_dir_all(base.join(name)).unwrap();
+            }
+            for name in ["root/dir/file", "root/files/file"] {
+                std::fs::write(base.join(name), "inside").unwrap();
+            }
+            let secret = base.join("outside/file");
+            std::fs::write(&secret, "outside").unwrap();
+            symlink("../outside", base.join("root/dir-link")).unwrap();
+            symlink("../../outside/file", base.join("root/files/link")).unwrap();
+            let state = |path: &Path| {
+                let it = path.metadata().unwrap();
+                (it.mode(), it.mtime(), it.ino(), it.len())
+            };
+            let before = state(&secret);
+
+            let gate = match has_root {
+                true => TransferGate::default(),
+                false => {
+                    let rule = serde_json::json!({
+                        "enabled": true,
+                        "rules": [{ "path_prefix": base.join("outside"), "action": "deny" }],
+                    });
+                    let policy = super::super::filter::FilterPolicy::from_config(
+                        &serde_json::from_value(rule).unwrap(),
+                    );
+                    let log = Arc::new(super::super::filter::ServerLog);
+                    TransferGate::new(Arc::new(policy.unwrap()), "user", log)
+                }
+            };
+            let area = Area {
+                root: has_root.then(|| base.join("root")),
+                gate,
+            };
+            let is_over = AtomicBool::new(false);
+            let (reached, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let exchange = |one: &str, other: &str, third: &str| {
+                let [one, other, third] = [one, other, third].map(|name| base.join(name));
+                while !is_over.load(Ordering::Relaxed) {
+                    for (from, to) in [(&one, &third), (&other, &one), (&third, &other)] {
+                        std::fs::rename(from, to).unwrap();
+                    }
+                }
+            };
+            let work = |name: &str| {
+                let directory = base.join("root").join(name);
+                let file = directory.join("file");
+                let new = directory.join("new");
+                let find =
+                    |operation, path: &Path| area.find_allowed(operation, path, Last::Follow);
+                let is_inside = |result: Result<String, Problem>| match result {
+                    Ok(content) => {
+                        assert!(content.is_empty() || content == "inside", "{content}");
+                        reached.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
+                let write = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
+                for _ in 0..ROUNDS {
+                    is_inside(find(Operation::Download, &file).and_then(|place| {
+                        Ok(std::io::read_to_string(place.open(OFlag::O_RDONLY)?)?)
+                    }));
+                    is_inside(find(Operation::Upload, &file).and_then(|place| {
+                        use std::io::Write as _;
+                        place.open(write)?.write_all(b"inside")?;
+                        Ok(String::new())
+                    }));
+                    let _ = find(Operation::SetStat, &file).map(|place| {
+                        let _ = (place.set_mode(0o640), place.set_times(1, 1));
+                        place.set_size(6)
+                    });
+                    let _ = find(Operation::Upload, &new).map(|place| place.open(write));
+                    let _ = area.rename(&new, &directory.join("new-2"));
+                    let _ = area
+                        .find_allowed(Operation::Delete, &directory.join("new-2"), Last::Keep)
+                        .map(|place| place.remove(UnlinkatFlags::NoRemoveDir));
+                    let _ = find(Operation::CreateDir, &new).map(|place| place.create_directory());
+                    let _ = find(Operation::Delete, &new)
+                        .map(|place| place.remove(UnlinkatFlags::RemoveDir));
+                    let _ = find(Operation::Delete, &new)
+                        .map(|place| place.remove(UnlinkatFlags::NoRemoveDir));
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| exchange("root/dir", "root/dir-link", "root/third"));
+                scope.spawn(|| exchange("root/files/file", "root/files/link", "root/fourth"));
+                let workers = ["dir", "files"].map(|name| scope.spawn(move || work(name)));
+                let results = workers.map(|worker| worker.join());
+                is_over.store(true, Ordering::Relaxed);
+                assert!(results.iter().all(Result::is_ok));
+            });
+
+            assert_eq!(state(&secret), before);
+            assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+            let names = std::fs::read_dir(base.join("outside")).unwrap();
+            assert_eq!(names.count(), 1, "something is new outside");
+            let (reached, failed) = (reached.into_inner(), failed.into_inner());
+            eprintln!("root: {has_root}, reached: {reached}, failed: {failed}");
+            assert!(reached > 0 && failed > 0);
+        }
+    }
+
     /// A root as somebody writes it who does not look at the case.
     #[cfg(target_os = "macos")]
     #[test]
@@ -715,6 +860,88 @@ mod tests {
             assert!(find(path.clone()).is_ok(), "{}", path.display());
         }
         assert!(find(base.join("other")).is_err());
+    }
+
+    /// The last part of a path has its name on the disk as well, and there is no
+    /// way to a file by a number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_has_one_name() {
+        let volume = Path::new("/System/Volumes/Data/Users");
+        for last in [Last::Follow, Last::Keep] {
+            let place = Place::find(volume, last).unwrap();
+            assert_eq!(place.names.path(), Path::new("/Users"));
+        }
+        let (_guard, base) = directory();
+        std::fs::create_dir(base.join("data")).unwrap();
+        if base.join("DATA").exists() {
+            let place = Place::find(&base.join("DATA"), Last::Follow).unwrap();
+            assert_eq!(place.names.all(), [base.join("DATA"), base.join("data")]);
+        }
+        let file = File::open("/etc/hosts").unwrap();
+        let number = std::os::fd::AsRawFd::as_raw_fd(&file);
+        for path in [
+            format!("/dev/fd/{number}"),
+            format!("/DEV/FD/{number}"),
+            "/dev/stdin".into(),
+            "/.vol/1/2".into(),
+        ] {
+            assert!(
+                Place::find(Path::new(&path), Last::Follow).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    /// Following a path takes a descriptor for each directory in it, and links can
+    /// make it much longer than its text.
+    #[test]
+    fn a_path_is_not_longer_than_the_system_allows() {
+        let (_guard, base) = directory();
+        let name = "d".repeat(200);
+        let mut top = open_at(AT_FDCWD, base.as_os_str(), SEARCH | OFlag::O_DIRECTORY).unwrap();
+        for _ in 0..=MAX_PATH / name.len() {
+            mkdirat(&top, name.as_str(), Mode::S_IRWXU).unwrap();
+            symlinkat(name.as_str(), &top, "next").unwrap();
+            top = open_at(top.as_fd(), OsStr::new(&name), SEARCH | OFlag::O_DIRECTORY).unwrap();
+        }
+        let path = |count| {
+            let names = std::iter::repeat_n("next", count);
+            base.join(names.collect::<PathBuf>())
+        };
+        Place::find(&path(2), Last::Follow).unwrap();
+        let error = Place::find(&path(MAX_PATH / name.len() + 1), Last::Follow);
+        let error = error.err().map(|error| error.raw_os_error());
+        assert_eq!(error, Some(Some(libc::ENAMETOOLONG)));
+    }
+
+    /// Opening a named pipe waits for its other end, unless it is told not to.
+    #[test]
+    fn nothing_waits_for_the_other_end_of_a_pipe() {
+        let (_guard, base) = directory();
+        let pipe = base.join("pipe");
+        nix::unistd::mkfifo(&pipe, Mode::S_IRWXU).unwrap();
+        for is_followed in [false, true] {
+            let find = move |path: &Path| match is_followed {
+                true => Place::find(path, Last::Follow).unwrap(),
+                false => Place::unchecked(path.to_path_buf()),
+            };
+            type Work = fn(Place) -> io::Result<()>;
+            let works: [(&str, Work); 3] = [
+                ("read", |place| place.open(OFlag::O_RDONLY).map(drop)),
+                ("write", |place| place.open(OFlag::O_WRONLY).map(drop)),
+                ("size", |place| place.set_size(1)),
+            ];
+            for (name, work) in works {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let pipe = pipe.clone();
+                // It is left behind if it waits.
+                std::thread::spawn(move || sender.send(work(find(&pipe))));
+                let result = receiver.recv_timeout(Duration::from_secs(20));
+                let result = result.unwrap_or_else(|_| panic!("{name}: it waits"));
+                assert_eq!(result.is_ok(), name == "read", "{name}: {result:?}");
+            }
+        }
     }
 
     /// A directory without the right to read it, and a file without any.

@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **bssh-server does not start with settings that are wrong or cannot take effect.** The error lists all of them. New errors are: unknown settings in the configuration file or in `users_file`; a `users_file` that is missing or invalid also without password authentication; `authorized_keys_dir` together with `authorized_keys_pattern`; a `sftp.root` or `scp.root` that is not a directory; a `shell.default` that is not an executable file; variables such as `LD_PRELOAD` in `shell.env` or the `env` of a user; invalid entries of `whitelist_ips`; 0 for `max_auth_attempts`; and `-p 0` (#410).
 - **bssh-server does not start with `audit.enabled: true`**, because this version has no audit log. Remove the setting to start (#410).
-- **bssh-server does not start with filter rules that are wrong or could never match**, if the filter is enabled: rules without a condition, unknown operations, patterns with `{}`, relative paths, and extensions with a dot, among others (#410).
+- **bssh-server does not start with filter rules that are wrong or could never match**, if the filter is enabled: rules without a condition, unknown operations, patterns with `{}`, `[^` or an empty range, relative paths, and extensions with a dot, among others (#410).
 - With `sftp.root` or `scp.root`, bssh-server follows the links of a path itself and then uses the file that it checked, also if another program changes the directory at the same time (#410).
 - Library: `FilterRule` has the new field `size`, `FilterPolicy::from_config` returns an error for each wrong rule, and `SftpHandler` and `ScpHandler` have `with_filter` (#410).
 - **bssh-server has no limits after the login by default, as OpenSSH.** `server.max_connections` was 100, `security.max_sessions_per_user` 10 and `security.idle_timeout` 3600 seconds without a setting. Now 0 is the default and means no limit. Set them on a server that several people share. The defaults of the library's `ServerConfig` and `SessionConfig` are the same, and `SessionConfig` has no `MIN_SESSIONS_PER_USER` and `MIN_TOTAL_SESSIONS` anymore (#410).
@@ -72,8 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH (#410).
-- bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime (#410).
+- `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
+- bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).
+- `scp -O` downloads a symbolic link from bssh-server by its own name. The client refused it with `filename does not match request` (#410).
+- Opening a named pipe on bssh-server through SFTP or SCP fails or finds no data if no other program uses the pipe, instead of waiting for one (#410).
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).
 - Log messages of bssh-server about clients without a login have a limited length, and those about failed connections have the address. A login with a user name of more than 255 bytes fails (#410).

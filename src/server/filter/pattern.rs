@@ -52,7 +52,7 @@ pub enum GlobMatchMode {
 /// - `*` matches any sequence of characters (except path separators in some modes)
 /// - `?` matches any single character
 /// - `[abc]` matches any character in the set
-/// - `[!abc]` or `[^abc]` matches any character not in the set
+/// - `[!abc]` matches any character not in the set
 /// - `**` matches zero or more directories (when enabled)
 ///
 /// # Matching Behavior
@@ -154,10 +154,10 @@ impl GlobMatcher {
         self.mode
     }
 
-    /// Check if the filename matches the pattern.
+    /// Check if the filename matches the pattern. The name of `/` is `/`.
     fn matches_filename(&self, path: &Path) -> bool {
-        path.file_name()
-            .is_some_and(|name| self.pattern.matches(&name.to_string_lossy()))
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        self.pattern.matches(&name.to_string_lossy())
     }
 
     /// Check if the full path matches the pattern, also if it is not UTF-8.

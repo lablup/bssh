@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -347,6 +347,27 @@ fn review_attributes(
     Ok(())
 }
 
+/// Set each attribute on its own, as the server of OpenSSH: after an error, the
+/// others are still set.
+///
+/// # Errors
+///
+/// The last one.
+fn set_attributes(
+    attrs: &FileAttributes,
+    set_size: impl FnOnce(u64) -> std::io::Result<()>,
+    set_mode: impl FnOnce(u32) -> std::io::Result<()>,
+    set_times: impl FnOnce(u64, u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let results = [
+        attrs.size.map(set_size),
+        attrs.permissions.map(set_mode),
+        times(attrs).map(|(accessed, modified)| set_times(accessed, modified)),
+    ];
+    let error = results.into_iter().flatten().rfind(Result::is_err);
+    error.unwrap_or(Ok(()))
+}
+
 /// Both times that a client sent. The protocol has them only together.
 fn times(attrs: &FileAttributes) -> Option<(u64, u64)> {
     Some((attrs.atime?.into(), attrs.mtime?.into()))
@@ -563,21 +584,23 @@ impl SftpHandler {
     }
 
     /// Run `work` with the names and the descriptor of an open handle.
-    async fn with_handle<T>(
+    async fn with_handle<T: Send + 'static>(
         &self,
         handle: &SftpHandle,
-        work: impl FnOnce(&TransferGate, &Names, &dyn std::os::fd::AsFd) -> Result<T, Problem>,
+        work: impl FnOnce(&TransferGate, &Names, BorrowedFd<'_>) -> Result<T, Problem> + Send + 'static,
     ) -> Result<T, SftpError> {
         let handles = self.handles.lock().await;
-        let gate = &self.area.gate;
-        let result = match handles.get(handle) {
-            Some(OpenHandle::File { file, names, .. }) => work(gate, names, file),
+        let (file, names) = match handles.get(handle) {
+            Some(OpenHandle::File { file, names, .. }) => (file.as_fd(), names),
             Some(OpenHandle::Dir {
                 directory, names, ..
-            }) => work(gate, names, &**directory),
+            }) => (directory.as_fd(), names),
             None => return Err(SftpError::invalid_handle()),
         };
-        Ok(result?)
+        let (file, names) = (file.try_clone_to_owned()?, names.clone());
+        drop(handles);
+        let gate = self.area.gate.clone();
+        Ok(blocking(move || work(&gate, &names, file.as_fd())).await?)
     }
 
     /// Build the SFTP version reply with extensions supported by this server.
@@ -1079,16 +1102,35 @@ impl russh_sftp::server::Handler for SftpHandler {
                         .stat(Last::Follow)
                         .unwrap_or(own),
                 };
-                let special = [(".".into(), own), ("..".into(), parent)];
+                let names = &place.names;
+                let special = [
+                    (".".into(), own, names.clone()),
+                    ("..".into(), parent, names.parent()),
+                ];
                 // An entry that cannot be looked at is left out.
-                let found = found.into_iter();
-                let found = found.filter_map(|(name, stat)| Some((name, stat.ok()?)));
-                let entries = special.into_iter().chain(found);
-                let entries = entries.map(|(name, stat)| DirEntryInfo {
-                    filename: name.to_string_lossy().into_owned(),
-                    attrs: SftpHandler::attributes(&stat),
+                let found = found.into_iter().filter_map(|(name, stat)| {
+                    let names = names.join(Path::new(&name));
+                    Some((name, stat.ok()?, names))
                 });
-                Ok((directory, place.names, entries.collect::<Vec<_>>()))
+                let entries = special.into_iter().chain(found);
+                let entries = entries.map(|(name, stat, names)| {
+                    let size = regular_size(&stat);
+                    let is_shown = area.gate.would_allow(Operation::Stat, &names, size);
+                    let attrs = SftpHandler::attributes(&stat);
+                    DirEntryInfo {
+                        filename: name.to_string_lossy().into_owned(),
+                        // Clients need the type to go on with the entry.
+                        attrs: match is_shown {
+                            true => attrs,
+                            false => FileAttributes {
+                                permissions: attrs.permissions.map(|mode| mode & 0o170_000),
+                                ..FileAttributes::empty()
+                            },
+                        },
+                    }
+                });
+                let entries = entries.collect::<Vec<_>>();
+                Ok((directory, place.names, entries))
             };
             let (directory, names, entries) = blocking(list).await?;
 
@@ -1176,8 +1218,8 @@ impl russh_sftp::server::Handler for SftpHandler {
 
     /// Get file attributes by handle.
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let work = |gate: &TransferGate, names: &Names, file: &dyn std::os::fd::AsFd| {
-            let stat = fstat(file.as_fd())?;
+        let work = |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
+            let stat = fstat(file)?;
             gate.check(Operation::Stat, names, regular_size(&stat))?;
             Ok(SftpHandler::attributes(&stat))
         };
@@ -1192,8 +1234,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         path: String,
     ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
         let resolved = self.resolve_path(&path);
-        let root_dir = self.area.root.clone();
-        let has_filter = self.area.gate.is_active();
+        let area = self.area.clone();
+        let root_dir = area.root.clone();
+        let has_filter = area.gate.is_active();
 
         async move {
             let full_path = resolved?;
@@ -1212,11 +1255,13 @@ impl russh_sftp::server::Handler for SftpHandler {
 
             // Get attributes if the path exists. With a filter they need a
             // request for them, which is checked.
+            let look = move || {
+                let place = area.find(Operation::Stat, &full_path, Last::Follow)?;
+                Ok(place.stat(Last::Follow)?)
+            };
             let stat = match has_filter {
                 true => None,
-                false => blocking(move || Ok(nix::sys::stat::stat(&full_path)?))
-                    .await
-                    .ok(),
+                false => blocking(look).await.ok(),
             };
             let attrs =
                 stat.map_or_else(FileAttributes::empty, |stat| SftpHandler::attributes(&stat));
@@ -1322,15 +1367,12 @@ impl russh_sftp::server::Handler for SftpHandler {
             let place = area.find(Operation::SetStat, &path, Last::Follow)?;
             let size = area.size(Operation::SetStat, &place)?;
             review_attributes(&area.gate, &place.names, size, &attrs)?;
-            if let Some(size) = attrs.size {
-                place.set_size(size)?;
-            }
-            if let Some(mode) = attrs.permissions {
-                place.set_mode(mode)?;
-            }
-            if let Some((accessed, modified)) = times(&attrs) {
-                place.set_times(accessed, modified)?;
-            }
+            set_attributes(
+                &attrs,
+                |size| place.set_size(size),
+                |mode| place.set_mode(mode),
+                |accessed, modified| place.set_times(accessed, modified),
+            )?;
             Ok(done(id))
         };
         Ok(blocking(work).await?)
@@ -1344,19 +1386,18 @@ impl russh_sftp::server::Handler for SftpHandler {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         // The file that was opened, also if its name belongs to another one now.
-        let work = |gate: &TransferGate, names: &Names, file: &dyn std::os::fd::AsFd| {
-            let file = file.as_fd();
+        let work = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
             review_attributes(gate, names, regular_size(&fstat(file)?), &attrs)?;
-            if let Some(size) = attrs.size {
+            let set_size = |size| {
                 let size = i64::try_from(size).map_err(|_| nix::errno::Errno::EFBIG)?;
-                nix::unistd::ftruncate(file, size)?;
-            }
-            if let Some(mode) = attrs.permissions {
-                nix::sys::stat::fchmod(file, mode_bits(mode))?;
-            }
-            if let Some((accessed, modified)) = times(&attrs) {
-                set_times(file, accessed, modified)?;
-            }
+                Ok(nix::unistd::ftruncate(file, size)?)
+            };
+            set_attributes(
+                &attrs,
+                set_size,
+                |mode| Ok(nix::sys::stat::fchmod(file, mode_bits(mode))?),
+                |accessed, modified| set_times(file, accessed, modified),
+            )?;
             Ok(())
         };
         self.with_handle(&handle, work).await?;

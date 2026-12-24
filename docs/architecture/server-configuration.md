@@ -914,7 +914,7 @@ Glob patterns support standard wildcards:
 - `[abc]` - matches any character in the set
 - `[!abc]` - matches any character not in the set
 
-A pattern without a `/` is compared with the name of the file, and one with a `/` with the whole path. `*` and `?` also match a `/`. Alternatives such as `*.{key,pem}` are an error. Use `extensions` or a composite for them.
+A pattern without a `/` is compared with the name of the file, and one with a `/` with the whole path. `*` and `?` also match a `/`. Alternatives such as `*.{key,pem}` are an error. Use `extensions` or a composite for them. A set that begins with `^` and a range that ends before it begins, such as `[z-a]`, are errors too.
 
 ```yaml
 rules:
@@ -1005,7 +1005,7 @@ rules:
 | `delete` | Remove a file or directory; the old name of a rename |
 | `rename` | Rename, with both names. A directory is renamed only if everything in it may be |
 | `createdir` | Create a directory, also in an SCP upload |
-| `listdir` | List a directory, also in an SCP download. The names in it are not hidden |
+| `listdir` | List a directory, also in an SCP download. The names in it are not hidden, and neither is whether each is a file, a directory or a link. The list has size, owner, permissions and times only of entries that `stat` allows |
 | `stat` | Read attributes. OpenSSH's `sftp` and `scp` need this before many transfers |
 | `setstat` | Change permissions, times or the size; the times of `scp -p` |
 | `symlink` | Create a symbolic link, with the link and its target |
@@ -1013,14 +1013,18 @@ rules:
 
 The SFTP request for the real path of a name is not filtered. With a filter, its answer has no attributes.
 
+For the order of the arguments of `symlink`, the server does as OpenSSH: the target comes first. WinSCP and programs that use libssh send the link first to servers that do not call themselves OpenSSH. In WinSCP, set the bug "Reverses order of link command arguments" of the site to On.
+
 ### Security Features
 
 **Paths:**
 Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
 
-The file that was checked is the one that is used: no link is followed after the check. If a path cannot be checked, the operation is refused.
+The file that was checked is the one that is used: no link is followed after the check. If a path cannot be checked, the operation is refused. The rename of a directory is the exception: what another program puts into it between the check and the rename is moved too.
 
-On macOS, names that the file system takes as the same, in upper or lower case and with composed or decomposed characters, are the same for the rules. On other systems they are different names.
+Named pipes and devices are opened without waiting for another program, so a request for a pipe that nobody else uses fails or finds no data.
+
+On macOS, names that the file system takes as the same, in upper or lower case and with composed or decomposed characters, are the same for the rules, both for `deny` and for `allow`. This also holds on a volume that tells upper and lower case apart. On other systems they are different names.
 
 **First Match Wins:**
 Rules are evaluated in order. The first matching rule determines the action. If no rules match, the default action (configurable, defaults to `allow`) is used.

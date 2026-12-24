@@ -336,6 +336,8 @@ The first rule whose conditions all match decides. To allow only some files, set
 **What to know before you rely on a rule:**
 - A hard link or a bind mount is another name for the same file, and rules hold for names. Users who may run commands can create such names.
 - A rule only for `download` does not keep a user from renaming a file and then loading it by another name. Leave out `operations`, or add `rename`.
+- `listdir` shows all names in a directory. Refuse `listdir` for the directory if the names are secret. A rule for `stat` only hides size, owner, permissions and times.
+- A directory is renamed only if everything in it may be. What another program puts into it during the check is not checked.
 - `pattern: "*.key"` is compared with the name of the file itself. Use `directory` or `path_prefix` for what is in a directory.
 - On Linux, names that differ in case are different files. If the file system ignores the case, write rules for each spelling. On macOS the filter knows all spellings of a name.
 

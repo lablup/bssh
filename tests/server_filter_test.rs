@@ -502,6 +502,51 @@ async fn rules_hold_for_each_spelling_of_a_name() {
     refused(&volume, sftp.file(&volume, OpenFlags::READ).await);
 }
 
+/// What only some names are allowed for has the same names. macOS writes some of
+/// them with decomposed characters, which nobody does in a configuration.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_name_may_be_spelled_differently() {
+    let files = Files::new();
+    let prefix = files.text("home/data/\u{c790}\u{b8cc}");
+    std::fs::create_dir_all(&prefix).unwrap();
+    std::fs::write(format!("{prefix}/a.txt"), "open").unwrap();
+    std::fs::write(format!("{prefix}/b.key"), "secret").unwrap();
+    write(&files, "\u{e4}1.txt", "open");
+    write(&files, "a1.txt", "secret");
+    let server = Server::start_with(
+        files,
+        json!({ "filter": { "enabled": true, "default_action": "deny", "rules": [
+            { "pattern": "*.key", "action": "deny" },
+            { "path_prefix": prefix, "action": "allow" },
+            { "pattern": "[\u{e4}\u{f6}]?.txt", "action": "allow" },
+        ] } }),
+    );
+    let sftp = Sftp::start(&server).await;
+    let path = |name: &str| server.files.text(&format!("home/data/{name}"));
+    // Both syllables, in their parts.
+    let decomposed = "\u{110c}\u{1161}\u{1105}\u{116d}";
+    for name in [
+        "\u{c790}\u{b8cc}/a.txt",
+        &format!("{decomposed}/a.txt"),
+        &format!("{decomposed}/A.TXT"),
+        "\u{e4}1.txt",
+        "a\u{308}1.txt",
+        "\u{c4}1.TXT",
+    ] {
+        works(name, sftp.file(&path(name), OpenFlags::READ).await);
+    }
+    for name in [
+        &format!("{decomposed}/b.key"),
+        &format!("{decomposed}/B.KEY"),
+        "a1.txt",
+        "A1.txt",
+        "\u{308}1.txt",
+    ] {
+        refused(name, sftp.file(&path(name), OpenFlags::READ).await);
+    }
+}
+
 /// Conditions of one rule, sizes, users, the order, and the default action.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_applies_when_all_its_conditions_match() {
@@ -748,15 +793,17 @@ fn scp_has_the_rules_of_sftp() {
         };
         for (arguments, name) in [
             (&["large.dat", "{at}new/large.dat"][..], "new/large.dat"),
-            (&["large.dat", "{at}new"], "new/large.dat"),
+            (&["large.dat", "{at}new"], "new"),
             (&["{at}large.dat", "got"], "large.dat"),
             (&["{at}real/a.key", "got"], "real/a.key"),
             (&["{at}real/plain", "got"], "real/plain"),
             (&["{at}missing.key", "got"], "missing.key"),
-            (&["small.dat", "{at}link"], "link/small.dat"),
+            (&["small.dat", "{at}link"], "link"),
+            (&["small.dat", "large.dat", "{at}link"], "link/small.dat"),
             (&["small.dat", "{at}link/new"], "link/new"),
             (&["small.dat", "{at}real/b.txt"], "real/b.txt"),
-            (&["-p", "time.txt", "{at}new"], "new/time.txt"),
+            (&["-p", "time.txt", "{at}new"], "new"),
+            (&["-p", "time.txt", "{at}new/time"], "new/time"),
         ] {
             let (status, _, errors) = copy(arguments);
             assert_eq!(status, Some(1), "{arguments:?}: {errors}");
@@ -914,6 +961,186 @@ fn scp_keeps_times() {
                 let modified = path.metadata().unwrap().modified().unwrap();
                 assert_eq!(modified, old, "{protocol}: {}", path.display());
             }
+        }
+    }
+}
+
+/// As the server of OpenSSH: an attribute that cannot be set does not keep the
+/// others from being set, and is the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_attribute_is_set_on_its_own() {
+    let files = Files::new();
+    directory(&files, "directory");
+    write(&files, "a", "content");
+    let server = Server::start_with(files, json!({}));
+    let sftp = Sftp::start(&server).await;
+    let path = |name: &str| server.files.text(&format!("home/data/{name}"));
+    let change = |mode| {
+        attributes(|it| {
+            it.size = Some(1);
+            it.permissions = Some(mode);
+            (it.atime, it.mtime) = (Some(1), Some(2));
+        })
+    };
+    // A directory has no size, and a file that is open for reading keeps it.
+    let handle = works("open", sftp.file(&path("a"), OpenFlags::READ).await);
+    let results = [
+        ("a", 0o640, sftp.fsetstat(&*handle, change(0o640)).await),
+        (
+            "directory",
+            0o710,
+            sftp.setstat(path("directory"), change(0o710)).await,
+        ),
+    ];
+    for (name, expected, result) in results {
+        assert!(matches!(result, Err(Error::Status(_))), "{name}");
+        assert_eq!(mode(&server.files, name), expected, "{name}");
+        let metadata = server.files.path("home/data").join(name).metadata();
+        let modified = std::os::unix::fs::MetadataExt::mtime(&metadata.unwrap());
+        assert_eq!(modified, 2, "{name}");
+    }
+    assert_eq!(content(&server.files, "a").unwrap(), "content");
+}
+
+/// A named pipe has no other end here. No request waits for one, and the server
+/// can end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_pipe_holds_nobody_up() {
+    for kind in ["plain", "root", "filter"] {
+        let files = Files::new();
+        directory(&files, "");
+        write(&files, "file", "content");
+        files.write("local", "x");
+        let pipe = files.path("home/data/pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let change = match kind {
+            "root" => json!({ "sftp": { "root": files.text("home/data") } }),
+            "filter" => filter(json!([{ "pattern": "*.key", "action": "deny" }])),
+            _ => json!({}),
+        };
+        let server = Server::start_with(files, change);
+        let sftp = Sftp::start(&server).await;
+        let path = |name: &str| match kind {
+            "root" => format!("/{name}"),
+            _ => server.files.text(&format!("home/data/{name}")),
+        };
+        sftp.session.set_timeout(20);
+        let failed = |what: &str, result: Result<(), Error>| {
+            let is_answer = matches!(result, Err(Error::Status(_)));
+            assert!(is_answer, "{kind}: {what}: {result:?}");
+        };
+        let handle = works("open", sftp.file(&path("pipe"), OpenFlags::READ).await);
+        failed("read", sftp.read(&*handle, 0, 1).await.map(drop));
+        works("close", sftp.close(handle).await);
+        failed("write", sftp.file(&path("pipe"), NEW).await.map(drop));
+        let size = attributes(|it| it.size = Some(1));
+        failed("size", sftp.setstat(path("pipe"), size).await.map(drop));
+        works("after", sftp.file(&path("file"), OpenFlags::READ).await);
+        if has_openssh() {
+            let target = match kind {
+                "root" => "{host}:pipe",
+                _ => "{host}:data/pipe",
+            };
+            let (status, _, errors) = run(server.copy("scp", &["-O", "local", target]));
+            assert_eq!(status, Some(1), "{kind}: {errors}");
+        }
+        drop(sftp);
+        let Server { program, .. } = server;
+        let process = nix::unistd::Pid::from_raw(program.process.id().try_into().unwrap());
+        nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGTERM).unwrap();
+        program.finish();
+    }
+}
+
+/// What the filter refuses to show is not in a list or in an answer of SCP
+/// either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_does_not_tell_what_is_there() {
+    let files = Files::new();
+    for name in ["open/sub", "closed/there", "tree"] {
+        directory(&files, name);
+    }
+    std::fs::create_dir(files.path("there")).unwrap();
+    std::fs::create_dir(files.path("missing")).unwrap();
+    files.write("local", "x");
+    write(&files, "open/a.key", "secret");
+    write(&files, "open/b.txt", "text");
+    let closed = files.text("home/data/closed");
+    let rules = json!([
+        { "pattern": "*.key", "action": "deny" },
+        { "pattern": "sub", "operations": ["stat"], "action": "deny" },
+        { "path_prefix": closed, "action": "deny" },
+    ]);
+    let server = Server::start_with(files, filter(rules));
+    let sftp = Sftp::start(&server).await;
+    let path = |name: &str| server.files.text(&format!("home/data/{name}"));
+
+    // The list has the names, and the type that a client needs to go on.
+    let handle = works("opendir", sftp.opendir(path("open")).await).handle;
+    let entries = works("readdir", sftp.readdir(handle).await).files;
+    let find = |name: &str| {
+        let entry = entries.iter().find(|entry| entry.filename == name);
+        entry.unwrap_or_else(|| panic!("no {name}")).attrs.clone()
+    };
+    let (key, sub, text) = (find("a.key"), find("sub"), find("b.txt"));
+    assert_eq!((key.size, key.mtime, key.uid), (None, None, None));
+    assert_eq!(key.permissions, Some(0o100_000));
+    assert_eq!((sub.size, sub.permissions), (None, Some(0o040_000)));
+    assert_eq!((text.size, text.permissions), (Some(4), Some(0o100_600)));
+    assert!(text.mtime.is_some() && find(".").mtime.is_some());
+
+    if !has_openssh() {
+        return;
+    }
+    // The answer for a directory is the same as for one that is not there.
+    let answers = ["there", "missing"].map(|name| {
+        let target = format!("{{host}}:data/closed/{name}");
+        let one = run(server.copy("scp", &["-O", "local", &target]));
+        let tree = run(server.copy("scp", &["-O", "-r", name, "{host}:data/closed"]));
+        [one, tree].map(|(status, _, errors)| {
+            let messages = errors.lines().filter(|line| line.starts_with("scp:"));
+            let messages: String = messages.collect();
+            (status, messages.replace(name, "NAME"))
+        })
+    });
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(
+        answers[0][0],
+        (
+            Some(1),
+            "scp: data/closed/NAME: Permission denied".to_string()
+        )
+    );
+}
+
+/// With each way to find a file, `scp` gets the name that it asked for.
+#[test]
+fn scp_downloads_a_link_by_its_name() {
+    if !has_openssh() {
+        return;
+    }
+    for kind in ["plain", "root", "filter"] {
+        let files = Files::new();
+        directory(&files, "real");
+        write(&files, "real/file", "content");
+        for (target, name) in [("real/file", "to-file"), ("real", "to-directory")] {
+            symlink(target, files.path("home/data").join(name)).unwrap();
+        }
+        let change = match kind {
+            "root" => json!({ "scp": { "root": files.text("home/data") } }),
+            "filter" => filter(json!([{ "pattern": "*.key", "action": "deny" }])),
+            _ => json!({}),
+        };
+        let server = Server::start_with(files, change);
+        let top = if kind == "root" { "" } else { "data/" };
+        for name in ["to-file", "to-directory"] {
+            let source = format!("{{host}}:{top}{name}");
+            let (status, _, errors) = run(server.copy("scp", &["-O", "-r", &source, "."]));
+            assert_eq!(status, Some(0), "{kind}: {name}: {errors}");
+        }
+        for name in ["to-file", "to-directory/file"] {
+            let copy = std::fs::read_to_string(server.files.path(name));
+            assert_eq!(copy.unwrap(), "content", "{kind}: {name}");
         }
     }
 }

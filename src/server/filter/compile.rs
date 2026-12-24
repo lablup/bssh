@@ -20,8 +20,8 @@ use std::path::{Component, Path};
 use super::path::{
     ComponentMatcher, MultiExtensionMatcher, PrefixMatcher, SizeMatcher, normalize_path,
 };
-use super::pattern::{AllMatcher, CombinedMatcher, GlobMatcher, NotMatcher};
-use super::{FilterResult, FilterRule, Matcher, Operation};
+use super::pattern::{AllMatcher, CombinedMatcher, GlobMatchMode, GlobMatcher, NotMatcher};
+use super::{FilterResult, FilterRule, Matcher, Operation, spelling};
 use crate::server::config::{
     CompositeLogicType, CompositeRuleConfig, FilterRule as RuleConfig, MatcherConfig,
 };
@@ -152,7 +152,14 @@ impl Compiler<'_> {
         let spell = self.spell;
         let mut matchers: Vec<Box<dyn Matcher>> = Vec::new();
         if let Some(pattern) = conditions.pattern {
-            match (pattern_problem(pattern), GlobMatcher::new(&spell(pattern))) {
+            // As documented: only a pattern with a `/` is for the whole path. The
+            // name alone counts for `*pub*`, and not `/public` before it.
+            let mode = match pattern.contains('/') {
+                true => GlobMatchMode::FullPathOnly,
+                false => GlobMatchMode::FilenameOnly,
+            };
+            let matcher = GlobMatcher::with_mode(&spell(pattern), mode);
+            match (pattern_problem(pattern), matcher) {
                 (None, Ok(matcher)) => matchers.push(Box::new(matcher)),
                 (Some(problem), _) => {
                     self.problem(format!("{key}.pattern"), format!("{pattern:?} {problem}"));
@@ -174,7 +181,13 @@ impl Compiler<'_> {
                 // follow.
                 places.extend(real_path(path));
                 let places = places.into_iter().map(|place| {
-                    let place = spell(&place.to_string_lossy());
+                    let text = place.to_string_lossy();
+                    let spelled = spell(&text);
+                    // The real path need not be UTF-8, and then stays as it is.
+                    let place = match spelled == text {
+                        true => place,
+                        false => spelled.into(),
+                    };
                     Box::new(PrefixMatcher::new(place)) as Box<dyn Matcher>
                 });
                 matchers.push(Box::new(CombinedMatcher::new(places.collect())));
@@ -292,6 +305,49 @@ fn all(mut matchers: Vec<Box<dyn Matcher>>) -> Option<Box<dyn Matcher>> {
     }
 }
 
+/// The ranges in the sets of a pattern that is valid, as `glob` reads them. A
+/// single character is a range as well.
+fn ranges(pattern: &str) -> Vec<(char, char)> {
+    let characters: Vec<_> = pattern.chars().collect();
+    let mut rest = &characters[..];
+    let mut ranges = Vec::new();
+    while let Some(begin) = rest.iter().position(|it| *it == '[') {
+        rest = &rest[begin + 1..];
+        rest = rest.strip_prefix(&['!']).unwrap_or(rest);
+        // The first one is a part of the set, also if it is a bracket.
+        let end = rest.iter().skip(1).position(|it| *it == ']');
+        let Some(end) = end.map(|end| end + 1) else {
+            break;
+        };
+        let mut set = &rest[..end];
+        rest = &rest[end + 1..];
+        while let [first, more @ ..] = set {
+            (set, _) = match more {
+                ['-', last, more @ ..] => (more, ranges.push((*first, *last))),
+                more => (more, ranges.push((*first, *first))),
+            };
+        }
+    }
+    ranges
+}
+
+/// Whether the rules with each text in the form of [`spelling::same`] match
+/// everything that the rules as they are written match.
+pub(super) fn can_be_respelled(rules: &[RuleConfig]) -> bool {
+    fn matcher(config: &MatcherConfig) -> bool {
+        is_kept(&config.pattern) && config.not.as_deref().is_none_or(matcher)
+    }
+    fn is_kept(pattern: &Option<String>) -> bool {
+        let mut ranges = pattern.iter().flat_map(|pattern| ranges(pattern));
+        ranges.all(|(first, last)| spelling::keeps_range(first, last))
+    }
+    rules.iter().all(|rule| {
+        let composite = rule.composite.iter();
+        let mut matchers = composite.flat_map(|it| it.matchers.iter().chain(it.matcher.as_deref()));
+        is_kept(&rule.pattern) && matchers.all(matcher)
+    })
+}
+
 /// Why a pattern could never match what it seems to mean.
 fn pattern_problem(pattern: &str) -> Option<&'static str> {
     if pattern.is_empty() {
@@ -302,6 +358,12 @@ fn pattern_problem(pattern: &str) -> Option<&'static str> {
             "has {}, which patterns do not support; use extensions, or a composite with one \
              pattern for each, and [{] for the character itself",
         );
+    }
+    if pattern.contains("[^") {
+        return Some("has [^, which does not mean \"all but\"; use [!, or put the ^ at the end");
+    }
+    if ranges(pattern).iter().any(|(first, last)| first > last) {
+        return Some("has a range that ends before it begins, as [z-a], which is empty");
     }
     if !pattern.contains('/') {
         return None;
@@ -340,6 +402,9 @@ mod tests {
             (r#"{"pattern": "a/*.key"}"#, "must start with"),
             (r#"{"pattern": "/tmp/"}"#, "ends with /"),
             (r#"{"pattern": "/a/../b"}"#, "empty part"),
+            (r#"{"pattern": "[z-a]*"}"#, "is empty"),
+            (r#"{"pattern": "[^a]*"}"#, "use [!"),
+            (r#"{"pattern": "x[!0-9b-a]"}"#, "is empty"),
             (r#"{"path_prefix": "tmp"}"#, ".path_prefix"),
             (r#"{"path_prefix": ""}"#, ".path_prefix"),
             (r#"{"extensions": []}"#, ".extensions"),
@@ -374,6 +439,104 @@ mod tests {
             assert_eq!(problems.len(), 1, "{rule}: {problems:?}");
             assert!(problems[0].starts_with("filter.rules[0]"), "{problems:?}");
             assert!(problems[0].contains(key), "{rule}: {problems:?}");
+        }
+    }
+
+    /// `*` also matches a `/`, but not in a pattern that has none.
+    #[test]
+    fn a_pattern_without_a_slash_is_for_the_name() {
+        use crate::server::filter::{FilterResult, Operation, TransferFilter as _};
+        use std::path::Path;
+
+        for (pattern, path, is_match) in [
+            ("*pub*", "/srv/public/a.key", false),
+            ("*pub*", "/srv/a.pub", true),
+            ("*.d*x", "/srv/conf.d/max", false),
+            ("[!a]*", "/srv/a", false),
+            ("[!a]*", "/srv/b", true),
+            ("*/pub*", "/srv/public/a.key", true),
+            // All files, and the top has no other name.
+            ("*", "/", true),
+            ("*", "/srv", true),
+        ] {
+            let rule = serde_json::json!({ "pattern": pattern, "action": "deny" });
+            let policy = compile(serde_json::json!([rule])).unwrap();
+            let result = policy.check(Path::new(path), Operation::ListDir, "user");
+            assert_eq!(result == FilterResult::Deny, is_match, "{pattern} {path}");
+        }
+    }
+
+    /// The real path of a link may have bytes that no configuration has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_prefix_may_lead_to_any_name() {
+        use crate::server::filter::{FilterResult, Operation, TransferFilter as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let real = base.join(std::ffi::OsStr::from_bytes(b"real\xff"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let rule = serde_json::json!({ "path_prefix": base.join("link"), "action": "deny" });
+        let policy = compile(serde_json::json!([rule])).unwrap();
+        for path in [real.join("file"), base.join("link/file")] {
+            let result = policy.check(&path, Operation::Download, "user");
+            assert_eq!(result, FilterResult::Deny, "{path:?}");
+        }
+    }
+
+    /// A range of characters means the same in upper and lower case, or both the
+    /// rule as it is and the one for all spellings are used.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn patterns_hold_for_all_spellings() {
+        use crate::server::filter::{FilterResult, Operation, TransferFilter as _};
+        use std::path::Path;
+
+        for (pattern, matching, other) in [
+            (
+                "[A-C]?",
+                &["ax", "Bx", "c\u{c4}", "ca\u{308}"][..],
+                &["dx", "a"][..],
+            ),
+            ("[!a-c]*", &["dx", "Dx", "\u{e4}"], &["ax", "Ax"]),
+            (
+                "\u{e4}[\u{f6}-\u{fc}]",
+                &["\u{c4}\u{d6}", "a\u{308}o\u{308}"],
+                &["ao", "\u{e4}o"],
+            ),
+            (
+                "[\u{ac00}-\u{d7a3}]",
+                &["\u{d55c}", "\u{1112}\u{1161}\u{11ab}"],
+                &["\u{1112}"],
+            ),
+            // Not in one case only.
+            ("[A-_]x", &["_x", "Bx"], &["1x"]),
+            ("[Z-a]x", &["_x", "Zx", "ax"], &["1x"]),
+        ] {
+            let check = |action: &str, default: &str, name: &str| {
+                let config = serde_json::json!({
+                    "enabled": true,
+                    "default_action": default,
+                    "rules": [{ "pattern": pattern, "action": action }],
+                });
+                let config: FilterConfig = serde_json::from_value(config).unwrap();
+                let policy = FilterPolicy::compile(&config).unwrap();
+                policy.check(&Path::new("/data").join(name), Operation::Download, "user")
+            };
+            for name in matching {
+                let what = format!("{pattern} {name}");
+                assert_eq!(check("deny", "allow", name), FilterResult::Deny, "{what}");
+                if !pattern.ends_with('x') {
+                    assert_eq!(check("allow", "deny", name), FilterResult::Allow, "{what}");
+                }
+            }
+            for name in other {
+                let what = format!("not {pattern} {name}");
+                assert_eq!(check("deny", "allow", name), FilterResult::Allow, "{what}");
+                assert_eq!(check("allow", "deny", name), FilterResult::Deny, "{what}");
+            }
         }
     }
 }

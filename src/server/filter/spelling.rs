@@ -22,24 +22,57 @@
 /// Whether there are other spellings of a name.
 pub(super) const MATTERS: bool = cfg!(target_os = "macos");
 
-/// All spellings of a name become the same text.
+/// All spellings of a name become the same text, with composed characters, so
+/// that `?` and `[...]` of a pattern mean one of them.
 #[cfg(target_os = "macos")]
 pub(super) fn same(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
 
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     // Upper case first, because some characters differ only in lower case, such
-    // as both forms of a sigma. A second decomposition covers what these changes
-    // may compose.
+    // as both forms of a sigma.
     text.nfd()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
-        .nfd()
+        .nfc()
         .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn same(text: &str) -> String {
     text.to_owned()
+}
+
+/// Whether `same`, which is [`same`] of `text`, has the characters of `text` one
+/// by one. Some become two, such as a sharp s.
+#[cfg(target_os = "macos")]
+pub(super) fn keeps_count(text: &str, same: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+    text.is_ascii() || text.nfc().count() == same.chars().count()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn keeps_count(_text: &str, _same: &str) -> bool {
+    true
+}
+
+/// Whether the range of characters from `first` to `last` still means the same
+/// ones when both are in the form of [`same`]. `A-Z` does, but `Z-a` is empty
+/// then.
+pub(super) fn keeps_range(first: char, last: char) -> bool {
+    let number = |character: char| {
+        let same = same(character.encode_utf8(&mut [0; 4]));
+        let mut characters = same.chars();
+        let first = characters.next().map(u32::from);
+        first.filter(|_| characters.next().is_none())
+    };
+    let Some(begin) = number(first) else {
+        return false;
+    };
+    let mut range = first..=last;
+    range.all(|it| number(it) == Some(begin + (u32::from(it) - u32::from(first))))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -59,5 +92,17 @@ mod tests {
             assert_eq!(same(one), same(other), "{one}");
         }
         assert_ne!(same("a"), same("b"));
+        assert!(keeps_count("a\u{308}B", &same("a\u{308}B")));
+        assert!(!keeps_count("a\u{df}", &same("a\u{df}")));
+    }
+
+    #[test]
+    fn some_ranges_need_both_cases() {
+        for (first, last) in [('a', 'z'), ('A', 'Z'), ('0', '9'), ('\u{ac00}', '\u{d7a3}')] {
+            assert!(keeps_range(first, last), "{first}-{last}");
+        }
+        for (first, last) in [('Z', 'a'), ('A', 'z'), ('A', '_'), ('\u{df}', '\u{df}')] {
+            assert!(!keeps_range(first, last), "{first}-{last}");
+        }
     }
 }

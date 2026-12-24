@@ -417,8 +417,12 @@ struct Entered {
 
 /// The mode and name of a file or directory, and its times as a client wants
 /// them.
-fn header(kind: char, stat: &FileStat, size: u64, name: &Path) -> (String, String) {
-    let name = name.file_name().unwrap_or_default().to_string_lossy();
+///
+/// The name is the one that the client asked for, also if it is that of a link,
+/// because the client compares them. `.` has only a name on the host.
+fn header(kind: char, stat: &FileStat, size: u64, shown: &Path, path: &Path) -> (String, String) {
+    let name = shown.file_name().or(path.file_name()).unwrap_or_default();
+    let name = name.to_string_lossy();
     let time = |seconds| u64::try_from(seconds).unwrap_or(0);
     (
         format!("T{} 0 {} 0\n", time(stat.st_mtime), time(stat.st_atime)),
@@ -819,6 +823,13 @@ impl ScpHandler {
             true => directory.join(filename),
             false => directory.clone(),
         };
+        // Without these options, the client does not know that this is a directory,
+        // and a refusal does not say so.
+        let is_asked_for = self.target_is_directory || self.recursive;
+        let shown = match is_asked_for {
+            true => &target.shown,
+            false => &directory.shown,
+        };
         let times = self.stored_times.take();
         let (area, path) = (self.area.clone(), target.path.clone());
         let place = blocking(move || {
@@ -835,7 +846,7 @@ impl ScpHandler {
         let place = match place.await {
             Ok(place) => place,
             // The client goes on with the next file.
-            Err(Problem::Refused) => return self.refuse(output, &target.shown).await,
+            Err(Problem::Refused) => return self.refuse(output, shown).await,
             Err(Problem::System(error)) => return Err(error.into()),
         };
         let target_path = target.path;
@@ -952,8 +963,11 @@ impl ScpHandler {
         let enter = blocking(move || {
             // The name may be that of a link.
             let place = area.find(Operation::CreateDir, &path, Last::Follow)?;
-            // Without a filter, creating it tells whether it exists.
-            let is_new = !area.gate.is_active() || place.stat(Last::Follow).is_err();
+            // Without a filter, creating it tells whether it exists. With one, the
+            // answer tells it only to those who may look.
+            let is_new = !area.gate.is_active()
+                || !area.gate.would_allow(Operation::Stat, &place.names, None)
+                || place.stat(Last::Follow).is_err();
             let mut review = area.gate.review();
             if is_new {
                 review.check(Operation::CreateDir, &place.names, None, None)?;
@@ -1118,7 +1132,7 @@ impl ScpHandler {
             size = %size,
             "Sending file"
         );
-        self.send_header(output, header('C', &stat, size, &path), input)
+        self.send_header(output, header('C', &stat, size, shown, &path), input)
             .await?;
 
         // Exactly as many bytes as announced, also if the file changes meanwhile
@@ -1184,7 +1198,7 @@ impl ScpHandler {
             path = %path.display(),
             "Sending directory"
         );
-        self.send_header(output, header('D', &stat, 0, path), input)
+        self.send_header(output, header('D', &stat, 0, shown, path), input)
             .await?;
 
         // Send directory contents

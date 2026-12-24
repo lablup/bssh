@@ -119,6 +119,12 @@ impl Names {
         &self.0
     }
 
+    /// The names of the directory that this is in.
+    pub(crate) fn parent(&self) -> Self {
+        let parent = |path: &PathBuf| path.parent().unwrap_or(path).to_path_buf();
+        Self(self.0.iter().map(parent).collect())
+    }
+
     /// The names of something in this directory.
     pub(crate) fn join(&self, name: &Path) -> Self {
         Self(self.0.iter().map(|path| path.join(name)).collect())
@@ -185,6 +191,20 @@ impl TransferGate {
         review.check(operation, names, None, size)?;
         review.finish();
         Ok(())
+    }
+
+    /// Whether an operation that nobody asked for would be allowed. It is not
+    /// reported.
+    pub(crate) fn would_allow(
+        &self,
+        operation: Operation,
+        names: &Names,
+        size: Option<u64>,
+    ) -> bool {
+        let verdict = |policy| self.verdict(policy, operation, &[names], size);
+        self.policy
+            .as_deref()
+            .is_none_or(|policy| verdict(policy).result != FilterResult::Deny)
     }
 
     /// Decide about more data for a file that `last` was decided for. Only a
