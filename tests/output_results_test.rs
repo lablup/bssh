@@ -163,6 +163,42 @@ async fn hosts_that_run_when_the_tui_is_left_count_as_failed() {
     }
 }
 
+/// The banner of a server is not drawn into the TUI, nor lost with its screen, and
+/// its control characters have no effect in any mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_banner_appears_after_the_tui_without_control_characters() {
+    let server = TestServer {
+        banner: Some("Welcome\x1b[31m\r\nto the host\x07\n"),
+        ..Default::default()
+    };
+    let shown = "Welcome\\u{1b}[31m\nto the host\\u{7}\n";
+    let (work, _logs) = two_hosts(server).await;
+
+    let replies = vec![("All tasks completed", Reply::Type("q"))];
+    let output = run_tui(&work, &["-H", "a,b", "both"], replies).await;
+    let (screen, after) = output
+        .split_once("\x1b[?1049h")
+        .and_then(|(_, rest)| rest.rsplit_once("\x1b[?1049l"))
+        .expect("the TUI was not shown");
+    assert!(screen.contains("All tasks completed"), "{output:?}");
+    assert!(!screen.contains("to the host"), "{output:?}");
+    let after = after.replace("\r\n", "\n");
+    assert_eq!(after.matches(shown).count(), 2, "{output:?}");
+
+    // Also with a log file, as OpenSSH does, and not at all with -q.
+    for (args, count) in [
+        (&["a", "both"][..], 1),
+        (&["-E", "log", "a", "both"], 1),
+        (&["-q", "a", "both"], 0),
+        (&["-H", "a,b", "--stream", "both"], 2),
+    ] {
+        let (code, _, stderr) = Client::start(&work, args).finish().await;
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stderr.matches(shown).count(), count, "{args:?}: {stderr:?}");
+        assert!(!stderr.contains('\x07'), "{args:?}: {stderr:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signal_that_ends_the_tui_leaves_a_usable_terminal() {
     use nix::sys::signal::Signal;

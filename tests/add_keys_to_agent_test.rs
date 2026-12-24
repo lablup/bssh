@@ -198,12 +198,11 @@ async fn start_server(authorized: &[&PrivateKey]) -> (u16, Arc<ServerLog>) {
             .collect(),
         log: Arc::clone(&log),
     };
-    let config = Arc::new(server::Config {
-        keys: vec![new_key()],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![new_key()];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
     (port, log)
 }

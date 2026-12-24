@@ -96,10 +96,11 @@ impl CompositeAuthProvider {
         })
     }
 
-    /// Create a provider with only public key authentication.
-    pub fn publickey_only(config: PublicKeyAuthConfig) -> Self {
+    /// Create a provider without password authentication, and without any method
+    /// if there is no `config`.
+    pub fn without_passwords(config: Option<PublicKeyAuthConfig>) -> Self {
         Self {
-            publickey_verifier: Some(PublicKeyVerifier::new(config)),
+            publickey_verifier: config.map(PublicKeyVerifier::new),
             password_verifier: None,
         }
     }
@@ -125,16 +126,6 @@ impl CompositeAuthProvider {
     /// Get a reference to the password verifier (if enabled).
     pub fn password_verifier(&self) -> Option<&Arc<PasswordVerifier>> {
         self.password_verifier.as_ref()
-    }
-
-    /// Reload password users from configuration.
-    ///
-    /// This allows hot-reloading of user configuration without restarting the server.
-    pub async fn reload_password_users(&self) -> Result<()> {
-        if let Some(ref verifier) = self.password_verifier {
-            verifier.reload_users().await?;
-        }
-        Ok(())
     }
 }
 
@@ -191,6 +182,13 @@ impl AuthProvider for CompositeAuthProvider {
 
         Ok(false)
     }
+
+    async fn reload(&self) -> Result<()> {
+        match &self.password_verifier {
+            Some(verifier) => verifier.reload_users().await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -203,7 +201,7 @@ mod tests {
     #[tokio::test]
     async fn test_composite_provider_publickey_only() {
         let config = PublicKeyAuthConfig::with_directory("/tmp/nonexistent");
-        let provider = CompositeAuthProvider::publickey_only(config);
+        let provider = CompositeAuthProvider::without_passwords(Some(config));
 
         assert!(provider.publickey_enabled());
         assert!(!provider.password_enabled());
@@ -301,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn test_composite_provider_disabled_methods() {
         let pubkey_config = PublicKeyAuthConfig::with_directory("/tmp/nonexistent");
-        let provider = CompositeAuthProvider::publickey_only(pubkey_config);
+        let provider = CompositeAuthProvider::without_passwords(Some(pubkey_config));
 
         // Password auth should reject when disabled
         let result = provider.verify_password("user", "pass").await.unwrap();

@@ -69,16 +69,34 @@ impl std::fmt::Display for KnownHostsPlace {
 /// What helps against a wait that is too long.
 const WAIT_ADVICE: &str = "Hosts ask one at a time; with a lower --parallel, fewer of them wait";
 
+/// What helps against a limit such as `MaxStartups` of OpenSSH.
+const STARTUPS_ADVICE: &str =
+    "With many hosts behind one address or jump host, a lower --parallel can help";
+
+fn said(text: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(": {text}")
+    }
+}
+
 fn in_seconds(seconds: u64) -> String {
     format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
 }
 
-/// What precedes the failure of a second connection.
-pub(super) fn second_connection_failed(seconds: u64) -> String {
-    format!(
-        "The server closed the first connection while this host waited {} for its turn to ask, and connecting again failed. {WAIT_ADVICE}",
-        in_seconds(seconds)
-    )
+/// What precedes the failure of a second connection. `has_advice` is whether the
+/// text of the failure says already that a lower `--parallel` helps.
+pub(super) fn second_connection_failed(seconds: u64, has_advice: bool) -> String {
+    let waited = in_seconds(seconds);
+    let text = format!(
+        "The server closed the first connection while this host waited {waited} for its turn to ask, and connecting again failed"
+    );
+    if has_advice {
+        text
+    } else {
+        format!("{text}. {WAIT_ADVICE}")
+    }
 }
 
 /// Why [`Error::JumpHostKeyRefused`] refuses a key.
@@ -169,7 +187,7 @@ pub enum Error {
     },
     /// The server hung up while the login waited for its turn to ask, and the
     /// second connection ended with `failure`.
-    #[error("{}: {failure}", second_connection_failed(*.seconds))]
+    #[error("{}: {failure}", second_connection_failed(*.seconds, .failure.advises_lower_parallel()))]
     SecondConnectionFailed { failure: Box<Error>, seconds: u64 },
     #[error("Permission denied (publickey).")]
     KeyAuthFailed,
@@ -274,6 +292,16 @@ pub enum Error {
         port: u16,
         seconds: u64,
         stage: &'static str,
+    },
+    /// The server accepted the connection, but closed it before it sent its
+    /// version. `text` is what it sent instead, which is often nothing.
+    #[error(
+        "ssh: connect to host {host} port {port}: Connection closed by the server before the key exchange{}\nbssh: The server may refuse this address, or have too many connections without a login. {STARTUPS_ADVICE}", said(.text)
+    )]
+    ClosedBeforeKeyExchange {
+        host: String,
+        port: u16,
+        text: String,
     },
     #[error("SSH protocol or version negotiation failed for {host} port {port}: {source}")]
     ProtocolNegotiation {
@@ -523,6 +551,7 @@ impl Error {
                 | Self::IpQos { .. }
                 | Self::ConnectionAttemptsExhausted { .. }
                 | Self::ConnectionTimeout { .. }
+                | Self::ClosedBeforeKeyExchange { .. }
                 | Self::ProtocolNegotiation { .. }
                 | Self::InvalidProxyCommandToken { .. }
                 | Self::UnsafeProxyCommandValue { .. }
@@ -607,11 +636,18 @@ impl Error {
                 | Self::TcpConnect { .. }
                 | Self::ConnectionAttemptsExhausted { .. }
                 | Self::ConnectionTimeout { .. }
+                | Self::ClosedBeforeKeyExchange { .. }
                 | Self::ProtocolNegotiation { .. }
                 | Self::ProxyCommandSpawn { .. }
                 | Self::ProxyCommandFailed { .. }
                 | Self::ChannelOpen { .. }
         )
+    }
+
+    /// Whether the text already says that a lower `--parallel` helps against a
+    /// refused connection.
+    pub(super) fn advises_lower_parallel(&self) -> bool {
+        matches!(self.login_failure(), Self::ClosedBeforeKeyExchange { .. })
     }
 
     /// Whether the text already names the wait for the turn to ask.

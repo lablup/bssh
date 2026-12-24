@@ -621,7 +621,7 @@ fn kex_names(config: &SshHostConfig) -> String {
     config
         .resolved_kex_algorithms
         .as_deref()
-        .unwrap_or(russh::Preferred::DEFAULT.kex.as_ref())
+        .unwrap_or(crate::ssh::tokio_client::algorithms::default_kex_algorithms())
         .iter()
         .map(AsRef::as_ref)
         .filter(|name| {

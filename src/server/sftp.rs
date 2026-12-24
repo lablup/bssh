@@ -58,6 +58,7 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use super::confine::resolve_inside;
 use crate::shared::auth_types::UserInfo;
 
 /// Error type for SFTP operations.
@@ -303,33 +304,6 @@ fn resolve_chroot(requested: &Path, root: &Path) -> Result<PathBuf, SftpError> {
     Ok(resolved)
 }
 
-/// Find the closest existing ancestor of `path` and return both the ancestor
-/// and its canonicalized form.
-///
-/// Walks up `path` (popping one component at a time) until a path that exists
-/// on the filesystem is found, then canonicalizes it. Used by chroot
-/// resolution to detect intermediate-directory symlinks pointing outside the
-/// chroot — without this check, `open(...)` / `create_dir(...)` etc. on a
-/// non-existent final path would happily follow a parent-symlink and operate
-/// outside the chroot.
-///
-/// Returns `None` when no ancestor exists or canonicalization fails for every
-/// candidate.
-fn closest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let mut cur = path.to_path_buf();
-    loop {
-        if cur.exists() {
-            if let Ok(canonical) = std::fs::canonicalize(&cur) {
-                return Some((cur, canonical));
-            }
-            return None;
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
-}
-
 /// Resolve a client-supplied path without a chroot.
 ///
 /// - Absolute paths are used verbatim, after normalizing `.` and `..`.
@@ -458,9 +432,8 @@ impl SftpHandler {
     /// - A host-looking path such as `/etc/passwd` is confined to
     ///   `<root>/etc/passwd`, never the host file.
     /// - `..` traversal is clamped to `root` (cannot escape).
-    /// - The closest existing ancestor is canonicalized and verified to stay
-    ///   inside `root`, blocking intermediate-directory symlinks that point
-    ///   outside the chroot.
+    /// - Symbolic links are followed, also to a place that does not exist, and
+    ///   the result must be inside `root`.
     ///
     /// ## Without chroot (`root_dir = None`):
     /// - Absolute paths are used verbatim.
@@ -472,44 +445,56 @@ impl SftpHandler {
         root_dir: Option<&Path>,
         cwd: &Path,
     ) -> Result<PathBuf, SftpError> {
-        let requested = Path::new(path);
+        let resolved = Self::resolve_lexically(path, root_dir, cwd)?;
+        Self::ensure_inside(root_dir, &resolved, &resolved)?;
+        Ok(resolved)
+    }
 
-        let resolved = match root_dir {
-            Some(root) => resolve_chroot(requested, root)?,
-            None => return Ok(resolve_no_chroot(requested, cwd)),
-        };
+    /// The path without a look at links on the disk.
+    fn resolve_lexically(
+        path: &str,
+        root_dir: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<PathBuf, SftpError> {
+        match root_dir {
+            Some(root) => resolve_chroot(Path::new(path), root),
+            None => Ok(resolve_no_chroot(Path::new(path), cwd)),
+        }
+    }
 
-        // Chroot mode: also verify the closest existing ancestor canonicalizes
-        // inside the chroot. This catches intermediate-directory symlinks
-        // pointing outside the chroot. Without this, a chroot-internal symlink
-        // such as `chroot/escape -> /etc` would let a client target
-        // `chroot/escape/passwd` and have `open(...)` follow the symlink to
-        // write `/etc/passwd`. Lexical `starts_with(root)` alone cannot
-        // detect this; we need filesystem-level canonicalization.
-        //
-        // Compare canonical-vs-canonical: an unresolved root might itself
-        // contain symlinks, so we canonicalize both sides. If the chroot
-        // root does not exist on disk, the operator config is bad and we
-        // can only fall back to the lexical check (skip enforcement here).
-        let root = root_dir.expect("chroot branch implies Some(root)");
-        if let Some(canonical_root) = std::fs::canonicalize(root).ok()
-            && let Some((ancestor, canonical_ancestor)) = closest_existing_canonical(&resolved)
-            && !canonical_ancestor.starts_with(&canonical_root)
+    /// Links inside the root may lead out of it, which the text of a path does
+    /// not show. Refuse `requested` if `place` is outside.
+    fn ensure_inside(
+        root_dir: Option<&Path>,
+        place: &Path,
+        requested: &Path,
+    ) -> Result<(), SftpError> {
+        if let Some(root) = root_dir
+            && resolve_inside(root, place).is_none()
         {
             tracing::warn!(
                 event = "symlink_escape_attempt",
-                requested = %path,
-                resolved = %resolved.display(),
-                ancestor = %ancestor.display(),
-                canonical_ancestor = %canonical_ancestor.display(),
-                canonical_root = %canonical_root.display(),
-                "Security: parent-directory symlink escape blocked"
+                requested = %requested.display(),
+                root = %root.display(),
+                "Security: symlink escape attempt blocked"
             );
             return Err(SftpError::permission_denied(
                 "Access denied: path outside root",
             ));
         }
+        Ok(())
+    }
 
+    /// Resolve the path of a request that works with a link itself and does not
+    /// follow it. The link may lead anywhere, but must be inside the root.
+    fn resolve_link(&self, path: &str) -> Result<PathBuf, SftpError> {
+        let root = self.root_dir.as_deref();
+        let resolved = Self::resolve_lexically(path, root, &self.cwd)?;
+        let directory = match resolved.parent() {
+            Some(parent) if root != Some(&resolved) => parent,
+            _ => &resolved,
+        };
+        Self::ensure_inside(root, directory, &resolved)?;
         Ok(resolved)
     }
 
@@ -655,8 +640,6 @@ impl russh_sftp::server::Handler for SftpHandler {
         let path_result = self.resolve_path(&filename);
         let handle_id = self.new_handle();
         let handles = Arc::clone(&self.handles);
-        let root_dir = self.root_dir.clone();
-        let cwd = self.cwd.clone();
 
         tracing::debug!(
             user = %self.user_info.username,
@@ -676,36 +659,6 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
 
             let path = path_result?;
-
-            // Check if the path is a symlink and validate the target
-            let metadata = fs::symlink_metadata(&path).await;
-            if let Ok(meta) = metadata
-                && meta.is_symlink()
-            {
-                // Follow the symlink and ensure target is within root (if any)
-                let target = fs::read_link(&path).await?;
-                let resolved_target = if target.is_absolute() {
-                    target
-                } else {
-                    // Resolve relative symlink from the symlink's directory.
-                    // Fall back to cwd when the parent isn't accessible.
-                    let base = path.parent().unwrap_or(&cwd);
-                    let joined = base.join(&target);
-                    // Use tokio's canonicalize for async operation
-                    tokio::fs::canonicalize(&joined).await.unwrap_or(target)
-                };
-
-                if let Err(e) =
-                    SftpHandler::ensure_target_in_root(root_dir.as_deref(), &resolved_target)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        target = %resolved_target.display(),
-                        "Symlink target outside root directory"
-                    );
-                    return Err(e);
-                }
-            }
 
             // Build open options from flags
             let mut opts = OpenOptions::new();
@@ -842,11 +795,15 @@ impl russh_sftp::server::Handler for SftpHandler {
                 _ => return Err(SftpError::invalid_handle()),
             };
 
+            // A tokio file accepts data before it is written, and reports a
+            // failure to the next call. `flush` waits for this write, so that
+            // the reply is about it.
             if flags.contains(OpenFlags::APPEND) {
                 // O_APPEND writes always land at EOF regardless of the file
                 // cursor, so seeking is pointless and the position stays
                 // untracked (`None`, set at open time).
                 file.write_all(&data).await?;
+                file.flush().await?;
             } else {
                 // Seek only when the cursor is not already at the requested
                 // offset; sequential uploads take the fast path. The tracked
@@ -858,6 +815,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     file.seek(SeekFrom::Start(offset)).await?;
                 }
                 file.write_all(&data).await?;
+                file.flush().await?;
                 *pos = Some(offset + data.len() as u64);
             }
 
@@ -1068,40 +1026,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         path: String,
     ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
         let resolved = self.resolve_path(&path);
-        let root_dir = self.root_dir.clone();
-        let cwd = self.cwd.clone();
 
         async move {
             let path = resolved?;
-
-            // Use symlink_metadata first to check if it's a symlink
-            let symlink_meta = fs::symlink_metadata(&path).await?;
-
-            if symlink_meta.is_symlink() {
-                // Follow the symlink and validate the target is within root
-                // (when chroot is enabled).
-                let target = fs::read_link(&path).await?;
-                let resolved_target = if target.is_absolute() {
-                    target
-                } else {
-                    let base = path.parent().unwrap_or(&cwd);
-                    let joined = base.join(&target);
-                    tokio::fs::canonicalize(&joined).await.unwrap_or(target)
-                };
-
-                if let Err(e) =
-                    SftpHandler::ensure_target_in_root(root_dir.as_deref(), &resolved_target)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        target = %resolved_target.display(),
-                        "stat: Symlink target outside root directory"
-                    );
-                    return Err(e);
-                }
-            }
-
-            // Now get the metadata (following symlinks)
             let metadata = fs::metadata(&path).await?;
             let attrs = SftpHandler::metadata_to_attrs(&metadata);
 
@@ -1115,7 +1042,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
 
         async move {
             let path = resolved?;
@@ -1279,7 +1206,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
         let user = self.user_info.username.clone();
 
         async move {
@@ -1309,8 +1236,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         oldpath: String,
         newpath: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let old_resolved = self.resolve_path(&oldpath);
-        let new_resolved = self.resolve_path(&newpath);
+        let old_resolved = self.resolve_link(&oldpath);
+        let new_resolved = self.resolve_link(&newpath);
         let user = self.user_info.username.clone();
 
         async move {
@@ -1402,7 +1329,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         path: String,
     ) -> impl std::future::Future<Output = Result<Name, Self::Error>> + Send {
-        let resolved = self.resolve_path(&path);
+        let resolved = self.resolve_link(&path);
         let root_dir = self.root_dir.clone();
 
         async move {
@@ -1415,25 +1342,23 @@ impl russh_sftp::server::Handler for SftpHandler {
             // way OpenSSH does.
             let safe_target = match (root_dir.as_ref(), target.is_absolute()) {
                 (Some(root), true) => {
-                    let resolved_target =
-                        if let Ok(canonical) = tokio::fs::canonicalize(&target).await {
-                            canonical
-                        } else {
-                            target.clone()
-                        };
-
-                    if !resolved_target.starts_with(root) {
-                        tracing::warn!(
-                            symlink = %path.display(),
-                            target = %resolved_target.display(),
-                            "readlink: Symlink target outside root, redacting"
-                        );
-                        PathBuf::from("[target outside root]")
-                    } else {
-                        resolved_target
-                            .strip_prefix(root)
-                            .map(PathBuf::from)
-                            .unwrap_or(target)
+                    let real = |path: &Path| std::fs::canonicalize(path).ok();
+                    let roots = [Some(root.clone()), real(root)];
+                    let targets = [Some(target.clone()), real(&target)];
+                    let inside = targets.iter().flatten().find_map(|target| {
+                        let mut roots = roots.iter().flatten();
+                        roots.find_map(|root| target.strip_prefix(root).ok())
+                    });
+                    match inside {
+                        Some(inside) => Path::new("/").join(inside),
+                        None => {
+                            tracing::warn!(
+                                symlink = %path.display(),
+                                target = %target.display(),
+                                "readlink: Symlink target outside root, redacting"
+                            );
+                            PathBuf::from("[target outside root]")
+                        }
                     }
                 }
                 // Without chroot, or for relative targets: pass the link
@@ -1470,7 +1395,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         linkpath: String,
         targetpath: String,
     ) -> impl std::future::Future<Output = Result<Status, Self::Error>> + Send {
-        let link_resolved = self.resolve_path(&linkpath);
+        let link_resolved = self.resolve_link(&linkpath);
         let user = self.user_info.username.clone();
         let root_dir = self.root_dir.clone();
         let cwd = self.cwd.clone();
@@ -2099,5 +2024,79 @@ mod tests {
         assert_eq!(on_disk, chroot.join("etc/passwd"));
         assert!(on_disk.starts_with(&chroot));
         assert_ne!(on_disk, PathBuf::from("/etc/passwd"));
+    }
+
+    /// A handler for `directory`, and a file in it that is open for writing.
+    async fn file_to_write(directory: &Path) -> (SftpHandler, SftpHandle) {
+        use russh_sftp::server::Handler as _;
+
+        let user = UserInfo::new("testuser");
+        let mut handler = SftpHandler::new(user, None, directory.to_path_buf());
+        let flags = OpenFlags::CREATE | OpenFlags::WRITE;
+        let handle = handler
+            .open(1, "file".to_string(), flags, FileAttributes::default())
+            .await
+            .unwrap();
+        (handler, handle.handle)
+    }
+
+    /// The client takes the reply as the end of the write.
+    #[tokio::test]
+    async fn written_data_is_in_the_file_before_the_reply() {
+        use russh_sftp::server::Handler as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut handler, handle) = file_to_write(directory.path()).await;
+        for count in 1..=500 {
+            handler
+                .write(2, handle.clone(), count - 1, vec![b'x'])
+                .await
+                .unwrap();
+            let size = std::fs::metadata(directory.path().join("file"))
+                .unwrap()
+                .len();
+            assert_eq!(size, count);
+        }
+        handler.close(3, handle).await.unwrap();
+    }
+
+    /// Otherwise a client reports success for a file that lacks its end, for
+    /// example on a full disk.
+    #[test]
+    fn a_write_that_fails_is_not_reported_as_done() {
+        use russh_sftp::server::Handler as _;
+
+        // In a process of its own, because the limit applies to all of it.
+        const VARIABLE: &str = "BSSH_TEST_FILE_LIMIT";
+        const NAME: &str = "server::sftp::tests::a_write_that_fails_is_not_reported_as_done";
+        if std::env::var_os(VARIABLE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(VARIABLE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        let limit = nix::libc::rlimit {
+            rlim_cur: 1000,
+            rlim_max: 1000,
+        };
+        // SAFETY: `limit` is valid during the call, and ignoring a signal runs
+        // no code.
+        unsafe {
+            nix::libc::signal(nix::libc::SIGXFSZ, nix::libc::SIG_IGN);
+            assert_eq!(nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut handler, handle) = file_to_write(directory.path()).await;
+            let written = handler.write(2, handle.clone(), 0, vec![b'x'; 1000]).await;
+            assert!(written.is_ok());
+            let written = handler.write(3, handle, 1000, vec![b'x'; 10]).await;
+            assert!(written.is_err());
+        });
     }
 }

@@ -14,14 +14,16 @@
 
 //! Ordered application of resolved session policy to live SSH channels.
 
+use russh::Channel;
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 use tokio::sync::mpsc::Sender;
 
 use crate::ssh::{SessionPolicy, SessionRequest};
 
-use super::channel_manager::{CommandExecutedResult, CommandOutput, CommandOutputBuffer};
+use super::channel_manager::{
+    CommandExecutedResult, CommandOutput, CommandOutputBuffer, exchange_with_command,
+};
 use super::connection::{AgentForwardingLease, Client};
 
 impl Client {
@@ -169,57 +171,14 @@ impl Client {
 
     async fn drain_policy_channel_with_input<R>(
         &self,
-        mut channel: Channel<Msg>,
+        channel: Channel<Msg>,
         sender: Sender<CommandOutput>,
-        mut input: R,
+        input: R,
     ) -> Result<u32, super::Error>
     where
         R: AsyncRead + Unpin,
     {
-        let mut exit_status = None;
-        let mut receiver_open = true;
-        let mut input_open = true;
-        let mut input_buffer = [0_u8; 32 * 1024];
-        loop {
-            let message = if input_open {
-                tokio::select! {
-                    read = input.read(&mut input_buffer) => {
-                        match read.map_err(super::Error::IoError)? {
-                            0 => {
-                                channel.eof().await?;
-                                input_open = false;
-                            }
-                            count => channel.data(&input_buffer[..count]).await?,
-                        }
-                        continue;
-                    }
-                    message = channel.wait() => message,
-                }
-            } else {
-                channel.wait().await
-            };
-
-            let Some(message) = message else {
-                break;
-            };
-            let output = match message {
-                ChannelMsg::Data { data } => Some(CommandOutput::StdOut(data)),
-                ChannelMsg::ExtendedData { data, ext: 1 } => Some(CommandOutput::StdErr(data)),
-                ChannelMsg::ExitStatus {
-                    exit_status: status,
-                } => {
-                    exit_status = Some(status);
-                    None
-                }
-                _ => None,
-            };
-            if receiver_open
-                && let Some(output) = output
-                && sender.send(output).await.is_err()
-            {
-                receiver_open = false;
-            }
-        }
+        let exit_status = exchange_with_command(channel, &sender, input).await?;
         drop(sender);
         exit_status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
     }

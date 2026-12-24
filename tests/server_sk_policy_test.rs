@@ -57,7 +57,8 @@ async fn authenticate(key: &PublicKey, lines: &[String]) -> bool {
         None,
         Arc::new(config),
         Arc::new(RwLock::new(SessionManager::new())),
-    );
+    )
+    .unwrap();
     matches!(
         handler.authenticate_publickey("alice", key).await.unwrap(),
         Auth::Accept

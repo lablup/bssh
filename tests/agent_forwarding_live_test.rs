@@ -158,12 +158,11 @@ impl RunningSshServer {
         let state = Arc::new(ServerState::default());
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
             .expect("generate SSH test host key");
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
         let mut server = AgentForwardingServer {
             state: Arc::clone(&state),
         };
