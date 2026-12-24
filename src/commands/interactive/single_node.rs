@@ -18,7 +18,6 @@ use anyhow::Result;
 use rustyline::DefaultEditor;
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
-use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
@@ -112,14 +111,14 @@ impl InteractiveCommand {
             }
         });
 
-        println!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
-        println!();
+        crate::outln!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
+        crate::outln!("");
 
         // Main interactive loop using tokio::select! for efficient event multiplexing
         loop {
             // Check for interrupt signal
             if is_interrupted() {
-                println!("\nInterrupted by user. Exiting...");
+                crate::outln!("\nInterrupted by user. Exiting...");
                 is_interrupted_by_user = true;
                 shutdown.store(true, Ordering::Relaxed);
                 break;
@@ -127,8 +126,7 @@ impl InteractiveCommand {
 
             // Print any pending output first
             while let Ok(output) = output_rx.try_recv() {
-                print!("{output}");
-                io::stdout().flush()?;
+                crate::out!("{output}");
             }
 
             // Get current session state for prompt
@@ -147,8 +145,7 @@ impl InteractiveCommand {
                 output = output_rx.recv() => {
                     match output {
                         Some(output) => {
-                            print!("{output}");
-                            io::stdout().flush()?;
+                            crate::out!("{output}");
                             continue; // Continue without reading input to process more output
                         }
                         // The shell or the connection has ended.
@@ -186,10 +183,10 @@ impl InteractiveCommand {
                             }
                         }
                         Err(ReadlineError::Interrupted) => {
-                            println!("^C");
+                            crate::outln!("^C");
                         }
                         Err(ReadlineError::Eof) => {
-                            println!("^D");
+                            crate::outln!("^D");
                             break;
                         }
                         Err(err) => {
@@ -206,7 +203,7 @@ impl InteractiveCommand {
         // It may hold output that it has read.
         let _ = output_reader.await;
         while let Some(output) = output_rx.recv().await {
-            print!("{output}");
+            crate::out!("{output}");
         }
 
         let mut session = session_arc.lock().await;
@@ -214,11 +211,10 @@ impl InteractiveCommand {
             let _ = session.channel.close().await;
             INTERRUPTED
         } else if session.is_connected {
-            session.end(|output| print!("{output}")).await
+            session.end(|output| crate::out!("{output}")).await
         } else {
             session.status()
         };
-        io::stdout().flush()?;
         if session.has_lost_connection() {
             eprintln!("Connection lost.");
         }

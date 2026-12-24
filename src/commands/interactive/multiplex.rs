@@ -50,18 +50,18 @@ impl InteractiveCommand {
             let _ = rl.load_history(&history_path);
         }
 
-        println!(
+        crate::outln!(
             "Interactive multiplex mode started. Commands will be sent to all {} nodes.",
             sessions.len()
         );
-        println!("Type 'exit' or press Ctrl+D to quit. Type '!help' for special commands.");
-        println!();
+        crate::outln!("Type 'exit' or press Ctrl+D to quit. Type '!help' for special commands.");
+        crate::outln!("");
 
         // Main interactive loop
         loop {
             // Check for interrupt signal
             if is_interrupted() {
-                println!("\nInterrupted by user. Exiting...");
+                crate::outln!("\nInterrupted by user. Exiting...");
                 status = Some(INTERRUPTED);
                 break;
             }
@@ -190,7 +190,7 @@ impl InteractiveCommand {
 
                     // Skip if broadcast command is empty
                     if is_broadcast && command_to_execute.trim().is_empty() {
-                        println!("Usage: {broadcast_prefix}<command>");
+                        crate::outln!("Usage: {broadcast_prefix}<command>");
                         continue;
                     }
 
@@ -198,7 +198,7 @@ impl InteractiveCommand {
 
                     // Save current active states if broadcasting
                     let saved_states: Vec<bool> = if is_broadcast {
-                        println!("Broadcasting command to all connected nodes...");
+                        crate::outln!("Broadcasting command to all connected nodes...");
                         sessions.iter().map(|s| s.is_active).collect()
                     } else {
                         vec![]
@@ -270,24 +270,16 @@ impl InteractiveCommand {
                                             for line in output.lines() {
                                                 if self.interactive_config.show_timestamps {
                                                     let timestamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
-                                                    println!(
+                                                    crate::outln!(
                                                         "[{} {}] {}",
                                                         timestamp.to_string().dimmed(),
-                                                        format!(
-                                                            "{}@{}",
-                                                            session.node.username, session.node.host
-                                                        )
-                                                        .cyan(),
+                                                        session.node.label_with_user().cyan(),
                                                         line
                                                     );
                                                 } else {
-                                                    println!(
+                                                    crate::outln!(
                                                         "[{}] {}",
-                                                        format!(
-                                                            "{}@{}",
-                                                            session.node.username, session.node.host
-                                                        )
-                                                        .cyan(),
+                                                        session.node.label_with_user().cyan(),
                                                         line
                                                     );
                                                 }
@@ -312,10 +304,10 @@ impl InteractiveCommand {
                     }
                 }
                 Err(ReadlineError::Interrupted) => {
-                    println!("^C");
+                    crate::outln!("^C");
                 }
                 Err(ReadlineError::Eof) => {
-                    println!("^D");
+                    crate::outln!("^D");
                     break;
                 }
                 Err(err) => {

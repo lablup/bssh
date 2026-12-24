@@ -25,7 +25,9 @@ use crate::ssh::{
     CliTtyMode, SessionPolicy, SshClient, SshConfig,
     client::{CommandResult, ConnectionConfig},
     known_hosts::StrictHostKeyChecking,
-    tokio_client::{SshConnectionConfig, SshConnectionConfigResolver, is_direct_proxy_jump},
+    tokio_client::{
+        Client, SshConnectionConfig, SshConnectionConfigResolver, is_direct_proxy_jump,
+    },
 };
 
 /// Configuration for node execution.
@@ -146,6 +148,37 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
     }
 }
 
+/// Log in to a node for work over SFTP, with the settings of a transfer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_for_transfer(
+    node: &Node,
+    key_path: Option<&str>,
+    strict_mode: Option<StrictHostKeyChecking>,
+    use_agent: bool,
+    use_password: bool,
+    jump_hosts: Option<&str>,
+    connect_timeout_seconds: Option<u64>,
+    ssh_config: Option<&SshConfig>,
+    pre_collected_password: Option<Arc<Password>>,
+    ssh_connection_config: &SshConnectionConfig,
+    ssh_connection_config_resolver: &SshConnectionConfigResolver,
+) -> Result<Client> {
+    let effective_jump_hosts = resolve_effective_jump_hosts(jump_hosts, ssh_config, node);
+    SshClient::new(node.host.clone(), node.port, node.username.clone())
+        .connect_for_transfer_with_jump_hosts(
+            key_path.map(Path::new),
+            strict_mode,
+            use_agent,
+            use_password,
+            effective_jump_hosts.as_deref(),
+            connect_timeout_seconds,
+            pre_collected_password,
+            ssh_connection_config,
+            Some(ssh_connection_config_resolver),
+        )
+        .await
+}
+
 /// Upload a file or directory to a node with jump host support.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_to_node(
@@ -249,7 +282,8 @@ pub(crate) async fn download_from_node(
     Ok(local_path.to_path_buf())
 }
 
-/// Download a directory from a node with jump host support.
+/// Download a directory from a node with jump host support. Returns how many links
+/// and special files were left out.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_dir_from_node(
     node: Node,
@@ -265,7 +299,7 @@ pub async fn download_dir_from_node(
     pre_collected_password: Option<Arc<Password>>,
     ssh_connection_config: &SshConnectionConfig,
     ssh_connection_config_resolver: &SshConnectionConfigResolver,
-) -> Result<PathBuf> {
+) -> Result<usize> {
     let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
 
     let key_path = key_path.map(Path::new);
@@ -286,9 +320,7 @@ pub async fn download_dir_from_node(
             ssh_connection_config,
             Some(ssh_connection_config_resolver),
         )
-        .await?;
-
-    Ok(local_path.to_path_buf())
+        .await
 }
 
 /// Helper function to resolve effective jump hosts with priority:

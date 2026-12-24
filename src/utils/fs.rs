@@ -16,79 +16,108 @@ use anyhow::{Context, Result};
 use glob::glob;
 use std::path::{Path, PathBuf};
 
-pub fn resolve_source_files(source: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
+/// The files that a source stands for.
+#[derive(Debug, Default)]
+pub struct SourceFiles {
+    pub files: Vec<PathBuf>,
+    /// Directories below the source with no file or directory to upload.
+    pub empty_directories: Vec<PathBuf>,
+    /// Directories that match a pattern without `recursive`.
+    pub directories: usize,
+    /// Links and special files, which are left out.
+    pub skipped: usize,
+}
+
+impl SourceFiles {
+    /// Add what matches a pattern.
+    fn add_match(&mut self, path: PathBuf, recursive: bool) -> Result<()> {
+        if path.is_file() {
+            self.files.push(path);
+        } else if !path.is_dir() {
+            self.skipped += 1;
+        } else if recursive {
+            self.add_directory(&path)?;
+        } else {
+            self.directories += 1;
+        }
+        Ok(())
+    }
+
+    /// Add the files below `directory`.
+    fn add_directory(&mut self, directory: &Path) -> Result<()> {
+        let cannot_read = || format!("Cannot read the directory {directory:?}");
+        let mut is_empty = true;
+        for entry in std::fs::read_dir(directory).with_context(cannot_read)? {
+            let entry = entry.with_context(cannot_read)?;
+            // This does not follow a link.
+            let kind = entry.file_type().with_context(cannot_read)?;
+            is_empty &= !kind.is_file() && !kind.is_dir();
+            if kind.is_file() {
+                self.files.push(entry.path());
+            } else if kind.is_dir() {
+                self.add_directory(&entry.path())?;
+            } else {
+                self.skipped += 1;
+            }
+        }
+        if is_empty {
+            self.empty_directories.push(directory.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
+pub fn resolve_source_files(source: &Path, recursive: bool) -> Result<SourceFiles> {
     let source_str = source.to_string_lossy();
+    let mut found = SourceFiles::default();
 
     // Check if it's a glob pattern (contains *, ?, [, ])
     if source_str.contains('*') || source_str.contains('?') || source_str.contains('[') {
         // Use glob to find matching files
-        let mut files = Vec::new();
         for entry in
             glob(&source_str).with_context(|| format!("Invalid glob pattern: {source_str}"))?
         {
             match entry {
-                Ok(path) if path.is_file() => files.push(path),
-                Ok(path) if path.is_dir() && recursive => {
-                    // Recursively add files from directories when using glob with --recursive
-                    files.extend(walk_directory(&path)?);
-                }
-                Ok(_) => {} // Skip directories if not recursive
+                Ok(path) => found.add_match(path, recursive)?,
                 Err(e) => tracing::warn!("Failed to read glob entry: {}", e),
             }
         }
-        Ok(files)
+        Ok(found)
     } else if source.is_file() {
         // Single file
-        Ok(vec![source.to_path_buf()])
-    } else if source.exists() && source.is_dir() {
-        if recursive {
-            // Recursively walk the directory
-            walk_directory(source)
-        } else {
+        found.files.push(source.to_path_buf());
+        Ok(found)
+    } else if source.is_dir() {
+        if !recursive {
             anyhow::bail!(
                 "Source is a directory. Use --recursive flag or a glob pattern like '{source_str}/*' to upload files"
             );
         }
+        found.add_directory(source)?;
+        Ok(found)
+    } else if source.exists() {
+        anyhow::bail!("Source is not a regular file: {source:?}");
     } else {
         // Try as glob pattern even without special characters (might be escaped)
-        let mut files = Vec::new();
         for path in glob(&source_str)
             .unwrap_or_else(|_| glob::glob("").unwrap())
             .flatten()
         {
-            if path.is_file() {
-                files.push(path);
-            } else if path.is_dir() && recursive {
-                files.extend(walk_directory(&path)?);
-            }
+            found.add_match(path, recursive)?;
         }
 
-        if files.is_empty() {
+        if found.files.is_empty() {
             anyhow::bail!("Source file does not exist: {source:?}");
         }
-        Ok(files)
+        Ok(found)
     }
 }
 
-// Helper function to recursively walk a directory and collect all files
+/// The files below a directory. Links and special files are left out.
 pub fn walk_directory(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-
-        if metadata.is_file() {
-            files.push(path);
-        } else if metadata.is_dir() {
-            // Recursively walk subdirectories
-            files.extend(walk_directory(&path)?);
-        }
-        // Skip symlinks and other special files
-    }
-
-    Ok(files)
+    let mut found = SourceFiles::default();
+    found.add_directory(dir)?;
+    Ok(found.files)
 }
 
 // Helper function to format bytes in human-readable format

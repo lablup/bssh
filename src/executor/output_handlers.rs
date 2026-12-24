@@ -106,7 +106,10 @@ impl Hosts {
             }
             let result = host_result(stream, task.await);
             if let Err(error) = &result {
-                failures.push((stream.node.host.clone(), format_connection_error(error)));
+                failures.push((
+                    stream.node.label().to_string(),
+                    format_connection_error(error),
+                ));
             }
             *slot = Some(result);
         }
@@ -234,7 +237,7 @@ impl ParallelExecutor {
         let mut lines: Vec<_> = manager
             .streams()
             .iter()
-            .map(|stream| HostLines::new(&stream.node.host, no_prefix))
+            .map(|stream| HostLines::new(stream.node.label(), no_prefix))
             .collect();
 
         loop {

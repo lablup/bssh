@@ -54,6 +54,9 @@ async fn a_zone_works_as_destination_in_a_list_and_in_yaml() {
 
     let line = format!("[{HOST}] out");
     let line = line.as_str();
+    // The cluster has the same node twice, so the label has all that is known.
+    let full = format!("[tester@{address} ({HOST})] out");
+    let full = full.as_str();
     for (args, stdout) in [
         (&[address.as_str(), "both"][..], &["out"][..]),
         (&["-H", &address, "--stream", "both"], &[line]),
@@ -66,7 +69,7 @@ async fn a_zone_works_as_destination_in_a_list_and_in_yaml() {
                 "--stream",
                 "both",
             ],
-            &[line, line],
+            &[full, full],
         ),
     ] {
         let (code, output, errors) = Client::start(&work, args).finish().await;

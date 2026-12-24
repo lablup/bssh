@@ -27,11 +27,8 @@ fn test_no_prefix_long_option() {
     let cli = Cli::parse_from(args);
 
     assert!(cli.no_prefix, "--no-prefix should set no_prefix to true");
-    // Hosts are parsed as comma-separated values
-    assert_eq!(
-        cli.hosts,
-        Some(vec!["host1".to_string(), "host2".to_string()])
-    );
+    // `HostLists` splits them
+    assert_eq!(cli.hosts, Some(vec!["host1,host2".to_string()]));
 }
 
 /// OpenSSH-compatible -N must not enable the legacy no-prefix behavior.

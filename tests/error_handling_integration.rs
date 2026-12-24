@@ -58,7 +58,7 @@ clusters:
 
     if let Ok(config) = config {
         // Test that resolving nodes works even with missing env vars
-        let nodes_result = config.resolve_nodes("test");
+        let nodes_result = config.resolve_nodes("test", Default::default());
         // This might fail, but it shouldn't panic
         match nodes_result {
             Ok(nodes) => {

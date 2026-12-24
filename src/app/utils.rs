@@ -18,23 +18,23 @@ use std::time::Duration;
 
 /// Show concise usage message (like SSH)
 pub fn show_usage() {
-    println!("usage: bssh [-46ACNfkMqtTvx] [-b bind_address] [-S control_path]");
-    println!("           [-F ssh_configfile] [-H hosts] [--cluster cluster]");
-    println!("           [-i identity_file] [-J destination] [-l login_name]");
-    println!("           [-o option] [-p port] [--config config] [--parallel N]");
-    println!("           [--filter pattern] [--output-dir dir] [--timeout seconds]");
-    println!("           [--use-agent] [--sudo-password] [--fail-fast] [--batch]");
-    println!("           destination [command [argument ...]]");
-    println!("       bssh [-Q query_option]");
-    println!("       bssh [list|ping|upload|download|interactive] ...");
-    println!();
-    println!("SSH Config Support:");
-    println!("  -F ssh_configfile    Use alternative SSH configuration file");
-    println!("                       Defaults to ~/.ssh/config if available");
-    println!("                       Supports: Host, HostName, User, Port, IdentityFile,");
-    println!("                       StrictHostKeyChecking, ProxyJump, and more");
-    println!();
-    println!("For more information, try 'bssh --help'");
+    bssh::outln!("usage: bssh [-46ACNfkMqtTvx] [-b bind_address] [-S control_path]");
+    bssh::outln!("           [-F ssh_configfile] [-H hosts] [--cluster cluster]");
+    bssh::outln!("           [-i identity_file] [-J destination] [-l login_name]");
+    bssh::outln!("           [-o option] [-p port] [--config config] [--parallel N]");
+    bssh::outln!("           [--filter pattern] [--output-dir dir] [--timeout seconds]");
+    bssh::outln!("           [--use-agent] [--sudo-password] [--fail-fast] [--batch]");
+    bssh::outln!("           destination [command [argument ...]]");
+    bssh::outln!("       bssh [-Q query_option]");
+    bssh::outln!("       bssh [list|ping|upload|download|interactive] ...");
+    bssh::outln!("");
+    bssh::outln!("SSH Config Support:");
+    bssh::outln!("  -F ssh_configfile    Use alternative SSH configuration file");
+    bssh::outln!("                       Defaults to ~/.ssh/config if available");
+    bssh::outln!("                       Supports: Host, HostName, User, Port, IdentityFile,");
+    bssh::outln!("                       StrictHostKeyChecking, ProxyJump, and more");
+    bssh::outln!("");
+    bssh::outln!("For more information, try 'bssh --help'");
 }
 
 /// Format a Duration into a human-readable string

@@ -20,6 +20,7 @@
 //! tokens. The files are parsed once, a host is evaluated once, and a `Match
 //! exec` command runs once.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic};
@@ -138,6 +139,15 @@ impl Target {
     }
 }
 
+/// Whether a `Match exec` command may run.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Commands<'a> {
+    Run,
+    /// Without a result that is known already, the block does not apply, and the
+    /// flag is set.
+    Skip(&'a Cell<bool>),
+}
+
 /// Evaluate `sources` for `target`. `options` are the blocks of the command line
 /// that apply to it.
 pub(super) fn evaluate(
@@ -146,6 +156,7 @@ pub(super) fn evaluate(
     sources: &[ConfigSource],
     session: &SessionContext,
     run: &RunResults,
+    commands: Commands<'_>,
 ) -> Result<SshHostConfig> {
     let mut config = SshHostConfig {
         proxy_jump: target.previous_jump_host.clone(),
@@ -169,6 +180,7 @@ pub(super) fn evaluate(
         given_user,
         session,
         run,
+        commands,
         config,
         final_host: None,
         requests_final: false,
@@ -198,6 +210,7 @@ struct Evaluation<'a> {
     given_user: Option<String>,
     session: &'a SessionContext,
     run: &'a RunResults,
+    commands: Commands<'a>,
     /// The settings obtained so far.
     config: SshHostConfig,
     /// The name of the host in the final pass.
@@ -328,7 +341,14 @@ impl Evaluation<'_> {
                     session_type: self.session_type(command),
                     final_pass: self.final_host.is_some(),
                 };
-                matches_all(conditions, &context, |command| self.run_command(command))
+                let mut is_known = true;
+                let applies = matches_all(conditions, &context, |command| {
+                    let result = self.run_command(command)?;
+                    is_known &= result.is_some();
+                    Ok(result.unwrap_or_default())
+                })?;
+                // Not even with a negated condition.
+                Ok(applies && is_known)
             }
             Some(ConfigBlock::Host(patterns)) => {
                 let host = self.final_host.as_deref().unwrap_or(&self.target.host);
@@ -338,15 +358,24 @@ impl Evaluation<'_> {
         }
     }
 
-    fn run_command(&self, command: &str) -> Result<bool> {
+    /// The result of a command, or none if it is not known and must not run.
+    fn run_command(&self, command: &str) -> Result<Option<bool>> {
         let expanded = self.trusted_tokens()?.expand(command)?;
         if let Some(result) = self.session.exec_results.get(&expanded) {
-            return Ok(*result);
+            return Ok(Some(*result));
+        }
+        if let Commands::Skip(is_unknown) = self.commands {
+            // Another host may have needed it.
+            let result = self.run.commands.known(&expanded).and_then(Result::ok);
+            is_unknown.set(is_unknown.get() || result.is_none());
+            return Ok(result);
         }
         let result = self.run.commands.get_or_compute(expanded.clone(), || {
             execute_match_command(&expanded).map_err(SharedError::from)
         });
-        result.with_context(|| format!("Match exec '{}' failed", escape_field(&expanded)))
+        let result =
+            result.with_context(|| format!("Match exec '{}' failed", escape_field(&expanded)));
+        result.map(Some)
     }
 
     /// The name to connect to, as far as it is known.

@@ -22,7 +22,7 @@ use super::parser::{PatternSegment, parse_host_pattern};
 use crate::utils::sanitize::is_ipv6_address;
 
 /// Maximum number of hosts that can be generated from a single pattern
-const MAX_EXPANSION_SIZE: usize = 100_000;
+pub(super) const MAX_EXPANSION_SIZE: usize = 100_000;
 
 /// Expand a hostlist expression into a list of hostnames
 ///
@@ -175,19 +175,28 @@ pub fn expand_host_spec(spec: &str) -> Result<Vec<String>, HostlistError> {
         return Ok(Vec::new());
     }
 
-    // Parse user prefix
-    let (user_prefix, rest) = if let Some(at_pos) = spec.find('@') {
-        // Check if @ is before any [ to avoid matching @ in expressions
-        let bracket_pos = spec.find('[');
-        if bracket_pos.is_none() || at_pos < bracket_pos.unwrap() {
-            let user = &spec[..=at_pos]; // includes @
-            let rest = &spec[at_pos + 1..];
-            (Some(user.to_string()), rest)
-        } else {
-            (None, spec)
-        }
-    } else {
-        (None, spec)
+    let (user_prefix, host_pattern, port_suffix) = split_host_spec(spec)?;
+    let port_suffix = port_suffix.unwrap_or_default();
+    let hosts = expand_hostlist(host_pattern)?;
+    Ok(hosts
+        .into_iter()
+        .map(|host| format!("{user_prefix}{host}{port_suffix}"))
+        .collect())
+}
+
+/// How many hosts [`expand_host_spec`] returns for `spec`, without making them.
+pub(super) fn expansion_count(spec: &str) -> Result<usize, HostlistError> {
+    let (_, host_pattern, _) = split_host_spec(spec)?;
+    Ok(parse_host_pattern(host_pattern)?.expansion_count())
+}
+
+/// Split `spec` into the user with its `@`, the host pattern, and the port with
+/// its colon.
+fn split_host_spec(spec: &str) -> Result<(&str, &str, Option<String>), HostlistError> {
+    // An @ after a bracket is no end of a user.
+    let (user_prefix, rest) = match spec.find(['@', '[']) {
+        Some(position) if spec[position..].starts_with('@') => spec.split_at(position + 1),
+        _ => ("", spec),
     };
 
     if is_ipv6_address(rest) {
@@ -198,27 +207,7 @@ pub fn expand_host_spec(spec: &str) -> Result<Vec<String>, HostlistError> {
 
     // Parse port suffix (find last : that's not inside brackets)
     let (host_pattern, port_suffix) = parse_port_suffix(rest)?;
-
-    // Expand the host pattern
-    let expanded_hosts = expand_hostlist(host_pattern)?;
-
-    // Reconstruct with user and port
-    let results: Vec<String> = expanded_hosts
-        .into_iter()
-        .map(|host| {
-            let mut result = String::new();
-            if let Some(ref user) = user_prefix {
-                result.push_str(user);
-            }
-            result.push_str(&host);
-            if let Some(ref port) = port_suffix {
-                result.push_str(port);
-            }
-            result
-        })
-        .collect();
-
-    Ok(results)
+    Ok((user_prefix, host_pattern, port_suffix))
 }
 
 /// Parse port suffix from a host pattern, being careful about brackets
@@ -251,47 +240,6 @@ fn parse_port_suffix(spec: &str) -> Result<(&str, Option<String>), HostlistError
     }
 
     Ok((spec, None))
-}
-
-/// Expand multiple comma-separated host specifications
-///
-/// # Arguments
-///
-/// * `specs` - Comma-separated host specifications
-///
-/// # Returns
-///
-/// A vector of all expanded host specifications, deduplicated.
-pub fn expand_host_specs(specs: &str) -> Result<Vec<String>, HostlistError> {
-    use super::split_patterns;
-
-    if specs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let patterns = split_patterns(specs)?;
-    let mut all_hosts = Vec::new();
-
-    for pattern in patterns {
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-
-        let expanded = expand_host_spec(pattern)?;
-        all_hosts.extend(expanded);
-    }
-
-    // Deduplicate while preserving order
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-    for host in all_hosts {
-        if seen.insert(host.clone()) {
-            result.push(host);
-        }
-    }
-
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -436,32 +384,6 @@ mod tests {
             expand_host_spec("ip6-localhost").unwrap(),
             vec!["ip6-localhost"]
         );
-    }
-
-    #[test]
-    fn test_expand_host_specs_multiple() {
-        let hosts = expand_host_specs("web[1-2],db[1-2]").unwrap();
-        assert_eq!(hosts, vec!["web1", "web2", "db1", "db2"]);
-    }
-
-    #[test]
-    fn test_expand_host_specs_with_user_port() {
-        let hosts = expand_host_specs("admin@web[1-2]:22,root@db[1-2]:3306").unwrap();
-        assert_eq!(
-            hosts,
-            vec![
-                "admin@web1:22",
-                "admin@web2:22",
-                "root@db1:3306",
-                "root@db2:3306"
-            ]
-        );
-    }
-
-    #[test]
-    fn test_expand_host_specs_deduplication() {
-        let hosts = expand_host_specs("node[1-3],node[2-4]").unwrap();
-        assert_eq!(hosts, vec!["node1", "node2", "node3", "node4"]);
     }
 
     // Error cases

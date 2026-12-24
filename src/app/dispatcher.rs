@@ -331,7 +331,7 @@ async fn try_existing_control_master(
                 eprint!("Master running (pid={pid})\r\n");
             }
             ControlResponseKind::Info { message } => {
-                print!("{message}");
+                bssh::out!("{message}");
             }
             ControlResponseKind::Ok => {
                 if !control.quiet_notifications {
@@ -1213,10 +1213,10 @@ async fn handle_interactive_command(
     };
 
     let result = interactive_cmd.execute().await?;
-    println!("\nInteractive session ended.");
-    println!("Duration: {}", format_duration(result.duration));
-    println!("Commands executed: {}", result.commands_executed);
-    println!("Nodes connected: {}", result.nodes_connected);
+    bssh::outln!("\nInteractive session ended.");
+    bssh::outln!("Duration: {}", format_duration(result.duration));
+    bssh::outln!("Commands executed: {}", result.commands_executed);
+    bssh::outln!("Nodes connected: {}", result.nodes_connected);
     Ok(result.status)
 }
 
