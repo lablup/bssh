@@ -279,8 +279,7 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
-    use crate::server::auth::hash_password;
-    use crate::server::config::UserDefinition;
+    use crate::server::handler::tests::AcceptAllAuthProvider;
     use crate::server::security::{AuthRateLimitConfig, IpAccessControl};
 
     struct Client;
@@ -306,22 +305,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_login_has_a_time_limit() {
         const LIMIT: Duration = Duration::from_secs(60);
-        let config = ServerConfig::builder()
-            .allow_password_auth(true)
-            .password_users(vec![UserDefinition {
-                name: "tester".to_string(),
-                password_hash: hash_password("password").unwrap(),
-                shell: None,
-                home: None,
-                env: Default::default(),
-            }])
-            .build();
+        let config = ServerConfig::builder().allow_password_auth(true).build();
         let mut russh_config = russh::server::Config::default();
         russh_config
             .keys
             .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
         let connections = Connections {
-            auth_provider: config.create_auth_provider().unwrap(),
+            auth_provider: Arc::new(AcceptAllAuthProvider),
             config: Arc::new(config),
             russh_config: Arc::new(russh_config),
             sessions: Arc::default(),

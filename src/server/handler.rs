@@ -893,7 +893,7 @@ impl Drop for SshHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::server::security::AuthRateLimitConfig;
     use crate::shared::auth_types::{AuthResult, UserInfo};
@@ -919,7 +919,7 @@ mod tests {
     }
 
     /// Test auth provider that always accepts
-    struct AcceptAllAuthProvider;
+    pub(in crate::server) struct AcceptAllAuthProvider;
 
     #[async_trait]
     impl AuthProvider for AcceptAllAuthProvider {
