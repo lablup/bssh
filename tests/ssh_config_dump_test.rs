@@ -649,3 +649,36 @@ fn connect_timeout_is_runtime_supported_in_dump() {
         assert!(stdout.contains(expected), "{host}: {stdout}");
     }
 }
+
+#[test]
+fn the_large_groups_of_openssh_are_shown_and_others_can_be_added() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    fs::write(&config, "Host target\n").unwrap();
+    let kex = |options: &[&str]| -> Vec<String> {
+        let mut arguments = vec!["-G", "-F", path(&config)];
+        arguments.extend(options);
+        arguments.push("target");
+        let output = run(&arguments);
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        let line = output
+            .lines()
+            .find_map(|line| line.strip_prefix("kexalgorithms "));
+        line.unwrap().split(',').map(str::to_string).collect()
+    };
+
+    let defaults = kex(&[]);
+    let position = |name: &str| defaults.iter().position(|kex| kex == name);
+    let group16 = position("diffie-hellman-group16-sha512").unwrap();
+    let group18 = position("diffie-hellman-group18-sha512").unwrap();
+    let group14 = position("diffie-hellman-group14-sha256").unwrap();
+    assert!(group16 < group18 && group18 < group14, "{defaults:?}");
+    assert_eq!(position("diffie-hellman-group15-sha512"), None);
+    assert_eq!(position("diffie-hellman-group17-sha512"), None);
+
+    let mut expected = defaults;
+    expected.push("diffie-hellman-group15-sha512".to_string());
+    let option = "KexAlgorithms=+diffie-hellman-group15-sha512";
+    assert_eq!(kex(&["-o", option]), expected);
+}

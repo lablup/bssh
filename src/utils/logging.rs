@@ -23,6 +23,12 @@ use tracing_subscriber::{EnvFilter, prelude::*};
 /// Global log buffer for TUI mode
 static LOG_BUFFER: OnceLock<Arc<Mutex<LogBuffer>>> = OnceLock::new();
 
+/// Without `-vv`, the messages of the accept loop of bssh-server are the only
+/// ones of russh to show: they tell that it cannot take connections. Those of
+/// its modules are about what one client sends, and could fill the log.
+const RUSSH_ACCEPT: &str = "russh::server=warn,russh::server::encrypted=off,\
+    russh::server::kex=off,russh::server::session=off";
+
 /// Create an environment filter based on verbosity level
 pub fn create_env_filter(verbosity: u8) -> EnvFilter {
     if std::env::var("RUST_LOG").is_ok() {
@@ -31,8 +37,8 @@ pub fn create_env_filter(verbosity: u8) -> EnvFilter {
     } else {
         // Fall back to verbosity-based filter
         match verbosity {
-            0 => EnvFilter::new("bssh=warn"),
-            1 => EnvFilter::new("bssh=info"),
+            0 => EnvFilter::new(format!("bssh=warn,{RUSSH_ACCEPT}")),
+            1 => EnvFilter::new(format!("bssh=info,{RUSSH_ACCEPT}")),
             // -vv: Include russh debug logs for SSH troubleshooting
             2 => EnvFilter::new("bssh=debug,russh=debug"),
             // -vvv: Full trace including all dependencies

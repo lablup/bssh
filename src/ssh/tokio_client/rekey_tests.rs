@@ -1,0 +1,350 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Host keys that a server presents when it exchanges keys again.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use russh::keys::ssh_key::certificate::{Builder, CertType};
+use russh::keys::{Algorithm, Certificate, PrivateKey};
+use russh::server::{self, Auth, Msg, Session};
+
+use super::*;
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+struct AcceptAll;
+
+impl server::Handler for AcceptAll {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+}
+
+fn new_key(algorithm: Algorithm) -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
+}
+
+fn ed25519() -> PrivateKey {
+    new_key(Algorithm::Ed25519)
+}
+
+fn ecdsa() -> PrivateKey {
+    new_key(Algorithm::Ecdsa {
+        curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+    })
+}
+
+fn certificate(subject: &PrivateKey, authority: &PrivateKey) -> Certificate {
+    let mut builder =
+        Builder::new_with_random_nonce(&mut rand::rng(), subject.public_key(), 0, u64::MAX)
+            .unwrap();
+    builder.cert_type(CertType::Host).unwrap();
+    builder.valid_principal("rekey.example").unwrap();
+    builder.sign(authority).unwrap()
+}
+
+fn known(key: &PrivateKey) -> String {
+    format!("rekey.example {}\n", key.public_key().to_openssh().unwrap())
+}
+
+/// A client with a server whose host key can change.
+struct Connection {
+    directory: tempfile::TempDir,
+    server: Arc<server::Config>,
+    client: russh::client::Handle<ClientHandler>,
+    verified_key: Arc<Mutex<Option<russh::keys::PublicKey>>>,
+    rotation_allowed: Arc<AtomicBool>,
+}
+
+impl Connection {
+    /// Connect to a server with `key`, which is in the known hosts.
+    async fn start(key: &PrivateKey) -> Self {
+        Self::start_with(key, |_, known_hosts| {
+            ServerCheckMethod::KnownHostsFile(known_hosts)
+        })
+        .await
+    }
+
+    async fn start_with(
+        key: &PrivateKey,
+        method: impl FnOnce(&mut KnownHostRuntimePolicy, String) -> ServerCheckMethod,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("known_hosts"), known(key)).unwrap();
+        std::fs::write(path("revoked"), "").unwrap();
+        write_command(directory.path());
+
+        let mut config = server::Config::default();
+        config.keys = vec![key.clone()];
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = Arc::clone(&config);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(session) = server::run_stream(server_config, socket, AcceptAll).await {
+                let _ = session.await;
+            }
+        });
+
+        let mut policy = KnownHostRuntimePolicy::unconfigured("user", "rekey.example", 22);
+        policy.revoked_host_keys = RevokedHostKeysPolicy::Files(vec![path("revoked")]);
+        policy.known_hosts_command = Some(path("command"));
+        let method = method(&mut policy, path("known_hosts"));
+        let alias = ServerCheckMethod::HostKeyAlias {
+            alias: "rekey.example".into(),
+            method: Box::new(method),
+        };
+        let handler =
+            ClientHandler::new_with_policy("rekey.example".into(), address, alias, policy);
+        let verified_key = Arc::clone(&handler.verified_server_key);
+        let rotation_allowed = Arc::clone(&handler.rotation_allowed);
+        let client_config = Arc::new(SshConnectionConfig::new().to_russh_config());
+        let mut client = russh::client::connect(client_config, address, handler)
+            .await
+            .unwrap();
+        assert!(client.authenticate_none("user").await.unwrap().success());
+        let connection = Self {
+            directory,
+            server: config,
+            client,
+            verified_key,
+            rotation_allowed,
+        };
+        connection.client.channel_open_session().await.unwrap();
+        assert_eq!(connection.checks(), 1);
+        assert_eq!(
+            connection.verified(),
+            Some(key.public_key().key_data().clone())
+        );
+        connection
+    }
+
+    /// The runs of `KnownHostsCommand`, one for each check of a key.
+    fn checks(&self) -> usize {
+        std::fs::read_to_string(self.directory.path().join("runs"))
+            .unwrap_or_default()
+            .len()
+    }
+
+    fn verified(&self) -> Option<russh::keys::ssh_key::public::KeyData> {
+        let key = self.verified_key.lock().unwrap();
+        key.as_ref().map(|key| key.key_data().clone())
+    }
+
+    fn known_hosts(&self) -> String {
+        std::fs::read_to_string(self.directory.path().join("known_hosts")).unwrap()
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.directory.path().join(name), content).unwrap();
+    }
+
+    /// Use another host key from the next exchange on.
+    fn change_key(&mut self, key: &PrivateKey, certificates: Vec<Certificate>) {
+        let config = Arc::as_ptr(&self.server).cast_mut();
+        // SAFETY: the test has one thread, and the server is not running now.
+        // It holds the `Arc`, but no reference into it while it waits.
+        unsafe {
+            (*config).keys = vec![key.clone()];
+            (*config).certificates = certificates;
+        }
+    }
+
+    /// Exchange keys and use the connection.
+    async fn rekey(&self) -> Result<(), russh::Error> {
+        self.client.rekey_soon().await?;
+        // Waits for the end of the exchange.
+        tokio::time::timeout(LIMIT, self.client.channel_open_session())
+            .await
+            .expect("no answer after the key exchange")
+            .map(|_| ())
+    }
+
+    async fn assert_accepted(&self) {
+        if let Err(error) = self.rekey().await {
+            panic!("the connection ended: {error}");
+        }
+    }
+
+    /// Exchange keys, which ends the connection, and return the reason.
+    async fn refusal(self) -> super::super::Error {
+        assert!(self.rekey().await.is_err(), "the host key was accepted");
+        tokio::time::timeout(LIMIT, self.client)
+            .await
+            .expect("the connection goes on")
+            .unwrap_err()
+    }
+}
+
+/// A `KnownHostsCommand` that knows no host and counts its runs.
+fn write_command(directory: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = directory.join("command");
+    let runs = directory.join("runs");
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\nprintf x >> '{}'\n", runs.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn an_unchanged_host_key_is_not_checked_again() {
+    let connection = Connection::start(&ed25519()).await;
+    // Another check would fail.
+    connection.write("known_hosts", "");
+    for _ in 0..3 {
+        connection.assert_accepted().await;
+    }
+    assert_eq!(connection.checks(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_host_key_ends_the_connection() {
+    for key in [ed25519(), ecdsa()] {
+        let mut connection = Connection::start(&ed25519()).await;
+        connection.write("known_hosts", "");
+        connection.change_key(&key, Vec::new());
+        let error = connection.refusal().await;
+        assert!(
+            matches!(
+                error,
+                super::super::Error::ServerCheckFailed
+                    | super::super::Error::SshError(russh::Error::UnknownKey)
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_host_key_ends_the_connection() {
+    let mut connection = Connection::start(&ed25519()).await;
+    connection.change_key(&ed25519(), Vec::new());
+    let error = connection.refusal().await;
+    assert!(
+        matches!(error, super::super::Error::HostKeyChanged { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_host_key_is_not_saved_as_a_new_one() {
+    let first = ed25519();
+    let mut connection = Connection::start_with(&first, |_, known_hosts| {
+        ServerCheckMethod::AcceptNewKnownHostsFile(known_hosts)
+    })
+    .await;
+    let path = connection.directory.path().join("known_hosts");
+    connection.change_key(&ed25519(), Vec::new());
+    assert!(connection.rekey().await.is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), known(&first));
+    assert_eq!(
+        connection.verified(),
+        Some(first.public_key().key_data().clone())
+    );
+}
+
+#[tokio::test]
+async fn a_known_host_key_replaces_the_first_one() {
+    let (first, second) = (ed25519(), ecdsa());
+    let mut connection = Connection::start(&first).await;
+    assert!(connection.rotation_allowed.load(Ordering::Acquire));
+    connection.write("known_hosts", &(known(&first) + &known(&second)));
+    connection.change_key(&second, Vec::new());
+    connection.assert_accepted().await;
+    assert_eq!(connection.checks(), 2);
+    assert_eq!(
+        connection.verified(),
+        Some(second.public_key().key_data().clone())
+    );
+    // Now it is the accepted key, and going back is a change again.
+    connection.assert_accepted().await;
+    assert_eq!(connection.checks(), 2);
+    connection.change_key(&first, Vec::new());
+    connection.assert_accepted().await;
+    assert_eq!(connection.checks(), 3);
+}
+
+/// As on the first exchange, and saved in the same way.
+#[tokio::test]
+async fn an_unknown_host_key_is_saved_if_new_ones_are_accepted() {
+    let (first, second) = (ed25519(), ed25519());
+    let mut connection = Connection::start_with(&first, |_, known_hosts| {
+        ServerCheckMethod::AcceptNewKnownHostsFile(known_hosts)
+    })
+    .await;
+    connection.write("known_hosts", "");
+    connection.change_key(&second, Vec::new());
+    connection.assert_accepted().await;
+    assert_eq!(connection.known_hosts(), known(&second));
+}
+
+#[tokio::test]
+async fn a_revoked_host_key_ends_the_connection() {
+    let (first, second) = (ed25519(), ecdsa());
+    let mut connection = Connection::start(&first).await;
+    connection.write("known_hosts", &(known(&first) + &known(&second)));
+    connection.write("revoked", &second.public_key().to_openssh().unwrap());
+    connection.change_key(&second, Vec::new());
+    let error = connection.refusal().await;
+    assert!(
+        error.to_string().to_lowercase().contains("revoked"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_certificate_of_a_trusted_authority_is_accepted() {
+    let (first, second, authority) = (ed25519(), ed25519(), ed25519());
+    let trusted = format!("@cert-authority {}", known(&authority));
+    for is_trusted in [true, false] {
+        let mut connection = Connection::start(&first).await;
+        if is_trusted {
+            connection.write("known_hosts", &trusted);
+        }
+        connection.change_key(&second, vec![certificate(&second, &authority)]);
+        if is_trusted {
+            connection.assert_accepted().await;
+            assert_eq!(
+                connection.verified(),
+                Some(second.public_key().key_data().clone())
+            );
+            // The host has proved itself with a certificate.
+            assert!(!connection.rotation_allowed.load(Ordering::Acquire));
+        } else {
+            connection.refusal().await;
+        }
+    }
+}

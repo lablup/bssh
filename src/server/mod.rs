@@ -256,23 +256,21 @@ impl BsshServer {
             );
         }
 
-        Ok(russh::server::Config {
-            keys,
-            preferred,
-            auth_rejection_time: Duration::from_secs(3),
-            auth_rejection_time_initial: Some(Duration::from_secs(0)),
-            max_auth_attempts: self.config.max_auth_attempts as usize,
-            inactivity_timeout: self.config.idle_timeout(),
-            maximum_packet_size,
-            window_size,
-            // TCP_NODELAY on accepted sockets, matching OpenSSH. russh
-            // defaults this off, which leaves Nagle's algorithm to interact
-            // with delayed ACKs: request/response SFTP traffic then stalls
-            // ~40 ms per round trip, and paramiko's read prefetch hangs
-            // outright (issue #227).
-            nodelay: true,
-            ..Default::default()
-        })
+        let mut config = russh::server::Config::default();
+        config.keys = keys;
+        config.preferred = preferred;
+        config.auth_rejection_time = Duration::from_secs(3);
+        config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+        config.max_auth_attempts = self.config.max_auth_attempts as usize;
+        config.inactivity_timeout = self.config.idle_timeout();
+        config.maximum_packet_size = maximum_packet_size;
+        config.window_size = window_size;
+        // TCP_NODELAY on accepted sockets, matching OpenSSH. russh defaults
+        // this off, which leaves Nagle's algorithm to interact with delayed
+        // ACKs: request/response SFTP traffic then stalls ~40 ms per round
+        // trip, and paramiko's read prefetch hangs outright (issue #227).
+        config.nodelay = true;
+        Ok(config)
     }
 
     /// Internal method to run the server on an address.
@@ -696,6 +694,23 @@ mod tests {
             .build_russh_config()
             .expect("config should build with a valid host key");
         assert_eq!(russh_config.maximum_packet_size, 4096);
+    }
+
+    /// Each exchange with one of the large groups costs the server much time,
+    /// and a client can have it start one without a login.
+    #[test]
+    fn large_groups_are_not_offered() {
+        let key = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_keys/ssh_host_ed25519_key"
+        );
+        let config = ServerConfig::builder().host_key(key).build();
+        let config = BsshServer::new(config).build_russh_config().unwrap();
+        let names: Vec<_> = config.preferred.kex.iter().map(AsRef::as_ref).collect();
+        assert!(names.contains(&"curve25519-sha256"), "{names:?}");
+        for group in ["group15", "group16", "group17", "group18"] {
+            assert!(!names.iter().any(|name| name.contains(group)), "{names:?}");
+        }
     }
 
     #[test]

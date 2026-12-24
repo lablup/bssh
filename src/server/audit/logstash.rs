@@ -211,7 +211,10 @@ impl LogstashExporter {
                 );
             }
 
-            let config = ClientConfig::builder()
+            let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+            let config = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("this provider supports the default versions")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
 

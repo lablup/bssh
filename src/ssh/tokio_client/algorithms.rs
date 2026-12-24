@@ -194,6 +194,27 @@ pub(crate) fn resolve_macs(values: &[String]) -> Result<Vec<mac::Name>, String> 
     )
 }
 
+/// The default key exchange algorithms of the client: those of russh, with
+/// groups 16 and 18 before group 14, where OpenSSH has them. Without these, a
+/// server that accepts only larger groups could not be reached. russh leaves
+/// them out because of their cost for a server, which bssh-server avoids by
+/// using the list of russh. Groups 15 and 17 are not in the default of OpenSSH
+/// and stay selectable with `KexAlgorithms`.
+pub(crate) fn default_kex_algorithms() -> &'static [kex::Name] {
+    static DEFAULTS: LazyLock<Vec<kex::Name>> = LazyLock::new(|| {
+        let large_groups = [kex::DH_G16_SHA512, kex::DH_G18_SHA512];
+        let mut names = russh::Preferred::DEFAULT.kex.to_vec();
+        names.retain(|name| !large_groups.contains(name));
+        let position = names
+            .iter()
+            .position(|name| *name == kex::DH_G14_SHA256)
+            .unwrap_or(names.len());
+        names.splice(position..position, large_groups);
+        names
+    });
+    &DEFAULTS
+}
+
 pub(crate) fn resolve_kex(values: &[String]) -> Result<Vec<kex::Name>, String> {
     let extensions = [
         kex::EXTENSION_SUPPORT_AS_CLIENT,
@@ -201,8 +222,7 @@ pub(crate) fn resolve_kex(values: &[String]) -> Result<Vec<kex::Name>, String> {
         kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
         kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
     ];
-    let defaults = russh::Preferred::DEFAULT
-        .kex
+    let defaults = default_kex_algorithms()
         .iter()
         .filter(|value| !extensions.contains(value))
         .cloned()
@@ -502,6 +522,33 @@ mod tests {
             [kex::MLKEM768X25519_SHA256, kex::SNTRUP761X25519_SHA512]
         );
         assert!(!supported_kex_names().iter().any(|value| value == "none"));
+    }
+
+    #[test]
+    fn default_kex_has_the_large_groups_of_openssh() {
+        let names = |values: &[kex::Name]| -> Vec<String> {
+            values
+                .iter()
+                .map(|value| value.as_ref().to_string())
+                .filter(|name| name.starts_with("diffie-hellman-"))
+                .collect()
+        };
+        let expected = [
+            "diffie-hellman-group-exchange-sha256",
+            "diffie-hellman-group16-sha512",
+            "diffie-hellman-group18-sha512",
+            "diffie-hellman-group14-sha256",
+        ];
+        assert_eq!(names(default_kex_algorithms()), expected);
+        // The other groups can be added.
+        let resolved = resolve_kex(&["+diffie-hellman-group15-sha512".to_string()]).unwrap();
+        assert_eq!(names(&resolved)[..4], expected);
+        assert_eq!(names(&resolved)[4..], ["diffie-hellman-group15-sha512"]);
+        for group in 14..=18 {
+            let name = |hash| format!("diffie-hellman-group{group}-sha{hash}");
+            let supported = supported_kex_names();
+            assert!(supported.contains(&name(256)) || supported.contains(&name(512)));
+        }
     }
 
     #[test]
