@@ -153,6 +153,7 @@ pub struct MatchContext {
 - Parse configuration options within each block
 - Support both `Option Value` and `Option=Value` syntax
 - Validate options and enforce security rules
+- The table in `parser/options/support.rs` says how many values each keyword takes and whether one may be empty, as `readconf.c` does. It also has the keywords that distributions add to OpenSSH, which `-G` leaves out. Any other unknown keyword ends `-G`
 
 **Module Structure:**
 ```

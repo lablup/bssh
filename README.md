@@ -126,7 +126,7 @@ The 3.0 command-line contract gives these seven letters their OpenSSH meanings. 
 | Short flag | OpenSSH-compatible meaning | Long option for the former bssh meaning |
 |------------|----------------------------|------------------------------------------|
 | `-N` | Do not execute a remote command | `--no-prefix` |
-| `-f` | Go to the background after authentication | `--filter` |
+| `-f` | Go to the background after authentication. The output of the command still appears | `--filter` |
 | `-C` | Enable SSH compression | `--cluster` |
 | `-A` | Enable authentication-agent forwarding | `--use-agent` |
 | `-S path` | Select the multiplexing `ControlPath` | `--sudo-password` |
@@ -205,7 +205,8 @@ bssh -J "jump1@proxy1,jump2@proxy2" user@final-destination
 # Jump host with custom port
 bssh -J admin@bastion:2222 user@internal-host
 
-# IPv6 jump host. The brackets are needed: without them, the last group could be a port
+# IPv6 jump host. The brackets are needed: without them, the last group could be a port.
+# An address may have a zone, as in [fe80::1%eth0]
 bssh -J "[2001:db8::1]:22" user@destination
 
 # Combine with cluster operations
@@ -1280,7 +1281,9 @@ Host web.secure.prod.example.com
 
 ### Using SSH Config with bssh
 
-A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces.
+A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces. An empty value such as `User ""` is an error too, except for keywords where OpenSSH allows it. `LocalForward` and `RemoteForward` take the listener and the target as two words, as in `LocalForward 8080 internal-server:80`. Only `RemoteForward` may leave out the target, which makes it a dynamic forward.
+
+Keywords that the OpenSSH packages of Linux distributions and macOS add, such as `GSSAPIKexAlgorithms`, are known, but have no effect in bssh. `bssh -G` leaves them out.
 
 ```bash
 # Use default SSH config (~/.ssh/config)
@@ -1302,7 +1305,7 @@ bssh -F ~/.ssh/prod-config --cluster production upload app.tar.gz /opt/
 Options:
   -H, --hosts <HOSTS>                     Comma-separated list of hosts (user@host:port format)
   -C                                      Enable SSH compression
-  -f                                      Go to background after authentication
+  -f                                      Go to background after authentication; the output still appears
   --cluster <CLUSTER>                     Cluster name from configuration file
   --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
   --exclude <HOSTS>                       Exclude hosts from target list (comma-separated, supports wildcards)

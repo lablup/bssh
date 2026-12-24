@@ -49,7 +49,12 @@ Do not execute a remote command. This is normally used with port forwarding.
 .TP
 .BR \-f
 Go to the background after authentication. Authentication and requested
-forward setup complete before the foreground process exits.
+forward setup complete before the foreground process exits. The output of the
+command still goes where bssh was started, so a program that reads it to the end
+waits for the command. Messages of bssh appear there only with
+.B \-v
+and without
+.BR \-E .
 
 .TP
 .BR \-C
@@ -263,7 +268,7 @@ Hostlist expressions (range expansion):
 .IP \[bu] 2
 -H "^/path/to/hostfile" \[->] read hosts from file
 .PP
-IPv6 address literals must be enclosed in brackets. A bracket group is interpreted as IPv6 only when its complete contents are a syntactically valid IPv6 address; numeric groups such as [1] and [1-3] remain hostlist ranges. Bare forms such as ::1 are rejected with guidance to use [::1], because a trailing numeric IPv6 segment cannot otherwise be distinguished from a port.
+IPv6 address literals must be enclosed in brackets. They may have a zone, as in [fe80::1%eth0]. A bracket group is interpreted as IPv6 only when its complete contents are a syntactically valid IPv6 address; numeric groups such as [1] and [1-3] remain hostlist ranges. Bare forms such as ::1 are rejected with guidance to use [::1], because a trailing numeric IPv6 segment cannot otherwise be distinguished from a port.
 .RE
 
 .TP
@@ -708,6 +713,22 @@ is an error. A value with spaces needs quotes, and the entries of a list such as
 .B Ciphers
 are separated by commas without spaces. The same applies to
 .BR \-o .
+.PP
+An empty value, such as
+.IR "User \(dq\(dq" ,
+is an error, except for keywords where OpenSSH allows it.
+.B LocalForward
+and
+.B RemoteForward
+take the listener and the target as two words. Only
+.B RemoteForward
+may leave out the target, which makes it a dynamic forward.
+.PP
+Keywords that the OpenSSH packages of Linux distributions and macOS add, such as
+.BR GSSAPIKexAlgorithms ,
+are known, but have no effect.
+.B \-G
+leaves them out.
 
 .SS Connection Options
 .TP
