@@ -2182,7 +2182,7 @@ impl Client {
         server_check: ServerCheckMethod,
         ssh_config: &SshConnectionConfig,
     ) -> Result<Self, super::Error> {
-        connect_again_once(|| {
+        connect_again_once(&addr.hostname(), || {
             Self::connect_once(
                 &addr,
                 username,
@@ -2422,7 +2422,7 @@ impl Client {
         let (policy_host, policy_port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
         let policy = KnownHostRuntimePolicy::unconfigured(username, &policy_host, policy_port);
         let config = Arc::new(config);
-        connect_again_once(|| {
+        connect_again_once(&policy_host, || {
             Self::connect_with_config_inner(
                 &addr,
                 username,

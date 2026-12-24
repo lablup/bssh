@@ -46,6 +46,10 @@ pub enum Mode {
     HangUpOnCode,
     /// Closes the connection when it receives a key. Offers no codes.
     HangUpOnKey,
+    /// Accepts any password and then requires a public key.
+    PasswordThenKey,
+    /// Never answers when a key is offered.
+    Silent,
 }
 
 #[derive(Clone)]
@@ -92,7 +96,12 @@ impl server::Handler for TestServer {
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
         self.log(format!("password {password}"));
-        Ok(if password == "fallback" {
+        Ok(if self.mode == Mode::PasswordThenKey {
+            Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
+                partial_success: true,
+            }
+        } else if password == "fallback" {
             Auth::Accept
         } else if self.mode == Mode::PasswordAgain {
             Auth::Reject {
@@ -109,6 +118,10 @@ impl server::Handler for TestServer {
         _user: &str,
         _offer: server::PublicKeyOffer<'_>,
     ) -> anyhow::Result<Auth> {
+        if self.mode == Mode::Silent {
+            self.log("offer");
+            std::future::pending::<()>().await;
+        }
         Ok(Auth::Accept)
     }
 
@@ -127,7 +140,7 @@ impl server::Handler for TestServer {
                 )),
                 partial_success: true,
             }),
-            Mode::AcceptKey => Ok(Auth::Accept),
+            Mode::AcceptKey | Mode::PasswordThenKey => Ok(Auth::Accept),
             Mode::HangUpOnKey => anyhow::bail!("hang up"),
             _ => Ok(Auth::reject()),
         }
@@ -191,6 +204,17 @@ impl server::Handler for TestServer {
             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh).await;
         });
         Ok(())
+    }
+
+    /// Accepts the request without listening.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _session: &mut Session,
+    ) -> anyhow::Result<bool> {
+        self.log(format!("forward {address}:{port}"));
+        Ok(true)
     }
 
     async fn pty_request(

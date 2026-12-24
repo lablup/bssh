@@ -370,6 +370,16 @@ impl AuthMethod {
         }
     }
 
+    /// The error of a refusal, if this sends a password or answers that are known
+    /// without asking the user. A second connection would send them again.
+    fn refusal_of_known_secret(&self) -> Option<super::Error> {
+        match self {
+            Self::Password(_) => Some(super::Error::PasswordWrong),
+            Self::KeyboardInteractive(_) => Some(super::Error::KeyboardInteractiveAuthFailed),
+            _ => None,
+        }
+    }
+
     /// Whether one entry of the plan stands for every key of the agent.
     fn tries_all_agent_keys(&self) -> bool {
         #[cfg(not(target_os = "windows"))]
@@ -1036,6 +1046,7 @@ pub(super) struct AgentHistory {
     ///
     /// Neither the agent nor a key file is asked for them again: a declined
     /// `confirm` question must not be followed by a signature from the same key.
+    /// This includes the connection to the same server before this one.
     declined: HashSet<KeyData>,
     /// The agent let a request time out and has not answered since.
     #[cfg(not(target_os = "windows"))]
@@ -1069,6 +1080,7 @@ fn note_declined(history: &mut AgentHistory, key: &KeyData, error: &super::Error
         tracing::debug!("The agent did not approve the use of a key: {error}");
         history.unresponsive |= matches!(error, super::Error::AgentSignerTimeout { .. });
         history.declined.insert(key.clone());
+        super::login_wait::note_declined_key(key);
     }
 }
 
@@ -1738,6 +1750,7 @@ pub(super) async fn authenticate_with_prompter<H: Handler>(
     prompter: Arc<dyn LoginPrompter>,
 ) -> Result<(), super::Error> {
     let mut session = AuthSession::new(prompter);
+    session.agent.declined = super::login_wait::declined_keys();
     let (auth, skipped) = split_skipped(auth);
     let Err(error) = run_plan(handle, username, auth, &mut session).await else {
         return Ok(());
@@ -1813,7 +1826,14 @@ async fn run_plan<H: Handler>(
             {
                 attempted_identities.push(identity);
             }
-            let result = authenticate_single(handle, username, method, session).await;
+            let refusal = method.refusal_of_known_secret();
+            let result = match refusal {
+                Some(error) if session.was_refused(&plan[index]) => {
+                    tracing::info!("Not trying {label} again, which the server has refused");
+                    Err(error)
+                }
+                _ => authenticate_single(handle, username, method, session).await,
+            };
             if !attempted.contains(&label)
                 && !matches!(
                     result,
@@ -1838,7 +1858,14 @@ async fn run_plan<H: Handler>(
                     still_required = Some(remaining.join(","));
                     continue 'plan;
                 }
-                Ok(AttemptOutcome::Rejected { reason, .. }) => reason,
+                Ok(AttemptOutcome::Rejected { reason, .. }) => {
+                    // A server that hung up instead has not said what it thinks.
+                    if plan[index].refusal_of_known_secret().is_some() && !session.is_disconnected()
+                    {
+                        session.note_refused(&plan[index]);
+                    }
+                    reason
+                }
                 Err(error) => error,
             };
             if !is_retryable_rejection(&error) || (is_single && still_required.is_none()) {
@@ -2082,15 +2109,18 @@ async fn authenticate_single<H: Handler>(
             }
 
             ensure_usable(session, cpubk.key_data())?;
+            let mut signer = BoundedAgentSigner {
+                signer: &mut agent,
+                action: "sign public key",
+            };
             let result = handle
                 .authenticate_publickey_with(
                     username,
                     cpubk.clone(),
                     handle.best_supported_rsa_hash().await?.flatten(),
-                    &mut agent,
+                    &mut signer,
                 )
                 .await
-                .map_err(super::Error::from)
                 .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
             Ok(session.record_key(result, cpubk.key_data()))
         }
@@ -2113,24 +2143,30 @@ async fn authenticate_single<H: Handler>(
                 if ensure_usable(session, public_key.key_data()).is_err() {
                     continue;
                 }
+                let mut signer = BoundedAgentSigner {
+                    signer: &mut agent,
+                    action: "sign public key",
+                };
                 let result = handle
                     .authenticate_publickey_with(
                         username,
                         public_key.clone(),
                         handle.best_supported_rsa_hash().await?.flatten(),
-                        &mut agent,
+                        &mut signer,
                     )
                     .await
-                    .map_err(super::Error::from)
                     .inspect_err(|error| {
                         note_declined(&mut session.agent, public_key.key_data(), error)
                     });
 
-                if let Ok(result) = result {
-                    match session.record_key(result, public_key.key_data()) {
+                match result {
+                    Ok(result) => match session.record_key(result, public_key.key_data()) {
                         AttemptOutcome::Rejected { remaining, .. } => last_answer = Some(remaining),
                         outcome => return Ok(outcome),
-                    }
+                    },
+                    // A late reply would be taken for the one to the next key.
+                    Err(error @ super::Error::AgentSignerTimeout { .. }) => return Err(error),
+                    Err(_) => {}
                 }
             }
 
@@ -2682,6 +2718,74 @@ mod policy_execution_tests {
             "{error:?}"
         );
         task.abort();
+    }
+
+    /// An agent that takes long has probably asked its user, and there is no
+    /// second connection after a question.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_slow_agent_counts_as_a_question_with_every_agent_method() {
+        use super::super::login_wait::{connect_again_once, has_asked};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let socket = directory.path().join("agent");
+        let key = write_key(&directory.path().join("key"));
+        let public_path = directory.path().join("key.pub");
+        std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
+        let blob = key.public_key().to_bytes().unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let agent = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                while let Ok(length) = stream.read_u32().await {
+                    let mut request = vec![0; length as usize];
+                    stream.read_exact(&mut request).await.unwrap();
+                    let mut reply = vec![5];
+                    match request[0] {
+                        // SSH_AGENTC_REQUEST_IDENTITIES
+                        11 => {
+                            reply = vec![12, 0, 0, 0, 1];
+                            reply.extend((blob.len() as u32).to_be_bytes());
+                            reply.extend(&blob);
+                            reply.extend([0; 4]);
+                        }
+                        // SSH_AGENTC_SIGN_REQUEST
+                        13 => tokio::time::sleep(std::time::Duration::from_millis(1200)).await,
+                        _ => {}
+                    }
+                    stream.write_u32(reply.len() as u32).await.unwrap();
+                    stream.write_all(&reply).await.unwrap();
+                }
+            }
+        });
+        let _socket = crate::test_helpers::EnvGuard::set("SSH_AUTH_SOCK", &socket);
+        for method in [
+            AuthMethod::with_agent(),
+            AuthMethod::with_public_key_file(&public_path),
+            AuthMethod::AgentWithPolicy {
+                accepted_algorithms: Vec::new(),
+            },
+        ] {
+            let (address, task) = start_server(ScriptedAuthServer {
+                attempts: Arc::default(),
+                key_names: HashMap::new(),
+                accepted_key: None,
+                accepted_certificate: None,
+            })
+            .await;
+            let asked = connect_again_once("host", || async {
+                let mut handle = connect(address).await;
+                let (user, end) = ("user".to_string(), ConnectionEnd::default());
+                let result = authenticate(&mut handle, &user, method.clone(), end).await;
+                assert!(result.is_err());
+                Ok::<_, super::super::Error>(has_asked())
+            });
+            assert!(asked.await.unwrap(), "{method:?}");
+            task.abort();
+        }
+        agent.abort();
     }
 
     #[tokio::test]

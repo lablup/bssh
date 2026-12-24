@@ -21,7 +21,7 @@
 //! it ended while the login waited for its turn, and the user was not asked
 //! anything for it yet, everything is connected a second time with the turn
 //! kept. An answer therefore never reaches another connection than the one that
-//! asked for it.
+//! asked for it. What a server or the agent has refused is not tried again.
 //!
 //! russh (0.66 and 0.67) does not read the connection between a request of the
 //! server for answers or a signature and the reply to it. For
@@ -29,10 +29,16 @@
 //! `AddKeysToAgent ask`, the end of the connection therefore shows only after
 //! the answer. The wait is then named as a possible cause.
 
+use std::collections::HashSet;
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use russh::keys::ssh_key::public::KeyData;
+
+use super::authentication::AuthMethod;
 use super::login_prompt::{PromptTurn, lock_auth_prompt};
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// A server that hangs up this soon after its last answer, or after the login
 /// has started, refuses the login. A time limit ends it later.
@@ -41,6 +47,9 @@ const REFUSAL: Duration = Duration::from_secs(1);
 const NOTABLE_WAIT: Duration = Duration::from_secs(1);
 /// How long russh may take from closing a connection to telling why.
 const REASON_DELAY: Duration = Duration::from_secs(1);
+/// How long the second connection may take to its first question before other
+/// hosts may ask. A server that does not answer would otherwise stop them all.
+const KEPT_TURN: Duration = Duration::from_secs(10);
 /// Banners remembered per login, so that a server cannot use up the memory.
 const MAX_BANNERS: usize = 16;
 
@@ -143,7 +152,7 @@ impl Drop for EndOnDrop {
 #[derive(Default)]
 struct Login {
     state: Mutex<State>,
-    banners: Arc<Mutex<Vec<Banner>>>,
+    banners: Arc<Banners>,
 }
 
 #[derive(Default)]
@@ -160,6 +169,34 @@ struct State {
     kept: Option<PromptTurn>,
     /// The wait that ended the first connection.
     first_wait: Option<Duration>,
+    /// How many connections were authenticated so far: one for each jump host
+    /// and one for the destination. It starts over with the second connection.
+    servers: usize,
+    /// For each of these servers.
+    refusals: Vec<Refusals>,
+}
+
+/// What the second connection to a server must not try again.
+#[derive(Default)]
+struct Refusals {
+    /// Passwords and prepared answers that the server refused, because every
+    /// attempt may count towards the lockout of the account. The number tells how
+    /// many methods it had accepted before: a server may want the password only
+    /// after a key.
+    methods: Vec<(usize, AuthMethod)>,
+    /// Key pairs whose use the agent did not approve.
+    declined_keys: HashSet<KeyData>,
+}
+
+impl State {
+    /// For the server that is being authenticated to.
+    fn refusals(&mut self) -> &mut Refusals {
+        let index = self.servers.saturating_sub(1);
+        if self.refusals.len() <= index {
+            self.refusals.resize_with(index + 1, Refusals::default);
+        }
+        &mut self.refusals[index]
+    }
 }
 
 /// Counts the time until it is dropped as waiting, also when the wait is given up.
@@ -224,7 +261,39 @@ pub(super) fn start_authentication(end: ConnectionEnd) {
         state.connection = end;
         state.last_answer = Some(Instant::now());
         state.waited = Duration::ZERO;
+        state.servers += 1;
     }
+}
+
+/// The server refused `method` after it had accepted `accepted` others.
+pub(super) fn note_refused(accepted: usize, method: &AuthMethod) {
+    if let Some(login) = current() {
+        let mut state = login.state();
+        state.refusals().methods.push((accepted, method.clone()));
+    }
+}
+
+pub(super) fn was_refused(accepted: usize, method: &AuthMethod) -> bool {
+    current().is_some_and(|login| {
+        let mut state = login.state();
+        let mut refused = state.refusals().methods.iter();
+        refused.any(|(after, refused)| *after == accepted && refused == method)
+    })
+}
+
+/// The agent did not approve the use of `key`.
+#[cfg(any(test, not(target_os = "windows")))]
+pub(super) fn note_declined_key(key: &KeyData) {
+    if let Some(login) = current() {
+        login.state().refusals().declined_keys.insert(key.clone());
+    }
+}
+
+/// The keys that the agent declined for this server on the first connection.
+pub(super) fn declined_keys() -> HashSet<KeyData> {
+    current()
+        .map(|login| login.state().refusals().declined_keys.clone())
+        .unwrap_or_default()
 }
 
 /// The server answered an attempt.
@@ -259,6 +328,12 @@ pub(super) fn note_possible_question(started: Instant) {
 pub(super) async fn count_wait<T>(turn: impl Future<Output = T>) -> T {
     let _waiting = current().map(|login| Waiting(login, Instant::now()));
     turn.await
+}
+
+/// Whether the user was, or may have been, asked something for this login.
+#[cfg(test)]
+pub(super) fn has_asked() -> bool {
+    current().is_some_and(|login| login.state().asked)
 }
 
 /// Whether the turn is held for the second connection and nobody is asked.
@@ -322,16 +397,17 @@ pub(super) async fn explain_lost_connection(error: super::Error) -> super::Error
     }
 }
 
-#[derive(Debug)]
-struct Banner {
-    server: (String, u16),
-    text: String,
+/// The banners shown for a login, as hashes, because they can be long.
+#[derive(Debug, Default)]
+struct Banners {
+    hasher: RandomState,
+    shown: Mutex<Vec<u64>>,
 }
 
 /// Shows the banner of a server once, although it is sent on each connection.
 #[derive(Debug, Clone)]
 pub(super) struct ShownBanners {
-    shown: Arc<Mutex<Vec<Banner>>>,
+    banners: Arc<Banners>,
     is_first_connection: bool,
 }
 
@@ -341,26 +417,23 @@ impl ShownBanners {
         let login = current()?;
         let is_first_connection = login.state().first_wait.is_none();
         Some(Self {
-            shown: Arc::clone(&login.banners),
+            banners: Arc::clone(&login.banners),
             is_first_connection,
         })
     }
 
     /// Whether `text` was not shown on the connection before this one.
     pub(super) fn is_new(&self, host: &str, port: u16, text: &str) -> bool {
-        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let banner = self.banners.hasher.hash_one((host, port, text));
+        let shown = self.banners.shown.lock();
+        let mut shown = shown.unwrap_or_else(PoisonError::into_inner);
         if self.is_first_connection {
             if shown.len() < MAX_BANNERS {
-                shown.push(Banner {
-                    server: (host.to_string(), port),
-                    text: text.to_string(),
-                });
+                shown.push(banner);
             }
             return true;
         }
-        !shown.iter().any(|banner| {
-            (banner.server.0.as_str(), banner.server.1) == (host, port) && banner.text == text
-        })
+        !shown.contains(&banner)
     }
 }
 
@@ -395,16 +468,25 @@ impl ConnectError for anyhow::Error {
     }
 }
 
-/// Run `connect`, which connects one destination, and run it a second time if
-/// the server hung up while the login waited for its turn to ask.
+/// Run `connect`, which connects `host`, and run it a second time if the server
+/// hung up while the login waited for its turn to ask.
+///
+/// The second run has the turn from its start, but only for [`KEPT_TURN`]. After
+/// that it waits like everybody else if it has to ask.
 ///
 /// Inside of another call this only runs `connect`: a jump host is not connected
 /// again by itself.
-pub(crate) async fn connect_again_once<T, E, Fut>(connect: impl Fn() -> Fut) -> Result<T, E>
+pub(crate) async fn connect_again_once<T, E, Fut>(
+    host: &str,
+    connect: impl Fn() -> Fut,
+) -> Result<T, E>
 where
     E: ConnectError,
     Fut: Future<Output = Result<T, E>>,
 {
+    // On the heap, because calls are nested and each one connects in several
+    // places. Their size would multiply and use up the stack of a thread.
+    let connect = || Box::pin(connect());
     if current().is_some() {
         return connect().await;
     }
@@ -413,9 +495,21 @@ where
         let mut result = connect().await;
         let is_kept = login.state().kept.is_some();
         if result.is_err() && is_kept {
-            tracing::info!("The server hung up while the login waited; connecting again");
-            result = connect().await;
             let waited = login.state().first_wait.unwrap_or_default();
+            tracing::info!(
+                "{} hung up while the login waited {} s for its turn to ask; connecting again",
+                escape_field(host),
+                waited.as_secs()
+            );
+            login.state().servers = 0;
+            let mut second = connect();
+            result = match tokio::time::timeout(KEPT_TURN, &mut second).await {
+                Ok(result) => result,
+                Err(_) => {
+                    login.state().kept = None;
+                    second.await
+                }
+            };
             result = result.map_err(|error| error.after_second_connection(waited));
         }
         // Others may ask now, even if the second connection did not.
@@ -427,4 +521,4 @@ where
 
 #[cfg(test)]
 #[path = "login_wait_tests.rs"]
-mod tests;
+pub(crate) mod tests;

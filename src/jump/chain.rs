@@ -306,7 +306,7 @@ impl JumpHostChain {
             )
             .await
         } else {
-            connect_again_once(|| {
+            connect_again_once(destination_host, || {
                 self.connect_through_jumps(
                     destination_host,
                     destination_port,

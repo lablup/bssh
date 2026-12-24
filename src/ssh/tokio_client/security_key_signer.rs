@@ -734,7 +734,7 @@ mod tests {
         let holder = tokio::spawn(async move { holder.sign_blob(vec![1]).await });
         provider.wait_for_calls(1).await;
 
-        let login = connect_again_once(|| async {
+        let login = connect_again_once("host", || async {
             let end = ConnectionEnd::default();
             start_authentication(end.clone());
             gated_signer(&provider).sign_blob(vec![2]).await?;

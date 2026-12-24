@@ -21,14 +21,20 @@
 #![cfg(unix)]
 
 use std::io::{Read as _, Write as _};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::PrivateKey;
 use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::{KeypairData, SkEd25519};
+use russh::keys::ssh_key::public::{Ed25519PublicKey, SkEd25519 as SkEd25519Public};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpListener;
 
 #[path = "common/door.rs"]
 mod door;
@@ -200,6 +206,93 @@ async fn a_banner_is_shown_once() {
     assert_eq!(shown, 1, "{terminal}");
 }
 
+/// Every refusal may count towards the lockout of the account. A password that
+/// the server has accepted is needed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_password_is_not_sent_again() {
+    const PASSPHRASE: &str = "Enter passphrase for key ";
+    let extra = "    IdentityFile ~/id\n    IdentitiesOnly yes\n    PreferredAuthentications password,publickey";
+    let cases: [(Mode, &[&str]); 2] = [
+        (Mode::AcceptKey, &["password wrong", "key", "exec"]),
+        (
+            Mode::PasswordThenKey,
+            &["password wrong", "password wrong", "key", "exec"],
+        ),
+    ];
+    let runs = cases.map(|(mode, expected)| async move {
+        let hosts = Hosts::new(mode, &[Fate::HangUpWhenQuiet], extra).await;
+        write_encrypted_key(&hosts.work, &new_key());
+        let replies = vec![
+            ("Enter SSH password", Reply::Type("wrong\n")),
+            hosts.answer_first_after_hang_up(),
+            (PASSPHRASE, Reply::Type("secret\n")),
+        ];
+        let args = [
+            &["-v", "-E", "log", "--password", "-H", "a,b", "--stream"][..],
+            &["--require-all-success", "true"],
+        ];
+        let command = hosts.work.command(&args.concat());
+        let (success, terminal) = hosts.work.run_command_on_tty(command, replies).await;
+        assert!(success, "{terminal}");
+        assert_eq!(hosts.door.connections(), 2, "{terminal}");
+        assert_eq!(events(&hosts.second), expected, "{terminal}");
+        // Only `-v` tells.
+        let log = std::fs::read_to_string(hosts.work.root.join("log")).unwrap();
+        let told = log
+            .matches(" for its turn to ask; connecting again")
+            .count();
+        assert_eq!(told, 1, "{log}");
+    });
+    futures::future::join_all(runs).await;
+}
+
+/// The server hangs up, and then lets the second login wait for an answer that
+/// never comes. The others go on asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_login_without_an_answer_does_not_stop_the_other_hosts() {
+    const LAST: &str = "(tester@cee) Code: ";
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    let (port, log) = start_server(Mode::Code).await;
+    let (silent, silent_log) = start_server(Mode::Silent).await;
+    let door = Door::new(port, &[Fate::HangUpWhenQuiet, Fate::ForwardTo(silent)]).await;
+    let (last, last_log) = start_server(Mode::Code).await;
+    let last_door = Door::new(last, &[]).await;
+    let extra = format!(
+        "{ONLY_PASSWORD}\n    IdentityFile ~/id\n    IdentitiesOnly yes\nHost c\n    Port {}\n    HostKeyAlias cee",
+        last_door.port
+    );
+    let hosts = Hosts::with(work, door, log, &extra).await;
+    let has = |log: &Log, event: &'static str| {
+        let log = Arc::clone(log);
+        move || events(&log).iter().any(|logged| logged == event)
+    };
+    // `c` waits behind `b`.
+    let (ended, last_waits) = (hosts.door.clone(), has(&last_log, "start"));
+    let both_wait = move || {
+        if ended.closed() >= 1 {
+            last_door.open();
+        }
+        last_waits()
+    };
+    let replies = vec![
+        hosts.answer_first_when(both_wait, "123456\n"),
+        (LAST, Reply::Type("123456\n")),
+        // The echo of the line feed after the answer.
+        ("\n", Reply::When(Box::new(has(&last_log, "exec")), "\x03")),
+    ];
+    let args = ["-H", "a,b,c", "--stream", "--batch", "true"];
+    let output = hosts
+        .work
+        .run_in_shell(terminal::RUN_CLIENT, &args, replies)
+        .await;
+    assert_eq!(events(&silent_log), ["offer"], "{output}");
+    let expected = ["start", "code 123456", "exec"];
+    assert_eq!(events(&last_log), expected, "{output}");
+    assert!(output.contains("status=130\r\n"), "{output}");
+    assert_eq!(hosts.door.connections(), 2, "{output}");
+}
+
 /// Whether the server refuses the second connection, does not answer it, or
 /// hangs up at the question, there is no third one.
 #[tokio::test(flavor = "multi_thread")]
@@ -276,30 +369,69 @@ async fn a_code_asked_too_late_names_the_wait_as_a_possible_cause() {
     assert_eq!(terminal.matches(ADVICE).count(), 1, "{terminal}");
 }
 
-/// Serve an agent that holds no key and refuses everything else.
-fn start_empty_agent(work: &mut Workspace) {
+/// Serve an agent that holds `key`, if there is one, and refuses everything else
+/// at once. Returns the number of signatures it was asked for.
+fn start_refusing_agent(work: &mut Workspace, key: Option<&PrivateKey>) -> Arc<AtomicUsize> {
     let socket = work.root.join("agent.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     work.agent = Some(socket);
+    // SSH_AGENT_IDENTITIES_ANSWER
+    let mut identities = vec![12, 0, 0, 0, u8::from(key.is_some())];
+    if let Some(key) = key {
+        for field in [&key.public_key().to_bytes().unwrap()[..], b"key"] {
+            identities.extend((field.len() as u32).to_be_bytes());
+            identities.extend(field);
+        }
+    }
+    let signatures = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&signatures);
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let (identities, count) = (identities.clone(), Arc::clone(&count));
             std::thread::spawn(move || {
                 let mut length = [0; 4];
                 while stream.read_exact(&mut length).is_ok() {
                     let mut request = vec![0; u32::from_be_bytes(length) as usize];
                     stream.read_exact(&mut request).unwrap();
-                    let reply: &[u8] = match request[0] {
+                    let reply = match request[0] {
                         // SSH_AGENTC_REQUEST_IDENTITIES
-                        11 => &[0, 0, 0, 5, 12, 0, 0, 0, 0],
-                        _ => &[0, 0, 0, 1, 5],
+                        11 => &identities[..],
+                        // SSH_AGENTC_SIGN_REQUEST
+                        13 => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            &[5]
+                        }
+                        _ => &[5],
                     };
-                    if stream.write_all(reply).is_err() {
+                    let mut message = (reply.len() as u32).to_be_bytes().to_vec();
+                    message.extend(reply);
+                    if stream.write_all(&message).is_err() {
                         return;
                     }
                 }
             });
         }
     });
+    signatures
+}
+
+/// The user of the agent has said no, which holds for the second connection too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_declined_a_key_is_not_asked_again() {
+    let mut work = Workspace::new();
+    let signatures = start_refusing_agent(&mut work, Some(&new_key()));
+    let (port, log) = start_server(Mode::Code).await;
+    let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+    let hosts = Hosts::with(work, door, log, ONLY_PASSWORD).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (PASSWORD, Reply::Type("fallback\n")),
+    ];
+    let (success, terminal) = hosts.run(replies).await;
+    assert!(success, "{terminal}");
+    assert_eq!(hosts.door.connections(), 2, "{terminal}");
+    // Once for each host.
+    assert_eq!(signatures.load(Ordering::SeqCst), 2, "{terminal}");
 }
 
 /// The same for a question while the server waits for a signature.
@@ -307,7 +439,7 @@ fn start_empty_agent(work: &mut Workspace) {
 async fn a_question_before_a_signature_names_the_wait_as_a_possible_cause() {
     const QUESTION: &str = "to agent? [y/N] ";
     let mut work = Workspace::new();
-    start_empty_agent(&mut work);
+    start_refusing_agent(&mut work, None);
     work.write_key("id", &new_key());
     let (port, log) = start_server(Mode::AcceptKey).await;
     let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
@@ -323,6 +455,126 @@ async fn a_question_before_a_signature_names_the_wait_as_a_possible_cause() {
     assert_eq!(hosts.door.connections(), 1, "{terminal}");
     assert!(terminal.contains("may have closed"), "{terminal}");
     assert_eq!(terminal.matches(ADVICE).count(), 1, "{terminal}");
+}
+
+/// A security key provider whose key needs a PIN.
+const PIN_PROVIDER: &str = r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+struct sk_sign_response {
+    uint8_t flags; uint32_t counter;
+    uint8_t *sig_r; size_t sig_r_len; uint8_t *sig_s; size_t sig_s_len;
+};
+uint32_t sk_api_version(void) { return 0x000a0000; }
+int sk_enroll(void) { return -2; }
+int sk_load_resident_keys(void) { return -2; }
+int sk_sign(uint32_t alg, const uint8_t *data, size_t data_len,
+    const char *application, const uint8_t *key_handle, size_t key_handle_len,
+    uint8_t flags, const char *pin, void **options, struct sk_sign_response **out) {
+    struct sk_sign_response *response;
+    if (pin == NULL || strcmp(pin, "4321") != 0)
+        return -3; /* SSH_SK_ERR_PIN_REQUIRED */
+    if ((response = calloc(1, sizeof(*response))) == NULL ||
+        (response->sig_r = calloc(1, 64)) == NULL)
+        return -1;
+    response->sig_r_len = 64;
+    response->flags = flags;
+    *out = response;
+    return 0;
+}
+"#;
+
+/// The same for the PIN of a security key. Skipped without a C compiler.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_asked_too_late_names_the_wait_as_a_possible_cause() {
+    const PIN: &str = "Enter PIN for sk-ssh-ed25519@openssh.com key ";
+    let work = Workspace::new();
+    let source = work.write_private("provider.c", PIN_PROVIDER);
+    let compiled = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&work.root.join("provider.so"), &source])
+        .status();
+    if !compiled.is_ok_and(|status| status.success()) {
+        eprintln!("no working C compiler; skipping");
+        return;
+    }
+    // It verifies its user, but wants no touch, which would be a question itself.
+    let public = SkEd25519Public::new(Ed25519PublicKey([7; 32]), "ssh:");
+    let private = SkEd25519::new(public, 0x04, vec![1, 2, 3]).unwrap();
+    let key = PrivateKey::new(KeypairData::SkEd25519(private), "sk").unwrap();
+    work.write_key("id", &key);
+    let extra = format!(
+        "    PreferredAuthentications publickey\n    IdentityFile ~/id\n    IdentitiesOnly yes\n    SecurityKeyProvider {}",
+        work.root.join("provider.so").display()
+    );
+    let (port, log) = start_server(Mode::AcceptKey).await;
+    let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+    let hosts = Hosts::with(work, door, log, &extra).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (PIN, Reply::Type("4321\n")),
+    ];
+    let (success, terminal) = hosts.run(replies).await;
+    assert!(!success, "{terminal}");
+    assert_eq!(terminal.matches(PIN).count(), 1, "{terminal}");
+    assert_eq!(hosts.door.connections(), 1, "{terminal}");
+    assert!(terminal.contains("may have closed"), "{terminal}");
+    assert_eq!(terminal.matches(ADVICE).count(), 1, "{terminal}");
+}
+
+/// Two different ports that nobody uses.
+async fn unused_ports() -> [u16; 2] {
+    let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+    let listeners = [bind().await.unwrap(), bind().await.unwrap()];
+    listeners.map(|listener| listener.local_addr().unwrap().port())
+}
+
+/// Forwards belong to the connection that has logged in. `LocalCommand` uses
+/// them, because it runs before the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_start_once_and_work_on_the_second_connection() {
+    let work = Workspace::new();
+    let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = service.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = service.accept().await.unwrap();
+            client.write_all(b"hello\n").await.unwrap();
+        }
+    });
+    let [local, dynamic] = unused_ports().await;
+    write_script(
+        &work.root.join("use_forwards"),
+        &format!(
+            r#"#!/bin/bash
+exec 3<>/dev/tcp/127.0.0.1/{local} && read -r -t 20 line <&3 && echo "local $line" >> forwards
+exec 4<>/dev/tcp/127.0.0.1/{dynamic} && printf '\5\1\0' >&4 && echo "dynamic $(head -c 2 <&4 | od -An -tx1 | tr -d ' ')" >> forwards
+"#
+        ),
+    );
+    let extra = format!(
+        "{ONLY_PASSWORD}\n    LocalForward {local} 127.0.0.1:{target}\n    DynamicForward {dynamic}\n    RemoteForward 127.0.0.1:7777 127.0.0.1:{target}\n    ExitOnForwardFailure yes\n    PermitLocalCommand yes\n    LocalCommand ./use_forwards"
+    );
+    let (port, log) = start_server(Mode::Code).await;
+    let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+    let hosts = Hosts::with(work, door, log, &extra).await;
+    let replies = vec![
+        hosts.answer_first_after_hang_up(),
+        (PASSWORD, Reply::Type("fallback\n")),
+    ];
+    let (success, terminal) = hosts.run(replies).await;
+    assert!(success, "{terminal}");
+    assert_eq!(hosts.door.connections(), 2, "{terminal}");
+    let used = std::fs::read_to_string(hosts.work.root.join("forwards"));
+    assert_eq!(used.unwrap(), "local hello\ndynamic 0500\n", "{terminal}");
+    let expected = [
+        "password fallback",
+        "forward 127.0.0.1:7777",
+        "jump",
+        "exec",
+    ];
+    assert_eq!(events(&hosts.second), expected, "{terminal}");
 }
 
 /// A server that hangs up because it refused a key is not one that waited too
@@ -387,6 +639,8 @@ async fn a_chain_of_jump_hosts_is_connected_again_as_a_whole() {
             Mode::AcceptKey
         };
         let (hop, hop_log) = start_server(mode).await;
+        let hop_door = Door::new(hop, &[]).await;
+        hop_door.open();
         let (port, log) = start_server(Mode::Code).await;
         let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
         let hosts = Hosts::with(
@@ -394,7 +648,8 @@ async fn a_chain_of_jump_hosts_is_connected_again_as_a_whole() {
             door,
             log,
             &format!(
-                "{ONLY_PASSWORD}\n    ProxyJump hop\nHost hop\n    Port {hop}\n    HostKeyAlias hop\n    IdentityFile ~/id\n    IdentitiesOnly yes"
+                "{ONLY_PASSWORD}\n    ProxyJump hop\nHost hop\n    Port {}\n    HostKeyAlias hop\n    IdentityFile ~/id\n    IdentitiesOnly yes",
+                hop_door.port
             ),
         )
         .await;
@@ -421,13 +676,17 @@ async fn a_chain_of_jump_hosts_is_connected_again_as_a_whole() {
                 ),
             ]
         } else {
+            // Nothing of the first chain is left when the second one asks.
+            let first_chain = hop_door.clone();
+            let has_ended = move || first_chain.closed() == 1;
             vec![
                 hosts.answer_first_after_hang_up(),
-                (PASSWORD, Reply::Type("fallback\n")),
+                (PASSWORD, Reply::When(Box::new(has_ended), "fallback\n")),
             ]
         };
         let (success, terminal) = hosts.run(replies).await;
         let connections = if hop_asks { 1 } else { 2 };
+        assert_eq!(hop_door.connections(), connections, "{terminal}");
         assert_eq!(success, !hop_asks, "{terminal}");
         assert_eq!(hosts.door.connections(), connections, "{terminal}");
         let jumps = events(&hop_log).iter().filter(|e| *e == "jump").count();

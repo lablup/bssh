@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
@@ -51,7 +52,7 @@ async fn start_impatient_server(
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            // A second connection gets no answer at all.
+            // The second connection is closed at once.
             if count.fetch_add(1, Ordering::SeqCst) > 0 {
                 continue;
             }
@@ -82,21 +83,23 @@ async fn start_impatient_server(
     (port, connections)
 }
 
-/// OpenSSH just closes the connection when its time limit is over. Other servers
-/// send a message first.
-#[tokio::test]
-async fn a_hang_up_with_a_message_leads_to_a_second_connection_as_well() {
-    let hang_ups = [true, false].map(|sends_message| {
-        on_own_terminal(a_hang_up_leads_to_a_second_connection(sends_message))
-    });
-    futures::future::join_all(hang_ups).await;
-}
-
-async fn a_hang_up_leads_to_a_second_connection(sends_message: bool) {
+/// Connect to a server that hangs up while the login waits for its turn to ask
+/// for the passphrase of `id`. `connect` gets the port and the directory with
+/// that key and a `known_hosts` file. Returns the error of the login and the
+/// number of connections, of which the second is closed at once.
+pub(crate) async fn hang_up_while_waiting<T, E, Fut>(
+    sends_message: bool,
+    connect: impl FnOnce(u16, PathBuf) -> Fut,
+) -> (E, usize)
+where
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("id");
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let key = key.encrypt(&mut rand::rng(), "secret").unwrap();
+    let path = directory.path().join("id");
     std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
 
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -104,49 +107,61 @@ async fn a_hang_up_leads_to_a_second_connection(sends_message: bool) {
     let time_is_over = Arc::new(tokio::sync::Notify::new());
     let (port, connections) =
         start_impatient_server(host_key, sends_message, Arc::clone(&time_is_over)).await;
-    let turn = lock_auth_prompt().await;
-    let mut auth = AuthMethod::with_key_file_policy(&path, None, Vec::new());
-    if let AuthMethod::PrivateKeyFileWithPolicy {
-        allow_passphrase_prompt,
-        ..
-    } = &mut auth
-    {
-        *allow_passphrase_prompt = true;
-    }
-    // Any other method would write to the file of whoever runs the test.
+    // Unknown keys would be added to the file of whoever runs the test.
     let known_hosts = directory.path().join("known_hosts");
     std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {known}\n")).unwrap();
-    let check = ServerCheckMethod::with_accept_new_known_hosts_file(known_hosts.to_str().unwrap());
-    let login = tokio::spawn(on_this_terminal(async move {
-        let address = ("127.0.0.1", port);
-        Client::connect(address, "user", auth, check).await
-    }));
-    let limit = Duration::from_secs(40);
-    let waits_for_turn = async {
-        while prompts_due() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let login = connect(port, directory.path().to_path_buf());
+    let result = on_own_terminal(async {
+        let turn = lock_auth_prompt().await;
+        let login = tokio::spawn(on_this_terminal(login));
+        let limit = Duration::from_secs(40);
+        let waits_for_turn = async {
+            while prompts_due() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(limit, waits_for_turn).await.unwrap();
+        // Earlier, the hang-up would be a refusal.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        time_is_over.notify_one();
+        // The client has to notice.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(turn);
+        tokio::time::timeout(limit, login).await.unwrap().unwrap()
+    });
+    let error = result.await.err().unwrap();
+    (error, connections.load(Ordering::SeqCst))
+}
+
+/// OpenSSH just closes the connection when its time limit is over. Other servers
+/// send a message first.
+#[tokio::test]
+async fn a_hang_up_with_a_message_leads_to_a_second_connection_as_well() {
+    let connect = |port, directory: PathBuf| async move {
+        let mut auth = AuthMethod::with_key_file_policy(directory.join("id"), None, Vec::new());
+        if let AuthMethod::PrivateKeyFileWithPolicy {
+            allow_passphrase_prompt,
+            ..
+        } = &mut auth
+        {
+            *allow_passphrase_prompt = true;
         }
+        let known_hosts = directory.join("known_hosts");
+        let known_hosts = known_hosts.to_str().unwrap();
+        let check = ServerCheckMethod::with_accept_new_known_hosts_file(known_hosts);
+        Client::connect(("127.0.0.1", port), "user", auth, check).await
     };
-    tokio::time::timeout(limit, waits_for_turn).await.unwrap();
-    // Earlier, the hang-up would be a refusal.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    time_is_over.notify_one();
-    // The client has to notice.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    drop(turn);
-    let error = tokio::time::timeout(limit, login)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
-    assert_eq!(connections.load(Ordering::SeqCst), 2, "{error}");
-    assert!(
-        matches!(error, Error::SecondConnectionFailed { .. }),
-        "{error}"
-    );
-    assert!(error.to_string().contains("--parallel"), "{error}");
-    assert!(error.is_ssh_client_failure());
+    let hang_ups = [true, false].map(|message| hang_up_while_waiting(message, connect));
+    for (error, connections) in futures::future::join_all(hang_ups).await {
+        assert_eq!(connections, 2, "{error}");
+        assert!(
+            matches!(error, Error::SecondConnectionFailed { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("--parallel"), "{error}");
+        assert!(error.is_ssh_client_failure());
+    }
 }
 
 /// Ends the connection, whose handler has this.
@@ -160,7 +175,7 @@ fn hang_up_silently(connection: EndOnDrop) {
 /// 1.5 seconds. Returns how often it was connected.
 async fn connect_twice_at_most(before_waiting: fn(), after: Duration, hang_up: HangUp) -> usize {
     let count = AtomicUsize::new(0);
-    let login = connect_again_once(|| async {
+    let login = connect_again_once("host", || async {
         let number = count.fetch_add(1, Ordering::SeqCst);
         let end = ConnectionEnd::default();
         start_authentication(end.clone());
@@ -231,7 +246,7 @@ async fn how_and_when_the_connection_ended_decides_about_a_second_one() {
 #[tokio::test]
 async fn a_lost_connection_names_the_wait_unless_the_server_gave_a_reason() {
     for sends_message in [false, true] {
-        let result = connect_again_once(|| async {
+        let result = connect_again_once("host", || async {
             let end = ConnectionEnd::default();
             start_authentication(end.clone());
             count_wait(tokio::time::sleep(Duration::from_millis(1200))).await;
@@ -259,7 +274,7 @@ async fn a_kept_turn_is_returned_after_a_panic_and_a_cancellation() {
 async fn a_kept_turn_is_returned(panics: bool) {
     let count = Arc::new(AtomicUsize::new(0));
     let connections = Arc::clone(&count);
-    let connect = connect_again_once(move || {
+    let connect = connect_again_once("host", move || {
         let number = count.fetch_add(1, Ordering::SeqCst);
         async move {
             if number > 0 {
@@ -293,4 +308,90 @@ async fn a_kept_turn_is_returned(panics: bool) {
     assert_eq!(error.unwrap_err().is_panic(), panics);
     let next = tokio::time::timeout(limit, lock_auth_prompt()).await;
     assert!(next.is_ok(), "{panics}");
+}
+
+/// A server that hangs up and then does not answer the second login must not
+/// keep all other hosts from asking.
+#[tokio::test]
+async fn others_may_ask_if_the_second_connection_takes_too_long() {
+    let count = AtomicUsize::new(0);
+    let (starts, has_started) = tokio::sync::oneshot::channel();
+    let starts = Mutex::new(Some(starts));
+    let login = connect_again_once("host", || async {
+        let end = ConnectionEnd::default();
+        start_authentication(end.clone());
+        if count.fetch_add(1, Ordering::SeqCst) > 0 {
+            // The rest takes no real time.
+            tokio::time::pause();
+            starts.lock().unwrap().take().unwrap().send(()).unwrap();
+            tokio::time::sleep(KEPT_TURN * 3).await;
+            // It asks like everybody else now.
+            assert!(!keeps_turn() && !prompt_is_due());
+            return take_turn(|| false).await.map(drop);
+        }
+        let turn = lock_auth_prompt().await;
+        let server = async {
+            tokio::time::sleep(LONG).await;
+            hang_up_silently(EndOnDrop::new(end));
+            drop(turn);
+        };
+        let (turn, ()) = tokio::join!(take_turn(|| false), server);
+        turn.map(drop)
+    });
+    let other = async {
+        has_started.await.unwrap();
+        let started = tokio::time::Instant::now();
+        drop(lock_auth_prompt().await);
+        started.elapsed()
+    };
+    let (result, waited) = on_own_terminal(async { tokio::join!(login, other) }).await;
+    result.unwrap();
+    assert_eq!(count.into_inner(), 2);
+    assert!(
+        (KEPT_TURN..KEPT_TURN * 2).contains(&waited),
+        "{waited:?} is not the time for which the turn is kept"
+    );
+}
+
+/// What one server refused says nothing about the next one, nor about the same
+/// one after it has accepted another method.
+#[tokio::test]
+async fn refusals_count_for_the_same_server_and_stage_of_the_login() {
+    let password = AuthMethod::with_password("secret");
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let key = key.public_key().key_data().clone();
+    let count = AtomicUsize::new(0);
+    let login = connect_again_once("host", || async {
+        let is_second = count.fetch_add(1, Ordering::SeqCst) > 0;
+        // The jump host.
+        start_authentication(ConnectionEnd::default());
+        assert_eq!(was_refused(0, &password), is_second);
+        assert!(!was_refused(1, &password));
+        assert!(!was_refused(0, &AuthMethod::with_password("other")));
+        assert_eq!(declined_keys().contains(&key), is_second);
+        note_refused(0, &password);
+        note_declined_key(&key);
+
+        // The destination.
+        let end = ConnectionEnd::default();
+        start_authentication(end.clone());
+        assert!(!was_refused(0, &password));
+        assert!(declined_keys().is_empty());
+        if is_second {
+            return Ok(());
+        }
+        let turn = lock_auth_prompt().await;
+        let server = async {
+            tokio::time::sleep(LONG).await;
+            hang_up_silently(EndOnDrop::new(end));
+            drop(turn);
+        };
+        let (turn, ()) = tokio::join!(take_turn(|| false), server);
+        turn.map(drop)
+    });
+    on_own_terminal(login).await.unwrap();
+    assert_eq!(count.into_inner(), 2);
+    // Outside of a login nothing is remembered.
+    note_refused(0, &password);
+    assert!(!was_refused(0, &password));
 }
