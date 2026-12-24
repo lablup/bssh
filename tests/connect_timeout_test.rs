@@ -25,6 +25,7 @@ fn bssh() -> Command {
     let mut command = Command::new(bssh_binary());
     command
         .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .env_remove("SSH_AUTH_SOCK");
     command
 }

@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Verified OpenSSH host-key rotation and atomic known_hosts updates.
+//!
+//! A line whose key stays valid is not touched. Lines with obsolete keys are
+//! removed, and lines with new keys are added at the end of the first file.
 
 #[cfg(unix)]
 use std::fs::File;
@@ -20,15 +23,15 @@ use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::PublicKey;
-use sha1::Sha1;
 
-use super::host_verification::{KNOWN_HOSTS_LOCK, acquire_known_hosts_file_lock, glob_match};
+use super::host_verification::{KNOWN_HOSTS_LOCK, acquire_known_hosts_file_lock};
+use super::known_hosts_file::{
+    HostName, KeyUpdate, Stamp, hash_host_name, plan_key_update, replace_content,
+};
 
 pub(crate) const MAX_ANNOUNCED_KEYS: usize = 64;
 
@@ -98,7 +101,7 @@ pub(crate) async fn rotate_proven_host_keys(
 
     let identities = identities
         .iter()
-        .map(|(hostname, port)| known_hosts_identity(&hostname.to_ascii_lowercase(), *port))
+        .map(|(hostname, port)| HostName::new(hostname, Some(*port)))
         .collect::<Vec<_>>();
     let mut desired = Vec::with_capacity(proven_keys.len() + 1);
     desired.push(current_key.clone());
@@ -126,262 +129,40 @@ pub(crate) async fn rotate_proven_host_keys(
         );
     }
 
-    let plans = plan_rewrites(&unique_paths, &identities, &desired, hash_known_hosts)?;
-    commit_rewrites(plans)
+    let updates = plan_key_update(&unique_paths, &identities, &desired, |names, key| {
+        host_key_lines(names, key, hash_known_hosts)
+    })?;
+    commit_rewrites(updates)
 }
 
-#[derive(Debug)]
-struct RewritePlan {
-    path: PathBuf,
-    existed: bool,
-    original: Vec<u8>,
-    rewritten: Vec<u8>,
-}
-
-fn plan_rewrites(
-    paths: &[String],
-    identities: &[String],
-    desired_keys: &[PublicKey],
+/// The lines that store a key: one for all names, or one for each hashed name.
+pub(super) fn host_key_lines(
+    names: &[&HostName],
+    key: &PublicKey,
     hash_known_hosts: bool,
-) -> Result<Vec<RewritePlan>, String> {
-    let desired_blobs = desired_keys
+) -> Result<String, String> {
+    let key = PublicKey::new(key.key_data().clone(), "")
+        .to_openssh()
+        .map_err(|error| format!("could not format host key: {error}"))?;
+    let names = names.iter().map(|name| name.as_str());
+    let fields = if hash_known_hosts {
+        names.map(hash_host_name).collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![names.collect::<Vec<_>>().join(",")]
+    };
+    let lines = fields
         .iter()
-        .map(PublicKey::to_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("could not encode desired host key: {error}"))?;
-    let mut originals = Vec::with_capacity(paths.len());
-    let mut obsolete = Vec::<Vec<u8>>::new();
-
-    for path in paths {
-        let path = PathBuf::from(path);
-        let (existed, bytes) = match std::fs::read(&path) {
-            Ok(bytes) => (true, bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (false, Vec::new()),
-            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-        };
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
-        for (line_number, line) in text.lines().enumerate() {
-            let Some(parsed) = parse_known_hosts_line(line) else {
-                continue;
-            };
-            let relation = host_field_relation(parsed.hosts, identities);
-            if relation.matches {
-                if parsed.marker.is_some() {
-                    return Err(format!(
-                        "refusing host-key update: marker at {}:{}",
-                        path.display(),
-                        line_number + 1
-                    ));
-                }
-                if relation.complex {
-                    return Err(format!(
-                        "refusing host-key update: complex host specification at {}:{}",
-                        path.display(),
-                        line_number + 1
-                    ));
-                }
-                if parsed.key_blob.is_none() {
-                    return Err(format!(
-                        "refusing host-key update: malformed matching entry at {}:{}",
-                        path.display(),
-                        line_number + 1
-                    ));
-                }
-                if let Some(blob) = parsed.key_blob
-                    && !desired_blobs.contains(&blob)
-                    && !obsolete.contains(&blob)
-                {
-                    obsolete.push(blob);
-                }
-            } else if let Some(blob) = parsed.key_blob
-                && desired_blobs.contains(&blob)
-            {
-                return Err(format!(
-                    "refusing host-key update: an announced key is shared by another identity at {}:{}",
-                    path.display(),
-                    line_number + 1
-                ));
-            }
-        }
-        originals.push((path, existed, bytes));
-    }
-
-    if !obsolete.is_empty() {
-        for (path, _, bytes) in &originals {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
-            for (line_number, line) in text.lines().enumerate() {
-                let Some(parsed) = parse_known_hosts_line(line) else {
-                    continue;
-                };
-                if !host_field_relation(parsed.hosts, identities).matches
-                    && parsed
-                        .key_blob
-                        .as_ref()
-                        .is_some_and(|blob| obsolete.contains(blob))
-                {
-                    return Err(format!(
-                        "refusing host-key update: an obsolete key is shared by another identity at {}:{}",
-                        path.display(),
-                        line_number + 1
-                    ));
-                }
-            }
-        }
-    }
-
-    let mut plans = Vec::with_capacity(originals.len());
-    for (index, (path, existed, original)) in originals.into_iter().enumerate() {
-        let text = std::str::from_utf8(&original)
-            .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
-        let mut rewritten = Vec::<String>::new();
-        for line in text.lines() {
-            let remove = parse_known_hosts_line(line)
-                .is_some_and(|parsed| host_field_relation(parsed.hosts, identities).matches);
-            if !remove {
-                rewritten.push(line.to_string());
-            }
-        }
-
-        if index == 0 {
-            let host_fields = if hash_known_hosts {
-                identities
-                    .iter()
-                    .map(|identity| hash_host_pattern(identity))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                vec![identities.join(",")]
-            };
-            for host_field in host_fields {
-                for key in desired_keys {
-                    let openssh = key
-                        .to_openssh()
-                        .map_err(|error| format!("could not format host key: {error}"))?;
-                    rewritten.push(format!("{host_field} {openssh}"));
-                }
-            }
-        }
-
-        let mut bytes = rewritten.join("\n").into_bytes();
-        if !bytes.is_empty() {
-            bytes.push(b'\n');
-        }
-        plans.push(RewritePlan {
-            path,
-            existed,
-            original,
-            rewritten: bytes,
-        });
-    }
-    Ok(plans)
+        .map(|field| format!("{field} {}\n", key.trim_end()));
+    Ok(lines.collect())
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HostFieldRelation {
-    matches: bool,
-    complex: bool,
-}
-
-fn host_field_relation(host_field: &str, identities: &[String]) -> HostFieldRelation {
-    let patterns = host_field.split(',').map(str::trim).collect::<Vec<_>>();
-    let matches = identities
-        .iter()
-        .any(|identity| host_field_matches(host_field, identity));
-    let syntactically_complex = patterns.len() > 2
-        || patterns.iter().any(|pattern| {
-            pattern.starts_with('!')
-                || (!pattern.starts_with("|1|") && (pattern.contains('*') || pattern.contains('?')))
-        });
-    let pair_is_exact = patterns.len() != 2
-        || (identities.len() == 2
-            && patterns.iter().all(|pattern| {
-                identities
-                    .iter()
-                    .any(|identity| pattern_matches(pattern, identity))
-            })
-            && identities.iter().all(|identity| {
-                patterns
-                    .iter()
-                    .any(|pattern| pattern_matches(pattern, identity))
-            }));
-    HostFieldRelation {
-        matches,
-        complex: syntactically_complex || !pair_is_exact,
-    }
-}
-
-fn host_field_matches(host_field: &str, identity: &str) -> bool {
-    let mut positive = false;
-    for raw_pattern in host_field.split(',') {
-        let raw_pattern = raw_pattern.trim();
-        let (negated, pattern) = match raw_pattern.strip_prefix('!') {
-            Some(pattern) => (true, pattern),
-            None => (false, raw_pattern),
-        };
-        if pattern_matches(pattern, identity) {
-            if negated {
-                return false;
-            }
-            positive = true;
-        }
-    }
-    positive
-}
-
-fn pattern_matches(pattern: &str, identity: &str) -> bool {
-    host_pattern_matches(pattern, identity)
-}
-
-struct ParsedKnownHostsLine<'a> {
-    marker: Option<&'a str>,
-    hosts: &'a str,
-    key_blob: Option<Vec<u8>>,
-}
-
-fn parse_known_hosts_line(line: &str) -> Option<ParsedKnownHostsLine<'_>> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let fields = trimmed.split_whitespace().collect::<Vec<_>>();
-    let (marker, hosts, declared, encoded) =
-        if fields.first().is_some_and(|field| field.starts_with('@')) {
-            (
-                fields.first().copied(),
-                *fields.get(1)?,
-                fields.get(2).copied(),
-                fields.get(3).copied(),
-            )
-        } else {
-            (
-                None,
-                *fields.first()?,
-                fields.get(1).copied(),
-                fields.get(2).copied(),
-            )
-        };
-    let key_blob = declared.zip(encoded).and_then(|(declared, encoded)| {
-        let key = russh::keys::parse_public_key_base64(encoded).ok()?;
-        let algorithm = key.algorithm();
-        (algorithm.as_str() == declared)
-            .then(|| key.to_bytes().ok())
-            .flatten()
-    });
-    Some(ParsedKnownHostsLine {
-        marker,
-        hosts,
-        key_blob,
-    })
-}
-
-fn commit_rewrites(plans: Vec<RewritePlan>) -> Result<(), String> {
-    let mut committed = Vec::<RewritePlan>::new();
+fn commit_rewrites(plans: Vec<KeyUpdate>) -> Result<(), String> {
+    let mut committed = Vec::<KeyUpdate>::new();
     for plan in plans {
-        if plan.original == plan.rewritten {
+        if plan.original.as_deref().unwrap_or_default() == plan.rewritten.as_slice() {
             continue;
         }
-        if let Err(error) = atomic_replace(&plan.path, &plan.rewritten) {
+        if let Err(error) = replace_content(&plan.path, plan.rewritten.clone()) {
             let rollback_errors = rollback_rewrites(&committed);
             return if rollback_errors.is_empty() {
                 Err(error)
@@ -397,22 +178,22 @@ fn commit_rewrites(plans: Vec<RewritePlan>) -> Result<(), String> {
     Ok(())
 }
 
-fn rollback_rewrites(committed: &[RewritePlan]) -> Vec<String> {
+fn rollback_rewrites(committed: &[KeyUpdate]) -> Vec<String> {
     let mut errors = Vec::new();
     for plan in committed.iter().rev() {
-        let result = if plan.existed {
-            atomic_replace(&plan.path, &plan.original)
+        let result = if let Some(original) = &plan.original {
+            replace_content(&plan.path, original.clone())
         } else {
             match std::fs::remove_file(&plan.path) {
                 Ok(()) => {
                     #[cfg(unix)]
-                    if let Err(error) = sync_parent_directory(&plan.path) {
+                    if let Err(error) = sync_parent_directory(Path::new(&plan.path)) {
                         errors.push(error);
                     }
                     Ok(())
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(format!("could not remove {}: {error}", plan.path.display())),
+                Err(error) => Err(format!("could not remove {}: {error}", plan.path)),
             }
         };
         if let Err(error) = result {
@@ -420,47 +201,6 @@ fn rollback_rewrites(committed: &[RewritePlan]) -> Vec<String> {
         }
     }
     errors
-}
-
-pub(crate) fn hash_host_pattern(identity: &str) -> Result<String, String> {
-    let mut salt = [0_u8; 20];
-    rand::fill(&mut salt);
-    let mut hmac =
-        Hmac::<Sha1>::new_from_slice(&salt).map_err(|_| "invalid HMAC salt".to_string())?;
-    hmac.update(identity.as_bytes());
-    let digest = hmac.finalize().into_bytes();
-    Ok(format!(
-        "|1|{}|{}",
-        BASE64.encode(salt),
-        BASE64.encode(digest)
-    ))
-}
-
-pub(crate) fn host_pattern_matches(pattern: &str, identity: &str) -> bool {
-    if let Some(encoded) = pattern.strip_prefix("|1|") {
-        let mut parts = encoded.split('|');
-        let (Some(salt), Some(expected), None) = (parts.next(), parts.next(), parts.next()) else {
-            return false;
-        };
-        let (Ok(salt), Ok(expected)) = (BASE64.decode(salt), BASE64.decode(expected)) else {
-            return false;
-        };
-        let Ok(mut hmac) = Hmac::<Sha1>::new_from_slice(&salt) else {
-            return false;
-        };
-        hmac.update(identity.as_bytes());
-        hmac.verify_slice(&expected).is_ok()
-    } else {
-        glob_match(identity, pattern)
-    }
-}
-
-fn known_hosts_identity(hostname: &str, port: u16) -> String {
-    if port == 22 {
-        hostname.to_string()
-    } else {
-        format!("[{hostname}]:{port}")
-    }
 }
 
 fn create_private_parent(parent: &Path) -> Result<(), std::io::Error> {
@@ -474,7 +214,8 @@ fn create_private_parent(parent: &Path) -> Result<(), std::io::Error> {
     builder.create(parent)
 }
 
-pub(super) fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), String> {
+/// Replace a file, and return the state of the new one before it got its name.
+pub(super) fn atomic_replace(path: &Path, contents: &[u8]) -> Result<Stamp, String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     create_private_parent(parent)
         .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -497,7 +238,7 @@ pub(super) fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), String>
     result
 }
 
-fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Result<(), String> {
+fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Result<Stamp, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -531,12 +272,16 @@ fn write_temporary(temporary: &Path, destination: &Path, contents: &[u8]) -> Res
     }
     file.sync_all()
         .map_err(|error| format!("could not sync {}: {error}", temporary.display()))?;
+    let stamp = file
+        .metadata()
+        .map(|metadata| Stamp::new(&metadata))
+        .map_err(|error| format!("could not inspect {}: {error}", temporary.display()))?;
     drop(file);
 
     replace_file(temporary, destination)?;
     #[cfg(unix)]
     sync_parent_directory(destination)?;
-    Ok(())
+    Ok(stamp)
 }
 
 #[cfg(not(windows))]
@@ -600,6 +345,20 @@ mod tests {
     use russh::keys::{Algorithm, PrivateKey};
     use tempfile::tempdir;
 
+    /// The keys that a file has for a host at port 22, with their lines.
+    fn stored_keys(hostname: &str, path: &std::path::Path) -> Vec<(usize, PublicKey)> {
+        use super::super::known_hosts_file::{Purpose, look_up};
+
+        let host = HostName::new(hostname, None);
+        let files = [path.to_string_lossy().into_owned()];
+        let lookup = look_up(&host, &files, None, Purpose::Key).unwrap();
+        lookup
+            .keys()
+            .iter()
+            .filter_map(|line| Some((line.line, line.key.clone().ok()?)))
+            .collect()
+    }
+
     fn private_key() -> PrivateKey {
         PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
     }
@@ -646,11 +405,11 @@ mod tests {
         .unwrap();
 
         let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(!contents.contains("node.example "));
+        // The line whose key stays valid is kept as it is.
+        assert_eq!(contents.matches("node.example ").count(), 1);
         assert!(contents.contains("other.example "));
-        assert_eq!(contents.matches("|1|").count(), 2);
-        let found =
-            russh::keys::known_hosts::known_host_keys_path("node.example", 22, &path).unwrap();
+        assert_eq!(contents.matches("|1|").count(), 1);
+        let found = stored_keys("node.example", &path);
         assert!(found.iter().any(|(_, key)| key == &current));
         assert!(found.iter().any(|(_, key)| key == &new));
         assert!(!found.iter().any(|(_, key)| key == &old));
@@ -699,8 +458,7 @@ mod tests {
         assert!(!first_contents.contains(&old.to_openssh().unwrap()));
         assert!(second_contents.is_empty());
         for identity in ["node.example", "192.0.2.10"] {
-            let found =
-                russh::keys::known_hosts::known_host_keys_path(identity, 22, &first).unwrap();
+            let found = stored_keys(identity, &first);
             assert!(found.iter().any(|(_, key)| key == &current));
             assert!(found.iter().any(|(_, key)| key == &new));
         }
@@ -860,8 +618,7 @@ mod tests {
         .await
         .unwrap();
 
-        let found =
-            russh::keys::known_hosts::known_host_keys_path("node.example", 22, &path).unwrap();
+        let found = stored_keys("node.example", &path);
         assert!(found.iter().any(|(_, key)| key == &current));
         assert!(found.iter().any(|(_, key)| key == &announced));
     }
@@ -897,8 +654,7 @@ mod tests {
         first.unwrap();
         second.unwrap();
 
-        let found =
-            russh::keys::known_hosts::known_host_keys_path("node.example", 22, &path).unwrap();
+        let found = stored_keys("node.example", &path);
         assert_eq!(found.len(), 2);
         assert!(found.iter().any(|(_, key)| key == &current));
         assert!(found.iter().any(|(_, key)| key == &next));
@@ -929,12 +685,12 @@ mod tests {
         .unwrap();
 
         let contents = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(contents.lines().count(), 4);
-        assert!(contents.lines().all(|line| line.starts_with("|1|")
+        assert_eq!(contents.lines().count(), 3);
+        assert!(contents.starts_with("node.example,192.0.2.10 "));
+        assert!(contents.lines().skip(1).all(|line| line.starts_with("|1|")
             && !line.split_whitespace().next().unwrap().contains(',')));
         for identity in ["node.example", "192.0.2.10"] {
-            let found =
-                russh::keys::known_hosts::known_host_keys_path(identity, 22, &path).unwrap();
+            let found = stored_keys(identity, &path);
             assert!(found.iter().any(|(_, key)| key == &current));
             assert!(found.iter().any(|(_, key)| key == &next));
         }

@@ -1086,7 +1086,9 @@ These options provide enhanced security and host key management features:
 |------|--------------|-------------|
 | `yes`, `true` | refused | refused |
 | `accept-new`, `ask` | key is stored in known_hosts, then accepted | refused |
-| `no`, `off`, `false` | accepted | accepted |
+| `no`, `off`, `false` | key is stored in known_hosts, then accepted | accepted, but not stored |
+
+A key with a matching `@revoked` line is refused in every mode.
 
 bssh never asks about a host key, so `ask` means `accept-new`. The flag also takes `tofu` for `accept-new`. The first of these that is set decides:
 
@@ -1100,6 +1102,33 @@ This is the same for one host and for several, with `-H`, `--cluster`, in pdsh m
 Each jump host has its own mode from this list, also with one destination. The mode that ssh_config gives the destination does not apply to its jump hosts, so with `StrictHostKeyChecking yes` only in the block of the destination, a new key of a jump host is stored and accepted. bssh prints a warning when this happens. Use `Host *`, a block for the jump host or `--strict-host-key-checking=yes` to refuse it. `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination only too, so set them in a `Host` block of the jump host if its key is in another file.
 
 Any other value is an error, and so are a line that bssh cannot parse and a file that it cannot read. bssh then ends before it connects to a host, and names the file and the line. This also applies to `~/.ssh/config`, `/etc/ssh/ssh_config` and the files they include. OpenSSH silently skips a default file that it cannot open, but bssh does not, because the file may contain `StrictHostKeyChecking yes`. A file that does not exist is not an error.
+
+#### How known_hosts files are read
+
+bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump hosts, `CheckHostIP`, `UpdateHostKeys` and the output of `KnownHostsCommand`:
+
+- **Files:** `~/.ssh/known_hosts` and `~/.ssh/known_hosts2`, then `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2`. `UserKnownHostsFile` replaces the first two, and `GlobalKnownHostsFile` the last two. All files count as one list. New keys go to the first user file.
+- **Lines:** an optional marker (`@cert-authority` or `@revoked`), a list of names, the type of the key, the key and an optional comment, separated by any number of spaces and tabs. Blanks may come before the first field, and lines may end with CRLF. Letter case does not matter in names.
+- **Names:** a list separated by commas. `*` matches any text and `?` one character. A name with `!` in front excludes hosts. Names may be hashed, as with `HashKnownHosts yes`.
+- **Ports:** a host with another port than 22 is `[host]:port`, also for patterns: `[*.example.com]:2222` matches `[a.example.com]:2222`, but `*.example.com` does not. If no line has this name, a line for `host` without the port counts if it has the key.
+
+| Lines for the host | Result |
+|---|---|
+| a `@revoked` line has the key | refused |
+| a line has the key | accepted, nothing is stored |
+| only other keys, also of another type | changed key |
+| only keys that cannot be read: invalid, of another type than the line says, or of a type that bssh does not support | as a changed key. The message names the file and the line |
+| none | unknown host |
+
+A line with a key that cannot be read gives a warning if the host has another line with a readable key. A file that exists but cannot be read, or is not a regular file, is an error. The two default files in `/etc/ssh` are the exception: bssh ignores them then, as OpenSSH does, and `-v` shows it.
+
+These differences from OpenSSH are intended:
+
+- A `@revoked` line for `host` counts for all its ports, and names with `!` do not limit it.
+- A tab may follow a marker, also if there are spaces later in the line.
+- A hashed name may be one of several names, and a pattern may be longer than 1023 characters.
+- A host that only has keys that cannot be read is not an unknown host.
+- `CheckHostIP` also applies to loopback addresses.
 
 ### Additional Authentication Options
 

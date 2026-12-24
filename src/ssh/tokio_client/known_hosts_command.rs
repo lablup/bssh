@@ -165,7 +165,7 @@ fn connection_hash(context: &KnownHostsCommandContext<'_>) -> String {
 pub(crate) async fn run_known_hosts_command(
     template: &str,
     context: &KnownHostsCommandContext<'_>,
-) -> Result<String, Error> {
+) -> Result<Vec<u8>, Error> {
     // Split the operator-authored template before expanding untrusted tokens.
     // This mirrors OpenSSH and prevents a hostname containing whitespace from
     // injecting additional argv entries.
@@ -236,7 +236,7 @@ pub(crate) async fn run_known_hosts_command(
         return Err(command_error(reason));
     }
 
-    String::from_utf8(stdout).map_err(|_| command_error("stdout was not valid UTF-8"))
+    Ok(stdout)
 }
 
 #[derive(Debug)]
@@ -391,12 +391,12 @@ mod tests {
         let success = run_known_hosts_command("/usr/bin/printf 'key-line\\n'", &context())
             .await
             .unwrap();
-        assert_eq!(success, "key-line\n");
+        assert_eq!(success, b"key-line\n");
         assert_eq!(
             run_known_hosts_command("/usr/bin/true", &context())
                 .await
                 .unwrap(),
-            ""
+            b""
         );
         assert!(matches!(
             run_known_hosts_command("/usr/bin/false", &context()).await,

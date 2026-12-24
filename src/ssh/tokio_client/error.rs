@@ -30,6 +30,42 @@ impl std::fmt::Display for TransportIntegrityCause {
     }
 }
 
+/// A line of a known_hosts file, or of the output of `KnownHostsCommand`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KnownHostsPlace {
+    /// The path without control characters, or `KnownHostsCommand`.
+    pub path: String,
+    pub line: usize,
+    /// The line is not only for one name, so it must not be removed for one.
+    pub(crate) is_shared: bool,
+}
+
+impl KnownHostsPlace {
+    pub(super) fn new(line: &super::known_hosts_file::StoredLine) -> Self {
+        Self {
+            path: line.path.to_string(),
+            line: line.line,
+            is_shared: line.is_shared,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            path: "/tmp/known_hosts".into(),
+            line: 7,
+            is_shared: false,
+        }
+    }
+}
+
+impl std::fmt::Display for KnownHostsPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.path, self.line)
+    }
+}
+
 /// Why [`Error::JumpHostKeyRefused`] refuses a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -291,17 +327,43 @@ pub enum Error {
     },
     #[error("KnownHostsCommand failed: {reason}")]
     KnownHostsCommandFailed { reason: String },
+    /// The host has no key in known_hosts, and `StrictHostKeyChecking yes` does
+    /// not store one.
+    #[error(
+        "No {key_type} host key is known for {name} and you have requested strict checking.",
+        name = super::known_hosts_file::known_hosts_entry_name(.host, *.port)
+    )]
+    HostKeyUnknown {
+        key_type: String,
+        host: String,
+        port: u16,
+    },
+    /// The host only has keys in known_hosts that cannot be read, so nobody knows
+    /// whether one of them is the offered one. `host` is the name with its port.
+    #[error(
+        "Host key verification failed: the key for '{host}' in {place} cannot be used, because {problem}. Correct or remove this line"
+    )]
+    HostKeyUnusable {
+        host: String,
+        place: KnownHostsPlace,
+        problem: String,
+    },
     /// `port` is not interpolated into the `Display` text, but carrying it is
     /// what lets the client-facing messages name the actual known_hosts entry
     /// (`[host]:port` for non-standard ports) in their `ssh-keygen -R`
     /// remediation hint.
     #[error(
-        "Host key for '{host}' has changed and no longer matches the known_hosts entry at line {line}"
+        "Host key for '{host}' has changed and no longer matches {entry}",
+        entry = match .place {
+            Some(place) => format!("the known_hosts entry at {place}"),
+            None => "the key that this run accepted before".to_string(),
+        }
     )]
     HostKeyChanged {
         host: String,
         port: u16,
-        line: usize,
+        /// Absent if an earlier connection of this run had the other key.
+        place: Option<KnownHostsPlace>,
     },
     /// The offered key exactly matches a key an operator explicitly
     /// blocklisted with a known_hosts `@revoked` marker line. `port` is
@@ -310,11 +372,11 @@ pub enum Error {
     /// changed key there is no `ssh-keygen -R` remediation to suggest: the
     /// marker was placed deliberately, and removing it would silence the
     /// warning rather than fix anything.
-    #[error("Host key for '{host}' is explicitly revoked by the known_hosts entry at line {line}")]
+    #[error("Host key for '{host}' is explicitly revoked by the known_hosts entry at {place}")]
     HostKeyRevoked {
         host: String,
         port: u16,
-        line: usize,
+        place: KnownHostsPlace,
     },
     /// A known_hosts file that `option` gives the destination speaks against the
     /// key of a jump host.
@@ -434,6 +496,8 @@ impl Error {
                 | Self::ServerCheckFailed
                 | Self::HostKeyTypeMismatch { .. }
                 | Self::KnownHostsCommandFailed { .. }
+                | Self::HostKeyUnknown { .. }
+                | Self::HostKeyUnusable { .. }
                 | Self::HostKeyChanged { .. }
                 | Self::HostKeyRevoked { .. }
                 | Self::JumpHostKeyRefused { .. }
@@ -495,7 +559,7 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, TransportIntegrityCause};
+    use super::{Error, KnownHostsPlace, TransportIntegrityCause};
     use std::io;
 
     #[test]
@@ -626,13 +690,13 @@ mod tests {
         let rendered = Error::HostKeyChanged {
             host: "host.example".to_string(),
             port: 22,
-            line: 7,
+            place: Some(KnownHostsPlace::for_test()),
         }
         .to_string();
 
         assert!(rendered.contains("host.example"));
         assert!(rendered.contains("has changed"));
-        assert!(rendered.contains("known_hosts entry at line 7"));
+        assert!(rendered.contains("known_hosts entry at /tmp/known_hosts:7"));
         assert!(!rendered.contains("Permission denied"));
         assert!(!rendered.contains("Could not resolve hostname"));
     }
@@ -679,10 +743,13 @@ mod tests {
             Error::HostKeyChanged {
                 host: "host.example".to_string(),
                 port: 2222,
-                line: 7,
+                place: Some(KnownHostsPlace::for_test()),
             },
         );
-        assert!(matches!(host_key, Error::HostKeyChanged { line: 7, .. }));
+        assert!(matches!(
+            host_key,
+            Error::HostKeyChanged { place: Some(_), .. }
+        ));
 
         let auth = Error::during_protocol_negotiation(
             "host.example".to_string(),

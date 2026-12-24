@@ -305,6 +305,12 @@ fn supported_key_algorithms() -> Vec<Algorithm> {
     supported
 }
 
+/// Whether a server can prove that it has a key of this type.
+pub(super) fn is_host_key_algorithm(algorithm: &Algorithm) -> bool {
+    static SUPPORTED: LazyLock<Vec<Algorithm>> = LazyLock::new(supported_key_algorithms);
+    SUPPORTED.contains(algorithm)
+}
+
 /// OpenSSH's default plain host-key order (`KEX_DEFAULT_PK_ALG` in
 /// `myproposal.h`): Ed25519, the ECDSA curves, the FIDO `sk-*` types, the
 /// SHA-2 RSA signatures, then the post-quantum `ssh-mldsa44-ed25519`

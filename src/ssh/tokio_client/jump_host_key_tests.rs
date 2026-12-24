@@ -152,7 +152,7 @@ fn a_new_key_is_compared_with_the_keys_of_the_file() {
     let name = format!("[{HOST}]:{PORT}");
     let with_name = |text: &str, new: &str| text.replace(&name, new);
     let hashed = |text: &str| {
-        let hash = super::super::hostkey_rotation::hash_host_pattern(&name).unwrap();
+        let hash = super::super::known_hosts_file::hash_host_name(&name).unwrap();
         with_name(text, &hash)
     };
     let unusable = format!("{name} ssh-ed25519 AAAA\n");
@@ -243,8 +243,9 @@ fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
         let mut files = Files::new("", &line("", &key));
         files.mode = mode;
         let given = files.path("given");
-        fs::write(&given, b"\xff\n").unwrap();
-        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        // Bytes that are not UTF-8 only matter for their own line.
+        fs::write(&given, b"\xff \xff\n").unwrap();
+        assert_eq!(files.refusal(offered()), None);
         // A missing file says nothing.
         fs::remove_file(&given).unwrap();
         assert_eq!(files.refusal(offered()), None);

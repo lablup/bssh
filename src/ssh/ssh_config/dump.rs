@@ -330,22 +330,19 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         output.line("certificatefile", certificate)?;
     }
     let user_hosts = config.user_known_hosts_file.clone().unwrap_or_else(|| {
-        vec![
-            "~/.ssh/known_hosts".to_string(),
-            "~/.ssh/known_hosts2".to_string(),
-        ]
+        crate::ssh::known_hosts::DEFAULT_USER_FILES
+            .map(str::to_string)
+            .to_vec()
     });
     let user_hosts = user_hosts
         .iter()
         .map(|value| tokens.expand_path_for_dump(value))
         .collect::<Result<Vec<_>>>()?;
     output.args("userknownhostsfile", &user_hosts)?;
-    let global_hosts = config.global_known_hosts_file.clone().unwrap_or_else(|| {
-        vec![
-            "/etc/ssh/ssh_known_hosts".to_string(),
-            "/etc/ssh/ssh_known_hosts2".to_string(),
-        ]
-    });
+    let global_hosts = config
+        .global_known_hosts_file
+        .clone()
+        .unwrap_or_else(|| crate::ssh::known_hosts::default_global_files().to_vec());
     output.args("globalknownhostsfile", &global_hosts)?;
     for value in &config.send_env {
         output.line("sendenv", value)?;

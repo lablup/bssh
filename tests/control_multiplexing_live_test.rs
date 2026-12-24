@@ -402,6 +402,7 @@ async fn run_bssh_background(
         .arg("test@127.0.0.1")
         .env("BSSH_PASSWORD", password)
         .env("HOME", isolated_home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -432,6 +433,7 @@ async fn run_bssh_existing_master_passenger(
         // passenger reused the master's authenticated transport.
         .env("BSSH_PASSWORD", "wrong")
         .env("HOME", isolated_home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .stdin(Stdio::null());
     exit_and_messages(command).await
 }
@@ -469,6 +471,7 @@ async fn run_bssh_direct_background_command(
         .arg("blocked")
         .env("BSSH_PASSWORD", "test")
         .env("HOME", isolated_home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .stdin(Stdio::null());
     exit_and_messages(command).await
 }
@@ -639,6 +642,7 @@ async fn no_remote_command_keeps_transport_until_ctrl_c_without_opening_a_sessio
         .arg("test@127.0.0.1")
         .env("BSSH_PASSWORD", "test")
         .env("HOME", isolated_home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

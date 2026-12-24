@@ -1098,8 +1098,9 @@ How to check host keys.
 (or ask) stores the key of an unknown host in known_hosts and refuses changed
 keys.
 .B no
-(or off, false) accepts every key, which gives no protection against a man in
-the middle. bssh never asks about a host key, so
+(or off, false) accepts every key that is not revoked, which gives no protection
+against a man in the middle. It stores the key of an unknown host, but not a
+changed key. bssh never asks about a host key, so
 .B ask
 means accept-new.
 .IP
@@ -1126,6 +1127,33 @@ error.
 .br
 Example:
 .I StrictHostKeyChecking yes
+
+.TP
+.BR UserKnownHostsFile ", " GlobalKnownHostsFile
+Files with the keys of known hosts, separated by spaces. The defaults are
+~/.ssh/known_hosts and ~/.ssh/known_hosts2 for the user, and
+/etc/ssh/ssh_known_hosts and /etc/ssh/ssh_known_hosts2 for the system. Each
+option replaces only its own two files. All files count as one list, and new
+keys go to the first user file. A file that exists but cannot be read, or is not
+a regular file, is an error, except for the two default files of the system.
+.IP
+Lines are read as in OpenSSH: any number of spaces and tabs separates fields,
+letter case does not matter in names, and a list of names may contain patterns
+with * and ?, excluded names with ! and hashed names. A host with another port
+than 22 is [host]:port, also for patterns. If no line has this name, a line for
+the host without the port counts if it has the key.
+.IP
+A key is refused if a @revoked line has it, and it is a changed key if the host
+has only other keys, also of another type. A host whose only keys cannot be read
+is refused too, and the message names the file and the line. These differences
+from OpenSSH are intended: a @revoked line for a host counts for all its ports,
+and names with ! do not limit it; a tab may follow a marker, also if there are
+spaces later in the line; a hashed name may be one of several names; a pattern
+may be longer than 1023 characters; a host that only has keys that cannot be
+read is not an unknown host; and CheckHostIP also applies to loopback addresses.
+.br
+Example:
+.I UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts_work
 
 .TP
 .B NoHostAuthenticationForLocalhost
@@ -1227,6 +1255,10 @@ whether they should be automatically accepted. Possible values:
 .B ask
 - Ask the user before accepting
 .RE
+.IP
+Lines with keys that stay valid are kept as they are, with their comments.
+Nothing changes if a line for the host has a marker, a pattern or more than two
+names.
 .IP
 Example:
 .I UpdateHostKeys ask
@@ -2520,8 +2552,8 @@ Default configuration file (XDG Base Directory standard)
 Configuration file when XDG_CONFIG_HOME is set
 
 .TP
-.I ~/.ssh/known_hosts
-SSH known hosts file for host key verification
+.IR ~/.ssh/known_hosts ", " ~/.ssh/known_hosts2 ", " /etc/ssh/ssh_known_hosts ", " /etc/ssh/ssh_known_hosts2
+Files with the keys of known hosts. New keys go to the first one.
 
 .TP
 .I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa

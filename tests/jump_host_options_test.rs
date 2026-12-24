@@ -865,7 +865,6 @@ async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
     let pipe = network.work.root.join("pipe");
     nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     fs::create_dir(network.path("directory")).unwrap();
-    fs::write(network.path("binary"), b"\xff\xfe\n").unwrap();
     std::os::unix::fs::symlink("nowhere", network.path("dangling")).unwrap();
     // The same is true without a jump host.
     for file in [&network.path("pipe"), "/dev/zero"] {
@@ -874,7 +873,7 @@ async fn a_jump_host_is_refused_if_a_file_of_the_destination_cannot_be_read() {
         assert!(!success && !network.target.was_used(), "{file}: {output}");
     }
     for way in WAYS {
-        for file in ["pipe", "directory", "binary", "dangling"] {
+        for file in ["pipe", "directory", "dangling"] {
             for (own, mode) in [("", ""), (&known, ""), ("", "StrictHostKeyChecking no")] {
                 network.configure(mode, "", "");
                 network.write(DEFAULT, own);

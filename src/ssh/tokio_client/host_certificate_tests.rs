@@ -153,7 +153,7 @@ fn negated_and_hashed_ca_host_patterns_follow_openssh() {
         "a negated pattern must exclude the host from the CA's scope"
     );
 
-    let hashed = super::super::hostkey_rotation::hash_host_pattern("node1.example.com").unwrap();
+    let hashed = super::super::known_hosts_file::hash_host_name("node1.example.com").unwrap();
     let (_dir, path) = known_hosts_with(&[ca_line(&hashed, &ca).replacen(' ', "\t", 2)]);
     let verdict = verify_host_certificate(
         &cert,
@@ -510,13 +510,16 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
 }
 
 #[test]
-fn cert_authority_text_core_applies_file_matching_rules() {
+fn cert_authority_lines_apply_file_matching_rules() {
     let (ca, other) = (generate_key(), generate_key());
     let ca_key = ca.public_key().clone();
     let find = |port: u16, text: &str| {
-        find_cert_authority_in_text("node1.example.com", port, &ca_key, "test", text)
+        let (_dir, path) = known_hosts_with(&[text.to_string()]);
+        let host = HostName::new("node1.example.com", Some(port));
+        let lookup = look_up(&host, &[path], None, Purpose::Certificate).unwrap();
+        lookup.authority(&ca_key).map(|line| line.line)
     };
-    let hashed = super::super::hostkey_rotation::hash_host_pattern("node1.example.com").unwrap();
+    let hashed = super::super::known_hosts_file::hash_host_name("node1.example.com").unwrap();
     let text = [
         "# comment".to_string(),
         "@cert-authority *.example.com ssh-ed25519 not-base64".to_string(),
@@ -556,7 +559,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
             "node1.example.com",
             22,
             &paths,
-            Some(output),
+            Some(output.as_bytes()),
             &defaults(),
             &[],
         )
@@ -604,7 +607,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
             "node1.example.com",
             22,
             &paths,
-            Some(&output),
+            Some(output.as_bytes()),
             &["rsa-sha2-512".to_string()],
             &[],
         ),
@@ -619,7 +622,8 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
         assert!(
             matches!(
                 verify(&cert, &text),
-                Err(super::super::Error::HostKeyRevoked { line: 2, .. })
+                Err(super::super::Error::HostKeyRevoked { ref place, .. })
+                    if (place.path.as_str(), place.line) == ("KnownHostsCommand", 2)
             ),
             "a @revoked line in the command output refuses the certificate"
         );
@@ -671,7 +675,7 @@ fn every_revoked_host_keys_file_is_consulted_for_certificates() {
 fn hashed_and_tab_separated_revoked_lines_refuse_the_certificate() {
     let (ca, subject) = (generate_key(), generate_key());
     let cert = build_certificate(&subject, &ca, CertificateShape::default());
-    let hash = |host: &str| super::super::hostkey_rotation::hash_host_pattern(host).unwrap();
+    let hash = |host: &str| super::super::known_hosts_file::hash_host_name(host).unwrap();
     let revoked = |host: &str, key: &PrivateKey| {
         format!("@revoked {host} {}", key.public_key().to_openssh().unwrap())
     };
@@ -681,7 +685,7 @@ fn hashed_and_tab_separated_revoked_lines_refuse_the_certificate() {
         let (_dir2, file) = known_hosts_with(lines);
         let text = lines.join("\n");
         let (paths, output) = if in_command_output {
-            ([empty], Some(text.as_str()))
+            ([empty], Some(text.as_bytes()))
         } else {
             ([file], None)
         };

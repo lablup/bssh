@@ -147,6 +147,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-o option #N` in option warnings counts the options as typed also with several hosts or `-F none` when flags such as `-p` or `-l` are given; `bssh -G` still counts those flags too (#384).
 - When the agent refuses to sign with a key, for example because a `confirm` question was declined, or does not answer in time, bssh no longer signs with the file of the same key. Authentication continues with the next identity or method, as in OpenSSH (#384).
 - An agent has 30 seconds instead of 5 to sign, so a `confirm` question or a touch can be answered (#384).
+- **known_hosts files are read with the rules of OpenSSH everywhere**: for destinations, jump hosts, files given with `-o`, `CheckHostIP`, `UpdateHostKeys` and the output of `KnownHostsCommand`. Names may contain `*`, `?` and `!`, letter case does not matter, any number of spaces and tabs separates fields, blanks may come before the first field, and a comment may have any encoding. A key is found if any matching line has it, and it is a changed key if the matching lines have only other keys, also of another type. The README lists the rules and the intended differences from OpenSSH (#412).
+- **All four default files are read**: `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`, `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2`, as `bssh -G` shows. `UserKnownHostsFile` and `GlobalKnownHostsFile` each replace only their own two files. New keys go to the first user file. If a key of these files is refused that you expect to be right, correct the line that the message names (#412).
+- **If the only lines for a host have keys that cannot be read, the host is refused**, and the message names the file and the line. This is so for an invalid key, a key of another type than the line says, and a type that bssh does not support. Correct or remove the line. Beside a line with a readable key it only gives a warning (#412).
+- If no line has the name `[host]:port`, a line for `host` without the port counts if it has the key. Nothing is stored then (#412).
+- A key is stored only if no line matches the host, also with `StrictHostKeyChecking no`. `UpdateHostKeys` keeps lines whose key stays valid as they are, with their comments, also with `HashKnownHosts yes` (#412).
+- A server is asked for a host key of a type that known_hosts has for it, also if the line has a pattern or tabs (#412).
+- An unknown host with strict checking is reported as `No ED25519 host key is known for [host]:port and you have requested strict checking.` Messages about changed and revoked keys name the file and the line, and a problem in a file is no longer reported as a problem of `KnownHostsCommand` (#412).
+- Runs with many hosts and large known_hosts files need less CPU time, because each file is read and parsed once (#412).
+- Library: `Error::HostKeyChanged` and `Error::HostKeyRevoked` have a `KnownHostsPlace` with file and line instead of `line`. `Error::HostKeyUnknown` and `Error::HostKeyUnusable` are new. `get_check_method` returns the variants of `ServerCheckMethod` for several files (#412).
 
 ## [3.3.1] - 2026-12-21
 

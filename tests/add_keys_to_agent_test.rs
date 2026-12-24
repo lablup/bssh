@@ -478,6 +478,7 @@ impl Workspace {
         command
             .env_clear()
             .env("HOME", self.path())
+            .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
             .env("PATH", "/usr/bin:/bin")
             .env("TERM", "xterm")
             .current_dir(self.path())
@@ -645,6 +646,7 @@ async fn a_command_line_value_overrides_the_configuration() {
     let output = Command::new(env!("CARGO_BIN_EXE_bssh"))
         .env_clear()
         .env("HOME", work.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .arg("-F")
         .arg(work.path().join("ssh_config"))
         .args(option)

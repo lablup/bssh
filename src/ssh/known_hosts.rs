@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::tokio_client::host_verification::ensure_readable;
 use super::tokio_client::{ProxyMode, ServerCheckMethod, SshConnectionConfig};
 use sha1::{Digest as _, Sha1};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use crate::diagnosticln as eprintln;
 
@@ -25,125 +28,102 @@ pub fn get_default_known_hosts_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts"))
 }
 
-/// Create a ServerCheckMethod based on strict host key checking mode.
-///
-/// This is a pure mapping with no filesystem side effects. A missing
-/// known_hosts file is handled at verification time: russh treats an
-/// unreadable file as empty, so strict mode rejects unknown hosts and
-/// accept-new mode records them, creating the file on first recording.
-pub fn get_check_method(strict_mode: StrictHostKeyChecking) -> ServerCheckMethod {
-    match strict_mode {
-        StrictHostKeyChecking::Yes => match get_default_known_hosts_path() {
-            Some(known_hosts_path) => {
-                tracing::debug!(
-                    "Using known_hosts file: {:?} (strict mode)",
-                    known_hosts_path
-                );
-                ServerCheckMethod::KnownHostsFile(known_hosts_path.to_string_lossy().into_owned())
+/// The files of `UserKnownHostsFile` if it is not set.
+pub(crate) const DEFAULT_USER_FILES: [&str; 2] = ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"];
+
+/// The files of `GlobalKnownHostsFile` if it is not set.
+pub(crate) fn default_global_files() -> [String; 2] {
+    // For tests. A release build must not take the path from its environment.
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("BSSH_TEST_SYSTEM_KNOWN_HOSTS") {
+        return [path.clone(), format!("{path}2")];
+    }
+    [
+        "/etc/ssh/ssh_known_hosts".to_string(),
+        "/etc/ssh/ssh_known_hosts2".to_string(),
+    ]
+}
+
+/// The default files of the system that can be read. As in OpenSSH, the others
+/// are no error, because the user did not name them and may not be able to
+/// change them.
+fn readable_global_files() -> Vec<String> {
+    static REPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    // Unit tests do not depend on the machine.
+    if cfg!(test) && std::env::var_os("BSSH_TEST_SYSTEM_KNOWN_HOSTS").is_none() {
+        return Vec::new();
+    }
+    let is_readable = |path: &String| match ensure_readable(path) {
+        Ok(exists) => exists,
+        Err(error) => {
+            let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+            if reported.insert(path.clone()) {
+                tracing::info!("Ignoring {path}, which cannot be read: {error}");
             }
-            None => {
-                // Verification must never be disabled in strict mode (#239).
-                // Fall back to russh's own default path resolution; when no
-                // home directory exists that resolution errors out and the
-                // connection is rejected, so this fails closed.
-                tracing::warn!(
-                    "Could not determine known_hosts path; strict host key checking will fail closed"
-                );
-                ServerCheckMethod::DefaultKnownHostsFile
-            }
-        },
-        StrictHostKeyChecking::No => {
-            tracing::debug!("Host key checking disabled (strict mode = no)");
-            ServerCheckMethod::NoCheck
+            false
         }
-        StrictHostKeyChecking::AcceptNew => match get_default_known_hosts_path() {
-            Some(known_hosts_path) => {
-                tracing::debug!(
-                    "Using known_hosts file: {:?} (accept-new/TOFU mode)",
-                    known_hosts_path
-                );
-                ServerCheckMethod::AcceptNewKnownHostsFile(
-                    known_hosts_path.to_string_lossy().into_owned(),
-                )
-            }
-            None => {
-                // Without a home directory there is no persistent trust state,
-                // but accept-new must still avoid becoming unconditional
-                // NoCheck. The client will pin host keys in memory for this
-                // process so parallel fan-out can detect a changed key during
-                // the same run.
-                tracing::warn!(
-                    "Could not determine known_hosts path; host keys will be pinned only for this bssh process"
-                );
-                eprintln!(
-                    "Warning: could not determine the known_hosts path; host keys will be pinned only for this bssh process"
-                );
-                ServerCheckMethod::AcceptNewInMemory
-            }
-        },
-    }
-}
-
-/// Select host-key verification from the effective ssh_config for a target.
-///
-/// OpenSSH accepts multiple user and global files. bssh preserves their
-/// declared order, reads user files before global files, and records a new
-/// key only into the first usable user file. The default file is used only
-/// when neither directive was configured.
-pub fn get_check_method_for_target(
-    strict_mode: StrictHostKeyChecking,
-    connection_config: &SshConnectionConfig,
-    hostname: &str,
-    port: u16,
-    remote_username: &str,
-) -> ServerCheckMethod {
-    if matches!(strict_mode, StrictHostKeyChecking::No) {
-        return wrap_host_key_alias(
-            ServerCheckMethod::NoCheck,
-            connection_config.host_key_alias.as_deref(),
-        );
-    }
-
-    let user_configured = connection_config.user_known_hosts_files.is_some();
-    let global_configured = connection_config.global_known_hosts_files.is_some();
-    let method = if !user_configured && !global_configured {
-        get_check_method(strict_mode)
-    } else {
-        configured_check_method(
-            strict_mode,
-            connection_config,
-            hostname,
-            port,
-            remote_username,
-        )
     };
-    wrap_host_key_alias(method, connection_config.host_key_alias.as_deref())
+    default_global_files()
+        .into_iter()
+        .filter(is_readable)
+        .collect()
 }
 
-fn configured_check_method(
+/// All known_hosts files that are used without any setting.
+pub(crate) fn default_known_hosts_files() -> Vec<String> {
+    let mut files = default_user_files();
+    files.extend(readable_global_files());
+    files
+}
+
+pub(crate) fn default_user_files() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let paths = DEFAULT_USER_FILES
+        .iter()
+        .map(|path| home.join(path.trim_start_matches("~/")));
+    paths
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Create a ServerCheckMethod for the default known_hosts files.
+///
+/// A missing known_hosts file is handled at verification time: it is like an
+/// empty one, so strict mode rejects unknown hosts and accept-new mode records
+/// them, creating the file on first recording.
+pub fn get_check_method(strict_mode: StrictHostKeyChecking) -> ServerCheckMethod {
+    let user_files = default_user_files();
+    if user_files.is_empty() {
+        warn_without_home(strict_mode);
+    }
+    check_method(strict_mode, user_files, readable_global_files())
+}
+
+/// Without a home directory, strict mode refuses all hosts that the system-wide
+/// files do not have, and accept-new keeps the keys in memory, so that it can
+/// still detect a changed key during this run.
+fn warn_without_home(strict_mode: StrictHostKeyChecking) {
+    let consequence = match strict_mode {
+        StrictHostKeyChecking::No => return,
+        StrictHostKeyChecking::Yes => "hosts that only it can have are refused",
+        StrictHostKeyChecking::AcceptNew => "host keys will be pinned only for this bssh process",
+    };
+    tracing::warn!("Could not determine the known_hosts path; {consequence}");
+    if strict_mode == StrictHostKeyChecking::AcceptNew {
+        eprintln!("Warning: could not determine the known_hosts path; {consequence}");
+    }
+}
+
+fn check_method(
     strict_mode: StrictHostKeyChecking,
-    connection_config: &SshConnectionConfig,
-    hostname: &str,
-    port: u16,
-    remote_username: &str,
+    user_files: Vec<String>,
+    global_files: Vec<String>,
 ) -> ServerCheckMethod {
-    let user_files = expand_known_hosts_files(
-        connection_config.user_known_hosts_files.as_deref(),
-        connection_config,
-        hostname,
-        port,
-        remote_username,
-    );
-    let global_files = expand_known_hosts_files(
-        connection_config.global_known_hosts_files.as_deref(),
-        connection_config,
-        hostname,
-        port,
-        remote_username,
-    );
     let write_path = user_files.first().cloned();
     let files = user_files.into_iter().chain(global_files).collect();
-
     match strict_mode {
         StrictHostKeyChecking::Yes => ServerCheckMethod::KnownHostsFiles(files),
         StrictHostKeyChecking::AcceptNew => {
@@ -151,6 +131,54 @@ fn configured_check_method(
         }
         StrictHostKeyChecking::No => ServerCheckMethod::NoCheck,
     }
+}
+
+/// Select host-key verification from the effective ssh_config for a target.
+///
+/// OpenSSH accepts multiple user and global files. bssh preserves their
+/// declared order, reads user files before global files, and records a new
+/// key only into the first usable user file. Each directive replaces only the
+/// default files of its own kind.
+pub fn get_check_method_for_target(
+    strict_mode: StrictHostKeyChecking,
+    connection_config: &SshConnectionConfig,
+    hostname: &str,
+    port: u16,
+    remote_username: &str,
+) -> ServerCheckMethod {
+    let (user_files, global_files) =
+        known_hosts_files(connection_config, hostname, port, remote_username);
+    if user_files.is_empty() && connection_config.user_known_hosts_files.is_none() {
+        warn_without_home(strict_mode);
+    }
+    wrap_host_key_alias(
+        check_method(strict_mode, user_files, global_files),
+        connection_config.host_key_alias.as_deref(),
+    )
+}
+
+/// The user files and the global files for a target.
+fn known_hosts_files(
+    connection_config: &SshConnectionConfig,
+    hostname: &str,
+    port: u16,
+    remote_username: &str,
+) -> (Vec<String>, Vec<String>) {
+    let expand = |templates: &Vec<String>| {
+        expand_known_hosts_files(
+            templates,
+            connection_config,
+            hostname,
+            port,
+            remote_username,
+        )
+    };
+    let user_files = connection_config.user_known_hosts_files.as_ref();
+    let global_files = connection_config.global_known_hosts_files.as_ref();
+    (
+        user_files.map_or_else(default_user_files, expand),
+        global_files.map_or_else(readable_global_files, expand),
+    )
 }
 
 fn wrap_host_key_alias(method: ServerCheckMethod, alias: Option<&str>) -> ServerCheckMethod {
@@ -164,15 +192,14 @@ fn wrap_host_key_alias(method: ServerCheckMethod, alias: Option<&str>) -> Server
 }
 
 fn expand_known_hosts_files(
-    templates: Option<&[String]>,
+    templates: &[String],
     connection_config: &SshConnectionConfig,
     hostname: &str,
     port: u16,
     remote_username: &str,
 ) -> Vec<String> {
     templates
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(|template| {
             expand_known_hosts_path(template, connection_config, hostname, port, remote_username)
         })
@@ -405,20 +432,7 @@ pub(crate) fn user_known_hosts_paths(
     port: u16,
     remote_username: &str,
 ) -> Vec<String> {
-    if connection_config.user_known_hosts_files.is_none()
-        && connection_config.global_known_hosts_files.is_none()
-    {
-        return get_default_known_hosts_path()
-            .map(|path| vec![path.to_string_lossy().into_owned()])
-            .unwrap_or_default();
-    }
-    expand_known_hosts_files(
-        connection_config.user_known_hosts_files.as_deref(),
-        connection_config,
-        hostname,
-        port,
-        remote_username,
-    )
+    known_hosts_files(connection_config, hostname, port, remote_username).0
 }
 
 /// Return every user and global known_hosts path used for read-only lookup.
@@ -428,29 +442,10 @@ pub(crate) fn read_known_hosts_paths(
     port: u16,
     remote_username: &str,
 ) -> Vec<String> {
-    if connection_config.user_known_hosts_files.is_none()
-        && connection_config.global_known_hosts_files.is_none()
-    {
-        return get_default_known_hosts_path()
-            .map(|path| vec![path.to_string_lossy().into_owned()])
-            .unwrap_or_default();
-    }
-    expand_known_hosts_files(
-        connection_config.user_known_hosts_files.as_deref(),
-        connection_config,
-        hostname,
-        port,
-        remote_username,
-    )
-    .into_iter()
-    .chain(expand_known_hosts_files(
-        connection_config.global_known_hosts_files.as_deref(),
-        connection_config,
-        hostname,
-        port,
-        remote_username,
-    ))
-    .collect()
+    let (mut files, global_files) =
+        known_hosts_files(connection_config, hostname, port, remote_username);
+    files.extend(global_files);
+    files
 }
 
 #[cfg(test)]
@@ -534,28 +529,22 @@ mod tests {
         // known_hosts path, whether or not the file exists yet (#239).
         let method = get_check_method(StrictHostKeyChecking::AcceptNew);
         match method {
-            ServerCheckMethod::AcceptNewKnownHostsFile(path) => {
-                assert!(
-                    path.ends_with("known_hosts"),
-                    "expected the default known_hosts path, got: {path}"
-                );
+            ServerCheckMethod::AcceptNewKnownHostsFiles { files, write_path } => {
+                assert_eq!(files, default_user_files());
+                assert_eq!(write_path.as_ref(), files.first());
             }
-            other => panic!("accept-new must map to AcceptNewKnownHostsFile, got {other:?}"),
+            other => panic!("accept-new must record unknown hosts, got {other:?}"),
         }
 
         // Yes must never disable verification, even when the known_hosts
         // file is missing: a missing file behaves as an empty one (#239).
         let method = get_check_method(StrictHostKeyChecking::Yes);
         match method {
-            ServerCheckMethod::KnownHostsFile(path) => {
-                assert!(
-                    path.ends_with("known_hosts"),
-                    "expected the default known_hosts path, got: {path}"
-                );
+            ServerCheckMethod::KnownHostsFiles(files) => {
+                assert_eq!(files, default_user_files());
+                assert!(files[0].ends_with("/.ssh/known_hosts"));
+                assert!(files[1].ends_with("/.ssh/known_hosts2"));
             }
-            // Only reachable when no home directory can be determined; still
-            // a verifying method that fails closed.
-            ServerCheckMethod::DefaultKnownHostsFile => {}
             other => panic!("strict mode must keep verification enabled, got {other:?}"),
         }
     }

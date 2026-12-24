@@ -1,0 +1,572 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Tests for [`super`]. The behavior of a connection is tested in
+//! `tests/known_hosts_matching_test.rs`.
+
+use super::*;
+use russh::keys::PrivateKey;
+use tempfile::TempDir;
+
+const HOST: &str = "node.example";
+
+fn new_key() -> PublicKey {
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    key.public_key().clone()
+}
+
+fn text(key: &PublicKey) -> String {
+    PublicKey::new(key.key_data().clone(), "")
+        .to_openssh()
+        .unwrap()
+        .trim_end()
+        .to_string()
+}
+
+struct Folder(TempDir);
+
+impl Folder {
+    fn new() -> Self {
+        Self(TempDir::new().unwrap())
+    }
+
+    fn write(&self, name: &str, content: impl AsRef<[u8]>) -> String {
+        let path = self.0.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+}
+
+/// Make a file older, so that its time tells whether it changed.
+fn make_old(path: &str) {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+}
+
+fn reads(path: &str) -> usize {
+    slot(Path::new(path)).read().unwrap().reads
+}
+
+/// The result for `key` as a word and the number of the line.
+fn result(output: &[u8], host: &HostName, files: &[String], key: &PublicKey) -> (String, usize) {
+    let lookup = look_up(host, files, Some(output), Purpose::Key).unwrap();
+    let (word, line) = match lookup.check(key) {
+        KeyResult::Revoked(line) => ("revoked", line.line),
+        KeyResult::Found {
+            line,
+            without_port: false,
+        } => ("found", line.line),
+        KeyResult::Found { line, .. } => ("found without port", line.line),
+        KeyResult::Changed(line) => ("changed", line.line),
+        KeyResult::Unusable(line) => ("unusable", line.line),
+        KeyResult::New => ("new", 0),
+    };
+    (word.to_string(), line)
+}
+
+#[test]
+fn lines_are_recognized_in_all_their_forms() {
+    let (key, other) = (new_key(), new_key());
+    let blob = text(&key).split(' ').nth(1).unwrap().to_string();
+    let hash = |name: &str| hash_host_name(name).unwrap();
+    let folder = Folder::new();
+    // KEY is the offered key, and OTHER another one.
+    let port_22: &[(String, &str, usize)] = &[
+        ("node.example KEY".into(), "found", 1),
+        ("node.example KEY comment with words".into(), "found", 1),
+        ("node.example OTHER".into(), "changed", 1),
+        ("NODE.Example OTHER".into(), "changed", 1),
+        ("node.example\tOTHER".into(), "changed", 1),
+        (" \t node.example \t OTHER".into(), "changed", 1),
+        ("node.example OTHER\r".into(), "changed", 1),
+        ("a,b,node.example,c OTHER".into(), "changed", 1),
+        ("*.example OTHER".into(), "changed", 1),
+        ("node.exampl? OTHER".into(), "changed", 1),
+        ("x,N?DE.* OTHER".into(), "changed", 1),
+        ("* OTHER".into(), "changed", 1),
+        ("*.example,!node.example OTHER".into(), "new", 0),
+        ("!node.example,*.example OTHER".into(), "new", 0),
+        ("*.example,!other.example OTHER".into(), "changed", 1),
+        ("!other.example OTHER".into(), "new", 0),
+        (format!("{} OTHER", hash(HOST)), "changed", 1),
+        (format!("{} OTHER", hash("other.example")), "new", 0),
+        (format!("{},b OTHER", hash(HOST)), "changed", 1),
+        ("#node.example OTHER".into(), "new", 0),
+        ("  # node.example OTHER".into(), "new", 0),
+        ("node.example".into(), "new", 0),
+        ("node.example # OTHER".into(), "new", 0),
+        ("[node.example]:2222 OTHER".into(), "new", 0),
+        ("[node.example]:22 OTHER".into(), "new", 0),
+        ("node.example OTHER\nnode.example KEY".into(), "found", 2),
+        ("node.example KEY\n*.example OTHER".into(), "found", 1),
+        (
+            "# a\n\nnode.example OTHER\n*.example OTHER\nx OTHER".into(),
+            "changed",
+            4,
+        ),
+        // Markers.
+        ("@revoked node.example KEY".into(), "revoked", 1),
+        ("\t@revoked\tnode.example\tKEY".into(), "revoked", 1),
+        ("@revoked\tnode.example KEY".into(), "revoked", 1),
+        ("@revoked * KEY\nnode.example KEY".into(), "revoked", 1),
+        ("@revoked *,!node.example KEY".into(), "revoked", 1),
+        ("@revoked node.example OTHER".into(), "new", 0),
+        ("@revoked x.example KEY".into(), "new", 0),
+        ("@cert-authority * KEY".into(), "new", 0),
+        ("@cert-authority * OTHER".into(), "new", 0),
+        ("@unknown node.example OTHER".into(), "new", 0),
+        ("@revoked @revoked node.example KEY".into(), "new", 0),
+        // Keys that cannot be read.
+        ("node.example ssh-ed25519".into(), "unusable", 1),
+        ("node.example ssh-ed25519 AAAA".into(), "unusable", 1),
+        ("node.example ssh-ed25519 ?".into(), "unusable", 1),
+        (format!("node.example ssh-rsa {blob}"), "unusable", 1),
+        (format!("node.example ssh-new {blob}"), "unusable", 1),
+        ("node.example x x\nnode.example KEY".into(), "found", 2),
+        ("node.example OTHER\nnode.example x x".into(), "changed", 1),
+        ("x.example x x".into(), "new", 0),
+    ];
+    let port_2222: &[(String, &str, usize)] = &[
+        ("[node.example]:2222 KEY".into(), "found", 1),
+        ("[NODE.example]:2222 OTHER".into(), "changed", 1),
+        ("[*.example]:2222 OTHER".into(), "changed", 1),
+        ("[node.example]:* OTHER".into(), "changed", 1),
+        ("[node.example]:2223 OTHER".into(), "new", 0),
+        (
+            format!("{} OTHER", hash("[node.example]:2222")),
+            "changed",
+            1,
+        ),
+        ("@revoked [node.example]:2222 KEY".into(), "revoked", 1),
+        ("@revoked node.example KEY".into(), "revoked", 1),
+        ("* OTHER".into(), "changed", 1),
+        // A line without the port counts only if it has the key.
+        ("node.example KEY".into(), "found without port", 1),
+        ("node.example OTHER".into(), "new", 0),
+        ("node.example ssh-ed25519 AAAA".into(), "new", 0),
+        (
+            "node.example KEY\n[node.example]:2222 OTHER".into(),
+            "changed",
+            2,
+        ),
+    ];
+    for (port, lines) in [(22, port_22), (2222, port_2222)] {
+        for (index, (line, word, number)) in lines.iter().enumerate() {
+            let content = line
+                .replace("KEY", &text(&key))
+                .replace("OTHER", &text(&other));
+            let host = HostName::new("Node.Example", Some(port));
+            let expected = (word.to_string(), *number);
+            for end in ["", "\n", "\n\n", "\n\u{0}\n"] {
+                let path = folder.write(&format!("{port}-{index}"), format!("{content}{end}"));
+                let actual = result(b"", &host, &[path], &key);
+                assert_eq!(actual, expected, "port {port}, {line:?}, {end:?}");
+            }
+            // The output of the command is read the same way, but it needs the
+            // port.
+            let expected = match *word {
+                "found without port" => ("new".to_string(), 0),
+                _ => expected,
+            };
+            let actual = result(content.as_bytes(), &host, &[], &key);
+            assert_eq!(actual, expected, "command, port {port}, {line:?}");
+        }
+    }
+}
+
+#[test]
+fn an_alias_has_no_port() {
+    let key = new_key();
+    let output = format!("alias {}\n", text(&key));
+    for port in [None, Some(22)] {
+        let host = HostName::new("ALIAS", port);
+        assert_eq!(host.as_str(), "alias");
+        assert_eq!(result(output.as_bytes(), &host, &[], &key).0, "found");
+    }
+}
+
+#[test]
+fn bytes_that_are_no_text_only_matter_for_their_own_line() {
+    let key = new_key();
+    let folder = Folder::new();
+    let mut content = b"other\xff\xfe ssh-ed25519 \xff\n# \xc3\x28\n".to_vec();
+    content.extend_from_slice(format!("node.example {} \u{e9}", text(&key)).as_bytes());
+    content.extend_from_slice(b"\xff\n");
+    let path = folder.write("known_hosts", content);
+    let host = HostName::new(HOST, None);
+    let actual = result(b"", &host, &[path], &key);
+    assert_eq!(actual, ("found".to_string(), 3));
+}
+
+#[test]
+fn all_files_and_the_command_count() {
+    let (key, other) = (new_key(), new_key());
+    let folder = Folder::new();
+    let good = folder.write("good", format!("node.example {}\n", text(&key)));
+    let bad = folder.write("bad", format!("*.example {}\n", text(&other)));
+    let revoking = folder.write("revoking", format!("@revoked * {}\n", text(&key)));
+    let missing = folder.0.path().join("missing").display().to_string();
+    let host = HostName::new(HOST, None);
+    let check = |output: &str, files: &[&String]| {
+        let files: Vec<_> = files.iter().map(ToString::to_string).collect();
+        result(output.as_bytes(), &host, &files, &key).0
+    };
+    let output = format!("node.example {}\n", text(&key));
+    assert_eq!(check("", &[&missing]), "new");
+    assert_eq!(check("", &[&missing, &good]), "found");
+    assert_eq!(check("", &[&bad, &good]), "found");
+    assert_eq!(check("", &[&good, &bad]), "found");
+    assert_eq!(check("", &[&good, &bad, &revoking]), "revoked");
+    assert_eq!(check(&output, &[&bad]), "found");
+    assert_eq!(check(&output, &[&revoking]), "revoked");
+
+    let files = [missing, bad, good.clone()];
+    let lookup = look_up(&host, &files, Some(output.as_bytes()), Purpose::Key).unwrap();
+    match lookup.check(&key) {
+        KeyResult::Found { line, .. } => {
+            assert_eq!((line.file, &*line.path), (Some(2), good.as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_shared_line_is_known_as_such() {
+    let (key, other) = (text(&new_key()), new_key());
+    let hashed = hash_host_name(HOST).unwrap();
+    for (names, is_shared) in [
+        ("node.example", false),
+        (hashed.as_str(), false),
+        ("node.example,192.0.2.1", true),
+        ("*.example", true),
+        ("*.example,!x.example", true),
+    ] {
+        let output = format!("{names} {key}\n");
+        let host = HostName::new(HOST, None);
+        let lookup = look_up(&host, &[], Some(output.as_bytes()), Purpose::Key).unwrap();
+        match lookup.check(&other) {
+            KeyResult::Changed(line) => assert_eq!(line.is_shared, is_shared, "{names}"),
+            other => panic!("{names}: {other:?}"),
+        }
+    }
+}
+
+// ------------------------------------------------------------ with OpenSSH
+
+/// Compare the lines that match a name with those that `ssh-keygen -F` finds.
+/// It uses the same function as `ssh`, but does not look at the keys.
+#[cfg(unix)]
+#[test]
+fn the_same_lines_match_as_in_openssh() {
+    let names = [
+        "node.example",
+        "a.example",
+        "b.a.example",
+        "node.example.org",
+        "192.0.2.1",
+        "2001:db8::1",
+        "[node.example]:2222",
+        "[a.example]:2222",
+        "[192.0.2.1]:2222",
+        "[2001:db8::1]:2222",
+        "n",
+    ];
+    let mut fields: Vec<String> = [
+        "node.example,a.example",
+        "Node.EXAMPLE",
+        "*",
+        "?",
+        "*.example",
+        "?.example",
+        "*.*.example",
+        "n*",
+        "n*e",
+        "**",
+        "node.example*",
+        "*e*x*",
+        "*.example,!a.example",
+        "!a.example,*.example",
+        "!*.a.example,*.example",
+        "!A.example,*",
+        "!node.example",
+        "!node.example,node.example",
+        "192.0.2.*",
+        "192.0.2.?",
+        "192.0.2.0/24",
+        "2001:db8::*",
+        "2001:DB8::1",
+        "[*]:2222",
+        "[*.example]:2222",
+        "[node.example]:*",
+        "[node.example]:22",
+        "[node.example]:22,node.example",
+        "[node.example]",
+        ",node.example",
+        "node.example,",
+        "a.example,,node.example",
+        "@node.example",
+        "#node.example",
+        "x#node.example",
+        "|1|",
+        "|1|AAAA|AAAA",
+        "|2|AAAA|AAAA",
+        "\"node.example\"",
+        "\\node.example",
+    ]
+    .map(String::from)
+    .to_vec();
+    fields.extend(names.map(String::from));
+    fields.extend(names.map(|name| hash_host_name(name).unwrap()));
+
+    let key = text(&new_key());
+    let mut lines = Vec::new();
+    for field in &fields {
+        for (before, marker, between) in [
+            ("", "", " "),
+            ("", "", "\t"),
+            (" \t ", "", " \t "),
+            ("", "@cert-authority ", " "),
+            ("\t", "@revoked  ", "\t"),
+            ("", "@Revoked ", " "),
+        ] {
+            for end in ["", " comment", "\r"] {
+                lines.push(format!("{before}{marker}{field}{between}{key}{end}"));
+            }
+        }
+        lines.push(format!("#{field} {key}"));
+        lines.push(String::new());
+    }
+    assert!(lines.len() > 1000);
+    let content = lines.join("\n");
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", &content);
+    let file = KnownHostsFile::parse(content.into_bytes());
+
+    for name in names {
+        let output = std::process::Command::new("ssh-keygen")
+            .args(["-F", name, "-f", &path])
+            .output();
+        let output = match output {
+            Ok(output) => String::from_utf8(output.stdout).unwrap(),
+            Err(error) => {
+                eprintln!("skipped, because ssh-keygen cannot be started: {error}");
+                return;
+            }
+        };
+        let openssh: HashSet<usize> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("# Host ")?.split_once("found: line "))
+            .map(|(_, rest)| rest.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        let bssh: HashSet<usize> = [false, true]
+            .into_iter()
+            .flat_map(|revoked| file.matching(name, revoked))
+            .map(|line| line.number)
+            .collect();
+        assert!(!openssh.is_empty(), "{name}: {output}");
+        for (index, line) in lines.iter().enumerate() {
+            let number = index + 1;
+            // This is stricter here.
+            if line.contains("@revoked") && line.contains('!') {
+                assert!(bssh.contains(&number) || !openssh.contains(&number));
+                continue;
+            }
+            let (bssh, openssh) = (bssh.contains(&number), openssh.contains(&number));
+            assert_eq!(bssh, openssh, "{name} in {line:?}");
+        }
+    }
+}
+
+// --------------------------------------------------------------- the copy
+
+/// `count` lines for `host-0`, `host-1` and so on.
+fn many_lines(count: usize, key: &PublicKey) -> String {
+    let key = text(key);
+    (0..count)
+        .map(|index| format!("host-{index} {key}\n"))
+        .collect()
+}
+
+#[test]
+fn many_lookups_read_a_file_once() {
+    let key = new_key();
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", many_lines(10_000, &key));
+    make_old(&path);
+    let files = [path.clone()];
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (files, key) = (&files, &key);
+            scope.spawn(move || {
+                for index in (thread..1000).step_by(4) {
+                    let host = HostName::new(&format!("host-{index}"), None);
+                    let (word, line) = result(b"", &host, files, key);
+                    assert_eq!((word.as_str(), line), ("found", index + 1));
+                }
+            });
+        }
+    });
+    assert_eq!(reads(&path), 1);
+}
+
+#[test]
+fn a_change_by_another_process_is_seen() {
+    let (key, other) = (new_key(), new_key());
+    let folder = Folder::new();
+    let line = |key: &PublicKey| format!("node.example {}\n", text(key));
+    let path = folder.write("known_hosts", line(&key));
+    let files = [path.clone()];
+    let host = HostName::new(HOST, None);
+    let check = |expected: &str| assert_eq!(result(b"", &host, &files, &key).0, expected);
+    check("found");
+    // The same length, and possibly the same time.
+    folder.write("known_hosts", line(&other));
+    check("changed");
+    make_old(&path);
+    check("changed");
+    let new = folder.write("new", line(&key));
+    make_old(&new);
+    std::fs::rename(new, &path).unwrap();
+    check("found");
+    std::fs::remove_file(&path).unwrap();
+    check("new");
+    folder.write("known_hosts", line(&other));
+    check("changed");
+}
+
+#[test]
+fn many_new_hosts_do_not_read_the_file_again() {
+    let key = new_key();
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", many_lines(10_000, &key).trim_end());
+    make_old(&path);
+    let files = [path.clone()];
+    for index in 0..1000 {
+        let name = format!("new-{index}");
+        let host = HostName::new(&name, None);
+        assert_eq!(result(b"", &host, &files, &key).0, "new");
+        let line = format!("{name} {}\n", text(&key));
+        append_lines(&path, line.as_bytes()).unwrap();
+        let expected = ("found".to_string(), 10_001 + index);
+        assert_eq!(result(b"", &host, &files, &key), expected);
+    }
+    assert_eq!(reads(&path), 1);
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(
+        content.iter().filter(|byte| **byte == b'\n').count(),
+        11_000
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lines_are_added_behind_a_symbolic_link() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let key = new_key();
+    let folder = Folder::new();
+    let target = folder.write("target", "# comment \u{e9}");
+    let mode = std::fs::Permissions::from_mode(0o640);
+    std::fs::set_permissions(&target, mode).unwrap();
+    let link = folder.0.path().join("link");
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    let line = format!("node.example {}\n", text(&key));
+    append_lines(link.to_str().unwrap(), line.as_bytes()).unwrap();
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    let content = std::fs::read_to_string(&target).unwrap();
+    assert_eq!(content, format!("# comment \u{e9}\n{line}"));
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_no_file_is_an_error() {
+    let folder = Folder::new();
+    let path = folder.0.path().join("link");
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    let missing = folder.0.path().join("missing").display().to_string();
+    let host = HostName::new(HOST, None);
+    for bad in [&path, folder.0.path(), Path::new("/dev/null")] {
+        let files = [missing.clone(), bad.display().to_string()];
+        let error = look_up(&host, &files, None, Purpose::Key).unwrap_err();
+        assert_eq!(error.index, 1, "{bad:?}");
+        assert!(ensure_readable(&files[1]).is_err());
+    }
+    assert!(!ensure_readable(&missing).unwrap());
+}
+
+// --------------------------------------------------------- UpdateHostKeys
+
+/// The new content of the files, or the reason why nothing is changed.
+fn update(files: &[String], names: &[&str], wanted: &[&PublicKey]) -> Result<Vec<String>, String> {
+    let names: Vec<_> = names.iter().map(|name| HostName::new(name, None)).collect();
+    let wanted: Vec<_> = wanted.iter().map(|key| (*key).clone()).collect();
+    let new_line = |names: &[&HostName], key: &PublicKey| {
+        let names: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+        Ok(format!("{} {}\n", names.join(","), text(key)))
+    };
+    let updates = plan_key_update(files, &names, &wanted, new_line)?;
+    Ok(updates
+        .into_iter()
+        .map(|update| String::from_utf8(update.rewritten).unwrap())
+        .collect())
+}
+
+#[test]
+fn an_update_keeps_valid_lines_byte_for_byte() {
+    let (old, kept, new) = (new_key(), new_key(), new_key());
+    let folder = Folder::new();
+    let [old_text, kept_text, new_text] = [&old, &kept, &new].map(text);
+    let kept_lines = format!(
+        "# comment\r\n\n \tNODE.example \t{kept_text}  my  comment \r\n*.org {}\n",
+        text(&new_key())
+    );
+    let path = folder.write(
+        "known_hosts",
+        format!("{kept_lines}node.example {old_text}\n\tNode.Example\t{old_text}"),
+    );
+    let second = folder.write("second", format!("node.example {old_text}\n# end"));
+    let actual = update(&[path, second], &[HOST], &[&kept, &new]).unwrap();
+    let expected = [
+        format!("{kept_lines}node.example {new_text}\n"),
+        "# end".to_string(),
+    ];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn an_update_does_not_touch_lines_for_other_hosts() {
+    let (old, kept, new) = (new_key(), new_key(), new_key());
+    let [old_text, kept_text, new_text] = [&old, &kept, &new].map(text);
+    let folder = Folder::new();
+    let own = format!("node.example {kept_text}\n");
+    for (index, line) in [
+        format!("*.example {old_text}"),
+        format!("node.example,b {old_text}"),
+        format!("node.example {old_text}\nb {old_text}"),
+        format!("b {new_text}"),
+        format!("@revoked node.example {old_text}"),
+        format!("@cert-authority * {old_text}"),
+        "node.example ssh-ed25519 AAAA".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = folder.write(&index.to_string(), format!("{own}{line}\n"));
+        let error = update(&[path], &[HOST], &[&kept, &new]).unwrap_err();
+        assert!(error.starts_with("refusing host-key update"), "{line}");
+    }
+}

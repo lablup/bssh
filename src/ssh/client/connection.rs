@@ -73,17 +73,14 @@ fn connect_error_message(e: &crate::ssh::tokio_client::Error) -> Option<String> 
             "Host key verification failed: the server's host key was not recognized or has changed"
                 .to_string(),
         ),
-        crate::ssh::tokio_client::Error::HostKeyChanged { host, port, .. } => {
-            // Name the entry as known_hosts records it, so the command also
-            // works for non-standard ports, and double quote it so zsh does not
-            // reject the unmatched `[...]` glob. No `-f` here: this path has no
-            // known_hosts path to hand, and production always uses the default
-            // file, which `ssh-keygen` picks itself.
-            let entry = crate::ssh::tokio_client::host_verification::known_hosts_entry_name(
-                host, *port,
+        crate::ssh::tokio_client::Error::HostKeyChanged { host, port, place } => {
+            let remedy = crate::ssh::tokio_client::host_verification::changed_key_remedy(
+                host,
+                *port,
+                place.as_ref(),
             );
             Some(format!(
-                "Possible man-in-the-middle attack: verify the server's new key out of band, or remove the old entry with 'ssh-keygen -R \"{entry}\"' if the change is expected"
+                "Possible man-in-the-middle attack: verify the server's new key out of band, or {remedy} if the change is expected"
             ))
         }
         // Unlike `HostKeyChanged`, there is no `ssh-keygen -R` remediation to
@@ -94,8 +91,8 @@ fn connect_error_message(e: &crate::ssh::tokio_client::Error) -> Option<String> 
             "The offered host key matches a key explicitly revoked in known_hosts; do not connect unless you can independently verify the server's identity out of band"
                 .to_string(),
         ),
-        crate::ssh::tokio_client::Error::SshError(russh::Error::UnknownKey) => Some(
-            "The host is not in known_hosts and strict host key checking is enabled; connect once with '--strict-host-key-checking accept-new' or add the key manually"
+        crate::ssh::tokio_client::Error::HostKeyUnknown { .. } => Some(
+            "Connect once with '--strict-host-key-checking accept-new' or add the key manually"
                 .to_string(),
         ),
         crate::ssh::tokio_client::Error::KeyInvalid(_) => {
@@ -729,19 +726,23 @@ Host effective-target
             crate::ssh::tokio_client::Error::HostKeyChanged {
                 host: "node1.example.com".to_string(),
                 port: 22,
-                line: 3,
+                place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
             },
             crate::ssh::tokio_client::Error::HostKeyChanged {
                 host: "node1.example.com".to_string(),
                 port: 2222,
-                line: 3,
+                place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
             },
             crate::ssh::tokio_client::Error::HostKeyRevoked {
                 host: "node1.example.com".to_string(),
                 port: 22,
-                line: 3,
+                place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
             },
-            crate::ssh::tokio_client::Error::SshError(russh::Error::UnknownKey),
+            crate::ssh::tokio_client::Error::HostKeyUnknown {
+                key_type: "ED25519".to_string(),
+                host: "node1.example.com".to_string(),
+                port: 22,
+            },
         ] {
             let message = connect_error_message(&e).expect("variant adds guidance");
             assert!(
@@ -759,12 +760,12 @@ Host effective-target
         let e = crate::ssh::tokio_client::Error::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 7,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         let cause_text = e.to_string();
         let message = connect_error_message(&e).expect("HostKeyChanged adds guidance");
         assert!(
-            message.contains("ssh-keygen -R \"node1.example.com\""),
+            message.contains("ssh-keygen -f \"/tmp/known_hosts\" -R \"node1.example.com\""),
             "guidance must include the removal command, got: {message}"
         );
         assert!(
@@ -779,7 +780,7 @@ Host effective-target
             "cause text should appear exactly once, got: {rendered}"
         );
         assert!(
-            rendered.contains("line 7"),
+            rendered.contains("/tmp/known_hosts:7"),
             "the conflicting line number must survive into the chain, got: {rendered}"
         );
     }
@@ -793,11 +794,11 @@ Host effective-target
         let e = crate::ssh::tokio_client::Error::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 2222,
-            line: 7,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         let message = connect_error_message(&e).expect("HostKeyChanged adds guidance");
         assert!(
-            message.contains("ssh-keygen -R \"[node1.example.com]:2222\""),
+            message.contains("ssh-keygen -f \"/tmp/known_hosts\" -R \"[node1.example.com]:2222\""),
             "guidance must name the port-qualified entry, got: {message}"
         );
         assert!(
@@ -814,7 +815,7 @@ Host effective-target
         let e = crate::ssh::tokio_client::Error::HostKeyRevoked {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 7,
+            place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
         };
         let cause_text = e.to_string();
         let message = connect_error_message(&e).expect("HostKeyRevoked adds guidance");
@@ -823,7 +824,7 @@ Host effective-target
             "guidance must warn about revocation, got: {message}"
         );
         assert!(
-            !message.contains("is explicitly revoked by the known_hosts entry at line"),
+            !message.contains("is explicitly revoked by the known_hosts entry at"),
             "context must not restate the cause, got: {message}"
         );
 

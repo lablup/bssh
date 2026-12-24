@@ -1113,7 +1113,7 @@ Host effective-alpha
         let error = SshError::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 3,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         assert!(
             !is_auth_error_for_password_fallback(&error),
@@ -1128,7 +1128,7 @@ Host effective-alpha
         let error = SshError::HostKeyRevoked {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 3,
+            place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
         };
         assert!(
             !is_auth_error_for_password_fallback(&error),
