@@ -5,9 +5,7 @@
 
 //! Side-effect-free resolved SSH configuration output.
 
-use std::io::Write as _;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bssh::cli::SshDumpInvocation;
 use bssh::ssh::ssh_config::{SessionContext, SshConfig, render_resolved_config};
 
@@ -45,7 +43,7 @@ pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
     }
     bssh::ssh::ssh_config::warn_unsupported_options(&resolved);
     let rendered = render_resolved_config(&invocation.destination, &resolved)?;
-    std::io::stdout()
-        .write_all(rendered.as_bytes())
-        .context("Failed to write resolved SSH configuration")
+    // Ends the process with the status of SIGPIPE if nobody reads it.
+    bssh::out!("{rendered}");
+    Ok(())
 }

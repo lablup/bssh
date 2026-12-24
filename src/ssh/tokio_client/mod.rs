@@ -36,6 +36,7 @@ mod jump_host_key;
 mod keyboard_interactive;
 mod known_hosts_command;
 mod known_hosts_file;
+pub(crate) mod local_files;
 pub(crate) mod login_prompt;
 pub(crate) mod login_wait;
 mod process_stdin;
@@ -67,6 +68,7 @@ pub use error::{Error, JumpHostKeyRefusal, KnownHostsPlace, TransportIntegrityCa
 pub(crate) use proxy_command::is_direct_proxy_jump;
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
 pub use rsa_size::{MIN_RSA_BITS, RsaSizeProblem};
+pub use sftp_client::{RemoteKind, SftpClient};
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;
 
 // Re-export russh types commonly used with this module

@@ -163,6 +163,9 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         tracing::debug!("Auto-detected Backend.AI environment, setting cluster to 'bai_auto'");
     }
 
+    // A wrong list ends the run before any `Match exec` command
+    let given_hosts = super::nodes::GivenHosts::new(cli)?;
+
     // Check if user explicitly specified --parallel, or -f in pdsh mode
     let has_explicit_parallel = if cli.pdsh_compat {
         PdshCli::has_fanout(args)
@@ -224,7 +227,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
 
     // Determine nodes to execute on
     let (nodes, actual_cluster_name) =
-        super::nodes::resolve_nodes(cli, &config, &ssh_config).await?;
+        super::nodes::resolve_nodes(cli, &config, &ssh_config, &given_hosts).await?;
 
     if nodes.is_empty() {
         anyhow::bail!(

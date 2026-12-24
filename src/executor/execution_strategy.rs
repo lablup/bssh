@@ -17,7 +17,6 @@
 use crate::ui::Colorize;
 use anyhow::Result;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -170,7 +169,7 @@ pub(crate) async fn upload_file_task(
 pub(crate) async fn download_file_task(
     node: Node,
     remote_path: String,
-    local_dir: std::path::PathBuf,
+    local_path: std::path::PathBuf,
     key_path: Option<String>,
     strict_mode: Option<crate::ssh::known_hosts::StrictHostKeyChecking>,
     use_agent: bool,
@@ -196,18 +195,6 @@ pub(crate) async fn download_file_task(
     };
 
     pb.set_message(format!("{}", "Downloading (SFTP)...".blue()));
-
-    // Generate unique filename for each node
-    let filename = if let Some(file_name) = Path::new(&remote_path).file_name() {
-        format!(
-            "{}_{}",
-            node.host.replace(':', "_"),
-            file_name.to_string_lossy()
-        )
-    } else {
-        format!("{}_download", node.host.replace(':', "_"))
-    };
-    let local_path = local_dir.join(filename);
 
     let result = download_from_node(
         node.clone(),

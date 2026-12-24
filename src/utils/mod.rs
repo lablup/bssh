@@ -26,12 +26,13 @@ pub mod logging;
 pub mod output;
 pub(crate) mod progress;
 pub mod sanitize;
+pub mod stdout;
 #[cfg(unix)]
 pub(crate) mod tty;
 pub mod yaml_scalar;
 
 pub use buffer_pool::{BufferPool, PooledBuffer, global_buffer_pool};
-pub use fs::{format_bytes, resolve_source_files, walk_directory};
+pub use fs::{SourceFiles, format_bytes, resolve_source_files, walk_directory};
 pub use logging::{get_log_buffer, init_logging};
 pub use output::save_outputs_to_files;
 pub use sanitize::{sanitize_command, sanitize_hostname, sanitize_username};

@@ -284,19 +284,19 @@ clusters:
 "#;
 
     let config: Config = serde_saphyr::from_str(yaml).unwrap();
-    let nodes = config.resolve_nodes("ipv6").unwrap();
+    let nodes = config.resolve_nodes("ipv6", Default::default()).unwrap();
 
     assert_eq!(
         nodes[0],
-        Node::new("::1".into(), 2200, "default-user".into())
+        Node::given("::1", Some("default-user"), Some(2200))
     );
     assert_eq!(
         nodes[1],
-        Node::new("2001:db8::1".into(), 2222, "admin".into())
+        Node::given("2001:db8::1", Some("admin"), Some(2222))
     );
     assert_eq!(
         nodes[2],
-        Node::new("2001:db8::2".into(), 2223, "detailed-user".into())
+        Node::given("2001:db8::2", Some("detailed-user"), Some(2223))
     );
 }
 

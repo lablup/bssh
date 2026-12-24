@@ -289,6 +289,7 @@ bssh -H "rack[1-2]-node[1-3]" "uptime"             # Cartesian product: 6 hosts
 bssh -H "web[1-3].example.com" "nginx -v"          # With domain suffix
 bssh -H "admin@db[01-03]:5432" "psql --version"    # With user and port
 bssh -H "^/etc/hosts.cluster" "uptime"             # Read hosts from file
+bssh -H "web1,^more-hosts" "uptime"                # Files and names in one list
 
 # Filter specific hosts with pattern matching
 bssh -H "web1,web2,db1,db2" --filter "web*" "systemctl status nginx"
@@ -299,6 +300,8 @@ bssh -H "node[1-10]" --filter "node[1-5]" "uptime" # Filter with hostlist expres
 bssh -H "node1,node2,node3" --exclude "node2" "uptime"
 bssh --cluster production --exclude "db*" "systemctl restart nginx"
 bssh -H "node[1-10]" --exclude "node[3-5]" "uptime" # Exclude with hostlist expression
+
+bssh -H "node[1-10]" --exclude "^down-hosts" "uptime" # Exclude the hosts of a file
 
 # With custom SSH key
 bssh --cluster staging -i ~/.ssh/custom_key "systemctl status nginx"
@@ -349,6 +352,26 @@ bssh --fail-fast --cluster production "critical-script.sh"
 # Combine fail-fast with require-all-success for critical operations
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
+
+#### Lists of hosts
+
+Items of a list are separated by commas, and an option can be repeated. A host that is in the list twice, written in the same way, is used once. `-`, `/regex/` and `-host` of pdsh are errors.
+
+An item `^PATH` in `-H`, `--filter`, `--exclude`, and `-w` and `-x` of the pdsh mode, stands for the entries of a file, at its place in the list. Quote it, because some shells change `^`.
+
+- **Path:** relative to the current directory. A leading `~/` is your home directory. The path cannot contain a comma. `^/dev/stdin` reads standard input.
+- **Lines:** each line has one entry or several with commas, in every form that the option takes. Empty lines, space at both ends, and everything after `#` are ignored.
+- **Errors:** a file that cannot be read and a line that cannot be parsed end bssh with status 1 before any connection. The message names the file and the line. `#include FILE` of pdsh is such an error, and so is `^` inside a file. A file without entries is an error for `-H` and `-w` only.
+- **Limits:** 1 MiB and 100,000 lines for a file, and 100,000 hosts for a list.
+
+A pattern of `--filter`, `--exclude` or `-x` is compared with the name of each host as you wrote it, or as `config.yaml` has it, and with its address after ssh_config. One match is enough. A pattern may also have the user, the port, or both, as in `admin@web1:22`.
+
+- `--filter` looks at the address only if the pattern matches no name as you wrote it, or has a user or a port. `--exclude` and `-x` always look at both. ssh_config is not evaluated for a host that is left out by its name, so an error or a `Match exec` command for it does not matter.
+- A pattern without a wildcard means the whole name, in upper or lower case. `node1` does not mean `node10`, but `'*node1*'` does. If hosts remain that have the pattern of `--exclude` or `-x` as a part of their names, a warning lists them.
+- A host that is excluded by one name is left out under its other names too: if another host of the list has the same address and port, and the same jump host and proxy, a warning lists it. A pattern with a user, as in `user@web1`, means only the logins of this user. bssh compares addresses in all their forms, such as `127.1` and `127.0.0.1`, but does not ask DNS. A name and its address are the same host only if ssh_config or `config.yaml` says so. A `Match exec` command does not run for an excluded host, so if its settings depend on one, or have an error, a warning says that other names of it may be used.
+- An exclusion with a wildcard is also compared with `user@name:port` as a whole, so `'*2'` leaves out all hosts with port 22. A warning lists them. `'*@*2:*'` compares each part separately. A filter compares the user and the port only if the pattern has `@` or `:`, and tells upper and lower case of the user apart.
+- A pattern that matches no host is an error with status 1 before any connection. An entry of a file may match none, but one entry of the file has to match.
+- Brackets with numbers are ranges: `web[1,2]` means `web1` and `web2`, and `web[12]` means `web12`. If `--filter` or `--exclude` has the latter and there is a `web1` or `web2`, bssh asks for a clear form with an error. Other brackets, as in `web[a-c]`, are sets of characters.
 
 ### Output Modes
 
@@ -547,8 +570,8 @@ alias pdsh='bssh --pdsh-compat'
 
 | pdsh option | bssh equivalent | Description |
 |-------------|-----------------|-------------|
-| `-w hosts` | `-H hosts` | Target hosts (comma-separated) |
-| `-x hosts` | `--exclude hosts` | Exclude hosts from target list, by their names or their addresses in ssh_config |
+| `-w hosts` | `-H hosts` | Target hosts (comma-separated, ranges, `^file`) |
+| `-x hosts` | `--exclude hosts` | Exclude hosts from target list, by their names or their addresses in ssh_config (ranges, wildcards, `^file`) |
 | `-f N` | `--parallel N` | Fanout (parallel connections, default: 32) |
 | `-l user` | `-l user` | Remote username |
 | `-t N` | `--connect-timeout N` | Connection timeout in seconds |
@@ -586,7 +609,7 @@ pdsh -w nodes -k "critical-operation.sh"
 
 #### Query Mode with Glob Patterns
 
-Query mode (`-q`) supports glob pattern matching for exclusions:
+Query mode (`-q`) prints the hosts that a run with the same options uses, as you wrote them. It connects to none of them. Exclusions can have wildcards:
 
 ```bash
 # Exclude hosts matching a pattern
@@ -625,7 +648,24 @@ bssh -H "host1,host2" download /etc/hosts ./backups/
 
 # Download all matching files. The first host resolves the pattern, and directories are skipped
 bssh -H "host1,host2" download "/var/log/*.log" ./logs/
+
+# Copy directories
+bssh -H "host1,host2" download -r /etc/nginx ./backups/
+bssh -H "host1,host2" upload -r ./configs /etc/app/
 ```
+
+#### File transfers
+
+Transfers use SFTP for everything, so they need no shell on the host.
+
+- **Names of downloads:** a file is saved as `<address>_<file>`. If several hosts of the run have the same address, the name is `<address>_<port>_<file>`, and if they also have the same port, it is `<user>@<address>_<port>_<file>`. If names are still equal, or differ only in case, a number follows the part before the file, as in `<user>@<address>_<port>_2_<file>`. A file from an earlier run is replaced.
+- **Directories:** `download -r` saves a directory in `<user>@<address>:<port>`, and copies a file as without `-r`. Without `-r`, a directory is an error. Two remote names that are one name on the local file system end the download from this host with an error.
+- **Links and special files:** in a directory, `-r` leaves out symbolic links, pipes, sockets and devices, and a warning has their number. A link that you name yourself is followed. A remote pipe or device is an error.
+- **Access modes:** as with `scp` without `-p`, a new file or directory has the mode of its source, less what the umask takes away, and never the setuid, setgid and sticky bits. For a download, this is your umask, and for an upload that of the server. You can always write to a new file that you download. A file or directory that exists keeps its mode. An upload of directories without write permission needs one more login at the end.
+- **Local links:** a link in the place where a download saves a file or a directory is an error, and nothing is written to what it leads to. The destination that you name, and the directories above it, can be links.
+- **Errors:** the first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
+- **Uploads:** missing directories of the destination are created, and `-r` also copies empty directories. The destination is a directory if it ends with `/`, takes several files, or if `-r` copies a directory. If one cannot be created, nothing is uploaded to this host. Two files with the same target are an error before the first upload.
+- **Summary:** with several files, it counts hosts and files, and each copy of a file as one transfer.
 
 #### Direct ICMP network ping
 
@@ -671,7 +711,7 @@ These exit codes do not depend on the strategy:
 |-----------|---------|
 | 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
 | 130 | Ctrl+C terminated the run |
-| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first |
+| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
 | 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
 
 A closed pipe is noticed when the next output is written.
@@ -877,6 +917,17 @@ A key without a value, such as `defaults:` with only comments below it, counts a
 
 Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
+The first of these that has a value sets the port of a node of `--cluster`, and in the same way the user:
+
+1. The entry of the node, as in `user@web3.example.com:2222`
+2. The command line: `-p`, `-l`, `-o Port` and `-o User`
+3. `port` and `user` of the cluster
+4. `port` and `user` of `defaults`
+5. ssh_config, for the name that the entry has
+6. Port 22 and the local user
+
+`HostName` of ssh_config also applies to the name of the entry. Blocks such as `Host *` count too, so write the port and the user in `config.yaml` if a node must not take them from there. The nodes of Backend.AI keep their user and port.
+
 ### Backend.AI Multi-node Session Support
 
 When running inside a Backend.AI multi-node session, bssh automatically detects cluster configuration from environment variables. No manual configuration or cluster specification needed!
@@ -1052,7 +1103,7 @@ Each destination and each jump host has its own evaluation of the files, with on
 - `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, for example `IdentityFile ~/.ssh/%n`. Each host has its own values. `User` cannot contain `%r` or `%C`. As in OpenSSH, an unknown token is an error before any connection.
 - `Match version` compares with `OpenSSH_10.3p1`. For `Match sessiontype` and `Match command`, `upload` and `download` are a `subsystem` with the command `sftp`, `ping` is an `exec` of `true`, and `interactive` is a `shell`. `network-ping` and `-W` have the type `none`.
 - A line that cannot be evaluated ends bssh before the first connection, with the name of the host. Examples are an included file with an error, or a `Match exec` command that is refused, killed or too slow. Any other exit status than 0 means that the block does not apply. A file of more than 16 MiB is an error, too.
-- Hosts that `--filter` or `--exclude` removes by the name you gave are not evaluated, so their errors and commands do not matter. `--filter` is compared with the `HostName`, user and port of ssh_config only if it matches no given name. `--exclude` is compared with both. bssh has to evaluate the hosts first for that.
+- Hosts that `--filter` or `--exclude` leaves out by the name that you gave, or that `config.yaml` has, are not evaluated, so their errors and commands do not matter. See [Lists of hosts](#lists-of-hosts).
 
 Lists such as `Ciphers` and `MACs` may name algorithms that only OpenSSH implements, for example `umac-128-etm@openssh.com`. bssh never offers these, and lists them with `-v`. A list without any algorithm that bssh supports is an error, and so is an unknown name.
 
@@ -1515,12 +1566,12 @@ bssh -F ~/.ssh/prod-config --cluster production upload app.tar.gz /opt/
 
 ```
 Options:
-  -H, --hosts <HOSTS>                     Comma-separated list of hosts (user@host:port format)
+  -H, --hosts <HOSTS>                     Comma-separated list of hosts (user@host:port format, ranges, ^file)
   -C                                      Enable SSH compression
   -f                                      Go to background after authentication; the output still appears
   --cluster <CLUSTER>                     Cluster name from configuration file
-  --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
-  --exclude <HOSTS>                       Exclude hosts from target list by name or address (comma-separated, supports wildcards)
+  --filter <PATTERN>                      Use only these hosts, by name or address (comma-separated, wildcards like 'web*', ranges, ^file)
+  --exclude <HOSTS>                       Exclude hosts from target list by name or address (comma-separated, wildcards, ranges, ^file)
   --config <FILE>                         Configuration file to use, and no other
   -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
   -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)
@@ -1748,7 +1799,7 @@ output-dir/
 ```
 
 ### File Types
-The time in the names is local time. If several hosts have the same name, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows. Each file holds the last 10 MB of an output.
+The time in the names is local time. If several hosts have the same address, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`, and if the port is the same too, the user, as in `admin@hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows. Each file holds the last 10 MB of an output.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)

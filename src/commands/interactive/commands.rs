@@ -40,12 +40,12 @@ impl InteractiveCommand {
                         session.is_active = true;
                     }
                 }
-                println!("All nodes activated");
+                crate::outln!("All nodes activated");
                 Ok(true)
             }
             "list" | "nodes" | "ls" => {
                 // List all nodes with their status
-                println!("\nNodes status:");
+                crate::outln!("\nNodes status:");
                 for (i, session) in sessions.iter().enumerate() {
                     let status = if !session.is_connected {
                         "disconnected"
@@ -54,9 +54,9 @@ impl InteractiveCommand {
                     } else {
                         "inactive"
                     };
-                    println!("  [{}] {} - {}", i + 1, session.node, status);
+                    crate::outln!("  [{}] {} - {}", i + 1, session.node, status);
                 }
-                println!();
+                crate::outln!("");
                 Ok(true)
             }
             "status" => {
@@ -68,9 +68,9 @@ impl InteractiveCommand {
                     .collect();
 
                 if active_nodes.is_empty() {
-                    println!("No active nodes");
+                    crate::outln!("No active nodes");
                 } else {
-                    println!("Active nodes: {}", active_nodes.join(", "));
+                    crate::outln!("Active nodes: {}", active_nodes.join(", "));
                 }
                 Ok(true)
             }
@@ -80,16 +80,18 @@ impl InteractiveCommand {
                     .broadcast_prefix
                     .as_deref()
                     .unwrap_or("!broadcast ");
-                println!("\nSpecial commands:");
-                println!("  {prefix}all          - Activate all nodes");
-                println!("  {broadcast_prefix}<cmd> - Execute command on all nodes (temporarily)");
-                println!("  {prefix}node<N>      - Switch to node N (e.g., {prefix}node1)");
-                println!("  {prefix}n<N>         - Shorthand for {prefix}node<N>");
-                println!("  {prefix}list, {prefix}nodes - List all nodes with status");
-                println!("  {prefix}status       - Show active nodes");
-                println!("  {prefix}help         - Show this help");
-                println!("  exit          - Exit interactive mode");
-                println!();
+                crate::outln!("\nSpecial commands:");
+                crate::outln!("  {prefix}all          - Activate all nodes");
+                crate::outln!(
+                    "  {broadcast_prefix}<cmd> - Execute command on all nodes (temporarily)"
+                );
+                crate::outln!("  {prefix}node<N>      - Switch to node N (e.g., {prefix}node1)");
+                crate::outln!("  {prefix}n<N>         - Shorthand for {prefix}node<N>");
+                crate::outln!("  {prefix}list, {prefix}nodes - List all nodes with status");
+                crate::outln!("  {prefix}status       - Show active nodes");
+                crate::outln!("  {prefix}help         - Show this help");
+                crate::outln!("  exit          - Exit interactive mode");
+                crate::outln!("");
                 Ok(true)
             }
             _ => {
@@ -103,7 +105,7 @@ impl InteractiveCommand {
 
                 if let Some(rest) = command.strip_prefix(&broadcast_cmd) {
                     if rest.trim().is_empty() {
-                        println!("Usage: {broadcast_prefix}<command>");
+                        crate::outln!("Usage: {broadcast_prefix}<command>");
                         return Ok(true);
                     }
                     // Return false with the broadcast command to signal it should be executed
@@ -115,7 +117,7 @@ impl InteractiveCommand {
                 } else if let Some(node_num) = cmd.strip_prefix('n') {
                     Self::switch_to_node(node_num, sessions)
                 } else {
-                    println!(
+                    crate::outln!(
                         "Unknown command: {prefix}{cmd}. Type {prefix}help for available commands."
                     );
                     Ok(true)
@@ -137,14 +139,14 @@ impl InteractiveCommand {
                 let index = num - 1;
                 if sessions[index].is_connected {
                     sessions[index].is_active = true;
-                    println!("Switched to node {}: {}", num, sessions[index].node);
+                    crate::outln!("Switched to node {}: {}", num, sessions[index].node);
                 } else {
-                    println!("Node {num} is disconnected");
+                    crate::outln!("Node {num} is disconnected");
                 }
                 Ok(true)
             }
             _ => {
-                println!("Invalid node number. Use 1-{}", sessions.len());
+                crate::outln!("Invalid node number. Use 1-{}", sessions.len());
                 Ok(true)
             }
         }

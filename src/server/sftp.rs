@@ -635,7 +635,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> impl std::future::Future<Output = Result<Handle, Self::Error>> + Send {
         let path_result = self.resolve_path(&filename);
         let handle_id = self.new_handle();
@@ -682,6 +682,10 @@ impl russh_sftp::server::Handler for SftpHandler {
                 opts.create_new(true);
             }
 
+            // A new file gets the mode that the client asks for, less what
+            // the mask of the server takes away, as with OpenSSH. So a private
+            // file is private from its start.
+            opts.mode(attrs.permissions.map_or(0o666, |mode| mode & 0o777));
             let file = opts.open(&path).await?;
 
             // Store the handle. Append-mode files carry no tracked position:
@@ -1149,12 +1153,12 @@ impl russh_sftp::server::Handler for SftpHandler {
         async move {
             let path = resolved?;
 
-            fs::create_dir(&path).await?;
-
-            // Set permissions if specified
-            if let Some(perms) = attrs.permissions {
-                fs::set_permissions(&path, std::fs::Permissions::from_mode(perms)).await?;
-            }
+            // The mask of the server takes away from the mode that the client
+            // asks for, as with OpenSSH. Clients ask for a directory that
+            // everybody can write to.
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(attrs.permissions.map_or(0o777, |mode| mode & 0o777));
+            builder.create(&path).await?;
 
             tracing::info!(
                 user = %user,

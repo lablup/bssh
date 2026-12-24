@@ -170,7 +170,7 @@ async fn a_press_between_two_steps_of_a_transfer_is_handled() {
     let (runner, mut ctrl_c, file) = (executor(), pressed(), local.clone());
     let download = async move {
         let _ = runner
-            .download_file_until_interrupted("/unused", &file, &mut ctrl_c)
+            .download_files_until_interrupted(vec!["/unused".to_string()], &file, &mut ctrl_c)
             .await;
     };
     assert!(ends_the_process(download).await);

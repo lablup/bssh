@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use crossterm::terminal;
 use russh::Channel;
 use russh::client::Msg;
-use std::io::{self, Write};
+use std::io;
 use tokio::time::Duration;
 use zeroize::Zeroizing;
 
@@ -342,12 +342,11 @@ impl InteractiveCommand {
                 Ok(vec![self.nodes[0].clone()])
             } else {
                 // Show node selection menu
-                println!("Available nodes:");
+                crate::outln!("Available nodes:");
                 for (i, node) in self.nodes.iter().enumerate() {
-                    println!("  [{}] {}", i + 1, node);
+                    crate::outln!("  [{}] {}", i + 1, node);
                 }
-                print!("Select node (1-{}): ", self.nodes.len());
-                io::stdout().flush()?;
+                crate::out!("Select node (1-{}): ", self.nodes.len());
 
                 let mut input = String::new();
                 io::stdin().read_line(&mut input)?;

@@ -167,7 +167,7 @@ source ~/.bashrc  # or ~/.zshrc
 |--------------|-----------------|-------|
 | `pdsh -w host1,host2 "cmd"` | Same | Works unchanged with symlink |
 | `pdsh -w host[1-5] "cmd"` | Same | Hostlist expressions supported |
-| `pdsh -w ^/etc/hosts.list "cmd"` | Same | File input supported |
+| `pdsh -w ^/etc/hosts.list "cmd"` | Same | File input supported, without `#include` |
 
 ### Fanout Control
 
@@ -180,8 +180,9 @@ source ~/.bashrc  # or ~/.zshrc
 
 | pdsh Command | bssh Equivalent | Notes |
 |--------------|-----------------|-------|
-| `pdsh -w host[1-10] -x host5 "cmd"` | Same | Direct mapping |
-| `pdsh -w hosts -x "bad*" "cmd"` | Same | Glob patterns supported |
+| `pdsh -w host[1-10] -x host5 "cmd"` | Same | Means `host5` only. A host that is not in the list is an error |
+| `pdsh -w host[1-10] -x ^/etc/hosts.down "cmd"` | Same | File input supported |
+| `pdsh -w host[1-5],bad1 -x "bad*" "cmd"` | Same | Glob patterns supported |
 
 ### User Specification
 
@@ -209,7 +210,7 @@ source ~/.bashrc  # or ~/.zshrc
 | pdsh Command | bssh Equivalent | Notes |
 |--------------|-----------------|-------|
 | `pdsh -w hosts -q` | Same | Show target hosts and exit |
-| `pdsh -w hosts -x "bad*" -q` | Same | Query with exclusions |
+| `pdsh -w host[1-5],bad1 -x "bad*" -q` | Same | Query with exclusions |
 
 ### Batch Mode
 
@@ -510,17 +511,15 @@ pdsh -w hosts -t 10 "cmd"
 
 ### File input not working
 
-**Problem**: `pdsh -w ^/path/to/hosts` doesn't work
+**Problem**: `pdsh -w ^/path/to/hosts` ends with an error
 
-**Solution**: This feature may not be supported in the same way. Use:
-```bash
-# Alternative: Read hosts and pass directly
-HOSTS=$(cat /path/to/hosts | tr '\n' ',' | sed 's/,$//')
-pdsh -w "$HOSTS" "cmd"
+**Solution**: The message names the file and the line. bssh stops before any connection, so that no host is left out without notice. These are errors:
 
-# Or use bssh config file
-bssh --cluster cluster-name "cmd"
-```
+- `#include FILE`. Name each file in the list instead: `pdsh -w ^hosts,^more-hosts "cmd"`
+- An entry that is not a host, a range, or several of them with commas
+- A file with more than 1 MiB or 100,000 lines
+
+See [`-w` in the option list](./pdsh-options.md) for all rules.
 
 ## Getting Help
 
