@@ -72,21 +72,31 @@ jobs:
   ci:
     name: CI
     runs-on: ubuntu-latest
+    env:
+      # Each file in tests/ is a program of its own. Full debug information
+      # makes them several times larger; line numbers are enough for backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Cache cargo
+      - name: Cache cargo downloads
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-downloads-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-downloads-
+
+      # Only for the same Cargo.lock. A build of other dependencies next to
+      # the one of the cache fills the disk of the runner.
+      - name: Cache target
+        uses: actions/cache@v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci.yml') }}
 
       - name: Check formatting
         run: cargo fmt --check
