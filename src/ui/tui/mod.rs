@@ -28,6 +28,7 @@ pub mod views;
 
 use crate::executor::MultiNodeStreamManager;
 use crate::ssh::tokio_client::login_prompt::{prompt_is_due, try_lock_terminal};
+use crate::utils::diagnostics::HeldFromTerminal;
 use crate::utils::get_log_buffer;
 #[cfg(unix)]
 use crate::utils::tty::{ENDING, SignalWatch};
@@ -87,11 +88,12 @@ pub async fn run_tui_with_log_buffer(
 }
 
 /// The terminal while the TUI uses it. Dropping it restores the terminal and
-/// then, because fields are dropped in order, lets signals take effect and
-/// passes the turn on.
+/// then, because fields are dropped in order, prints the messages that came
+/// meanwhile, lets signals take effect and passes the turn on.
 struct Screen {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
     _guard: TerminalGuard,
+    _messages: HeldFromTerminal,
     signals: EndingSignals,
     _turn: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -99,12 +101,14 @@ struct Screen {
 impl Screen {
     fn enter(turn: tokio::sync::MutexGuard<'static, ()>) -> Result<Self> {
         let signals = EndingSignals::hold();
+        let messages = HeldFromTerminal::hold();
         let guard = TerminalGuard::new()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         terminal.hide_cursor()?;
         Ok(Self {
             terminal,
             _guard: guard,
+            _messages: messages,
             signals,
             _turn: turn,
         })

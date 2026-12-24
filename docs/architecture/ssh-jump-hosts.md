@@ -266,7 +266,12 @@ async fn upload_to_node(node: Node,
 - No credential forwarding between hops (security by default)
 
 **Host Key Verification:**
-- Each hop verified independently with the mode of the destination. With several destinations, `no` from `-o` or ssh_config leaves the hops at `accept-new`
+- Each hop is verified with its own mode: the flag `--strict-host-key-checking`, then `-o StrictHostKeyChecking=yes`, then its blocks in ssh_config, then `accept-new`. Other values of `-o` and the mode that ssh_config gives the destination do not apply
+- Each hop uses its own known_hosts files. `JumpHostKeyCheck` in `src/ssh/tokio_client/jump_host_key.rs` then compares an accepted key with the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. The check runs before the key is stored and before authentication, reads each file once, and results in `Error::JumpHostKeyRefused` with a `JumpHostKeyRefusal`:
+  - A revoked key, a revoked authority of a host certificate and a file that cannot be read count in every mode, also if the hop's own files trust the key
+  - Another key, a key of another type, a key that cannot be read and an invalid certificate of a trusted authority count only for a key that is new to the hop. A key that a certificate authority, DNS or a `KnownHostsCommand` of the hop vouches for is not new. With `StrictHostKeyChecking no` for the hop, the key is accepted for this connection, and `HostKeyTrust::forget` keeps it out of the hop's file, because later runs with `accept-new` would trust it
+  - With `CheckHostIP yes` for the hop, its address is looked up as well. If the hop's own files have no key for it, `apply_known_hosts_command_order` prefers the key types of the given files, so a hop with keys of several types sends the one that can be compared
+- A warning appears if a new key is stored while `StrictHostKeyChecking yes` is set for the destination in ssh_config and the hop has no mode of its own (OpenSSH would ask there). Each message is printed once in a run, because many destinations can share a hop
 - Known_hosts checked for each intermediate host
 - Prevents MITM attacks at any hop in the chain
 
@@ -380,15 +385,34 @@ As in OpenSSH, the port, user and `HostName` on the command line mean the destin
 
 `HostName` comes from ssh_config with `%h` expanded, else it is the name in the specification.
 
-The command-line values are part of one `Host *` block in front of the ssh_config blocks (`SshHostConfig::from_command_line`). `find_host_config_for_jump_host` resolves a hop without `hostname`, `user`, `port` and `host_key_alias` of that block, so the values of the destination select no `Match user` or `Match host` block for a hop. A connection takes the endpoint and all settings of a hop, also keepalive, compression and address family, from one call of it, so `Match exec` runs once and cannot give the endpoint and the host key settings different blocks. The warnings about unsupported options and the decision whether `--password` asks use the same function. The lookup gets the user of the jump specification, so `spec@bastion` selects `Match user spec`, as with the `ssh -l spec bastion` that OpenSSH starts. In `Match exec`, `%r`, `%h` and `%n` describe the hop, and `%p` is its port in ssh_config, not one from the specification. For a single destination, `Match` blocks are evaluated once for the destination while the ssh_config is loaded, and its jump hosts reuse the results.
+The command-line values are part of one `Host *` block in front of the ssh_config blocks (`SshHostConfig::from_command_line`). `find_host_config_for_jump_host` resolves a hop with a reduced copy of that block (see [Options for Jump Hosts](#options-for-jump-hosts)). `hostname`, `user`, `port` and `host_key_alias` are not in it, so the values of the destination select no `Match user` or `Match host` block for a hop. A connection takes the endpoint and all settings of a hop, also keepalive, compression and address family, from one call of it, so `Match exec` runs once and cannot give the endpoint and the host key settings different blocks. The warnings about unsupported options and the decision whether `--password` asks use the same function. The lookup gets the user of the jump specification, so `spec@bastion` selects `Match user spec`, as with the `ssh -l spec bastion` that OpenSSH starts. In `Match exec`, `%r`, `%h` and `%n` describe the hop, and `%p` is its port in ssh_config, not one from the specification. For a single destination, `Match` blocks are evaluated once for the destination while the ssh_config is loaded, and its jump hosts reuse the results.
 
-If a host is both a jump host and the destination, the command line applies to it only as the destination. Other `-o` options still reach jump hosts.
+If a host is both a jump host and the destination, the command line applies to it only as the destination, except for the options below.
+
+### Options for Jump Hosts
+
+**Implementation:** `options_for_jump_host` and `find_config` in `src/ssh/ssh_config/jump_host.rs`
+
+OpenSSH starts a jump host as another `ssh` without the `-o` options, so they mean the destination. bssh has the same rule with a list of exceptions. `options_for_jump_host` copies only the listed fields into the block for a hop, and an option that is added later does not reach hops unless it is added there. This is the one place that decides it, for all modes.
+
+| Options that reach a hop | Rule |
+|--------------------------|------|
+| `BatchMode`, `StrictHostKeyChecking` | only `yes`, so the command line can make a hop stricter but not weaker |
+| `RevokedHostKeys` | the files of both places apply, and `none` on the command line has no effect on a hop |
+| `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | as for the destination |
+| `Ciphers`, `MACs`, `KexAlgorithms`, `Compression`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress`, `RekeyLimit`, `LogLevel` | as for the destination |
+
+The test `every_keyword_has_a_decision` compares its lists with the table of accepted keywords. It fails if a keyword is added without a decision.
+
+**Credentials:** `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PubkeyAuthentication`, `PubkeyAcceptedAlgorithms` and `PreferredAuthentications` on the command line do not reach a hop, so they do not keep the password of `--password`, the agent keys or the default keys from it. `IdentitiesOnly` reaches a hop with both values.
+
+To set another option for a hop, use a `Host` block that matches it, such as `Host bastion` with `UserKnownHostsFile` or `HostKeyAlgorithms`.
 
 ### Host Key Alias of Jump Hosts
 
 **Implementation:** `SshConnectionConfigResolver::resolve_for_jump_host` in `src/ssh/tokio_client/connection.rs`, `SshConfig::find_host_config_for_jump_host` in `src/ssh/ssh_config/mod.rs`
 
-As in OpenSSH, `-o HostKeyAlias` means the destination. A jump host uses only the `HostKeyAlias` that ssh_config gives it, in its own `Host` block or in one that also matches it, such as `Host *`. `JumpHostChain::resolve_hop` therefore resolves jump hosts separately from the destination. `resolve_for_jump_host` ignores the alias in the block made from the `-o` options (`SshHostConfig::from_command_line`) and the one set with `with_cli_host_key_alias`.
+As in OpenSSH, `-o HostKeyAlias` means the destination. A jump host uses only the `HostKeyAlias` that ssh_config gives it, in its own `Host` block or in one that also matches it, such as `Host *`. `JumpHostChain::resolve_hop` therefore resolves jump hosts separately from the destination. `resolve_for_jump_host` ignores the alias in the block made from the `-o` options and the one set with `with_cli_host_key_alias`.
 
 The result is one value for host key lookup and recording, `CheckHostIP`, `UpdateHostKeys`, `%k`, `%H`, `RevokedHostKeys`, and the name in login questions. A chain with a fixed configuration or without a resolver has only the configuration of the destination, so its jump hosts have no alias.
 

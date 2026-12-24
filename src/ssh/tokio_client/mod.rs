@@ -31,6 +31,7 @@ pub mod file_transfer;
 mod host_certificate;
 mod host_key_type;
 mod hostkey_rotation;
+mod jump_host_key;
 mod keyboard_interactive;
 mod known_hosts_command;
 pub(crate) mod login_prompt;
@@ -57,7 +58,7 @@ pub use connection::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, SshConnectionConfig,
     SshConnectionConfigResolver,
 };
-pub use error::{Error, TransportIntegrityCause};
+pub use error::{Error, JumpHostKeyRefusal, TransportIntegrityCause};
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
 pub(crate) use proxy_command::{is_direct_proxy_jump, select_proxy_jump};
 pub use to_socket_addrs_with_hostname::ToSocketAddrsWithHostname;

@@ -20,12 +20,12 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use tracing_subscriber::fmt::MakeWriter;
@@ -38,6 +38,9 @@ pub(crate) use queue::{abandon_rest, hold_writers, release_writers};
 static LOG_FILE: Mutex<Option<Arc<File>>> = Mutex::new(None);
 static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
 static MAY_LEAVE_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// What would have gone to the terminal while [`HeldFromTerminal`] exists.
+static HELD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 /// Select whether non-error diagnostics should be suppressed.
 ///
@@ -188,13 +191,51 @@ fn write_now(bytes: &[u8]) -> io::Result<()> {
     let destination = LOG_FILE
         .lock()
         .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?;
-    if let Some(mut file) = destination.as_deref() {
+    write_to(destination.as_deref(), bytes)
+}
+
+/// Write to `file`, or to standard error.
+fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
+    if let Some(mut file) = file {
         file.write_all(bytes)?;
-        file.flush()
-    } else {
-        let mut stderr = io::stderr().lock();
-        stderr.write_all(bytes)?;
-        stderr.flush()
+        return file.flush();
+    }
+    // The lock is held during the write, so the screen changes before or after it.
+    let mut held = io::stderr()
+        .is_terminal()
+        .then(|| HELD.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Some(held) = held.as_mut().and_then(|held| held.as_mut()) {
+        held.extend_from_slice(bytes);
+        return Ok(());
+    }
+    let mut stderr = io::stderr().lock();
+    stderr.write_all(bytes)?;
+    stderr.flush()
+}
+
+/// Keeps diagnostics off the terminal while something else draws on it, and
+/// writes them when it is dropped. On another screen they would damage the
+/// picture and be lost with it. A log file, or standard error that is not a
+/// terminal, still gets them at once.
+pub(crate) struct HeldFromTerminal(());
+
+impl HeldFromTerminal {
+    pub(crate) fn hold() -> Self {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default();
+        Self(())
+    }
+}
+
+impl Drop for HeldFromTerminal {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bytes) = held.take().filter(|bytes| !bytes.is_empty()) {
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(&bytes);
+            let _ = stderr.flush();
+        }
     }
 }
 
