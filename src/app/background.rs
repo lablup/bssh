@@ -280,7 +280,8 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
             return Ok(255);
         }
     };
-    drop(signals);
+    // One may have come at the same moment.
+    signals.take_effect()?;
     match report {
         WorkerReport::Ended(status) => exit_status_code(status),
         WorkerReport::Event(BackgroundEvent::Detached { exit_code }) => Ok(exit_code),
