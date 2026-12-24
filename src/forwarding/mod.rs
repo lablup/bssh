@@ -55,6 +55,20 @@ pub enum ForwardingDirective {
     Dynamic(String),
 }
 
+impl ForwardingDirective {
+    /// Replace the tokens in the paths of Unix-domain sockets.
+    pub(crate) fn with_expanded_paths(
+        &self,
+        expand: impl Fn(&str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Self> {
+        Ok(match self {
+            Self::Local(spec) => Self::Local(spec::expand_socket_paths(spec, expand)?),
+            Self::Remote(spec) => Self::Remote(spec::expand_socket_paths(spec, expand)?),
+            Self::Dynamic(spec) => Self::Dynamic(spec.clone()),
+        })
+    }
+}
+
 /// Forwarding policy resolved for one destination host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardingPlan {

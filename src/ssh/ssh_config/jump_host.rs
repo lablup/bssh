@@ -19,11 +19,81 @@
 //! settings from ssh_config. This is the rule here too, also for options that
 //! are added later. [`options_for_jump_host`] lists the exceptions.
 
-use std::borrow::Cow;
+use std::collections::HashSet;
 
-use super::resolver;
+use anyhow::{Context, Result};
+
+use super::SshConfig;
+use super::diagnostic::escape_field;
+use super::evaluation::Target;
 use super::types::SshHostConfig;
+use crate::jump::parser::get_max_jump_hosts;
+use crate::jump::{JumpHost, parse_jump_hosts};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
+use crate::ssh::tokio_client::is_direct_proxy_jump;
+
+/// A jump host with the one before it in the same specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hop {
+    pub(crate) jump_host: JumpHost,
+    pub(crate) previous: Option<JumpHost>,
+}
+
+impl Hop {
+    /// The first jump host of a specification.
+    pub(crate) fn first(jump_host: JumpHost) -> Self {
+        Self {
+            jump_host,
+            previous: None,
+        }
+    }
+
+    /// The jump hosts of one specification.
+    pub(crate) fn list(jump_hosts: &[JumpHost]) -> Vec<Self> {
+        let previous = std::iter::once(None).chain(jump_hosts.iter().cloned().map(Some));
+        let hops = jump_hosts.iter().cloned().zip(previous);
+        hops.map(|(jump_host, previous)| Self {
+            jump_host,
+            previous,
+        })
+        .collect()
+    }
+}
+
+/// The whole way through `jump_hosts`, which must not be empty.
+///
+/// OpenSSH starts the first jump host as an `ssh` without `-J`. That one follows
+/// the `ProxyJump` of its own settings, so those jump hosts come before it, and
+/// the same is true for the first one of them.
+pub(super) fn route(config: &SshConfig, jump_hosts: &[JumpHost]) -> Result<Vec<Hop>> {
+    let mut route = Hop::list(jump_hosts);
+    let mut followed = HashSet::new();
+    while let Some(first) = route.first() {
+        let settings = config.evaluate_jump_host(first)?;
+        let specification = settings.proxy_jump.as_deref();
+        let Some(specification) = specification.filter(|value| !is_direct_proxy_jump(value)) else {
+            break;
+        };
+        let name = first.jump_host.to_string();
+        let name = escape_field(&name);
+        // The settings of a jump host do not change in a run.
+        anyhow::ensure!(
+            followed.insert(first.jump_host.clone()),
+            "The ProxyJump settings in ssh_config lead back to the jump host '{name}'. If it is reached directly, set 'ProxyJump none' for it before the other settings"
+        );
+        let before = parse_jump_hosts(specification).with_context(|| {
+            format!("The ProxyJump of the jump host '{name}' in ssh_config is not valid")
+        })?;
+        route.splice(0..0, Hop::list(&before));
+        let maximum = get_max_jump_hosts();
+        anyhow::ensure!(
+            route.len() <= maximum,
+            "The ProxyJump of the jump host '{name}' in ssh_config makes a chain of {} jump hosts (maximum allowed: {maximum}). Use fewer of them or set the environment variable BSSH_MAX_JUMP_HOSTS",
+            route.len()
+        );
+    }
+    Ok(route)
+}
 
 /// The options of the command line that apply to a jump host.
 ///
@@ -41,7 +111,6 @@ fn options_for_jump_host(options: &SshHostConfig) -> SshHostConfig {
     let options = options.clone();
     SshHostConfig {
         // The block itself.
-        pass: options.pass,
         from_command_line: options.from_command_line,
         block_type: options.block_type,
         host_patterns: options.host_patterns,
@@ -77,37 +146,19 @@ fn options_for_jump_host(options: &SshHostConfig) -> SshHostConfig {
     }
 }
 
-/// Find the configuration of `hostname` as a jump host. `user` is the one of the
-/// jump specification.
+/// Find the configuration of `target`, which is a jump host.
 ///
 /// All settings of a jump host come from here.
-pub(super) fn find_config(
-    blocks: &[SshHostConfig],
-    hostname: &str,
-    user: Option<&str>,
-) -> SshHostConfig {
-    let for_jump_host: Vec<_> = blocks
-        .iter()
-        .map(|block| {
-            if block.from_command_line {
-                Cow::Owned(options_for_jump_host(block))
-            } else {
-                Cow::Borrowed(block)
-            }
-        })
-        .collect();
-    let mut config = resolver::find_host_config_with_user(
-        for_jump_host.iter().map(AsRef::as_ref),
-        hostname,
-        user,
-    );
-    let given = command_line(blocks, |block| {
+pub(super) fn find_config(config: &SshConfig, target: &Target) -> Result<SshHostConfig> {
+    let options: Vec<_> = config.command_line().map(options_for_jump_host).collect();
+    let mut found = config.evaluate_with(target, &options)?;
+    let given = command_line(config, |block| {
         Some(&block.revoked_host_keys).filter(|files| !files.is_empty())
     });
     if let Some(given) = given {
-        revoke_also(&mut config.revoked_host_keys, given);
+        revoke_also(&mut found.revoked_host_keys, given);
     }
-    config
+    Ok(found)
 }
 
 /// Add the files of `RevokedHostKeys` on the command line, `given`, to the ones
@@ -132,13 +183,10 @@ fn revoke_also(own: &mut Vec<String>, given: &[String]) {
 
 /// The first value of an option on the command line.
 fn command_line<'a, T>(
-    blocks: &'a [SshHostConfig],
+    config: &'a SshConfig,
     value: impl Fn(&'a SshHostConfig) -> Option<T>,
 ) -> Option<T> {
-    blocks
-        .iter()
-        .filter(|block| block.from_command_line)
-        .find_map(value)
+    config.command_line().find_map(value)
 }
 
 /// Settings for the host key of the destination that a jump host does not use.
@@ -166,20 +214,20 @@ pub struct DestinationHostKeyOptions {
 
 /// What [`find_config`] leaves out for `hostname`.
 pub(super) fn destination_host_key_options(
-    blocks: &[SshHostConfig],
+    config: &SshConfig,
     hostname: &str,
 ) -> DestinationHostKeyOptions {
     DestinationHostKeyOptions {
         jump_host: hostname.to_owned(),
-        user_known_hosts_file: command_line(blocks, |block| block.user_known_hosts_file.clone())
+        user_known_hosts_file: command_line(config, |block| block.user_known_hosts_file.clone())
             .unwrap_or_default(),
-        global_known_hosts_file: command_line(blocks, |block| {
+        global_known_hosts_file: command_line(config, |block| {
             block.global_known_hosts_file.clone()
         })
         .unwrap_or_default(),
-        known_hosts_command: command_line(blocks, |block| block.known_hosts_command.as_ref())
+        known_hosts_command: command_line(config, |block| block.known_hosts_command.as_ref())
             .is_some_and(|command| !command.eq_ignore_ascii_case("none")),
-        weaker_mode: command_line(blocks, |block| block.strict_host_key_checking.as_deref())
+        weaker_mode: command_line(config, |block| block.strict_host_key_checking.as_deref())
             .is_some_and(|value| {
                 StrictHostKeyChecking::from_config_value(value) != Ok(StrictHostKeyChecking::Yes)
             }),

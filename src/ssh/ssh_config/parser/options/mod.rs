@@ -124,7 +124,9 @@ pub fn parse_option(
 
     match keyword {
         // Basic options
-        "hostname" | "user" | "port" => basic::parse_basic_option(host, keyword, args, line_number),
+        "hostname" | "user" | "port" | "tag" => {
+            basic::parse_basic_option(host, keyword, args, line_number)
+        }
 
         // Parser directives
         "ignoreunknown" => {

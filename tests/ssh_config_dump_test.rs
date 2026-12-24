@@ -489,14 +489,14 @@ fn include_requires_an_exact_keyword_and_a_path() {
 
 #[test]
 #[cfg(unix)]
-fn match_exec_uses_trusted_shell_without_leaking_output() {
+fn match_exec_shows_only_the_error_output_of_its_command() {
     let directory = tempdir().unwrap();
     let config = directory.path().join("config");
     fs::write(
         &config,
         concat!(
-            "Match exec=\"dd if=/dev/zero bs=1024 count=128; ",
-            "dd if=/dev/zero bs=1024 count=128 >&2; false || true\"\n",
+            "Match exec=\"dd if=/dev/zero bs=1024 count=128 2>/dev/null; ",
+            "echo message >&2; false || true\"\n",
             "    User shell-selected\n"
         ),
     )
@@ -508,9 +508,49 @@ fn match_exec_uses_trusted_shell_without_leaking_output() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "message\n");
     assert!(!output.stdout.contains(&0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("user shell-selected\n"));
+}
+
+/// The tag, the command and the session type of the command line count.
+#[test]
+fn match_lines_see_the_session_of_the_command_line() {
+    let directory = tempdir().expect("temporary directory should be created");
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        "Match tagged work\n Port 1\nMatch command \"uname -a\" sessiontype exec\n Port 2\nMatch sessiontype none\n Port 3\nMatch sessiontype shell\n Port 4\nMatch all\n Tag late\nMatch tagged late\n User late\n",
+    )
+    .expect("config should be written");
+    for (arguments, port, is_late) in [
+        (&["-P", "work", "target"][..], 1, false),
+        (&["-Pwork", "target"], 1, false),
+        (&["--tag=work", "target"], 1, false),
+        (&["target", "-P", "work", "uname", "-a"], 1, false),
+        (&["-P", "", "target", "uname", "-a"], 2, false),
+        (&["target", "uname", "-a"], 2, true),
+        (&["target", "uname"], 22, true),
+        (&["-W", "x:1", "target"], 3, true),
+        (&["-N", "target"], 3, true),
+        (&["target"], 4, true),
+    ] {
+        let output = run(&[&["-G", "-F", path(&config)], arguments].concat());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(
+            stdout.contains(&format!("\nport {port}\n")),
+            "{arguments:?}: {stdout}"
+        );
+        assert_eq!(stdout.contains("user late\n"), is_late, "{arguments:?}");
+        // OpenSSH also shows the type that the options select.
+        let has_no_session = ["-W", "-N"].contains(&arguments[0]);
+        assert_eq!(
+            stdout.contains("\nsessiontype none\n"),
+            has_no_session,
+            "{arguments:?}: {stdout}"
+        );
+    }
 }
 
 #[test]
@@ -718,6 +758,31 @@ fn forwards_of_the_command_line_are_dumped_with_their_targets() {
     }
     let output = run(&["-GF", "none", "-L", "8080", "host"]);
     assert_eq!(output.status.code(), Some(255));
+}
+
+/// The values that `ssh -G` prints for the same file.
+#[test]
+fn tokens_are_replaced_once_and_only_in_socket_paths_of_forwards() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        "Host *\n HostName A.%h\n User u%%%n\n Port 2022\n ForwardAgent /a/%r/%%n\n LocalForward /tmp/%r%%-%p [fe80::1%eth0]:80\n RemoteForward 80 /tmp/%h\n IdentityFile /k/%n\n",
+    )
+    .unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "user u%host",
+        "forwardagent /a/u%host/%n",
+        "localforward /tmp/u%host%-2022 [fe80::1%eth0]:80",
+        "remoteforward 80 /tmp/a.host",
+        "identityfile /k/%n",
+    ] {
+        let has_line = stdout.lines().any(|line| line == expected);
+        assert!(has_line, "{expected}: {stdout} {errors}");
+    }
 }
 
 #[test]

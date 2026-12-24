@@ -30,12 +30,9 @@ mod tests;
 
 // Re-export public items from core module
 pub(super) use core::{
-    add_final_pass_configs, parse_cli_options, parse_command_line,
-    parse_first_pass_from_file_with_diagnostics, parse_from_file_for_host_pass_at_with_diagnostics,
-    parse_from_file_with_diagnostics, parse_with_diagnostics,
+    IncludePerHost, Item, ParsedFile, Parser, check_include_limits, parse_cli_options,
+    parse_command_line,
 };
-#[cfg(test)]
-pub(super) use core::{parse, parse_from_file_for_host_at_with_diagnostics};
 #[cfg(test)]
 pub(super) use options::accepted_keywords;
 
