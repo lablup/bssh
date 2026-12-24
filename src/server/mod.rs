@@ -72,10 +72,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::shared::rate_limit::RateLimiter;
 
+use self::audit::{AuditManager, Refusals};
 pub use self::config::{ServerConfig, ServerConfigBuilder};
 use self::connections::Connections;
 pub use self::exec::{CommandExecutor, ExecConfig};
@@ -316,6 +318,13 @@ impl BsshServer {
             .enabled
             .then(|| FilterPolicy::from_config(filter).map(Arc::new))
             .transpose()?;
+        // An audit log that cannot be written is an error now. Later, sessions go
+        // on without it.
+        let audit = &self.config.audit;
+        let audit = audit
+            .enabled
+            .then(|| AuditManager::new(&audit.into()).map(Arc::new))
+            .transpose()?;
         let socket = TcpListener::bind(addr)
             .await
             .context("Failed to bind to address")?;
@@ -365,11 +374,17 @@ impl BsshServer {
         let shared_ip_access = SharedIpAccessControl::new(ip_access_control);
 
         let cleanup_limiter = auth_rate_limiter.clone();
+        let refusals = Arc::new(Refusals::new(audit.clone()));
+        let cleanup_refusals = Arc::clone(&refusals);
+        // The audit log tells when a ban is over, so short ones need more visits.
+        let cleanup_secs = self.config.ban_time_secs.clamp(1, 60);
         let cleanup = async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(Duration::from_secs(cleanup_secs));
             loop {
                 interval.tick().await;
-                cleanup_limiter.cleanup().await;
+                let unbanned = cleanup_limiter.cleanup().await;
+                cleanup_refusals.unbanned(unbanned);
+                cleanup_refusals.report(false);
             }
         };
 
@@ -382,11 +397,25 @@ impl BsshServer {
             rate_limiter,
             auth_rate_limiter,
             ip_access_control: shared_ip_access,
+            audit: audit.clone(),
+            refusals: Arc::clone(&refusals),
         };
-        tokio::select! {
-            result = connections.serve(socket, stop) => result,
-            () = cleanup => Ok(()),
+        // `serve` cancels `stop` also after an error.
+        let stop_time = async {
+            stop.cancelled().await;
+            Instant::now()
+        };
+        let serve = async { tokio::join!(connections.serve(socket, stop.clone()), stop_time) };
+        let (result, stop_time) = tokio::select! {
+            result = serve => result,
+            () = cleanup => return Ok(()),
+        };
+        if let Some(audit) = audit {
+            refusals.report(true);
+            let left = STOP_TIME.saturating_sub(stop_time.elapsed());
+            audit.shutdown(left.clamp(AUDIT_TIME.0, AUDIT_TIME.1)).await;
         }
+        result
     }
 
     /// Get the number of active sessions.
@@ -399,6 +428,13 @@ impl BsshServer {
         self.sessions.read().await.is_at_capacity()
     }
 }
+
+/// The end of the server takes about this long at most, with its connections and
+/// its audit log. `docker stop` waits 10 seconds.
+const STOP_TIME: Duration = Duration::from_millis(9000);
+
+/// The least and the most time for the last events of the audit log.
+const AUDIT_TIME: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(5));
 
 /// Load an SSH host key from a file.
 ///

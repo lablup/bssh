@@ -90,9 +90,21 @@ filter:
   #   action: deny
   rules: []
 
-# This version has no audit log. The server does not start with "enabled: true".
+# Records of logins, sessions, commands, file operations, refusals and bans.
+# Commands can contain passwords. The server does not start if it cannot open the
+# file. If events cannot be written later, sessions go on without them, and their
+# number is recorded.
 audit:
   enabled: false
+  # At least one is needed. For example:
+  # - type: file
+  #   path: /var/log/bssh/audit.log
+  # - type: otel
+  #   endpoint: https://otel-collector.example.com:4317
+  # - type: logstash
+  #   host: logstash.example.com
+  #   port: 5044
+  #   tls: true
   exporters: []
 
 security:

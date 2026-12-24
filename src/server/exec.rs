@@ -59,6 +59,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::audit::ProgramAudit;
 use super::program;
 use super::program_io::{ChannelOutput, OUTPUT_GRACE, OutputStream, run_with_pipes};
 use crate::shared::auth_types::UserInfo;
@@ -222,12 +223,23 @@ impl ExecConfig {
 /// including environment setup, process management, and output streaming.
 pub struct CommandExecutor {
     config: ExecConfig,
+    /// Is told about the command, if there is an audit log.
+    audit: ProgramAudit,
 }
 
 impl CommandExecutor {
     /// Create a new command executor with the given configuration.
     pub fn new(config: ExecConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            audit: ProgramAudit::default(),
+        }
+    }
+
+    /// Write the start and the end of the command to the audit log.
+    pub(super) fn with_audit(mut self, audit: ProgramAudit) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Execute a command and stream output to the SSH channel.
@@ -263,6 +275,7 @@ impl CommandExecutor {
                 "Command validation failed: {}",
                 e
             );
+            self.audit.blocked(&e);
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
             let _ = output.send(OutputStream::Stderr, error_msg).await;
@@ -289,12 +302,15 @@ impl CommandExecutor {
             Ok(program::spawn(command)?)
         })
         .context("Failed to spawn command")?;
+        self.audit.started();
 
         let limit = self.config.timeout();
         let Some(exit_status) = run_with_pipes(&mut child, None, output, limit).await? else {
             if output.is_stopped() {
                 return Ok(EXIT_CODE_TIMEOUT);
             }
+            self.audit
+                .failed("It took longer than shell.command_timeout");
             tracing::warn!(
                 user = %user_info.username,
                 command = %command,
@@ -310,6 +326,7 @@ impl CommandExecutor {
             return Ok(EXIT_CODE_TIMEOUT);
         };
 
+        self.audit.ended(exit_status);
         let exit_code = exit_status.code().unwrap_or(1);
         tracing::debug!(
             user = %user_info.username,

@@ -63,6 +63,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use super::audit::{Audit, EventType, FileAudit};
 use super::confine::resolve_inside;
 use super::filter::gate::Names;
 use super::filter::{FilterResult, Operation, TransferGate};
@@ -187,6 +188,8 @@ enum OpenHandle {
         pos: Option<u64>,
         /// What the filter said about the last size of the file.
         upload: FilterResult,
+        /// Counts the bytes for the audit log.
+        audit: FileAudit,
     },
     /// An open directory listing.
     Dir {
@@ -263,6 +266,23 @@ fn open_flags(flags: OpenFlags) -> std::io::Result<OFlag> {
     Ok(open)
 }
 
+/// Whether a file is opened to change it.
+fn is_upload(flags: OpenFlags) -> bool {
+    let changes = OpenFlags::WRITE
+        | OpenFlags::APPEND
+        | OpenFlags::CREATE
+        | OpenFlags::TRUNCATE
+        | OpenFlags::EXCLUDE;
+    flags.intersects(changes)
+}
+
+fn open_event(flags: OpenFlags) -> EventType {
+    match is_upload(flags) {
+        true => EventType::FileOpenWrite,
+        false => EventType::FileOpenRead,
+    }
+}
+
 /// Open a file if the filter allows all that `flags` ask for. Nothing is created
 /// or cut off before. A new file gets `mode`, less the mask of the server.
 fn open_file(
@@ -272,12 +292,7 @@ fn open_file(
     mode: u32,
 ) -> Result<(std::fs::File, Names, FilterResult), Problem> {
     let reads = flags.contains(OpenFlags::READ);
-    let changes = OpenFlags::WRITE
-        | OpenFlags::APPEND
-        | OpenFlags::CREATE
-        | OpenFlags::TRUNCATE
-        | OpenFlags::EXCLUDE;
-    let writes = flags.intersects(changes);
+    let writes = is_upload(flags);
     let main = if writes {
         Operation::Upload
     } else {
@@ -560,6 +575,7 @@ impl SftpHandler {
             area: Area {
                 root: root_dir,
                 gate: TransferGate::default(),
+                audit: Audit::default(),
             },
             cwd,
             handles: Arc::new(Mutex::new(HashMap::new())),
@@ -570,6 +586,12 @@ impl SftpHandler {
     /// Ask `gate` before each operation.
     pub fn with_filter(mut self, gate: TransferGate) -> Self {
         self.area.gate = gate;
+        self
+    }
+
+    /// Write the results of operations to the audit log.
+    pub(super) fn with_audit(mut self, audit: Audit) -> Self {
+        self.area.audit = audit;
         self
     }
 
@@ -859,21 +881,28 @@ impl russh_sftp::server::Handler for SftpHandler {
         );
 
         async move {
+            let (area, path) = path_result?;
             // Check handle limit before acquiring lock
             {
                 let handles_guard = handles.lock().await;
                 if handles_guard.len() >= MAX_HANDLES {
+                    let full = std::io::Error::other("Too many open handles");
+                    let result = Err::<(), _>(full.into());
+                    area.audit.done(open_event(pflags), &path, None, &result);
                     return Err(SftpError::new(StatusCode::Failure, "Too many open handles"));
                 }
             }
 
-            let (area, path) = path_result?;
             // A new file gets the mode that the client asks for, less what the mask
             // of the server takes away, as with OpenSSH. So a private file is
             // private from its start.
             let mode = attrs.permissions.map_or(0o666, |mode| mode & 0o777);
-            let open = move || open_file(&area, &path, pflags, mode);
-            let (file, names, upload) = blocking(open).await?;
+            let open = move || {
+                let result = open_file(&area, &path, pflags, mode);
+                let audit = FileAudit::open(&area.audit, &path, is_upload(pflags), &result);
+                Ok((result?, audit))
+            };
+            let ((file, names, upload), audit) = blocking(open).await?;
 
             // Store the handle. Append-mode files carry no tracked position:
             // the kernel writes at EOF regardless of the cursor, so seek
@@ -891,6 +920,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     flags: pflags,
                     pos,
                     upload,
+                    audit,
                 },
             );
 
@@ -927,8 +957,10 @@ impl russh_sftp::server::Handler for SftpHandler {
             let mut handles_guard = handles.lock().await;
             let handle_entry = handles_guard.get_mut(&handle);
 
-            let (file, pos) = match handle_entry {
-                Some(OpenHandle::File { file, pos, .. }) => (file, pos),
+            let (file, pos, audit) = match handle_entry {
+                Some(OpenHandle::File {
+                    file, pos, audit, ..
+                }) => (file, pos, audit),
                 _ => return Err(SftpError::invalid_handle()),
             };
 
@@ -939,17 +971,20 @@ impl russh_sftp::server::Handler for SftpHandler {
             let need_seek = *pos != Some(offset);
             *pos = None;
             if need_seek {
-                file.seek(SeekFrom::Start(offset)).await?;
+                let seek = file.seek(SeekFrom::Start(offset)).await;
+                seek.inspect_err(|error| audit.failed(error))?;
             }
 
             // Read data
             let mut buffer = vec![0u8; capped_len as usize];
-            let bytes_read = file.read(&mut buffer).await?;
+            let read = file.read(&mut buffer).await;
+            let bytes_read = read.inspect_err(|error| audit.failed(error))?;
 
             if bytes_read == 0 {
                 return Err(SftpError::eof());
             }
 
+            audit.read(bytes_read as u64);
             // A device may take any offset.
             *pos = offset.checked_add(bytes_read as u64);
 
@@ -983,14 +1018,15 @@ impl russh_sftp::server::Handler for SftpHandler {
             let mut handles_guard = handles.lock().await;
             let handle_entry = handles_guard.get_mut(&handle);
 
-            let (file, flags, pos, names, upload) = match handle_entry {
+            let (file, flags, pos, names, upload, audit) = match handle_entry {
                 Some(OpenHandle::File {
                     file,
                     flags,
                     pos,
                     names,
                     upload,
-                }) => (file, *flags, pos, names, upload),
+                    audit,
+                }) => (file, *flags, pos, names, upload, audit),
                 _ => return Err(SftpError::invalid_handle()),
             };
 
@@ -1004,32 +1040,38 @@ impl russh_sftp::server::Handler for SftpHandler {
                     size.max(begin.saturating_add(data_len as u64))
                 });
                 let checked = gate.check_growth(names, size, upload);
+                let checked = checked.inspect_err(|_| audit.refused());
                 checked.map_err(Problem::from)?;
             }
 
             // A tokio file accepts data before it is written, and reports a
             // failure to the next call. `flush` waits for this write, so that
             // the reply is about it.
-            if flags.contains(OpenFlags::APPEND) {
-                // O_APPEND writes always land at EOF regardless of the file
-                // cursor, so seeking is pointless and the position stays
-                // untracked (`None`, set at open time).
-                file.write_all(&data).await?;
-                file.flush().await?;
-            } else {
-                // Seek only when the cursor is not already at the requested
-                // offset; sequential uploads take the fast path. The tracked
-                // position is cleared first so a failed seek or partial
-                // write leaves it unknown rather than stale.
-                let need_seek = *pos != Some(offset);
-                *pos = None;
-                if need_seek {
-                    file.seek(SeekFrom::Start(offset)).await?;
+            let write = async {
+                if flags.contains(OpenFlags::APPEND) {
+                    // O_APPEND writes always land at EOF regardless of the file
+                    // cursor, so seeking is pointless and the position stays
+                    // untracked (`None`, set at open time).
+                    file.write_all(&data).await?;
+                    file.flush().await?;
+                } else {
+                    // Seek only when the cursor is not already at the requested
+                    // offset; sequential uploads take the fast path. The tracked
+                    // position is cleared first so a failed seek or partial
+                    // write leaves it unknown rather than stale.
+                    let need_seek = *pos != Some(offset);
+                    *pos = None;
+                    if need_seek {
+                        file.seek(SeekFrom::Start(offset)).await?;
+                    }
+                    file.write_all(&data).await?;
+                    file.flush().await?;
+                    *pos = offset.checked_add(data.len() as u64);
                 }
-                file.write_all(&data).await?;
-                file.flush().await?;
-                *pos = offset.checked_add(data.len() as u64);
-            }
+                Ok::<_, std::io::Error>(())
+            };
+            write.await.inspect_err(|error| audit.failed(error))?;
+            audit.written(data_len as u64);
 
             tracing::trace!(
                 handle = ?handle,
@@ -1064,15 +1106,22 @@ impl russh_sftp::server::Handler for SftpHandler {
 
         async move {
             let removed = handles.lock().await.remove(&handle);
+            let is_open = removed.is_some();
+            if let Some(OpenHandle::File { file, audit, .. }) = removed
+                && audit.is_active()
+            {
+                let metadata = file.metadata().await.ok();
+                audit.close(metadata.filter(|it| it.is_file()).map(|it| it.len()));
+            }
 
-            match removed {
-                Some(_) => Ok(Status {
+            match is_open {
+                true => Ok(Status {
                     id,
                     status_code: StatusCode::Ok,
                     error_message: String::new(),
                     language_tag: "en".to_string(),
                 }),
-                None => Err(SftpError::invalid_handle()),
+                false => Err(SftpError::invalid_handle()),
             }
         }
     }
@@ -1095,15 +1144,20 @@ impl russh_sftp::server::Handler for SftpHandler {
         );
 
         async move {
+            let (area, path) = resolved?;
             // Check handle limit before acquiring lock
             {
                 let handles_guard = handles.lock().await;
                 if handles_guard.len() >= MAX_HANDLES {
+                    let full = std::io::Error::other("Too many open handles");
+                    let result = Err::<(), _>(full.into());
+                    area.audit
+                        .done(EventType::DirectoryListed, &path, None, &result);
                     return Err(SftpError::new(StatusCode::Failure, "Too many open handles"));
                 }
             }
 
-            let (area, path) = resolved?;
+            let (audit, asked) = (area.audit.clone(), path.clone());
             let list = move || {
                 let place = area.find_allowed(Operation::ListDir, &path, Last::Follow)?;
                 let listing = Listing::new(place.open_directory()?)?;
@@ -1135,6 +1189,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 ];
                 Ok((listing, place.names, special))
             };
+            let list = audit.record(EventType::DirectoryListed, asked, None, list);
             let (listing, names, special) = blocking(list).await?;
 
             // Store the directory handle
@@ -1295,6 +1350,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     ) -> Result<Status, Self::Error> {
         let (area, path) = self.host_path(&path)?;
         let user = self.user_info.username.clone();
+        let (audit, asked) = (area.audit.clone(), path.clone());
         let work = move || {
             let place = area.find_allowed(Operation::CreateDir, &path, Last::Keep)?;
             // The mask of the server takes away from the mode that the client asks
@@ -1304,6 +1360,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             tracing::info!(user = %user, path = %path.display(), "Created directory");
             Ok(done(id))
         };
+        let work = audit.record(EventType::DirectoryCreated, asked, None, work);
         Ok(blocking(work).await?)
     }
 
@@ -1311,12 +1368,14 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
         let (area, path) = self.host_path(&path)?;
         let user = self.user_info.username.clone();
+        let (audit, asked) = (area.audit.clone(), path.clone());
         let work = move || {
             let place = area.find_allowed(Operation::Delete, &path, Last::Keep)?;
             place.remove(UnlinkatFlags::RemoveDir)?;
             tracing::info!(user = %user, path = %path.display(), "Removed directory");
             Ok(done(id))
         };
+        let work = audit.record(EventType::DirectoryDeleted, asked, None, work);
         Ok(blocking(work).await?)
     }
 
@@ -1324,12 +1383,14 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
         let (area, path) = self.host_path(&path)?;
         let user = self.user_info.username.clone();
+        let (audit, asked) = (area.audit.clone(), path.clone());
         let work = move || {
             let place = area.find_allowed(Operation::Delete, &path, Last::Keep)?;
             place.remove(UnlinkatFlags::NoRemoveDir)?;
             tracing::info!(user = %user, path = %path.display(), "Removed file");
             Ok(done(id))
         };
+        let work = audit.record(EventType::FileDeleted, asked, None, work);
         Ok(blocking(work).await?)
     }
 
@@ -1343,6 +1404,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         let (area, old) = self.host_path(&oldpath)?;
         let (_, new) = self.host_path(&newpath)?;
         let user = self.user_info.username.clone();
+        let audit = area.audit.clone();
+        let (asked, target) = (old.clone(), new.clone());
         let work = move || {
             area.rename(&old, &new)?;
             tracing::info!(
@@ -1353,6 +1416,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             );
             Ok(done(id))
         };
+        let work = audit.record(EventType::FileRenamed, asked, Some(target), work);
         Ok(blocking(work).await?)
     }
 
@@ -1365,6 +1429,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let (area, path) = self.host_path(&path)?;
+        let (audit, asked) = (area.audit.clone(), path.clone());
         let work = move || {
             let place = area.find(Operation::SetStat, &path, Last::Follow)?;
             let size = area.size(Operation::SetStat, &place)?;
@@ -1377,6 +1442,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             )?;
             Ok(done(id))
         };
+        let work = audit.record(EventType::AttributesChanged, asked, None, work);
         Ok(blocking(work).await?)
     }
 
@@ -1388,7 +1454,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         // The file that was opened, also if its name belongs to another one now.
-        let work = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
+        let change = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
             review_attributes(gate, names, regular_size(&fstat(file)?), &attrs)?;
             let set_size = |size| {
                 let size = i64::try_from(size).map_err(|_| nix::errno::Errno::EFBIG)?;
@@ -1401,6 +1467,12 @@ impl russh_sftp::server::Handler for SftpHandler {
                 |accessed, modified| set_times(file, accessed, modified),
             )?;
             Ok(())
+        };
+        let audit = self.area.audit.clone();
+        let work = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
+            let result = change(gate, names, file);
+            audit.done(EventType::AttributesChanged, names.asked(), None, &result);
+            result
         };
         self.with_handle(&handle, work).await?;
         Ok(done(id))
@@ -1467,6 +1539,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         let (area, link_path) = self.host_path(&linkpath)?;
         let link_target = self.link_target(&link_path, &targetpath)?;
         let user = self.user_info.username.clone();
+        let audit = area.audit.clone();
+        let (asked, target) = (link_path.clone(), link_target.clone());
         let work = move || {
             let place = area.find(Operation::Symlink, &link_path, Last::Keep)?;
             if area.gate.is_active() {
@@ -1489,6 +1563,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             );
             Ok(done(id))
         };
+        let work = audit.record(EventType::LinkCreated, asked, Some(target), work);
         Ok(blocking(work).await?)
     }
 }
@@ -1538,6 +1613,8 @@ impl SftpHandler {
                 target = %targetpath,
                 "Relative symlink target escapes chroot"
             );
+            let reason = "The target of a new link is outside the root";
+            self.area.audit.suspicious(link_path, reason);
             return Err(SftpError::permission_denied(
                 "Symlink target must be within root directory",
             ));

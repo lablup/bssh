@@ -37,6 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use super::audit::{AuditManager, ConnectionAudit, Refusals};
 use super::auth::AuthProvider;
 use super::filter::FilterPolicy;
 use super::limits::{self, Activity, ConnectionState, Watched};
@@ -147,6 +148,10 @@ pub(super) struct Connections {
     /// Bans addresses after failed attempts.
     pub auth_rate_limiter: AuthRateLimiter,
     pub ip_access_control: SharedIpAccessControl,
+    /// The audit log, if it is enabled.
+    pub audit: Option<Arc<AuditManager>>,
+    /// Writes there which connections are refused.
+    pub refusals: Arc<Refusals>,
 }
 
 impl Connections {
@@ -223,7 +228,9 @@ impl Connections {
                 continue;
             }
             let Some(login) = pending.add(peer.ip()) else {
-                refuse(stream, "Too many connections without a login");
+                let reason = "Too many connections without a login";
+                connections.refusals.refused(peer.ip(), reason);
+                refuse(stream, reason);
                 continue;
             };
             tracing::info!(%peer, "New client connection");
@@ -234,10 +241,13 @@ impl Connections {
     async fn admits(&self, address: IpAddr) -> bool {
         if self.ip_access_control.check(&address).await == AccessPolicy::Deny {
             tracing::info!(ip = %address, "Connection rejected by IP access control");
+            let reason = "The address is not allowed";
+            self.refusals.refused(address, reason);
             return false;
         }
         if self.auth_rate_limiter.is_banned(&address).await {
             tracing::info!(ip = %address, "Connection rejected from banned IP");
+            self.refusals.refused(address, "The address is banned");
             return false;
         }
         true
@@ -254,8 +264,10 @@ impl Connections {
         let state = ConnectionState {
             activity: Activity::default(),
             stop: shared.programs.child_token(),
-            running: Some(shared.running),
+            running: Some(shared.running.clone()),
         };
+        let mut audit = ConnectionAudit::new(self.audit.as_ref(), peer.ip(), shared.running);
+        let handler_audit = audit.audit();
         let traffic = Activity::default();
         let client = OnceLock::new();
         let session = async {
@@ -276,7 +288,8 @@ impl Connections {
             .with_rate_limiters(self.rate_limiter.clone(), self.auth_rate_limiter.clone())
             .with_filter(self.filter.clone())
             .with_pending_login(login)
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .with_audit(handler_audit);
             let stream = Watched::new(stream, traffic.clone());
             let (handle, session) =
                 russh::server::start_stream(Arc::clone(&self.russh_config), stream, handler)
@@ -288,11 +301,16 @@ impl Connections {
         let end = tokio::select! {
             result = &mut session => {
                 match result {
-                    Ok(()) => tracing::debug!(%peer, "Connection closed"),
+                    Ok(()) => {
+                        audit.end("The client closed the connection");
+                        tracing::debug!(%peer, "Connection closed");
+                    }
                     Err(error) if is_client_disconnect_error(&error) => {
+                        audit.end("The client left");
                         tracing::debug!(%error, "Session ended by client disconnect");
                     }
                     Err(error) => {
+                        audit.end("The connection had an error");
                         // It can quote what the client has sent.
                         let mut error = error.to_string();
                         error.truncate(error.floor_char_boundary(MAX_ERROR));
@@ -305,6 +323,7 @@ impl Connections {
             () = shared.stop.cancelled() => End::Server,
         };
         tracing::info!(%peer, "Closing a connection: {end}");
+        audit.end(&end.to_string());
         // The client may not take the message, so nothing waits for long.
         if let (Some(message), Some(client)) = (end.message(), client.get()) {
             let limit = end.message_time();
@@ -615,6 +634,8 @@ mod tests {
             ip_access_control: SharedIpAccessControl::new(
                 IpAccessControl::from_config(&[], &[]).unwrap(),
             ),
+            audit: None,
+            refusals: Arc::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

@@ -506,7 +506,27 @@ fn settings_without_an_effect_end_the_start() {
         ),
         (
             json!({ "audit": { "enabled": true } }),
-            &["audit.enabled", "no effect in this version"],
+            &["audit.enabled", "at least one entry in audit.exporters"],
+        ),
+        (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "file", "path": files.text("audit.log") },
+                { "type": "file", "path": files.text("audit.log") },
+                { "type": "otel", "endpoint": "http://user:hidden@localhost:4317" },
+                { "type": "otel", "endpoint": "http://localhost:4318/v1/logs" },
+                { "type": "otel", "endpoint": "localhost:4317" },
+                { "type": "logstash", "host": "a host", "port": 5044 },
+                { "type": "logstash", "host": "localhost", "port": 0 },
+            ] } }),
+            &[
+                "audit.exporters[1]: path",
+                "is there twice",
+                "audit.exporters[2]: endpoint must not have a user name",
+                "audit.exporters[3]: endpoint must have only a host and a port",
+                "audit.exporters[4]: endpoint must begin with http",
+                "audit.exporters[5]",
+                "audit.exporters[6]: port cannot be 0",
+            ],
         ),
         // All of them at once.
         (
@@ -692,6 +712,12 @@ fn settings_that_are_not_used_are_reported() {
             "audit.exporters",
         ),
         (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "otel", "endpoint": "http://192.0.2.1:4317" },
+            ] } }),
+            "audit.exporters[0]: events are sent to 192.0.2.1 without encryption",
+        ),
+        (
             json!({ "auth": { "methods": ["publickey"] } }),
             "auth.password",
         ),
@@ -832,8 +858,6 @@ fn the_examples_of_the_documentation_are_valid() {
         "audit:",
         "security:",
     ];
-    /// The documentation says that this has to wait for another version.
-    const NOT_YET: &[&str] = &["audit.enabled"];
     /// What is at these places belongs to the machine that runs the test.
     const NO_FILE: &[&str] = &[
         "No such file",
@@ -873,9 +897,8 @@ fn the_examples_of_the_documentation_are_valid() {
             }
             let (_, _, errors) = run(files.program(&arguments));
             for line in errors.lines().filter(|line| !line.starts_with("Warning: ")) {
-                let is_expected = NOT_YET.iter().chain(NO_FILE);
                 let is_expected = line == "Error: Invalid configuration:"
-                    || is_expected.into_iter().any(|text| line.contains(text));
+                    || NO_FILE.iter().any(|text| line.contains(text));
                 assert!(is_expected, "{document}: {errors}\n{example}");
             }
         }

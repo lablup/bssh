@@ -109,6 +109,11 @@ impl Names {
         }
     }
 
+    /// The path as the client asked for it, on the host.
+    pub(crate) fn asked(&self) -> &Path {
+        self.0.first().map_or(Path::new("/"), PathBuf::as_path)
+    }
+
     /// The path without links.
     pub(crate) fn path(&self) -> &Path {
         self.0.last().map_or(Path::new("/"), PathBuf::as_path)

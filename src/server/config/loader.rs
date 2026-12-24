@@ -387,6 +387,7 @@ fn variable(name: &str) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::AuditExporterConfig;
     use super::*;
     use crate::test_helpers::EnvGuard;
     use std::io::Write;
@@ -599,7 +600,7 @@ auth:
     #[test]
     fn wrong_values_are_named() {
         type Change = fn(&mut ServerFileConfig);
-        let changes: [(Change, &str); 14] = [
+        let changes: [(Change, &str); 15] = [
             (|config| config.server.host_keys.clear(), "server.host_keys"),
             (
                 |config| config.server.host_keys.push("/nonexistent/key".into()),
@@ -655,6 +656,18 @@ auth:
                 "filter.rules[0]",
             ),
             (|config| config.audit.enabled = true, "audit.enabled"),
+            (
+                |config| {
+                    let host = "logs.example.com".to_string();
+                    config.audit.enabled = true;
+                    config.audit.exporters = vec![AuditExporterConfig::Logstash {
+                        host,
+                        port: 0,
+                        tls: false,
+                    }];
+                },
+                "audit.exporters[0]",
+            ),
         ];
         for (change, name) in changes {
             let (mut config, _key) = valid_config();

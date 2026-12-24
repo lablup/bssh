@@ -69,6 +69,7 @@ use nix::sys::stat::{FileStat, SFlag, fstat};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::audit::{Audit, EventType, FileAudit};
 use super::confine::resolve_inside;
 use super::filter::{Operation, TransferGate};
 use super::place::{
@@ -534,6 +535,7 @@ impl ScpHandler {
             area: Area {
                 root: root_dir,
                 gate: TransferGate::default(),
+                audit: Audit::default(),
             },
             cwd,
             recursive: false,
@@ -547,6 +549,12 @@ impl ScpHandler {
     /// Ask `gate` for each file and directory.
     pub fn with_filter(mut self, gate: TransferGate) -> Self {
         self.area.gate = gate;
+        self
+    }
+
+    /// Write the results of operations to the audit log.
+    pub(super) fn with_audit(mut self, audit: Audit) -> Self {
+        self.area.audit = audit;
         self
     }
 
@@ -866,7 +874,8 @@ impl ScpHandler {
         };
         let times = self.stored_times.take();
         let (area, path) = (self.area.clone(), target.path.clone());
-        let place = blocking(move || {
+        let (audit, asked) = (area.audit.clone(), path.clone());
+        let find = move || {
             // The name may be that of a link.
             let place = area.find(Operation::Upload, &path, Last::Follow)?;
             let mut review = area.gate.review();
@@ -876,8 +885,10 @@ impl ScpHandler {
             }
             review.finish();
             Ok(place)
-        });
-        let place = match place.await {
+        };
+        // A success is written when the file is open.
+        let find = audit.record_failure(EventType::FileOpenWrite, asked, find);
+        let place = match blocking(find).await {
             Ok(place) => place,
             // The client goes on with the next file.
             Err(Problem::Refused) => return self.refuse(output, shown).await,
@@ -897,15 +908,18 @@ impl ScpHandler {
         self.send_ok(output).await?;
 
         // Create/open the file
+        let (audit, asked) = (self.area.audit.clone(), target_path.clone());
         let open = move || {
             let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
             // As with SFTP, a private file is private before its data arrives.
-            Ok(place.open_new(flags, mode)?)
+            let result = place.open_new(flags, mode).map_err(Problem::from);
+            let audit = FileAudit::open(&audit, &asked, true, &result);
+            Ok((result?, audit))
         };
-        let file = blocking(open).await;
-        let mut file = File::from_std(
-            file.with_context(|| format!("Failed to create file: {}", target_path.display()))?,
-        );
+        let opened = blocking(open).await;
+        let (file, mut audit) =
+            opened.with_context(|| format!("Failed to create file: {}", target_path.display()))?;
+        let mut file = File::from_std(file);
 
         // Receive file data
         let mut remaining = size;
@@ -915,15 +929,18 @@ impl ScpHandler {
                 .take(max)
                 .await
                 .context("Connection closed while receiving file")?;
-            file.write_all(&data).await?;
+            let write = file.write_all(&data).await;
+            write.inspect_err(|error| audit.failed(error))?;
+            audit.written(data.len() as u64);
             remaining -= data.len() as u64;
         }
 
-        file.flush().await?;
+        let flush = file.flush().await;
+        flush.inspect_err(|error| audit.failed(error))?;
 
         // Set permissions
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .await?;
+        let mode = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        mode.await.inspect_err(|error| audit.failed(error))?;
         let has_times = match times {
             Some((modified, accessed)) => set_times(&file, accessed, modified).is_ok(),
             None => true,
@@ -934,8 +951,10 @@ impl ScpHandler {
         // and goes on with the next one.
         if let Some(message) = input.answer().await? {
             tracing::warn!(path = %target_path.display(), %message, "The client could not read all");
+            audit.failed(&"The client could not read the whole file");
             self.is_incomplete = true;
         }
+        audit.close(None);
 
         if !has_times {
             let message = "Cannot set the times";
@@ -992,7 +1011,8 @@ impl ScpHandler {
 
         let times = self.stored_times.take();
         let (area, path) = (self.area.clone(), target.path.clone());
-        let enter = blocking(move || {
+        let (audit, asked) = (area.audit.clone(), path.clone());
+        let enter = move || {
             // The name may be that of a link.
             let place = area.find(Operation::CreateDir, &path, Last::Follow)?;
             // Without a filter, creating it tells whether it exists. With one, the
@@ -1012,14 +1032,19 @@ impl ScpHandler {
                 return Ok(());
             }
             match place.create_directory(safe_mode) {
-                Ok(()) => place.set_mode(safe_mode)?,
+                Ok(()) => {
+                    place.set_mode(safe_mode)?;
+                    let kind = EventType::DirectoryCreated;
+                    area.audit.done(kind, &path, None, &Ok(()));
+                }
                 // Directory already exists, which is acceptable
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
             Ok(())
-        });
-        match enter.await {
+        };
+        let enter = audit.record_failure(EventType::DirectoryCreated, asked, enter);
+        match blocking(enter).await {
             Ok(()) => Ok(Some(Entered { target, times })),
             Err(Problem::Refused) => {
                 self.refuse(output, &target.shown).await?;
@@ -1052,7 +1077,8 @@ impl ScpHandler {
         // Resolve the source path, and check if it exists
         let target = self.target()?;
         let (area, path) = (self.area.clone(), target.path.clone());
-        let found = blocking(move || {
+        let audit = area.audit.clone();
+        let find = move || {
             let place = area.find(Operation::Download, &path, Last::Follow)?;
             match place.stat(Last::Follow) {
                 Ok(stat) => Ok((place, stat)),
@@ -1062,8 +1088,16 @@ impl ScpHandler {
                     Err(error.into())
                 }
             }
-        });
-        let (place, stat) = match found.await {
+        };
+        let refused = |reason: &str| {
+            let result = Err::<(), _>(std::io::Error::other(reason).into());
+            audit.done(EventType::FileOpenRead, &target.path, None, &result);
+        };
+        let path = target.path.clone();
+        let find = audit
+            .clone()
+            .record_failure(EventType::FileOpenRead, path, find);
+        let (place, stat) = match blocking(find).await {
             Ok(found) => found,
             Err(problem) => return self.refuse_path(output, problem).await,
         };
@@ -1086,12 +1120,14 @@ impl ScpHandler {
                 self.send_directory(output, place, &target.shown, input)
                     .await?;
             } else {
+                refused("It is a directory");
                 self.send_error(output, "Is a directory").await?;
                 anyhow::bail!("Source is a directory but recursive mode not enabled");
             }
         } else if is_file {
             self.send_file(output, place, &target.shown, input).await?;
         } else {
+            refused("It is not a regular file");
             self.send_error(output, "Not a regular file").await?;
             anyhow::bail!("Source is not a regular file");
         }
@@ -1129,7 +1165,8 @@ impl ScpHandler {
     ) -> Result<()> {
         let gate = self.area.gate.clone();
         let path = place.names.path().to_path_buf();
-        let opened = blocking(move || {
+        let (audit, asked) = (self.area.audit.clone(), place.names.asked().to_path_buf());
+        let open = move || {
             // A file that the filter refuses by its name is not opened. For its
             // size, the one of the open file counts.
             let names = &place.names;
@@ -1146,8 +1183,13 @@ impl ScpHandler {
                 gate.check(Operation::Download, names, regular_size(&stat))?;
             }
             Ok((file, stat))
-        });
-        let (file, stat) = match opened.await {
+        };
+        let open = move || {
+            let result = open();
+            let audit = FileAudit::open(&audit, &asked, false, &result);
+            Ok((result?, audit))
+        };
+        let ((file, stat), mut audit) = match blocking(open).await {
             Ok(opened) => opened,
             Err(Problem::Refused) => return self.refuse(output, shown).await,
             Err(Problem::System(error)) => return Err(error.into()),
@@ -1168,11 +1210,15 @@ impl ScpHandler {
         let mut buffer = vec![0u8; BUFFER_SIZE];
         let mut remaining = size;
         while remaining > 0 {
-            let n = file.read(&mut buffer).await?;
+            let read = file.read(&mut buffer).await;
+            let n = read.inspect_err(|error| audit.failed(error))?;
             if n == 0 {
-                anyhow::bail!("The file became shorter while it was sent");
+                let reason = "The file became shorter while it was sent";
+                audit.failed(&reason);
+                anyhow::bail!(reason);
             }
             self.send_data(output, &buffer[..n]).await?;
+            audit.read(n as u64);
             remaining -= n as u64;
         }
 
@@ -1181,6 +1227,7 @@ impl ScpHandler {
 
         // Wait for final acknowledgment
         input.confirmation().await?;
+        audit.close(None);
 
         tracing::info!(
             user = %self.user_info.username,
@@ -1237,13 +1284,15 @@ impl ScpHandler {
         input: &mut Reader,
     ) -> Result<Option<Sent>> {
         let gate = self.area.gate.clone();
-        let opened = blocking(move || {
+        let (audit, asked) = (self.area.audit.clone(), place.names.asked().to_path_buf());
+        let open = move || {
             gate.check(Operation::ListDir, &place.names, None)?;
             let listing = Listing::new(place.open_directory()?)?;
             let stat = fstat(&listing)?;
             Ok((place, listing, stat))
-        });
-        let (place, listing, stat) = match opened.await {
+        };
+        let open = audit.record(EventType::DirectoryListed, asked, None, open);
+        let (place, listing, stat) = match blocking(open).await {
             Ok(opened) => opened,
             Err(Problem::Refused) => {
                 self.refuse(output, shown).await?;

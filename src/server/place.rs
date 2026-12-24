@@ -42,6 +42,7 @@ use nix::sys::stat::{
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 
+use super::audit::Audit;
 use super::filter::gate::{Names, Refused, Review};
 use super::filter::path::normalize_path;
 use super::filter::{Operation, TransferGate};
@@ -117,6 +118,7 @@ pub(super) async fn blocking<T: Send + 'static>(
 pub(super) struct Area {
     pub root: Option<PathBuf>,
     pub gate: TransferGate,
+    pub audit: Audit,
 }
 
 impl Area {
@@ -149,6 +151,7 @@ impl Area {
                     "Security: symlink escape attempt blocked"
                 );
                 let message = "Access denied: path outside root";
+                self.audit.suspicious(path, message);
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, message).into());
             }
         }
@@ -936,6 +939,7 @@ mod tests {
             let area = Area {
                 root: has_root.then(|| base.join("root")),
                 gate,
+                audit: Audit::default(),
             };
             let is_over = AtomicBool::new(false);
             let (reached, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1024,6 +1028,7 @@ mod tests {
         let area = Area {
             root: Some(root.clone()),
             gate: TransferGate::default(),
+            audit: Audit::default(),
         };
         let find = |path: PathBuf| area.find(Operation::Stat, &path, Last::Follow);
         for path in [root.clone(), root.join("file"), base.join("data")] {
@@ -1272,6 +1277,7 @@ mod tests {
             let area = Area {
                 root: Some(root.clone()),
                 gate: TransferGate::default(),
+                audit: Audit::default(),
             };
             for _ in 0..200 {
                 let top = [&base, &root][random.random_range(0..2)];

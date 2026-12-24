@@ -388,6 +388,10 @@ fn describe(config: &ServerFileConfig) -> String {
             FilterResult::from(&action.clone().unwrap_or_default())
         ),
     };
+    let audit = match (config.audit.enabled, config.audit.exporters.len()) {
+        (false, _) => state(false).to_string(),
+        (true, count) => format!("enabled, {count} exporters"),
+    };
 
     let sections = [
         (
@@ -432,7 +436,7 @@ fn describe(config: &ServerFileConfig) -> String {
                 ("SCP", state(config.scp.enabled).to_string()),
                 ("SCP root", path(&scp_root)),
                 ("Filter", filter),
-                ("Audit log", state(config.audit.enabled).to_string()),
+                ("Audit log", audit),
             ],
         ),
         (
