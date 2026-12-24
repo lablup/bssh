@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scp -O` from bssh-server names the copy of a link like the link, not like its target, and names that are not UTF-8 stay as they are in both directions (#411).
 - `scp -O -r directory host:name` to bssh-server creates `name` if it does not exist. It used to fail (#411).
 - `scp -O` to bssh-server takes files of more than 10 GB, as OpenSSH does (#411).
+- `scp -r` of OpenSSH 9 can copy a directory from bssh-server by the name of a link to it (#411).
+- bssh-server ends after SIGTERM also if an operation on a file does not return, for example on a network file system whose server is gone (#411).
 - bssh-server answers requests for X11 forwarding and for variables of the client, which it does not support, so that no client waits for the answer (#411).
 - A program on bssh-server that prints much before it reads its input could stop its connection. A connection that sends more than 1 MiB of requests in one channel ends (#411).
 - bssh names the signal that ended a command, and shows why a server closes the connection, for example `Too many sessions for user NAME (limit N)` (#411).

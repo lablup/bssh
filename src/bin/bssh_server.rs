@@ -25,6 +25,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Broadcast SSH Server - A lightweight SSH server for containers
 #[derive(Parser, Debug)]
@@ -125,8 +126,24 @@ impl From<&Cli> for CliArgs {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long the end of the program waits for operations on files.
+const FILE_GRACE: Duration = Duration::from_secs(1);
+
+fn main() -> Result<()> {
+    run_to_end(execute())
+}
+
+/// Run `work` to its end. An operation on a file that does not return, for
+/// example because the server of a network file system is gone, does not keep the
+/// program from ending.
+fn run_to_end<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Runtime::new().context("Cannot start the runtime")?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(FILE_GRACE);
+    result
+}
+
+async fn execute() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging based on verbosity
@@ -1106,5 +1123,27 @@ mod tests {
         let args = Cli::try_parse_from(["bssh-server"]).unwrap();
         assert!(args.command.is_none());
         // In main(), None is treated the same as Some(Commands::Run)
+    }
+
+    #[test]
+    fn an_operation_that_does_not_return_does_not_keep_the_program() {
+        use std::sync::mpsc;
+        let (release, wait) = mpsc::channel::<()>();
+        let (end, has_ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (start, has_started) = tokio::sync::oneshot::channel();
+            let result = run_to_end(async {
+                tokio::task::spawn_blocking(move || {
+                    start.send(()).unwrap();
+                    wait.recv()
+                });
+                has_started.await?;
+                Ok(1)
+            });
+            end.send(result).unwrap();
+        });
+        let result = has_ended.recv_timeout(Duration::from_secs(60));
+        assert_eq!(result.expect("the program does not end").unwrap(), 1);
+        drop(release);
     }
 }

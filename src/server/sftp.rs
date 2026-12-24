@@ -921,8 +921,9 @@ impl russh_sftp::server::Handler for SftpHandler {
             let mut entries = Vec::new();
             let mut read_dir = fs::read_dir(&resolved_path).await?;
 
-            // Add "." entry
-            if let Ok(meta) = fs::symlink_metadata(&resolved_path).await {
+            // Add "." entry. It is a directory, also if the client has the
+            // name of a link to it: `scp` of OpenSSH 9 fails otherwise.
+            if let Ok(meta) = fs::metadata(&resolved_path).await {
                 entries.push(DirEntryInfo {
                     filename: ".".to_string(),
                     attrs: SftpHandler::metadata_to_attrs(&meta),
@@ -944,7 +945,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     .unwrap_or(false);
 
                 if parent_inside_root {
-                    if let Ok(meta) = fs::symlink_metadata(parent).await {
+                    if let Ok(meta) = fs::metadata(parent).await {
                         entries.push(DirEntryInfo {
                             filename: "..".to_string(),
                             attrs: SftpHandler::metadata_to_attrs(&meta),
@@ -952,7 +953,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     }
                 } else if at_root_boundary {
                     // At chroot boundary, mirror the directory's own metadata.
-                    if let Ok(meta) = fs::symlink_metadata(&resolved_path).await {
+                    if let Ok(meta) = fs::metadata(&resolved_path).await {
                         entries.push(DirEntryInfo {
                             filename: "..".to_string(),
                             attrs: SftpHandler::metadata_to_attrs(&meta),
