@@ -15,11 +15,15 @@
 //! Security validation for Include directive
 
 use anyhow::{Context, Result};
+use std::io::Read as _;
 use std::path::Path;
-use tokio::io::AsyncReadExt as _;
 
 use super::super::diagnostic::{escape_field, escape_path, invalid_line};
 use super::super::value::{split_keyword, takes_command_line, tokenize};
+
+/// The same limit as for the configuration file of bssh. Without one, `/dev/zero`
+/// or a wildcard that matches a large file would fill the memory.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Validate a glob pattern for security
 pub fn validate_glob_pattern(pattern: &str) -> Result<()> {
@@ -74,28 +78,32 @@ fn validate_opened_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result
     Ok(())
 }
 
-#[cfg(unix)]
-fn is_openssh_null_config(path: &Path, metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-
-    path == Path::new("/dev/null") && metadata.file_type().is_char_device()
-}
-
-#[cfg(not(unix))]
-fn is_openssh_null_config(_path: &Path, _metadata: &std::fs::Metadata) -> bool {
-    false
-}
-
 /// Open, validate with `fstat`, and read from the same handle.
-pub(crate) async fn read_config_file(
+///
+/// Without a check of the permissions, the path may also be a device or a pipe,
+/// as for `-F` in OpenSSH.
+pub(crate) fn read_config_file(
     path: &Path,
     check_permissions: bool,
     missing_ok: bool,
 ) -> Result<Option<String>> {
-    read_config_file_with_hook(path, check_permissions, missing_ok, || {}).await
+    read_config_file_with_hook(path, check_permissions, missing_ok, || {})
 }
 
-async fn read_config_file_with_hook<F>(
+/// With a check, a named pipe is refused after opening, so it must not block.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn open(path: &Path, is_checked: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if is_checked {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+fn read_config_file_with_hook<F>(
     path: &Path,
     check_permissions: bool,
     missing_ok: bool,
@@ -104,7 +112,7 @@ async fn read_config_file_with_hook<F>(
 where
     F: FnOnce(),
 {
-    let mut file = match tokio::fs::File::open(path).await {
+    let file = match open(path, check_permissions) {
         Ok(file) => file,
         Err(error) if missing_ok && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);
@@ -115,7 +123,7 @@ where
         }
     };
     after_open();
-    let metadata = file.metadata().await.with_context(|| {
+    let metadata = file.metadata().with_context(|| {
         format!(
             "Failed to inspect opened SSH config file: {}",
             escape_path(path)
@@ -123,16 +131,17 @@ where
     })?;
     if check_permissions {
         validate_opened_metadata(path, &metadata)?;
-    } else if !metadata.is_file() && !is_openssh_null_config(path, &metadata) {
-        anyhow::bail!(
-            "SSH config path is not a regular file: {}",
-            escape_path(path)
-        );
     }
     let mut content = Vec::new();
-    file.read_to_end(&mut content)
-        .await
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut content)
         .with_context(|| format!("Failed to read SSH config file: {}", escape_path(path)))?;
+    anyhow::ensure!(
+        content.len() as u64 <= MAX_BYTES,
+        "SSH config file {} is larger than {} MiB",
+        escape_path(path),
+        MAX_BYTES / (1024 * 1024)
+    );
     decode_config(path, content).map(Some)
 }
 
@@ -234,8 +243,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn symlink_swap_after_open_reads_and_checks_the_opened_target() {
+    #[test]
+    fn symlink_swap_after_open_reads_and_checks_the_opened_target() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let directory = tempfile::tempdir().unwrap();
@@ -252,21 +261,48 @@ mod tests {
             std::fs::remove_file(&link).unwrap();
             symlink(&unsafe_file, &link).unwrap();
         })
-        .await
         .unwrap()
         .unwrap();
         assert_eq!(content, "User safe\n");
     }
 
+    /// A mistake like `Include /var/log/*` must not fill the memory.
+    #[test]
+    fn a_file_has_a_maximum_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config");
+        std::fs::write(&path, "#").unwrap();
+        for is_checked in [false, true] {
+            for (size, is_ok) in [(16 * 1024 * 1024, true), (16 * 1024 * 1024 + 1, false)] {
+                let file = std::fs::OpenOptions::new().write(true).open(&path);
+                file.unwrap().set_len(size).unwrap();
+                let content = read_config_file(&path, is_checked, false);
+                assert_eq!(content.is_ok(), is_ok, "{size}");
+                if let Err(error) = content {
+                    let error = format!("{error:#}");
+                    assert!(error.contains("16 MiB"), "{error}");
+                    assert!(error.contains("config"), "{error}");
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_null_device_is_an_empty_root_config_only() {
+    #[test]
+    fn only_a_file_whose_permissions_are_checked_must_be_regular() {
         let path = Path::new("/dev/null");
 
         assert_eq!(
-            read_config_file(path, false, false).await.unwrap(),
+            read_config_file(path, false, false).unwrap(),
             Some(String::new())
         );
-        assert!(read_config_file(path, true, false).await.is_err());
+        assert!(read_config_file(path, true, false).is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let error = read_config_file(&fifo, true, false).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(read_config_file(directory.path(), false, false).is_err());
     }
 }

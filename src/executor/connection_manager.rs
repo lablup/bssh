@@ -77,8 +77,7 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
     let session_policy = config
         .ssh_config
         .map(|ssh_config| {
-            let effective =
-                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
+            let effective = ssh_config.find_node_config(&node);
             SessionPolicy::resolve_with_jump_spec(
                 &effective,
                 &node,
@@ -307,11 +306,7 @@ fn resolve_effective_jump_hosts(
         return Some(normalize_jump_hosts(jump_hosts));
     }
     ssh_config
-        .and_then(|config| {
-            config
-                .find_host_config_with_user(node.config_host(), node.config_user())
-                .proxy_jump
-        })
+        .and_then(|config| config.find_node_config(node).proxy_jump)
         .map(|jump_hosts| normalize_jump_hosts(&jump_hosts))
 }
 

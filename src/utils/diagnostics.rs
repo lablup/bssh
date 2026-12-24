@@ -187,6 +187,15 @@ pub fn has_log_file() -> bool {
         .unwrap_or(false)
 }
 
+/// Where the messages of a program that bssh starts belong: with its own ones.
+pub(crate) fn stderr_of_children() -> io::Result<std::process::Stdio> {
+    let log_file = LOG_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(match log_file.as_deref() {
+        Some(file) => file.try_clone()?.into(),
+        None => std::process::Stdio::inherit(),
+    })
+}
+
 /// Nobody may read standard error, and then this never returns. The caller waits,
 /// but with [`allow_leaving_workers`] no other task of the runtime does, and
 /// [`release_writers`] ends the wait.

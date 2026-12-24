@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use super::Error;
+use crate::ssh::tokens::canonical_host;
 
 const MAX_CAPTURED_STDERR: usize = 64 * 1024;
 
@@ -99,6 +100,7 @@ impl ProxyCommandConfig {
             .host_key_alias
             .as_deref()
             .unwrap_or(&self.original_host);
+        let host = canonical_host(host);
         let port = port.to_string();
         let mut expanded = String::with_capacity(self.command.len());
         let mut chars = self.command.chars();
@@ -120,7 +122,7 @@ impl ProxyCommandConfig {
                 'p' => expanded.push_str(&port),
                 'h' | 'k' | 'n' | 'r' => {
                     let (token, value) = match token {
-                        'h' => ("%h", host),
+                        'h' => ("%h", host.as_str()),
                         'k' => ("%k", key_alias),
                         'n' => ("%n", self.original_host.as_str()),
                         _ => ("%r", remote_user),

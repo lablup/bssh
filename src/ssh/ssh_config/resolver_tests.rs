@@ -16,9 +16,15 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::ssh::ssh_config::SshConfig;
-    use crate::ssh::ssh_config::parser::parse;
-    use crate::ssh::ssh_config::resolver::find_host_config;
+    use crate::ssh::ssh_config::{SshConfig, SshHostConfig};
+
+    fn parse(content: &str) -> anyhow::Result<SshConfig> {
+        SshConfig::parse(content)
+    }
+
+    fn find_host_config(config: &SshConfig, host: &str) -> SshHostConfig {
+        config.find_host_config(host)
+    }
 
     #[test]
     fn test_certificate_file_merging_across_host_blocks() {
@@ -323,10 +329,7 @@ Host *
 
         let config = find_host_config(&hosts, "alias");
         assert_eq!(config.hostname.as_deref(), Some("%h.example"));
-        assert_eq!(
-            super::super::resolver::get_effective_hostname(&hosts, "alias"),
-            "alias.example"
-        );
+        assert_eq!(hosts.get_effective_hostname("alias"), "alias.example");
     }
 
     #[test]

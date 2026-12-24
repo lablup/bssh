@@ -187,6 +187,14 @@ Force pseudo-terminal allocation
 Disable pseudo-terminal allocation
 
 .TP
+.BR \-P " " \fItag\fR ", " \-\-tag " " \fItag\fR
+Set the tag of the destination for
+.B Match tagged
+blocks in ssh_config. It has priority over
+.B Tag
+there, also if it is empty, and does not apply to jump hosts.
+
+.TP
 .BR \-J " " \fIdestination\fR
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
@@ -216,13 +224,32 @@ and from
 .B jump_host
 in the configuration file.
 .IP
-With \fB-H\fR or \fB--cluster\fR,
 .B Match
-blocks are evaluated for each jump host with its own name and user, so
+blocks and
+.B Include
+paths are evaluated for each jump host with its own name, user and port, as in the separate ssh that OpenSSH starts, so
 .I \-J spec@bastion
 selects
-.BR "Match user spec" .
-With a single destination, they are evaluated for the destination only, and its jump hosts reuse the results.
+.B Match user spec
+and
+.I \-l spec
+does not. A command of
+.B Match exec
+therefore runs for jump hosts too. The first jump host uses its own
+.B ProxyJump
+or
+.BR ProxyCommand ,
+whichever ssh_config gives it first, so jump hosts of a jump host are used, too.
+The later ones ignore theirs, because they are reached through the one before.
+A loop, or more jump hosts than
+.B BSSH_MAX_JUMP_HOSTS
+allows, is an error before any connection. If a
+.I Host *
+block sets
+.BR ProxyJump ,
+add a block with
+.I ProxyJump none
+before it for the jump host itself.
 .IP
 .B Options for jump hosts.
 OpenSSH gives a jump host no
@@ -515,6 +542,8 @@ Password is never logged or printed in any output
 .BR \-\-filter " " \fIPATTERN\fR
 Filter hosts by pattern. Supports both wildcards and hostlist expressions.
 Use with -H or --cluster to execute on a subset of hosts.
+With -H, the pattern is compared with the names you gave. Only if none matches, it
+is compared with the HostName, user and port of ssh_config.
 .RS
 .PP
 Examples:
@@ -531,7 +560,7 @@ Examples:
 Exclude hosts from target list (comma-separated).
 Supports wildcards, glob patterns, and hostlist expressions.
 Applied after --filter option. A host is meant by the name that you gave, and by the
-address that ssh_config has for this name.
+HostName, user and port that ssh_config has for this name.
 .RS
 .PP
 Glob patterns:
@@ -948,12 +977,59 @@ to the files they include. With several hosts, bssh used to look beside the
 .B \-F
 file. It prints a warning if a path only matches there.
 
-With several hosts (\-H, \-\-cluster, pdsh mode), an Include path with a token that
-depends on the host (%C, %h, %j, %k, %n, %p, %r) is an error if it matches a
-file. Use Host blocks instead. Other tokens, such as %d, work.
+Each destination and each jump host has its own evaluation of the files, with one
+host as with several, and the rules of OpenSSH 10.3 apply. An Include path with a
+token that depends on the host, such as conf.d/%h, loads the file of each host for
+that host only. A path with an environment variable that is not set is an error if
+the line applies to a host of the run. OpenSSH prints a message and goes on without
+the file. Hosts that \-\-filter or \-\-exclude removes are not evaluated.
+
+.B Match
+knows all, canonical, final, host, originalhost, user, localuser, tagged, command,
+sessiontype, version, localnetwork and exec.
+.B Match version
+compares with OpenSSH_10.3p1. For
+.B Match sessiontype
+and
+.BR "Match command" ,
+upload and download are a subsystem with the command sftp, ping is an exec of true,
+and interactive is a shell. network\-ping, \-W and jump hosts have the type none,
+and a jump host has no command and no tag from the command line.
+
 .B Match exec
-runs its command without a shell, once per host. If the command needs one, or is
-blocked, bssh prints a warning, because the settings of the block may not apply.
+runs its command in the shell of the environment variable SHELL, else /bin/sh, at
+most once per run for each different command after its tokens are replaced. bssh
+refuses commands of more than 8192 bytes and commands with control characters other
+than a tab, and it ends a command after 30 seconds. The error messages of the
+command are shown, or are in the file of \-E, and its other output is not. With
+several hosts, up to 16 different commands run at the same time. With \-f or
+ControlPersist, the process in the background uses the results that are already
+there. A command that is refused, killed or too slow is an error. Any other exit
+status than 0 means that the block does not apply.
+
+.B %j
+is the name of the last jump host, without its user and port and without the jump
+hosts before it, and
+.B %C
+contains this name. As in OpenSSH, \-J a,inner and \-J user@inner:2222 have the same
+ControlPath with %C, so a run can use the connection that the other one opened. If
+inner is a different machine behind another jump host, give it another name in
+ssh_config or use another ControlPath.
+
+.BR User ,
+.BR IdentityFile ,
+.BR CertificateFile ,
+.B ForwardAgent
+and the socket paths in
+.BR LocalForward ,
+.BR RemoteForward ,
+\-L and \-R can contain tokens, for example IdentityFile ~/.ssh/%n. Each host has its
+own values. User cannot contain %r or %C. An unknown token is an error before any
+connection.
+
+A line that cannot be evaluated, also one in a file that only one host includes,
+ends bssh before the first connection. The message names the host. A file of more
+than 16 MiB is an error, too.
 
 Lists such as Ciphers and MACs may name algorithms that only OpenSSH implements,
 for example umac-128-etm@openssh.com. bssh never offers these, and lists them
@@ -1102,7 +1178,8 @@ identifier. The command template itself remains trusted executable code.
 .I ProxyCommand none
 explicitly selects a direct connection. When ProxyCommand and ProxyJump both
 appear in ssh_config, the first obtained value is used; command-line -J takes
-precedence over both.
+precedence over both. ProxyJump none and \-J none only turn off jump hosts, so a
+ProxyCommand that comes later is used.
 .br
 Example:
 .I ProxyCommand nc %h %p
@@ -1203,6 +1280,17 @@ Valid values are:
 .IP
 Example:
 .I SessionType none
+
+.TP
+.B Tag
+Sets the tag that later
+.B Match tagged
+lines compare with. The first value counts, and
+.B \-P
+has priority.
+.br
+Example:
+.I Tag work
 
 .TP
 .B StdinNull
@@ -1489,9 +1577,7 @@ Example:
 .B AddKeysToAgent
 Specifies whether a private key read from a file is added to the agent at
 .BR SSH_AUTH_SOCK .
-The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting (with a single destination,
-.B Match
-blocks are evaluated for the destination only, and its jump hosts reuse the results); when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
+The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting; when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.

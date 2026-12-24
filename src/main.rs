@@ -51,6 +51,7 @@ use app::{
 /// 3. SSH compatibility mode (single host)
 #[tokio::main]
 async fn main() -> ExitCode {
+    bssh::utils::descriptors::keep_from_children();
     bssh::utils::diagnostics::allow_leaving_workers();
     let result = run().await;
     // The end of the runtime waits for a last message without a limit.
@@ -436,7 +437,7 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     // single-process stdio and latency characteristics.
     #[cfg(unix)]
     if background_worker.is_none() && requires_background_supervision(&cli, &ctx)? {
-        let exit_code = background::supervise(&effective_args)
+        let exit_code = background::supervise(&effective_args, &ctx.ssh_config.exec_results())
             .await
             .map_err(|error| map_hard_failure(&cli.command, true, error))?;
         std::process::exit(exit_code);

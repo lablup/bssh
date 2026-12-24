@@ -114,6 +114,9 @@ impl std::fmt::Display for JumpHostKeyRefusal {
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The ssh_config settings of the host are not known.
+    #[error("{0}")]
+    ConfigEvaluation(String),
     #[error("Permission denied (keyboard-interactive).")]
     KeyboardInteractiveAuthFailed,
     #[error(
