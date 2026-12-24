@@ -84,6 +84,22 @@ pub fn sanitize_command(command: &str) -> Result<String> {
     Ok(command.to_string())
 }
 
+/// Whether `host` is an IPv6 address without brackets. It may have a zone, such
+/// as `fe80::1%eth0`.
+pub(crate) fn is_ipv6_address(host: &str) -> bool {
+    let (address, zone) = match host.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (host, None),
+    };
+    let is_zone = |zone: &str| {
+        !zone.is_empty()
+            && zone
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok() && zone.is_none_or(is_zone)
+}
+
 /// Sanitize hostname to prevent injection in SSH connection strings
 pub fn sanitize_hostname(hostname: &str) -> Result<String> {
     // Check for empty hostname
@@ -111,12 +127,16 @@ pub fn sanitize_hostname(hostname: &str) -> Result<String> {
     if is_ipv6_bracketed {
         // For IPv6 with brackets, validate the content between brackets
         let ipv6_addr = &hostname[1..hostname.len() - 1];
-        if !ipv6_addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+        if !is_ipv6_address(ipv6_addr)
+            && !ipv6_addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+        {
             bail!("Invalid IPv6 address format: {hostname}");
         }
     } else if is_ipv6_raw {
         // For IPv6 without brackets, validate the entire string
-        if !hostname.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+        if !is_ipv6_address(hostname)
+            && !hostname.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+        {
             bail!("Invalid IPv6 address format: {hostname}");
         }
     } else {
@@ -211,6 +231,14 @@ mod tests {
         assert!(sanitize_hostname("::1").is_ok()); // IPv6 without brackets
         assert!(sanitize_hostname("2001:db8::1").is_ok()); // IPv6 without brackets
         assert!(sanitize_hostname("fe80::1").is_ok()); // IPv6 without brackets
+        assert!(sanitize_hostname("fe80::1%eth0.5").is_ok());
+        assert!(sanitize_hostname("[fe80::1%en0]").is_ok());
+        assert!(sanitize_hostname("::ffff:192.0.2.1").is_ok());
+        for zone in ["", "a b", "a;b", "$(id)", "a/b", "a%b", "a]"] {
+            assert!(sanitize_hostname(&format!("fe80::1%{zone}")).is_err());
+            assert!(sanitize_hostname(&format!("[fe80::1%{zone}]")).is_err());
+        }
+        assert!(sanitize_hostname("example.com%eth0").is_err());
         assert!(sanitize_hostname("my-server.local").is_ok());
     }
 

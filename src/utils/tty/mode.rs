@@ -124,7 +124,7 @@ pub(in crate::utils) const WATCHED: [Signal; 5] = [
 ];
 
 /// The signals of [`WATCHED`] that end the process.
-pub(in crate::utils) const ENDING: [Signal; 4] = [
+pub(crate) const ENDING: [Signal; 4] = [
     Signal::SIGHUP,
     Signal::SIGINT,
     Signal::SIGQUIT,
@@ -147,12 +147,12 @@ fn is_noted(action: &SigAction) -> bool {
 }
 
 /// Holds signals back until the terminal is restored, like `readpassphrase`, or
-/// until the program that asks has ended.
+/// until the program that asks has ended. The TUI uses it as well.
 ///
 /// [`Self::release`] puts the previous actions back before the caller raises the
 /// signals again, so a signal has the effect it would have without a prompt.
 /// Ignored signals stay ignored. Only one may exist at a time.
-pub(in crate::utils) struct SignalWatch {
+pub(crate) struct SignalWatch {
     previous: [Option<SigAction>; WATCHED.len()],
 }
 
@@ -166,7 +166,7 @@ struct Caught {
 
 impl SignalWatch {
     /// Watch `signals`, which are part of [`WATCHED`].
-    pub(in crate::utils) fn install(signals: &[Signal]) -> Self {
+    pub(crate) fn install(signals: &[Signal]) -> Self {
         let action = SigAction::new(
             SigHandler::Handler(note_signal),
             SaFlags::SA_RESTART,
@@ -191,12 +191,12 @@ impl SignalWatch {
         Self { previous }
     }
 
-    pub(in crate::utils) fn has_caught(&self) -> bool {
+    pub(crate) fn has_caught(&self) -> bool {
         CAUGHT.iter().any(|caught| caught.load(Ordering::SeqCst))
     }
 
     /// Stop watching, let the signals that arrived take effect, and return them.
-    pub(in crate::utils) fn release_and_raise(self) -> io::Result<Vec<Signal>> {
+    pub(crate) fn release_and_raise(self) -> io::Result<Vec<Signal>> {
         let caught = self.release();
         for caught in &caught {
             if caught.raise {

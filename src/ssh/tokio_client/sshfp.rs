@@ -66,7 +66,9 @@ pub(crate) async fn verify_sshfp(
     server_key: &PublicKey,
     policy: VerifyHostKeyDnsPolicy,
 ) -> SshfpDecision {
-    if policy == VerifyHostKeyDnsPolicy::No || host.parse::<std::net::IpAddr>().is_ok() {
+    let is_address =
+        host.parse::<std::net::IpAddr>().is_ok() || crate::utils::sanitize::is_ipv6_address(host);
+    if policy == VerifyHostKeyDnsPolicy::No || is_address {
         return SshfpDecision::Continue;
     }
 

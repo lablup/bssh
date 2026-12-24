@@ -17,7 +17,7 @@
 // Each test binary uses its own part of this module.
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,9 +70,12 @@ impl Default for TestServer {
 impl TestServer {
     /// Listen on a free port until the test ends.
     pub async fn start(&self) -> u16 {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
+        self.start_at(Ipv4Addr::LOCALHOST.into()).await.unwrap()
+    }
+
+    /// The same at another address, which this machine may not have.
+    pub async fn start_at(&self, address: IpAddr) -> std::io::Result<u16> {
+        let listener = tokio::net::TcpListener::bind((address, 0)).await?;
         let port = listener.local_addr().unwrap().port();
         let config = Arc::new(server::Config {
             keys: vec![new_key()],
@@ -82,7 +85,7 @@ impl TestServer {
         });
         let mut server = self.clone();
         tokio::spawn(async move { server.run_on_socket(config, &listener).await });
-        port
+        Ok(port)
     }
 }
 

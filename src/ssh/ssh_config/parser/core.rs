@@ -673,7 +673,7 @@ pub(super) fn parse_host_line(line: &str, line_number: usize) -> Result<Vec<Stri
     }
     let patterns = tokenize(value, line_number)?;
     // As in OpenSSH, a line with only a comment starts a block for no host.
-    if value.is_empty() {
+    if value.is_empty() || patterns.iter().any(String::is_empty) {
         anyhow::bail!("Host directive requires at least one pattern at line {line_number}");
     }
     Ok(patterns)
@@ -685,23 +685,7 @@ pub(super) fn parse_config_line(line: &str, line_number: usize) -> Result<(Strin
     if keyword.is_empty() {
         return Ok((keyword, Vec::new()));
     }
-    let mut args = tokenize(value, line_number)?;
-    if matches!(
-        keyword.as_str(),
-        "ciphers"
-            | "macs"
-            | "hostkeyalgorithms"
-            | "kexalgorithms"
-            | "preferredauthentications"
-            | "protocol"
-    ) {
-        args = args
-            .iter()
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .map(str::to_string)
-            .collect();
-    }
+    let args = tokenize(value, line_number)?;
     Ok((keyword, args))
 }
 

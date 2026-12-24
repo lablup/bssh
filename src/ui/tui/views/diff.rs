@@ -20,10 +20,11 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 
-/// Render the diff view comparing two nodes
+/// Render the diff view comparing two nodes. Returns the row at the top of the
+/// longer output.
 pub fn render(
     f: &mut Frame,
     stream_a: &NodeStream,
@@ -31,7 +32,7 @@ pub fn render(
     node_a_idx: usize,
     node_b_idx: usize,
     scroll_pos: usize,
-) {
+) -> usize {
     render_in_area(
         f,
         f.area(),
@@ -40,10 +41,11 @@ pub fn render(
         node_a_idx,
         node_b_idx,
         scroll_pos,
-    );
+    )
 }
 
-/// Render the diff view comparing two nodes in a specific area
+/// Render the diff view comparing two nodes in a specific area. Returns the row
+/// at the top of the longer output, which is less than `scroll_pos` at the end.
 pub fn render_in_area(
     f: &mut Frame,
     area: Rect,
@@ -52,7 +54,7 @@ pub fn render_in_area(
     node_a_idx: usize,
     node_b_idx: usize,
     scroll_pos: usize,
-) {
+) -> usize {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -70,10 +72,12 @@ pub fn render_in_area(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[1]);
 
-    render_node_output(f, content_chunks[0], stream_a, node_a_idx, scroll_pos);
-    render_node_output(f, content_chunks[1], stream_b, node_b_idx, scroll_pos);
+    let top_a = render_node_output(f, content_chunks[0], stream_a, node_a_idx, scroll_pos);
+    let top_b = render_node_output(f, content_chunks[1], stream_b, node_b_idx, scroll_pos);
 
     render_footer(f, chunks[2]);
+
+    top_a.max(top_b)
 }
 
 /// Render the header
@@ -96,7 +100,7 @@ fn render_node_output(
     stream: &NodeStream,
     node_idx: usize,
     scroll_pos: usize,
-) {
+) -> usize {
     let node = &stream.node;
 
     // Create title
@@ -104,40 +108,34 @@ fn render_node_output(
 
     // Get output
     let stdout = String::from_utf8_lossy(stream.stdout());
-    let lines: Vec<Line> = if stdout.is_empty() {
-        vec![Line::from(Span::styled(
-            "(no output)",
-            Style::default().fg(Color::Gray),
-        ))]
-    } else {
-        stdout
-            .lines()
-            .map(|line| Line::from(line.to_string()))
-            .collect()
-    };
-
-    // Apply scroll
-    let viewport_height = area.height.saturating_sub(2) as usize;
-    let scroll = scroll_pos.min(lines.len().saturating_sub(viewport_height));
+    let placeholder = stdout
+        .is_empty()
+        .then_some(("(no output)", Style::default().fg(Color::Gray)));
+    let lines = stdout.lines().map(|line| (line, Style::default()));
 
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::White));
 
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .scroll((scroll as u16, 0))
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(paragraph, area);
+    super::output::render(
+        f,
+        area,
+        block,
+        placeholder.into_iter().chain(lines),
+        scroll_pos,
+    )
 }
 
 /// Render the footer with help text
 fn render_footer(f: &mut Frame, area: Rect) {
     let help_text = Line::from(vec![
         Span::styled(" [↑/↓] ", Style::default().fg(Color::Yellow)),
-        Span::raw("Sync scroll "),
+        Span::raw("Scroll both "),
+        Span::styled(" [PgUp/PgDn] ", Style::default().fg(Color::Yellow)),
+        Span::raw("Page "),
+        Span::styled(" [Home/End] ", Style::default().fg(Color::Yellow)),
+        Span::raw("Top/bottom "),
         Span::styled(" [Esc] ", Style::default().fg(Color::Yellow)),
         Span::raw("Summary "),
         Span::styled(" [q] ", Style::default().fg(Color::Yellow)),

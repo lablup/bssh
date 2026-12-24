@@ -29,7 +29,7 @@ mod terminal;
 
 use client::{Client, kinds, saved_files, two_hosts, wait_until};
 use ssh_server::{TestServer, closed_port, has_received, workspace};
-use terminal::{Reply, Workspace};
+use terminal::{RUN_CLIENT, Reply, Workspace, echoes};
 
 // --------------------------------------------------- exit codes and the files
 
@@ -163,6 +163,27 @@ async fn hosts_that_run_when_the_tui_is_left_count_as_failed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_ends_the_tui_leaves_a_usable_terminal() {
+    use nix::sys::signal::Signal;
+
+    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+        let server = TestServer {
+            busy_with: "wait",
+            ..Default::default()
+        };
+        let (work, _logs) = two_hosts(server).await;
+        let args = ["-H", "a,b", "wait"];
+        let replies = vec![("in progress", Reply::Signal(signal))];
+        let output = work.run_in_shell(RUN_CLIENT, &args, replies).await;
+        let status = format!("status={}\r\n", 128 + signal as i32);
+        assert!(output.contains(&status), "{signal}: {output}");
+        assert!(echoes(&output), "{signal}: {output}");
+        let left = output.rfind("\x1b[?1049l");
+        assert!(left > output.rfind("\x1b[?1049h"), "{signal}: {output}");
+    }
+}
+
 /// Standard output is a terminal that the client may not control, so the TUI
 /// cannot start. The host prints more than the channels hold.
 #[tokio::test(flavor = "multi_thread")]
@@ -199,7 +220,8 @@ async fn the_run_goes_on_when_the_tui_fails() {
     let (code, stderr) = client.exit_code_and_errors().await;
     assert_eq!(code, Some(42), "{stderr}");
     assert!(stderr.contains("The terminal UI failed"), "{stderr}");
-    let shown = reader.await.unwrap();
-    let last = format!("[127.0.0.1] {:09}\r\n", LINES - 1);
-    assert!(shown.contains("[127.0.0.1] 000000000\r\n") && shown.contains(&last));
+    // A full terminal on macOS makes some line breaks "\r\r\n".
+    let shown = reader.await.unwrap().replace('\r', "");
+    let last = format!("[127.0.0.1] {:09}\n", LINES - 1);
+    assert!(shown.contains("[127.0.0.1] 000000000\n") && shown.contains(&last));
 }

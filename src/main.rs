@@ -50,30 +50,14 @@ use app::{
 async fn main() -> ExitCode {
     bssh::utils::diagnostics::allow_leaving_workers();
     let result = run().await;
+    // The end of the runtime waits for a last message without a limit.
     #[cfg(unix)]
-    restore_ctrl_c();
+    bssh::utils::diagnostics::restore_ctrl_c();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             bssh::diagnosticln!("Error: {error:?}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-/// Give Ctrl+C its default action back, unless it is ignored.
-///
-/// Nothing waits for it anymore, but a handler that tokio installed stays. bssh
-/// would not react to it while a last message waits for its reader, and the end
-/// of the runtime waits for such a message without a limit.
-#[cfg(unix)]
-fn restore_ctrl_c() {
-    use nix::sys::signal::{SigHandler, Signal, signal};
-
-    // SAFETY: neither action runs code of this process.
-    unsafe {
-        if let Ok(SigHandler::SigIgn) = signal(Signal::SIGINT, SigHandler::SigDfl) {
-            let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
         }
     }
 }
@@ -438,7 +422,7 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use bssh::utils::diagnostics::restore_ctrl_c;
     use nix::sys::signal::{SigHandler, Signal, signal};
 
     #[tokio::test]

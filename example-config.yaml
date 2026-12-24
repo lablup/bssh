@@ -69,6 +69,16 @@ clusters:
     #   port: 22  # optional
     #   ssh_key: ~/.ssh/jump_host_key  # Uses this key for bastion only
 
+  # Example: IPv6 jump host
+  ipv6_bastion:
+    nodes:
+      - host: internal.example.com
+    jump_host:
+      host: 2001:db8::22  # Brackets are optional here
+      user: jumpuser
+    # The string format needs brackets, because the last group could be a port:
+    # jump_host: "jumpuser@[2001:db8::22]:22"
+
   # Example: Mixed direct and jump host access with per-node jump host override
   hybrid:
     nodes:

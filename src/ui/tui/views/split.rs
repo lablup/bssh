@@ -20,7 +20,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 
 /// Render the split view
@@ -112,21 +112,17 @@ fn render_pane(f: &mut Frame, area: Rect, stream: &crate::executor::NodeStream, 
 
     // Get output lines
     let stdout = String::from_utf8_lossy(stream.stdout());
-    let lines: Vec<Line> = if stdout.is_empty() {
-        vec![Line::from(Span::styled(
-            "(no output)",
-            Style::default().fg(Color::Gray),
-        ))]
-    } else {
-        // Show last N lines that fit in the pane
-        let max_lines = area.height.saturating_sub(3) as usize; // Minus borders and title
-        let all_lines: Vec<_> = stdout.lines().collect();
-        let start = all_lines.len().saturating_sub(max_lines);
-        all_lines[start..]
-            .iter()
-            .map(|&line| Line::from(line.to_string()))
-            .collect()
-    };
+    let placeholder = stdout
+        .is_empty()
+        .then_some(("(no output)", Style::default().fg(Color::Gray)));
+    // The pane always shows the end, and each line takes a row or more.
+    let last_lines: Vec<_> = stdout
+        .lines()
+        .rev()
+        .take(usize::from(area.height))
+        .map(|line| (line, Style::default()))
+        .collect();
+    let lines = last_lines.into_iter().rev();
 
     let block = Block::default()
         .title(title)
@@ -138,11 +134,13 @@ fn render_pane(f: &mut Frame, area: Rect, stream: &crate::executor::NodeStream, 
         .borders(Borders::ALL)
         .border_style(Style::default().fg(status_color));
 
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(paragraph, area);
+    super::output::render(
+        f,
+        area,
+        block,
+        placeholder.into_iter().chain(lines),
+        usize::MAX,
+    );
 }
 
 /// Render error message

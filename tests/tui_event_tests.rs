@@ -395,21 +395,61 @@ fn test_diff_esc_to_summary() {
     );
 }
 
-// Note: Synchronized scrolling in diff view is marked as TODO in the source code
 #[test]
-fn test_diff_arrow_keys_exist() {
+fn test_diff_scroll_keys() {
     let mut app = TuiApp::new();
     app.show_diff(0, 1, 5);
+    assert_eq!(app.diff_scroll, 0);
 
-    // These should not panic (even if not fully implemented)
-    handle_key_event(&mut app, key(KeyCode::Up), 5);
-    handle_key_event(&mut app, key(KeyCode::Down), 5);
+    for (code, position) in [
+        (KeyCode::Up, 0),
+        (KeyCode::PageDown, 10),
+        (KeyCode::Down, 11),
+        (KeyCode::PageUp, 1),
+        (KeyCode::Up, 0),
+        (KeyCode::PageUp, 0),
+        (KeyCode::End, usize::MAX),
+        (KeyCode::Down, usize::MAX),
+        (KeyCode::PageDown, usize::MAX),
+        (KeyCode::Home, 0),
+    ] {
+        app.needs_redraw = false;
+        handle_key_event(&mut app, key(code), 5);
+        assert_eq!(app.diff_scroll, position, "{code:?}");
+        assert!(app.needs_redraw, "{code:?}");
+    }
+    assert_eq!(app.view_mode, ViewMode::Diff(0, 1));
+}
 
-    assert_eq!(
-        app.view_mode,
-        ViewMode::Diff(0, 1),
-        "Should still be in diff view after arrow keys"
-    );
+#[test]
+fn test_diff_view_opens_at_the_top() {
+    let mut app = TuiApp::new();
+    app.show_diff(0, 1, 5);
+    handle_key_event(&mut app, key(KeyCode::PageDown), 5);
+    handle_key_event(&mut app, key(KeyCode::Esc), 5);
+    handle_key_event(&mut app, key(KeyCode::Char('d')), 5);
+    assert_eq!(app.diff_scroll, 0);
+}
+
+#[test]
+fn test_diff_help_names_the_scroll_keys() {
+    let mut app = TuiApp::new();
+    app.show_diff(0, 1, 5);
+    let help = app.get_help_text();
+    for keys in ["↑/↓", "PgUp/PgDn", "Home/End"] {
+        assert!(help.iter().any(|(key, _)| *key == keys), "{keys}");
+    }
+}
+
+/// The position after `End` must not overflow.
+#[test]
+fn test_detail_down_after_end() {
+    let mut app = TuiApp::new();
+    app.show_detail(0, 5);
+    for code in [KeyCode::End, KeyCode::Down, KeyCode::PageDown] {
+        handle_key_event(&mut app, key(code), 5);
+    }
+    assert_eq!(app.get_scroll(0), usize::MAX);
 }
 
 // ============================================================================

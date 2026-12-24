@@ -28,6 +28,8 @@ mod proxy;
 mod security;
 mod support;
 mod ui;
+#[cfg(test)]
+mod value_count_tests;
 
 use super::diagnostic::DiagnosticSource;
 use crate::ssh::ssh_config::diagnostic::escape_field;
@@ -77,6 +79,22 @@ pub fn parse_option(
         return Ok(());
     };
     let keyword = spec.canonical;
+    if !spec.values.allows(args.len()) {
+        let limit = match spec.values {
+            support::ValueCount::UpToTwo => "at most two values",
+            _ => "one value",
+        };
+        anyhow::bail!(
+            "keyword {accepted_keyword} extra arguments at end of line at {}: it takes {limit}. Quote a value with spaces, and separate the entries of a list with commas only",
+            source.location()
+        );
+    }
+    if !spec.values.allows_empty() && args.iter().any(String::is_empty) {
+        anyhow::bail!(
+            "keyword {accepted_keyword} requires a value that is not empty at {}",
+            source.location()
+        );
+    }
 
     let enforced_gssapi_disable = keyword == "gssapidelegatecredentials"
         && args
@@ -242,7 +260,11 @@ pub fn parse_option(
         | "streamlocalbindmask"
         | "tunnel"
         | "warnweakcrypto"
-        | "xauthlocation" => Ok(()),
+        | "xauthlocation"
+        | "protocolkeepalives"
+        | "setuptimeout"
+        | "useblacklistedkeys"
+        | "applemultipath" => Ok(()),
         _ => unreachable!("accepted keyword is missing a parser: {keyword}"),
     }
 }

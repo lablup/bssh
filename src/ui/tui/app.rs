@@ -46,6 +46,8 @@ pub struct TuiApp {
     pub view_mode: ViewMode,
     /// Scroll positions for each node (node_index -> scroll_line)
     pub scroll_positions: HashMap<usize, usize>,
+    /// Scroll position of the diff view, the same for both columns
+    pub diff_scroll: usize,
     /// Auto-scroll to bottom (follow mode)
     pub follow_mode: bool,
     /// Whether the application should quit
@@ -81,6 +83,7 @@ impl TuiApp {
         Self {
             view_mode: ViewMode::Summary,
             scroll_positions: HashMap::new(),
+            diff_scroll: 0,
             follow_mode: true, // Auto-scroll by default
             should_quit: false,
             show_help: false,
@@ -167,6 +170,7 @@ impl TuiApp {
     pub fn show_diff(&mut self, node_a: usize, node_b: usize, num_nodes: usize) {
         if node_a < num_nodes && node_b < num_nodes && node_a != node_b {
             self.view_mode = ViewMode::Diff(node_a, node_b);
+            self.diff_scroll = 0;
             self.needs_redraw = true;
         }
     }
@@ -221,12 +225,25 @@ impl TuiApp {
     pub fn scroll_down(&mut self, lines: usize, max_lines: usize) {
         if let ViewMode::Detail(idx) = self.view_mode {
             let pos = self.get_scroll(idx);
-            let new_pos = (pos + lines).min(max_lines);
+            let new_pos = pos.saturating_add(lines).min(max_lines);
             self.set_scroll(idx, new_pos);
             // Disable follow mode when manually scrolling
             self.follow_mode = false;
             self.needs_redraw = true;
         }
+    }
+
+    /// Scroll both columns of the diff view up
+    pub fn scroll_diff_up(&mut self, lines: usize) {
+        self.diff_scroll = self.diff_scroll.saturating_sub(lines);
+        self.needs_redraw = true;
+    }
+
+    /// Scroll both columns of the diff view down. Drawing the view sets the
+    /// position back to the end of the longer output if it is beyond that.
+    pub fn scroll_diff_down(&mut self, lines: usize) {
+        self.diff_scroll = self.diff_scroll.saturating_add(lines);
+        self.needs_redraw = true;
     }
 
     /// Switch to next node in detail view
@@ -346,7 +363,11 @@ impl TuiApp {
                 help.extend_from_slice(&[("1-4", "Focus on node")]);
             }
             ViewMode::Diff(_, _) => {
-                help.extend_from_slice(&[("↑/↓", "Sync scroll")]);
+                help.extend_from_slice(&[
+                    ("↑/↓", "Scroll both columns"),
+                    ("PgUp/PgDn", "Scroll page"),
+                    ("Home/End", "Scroll to top/bottom"),
+                ]);
             }
         }
 

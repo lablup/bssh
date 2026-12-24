@@ -21,11 +21,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::stream::{BoxStream, StreamExt as _};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
-use crate::diagnosticln;
+use crate::utils::diagnostics;
 
 /// A second press within this time after the first one ends all jobs.
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
@@ -102,7 +102,7 @@ impl Messages {
                 .name("bssh-ctrl-c".to_string())
                 .spawn(move || {
                     for (text, done) in messages {
-                        diagnosticln!("{text}");
+                        diagnostics::write_message(format_args!("{text}"));
                         let _ = done.send(());
                     }
                 });
@@ -111,6 +111,78 @@ impl Messages {
         let (done, is_done) = mpsc::channel();
         let _ = queue.try_send((text, done));
         is_done
+    }
+}
+
+/// The presses that a thread with a runtime of its own hears.
+///
+/// All threads of the main runtime may wait for the reader of diagnostics. Each
+/// press lets them go on, until it is handled.
+struct Presses(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+impl Presses {
+    fn listen() -> Result<Self> {
+        let (sender, presses) = tokio::sync::mpsc::unbounded_channel();
+        let (listens, is_listening) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("bssh-signal".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build();
+                let runtime = match runtime {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = listens.send(Err(error));
+                        return;
+                    }
+                };
+                runtime.block_on(async {
+                    match signal(SignalKind::interrupt()) {
+                        Ok(interrupts) => {
+                            let _ = listens.send(Ok(()));
+                            pass_on(interrupts, sender).await;
+                        }
+                        Err(error) => {
+                            let _ = listens.send(Err(error));
+                        }
+                    }
+                });
+            })?;
+        is_listening.recv()??;
+        Ok(Self(presses))
+    }
+
+    fn poll_next(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
+        self.0.poll_recv(context)
+    }
+}
+
+/// Runs until the receiving side is gone.
+async fn pass_on(mut interrupts: Signal, sender: tokio::sync::mpsc::UnboundedSender<()>) {
+    loop {
+        tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            press = interrupts.recv() => {
+                if press.is_none() {
+                    return;
+                }
+            }
+        }
+        diagnostics::release_writers();
+        if sender.send(()).is_err() {
+            diagnostics::hold_writers();
+            return;
+        }
+    }
+}
+
+impl Drop for Presses {
+    fn drop(&mut self) {
+        self.0.close();
+        // A press that nobody handles anymore.
+        diagnostics::hold_writers();
     }
 }
 
@@ -133,10 +205,11 @@ impl CtrlC {
     /// Start listening. From here on Ctrl+C does not end the process by itself,
     /// so call this right before the first host is contacted.
     pub(crate) fn listen(batch: bool) -> Result<Self> {
-        let mut interrupts =
-            signal(SignalKind::interrupt()).context("Could not listen for Ctrl+C")?;
-        let presses = futures::stream::poll_fn(move |context| interrupts.poll_recv(context));
+        let mut presses = Presses::listen().context("Could not listen for Ctrl+C")?;
+        let presses = futures::stream::poll_fn(move |context| presses.poll_next(context));
         Ok(Self::with_source(presses.boxed(), batch, || {
+            // The last message had its time, and it is behind all lines.
+            diagnostics::abandon_rest();
             std::process::exit(INTERRUPTED)
         }))
     }
@@ -182,6 +255,7 @@ impl CtrlC {
             format!("Received second Ctrl+C. Terminating all {what}...")
         } else {
             self.first_press = Some(Instant::now());
+            diagnostics::hold_writers();
             let (running, completed) = jobs.count();
             self.messages.write(format!(
                 "\nReceived Ctrl+C. Press Ctrl+C again within 1 second to terminate.\n\

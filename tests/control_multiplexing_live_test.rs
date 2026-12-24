@@ -342,6 +342,8 @@ async fn exit_immediately_cancels_active_passengers() {
 
 #[tokio::test]
 async fn control_persist_timeout_resets_after_a_new_passenger() {
+    const LIMIT: Duration = Duration::from_secs(1);
+
     let ssh = RunningSshServer::start().await;
     let client = Client::connect_with_ssh_config(
         ssh.address,
@@ -355,26 +357,24 @@ async fn control_persist_timeout_resets_after_a_new_passenger() {
     let directory = TempDir::new().expect("control tempdir");
     let path = directory.path().join("mux-persist");
     let master = start_control_master(&path, client, false).expect("start control master");
-    let finish = tokio::spawn(
-        master.finish_after_initial(ControlPersist::Timeout(Duration::from_millis(150)), false),
-    );
+    let finish = tokio::spawn(master.finish_after_initial(ControlPersist::Timeout(LIMIT), false));
 
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    tokio::time::sleep(LIMIT / 4).await;
+    let before = std::time::Instant::now();
     let (policy, request) = session("reset");
     assert_eq!(
         attach_session(&path, request, &policy).await.unwrap(),
         AttachOutcome::ExitStatus(0)
     );
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    assert!(
-        !finish.is_finished(),
-        "a passenger must reset the idle timeout"
-    );
-    timeout(TEST_TIMEOUT, finish)
+    timeout(LIMIT + TEST_TIMEOUT, finish)
         .await
         .expect("persist timeout did not expire")
         .expect("persist task failed")
         .expect("persist shutdown failed");
+    assert!(
+        before.elapsed() >= LIMIT,
+        "a passenger must reset the idle timeout"
+    );
     assert!(!path.exists());
     assert_eq!(ssh.state.authentications.load(Ordering::SeqCst), 1);
     ssh.shutdown().await;
@@ -414,7 +414,7 @@ async fn run_bssh_background(
 async fn run_bssh_existing_master_passenger(
     ssh: &RunningSshServer,
     control_path: &Path,
-) -> std::process::Output {
+) -> (std::process::ExitStatus, String) {
     let isolated_home = TempDir::new().expect("isolated bssh passenger home");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_bssh"));
     command
@@ -432,16 +432,30 @@ async fn run_bssh_existing_master_passenger(
         // passenger reused the master's authenticated transport.
         .env("BSSH_PASSWORD", "wrong")
         .env("HOME", isolated_home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    timeout(Duration::from_secs(10), command.output())
-        .await
-        .expect("bssh passenger subprocess timed out")
-        .expect("run bssh passenger subprocess")
+        .stdin(Stdio::null());
+    exit_and_messages(command).await
 }
 
-async fn run_bssh_direct_background_command(ssh: &RunningSshServer) -> std::process::Output {
+/// Wait only until bssh exits. A pipe would end with the remote command, whose
+/// output goes there.
+async fn exit_and_messages(
+    mut command: tokio::process::Command,
+) -> (std::process::ExitStatus, String) {
+    let messages = tempfile::NamedTempFile::new().expect("file for messages");
+    command
+        .stdout(Stdio::null())
+        .stderr(messages.reopen().expect("open file for messages"));
+    let status = timeout(Duration::from_secs(10), command.status())
+        .await
+        .expect("bssh -f did not go to the background")
+        .expect("run bssh -f");
+    let messages = std::fs::read(messages.path()).expect("read messages");
+    (status, String::from_utf8_lossy(&messages).into_owned())
+}
+
+async fn run_bssh_direct_background_command(
+    ssh: &RunningSshServer,
+) -> (std::process::ExitStatus, String) {
     let isolated_home = TempDir::new().expect("isolated direct bssh home");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_bssh"));
     command
@@ -455,13 +469,8 @@ async fn run_bssh_direct_background_command(ssh: &RunningSshServer) -> std::proc
         .arg("blocked")
         .env("BSSH_PASSWORD", "test")
         .env("HOME", isolated_home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    timeout(Duration::from_secs(10), command.output())
-        .await
-        .expect("direct bssh subprocess timed out")
-        .expect("run direct bssh subprocess")
+        .stdin(Stdio::null());
+    exit_and_messages(command).await
 }
 
 async fn stop_background_master(path: &Path) {
@@ -505,12 +514,8 @@ async fn fork_after_authentication_returns_only_after_one_ready_authentication()
 #[tokio::test]
 async fn fork_after_authentication_detaches_direct_session_after_authentication() {
     let ssh = RunningSshServer::start().await;
-    let output = run_bssh_direct_background_command(&ssh).await;
-    assert!(
-        output.status.success(),
-        "direct -f failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let (status, messages) = run_bssh_direct_background_command(&ssh).await;
+    assert!(status.success(), "direct -f failed: {messages}");
     assert_eq!(ssh.state.authentications.load(Ordering::SeqCst), 1);
     timeout(TEST_TIMEOUT, async {
         while ssh.state.sessions.load(Ordering::SeqCst) != 1 {
@@ -550,12 +555,8 @@ async fn fork_after_authentication_prepares_existing_master_session_before_detac
         String::from_utf8_lossy(&master.stderr)
     );
 
-    let passenger = run_bssh_existing_master_passenger(&ssh, &path).await;
-    assert!(
-        passenger.status.success(),
-        "existing-master -f failed: {}",
-        String::from_utf8_lossy(&passenger.stderr)
-    );
+    let (status, messages) = run_bssh_existing_master_passenger(&ssh, &path).await;
+    assert!(status.success(), "existing-master -f failed: {messages}");
     assert_eq!(ssh.state.authentications.load(Ordering::SeqCst), 1);
     timeout(TEST_TIMEOUT, async {
         while ssh.state.sessions.load(Ordering::SeqCst) != 1 {

@@ -17,10 +17,9 @@
 //! This module expands parsed host patterns into lists of hostnames
 //! using cartesian product for multiple range expressions.
 
-use std::net::Ipv6Addr;
-
 use super::error::HostlistError;
 use super::parser::{PatternSegment, parse_host_pattern};
+use crate::utils::sanitize::is_ipv6_address;
 
 /// Maximum number of hosts that can be generated from a single pattern
 const MAX_EXPANSION_SIZE: usize = 100_000;
@@ -191,7 +190,7 @@ pub fn expand_host_spec(spec: &str) -> Result<Vec<String>, HostlistError> {
         (None, spec)
     };
 
-    if rest.parse::<Ipv6Addr>().is_ok() {
+    if is_ipv6_address(rest) {
         return Err(HostlistError::UnbracketedIpv6 {
             expression: spec.to_string(),
         });
@@ -415,6 +414,7 @@ mod tests {
             ("user@[::1]", "user@[::1]"),
             ("user@[::1]:2222", "user@[::1]:2222"),
             ("[2001:db8::1]", "[2001:db8::1]"),
+            ("user@[fe80::1%eth0]:22", "user@[fe80::1%eth0]:22"),
         ] {
             assert_eq!(expand_host_spec(spec).unwrap(), vec![expected]);
         }
@@ -422,9 +422,11 @@ mod tests {
 
     #[test]
     fn test_unbracketed_ipv6_requires_brackets() {
-        let error = expand_host_spec("::1").unwrap_err();
-        assert!(matches!(error, HostlistError::UnbracketedIpv6 { .. }));
-        assert!(error.to_string().contains("must be enclosed in brackets"));
+        for address in ["::1", "fe80::1%2"] {
+            let error = expand_host_spec(address).unwrap_err();
+            assert!(matches!(error, HostlistError::UnbracketedIpv6 { .. }));
+            assert!(error.to_string().contains("must be enclosed in brackets"));
+        }
     }
 
     #[test]

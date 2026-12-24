@@ -27,6 +27,8 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+use crate::utils::sanitize::is_ipv6_address;
+
 /// Maximum recursion depth for validating non-existent paths
 const MAX_PATH_VALIDATION_DEPTH: u32 = 20;
 
@@ -306,9 +308,10 @@ pub fn validate_hostname(hostname: &str) -> Result<String> {
 
     // Validate hostname format (RFC 1123)
     // Allow alphanumeric, dots, hyphens, and colons (for IPv6)
-    let valid_chars = hostname.chars().all(|c| {
-        c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '[' || c == ']'
-    });
+    let valid_chars = is_ipv6_address(hostname)
+        || hostname.chars().all(|c| {
+            c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '[' || c == ']'
+        });
 
     if !valid_chars {
         anyhow::bail!("Hostname contains invalid characters");

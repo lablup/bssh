@@ -23,6 +23,34 @@ pub(super) enum RuntimeConsumer {
 pub(super) struct KeywordSpec {
     pub canonical: &'static str,
     pub support: KeywordSupport,
+    pub values: ValueCount,
+}
+
+/// How many values a line may give, as `process_config_line_depth` in readconf.c
+/// of OpenSSH 10.3p1 reads them. Anything after that is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValueCount {
+    One,
+    UpToTwo,
+    /// Any number.
+    Several,
+    /// A command line, or an option that OpenSSH ignores. Only these may also
+    /// have an empty value.
+    Anything,
+}
+
+impl ValueCount {
+    pub(super) fn allows(self, count: usize) -> bool {
+        match self {
+            Self::One => count <= 1,
+            Self::UpToTwo => count <= 2,
+            Self::Several | Self::Anything => true,
+        }
+    }
+
+    pub(super) fn allows_empty(self) -> bool {
+        self == Self::Anything
+    }
 }
 
 use KeywordSupport::{Runtime, Unimplemented};
@@ -30,301 +58,439 @@ use RuntimeConsumer::{
     Authentication, ConfigParsing, Forwarding, HostVerification, Multiplexing, NodeResolution,
     Proxy, Session, Transport,
 };
+use ValueCount::{Anything, One, Several, UpToTwo};
 
-pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport)] = &[
-    ("hostname", "hostname", Runtime(NodeResolution)),
-    ("user", "user", Runtime(NodeResolution)),
-    ("port", "port", Runtime(NodeResolution)),
-    ("identityfile", "identityfile", Runtime(Authentication)),
-    ("identitiesonly", "identitiesonly", Runtime(Authentication)),
-    ("addkeystoagent", "addkeystoagent", Runtime(Authentication)),
-    ("identityagent", "identityagent", Unimplemented),
+pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] = &[
+    ("hostname", "hostname", Runtime(NodeResolution), One),
+    ("user", "user", Runtime(NodeResolution), One),
+    ("port", "port", Runtime(NodeResolution), One),
+    ("identityfile", "identityfile", Runtime(Authentication), One),
+    (
+        "identitiesonly",
+        "identitiesonly",
+        Runtime(Authentication),
+        One,
+    ),
+    (
+        "addkeystoagent",
+        "addkeystoagent",
+        Runtime(Authentication),
+        UpToTwo,
+    ),
+    ("identityagent", "identityagent", Unimplemented, One),
     (
         "pubkeyacceptedalgorithms",
         "pubkeyacceptedalgorithms",
         Runtime(Authentication),
+        One,
     ),
     (
         "pubkeyacceptedkeytypes",
         "pubkeyacceptedalgorithms",
         Runtime(Authentication),
+        One,
     ),
     (
         "certificatefile",
         "certificatefile",
         Runtime(Authentication),
+        One,
     ),
     (
         "pubkeyauthentication",
         "pubkeyauthentication",
         Runtime(Authentication),
+        One,
     ),
     (
         "passwordauthentication",
         "passwordauthentication",
         Runtime(Authentication),
+        One,
     ),
     (
         "kbdinteractiveauthentication",
         "kbdinteractiveauthentication",
         Runtime(Authentication),
+        One,
     ),
     (
         "challengeresponseauthentication",
         "kbdinteractiveauthentication",
         Runtime(Authentication),
+        One,
     ),
     (
         "gssapiauthentication",
         "gssapiauthentication",
         Unimplemented,
+        One,
     ),
     (
         "gssapidelegatecredentials",
         "gssapidelegatecredentials",
         Unimplemented,
+        One,
     ),
     // From the GSSAPI key exchange patch of Debian, Fedora, RHEL and openSUSE.
-    ("gssapikeyexchange", "gssapikeyexchange", Unimplemented),
-    ("gssapikexalgorithms", "gssapikexalgorithms", Unimplemented),
+    ("gssapikeyexchange", "gssapikeyexchange", Unimplemented, One),
+    (
+        "gssapikexalgorithms",
+        "gssapikexalgorithms",
+        Unimplemented,
+        One,
+    ),
     (
         "gssapiclientidentity",
         "gssapiclientidentity",
         Unimplemented,
+        One,
     ),
     (
         "gssapiserveridentity",
         "gssapiserveridentity",
         Unimplemented,
+        One,
     ),
     (
         "gssapirenewalforcesrekey",
         "gssapirenewalforcesrekey",
         Unimplemented,
+        One,
     ),
-    ("gssapitrustdns", "gssapitrustdns", Unimplemented),
+    ("gssapitrustdns", "gssapitrustdns", Unimplemented, One),
     (
         "preferredauthentications",
         "preferredauthentications",
         Runtime(Authentication),
+        One,
     ),
     (
         "hostbasedauthentication",
         "hostbasedauthentication",
         Unimplemented,
+        One,
     ),
     (
         "hostbasedacceptedalgorithms",
         "hostbasedacceptedalgorithms",
         Unimplemented,
+        One,
     ),
     (
         "hostbasedkeytypes",
         "hostbasedacceptedalgorithms",
         Unimplemented,
+        One,
     ),
     (
         "numberofpasswordprompts",
         "numberofpasswordprompts",
         Runtime(Authentication),
+        One,
     ),
-    ("enablesshkeysign", "enablesshkeysign", Unimplemented),
-    ("usekeychain", "usekeychain", Runtime(Authentication)),
+    ("enablesshkeysign", "enablesshkeysign", Unimplemented, One),
+    ("usekeychain", "usekeychain", Runtime(Authentication), One),
     (
         "stricthostkeychecking",
         "stricthostkeychecking",
         Runtime(HostVerification),
+        One,
     ),
     (
         "userknownhostsfile",
         "userknownhostsfile",
         Runtime(HostVerification),
+        Several,
     ),
     (
         "globalknownhostsfile",
         "globalknownhostsfile",
         Runtime(HostVerification),
+        Several,
     ),
-    ("hostkeyalgorithms", "hostkeyalgorithms", Runtime(Transport)),
-    ("kexalgorithms", "kexalgorithms", Runtime(Transport)),
-    ("ciphers", "ciphers", Runtime(Transport)),
-    ("macs", "macs", Runtime(Transport)),
+    (
+        "hostkeyalgorithms",
+        "hostkeyalgorithms",
+        Runtime(Transport),
+        One,
+    ),
+    ("kexalgorithms", "kexalgorithms", Runtime(Transport), One),
+    ("ciphers", "ciphers", Runtime(Transport), One),
+    ("macs", "macs", Runtime(Transport), One),
     (
         "casignaturealgorithms",
         "casignaturealgorithms",
         Runtime(HostVerification),
+        One,
     ),
     (
         "nohostauthenticationforlocalhost",
         "nohostauthenticationforlocalhost",
         Unimplemented,
+        One,
     ),
     (
         "hashknownhosts",
         "hashknownhosts",
         Runtime(HostVerification),
+        One,
     ),
-    ("checkhostip", "checkhostip", Runtime(HostVerification)),
-    ("visualhostkey", "visualhostkey", Unimplemented),
-    ("hostkeyalias", "hostkeyalias", Runtime(HostVerification)),
+    ("checkhostip", "checkhostip", Runtime(HostVerification), One),
+    ("visualhostkey", "visualhostkey", Unimplemented, One),
+    (
+        "hostkeyalias",
+        "hostkeyalias",
+        Runtime(HostVerification),
+        One,
+    ),
     (
         "verifyhostkeydns",
         "verifyhostkeydns",
         Runtime(HostVerification),
+        One,
     ),
     (
         "updatehostkeys",
         "updatehostkeys",
         Runtime(HostVerification),
+        One,
     ),
-    ("requiredrsasize", "requiredrsasize", Unimplemented),
-    ("fingerprinthash", "fingerprinthash", Unimplemented),
-    ("forwardagent", "forwardagent", Runtime(Session)),
-    ("forwardx11", "forwardx11", Unimplemented),
-    ("localforward", "localforward", Runtime(Forwarding)),
-    ("remoteforward", "remoteforward", Runtime(Forwarding)),
-    ("dynamicforward", "dynamicforward", Runtime(Forwarding)),
-    ("gatewayports", "gatewayports", Unimplemented),
+    ("requiredrsasize", "requiredrsasize", Unimplemented, One),
+    ("fingerprinthash", "fingerprinthash", Unimplemented, One),
+    ("forwardagent", "forwardagent", Runtime(Session), One),
+    ("forwardx11", "forwardx11", Unimplemented, One),
+    ("localforward", "localforward", Runtime(Forwarding), UpToTwo),
+    (
+        "remoteforward",
+        "remoteforward",
+        Runtime(Forwarding),
+        UpToTwo,
+    ),
+    ("dynamicforward", "dynamicforward", Runtime(Forwarding), One),
+    ("gatewayports", "gatewayports", Unimplemented, One),
     (
         "exitonforwardfailure",
         "exitonforwardfailure",
         Runtime(Forwarding),
+        One,
     ),
-    ("permitremoteopen", "permitremoteopen", Runtime(Forwarding)),
+    (
+        "permitremoteopen",
+        "permitremoteopen",
+        Runtime(Forwarding),
+        Several,
+    ),
     (
         "clearallforwardings",
         "clearallforwardings",
         Runtime(Forwarding),
+        One,
     ),
-    ("forwardx11timeout", "forwardx11timeout", Unimplemented),
-    ("forwardx11trusted", "forwardx11trusted", Unimplemented),
+    ("forwardx11timeout", "forwardx11timeout", Unimplemented, One),
+    ("forwardx11trusted", "forwardx11trusted", Unimplemented, One),
     (
         "serveraliveinterval",
         "serveraliveinterval",
         Runtime(Transport),
+        One,
     ),
     (
         "serveralivecountmax",
         "serveralivecountmax",
         Runtime(Transport),
+        One,
     ),
-    ("connecttimeout", "connecttimeout", Runtime(Transport)),
+    ("connecttimeout", "connecttimeout", Runtime(Transport), One),
     (
         "connectionattempts",
         "connectionattempts",
         Runtime(Transport),
+        One,
     ),
-    ("batchmode", "batchmode", Runtime(Authentication)),
-    ("compression", "compression", Runtime(Transport)),
-    ("tcpkeepalive", "tcpkeepalive", Runtime(Transport)),
-    ("addressfamily", "addressfamily", Runtime(Transport)),
-    ("bindaddress", "bindaddress", Runtime(Transport)),
-    ("bindinterface", "bindinterface", Runtime(Transport)),
-    ("ipqos", "ipqos", Runtime(Transport)),
-    ("rekeylimit", "rekeylimit", Runtime(Transport)),
-    ("proxyjump", "proxyjump", Runtime(Proxy)),
-    ("proxycommand", "proxycommand", Runtime(Proxy)),
-    ("proxyusefdpass", "proxyusefdpass", Runtime(Proxy)),
-    ("controlmaster", "controlmaster", Runtime(Multiplexing)),
-    ("controlpath", "controlpath", Runtime(Multiplexing)),
-    ("controlpersist", "controlpersist", Runtime(Multiplexing)),
-    ("sendenv", "sendenv", Runtime(Session)),
-    ("setenv", "setenv", Runtime(Session)),
-    ("requesttty", "requesttty", Runtime(Session)),
-    ("escapechar", "escapechar", Unimplemented),
-    ("loglevel", "loglevel", Runtime(Session)),
-    ("syslogfacility", "syslogfacility", Unimplemented),
-    ("protocol", "protocol", Unimplemented),
-    ("permitlocalcommand", "permitlocalcommand", Runtime(Session)),
-    ("localcommand", "localcommand", Runtime(Session)),
-    ("remotecommand", "remotecommand", Runtime(Session)),
+    ("batchmode", "batchmode", Runtime(Authentication), One),
+    ("compression", "compression", Runtime(Transport), One),
+    ("tcpkeepalive", "tcpkeepalive", Runtime(Transport), One),
+    ("addressfamily", "addressfamily", Runtime(Transport), One),
+    ("bindaddress", "bindaddress", Runtime(Transport), One),
+    ("bindinterface", "bindinterface", Runtime(Transport), One),
+    ("ipqos", "ipqos", Runtime(Transport), UpToTwo),
+    ("rekeylimit", "rekeylimit", Runtime(Transport), UpToTwo),
+    ("proxyjump", "proxyjump", Runtime(Proxy), Anything),
+    ("proxycommand", "proxycommand", Runtime(Proxy), Anything),
+    ("proxyusefdpass", "proxyusefdpass", Runtime(Proxy), One),
+    ("controlmaster", "controlmaster", Runtime(Multiplexing), One),
+    ("controlpath", "controlpath", Runtime(Multiplexing), One),
+    (
+        "controlpersist",
+        "controlpersist",
+        Runtime(Multiplexing),
+        One,
+    ),
+    ("sendenv", "sendenv", Runtime(Session), Several),
+    ("setenv", "setenv", Runtime(Session), Several),
+    ("requesttty", "requesttty", Runtime(Session), One),
+    ("escapechar", "escapechar", Unimplemented, One),
+    ("loglevel", "loglevel", Runtime(Session), One),
+    ("syslogfacility", "syslogfacility", Unimplemented, One),
+    ("protocol", "protocol", Unimplemented, Anything),
+    (
+        "permitlocalcommand",
+        "permitlocalcommand",
+        Runtime(Session),
+        One,
+    ),
+    ("localcommand", "localcommand", Runtime(Session), Anything),
+    ("remotecommand", "remotecommand", Runtime(Session), Anything),
     (
         "knownhostscommand",
         "knownhostscommand",
         Runtime(HostVerification),
+        Anything,
     ),
     (
         "forkafterauthentication",
         "forkafterauthentication",
         Runtime(Session),
+        One,
     ),
-    ("sessiontype", "sessiontype", Runtime(Session)),
-    ("stdinnull", "stdinnull", Runtime(Session)),
-    ("cipher", "cipher", Unimplemented),
-    ("fallbacktorsh", "fallbacktorsh", Unimplemented),
+    ("sessiontype", "sessiontype", Runtime(Session), One),
+    ("stdinnull", "stdinnull", Runtime(Session), One),
+    ("cipher", "cipher", Unimplemented, Anything),
+    ("fallbacktorsh", "fallbacktorsh", Unimplemented, Anything),
     (
         "globalknownhostsfile2",
         "globalknownhostsfile2",
         Unimplemented,
+        Anything,
     ),
     (
         "rhostsauthentication",
         "rhostsauthentication",
         Unimplemented,
+        Anything,
     ),
     (
         "securitykeyprovider",
         "securitykeyprovider",
         Runtime(Authentication),
+        One,
     ),
-    ("userknownhostsfile2", "userknownhostsfile2", Unimplemented),
-    ("useroaming", "useroaming", Unimplemented),
-    ("usersh", "usersh", Unimplemented),
-    ("useprivilegedport", "useprivilegedport", Unimplemented),
-    ("tunneldevice", "tunneldevice", Unimplemented),
+    (
+        "userknownhostsfile2",
+        "userknownhostsfile2",
+        Unimplemented,
+        Anything,
+    ),
+    ("useroaming", "useroaming", Unimplemented, Anything),
+    ("usersh", "usersh", Unimplemented, Anything),
+    (
+        "useprivilegedport",
+        "useprivilegedport",
+        Unimplemented,
+        Anything,
+    ),
+    ("tunneldevice", "tunneldevice", Unimplemented, One),
     (
         "canonicalizefallbacklocal",
         "canonicalizefallbacklocal",
         Unimplemented,
+        One,
     ),
     (
         "canonicalizehostname",
         "canonicalizehostname",
         Unimplemented,
+        One,
     ),
-    ("canonicalizemaxdots", "canonicalizemaxdots", Unimplemented),
-    ("canonicaldomains", "canonicaldomains", Unimplemented),
+    (
+        "canonicalizemaxdots",
+        "canonicalizemaxdots",
+        Unimplemented,
+        One,
+    ),
+    (
+        "canonicaldomains",
+        "canonicaldomains",
+        Unimplemented,
+        Several,
+    ),
     (
         "canonicalizepermittedcnames",
         "canonicalizepermittedcnames",
         Unimplemented,
+        Several,
     ),
-    ("channeltimeout", "channeltimeout", Unimplemented),
+    ("channeltimeout", "channeltimeout", Unimplemented, Several),
     (
         "enableescapecommandline",
         "enableescapecommandline",
         Unimplemented,
+        One,
     ),
-    ("logverbose", "logverbose", Unimplemented),
+    ("logverbose", "logverbose", Unimplemented, Several),
     (
         "obscurekeystroketiming",
         "obscurekeystroketiming",
         Unimplemented,
+        One,
     ),
     (
         "streamlocalbindunlink",
         "streamlocalbindunlink",
         Unimplemented,
+        One,
     ),
-    ("streamlocalbindmask", "streamlocalbindmask", Unimplemented),
-    ("tunnel", "tunnel", Unimplemented),
-    ("warnweakcrypto", "warnweakcrypto", Unimplemented),
-    ("xauthlocation", "xauthlocation", Unimplemented),
+    (
+        "streamlocalbindmask",
+        "streamlocalbindmask",
+        Unimplemented,
+        One,
+    ),
+    ("tunnel", "tunnel", Unimplemented, One),
+    ("warnweakcrypto", "warnweakcrypto", Unimplemented, One),
+    ("xauthlocation", "xauthlocation", Unimplemented, One),
     (
         "revokedhostkeys",
         "revokedhostkeys",
         Runtime(HostVerification),
+        Several,
     ),
-    ("ignoreunknown", "ignoreunknown", Runtime(ConfigParsing)),
+    (
+        "ignoreunknown",
+        "ignoreunknown",
+        Runtime(ConfigParsing),
+        One,
+    ),
+    // Older name of RHEL 9 and 10.
+    ("rsaminsize", "requiredrsasize", Unimplemented, One),
+    // Older names of `ServerAliveInterval` in Debian and Ubuntu.
+    (
+        "protocolkeepalives",
+        "protocolkeepalives",
+        Unimplemented,
+        One,
+    ),
+    ("setuptimeout", "setuptimeout", Unimplemented, One),
+    // Ignored by Debian and Ubuntu.
+    (
+        "useblacklistedkeys",
+        "useblacklistedkeys",
+        Unimplemented,
+        Anything,
+    ),
+    // From macOS.
+    ("applemultipath", "applemultipath", Unimplemented, One),
 ];
 
 pub(super) fn keyword_spec(keyword: &str) -> Option<KeywordSpec> {
     ACCEPTED_KEYWORDS
         .iter()
-        .find_map(|(accepted, canonical, support)| {
+        .find_map(|(accepted, canonical, support, values)| {
             (*accepted == keyword).then_some(KeywordSpec {
                 canonical,
                 support: *support,
+                values: *values,
             })
         })
 }
@@ -334,35 +500,37 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ACCEPTED_SPELLING_COUNT: usize = 115;
+    const ACCEPTED_SPELLING_COUNT: usize = 120;
     const RUNTIME_SPELLING_COUNT: usize = 68;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 47;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 52;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
         let mut seen = HashSet::new();
-        for (keyword, canonical, support) in ACCEPTED_KEYWORDS {
+        for (keyword, canonical, support, values) in ACCEPTED_KEYWORDS {
             assert!(seen.insert(*keyword), "duplicate keyword: {keyword}");
             assert_eq!(
                 keyword_spec(keyword),
                 Some(KeywordSpec {
                     canonical,
-                    support: *support
+                    support: *support,
+                    values: *values
                 })
             );
             let canonical_spec = keyword_spec(canonical)
                 .unwrap_or_else(|| panic!("alias {keyword} has no canonical entry {canonical}"));
             assert_eq!(canonical_spec.canonical, *canonical);
             assert_eq!(canonical_spec.support, *support);
+            assert_eq!(canonical_spec.values, *values);
         }
 
         let runtime_count = ACCEPTED_KEYWORDS
             .iter()
-            .filter(|(_, _, support)| matches!(support, KeywordSupport::Runtime(_)))
+            .filter(|(_, _, support, _)| matches!(support, KeywordSupport::Runtime(_)))
             .count();
         let unimplemented_count = ACCEPTED_KEYWORDS
             .iter()
-            .filter(|(_, _, support)| matches!(support, KeywordSupport::Unimplemented))
+            .filter(|(_, _, support, _)| matches!(support, KeywordSupport::Unimplemented))
             .count();
 
         assert_eq!(ACCEPTED_KEYWORDS.len(), ACCEPTED_SPELLING_COUNT);
@@ -447,7 +615,7 @@ mod tests {
         ];
         let runtime = ACCEPTED_KEYWORDS
             .iter()
-            .filter_map(|(keyword, canonical, support)| {
+            .filter_map(|(keyword, canonical, support, _)| {
                 if keyword != canonical {
                     return None;
                 }
@@ -510,10 +678,14 @@ mod tests {
             "tunnel",
             "warnweakcrypto",
             "xauthlocation",
+            "protocolkeepalives",
+            "setuptimeout",
+            "useblacklistedkeys",
+            "applemultipath",
         ];
         let unimplemented = ACCEPTED_KEYWORDS
             .iter()
-            .filter_map(|(keyword, canonical, support)| match support {
+            .filter_map(|(keyword, canonical, support, _)| match support {
                 KeywordSupport::Unimplemented if keyword == canonical => Some(*keyword),
                 _ => None,
             })

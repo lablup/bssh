@@ -17,10 +17,10 @@
 //! This module parses hostlist expressions into structured representations
 //! that can be expanded into lists of hostnames.
 
-use std::net::Ipv6Addr;
 use std::path::Path;
 
 use super::error::HostlistError;
+use crate::utils::sanitize::is_ipv6_address;
 
 /// Represents a parsed range item (single value or range)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +247,7 @@ fn is_bracketed_ipv6(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
 
     for ch in lookahead.by_ref() {
         match ch {
-            ']' => return address.parse::<Ipv6Addr>().is_ok(),
+            ']' => return is_ipv6_address(&address),
             '[' => return false,
             _ => address.push(ch),
         }
