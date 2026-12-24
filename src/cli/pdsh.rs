@@ -436,6 +436,7 @@ impl PdshCli {
             control_command: None,
             control_path: None,
             tag: None,
+            escape_char: None,
             cipher: None,
             macs: None,
             subsystem: false,

@@ -46,6 +46,7 @@ mod security_key_signer;
 mod session;
 pub mod sftp_client;
 mod sshfp;
+mod sudo_answers;
 // `pub(crate)` so the client-facing error message builders in `ssh::client` can
 // reuse `known_hosts_entry_name` instead of duplicating the `[host]:port` rule.
 pub(crate) mod host_verification;

@@ -152,7 +152,9 @@ bssh -Q cipher
 
 **Sessions with a remote terminal:**
 
-With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command. Without `--timeout` or a timeout in the configuration file, such a session has no time limit.
+With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command, or with 255 if there is none, for example because the connection is lost. `--timeout` and the timeout of the configuration file limit a command, but not a shell. Without them, a command on the local terminal has no time limit.
+
+If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
 
 The escape character, `~` by default, starts these commands at the beginning of a line (after pressing Enter):
 
@@ -223,13 +225,13 @@ What options do when a master is already running:
 | `-A` | Forwards the agent of the master |
 | `-L`, `-R`, `-D` | Added to the master, until it ends or `-O cancel` removes them. If that fails, bssh prints a warning and makes its own connection. A master with `ControlMaster ask` asks first |
 | `-W` | Makes its own connection and never becomes a master |
-| `--sudo-password`, `--timeout` (other than 0), `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
-| A timeout in the configuration file, with a command and without `--timeout` | The same, except that `-O proxy` gives a warning and `-f` uses the master. `--timeout 0` turns it off |
+| `--sudo-password`, `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
+| `--timeout`, or a timeout in the configuration file | Limits the command. The master and its other sessions go on. Without either, a command over a shared connection has no limit, neither in the first session of the master |
 | `-N` | Makes its own connection and holds it. With `-f` or `ControlPersist`, it only adds the forwardings to the master and ends |
 | `--password` | Not used, with a warning, because the master is logged in |
 | Options for the connection and the login, such as `-i` and `-c` | Not used |
 
-A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session.
+A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection.
 
 Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
@@ -348,6 +350,7 @@ bssh --use-agent --cluster production "systemctl status nginx"
 bssh --password -H "user@host.com" "uptime"
 
 # Use sudo password for privileged commands (prompts securely)
+# The answer goes to a line such as "[sudo] password for me: " or "Password:" that waits for input
 bssh --sudo-password --cluster production "sudo apt update && sudo apt upgrade -y"
 
 # Combine sudo password with SSH agent authentication
@@ -710,7 +713,7 @@ These exit codes do not depend on the strategy:
 | 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
 | 130 | Ctrl+C terminated the run |
 | 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first |
-| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, or standard output was closed |
+| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, or the shell ended without an exit status |
 
 A closed pipe is noticed when the next output is written.
 
@@ -1543,6 +1546,7 @@ Options:
   --use-agent                             Use SSH agent for authentication (Unix/Linux/macOS only)
   --password                              Use password authentication (will prompt for password)
   -S <CONTROL_PATH>                       Multiplexing control socket path
+  -e, --escape-char <CHAR>                Escape character of sessions with a remote terminal, or none [default: ~]
   --sudo-password                         Prompt for sudo password to auto-respond to sudo prompts
   -N                                      Do not execute a remote command
   -k                                      Disable GSSAPI credential delegation
@@ -1553,7 +1557,7 @@ Options:
   -D, --dynamic-forward <SPEC>            Dynamic port forwarding (SOCKS) [bind_address:]port[/version]
   --strict-host-key-checking <MODE>       Host key checking mode for all hosts (yes/no/accept-new) [default: -o, then ssh_config, then accept-new]
   --parallel <PARALLEL>                   Maximum parallel connections [default: 10]
-  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300]
+  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300, none with a local terminal or a shared connection]
   --connect-timeout <SECONDS>             SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)
   --server-alive-interval <SECONDS>       SSH keepalive interval in seconds (0 to disable) [default: 30]
   --server-alive-count-max <COUNT>        Max keepalive messages without response [default: 3]

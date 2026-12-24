@@ -26,11 +26,11 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result};
-use bssh::ssh::{SessionPolicy, SessionRequest, control::SessionOpenRequest};
+use bssh::ssh::{SessionPolicy, SessionRequest, TimeLimit, control::SessionOpenRequest};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
-use bssh::ssh::control::{AttachOutcome, attach_session, verify_same_user};
+use bssh::ssh::control::{AttachOutcome, attach_session_within, verify_same_user};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
@@ -61,6 +61,7 @@ pub enum BackgroundEvent {
         control_path: PathBuf,
         session_request: Box<SessionOpenRequest>,
         invoking_policy: SessionPolicy,
+        time_limit: Option<TimeLimit>,
     },
 }
 
@@ -230,11 +231,17 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
                     control_path,
                     session_request,
                     invoking_policy,
-                } => match attach_session(&control_path, *session_request, &invoking_policy).await? {
+                    time_limit,
+                } => match attach_session_within(
+                    &control_path,
+                    *session_request,
+                    &invoking_policy,
+                    time_limit.as_ref(),
+                )
+                .await?
+                {
                     AttachOutcome::ExitStatus(status) => Ok(i32::try_from(status).unwrap_or(255)),
-                    AttachOutcome::Refused => {
-                        anyhow::bail!("The server refuses a session on the new connection")
-                    }
+                    AttachOutcome::Refused(refusal) => anyhow::bail!("{refusal}"),
                     AttachOutcome::NoMaster => anyhow::bail!(
                         "Persistent control master disappeared before the initial session attached"
                     ),
@@ -522,6 +529,7 @@ mod tests {
                         local_command: None,
                         forward_agent: false,
                         request_pty: false,
+                        pty_required: false,
                         stdin_null: true,
                         request: SessionRequest::Exec("true".into()),
                         escape_char: Default::default(),
@@ -535,10 +543,12 @@ mod tests {
                 local_command: Some("true".into()),
                 forward_agent: false,
                 request_pty: false,
+                pty_required: false,
                 stdin_null: false,
                 request: SessionRequest::Exec("true".into()),
                 escape_char: Default::default(),
             },
+            time_limit: TimeLimit::new(Some(5), "host", 22),
         };
         let expected = event.clone();
         let write = tokio::spawn(async move { write_event(&mut writer, &event).await });

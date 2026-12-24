@@ -197,7 +197,10 @@ async fn the_terminal_is_usable_after_every_end() {
         for (end, reply) in ends {
             let replies = vec![("Waiting: ", reply)];
             let output = session.run(&setup, RUN_CLIENT, "wait", replies).await;
-            if !echoes(&output) || output.contains("status=0") {
+            if !echoes(&output)
+                || output.contains("status=0")
+                || end == "lost connection" && !output.contains("exit status")
+            {
                 failed.push(format!("{} with {end}: {output}", session.name));
             }
         }
@@ -270,6 +273,138 @@ async fn a_stopped_session_goes_on_where_it_was() {
     report(&failed);
 }
 
+/// A session that starts in the background takes the terminal only when it is
+/// brought to the front.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_can_start_in_the_background() {
+    let Some(setup) = setup().await else {
+        return;
+    };
+    let script = "\"${client[@]}\" & \
+                  until [ -n \"$(jobs -s)\" ]; do sleep 0.1; done; stty -a | grep -o ' echo'; \
+                  bg; until [ -n \"$(jobs -s)\" ]; do sleep 0.1; done; fg";
+    let mut failed = Vec::new();
+    for session in Session::all(&setup) {
+        let replies = vec![
+            ("Waiting: ", Reply::Type("s3cret-word\r")),
+            ("line s3cret-word", Reply::Type("\r~.")),
+        ];
+        let output = session.run(&setup, script, "wait", replies).await;
+        if output.matches(SECRET).count() != 1 || !output.contains("status=255") || !echoes(&output)
+        {
+            failed.push(format!("{}: {output}", session.name));
+        }
+    }
+    report(&failed);
+}
+
+/// A server without terminals. The shell works on, and what is typed for it is
+/// shown and edited here. A server without agents changes nothing of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_goes_on_without_what_the_server_refuses() {
+    let Some(mut setup) = Setup::without_master() else {
+        return;
+    };
+    let config = setup.path("ssh_config");
+    for (host, settings) in [
+        ("no-tty", "PermitTTY no\n"),
+        ("no-agent", "AllowAgentForwarding no\n"),
+    ] {
+        let port = setup.start_server_with(host, settings);
+        let others = std::fs::read_to_string(&config).unwrap();
+        let host = format!("Host {host}\n    HostName 127.0.0.1\n    Port {port}\n");
+        std::fs::write(&config, host + &others).unwrap();
+    }
+    let agent = setup.path("agent");
+    let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+    let forward = format!("ForwardAgent={agent}");
+    write_scripts(&setup);
+    let wait: &'static str = format!("exec sh {}\r", setup.path("wait")).leak();
+    let new = setup.path("new");
+    let mut failed = Vec::new();
+    for host in ["no-tty", "no-agent"] {
+        let socket = setup.path(host);
+        let master = ["-M", "-fN", "-S", &socket, "-o", &forward, host];
+        let output = control_master::run(setup.work.command(&master), "").await;
+        assert!(output.status.success(), "{output:?}");
+
+        let shared = ["-S", &*socket];
+        let master = ["-M", "-S", &new];
+        let persist = ["-M", "-S", &new, "-o", "ControlPersist=1"];
+        for options in [&shared[..], &master, &persist, &[]] {
+            let args = [options, &["-o", &forward, host]].concat();
+            let (replies, expected) = if host == "no-tty" {
+                let typed = Reply::Type("echo ab\x7fc; exit 4\r");
+                let replies = vec![("PTY allocation request failed", typed)];
+                (replies, ["\nac\r\n", "status=4\r"])
+            } else {
+                let replies = vec![
+                    ("ready> ", Reply::Type(wait)),
+                    ("Waiting: ", Reply::Type("s3cret-word\r")),
+                    ("line s3cret-word.", Reply::Type("\x04")),
+                ];
+                (replies, ["line s3cret-word.", "status=1\r"])
+            };
+            let output = setup.work.run_in_shell(RUN_CLIENT, &args, replies).await;
+            if !expected.iter().all(|expected| output.contains(expected))
+                || output.matches(SECRET).count() > 1
+                || !echoes(&output)
+            {
+                failed.push(format!("{host} {options:?}: {output}"));
+            }
+            control_master::wait_until(|| UnixStream::connect(&new).is_err());
+        }
+        let exit = ["-S", &socket, "-O", "exit", host];
+        control_master::run(setup.work.command(&exit), "").await;
+    }
+    report(&failed);
+}
+
+/// Text about passwords is no question. A question gets its answer once, and the
+/// answer is never on the screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_questions_get_the_sudo_password() {
+    let Some(setup) = setup().await else {
+        return;
+    };
+    setup.work.write_private(
+        "text",
+        "echo 'Password: is what sudo asks for'; echo '[sudo] password for you: '; sleep 1\n\
+         stty -echo; printf '[sudo] pass'; sleep 0.02; printf 'word for me: '; read -r x; echo\n\
+         stty echo; echo \"got ${#x}\"; echo 'ls: x: Permission denied'\n\
+         printf 'Password:'; read -r x; echo \"got ${#x}\"\n\
+         printf 'Name: '; read -r x; echo \"name $x.\"; exit 5\n",
+    );
+    let command = format!("exec sh {}", setup.path("text"));
+    for options in [&["-t"][..], &["-tt", "-o", "StdinNull=no"]] {
+        let args = [options, &["--sudo-password", "here", &command]].concat();
+        let mut client = setup.work.command(&args);
+        client.env("BSSH_SUDO_PASSWORD", SECRET);
+        let replies = vec![("Name: ", Reply::Type("me\r"))];
+        let output = setup
+            .work
+            .run_program_in_shell(RUN_CLIENT, client, replies)
+            .await;
+        assert_eq!(output.matches("got 11").count(), 2, "{output}");
+        assert!(output.contains("name me."), "{output}");
+        assert!(output.contains("status=5"), "{output}");
+        assert!(!output.contains(SECRET), "{output}");
+    }
+}
+
+/// The status of a shell that never started must not look like one of a shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_without_a_connection_ends_with_255() {
+    let Some(setup) = setup().await else {
+        return;
+    };
+    let port = unused_port::unused_port().to_string();
+    for args in [&["-p", &port, "here"][..], &["-l", "bssh-nobody", "here"]] {
+        let output = setup.work.run_in_shell(RUN_CLIENT, args, vec![]).await;
+        assert!(output.contains("status=255"), "{output}");
+    }
+}
+
 /// Terminals hold only a part of a long paste at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_paste_arrives_at_once() {
@@ -302,27 +437,32 @@ async fn the_escape_character_can_be_chosen() {
     let mut failed = Vec::new();
     for master in [&["-S", &socket][..], &[]] {
         for (option, typed, expected, status) in [
-            ("EscapeChar=none", "\r~.\r", "line ~..", 1),
-            ("EscapeChar=%", "\r~.\r", "line ~..", 1),
-            ("EscapeChar=~", "\r~~.\r", "line ~..", 1),
-            ("EscapeChar=~", "\r~x\r", "line ~x.", 1),
-            ("EscapeChar=^A", "\r\x01.", "", 255),
+            (["-o", "EscapeChar=none"], "\r~.\r", "line ~..", 1),
+            (["-o", "EscapeChar=%"], "\r~.\r", "line ~..", 1),
+            (["-o", "EscapeChar=~"], "\r~~.\r", "line ~..", 1),
+            (["-o", "EscapeChar=~"], "\r~x\r", "line ~x.", 1),
+            (["-o", "EscapeChar=^A"], "\r\x01.", "", 255),
+            (["-e", "none"], "\r~.\r", "line ~..", 1),
+            (["-e", "-"], "\r-.", "", 255),
+            (["--escape-char", "^A"], "\r\x01.", "", 255),
         ] {
-            let args = [master, &["-t", "-o", option, "here", &command]].concat();
+            let args = [master, &["-t"], &option, &["here", &command]].concat();
             let mut replies = vec![("Waiting: ", Reply::Type(typed))];
             if !expected.is_empty() {
                 replies.push((expected, Reply::Type("\x04")));
             }
             let output = setup.work.run_in_shell(RUN_CLIENT, &args, replies).await;
             if !output.contains(&format!("status={status}\r")) || !output.contains(expected) {
-                failed.push(format!("{option} {typed:?}: {output}"));
+                failed.push(format!("{option:?} {typed:?}: {output}"));
             }
         }
     }
-    let args = ["-t", "-o", "EscapeChar=ab", "here", "true"];
-    let output = setup.work.run_in_shell(RUN_CLIENT, &args, vec![]).await;
-    if !output.contains("scape character") || output.contains("status=0") {
-        failed.push(output);
+    for option in [["-o", "EscapeChar=ab"], ["-e", "ab"]] {
+        let args = [&["-t"][..], &option, &["here", "true"]].concat();
+        let output = setup.work.run_in_shell(RUN_CLIENT, &args, vec![]).await;
+        if !output.contains("scape character") || output.contains("status=0") {
+            failed.push(output);
+        }
     }
     report(&failed);
 }

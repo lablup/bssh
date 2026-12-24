@@ -32,13 +32,13 @@ use bssh::{
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
     ssh::{
-        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient,
+        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient, TimeLimit,
         client::ConnectionConfig,
         control::{
             AttachOutcome, ControlCommand, ControlPathContext, ControlPolicy, ControlResponseKind,
-            PreparedSession, SessionOpenRequest, attach_session, connect_control_socket,
-            expand_control_path, prepare_attached_session, remove_stale_control_socket,
-            send_control_command,
+            PreparedSession, Refusal, SessionOpenRequest, attach_session_within,
+            connect_control_socket, expand_control_path, prepare_attached_session,
+            remove_stale_control_socket, send_control_command,
             start_control_master_with_bootstrap_session_and_forwarding_policy,
         },
         tokens::last_jump_host,
@@ -49,6 +49,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::time::error::Elapsed;
 
 use super::background::{BackgroundEvent, BackgroundWorker, KeptOutput};
 #[cfg(target_os = "macos")]
@@ -63,6 +65,9 @@ const EXIT_SUCCESS: i32 = 0;
 /// What OpenSSH ends with after an error of its own, and if the user left the
 /// session or lost the connection.
 const SSH_CLIENT_FAILURE: i32 = 255;
+
+/// For a command that has reached its time limit.
+const EXIT_FAILURE: i32 = 1;
 
 /// Build an SSH connection config resolver with keepalive, compression, and
 /// address family settings.
@@ -129,6 +134,7 @@ struct ResolvedControlInvocation {
     fork_after_authentication: bool,
     session_policy: SessionPolicy,
     session_request: SessionOpenRequest,
+    time_limit: Option<TimeLimit>,
     forwarding_directives: Vec<bssh::forwarding::ForwardingDirective>,
     permit_remote_open: Vec<String>,
     address_family: AddressFamily,
@@ -150,19 +156,12 @@ enum ExistingMaster {
     Refused,
 }
 
-/// The name of `defaults.timeout` and of the timeout of a cluster.
-const CONFIGURED_TIMEOUT: &str = "the timeout of the configuration file";
-
 /// Which option rules out the shared connection of a control master, because
 /// the control protocol has no counterpart for it.
 ///
 /// All but the first do nothing without a command, also on a connection of their
 /// own.
-fn option_that_needs_own_connection(
-    cli: &Cli,
-    request: &SessionRequest,
-    configured_timeout: Option<u64>,
-) -> Option<&'static str> {
+fn option_that_needs_own_connection(cli: &Cli, request: &SessionRequest) -> Option<&'static str> {
     if cli.stdio_forward.is_some() {
         return Some("-W");
     }
@@ -171,14 +170,36 @@ fn option_that_needs_own_connection(
     }
     if cli.sudo_password {
         Some("--sudo-password")
-    } else if cli.timeout.is_some_and(|seconds| seconds > 0) {
-        Some("--timeout")
     } else if cli.output_dir.is_some() {
         Some("--output-dir")
-    } else if cli.timeout.is_none() && configured_timeout.is_some_and(|seconds| seconds > 0) {
-        Some(CONFIGURED_TIMEOUT)
     } else {
         None
+    }
+}
+
+/// How long a session that can use a control master may take. A shell has no
+/// limit, and neither has what goes on in the background.
+///
+/// The limit without any setting is only for connections of their own.
+fn session_time_limit(
+    cli: &Cli,
+    ctx: &AppContext,
+    node: &Node,
+    request: &SessionRequest,
+    is_in_background: bool,
+) -> Option<TimeLimit> {
+    if is_in_background || matches!(request, SessionRequest::Shell | SessionRequest::None) {
+        return None;
+    }
+    let cluster = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
+    let seconds = cli.timeout.or_else(|| ctx.config.get_timeout(cluster));
+    TimeLimit::new(seconds, &node.host, node.port)
+}
+
+/// Nothing in the foreground is left that could end the command.
+fn warn_about_timeout_in_background(cli: &Cli) {
+    if cli.timeout.is_some_and(|seconds| seconds > 0) {
+        eprintln!("Warning: --timeout has no effect with -f and will be ignored");
     }
 }
 
@@ -186,6 +207,7 @@ fn option_that_needs_own_connection(
 struct ResolvedDirectSession {
     policy: SessionPolicy,
     fork_after_authentication: bool,
+    time_limit: Option<TimeLimit>,
     jump_spec: Option<String>,
 }
 
@@ -227,9 +249,11 @@ fn resolve_direct_session(
         policy.stdin_null = true;
         policy.request_pty = false;
     }
+    let time_limit = session_time_limit(cli, ctx, node, &policy.request, fork_after_authentication);
     Ok(ResolvedDirectSession {
         policy,
         fork_after_authentication,
+        time_limit,
         jump_spec,
     })
 }
@@ -324,16 +348,16 @@ fn resolve_control_invocation(
         .request_pty
         .then(|| std::env::var("TERM").unwrap_or_else(|_| "xterm".to_string()));
     let session_request = SessionOpenRequest::new(remote_policy, terminal)?;
-    // Nothing limits a session in the background.
-    let configured_timeout = (!fork_after_authentication)
-        .then(|| {
-            let cluster = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
-            ctx.config.get_timeout(cluster)
-        })
-        .flatten();
-    let own_connection_for =
-        option_that_needs_own_connection(cli, &session_policy.request, configured_timeout);
+    let own_connection_for = option_that_needs_own_connection(cli, &session_policy.request);
+    let time_limit = session_time_limit(
+        cli,
+        ctx,
+        node,
+        &session_policy.request,
+        fork_after_authentication,
+    );
     Ok(Some(ResolvedControlInvocation {
+        time_limit,
         policy,
         path,
         fork_after_authentication,
@@ -398,10 +422,6 @@ async fn try_existing_control_master(
         return Ok(ExistingMaster::Finished(EXIT_SUCCESS));
     }
     match control.own_connection_for {
-        // It is there for every command, so it must not rule out this one.
-        Some(CONFIGURED_TIMEOUT) if proxy_session => {
-            eprintln!("Warning: {CONFIGURED_TIMEOUT} has no effect with -O proxy");
-        }
         Some(option) if proxy_session => anyhow::bail!("{option} cannot be used with -O proxy"),
         Some(_) => return Ok(ExistingMaster::Unsuitable),
         None => {}
@@ -412,16 +432,10 @@ async fn try_existing_control_master(
     if let Some(outcome) = prepare_existing_master(cli, control, proxy_session).await? {
         return Ok(outcome);
     }
-    let refused = || {
-        anyhow::ensure!(
-            !proxy_session,
-            "The server refuses more sessions on the connection of the control master at '{}'",
-            control.path.display()
-        );
+    let refused = |refusal: Refusal| {
+        anyhow::ensure!(!proxy_session, "{refusal} ('{}')", control.path.display());
         if !control.quiet_notifications {
-            eprint!(
-                "The server refuses more sessions on the shared connection. Opening another one.\r\n"
-            );
+            eprint!("{refusal}. Opening another connection.\r\n");
         }
         Ok(ExistingMaster::Refused)
     };
@@ -434,9 +448,10 @@ async fn try_existing_control_master(
         .await?;
         let attached = match prepared {
             PreparedSession::NoMaster => return Ok(ExistingMaster::Missing),
-            PreparedSession::Refused => return refused(),
+            PreparedSession::Refused(refusal) => return refused(refusal),
             PreparedSession::Opened(attached) => attached,
         };
+        warn_about_timeout_in_background(cli);
         let kept = KeptOutput::for_fork(&control.session_policy, cli.verbose > 0);
         background_worker
             .context("-f requires the supervised SSH worker")?
@@ -446,10 +461,11 @@ async fn try_existing_control_master(
         kept.end_of_command()?;
         return status.map(|status| ExistingMaster::Finished(i32::try_from(status).unwrap_or(255)));
     }
-    match attach_session(
+    match attach_session_within(
         &control.path,
         control.session_request.clone(),
         &control.session_policy,
+        control.time_limit.as_ref(),
     )
     .await?
     {
@@ -458,7 +474,7 @@ async fn try_existing_control_master(
             control.path.display()
         ),
         AttachOutcome::NoMaster => Ok(ExistingMaster::Missing),
-        AttachOutcome::Refused => refused(),
+        AttachOutcome::Refused(refusal) => refused(refusal),
         AttachOutcome::ExitStatus(status) => Ok(ExistingMaster::Finished(
             i32::try_from(status).unwrap_or(255),
         )),
@@ -516,17 +532,20 @@ async fn prepare_existing_master(
     Ok(None)
 }
 
-/// Returns the exit status, or `None` if the user left the session.
+/// Returns the exit status, or `None` if the user left the session. The error is
+/// [`Elapsed`] if it took longer than `limit`.
 async fn execute_initial_control_session(
     client: &bssh::ssh::tokio_client::Client,
     policy: &SessionPolicy,
+    limit: Option<&TimeLimit>,
 ) -> Result<Option<u32>> {
     policy.run_local_command().await?;
     if matches!(policy.request, SessionRequest::None) {
         return Ok(Some(0));
     }
     if policy.uses_local_terminal() {
-        return Ok(client.run_session_on_terminal(policy, None).await?);
+        let session = client.run_session_on_terminal(policy, None);
+        return Ok(TimeLimit::apply(limit, session).await??);
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel(128);
     let output = tokio::spawn(async move {
@@ -556,15 +575,18 @@ async fn execute_initial_control_session(
             }
         }
     });
-    let result = if policy.stdin_null {
-        client.execute_session_streaming(policy, sender).await
-    } else {
-        client
-            .execute_session_streaming_with_stdin(policy, sender)
-            .await
+    let session = async {
+        if policy.stdin_null {
+            client.execute_session_streaming(policy, sender).await
+        } else {
+            client
+                .execute_session_streaming_with_stdin(policy, sender)
+                .await
+        }
     };
+    let result = TimeLimit::apply(limit, session).await;
     output.await.context("Control-master output task failed")?;
-    Ok(Some(result?))
+    Ok(Some(result??))
 }
 
 /// Whether this run can become the master at `path`. Removes what a master left
@@ -675,6 +697,7 @@ async fn handle_control_master(
             let session = ResolvedDirectSession {
                 policy: control.session_policy.clone(),
                 fork_after_authentication: control.fork_after_authentication,
+                time_limit: control.time_limit.clone(),
                 jump_spec: None,
             };
             return run_on_own_connection(cli, client, &session, background_worker).await;
@@ -689,6 +712,9 @@ async fn handle_control_master(
         .fork_after_authentication
         .then(|| KeptOutput::for_fork(&control.session_policy, cli.verbose > 0));
     if let Some(kept) = kept {
+        if !initial_request_was_none {
+            warn_about_timeout_in_background(cli);
+        }
         control.session_policy.run_local_command().await?;
         background_worker
             .context("-f requires the supervised SSH worker")?
@@ -701,6 +727,7 @@ async fn handle_control_master(
             control_path: control.path.clone(),
             session_request: Box::new(control.session_request.clone()),
             invoking_policy: control.session_policy.clone(),
+            time_limit: control.time_limit.clone(),
         };
         background_worker
             .detach(&event, KeptOutput::NOTHING)
@@ -714,7 +741,8 @@ async fn handle_control_master(
     if control.fork_after_authentication {
         execution_policy.local_command = None;
     }
-    let result = execute_initial_control_session(&client, &execution_policy).await;
+    let limit = control.time_limit.as_ref();
+    let result = execute_initial_control_session(&client, &execution_policy, limit).await;
     if let Some(kept) = kept {
         kept.end_of_command()?;
     }
@@ -724,6 +752,14 @@ async fn handle_control_master(
             // As in OpenSSH, this ends the connection and all that share it.
             master.shutdown_immediately().await?;
             return Ok(SSH_CLIENT_FAILURE);
+        }
+        // Others that share the connection go on, as after any other end.
+        Err(error) if error.is::<Elapsed>() => {
+            eprintln!("Error: {error:#}");
+            master
+                .finish_after_initial(control.policy.persist, false)
+                .await?;
+            return Ok(EXIT_FAILURE);
         }
         Err(error) => {
             if let Err(shutdown_error) = master.shutdown_immediately().await {
@@ -754,13 +790,9 @@ async fn handle_direct_single_session(
             !cli.sudo_password,
             "--sudo-password cannot be used with -f, which leaves nothing in the foreground to answer sudo"
         );
-        for (option, given) in [
-            ("--timeout", cli.timeout.is_some_and(|seconds| seconds > 0)),
-            ("--output-dir", cli.output_dir.is_some()),
-        ] {
-            if given {
-                eprintln!("Warning: {option} has no effect with -f and will be ignored");
-            }
+        warn_about_timeout_in_background(cli);
+        if cli.output_dir.is_some() {
+            eprintln!("Warning: --output-dir has no effect with -f and will be ignored");
         }
     }
     let node = ctx
@@ -822,7 +854,8 @@ async fn run_on_own_connection(
         }
         let mut remote_policy = resolved_session.policy.clone();
         remote_policy.local_command = None;
-        let status = execute_initial_control_session(&client, &remote_policy).await;
+        let limit = resolved_session.time_limit.as_ref();
+        let status = execute_initial_control_session(&client, &remote_policy, limit).await;
         if let Some(kept) = kept {
             kept.end_of_command()?;
         }
@@ -1551,7 +1584,7 @@ async fn handle_exec_command(
         );
 
         let pty_config = PtyConfig {
-            force_pty: session_policy.request_pty,
+            force_pty: session_policy.pty_required,
             disable_pty: !session_policy.request_pty,
             term_type: terminal_name(),
             ..Default::default()
@@ -1603,7 +1636,10 @@ async fn handle_exec_command(
         }
 
         // Also ensures proper termination. A shell without a status has lost its
-        // connection.
+        // connection, or a signal has ended it.
+        if result.exit_status.is_none() {
+            eprintln!("The remote shell ended without an exit status");
+        }
         let status = result.exit_status.map(i32::try_from);
         std::process::exit(status.map_or(SSH_CLIENT_FAILURE, |status| {
             status.unwrap_or(SSH_CLIENT_FAILURE)

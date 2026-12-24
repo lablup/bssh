@@ -790,6 +790,7 @@ Host beta
             local_command: None,
             forward_agent: false,
             request_pty: false,
+            pty_required: false,
             stdin_null: false,
             request: SessionRequest::Shell,
             escape_char: Default::default(),

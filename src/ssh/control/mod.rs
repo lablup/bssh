@@ -32,8 +32,8 @@ pub use protocol::{
     read_control_message, write_control_message,
 };
 pub use runtime::{
-    AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
-    prepare_attached_session, send_control_command, start_control_master,
+    AttachOutcome, AttachedSession, PreparedSession, Refusal, RunningControlMaster, attach_session,
+    attach_session_within, prepare_attached_session, send_control_command, start_control_master,
     start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };

@@ -70,21 +70,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `-W` makes its own connection when a control master exists, and does not become a master with `ControlMaster auto`. It used to open an ordinary session.
 - `-L`, `-R` and `-D` also take effect when a control master exists: they are added to it, as in OpenSSH. If the master cannot add them, bssh prints a warning and makes its own connection. They used to be ignored.
-- Commands with `--sudo-password`, `--timeout` or `--output-dir` make their own connection when a control master exists, and do not become a master. These options used to be ignored. With `-O proxy`, they are an error.
+- Commands with `--sudo-password` or `--output-dir` make their own connection when a control master exists, and do not become a master. These options used to be ignored. With `-O proxy`, they are an error.
+- `--timeout` and the timeout of the configuration file also limit a command over a shared connection, and in the first session of a control master. They used to be ignored. Other sessions go on.
 - `-N` holds a connection of its own when a control master exists, instead of ending at once. With `-f` or `ControlPersist`, it still ends at once, after it has added its forwardings to the master.
 - `--password` gives a warning when a control master makes it unnecessary.
 - `--sudo-password` with `-f` is an error, and `--timeout` and `--output-dir` with `-f` give a warning. They had no effect.
 - A master with `ControlMaster ask` or `autoask` asks before it adds a forwarding, as OpenSSH does.
 - The local terminal is in raw mode for every remote terminal, as in OpenSSH: for a command with `-t` or `RequestTTY`, with `--sudo-password`, and for every session of a control master. The remote terminal has the size and `TERM` of the local one and follows its changes, keys go to the remote program instead of being shown locally, and Ctrl+C reaches it. This used to be so only for a shell without a master. A command with `-t` got no input at all.
-- `~.` works in all these sessions, also if the server does not answer anymore. `~^Z`, `~?` and `~~` are new, and `EscapeChar` and `-e` take effect.
+- `~.` works in all these sessions, also if the server does not answer anymore. `~^Z`, `~?` and `~~` are new, and `EscapeChar` and `-e` (`--escape-char`) take effect.
 - The mode of the terminal is restored however a session ends, also after SIGTERM and SIGHUP, and while bssh is stopped.
 - With several hosts and `-t`, what is typed is no longer shown.
 - `bssh host` ends with the exit status of the remote shell, or with 255 if the connection is lost. It used to be 0.
 - A long paste into a shell arrives at once. The end of it could wait for the next key.
 - A session on a control master ends with its client, also if that is killed. It used to go on, took one of the sessions that the server allows for a connection, and `ControlPersist` did not count until the program ended.
 - `-M` goes on without sharing the connection if a control master exists, with the message of OpenSSH. It used to be an error.
-- The command timeout of the configuration file makes a command use its own connection when a control master exists, like `--timeout`. It used to be ignored.
-- Library: `SessionPolicy` and `PtyConfig` have the new public field `escape_char`, and `InteractiveResult` has `exit_status`. `PtyManager::run_single_session` returns the exit status.
+- A session over a shared connection that ends without an exit status, for example because the connection is lost, ends with 255 and the reason, as without sharing. It used to end with 1 and `control socket I/O failed: early eof`. If the control master ends before the command has started, bssh makes its own connection, as OpenSSH does.
+- If the server refuses a command, a subsystem, or a terminal with `-t`, bssh ends with 255 and says so. It used to wait without end, or to go on without a word. A shell goes on without a remote terminal, and the local terminal is usable.
+- `bssh -t host command &` waits in the background until `fg`. It used to fail with `Failed to enable raw mode`.
+- `bssh host` ends with 255 if it cannot connect, like `bssh host command`. It used to be 1.
+- `--sudo-password` answers a question of sudo when it waits for input, also if the question arrives in parts. "Permission denied" in the output of a command does not end the command anymore.
+- Library: `SessionPolicy` and `PtyConfig` have the new public field `escape_char`, `SessionPolicy` also `pty_required`, and `InteractiveResult` has `exit_status`. `PtyManager::run_single_session` returns the exit status. `Error` has the variants `RequestRefused` and `SharedSessionFailed`, and `ssh::control::attach_session_within` takes a `TimeLimit`. `AttachOutcome::Refused` and `PreparedSession::Refused` have a `Refusal`.
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).
 - Log messages of bssh-server about clients without a login have a limited length, and those about failed connections have the address. A login with a user name of more than 255 bytes fails (#410).

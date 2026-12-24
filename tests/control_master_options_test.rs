@@ -189,18 +189,6 @@ async fn options_for_commands_lead_to_an_own_connection() {
     assert!(stdout(&output).contains("got secret"), "{output:?}");
     assert_eq!(logins, 1);
 
-    let (output, logins) = setup
-        .share(&["--timeout", "1", "here", "sleep 20; echo late"], "")
-        .await;
-    assert!(!output.status.success(), "{output:?}");
-    assert!(stderr(&output).contains("timeout"), "{output:?}");
-    assert_eq!(logins, 1);
-    // No limit is what a session on the master has.
-    let (output, logins) = setup
-        .share(&["--timeout", "0", "here", "echo ran"], "")
-        .await;
-    assert_eq!((stdout(&output).as_str(), logins), ("ran\n", 0));
-
     let directory = setup.path("results");
     let (output, logins) = setup
         .share(&["--output-dir", &directory, "here", "echo ran"], "")
@@ -230,21 +218,31 @@ async fn options_without_an_effect_are_named() {
     assert_eq!((stdout(&output).as_str(), logins), ("ran\n", 0));
     assert!(stderr(&output).contains("--password is not used"));
 
-    let timeout = ["--timeout", "9", "here", "echo ran"];
+    let directory = setup.path("results");
+    let save = ["--output-dir", &directory, "here", "echo ran"];
     let (output, _) = setup
-        .share(&[&["-o", "ControlMaster=yes"], &timeout[..]].concat(), "")
+        .share(&[&["-o", "ControlMaster=yes"], &save[..]].concat(), "")
         .await;
-    assert_eq!(stdout(&output), "ran\n");
-    assert!(stderr(&output).contains("ControlMaster has no effect with --timeout"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(stderr(&output).contains("ControlMaster has no effect with --output-dir"));
 
-    let (output, _) = setup.share(&[&["-f"], &timeout[..]].concat(), "").await;
-    assert_eq!(stdout(&output), "ran\n");
-    assert!(stderr(&output).contains("--timeout has no effect with -f"));
+    let timeout = ["-f", "--timeout", "1", "here", "sleep 2; echo ran"];
+    let new = setup.path("new");
+    let become_master = ["-M", "-S", &new];
+    for (options, expected) in [(&[][..], 0), (&["-S", "none"], 1), (&become_master, 1)] {
+        let (output, logins) = setup.share(&[options, &timeout].concat(), "").await;
+        assert_eq!(
+            (&*stdout(&output), logins),
+            ("ran\n", expected),
+            "{output:?}"
+        );
+        assert!(stderr(&output).contains("--timeout has no effect with -f"));
+    }
 
     for (args, message) in [
         (
-            [&["-O", "proxy"], &timeout[..]].concat(),
-            "--timeout cannot be used with -O proxy",
+            [&["-O", "proxy"], &save[..]].concat(),
+            "--output-dir cannot be used with -O proxy",
         ),
         (
             vec!["-O", "proxy", "-N", "here"],

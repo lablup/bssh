@@ -118,20 +118,17 @@ removes them. If the master cannot add one, bssh prints a warning and makes its 
 always makes its own connection and never becomes a master.
 .IP \[bu] 2
 Commands with
-.BR \-\-sudo\-password ,
-.B \-\-timeout
-(other than 0) or
+.B \-\-sudo\-password
+or
 .B \-\-output\-dir
 make their own connection and do not become a master. With
 .BR "\-O proxy" ,
-these options are an error. A timeout in the configuration file has the same effect as
-.BR \-\-timeout ,
-except that it gives a warning with
-.B \-O proxy
-and does not apply with
-.BR \-f .
-.B \-\-timeout 0
-turns it off.
+these options are an error.
+.IP \[bu] 2
+.B \-\-timeout
+or a timeout in the configuration file limits the command. The master and its other sessions go on. Without either, a command has no limit here, neither in the first session of the master.
+.IP \[bu] 2
+A session without an exit status, for example because the master has lost its connection, ends with 255, and the command does not start again. If the master ends before the command has started, bssh makes its own connection.
 .IP \[bu] 2
 .B \-N
 makes its own connection and holds it until it is interrupted. With
@@ -194,7 +191,7 @@ Quiet mode (suppress non-error messages)
 .BR \-t
 Force pseudo-terminal allocation. With one destination, the local terminal is in raw mode during the session, and the remote one has its size and type. With several hosts or
 .BR \-\-output\-dir ,
-what is typed is neither shown nor passed on.
+what is typed is neither shown nor passed on. If the server refuses to provide a terminal, the session ends with status 255. A shell without this option goes on without a remote terminal.
 .IP
 At the beginning of a line,
 .B ~.
@@ -208,7 +205,7 @@ sends one
 .BR ~ .
 
 .TP
-.BR \-e " " \fIescape_char\fR
+.BR \-e ", " \-\-escape\-char " " \fIescape_char\fR
 Use another escape character than
 .BR ~ :
 one character,
@@ -640,7 +637,7 @@ Note: -p is now used for port (SSH compatibility)
 .TP
 .BR \-\-timeout " " \fISECONDS\fR
 Command execution timeout in seconds. Set to 0 for unlimited execution time.
-Default is 300 seconds (5 minutes), and unlimited for a session on the local terminal.
+Default is 300 seconds (5 minutes), and unlimited for a command on the local terminal or on a shared connection. A shell has no limit.
 .br
 Example: --timeout 60 (1 minute timeout)
 
@@ -2792,11 +2789,13 @@ also for a single host, all files are written first.
 
 .TP
 .B 255
-Only for
+For
 .BR "bssh host command" ,
 as in OpenSSH: the connection failed, also with
 .BR --output-dir ,
-or standard output was closed
+the server refused the command, or standard output was closed. For
+.BR "bssh host" :
+the connection failed, or the shell ended without an exit status
 
 .SS ping Subcommand
 The

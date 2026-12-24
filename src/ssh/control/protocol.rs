@@ -37,6 +37,9 @@ pub enum ControlMessage {
     /// The window of the client has another size. Only for a master that said
     /// `resizes` in [`ControlResponseKind::SessionOpened`].
     Resize(WindowSize),
+    /// The server refused a terminal, and the session goes on without it. Only
+    /// for a client that sent the size of its terminal.
+    TerminalRefused,
 }
 
 /// The size of the terminal of a client.
@@ -50,7 +53,7 @@ impl ControlMessage {
     fn validate(&self) -> Result<(), ControlProtocolError> {
         match self {
             Self::Request(request) => request.validate(),
-            Self::Response(_) | Self::Resize(_) => Ok(()),
+            Self::Response(_) | Self::Resize(_) | Self::TerminalRefused => Ok(()),
             Self::Data(data) => data.validate(),
         }
     }
@@ -317,6 +320,7 @@ mod tests {
             local_command: None,
             forward_agent: true,
             request_pty: false,
+            pty_required: false,
             stdin_null: false,
             request: SessionRequest::Exec("printf test".into()),
             escape_char: Default::default(),

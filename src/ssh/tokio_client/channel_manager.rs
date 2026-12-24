@@ -60,9 +60,6 @@ const MAX_OUTPUT_CHUNK: usize = 32 * 1024;
 
 /// Forward one command event without making receiver lifetime part of the SSH result.
 ///
-/// The SSH library joins the messages that wait, so output may come in pieces of
-/// a whole channel window. It is passed on in smaller ones.
-///
 /// A pager or pipeline such as `head` may close its read end before the remote
 /// command reports an exit status. Continue draining the SSH channel in that
 /// case so a local consumer decision is not misreported as a command failure.
@@ -70,17 +67,12 @@ pub(super) async fn forward_command_output(
     sender: &Sender<CommandOutput>,
     output: CommandOutput,
 ) -> bool {
-    let (mut data, piece): (_, fn(Bytes) -> CommandOutput) = match output {
-        CommandOutput::StdOut(data) => (data, CommandOutput::StdOut),
-        CommandOutput::StdErr(data) => (data, CommandOutput::StdErr),
-        other => return forward_piece(sender, other).await,
-    };
-    while data.len() > MAX_OUTPUT_CHUNK {
-        if !forward_piece(sender, piece(data.split_to(MAX_OUTPUT_CHUNK))).await {
+    for piece in output.into_pieces() {
+        if !forward_piece(sender, piece).await {
             return false;
         }
     }
-    forward_piece(sender, piece(data)).await
+    true
 }
 
 async fn forward_piece(sender: &Sender<CommandOutput>, output: CommandOutput) -> bool {
@@ -117,6 +109,24 @@ pub enum CommandOutput {
     StdErr(Bytes),
     /// Exit code (sent when command completes)
     ExitCode(u32),
+}
+
+impl CommandOutput {
+    /// The SSH library joins the messages that wait, so output may come in pieces
+    /// of a whole channel window. These have at most [`MAX_OUTPUT_CHUNK`] bytes.
+    pub(crate) fn into_pieces(self) -> impl Iterator<Item = Self> + Send {
+        let mut rest = Some(self);
+        std::iter::from_fn(move || {
+            let (mut data, piece): (_, fn(Bytes) -> Self) = match rest.take()? {
+                Self::StdOut(data) => (data, Self::StdOut),
+                Self::StdErr(data) => (data, Self::StdErr),
+                other => return Some(other),
+            };
+            let first = data.split_to(data.len().min(MAX_OUTPUT_CHUNK));
+            rest = (!data.is_empty()).then(|| piece(data));
+            Some(piece(first))
+        })
+    }
 }
 
 /// Buffer for collecting streaming command output
@@ -529,6 +539,7 @@ impl Client {
                 local_command: None,
                 forward_agent: false,
                 request_pty: session_policy.is_none_or(|policy| policy.request_pty),
+                pty_required: session_policy.is_some_and(|policy| policy.pty_required),
                 stdin_null: false,
                 request: crate::ssh::SessionRequest::Exec(sanitized_command),
                 escape_char: crate::ssh::EscapeChar::default(),
@@ -538,9 +549,9 @@ impl Client {
                 size: None,
             };
             let channel = self.open_session_channel().await?;
-            self.request_policy(&channel, &policy, terminal).await?;
+            let session = self.request_policy(channel, &policy, terminal).await?;
             let mut output = OutputQueue::new(&sender);
-            let ended = exchange(channel, &mut NoInput, &mut output, Some(sudo_password)).await?;
+            let ended = exchange(session, &mut NoInput, &mut output, Some(sudo_password)).await?;
             let Ended::Remotely(result) = ended else {
                 return Err(super::Error::CommandDidntExit);
             };

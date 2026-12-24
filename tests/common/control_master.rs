@@ -92,6 +92,11 @@ impl Setup {
     }
 
     pub fn start_server(&mut self, name: &str) -> u16 {
+        self.start_server_with(name, "")
+    }
+
+    /// `settings` are lines for the configuration, which win over the usual ones.
+    pub fn start_server_with(&mut self, name: &str, settings: &str) -> u16 {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         self.work.write_key(&format!("{name}_key"), &key);
         let port = unused_port();
@@ -99,7 +104,7 @@ impl Setup {
         let config = self.work.write_private(
             &format!("{name}_config"),
             &format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {root}/{name}_key\n\
+                "{settings}Port {port}\nListenAddress 127.0.0.1\nHostKey {root}/{name}_key\n\
                  AuthorizedKeysFile {root}/authorized_keys\nStrictModes no\nUsePAM no\n\
                  PasswordAuthentication no\nPidFile none\nAcceptEnv SENT SET\n\
                  Subsystem marker /bin/echo subsystem\nSetEnv SERVER={name} HOME={root}\n"
@@ -185,9 +190,11 @@ pub async fn run(command: Command, input: &str) -> Output {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    // It may end without reading everything.
-    let _ = stdin.write_all(input.as_bytes()).await;
-    drop(stdin);
+    let input = input.to_string();
+    tokio::spawn(async move {
+        // It may end without reading everything.
+        let _ = stdin.write_all(input.as_bytes()).await;
+    });
     tokio::time::timeout(LIMIT, child.wait_with_output())
         .await
         .expect("bssh did not finish")

@@ -146,6 +146,7 @@ fn session(command: &str) -> (SessionPolicy, SessionOpenRequest) {
         local_command: None,
         forward_agent: false,
         request_pty: false,
+        pty_required: false,
         stdin_null: true,
         request: SessionRequest::Exec(command.to_string()),
         escape_char: Default::default(),

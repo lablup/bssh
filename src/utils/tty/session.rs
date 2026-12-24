@@ -64,7 +64,7 @@ impl Changed {
                 .local_flags
                 .remove(LocalFlags::ECHO | LocalFlags::ECHONL),
         }
-        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &mode).map_err(io::Error::from)
+        set_mode(&mode)
     }
 
     /// Input that nobody read must not go to the shell.
@@ -72,7 +72,17 @@ impl Changed {
         if self.mode == SessionMode::Silent {
             let _ = termios::tcflush(io::stdin(), FlushArg::TCIFLUSH);
         }
-        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.original).map_err(io::Error::from)
+        set_mode(&self.original)
+    }
+}
+
+/// In the background, this stops the process until it is in front.
+fn set_mode(mode: &Termios) -> io::Result<()> {
+    loop {
+        match termios::tcsetattr(io::stdin(), SetArg::TCSANOW, mode) {
+            Err(nix::errno::Errno::EINTR) => {}
+            result => return result.map_err(io::Error::from),
+        }
     }
 }
 
@@ -82,12 +92,27 @@ fn is_in_foreground() -> bool {
     nix::unistd::tcgetpgrp(io::stdin()).map_or(true, |group| group == nix::unistd::getpgrp())
 }
 
+/// Stop like every program in the background that changes the terminal, until the
+/// user brings this one to the front. Before that, the mode is that of the shell.
+fn wait_until_in_foreground() {
+    /// Nobody continues a program so often in the background. The signal may
+    /// also be ignored, or nobody may be there who could continue it.
+    const MOST_STOPS: usize = 100;
+
+    for _ in 0..MOST_STOPS {
+        if is_in_foreground() || raise(Signal::SIGTTOU).is_err() {
+            break;
+        }
+    }
+}
+
 /// Change the mode of standard input until [`leave`], or until the process
 /// ends. Does nothing if a session has changed it already.
 pub(crate) fn enter(mode: SessionMode) -> io::Result<()> {
     super::mode::restore_when_exiting();
     let mut changed = changed();
     if changed.is_none() {
+        wait_until_in_foreground();
         let original = termios::tcgetattr(io::stdin())?;
         let new = Changed { mode, original };
         new.apply()?;

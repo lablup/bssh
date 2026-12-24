@@ -719,6 +719,8 @@ The sudo password module provides secure handling of sudo authentication for com
  - `Password:`
  - `<user>'s password:`
  - Also detects failure patterns like "Sorry, try again"
+ - `tokio_client/sudo_answers.rs` applies them only to a line that sudo may wait in: the last one of its stream, without an end, that looks like a question, after which nothing arrives for 100 ms. Each such line gets one answer. The next line with text after an answer tells whether sudo refused it
+ - If the echo of the remote terminal is still on, the password is removed from the output that follows the answer
 
 3. **Password Injection Flow**
  ```
@@ -728,7 +730,7 @@ The sudo password module provides secure handling of sudo authentication for com
  | |
  | Output Monitoring
  | |
- | [Sudo Prompt Detected?] -- No --> Continue
+ | [Sudo waits for an answer?] -- No --> Continue
  | |Yes
  | Send Password + Newline
  | |
@@ -758,11 +760,11 @@ pub const SUDO_FAILURE_PATTERNS: &[&str] = &[
 ];
 ```
 
-**SSH Channel Integration (`tokio_client/channel_manager.rs`):**
+**SSH Channel Integration (`tokio_client/exchange.rs`):**
 - Executes command with PTY allocation (required for sudo to send prompts)
 - Monitors both stdout and stderr for sudo prompts
-- Uses `channel.data` to write password to stdin when prompt detected
-- Password sent only once per execution to prevent retry loops
+- Sends the password in turn with the other input of the session
+- Password sent once per question, and at most ten times per execution. A refused password ends the command
 
 ```rust
 pub async fn execute_with_sudo(

@@ -133,6 +133,14 @@ pub(crate) struct LocalScreen {
 }
 
 impl LocalScreen {
+    /// The remote side has no terminal after all, so the local one has to show
+    /// and to edit what is typed.
+    pub(crate) fn leave_raw_mode(&mut self) {
+        self.guard = None;
+        self.is_raw = false;
+        self.is_transparent = true;
+    }
+
     pub(crate) fn write(&mut self, output: &CommandOutput) -> io::Result<()> {
         let guard = &mut self.guard;
         let commit = |delivered: &[u8]| {

@@ -2903,7 +2903,9 @@ impl Client {
         self.agent_forwarding
             .set_session_binding(self.connection_handle.agent_session_binding().cloned());
         let lease = self.agent_forwarding.acquire();
-        if let Err(source) = channel.agent_forward(true).await {
+        // The session goes on either way, and an answer could be mistaken for
+        // that to another request.
+        if let Err(source) = channel.agent_forward(false).await {
             return Err(self.session_error_or(super::Error::CommandExecution {
                 action: "agent forwarding request",
                 source,

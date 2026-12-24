@@ -5,9 +5,31 @@
 
 //! Live bssh control-master runtime.
 
+use std::fmt;
+
+/// Why a session did not start on the shared connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The server allows no more sessions on it.
+    ByServer,
+    /// The master has just ended.
+    ByEndOfMaster,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ByServer => "The server refuses more sessions on the shared connection",
+            Self::ByEndOfMaster => "The control master ended before the session started",
+        })
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::collections::BTreeMap;
+    use std::fmt;
     use std::io;
     use std::os::fd::{AsFd as _, OwnedFd};
     use std::path::Path;
@@ -27,12 +49,12 @@ mod unix {
     use crate::forwarding::{ForwardingDirective, ForwardingPlan};
     use crate::pty::{LocalScreen, LocalTerminal, PtyMessage, SessionInput};
     use crate::ssh::ssh_config::diagnostic::escape_field;
-    use crate::ssh::tokio_client::exchange::StreamInput;
+    use crate::ssh::tokio_client::exchange::{NO_TERMINAL, SessionOutput, StreamInput};
     use crate::ssh::tokio_client::login_prompt::{confirm, lock_auth_prompt};
     use crate::ssh::tokio_client::{
-        AddressFamily, Client, CommandOutput, TerminalRequest, process_stdin,
+        AddressFamily, Client, CommandOutput, Error, TerminalRequest, process_stdin,
     };
-    use crate::ssh::{LEFT_SESSION_STATUS, SessionPolicy, SessionRequest};
+    use crate::ssh::{LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, TimeLimit};
 
     use super::super::{
         AttachPermission, CONTROL_PROTOCOL_VERSION, ControlCommand, ControlData, ControlDataStream,
@@ -40,6 +62,7 @@ mod unix {
         ControlResponse, ControlResponseKind, SessionOpenRequest, WindowSize, bind_control_socket,
         connect_control_socket, read_control_message, verify_same_user, write_control_message,
     };
+    use super::Refusal;
 
     const HELLO_REQUEST_ID: u64 = 0;
     const OPERATION_REQUEST_ID: u64 = 1;
@@ -54,9 +77,8 @@ mod unix {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachOutcome {
         NoMaster,
-        /// The server allows no more sessions on the connection of the master.
         /// Nothing has started. LocalCommand has run.
-        Refused,
+        Refused(Refusal),
         ExitStatus(u32),
     }
 
@@ -64,12 +86,16 @@ mod unix {
     pub enum PreparedSession {
         NoMaster,
         /// See [`AttachOutcome::Refused`].
-        Refused,
+        Refused(Refusal),
         Opened(AttachedSession),
     }
 
-    /// The code of the error that a master sends for [`AttachOutcome::Refused`].
+    /// The code of the error that a master sends for [`Refusal::ByServer`].
     const SESSION_REFUSED: &str = "session_refused";
+
+    /// The code of the error that a master sends for a session without an exit
+    /// status.
+    const SESSION_FAILED: &str = "session_failed";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum MasterSignal {
@@ -208,13 +234,31 @@ mod unix {
         session: SessionOpenRequest,
         invoking_policy: &crate::ssh::SessionPolicy,
     ) -> Result<AttachOutcome> {
-        match prepare_attached_session(path, session, invoking_policy).await? {
-            PreparedSession::NoMaster => Ok(AttachOutcome::NoMaster),
-            PreparedSession::Refused => Ok(AttachOutcome::Refused),
-            PreparedSession::Opened(attached) => {
-                attached.finish().await.map(AttachOutcome::ExitStatus)
+        attach_session_within(path, session, invoking_policy, None).await
+    }
+
+    /// The same with a limit for the session. At its end, the master ends the
+    /// session on the server, and nothing else on the connection.
+    pub async fn attach_session_within(
+        path: &Path,
+        session: SessionOpenRequest,
+        invoking_policy: &crate::ssh::SessionPolicy,
+        limit: Option<&TimeLimit>,
+    ) -> Result<AttachOutcome> {
+        let Some(stream) = greet_master(path).await? else {
+            return Ok(AttachOutcome::NoMaster);
+        };
+        invoking_policy.run_local_command().await?;
+        let session = async {
+            match AttachedSession::open(stream, session).await? {
+                PreparedSession::NoMaster => Ok(AttachOutcome::NoMaster),
+                PreparedSession::Refused(refusal) => Ok(AttachOutcome::Refused(refusal)),
+                PreparedSession::Opened(attached) => {
+                    attached.finish().await.map(AttachOutcome::ExitStatus)
+                }
             }
-        }
+        };
+        TimeLimit::apply(limit, session).await?
     }
 
     /// Complete the hello and OpenSession exchange without starting local I/O.
@@ -225,6 +269,15 @@ mod unix {
         session: SessionOpenRequest,
         invoking_policy: &crate::ssh::SessionPolicy,
     ) -> Result<PreparedSession> {
+        let Some(stream) = greet_master(path).await? else {
+            return Ok(PreparedSession::NoMaster);
+        };
+        invoking_policy.run_local_command().await?;
+        AttachedSession::open(stream, session).await
+    }
+
+    /// Connect to the master at `path`. `None` if nothing usable answers there.
+    async fn greet_master(path: &Path) -> Result<Option<UnixStream>> {
         let mut stream = match tokio::time::timeout(
             CONTROL_HANDSHAKE_TIMEOUT,
             connect_control_socket(path),
@@ -234,15 +287,19 @@ mod unix {
             Ok(Ok(stream)) => stream,
             Err(_) => {
                 tracing::debug!(path = %path.display(), "Control master connect timed out; falling back");
-                return Ok(PreparedSession::NoMaster);
+                return Ok(None);
             }
             Ok(Err(error))
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        // The master ended in between.
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
                 ) =>
             {
-                return Ok(PreparedSession::NoMaster);
+                return Ok(None);
             }
             Ok(Err(error)) => {
                 return Err(error).with_context(|| {
@@ -251,18 +308,16 @@ mod unix {
             }
         };
         match tokio::time::timeout(CONTROL_HANDSHAKE_TIMEOUT, perform_hello(&mut stream)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => Ok(Some(stream)),
             Ok(Err(error)) => {
                 tracing::debug!(path = %path.display(), "Control master handshake failed; falling back: {error:#}");
-                return Ok(PreparedSession::NoMaster);
+                Ok(None)
             }
             Err(_) => {
                 tracing::debug!(path = %path.display(), "Control master handshake timed out; falling back");
-                return Ok(PreparedSession::NoMaster);
+                Ok(None)
             }
         }
-        invoking_policy.run_local_command().await?;
-        AttachedSession::open(stream, session).await
     }
 
     pub struct AttachedSession {
@@ -278,19 +333,26 @@ mod unix {
             mut session: SessionOpenRequest,
         ) -> Result<PreparedSession> {
             if session.policy.uses_local_terminal() {
-                session.size = crate::pty::get_terminal_size()
-                    .ok()
-                    .map(|(columns, rows)| WindowSize { columns, rows });
+                let (columns, rows) = crate::pty::get_terminal_size()?;
+                session.size = Some(WindowSize { columns, rows });
             }
-            write_control_message(
-                &mut stream,
-                &ControlMessage::Request(ControlRequest {
-                    request_id: OPERATION_REQUEST_ID,
-                    operation: ControlOperation::OpenSession(session.clone()),
-                }),
-            )
-            .await?;
-            let opened = read_response(&mut stream, OPERATION_REQUEST_ID).await?;
+            let request = ControlMessage::Request(ControlRequest {
+                request_id: OPERATION_REQUEST_ID,
+                operation: ControlOperation::OpenSession(session.clone()),
+            });
+            let answer = async {
+                write_control_message(&mut stream, &request).await?;
+                read_control_message(&mut stream).await
+            };
+            let answer = match answer.await {
+                // A master says that the session is open before it starts.
+                Err(ControlProtocolError::Io(error)) => {
+                    tracing::debug!("The control master does not answer: {error}");
+                    return Ok(PreparedSession::Refused(Refusal::ByEndOfMaster));
+                }
+                answer => answer.map_err(shared_session_failed)?,
+            };
+            let opened = response_to(OPERATION_REQUEST_ID, answer)?;
             let (session_id, resizes) = match opened {
                 ControlResponseKind::SessionOpened {
                     session_id,
@@ -298,10 +360,12 @@ mod unix {
                 } => (session_id, resizes),
                 ControlResponseKind::Error { code, message } if code == SESSION_REFUSED => {
                     tracing::debug!("The shared connection takes no more sessions: {message}");
-                    return Ok(PreparedSession::Refused);
+                    return Ok(PreparedSession::Refused(Refusal::ByServer));
                 }
                 ControlResponseKind::Error { code, message } => {
-                    anyhow::bail!("control master rejected session ({code}): {message}")
+                    anyhow::bail!(shared_session_failed(format_args!(
+                        "control master rejected session ({code}): {message}"
+                    )))
                 }
                 response => {
                     anyhow::bail!("unexpected control response while opening session: {response:?}")
@@ -473,6 +537,13 @@ mod unix {
     }
 
     impl Screen<'_> {
+        /// The message for the user is part of the output.
+        fn go_on_without_terminal(&mut self) {
+            if let Self::Terminal(screen) = self {
+                screen.leave_raw_mode();
+            }
+        }
+
         async fn show(&mut self, stream: ControlDataStream, payload: Vec<u8>) -> io::Result<()> {
             async fn write<W: AsyncWrite + Unpin>(target: &mut Option<W>, payload: &[u8]) {
                 if let Some(open) = target
@@ -508,7 +579,17 @@ mod unix {
         screen: &mut Screen<'_>,
     ) -> Result<u32> {
         loop {
-            match read_control_message(reader).await? {
+            let message = match read_control_message(reader).await {
+                Err(ControlProtocolError::Io(error)) => {
+                    tracing::debug!("The control master sends nothing more: {error}");
+                    anyhow::bail!(shared_session_failed(
+                        "The control master ended before the session did"
+                    ));
+                }
+                message => message.map_err(shared_session_failed)?,
+            };
+            match message {
+                ControlMessage::TerminalRefused => screen.go_on_without_terminal(),
                 ControlMessage::Data(data) if data.session_id == session_id => {
                     screen.show(data.stream, data.payload).await?;
                 }
@@ -523,8 +604,16 @@ mod unix {
                 ControlMessage::Response(ControlResponse {
                     request_id: OPERATION_REQUEST_ID,
                     kind: ControlResponseKind::Error { code, message },
-                }) => anyhow::bail!("control session failed ({code}): {message}"),
-                message => anyhow::bail!("unexpected control session message: {message:?}"),
+                }) if code == SESSION_FAILED => anyhow::bail!(shared_session_failed(message)),
+                ControlMessage::Response(ControlResponse {
+                    request_id: OPERATION_REQUEST_ID,
+                    kind: ControlResponseKind::Error { code, message },
+                }) => anyhow::bail!(shared_session_failed(format_args!(
+                    "control session failed ({code}): {message}"
+                ))),
+                message => anyhow::bail!(shared_session_failed(format_args!(
+                    "unexpected control session message: {message:?}"
+                ))),
             }
         }
     }
@@ -553,12 +642,20 @@ mod unix {
         stream: &mut UnixStream,
         request_id: u64,
     ) -> Result<ControlResponseKind> {
-        match read_control_message(stream).await? {
+        response_to(request_id, read_control_message(stream).await?)
+    }
+
+    fn response_to(request_id: u64, message: ControlMessage) -> Result<ControlResponseKind> {
+        match message {
             ControlMessage::Response(response) if response.request_id == request_id => {
                 Ok(response.kind)
             }
             message => anyhow::bail!("unexpected control response: {message:?}"),
         }
+    }
+
+    fn shared_session_failed(reason: impl fmt::Display) -> Error {
+        Error::SharedSessionFailed(reason.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1093,6 +1190,10 @@ mod unix {
             gone.clone(),
         )));
         let (output_tx, output_rx) = mpsc::channel(128);
+        let mut output = ClientOutput {
+            messages: Some(output_tx),
+            has_terminal: session.size.is_some(),
+        };
         let mut execution = tokio::spawn({
             let gone = gone.clone();
             async move {
@@ -1109,7 +1210,7 @@ mod unix {
                         channel,
                         &session.policy,
                         terminal,
-                        output_tx,
+                        &mut output,
                         &mut input,
                     )
                     .await
@@ -1132,6 +1233,11 @@ mod unix {
                 let kind = ControlResponseKind::ExitStatus { session_id, status };
                 send_response(&mut writer, request_id, kind).await
             }
+            Err(error) if execution.is_finished() && !gone.is_cancelled() => {
+                let message = format!("{error:#}");
+                send_error(&mut writer, request_id, SESSION_FAILED, &message).await?;
+                Err(error)
+            }
             Err(error) => {
                 gone.cancel();
                 // Without an answer of the server, it ends on its own later.
@@ -1147,18 +1253,65 @@ mod unix {
         }
     }
 
+    /// What the master passes on to a client.
+    enum ForClient {
+        Output(CommandOutput),
+        TerminalRefused,
+    }
+
+    struct ClientOutput {
+        /// `None` once nobody takes them, which is no failure of the session.
+        messages: Option<mpsc::Sender<ForClient>>,
+        has_terminal: bool,
+    }
+
+    impl ClientOutput {
+        async fn send(&mut self, message: ForClient) {
+            if let Some(messages) = &self.messages
+                && messages.send(message).await.is_err()
+            {
+                self.messages = None;
+            }
+        }
+    }
+
+    impl SessionOutput for ClientOutput {
+        async fn deliver(&mut self, output: CommandOutput) -> std::result::Result<(), Error> {
+            for piece in output.into_pieces() {
+                self.send(ForClient::Output(piece)).await;
+            }
+            Ok(())
+        }
+
+        async fn terminal_refused(&mut self) -> std::result::Result<(), Error> {
+            if self.has_terminal {
+                self.send(ForClient::TerminalRefused).await;
+            }
+            let message = format!("{NO_TERMINAL}\r\n").into();
+            self.deliver(CommandOutput::StdErr(message)).await
+        }
+    }
+
     /// Returns when the session has no more output.
     async fn relay_output(
-        mut output: mpsc::Receiver<CommandOutput>,
+        mut output: mpsc::Receiver<ForClient>,
         writer: &mut OwnedWriteHalf,
         session_id: u64,
     ) -> Result<()> {
         let mut sequence = 0u64;
         while let Some(output) = output.recv().await {
             let (stream, payload) = match output {
-                CommandOutput::StdOut(payload) => (ControlDataStream::Stdout, payload),
-                CommandOutput::StdErr(payload) => (ControlDataStream::Stderr, payload),
-                CommandOutput::ExitCode(_) => continue,
+                ForClient::Output(CommandOutput::StdOut(payload)) => {
+                    (ControlDataStream::Stdout, payload)
+                }
+                ForClient::Output(CommandOutput::StdErr(payload)) => {
+                    (ControlDataStream::Stderr, payload)
+                }
+                ForClient::Output(CommandOutput::ExitCode(_)) => continue,
+                ForClient::TerminalRefused => {
+                    write_control_message(writer, &ControlMessage::TerminalRefused).await?;
+                    continue;
+                }
             };
             let message = ControlMessage::Data(ControlData {
                 session_id,
@@ -1302,6 +1455,7 @@ mod unix {
                     local_command: None,
                     forward_agent: false,
                     request_pty: false,
+                    pty_required: false,
                     stdin_null: true,
                     request: SessionRequest::None,
                     escape_char: Default::default(),
@@ -1374,7 +1528,7 @@ mod unix {
 #[cfg(unix)]
 pub use unix::{
     AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
-    prepare_attached_session, send_control_command, start_control_master,
+    attach_session_within, prepare_attached_session, send_control_command, start_control_master,
     start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };
@@ -1388,12 +1542,15 @@ mod unsupported {
     use crate::forwarding::ForwardingDirective;
     use crate::ssh::tokio_client::{AddressFamily, Client};
 
-    use super::super::{ControlCommand, ControlPersist, ControlResponseKind, SessionOpenRequest};
+    use super::super::{
+        AttachPermission, ControlCommand, ControlPersist, ControlResponseKind, SessionOpenRequest,
+    };
+    use super::Refusal;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachOutcome {
         NoMaster,
-        Refused,
+        Refused(Refusal),
         ExitStatus(u32),
     }
 
@@ -1403,7 +1560,7 @@ mod unsupported {
 
     pub enum PreparedSession {
         NoMaster,
-        Refused,
+        Refused(Refusal),
         Opened(AttachedSession),
     }
 
@@ -1462,6 +1619,15 @@ mod unsupported {
         Ok(AttachOutcome::NoMaster)
     }
 
+    pub async fn attach_session_within(
+        _path: &Path,
+        _session: SessionOpenRequest,
+        _invoking_policy: &crate::ssh::SessionPolicy,
+        _limit: Option<&crate::ssh::TimeLimit>,
+    ) -> Result<AttachOutcome> {
+        Ok(AttachOutcome::NoMaster)
+    }
+
     pub async fn prepare_attached_session(
         _path: &Path,
         _session: SessionOpenRequest,
@@ -1483,7 +1649,7 @@ mod unsupported {
 #[cfg(not(unix))]
 pub use unsupported::{
     AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
-    prepare_attached_session, send_control_command, start_control_master,
+    attach_session_within, prepare_attached_session, send_control_command, start_control_master,
     start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };

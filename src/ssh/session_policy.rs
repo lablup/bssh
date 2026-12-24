@@ -114,6 +114,10 @@ pub struct SessionPolicy {
     #[serde(default)]
     pub forward_agent: bool,
     pub request_pty: bool,
+    /// Whether the user asked for a remote terminal, so that the session cannot
+    /// go on without one if the server refuses it.
+    #[serde(default)]
+    pub pty_required: bool,
     pub stdin_null: bool,
     pub request: SessionRequest,
     /// Only for the process that has the terminal of the user.
@@ -296,7 +300,7 @@ impl SessionPolicy {
             };
         let interactive = matches!(request, SessionRequest::Shell);
         let stdin_null = config.stdin_null.unwrap_or(false);
-        let request_pty = resolve_request_pty(
+        let (request_pty, pty_required) = resolve_request_pty(
             cli_tty,
             config.request_tty.as_deref(),
             stdin_is_terminal && !stdin_null,
@@ -313,6 +317,7 @@ impl SessionPolicy {
             local_command,
             forward_agent: config.forward_agent.unwrap_or(false),
             request_pty,
+            pty_required,
             stdin_null,
             request,
             escape_char,
@@ -547,22 +552,23 @@ fn expand_tokens(
     Ok(expanded)
 }
 
+/// Whether to request a terminal, and whether the session needs it.
 fn resolve_request_pty(
     cli: CliTtyMode,
     configured: Option<&str>,
     stdin_is_terminal: bool,
     interactive: bool,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     match cli {
-        CliTtyMode::Force => return Ok(true),
-        CliTtyMode::Disable => return Ok(false),
+        CliTtyMode::Force => return Ok((true, true)),
+        CliTtyMode::Disable => return Ok((false, false)),
         CliTtyMode::Default => {}
     }
     match configured.unwrap_or("auto").to_ascii_lowercase().as_str() {
-        "force" => Ok(true),
-        "yes" => Ok(stdin_is_terminal),
-        "auto" => Ok(interactive && stdin_is_terminal),
-        "no" => Ok(false),
+        "force" => Ok((true, true)),
+        "yes" => Ok((stdin_is_terminal, true)),
+        "auto" => Ok((interactive && stdin_is_terminal, false)),
+        "no" => Ok((false, false)),
         value => anyhow::bail!("Unsupported RequestTTY value: {value}"),
     }
 }

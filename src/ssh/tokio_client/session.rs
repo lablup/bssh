@@ -22,8 +22,10 @@ use tokio::sync::mpsc::Sender;
 use crate::ssh::{SessionPolicy, SessionRequest};
 
 use super::channel_manager::{CommandExecutedResult, CommandOutput, CommandOutputBuffer};
-use super::connection::{AgentForwardingLease, Client};
-use super::exchange::{Ended, OutputQueue, StreamInput, exchange};
+use super::connection::Client;
+use super::exchange::{
+    Ended, OutputQueue, Requested, RequestedSession, SessionOutput, StreamInput, exchange,
+};
 use crate::pty::{LocalTerminal, SessionInput};
 use crate::security::SudoPassword;
 
@@ -71,11 +73,12 @@ impl Client {
         }
         let channel = self.open_session_channel().await?;
         let mut input = StreamInput::new(input);
+        let mut output = OutputQueue::new(&sender);
         self.run_session_in_channel(
             channel,
             policy,
             TerminalRequest::default(),
-            sender,
+            &mut output,
             &mut input,
         )
         .await
@@ -97,11 +100,11 @@ impl Client {
         channel: Channel<Msg>,
         policy: &SessionPolicy,
         terminal: TerminalRequest<'_>,
-        sender: Sender<CommandOutput>,
+        output: &mut impl SessionOutput,
         input: &mut impl SessionInput,
     ) -> Result<u32, super::Error> {
-        let _agent_forwarding_lease = self.request_policy(&channel, policy, terminal).await?;
-        match exchange(channel, input, &mut OutputQueue::new(&sender), None).await? {
+        let session = self.request_policy(channel, policy, terminal).await?;
+        match exchange(session, input, output, None).await? {
             Ended::Remotely(status) => {
                 status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
             }
@@ -125,11 +128,11 @@ impl Client {
             size: crate::pty::get_terminal_size().ok(),
         };
         let channel = self.open_session_channel().await?;
-        let _agent_forwarding_lease = self.request_policy(&channel, policy, request).await?;
+        let session = self.request_policy(channel, policy, request).await?;
         let mut terminal = LocalTerminal::open(policy)
             .map_err(|error| super::Error::IoError(std::io::Error::other(format!("{error:#}"))))?;
         let ended = exchange(
-            channel,
+            session,
             &mut terminal.input,
             &mut terminal.screen,
             sudo_password,
@@ -162,17 +165,19 @@ impl Client {
         })
     }
 
+    /// Ask the server for what `policy` says. [`exchange`] takes its answers.
     pub(super) async fn request_policy(
         &self,
-        channel: &Channel<Msg>,
+        channel: Channel<Msg>,
         policy: &SessionPolicy,
         terminal: TerminalRequest<'_>,
-    ) -> Result<Option<AgentForwardingLease>, super::Error> {
-        let agent_forwarding_lease = if policy.forward_agent {
-            self.request_agent_forwarding(channel).await?
-        } else {
-            None
-        };
+    ) -> Result<RequestedSession, super::Error> {
+        let mut session = RequestedSession::new(channel, Vec::new());
+        let channel = &session.channel;
+        let requested = &mut session.requested;
+        if policy.forward_agent {
+            session.agent_forwarding = self.request_agent_forwarding(channel).await?;
+        }
 
         if policy.request_pty {
             let inherited_terminal;
@@ -198,6 +203,9 @@ impl Client {
                         source,
                     })
                 })?;
+            requested.push(Requested::Terminal {
+                is_required: policy.pty_required,
+            });
         }
         for (name, value) in &policy.environment {
             channel
@@ -211,26 +219,29 @@ impl Client {
                 })?;
         }
 
-        match &policy.request {
+        let (name, result) = match &policy.request {
             SessionRequest::Exec(command) => {
                 let command = crate::utils::sanitize_command(command)
                     .map_err(|error| super::Error::CommandValidationFailed(error.to_string()))?;
-                channel.exec(true, command.as_bytes()).await
+                ("exec", channel.exec(true, command.as_bytes()).await)
             }
-            SessionRequest::Shell => channel.request_shell(true).await,
-            SessionRequest::Subsystem(name) => channel.request_subsystem(true, name).await,
+            SessionRequest::Shell => ("shell", channel.request_shell(true).await),
+            SessionRequest::Subsystem(name) => {
+                ("subsystem", channel.request_subsystem(true, name).await)
+            }
             SessionRequest::None => {
                 return Err(super::Error::CommandValidationFailed(
                     "SessionType none does not create a command channel".to_string(),
                 ));
             }
-        }
-        .map_err(|source| {
+        };
+        result.map_err(|source| {
             self.session_error_or(super::Error::CommandExecution {
                 action: "session request",
                 source,
             })
         })?;
-        Ok(agent_forwarding_lease)
+        requested.push(Requested::Program(name));
+        Ok(session)
     }
 }

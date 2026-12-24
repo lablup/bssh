@@ -17,7 +17,7 @@
 use super::local_terminal::LocalTerminal;
 use super::terminal_modes::configure_terminal_modes;
 use crate::pty::{PtyConfig, PtyState, terminal::TerminalOps};
-use crate::ssh::tokio_client::exchange::{Ended, exchange};
+use crate::ssh::tokio_client::exchange::{Ended, Requested, RequestedSession, exchange};
 use anyhow::{Context, Result};
 use russh::{Channel, client::Msg};
 
@@ -52,6 +52,8 @@ pub struct PtySession {
     config: PtyConfig,
     /// Current session state
     state: PtyState,
+    /// What the server still has to answer
+    requested: Vec<Requested>,
     exit_status: Option<u32>,
 }
 
@@ -63,6 +65,7 @@ impl PtySession {
             channel: Some(channel),
             config,
             state: PtyState::Inactive,
+            requested: Vec::new(),
             exit_status: None,
         })
     }
@@ -110,7 +113,7 @@ impl PtySession {
                     let terminal_modes = configure_terminal_modes();
                     writer
                         .request_pty(
-                            false,
+                            true,
                             &self.config.term_type,
                             width,
                             height,
@@ -120,12 +123,16 @@ impl PtySession {
                         )
                         .await
                         .with_context(|| "Failed to request PTY on SSH channel")?;
+                    self.requested.push(Requested::Terminal {
+                        is_required: self.config.force_pty,
+                    });
                 }
                 SessionSetupStep::RequestShell => {
                     writer
-                        .request_shell(false)
+                        .request_shell(true)
                         .await
                         .with_context(|| "Failed to request shell on SSH channel")?;
+                    self.requested.push(Requested::Program("shell"));
                 }
             }
         }
@@ -149,6 +156,7 @@ impl PtySession {
             anyhow::bail!("PTY session is not in active state");
         }
         let channel = self.channel.take().context("The session has ended")?;
+        let session = RequestedSession::new(channel, std::mem::take(&mut self.requested));
 
         // Match OpenSSH client_loop semantics: only a session with a remote PTY
         // changes the local terminal to raw mode. No-PTY shells retain the OS
@@ -159,7 +167,7 @@ impl PtySession {
         if uses_mouse {
             TerminalOps::enable_mouse()?;
         }
-        let ended = exchange(channel, &mut terminal.input, &mut terminal.screen, None).await;
+        let ended = exchange(session, &mut terminal.input, &mut terminal.screen, None).await;
         if uses_mouse {
             let _ = TerminalOps::disable_mouse();
         }

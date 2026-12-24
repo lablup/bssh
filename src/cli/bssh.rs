@@ -205,7 +205,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Command timeout in seconds (0 for unlimited, default: 300 if not specified)"
+        help = "Command timeout in seconds (0 for unlimited, default: 300, or none with a local terminal or a shared connection)"
     )]
     pub timeout: Option<u64>,
 
@@ -342,6 +342,16 @@ pub struct Cli {
         help = "Tag for the 'Match tagged' blocks of ssh_config, as 'Tag' sets it"
     )]
     pub tag: Option<String>,
+
+    #[arg(
+        short = 'e',
+        long = "escape-char",
+        value_name = "escape_char",
+        allow_hyphen_values = true,
+        overrides_with = "escape_char",
+        help = "Escape character of sessions with a remote terminal: one character, ^ and a letter, or none [default: ~]"
+    )]
+    pub escape_char: Option<String>,
 
     #[arg(
         short = 'c',
@@ -927,7 +937,8 @@ impl Cli {
                 + usize::from(self.bind_address.is_some())
                 + usize::from(self.control_master > 0)
                 + usize::from(self.control_path.is_some())
-                + usize::from(self.tag.is_some()),
+                + usize::from(self.tag.is_some())
+                + usize::from(self.escape_char.is_some()),
         );
         let destination_user = destination.and_then(|value| value.user);
         if let Some(user) = self.user.as_deref().or(destination_user) {
@@ -962,6 +973,9 @@ impl Cli {
         }
         if let Some(tag) = self.tag.as_ref().filter(|text| !text.is_empty()) {
             options.push(config_option("Tag", tag)?);
+        }
+        if let Some(escape_char) = &self.escape_char {
+            options.push(config_option("EscapeChar", escape_char)?);
         }
         if self.compression {
             options.push("Compression=yes".to_string());
@@ -1209,6 +1223,7 @@ fn migration_short_takes_value(short: char) -> bool {
             | 'S'
             | 'b'
             | 'c'
+            | 'e'
             | 'm'
             | 'W'
             | 'F'
@@ -1237,6 +1252,7 @@ fn migration_long_takes_value(name: &str) -> bool {
             | "option"
             | "control-command"
             | "control-path"
+            | "escape-char"
             | "tag"
             | "bind-address"
             | "cipher"
@@ -1487,6 +1503,20 @@ mod tests {
                 "Ciphers=aes256-ctr"
             ]
         );
+    }
+
+    #[test]
+    fn the_escape_character_wins_over_other_settings() {
+        for args in [
+            &["bssh", "-o", "EscapeChar=%", "-e", "none", "target"][..],
+            &["bssh", "-e", "%", "-o", "EscapeChar=^A", "-enone", "target"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let overrides = cli.ssh_config_overrides().unwrap();
+            assert_eq!(overrides[0], "EscapeChar=none", "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["bssh", "--escape-char", "-", "target"]).unwrap();
+        assert_eq!(cli.ssh_config_overrides().unwrap(), ["EscapeChar=-"]);
     }
 
     #[test]

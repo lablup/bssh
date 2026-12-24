@@ -198,6 +198,7 @@ fn policy(forward_agent: bool) -> SessionPolicy {
         local_command: None,
         forward_agent,
         request_pty: false,
+        pty_required: false,
         stdin_null: true,
         request: SessionRequest::Exec(if forward_agent { "hold" } else { "true" }.to_string()),
         escape_char: Default::default(),

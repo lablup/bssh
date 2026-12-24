@@ -71,6 +71,9 @@ impl InteractiveCommand {
                     agent_forwarding_leases.extend(agent_forwarding_lease);
                     connected_nodes.push(node);
                 }
+                // As for a command, the exit status tells it from the end of a
+                // remote shell.
+                Err(error) if ssh_compatible => return Err(error),
                 Err(e) => {
                     eprintln!(
                         "✗ Failed to connect to {}: {}",
@@ -136,8 +139,13 @@ impl InteractiveCommand {
                 return Err(session_error);
             }
             (Err(session_error), Ok(())) => return Err(session_error),
-            (Ok(_), Err(disconnect_error)) => return Err(disconnect_error),
-            (Ok(exit_status), Ok(())) => exit_status,
+            (Ok(exit_status), disconnected) => {
+                // The session is over, also if its connection was lost before.
+                if let Err(error) = disconnected {
+                    tracing::debug!("{error:#}");
+                }
+                exit_status
+            }
         };
 
         Ok(InteractiveResult {

@@ -212,7 +212,9 @@ To validate outer-TUI preservation in Ghostty and Kitty or WezTerm:
 
 A shell, a command with `-t`, the first session of a control master and a session on a running one all use `LocalTerminal`, and `ssh/tokio_client/exchange.rs` relays between it and the channel. A shell also saves and filters the terminal protocols described above, while a command only changes the mode, as OpenSSH does.
 
-`utils/tty/session.rs` owns the mode of the terminal. One thread waits for keys and signals with `select`, which unlike `poll` also works for `/dev/tty` on macOS. SIGHUP, SIGINT, SIGQUIT and SIGTERM put the mode back and then have their default action, SIGTSTP and `~^Z` put it back while the process is stopped, and an `atexit` handler covers `exit` and panics. A prompt pauses the thread, so an answer never goes to the remote side.
+`utils/tty/session.rs` owns the mode of the terminal. One thread waits for keys and signals with `select`, which unlike `poll` also works for `/dev/tty` on macOS. SIGHUP, SIGINT, SIGQUIT and SIGTERM put the mode back and then have their default action, SIGTSTP and `~^Z` put it back while the process is stopped, and an `atexit` handler covers `exit` and panics. A prompt pauses the thread, so an answer never goes to the remote side. A session that starts in the background stops itself until it is in front, because the mode is that of the shell before.
+
+`exchange` also takes the answers of the server to the requests of the session, in their order. A refused command, shell or subsystem ends the session. So does a refused terminal that the user asked for (`SessionPolicy::pty_required`). Otherwise the local terminal gets its mode back, also in a client of a control master, which the master tells with `ControlMessage::TerminalRefused`.
 
 `SilentTerminal` only turns the echo off. It is used where remote terminals exist but nothing reads the input, as with several hosts.
 

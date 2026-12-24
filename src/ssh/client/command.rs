@@ -16,6 +16,7 @@ use super::config::ConnectionConfig;
 use super::core::SshClient;
 use super::result::CommandResult;
 use crate::security::{Password, SudoPassword};
+use crate::ssh::TimeLimit;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::CommandOutput;
 use anyhow::{Context, Result};
@@ -112,20 +113,10 @@ impl SshClient {
         let operation = async {
             policy.run_local_command().await?;
             let session = client.run_session_on_terminal(policy, sudo_password);
-            let status = match config.timeout_seconds {
-                None | Some(0) => session.await,
-                Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), session)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Command execution timeout: The session did not end within {seconds} seconds on {}:{}",
-                            self.host, self.port
-                        )
-                    })?,
-            };
-            let status = status.with_context(|| {
-                format!("The session on {}:{} failed", self.host, self.port)
-            })?;
+            let limit = TimeLimit::new(config.timeout_seconds, &self.host, self.port);
+            let status = TimeLimit::apply(limit.as_ref(), session).await?;
+            let status = status
+                .with_context(|| format!("The session on {}:{} failed", self.host, self.port))?;
             Ok(status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS))
         }
         .await;
