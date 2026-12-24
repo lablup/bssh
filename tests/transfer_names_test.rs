@@ -597,19 +597,33 @@ impl Drop for Server {
 }
 
 impl Server {
-    async fn start(mut command: Command, port: u16) -> Self {
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        command.stderr(log.reopen().unwrap());
-        let mut server = Self(command.spawn().unwrap());
-        let start = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            let is_running = server.0.try_wait().unwrap().is_none();
-            let log = || std::fs::read_to_string(log.path()).unwrap();
-            assert!(is_running && start.elapsed() < LIMIT, "{}", log());
-            pause(20).await;
+    /// Start the program that `command` returns for a port, and return the port. It has
+    /// to write `listening` to standard error when it is ready.
+    async fn start(command: impl Fn(u16) -> Command, listening: &str) -> (Self, u16) {
+        // Another process can take the port before the server does.
+        for _ in 0..5 {
+            let port = unused_port();
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let mut command = command(port);
+            command.stdin(Stdio::null()).stdout(Stdio::null());
+            command.stderr(log.reopen().unwrap());
+            let mut server = Self(command.spawn().unwrap());
+            let read = || std::fs::read_to_string(log.path()).unwrap();
+            let start = Instant::now();
+            loop {
+                let has_ended = server.0.try_wait().unwrap().is_some();
+                let log = read();
+                if log.contains(listening) {
+                    return (server, port);
+                }
+                if has_ended && log.contains("Address already in use") {
+                    break;
+                }
+                assert!(!has_ended && start.elapsed() < LIMIT, "{log}");
+                pause(20).await;
+            }
         }
-        server
+        panic!("the server found no free port");
     }
 }
 
@@ -726,13 +740,15 @@ async fn transfers_work_with_the_server_of_this_project() {
              publickey:\n    authorized_keys_dir: {root}/keys\n{sftp}"
         );
         work.write_private("server.yaml", &config);
-        let port = unused_port();
-        let mut command = work.program(env!("CARGO_BIN_EXE_bssh-server"));
-        command
-            .env("HOME", work.root.join("home"))
-            .args(["-c", "server.yaml", "-b", "127.0.0.1", "-p"])
-            .arg(port.to_string());
-        let _server = Server::start(command, port).await;
+        let command = |port: u16| {
+            let mut command = work.program(env!("CARGO_BIN_EXE_bssh-server"));
+            command
+                .env("HOME", work.root.join("home"))
+                .args(["-v", "-c", "server.yaml", "-b", "127.0.0.1", "-p"])
+                .arg(port.to_string());
+            command
+        };
+        let (_server, port) = Server::start(command, "SSH server listening").await;
         let files = work.root.join("files");
         let shown = if has_root {
             ""
@@ -754,11 +770,10 @@ async fn transfers_work_with_openssh() {
     let (work, key) = server_workspace();
     let public = key.public_key().to_openssh().unwrap();
     work.write_private("authorized_keys", &public);
-    let port = unused_port();
     let root = work.root.display();
     // Only SFTP, so that no file in the home of the user has an effect.
     let config = format!(
-        "Port {port}\nListenAddress 127.0.0.1\nHostKey {root}/host\nPidFile none\n\
+        "ListenAddress 127.0.0.1\nHostKey {root}/host\nPidFile none\n\
          AuthorizedKeysFile {root}/authorized_keys\nStrictModes no\n\
          PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserRC no\n\
          Subsystem sftp internal-sftp\nForceCommand internal-sftp\n"
@@ -770,9 +785,13 @@ async fn transfers_work_with_openssh() {
         // It needs directories that only its package creates.
         return;
     }
-    let mut command = work.program("/usr/sbin/sshd");
-    command.args(["-D", "-e", "-f"]).arg(&config);
-    let _server = Server::start(command, port).await;
+    let command = |port: u16| {
+        let mut command = work.program("/usr/sbin/sshd");
+        command.args(["-D", "-e", "-f"]).arg(&config);
+        command.args(["-p", &port.to_string()]);
+        command
+    };
+    let (_server, port) = Server::start(command, "Server listening on").await;
     let files = work.root.join("files");
     check_transfers(&work, user.trim(), port, &files, files.to_str().unwrap()).await;
 }
