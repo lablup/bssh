@@ -206,7 +206,11 @@ pub(super) fn parse_authentication_option(
             if args.is_empty() {
                 anyhow::bail!("PubkeyAuthentication requires a value at line {line_number}");
             }
-            host.pubkey_authentication = Some(parse_yes_no(&args[0], line_number)?);
+            // These two choose a protocol extension for the keys, so keys are used.
+            let is_enabled = ["unbound", "host-bound"]
+                .iter()
+                .any(|value| args[0].eq_ignore_ascii_case(value));
+            host.pubkey_authentication = Some(is_enabled || parse_yes_no(&args[0], line_number)?);
         }
         "passwordauthentication" => {
             if args.is_empty() {

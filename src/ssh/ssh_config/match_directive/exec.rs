@@ -150,6 +150,53 @@ pub(super) fn execute_match_command_direct(command: &str, context: &MatchContext
     }
 }
 
+/// Why `command` does not work without a shell as it does in OpenSSH.
+pub(super) fn direct_exec_problem(command: &str) -> Option<String> {
+    if let Err(error) = validate_direct_exec_command(command) {
+        return Some(format!("{error:#}"));
+    }
+    has_shell_syntax(command)
+        .then(|| "it has shell syntax, but bssh only uses a shell for one destination".to_string())
+}
+
+/// Whether a shell would do more with `command` than split it into words and
+/// run a program. The syntax that [`validate_direct_exec_command`] refuses is
+/// not looked for.
+fn has_shell_syntax(command: &str) -> bool {
+    // First words that a shell runs itself, although there may be no program.
+    const SHELL_WORDS: &[&str] = &[
+        "!", ".", ":", "command", "eval", "exec", "hash", "source", "type", "[[",
+    ];
+    let first_word = command.split_whitespace().next().unwrap_or_default();
+    if SHELL_WORDS.contains(&first_word) || first_word.contains('=') {
+        return true;
+    }
+
+    let mut quote = None;
+    let mut starts_word = true;
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (Some(open), _) if open == character => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                characters.next();
+            }
+            (_, '$') => return true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '*' | '?') => return true,
+            (None, '[') if characters.peek().is_some_and(|next| !next.is_whitespace()) => {
+                return true;
+            }
+            (None, '~' | '#') if starts_word => return true,
+            (None, _) => {}
+        }
+        starts_word = quote.is_none() && character.is_whitespace();
+    }
+    false
+}
+
 fn direct_exec_argv(command: &str, context: &MatchContext) -> Result<Vec<String>> {
     validate_direct_exec_command(command)?;
     let mut parts = shell_words::split(command).context("Failed to parse Match exec command")?;
@@ -306,6 +353,38 @@ pub fn expand_variables(command: &str, variables: &HashMap<String, String>) -> S
 mod tests {
     use super::*;
     use crate::ssh::ssh_config::match_directive::MatchContext;
+
+    #[test]
+    fn commands_that_need_a_shell_are_found() {
+        for command in [
+            "test -d $HOME",
+            "test -d \"$HOME\"",
+            "test -d ~",
+            "~/bin/check",
+            "! false",
+            "test -e /tmp/a*",
+            "test -e /tmp/a?",
+            "test -e /tmp/[ab]",
+            "test -e /tmp/a # comment",
+            "command -v true",
+            "LANG=C true",
+            "true | cat",
+            "nc -z host 22",
+        ] {
+            assert!(direct_exec_problem(command).is_some(), "{command}");
+        }
+        for command in [
+            "true",
+            "/usr/bin/test -f /tmp/file",
+            "[ %h = one ]",
+            "test 1 != 2",
+            "test a~ = 'a*$b?~'",
+            "test a = \\$b",
+            "grep -q \"it's\" /tmp/file",
+        ] {
+            assert_eq!(direct_exec_problem(command), None, "{command}");
+        }
+    }
 
     #[test]
     fn validation_preserves_shell_grammar_and_bounds_untrusted_size() {

@@ -20,7 +20,25 @@
 use crate::ssh::ssh_config::parser::helpers::parse_yes_no;
 use crate::ssh::ssh_config::types::SshHostConfig;
 use crate::ssh::ssh_config::{IpQosPolicy, RekeyLimit};
+use crate::utils::convtime::{ConvtimeError, parse_convtime};
 use anyhow::{Context, Result};
+
+/// Parse a time such as `90` or `1m30s`.
+///
+/// OpenSSH parses `none` to the unset value, so it does not occupy the option
+/// under first-match and a later block may still set it.
+fn parse_time(option: &str, value: &str, line_number: usize) -> Result<Option<u32>> {
+    if value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    parse_convtime(value).map(Some).map_err(|error| {
+        let reason = match error {
+            ConvtimeError::Invalid => "expected a time such as 90, 30s or 1m30s",
+            ConvtimeError::TooLarge => "too large",
+        };
+        anyhow::anyhow!("Invalid {option} value '{value}' at line {line_number}: {reason}")
+    })
+}
 
 /// Parse connection-related SSH configuration options
 pub(super) fn parse_connection_option(
@@ -34,13 +52,9 @@ pub(super) fn parse_connection_option(
             if args.is_empty() {
                 anyhow::bail!("ServerAliveInterval requires a value at line {line_number}");
             }
-            let interval: u32 = args[0].parse().with_context(|| {
-                format!(
-                    "Invalid ServerAliveInterval value '{}' at line {}",
-                    args[0], line_number
-                )
-            })?;
-            host.server_alive_interval = Some(interval);
+            if let Some(interval) = parse_time("ServerAliveInterval", &args[0], line_number)? {
+                host.server_alive_interval = Some(interval);
+            }
         }
         "serveralivecountmax" => {
             if args.is_empty() {
@@ -58,18 +72,9 @@ pub(super) fn parse_connection_option(
             if args.is_empty() {
                 anyhow::bail!("ConnectTimeout requires a value at line {line_number}");
             }
-            // OpenSSH parses `none` to the unset value, so it does not occupy
-            // the option under first-match and a later block may still set it.
-            if args[0].eq_ignore_ascii_case("none") {
-                return Ok(());
+            if let Some(timeout) = parse_time("ConnectTimeout", &args[0], line_number)? {
+                host.connect_timeout = Some(timeout);
             }
-            let timeout: u32 = args[0].parse().with_context(|| {
-                format!(
-                    "Invalid ConnectTimeout value '{}' at line {}",
-                    args[0], line_number
-                )
-            })?;
-            host.connect_timeout = Some(timeout);
         }
         "connectionattempts" => {
             if args.is_empty() {
@@ -181,8 +186,22 @@ mod tests {
     }
 
     #[test]
-    fn connect_timeout_rejects_other_non_numeric_values() {
-        for value in ["never", "-1", "1m", ""] {
+    fn times_may_have_units_as_in_openssh() {
+        assert_eq!(parse_connect_timeout("30s").unwrap(), Some(30));
+        assert_eq!(parse_connect_timeout("1m30s").unwrap(), Some(90));
+        let config = crate::ssh::SshConfig::parse(
+            "Host a\n  ServerAliveInterval none\nHost *\n  ServerAliveInterval 2m\n",
+        )
+        .expect("valid ssh_config");
+        assert_eq!(
+            config.find_host_config("a").server_alive_interval,
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn connect_timeout_rejects_values_that_are_no_time() {
+        for value in ["never", "-1", "1x", "1 m", "99999999999", ""] {
             let error = parse_connect_timeout(value).expect_err(value);
             assert!(
                 error.to_string().contains("Invalid ConnectTimeout value"),

@@ -29,6 +29,7 @@ The Include directive allows loading configuration from external files, enabling
 - **Lexical Ordering:** Files matched by globs are processed in sorted order
 - **Recursive Includes:** Included files can themselves contain Include directives
 - **Relative Paths:** They start at `~/.ssh` for `~/.ssh/config` and for `-F` files, and at `/etc/ssh` for the system-wide file, also in nested files (`IncludeContext::anchor`), as in `readconf.c` of OpenSSH. With several hosts, the directory of the `-F` file was used before. `warn_about_former_match` reports a path that only matches there
+- **Tokens:** With several hosts, `expand_include_percent` replaces the tokens that depend on the destination by `*`. If the result matches a file, the load fails, because the settings of these files could not be applied to the right hosts
 - **Tilde Expansion:** `~` expands to user home directory
 - **Environment Variables:** Supports `${VAR}` expansion in paths
 
@@ -83,7 +84,8 @@ The Match directive provides conditional configuration based on connection crite
 - `user <pattern>` - Match remote username
 - `localuser <pattern>` - Match local username (auto-detected via `whoami`)
 - `exec <command>` - Match based on command exit status
-- `all` - Matches all connections
+- `final`, `canonical` - Match in the second pass
+- `all` - Matches all connections. It stands alone or directly after `final` or `canonical`, as in OpenSSH
 
 **Condition Logic:**
 - Multiple conditions use AND semantics (all must match)
@@ -122,6 +124,7 @@ The exec condition executes commands, requiring security measures:
 - **Variable Expansion:** Supports %h (hostname), %u (user), %l (local user)
 - **Environment:** Sets SSH_MATCH_* environment variables
 - **Logging:** All exec commands are logged for audit
+- **Several hosts:** The command runs without a shell and with the blocked patterns below. `warn_about_direct_exec` reports each command that is refused or has shell syntax once, when its condition is evaluated. With one destination, the shell runs it as in OpenSSH
 
 Blocked patterns in exec commands:
 ```rust

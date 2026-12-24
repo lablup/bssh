@@ -32,6 +32,25 @@ fn list_mode(values: &[String]) -> (ListMode, Vec<&str>) {
     (mode, names)
 }
 
+/// Algorithms of OpenSSH that bssh does not implement. A list may name them, as
+/// the ones of Linux distributions do, but they are never offered. Any other
+/// unknown name is an error, as in OpenSSH.
+const NOT_IMPLEMENTED: &[&str] = &[
+    "3des-cbc",
+    "hmac-md5",
+    "hmac-md5-96",
+    "hmac-md5-96-etm@openssh.com",
+    "hmac-md5-etm@openssh.com",
+    "hmac-sha1-96",
+    "hmac-sha1-96-etm@openssh.com",
+    "umac-128-etm@openssh.com",
+    "umac-128@openssh.com",
+    "umac-64-etm@openssh.com",
+    "umac-64@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
 fn expand_supported<T: Clone + PartialEq>(
     kind: &str,
     names: &[&str],
@@ -47,6 +66,10 @@ fn expand_supported<T: Clone + PartialEq>(
             .cloned()
             .collect::<Vec<_>>();
         if matches.is_empty() {
+            if NOT_IMPLEMENTED.iter().any(|name| pattern.matches(name)) {
+                tracing::debug!("Skipping {kind} '{configured}', which bssh does not implement");
+                continue;
+            }
             return Err(unsupported(
                 kind,
                 configured,
@@ -433,6 +456,32 @@ mod tests {
 
         let error = resolve_macs(&[String::from("-*")]).unwrap_err();
         assert!(error.contains("selects no supported algorithms"));
+    }
+
+    #[test]
+    fn algorithms_that_only_openssh_has_are_skipped() {
+        let list = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let macs = [
+            "umac-128-etm@openssh.com",
+            "hmac-sha2-256",
+            "umac-128@openssh.com",
+        ];
+        assert_eq!(resolve_macs(&list(&macs)).unwrap(), [mac::HMAC_SHA256]);
+        let ciphers = resolve_ciphers(&list(&["3des-cbc", "aes256-ctr"])).unwrap();
+        assert_eq!(ciphers, [cipher::AES_256_CTR]);
+        for policy in ["+umac-64@openssh.com", "-umac-*", "^hmac-md5"] {
+            let resolved = resolve_macs(&list(&[policy])).unwrap();
+            assert_eq!(resolved, russh::Preferred::DEFAULT.mac.as_ref(), "{policy}");
+        }
+
+        // Nothing is left, or the name does not exist.
+        assert!(resolve_macs(&list(&["umac-64@openssh.com"])).is_err());
+        assert!(resolve_macs(&list(&["umac-65@openssh.com", "hmac-sha1"])).is_err());
     }
 
     #[test]

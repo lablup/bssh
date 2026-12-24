@@ -347,8 +347,9 @@ async fn process_file_with_includes(
             for pattern in patterns {
                 let expanded_environment =
                     expand_include_environment(&pattern).with_context(position)?;
-                let expanded_pattern = expand_include_percent(&expanded_environment, expansion)
-                    .with_context(position)?;
+                let (expanded_pattern, needs_destination) =
+                    expand_include_percent(&expanded_environment, expansion)
+                        .with_context(position)?;
                 let resolved_files = resolve_include_pattern(&expanded_pattern, context)
                     .await
                     .with_context(|| {
@@ -359,6 +360,15 @@ async fn process_file_with_includes(
                             escape_path(file_path)
                         )
                     })?;
+                if needs_destination && !resolved_files.is_empty() {
+                    // Without these files, a jump host or a strict check of a
+                    // host could be missing.
+                    let error = anyhow::anyhow!(
+                        "Include '{}' has a different file for each host, which only works with one destination. Put the settings into Host blocks, or use another file with -F",
+                        escape_field(&pattern)
+                    );
+                    return Err(error.context(position()));
+                }
 
                 if resolved_files.is_empty() {
                     context
@@ -566,6 +576,13 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
 }
 
 fn update_expansion_state(line: &str, state: &mut IncludeExpansionState) -> Result<()> {
+    // Quotes in other lines, such as comments, do not have to be complete.
+    if !matches!(
+        split_keyword(line).0.as_str(),
+        "hostname" | "user" | "port" | "hostkeyalias" | "proxyjump"
+    ) {
+        return Ok(());
+    }
     let (keyword, args) = split_directive(line, 0)?;
     if keyword == "hostname" && !state.hostname_obtained {
         let value = args.first().context("HostName requires a value")?;
@@ -592,10 +609,17 @@ fn update_expansion_state(line: &str, state: &mut IncludeExpansionState) -> Resu
     Ok(())
 }
 
-fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Result<String> {
-    let Some(original) = state.original_hostname.as_deref() else {
-        return Ok(pattern.to_string());
-    };
+/// The tokens whose values depend on the destination.
+const DESTINATION_TOKENS: [char; 7] = ['C', 'h', 'j', 'k', 'n', 'p', 'r'];
+
+/// Expand the tokens of an Include path.
+///
+/// Without a destination, each token that depends on one becomes `*`, and the
+/// second value is true. The result then matches the files of all destinations.
+fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Result<(String, bool)> {
+    let original = state.original_hostname.as_deref().unwrap_or_default();
+    let has_destination = state.original_hostname.is_some();
+    let mut needs_destination = false;
     let context = super::match_directive::MatchContext::with_original_hostname(
         state
             .effective_hostname
@@ -619,16 +643,22 @@ fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Resul
             output.push('%');
             continue;
         }
+        if !has_destination && DESTINATION_TOKENS.contains(&token) {
+            output.push('*');
+            needs_destination = true;
+            continue;
+        }
         let value = context
             .variables
             .get(&token.to_string())
             .with_context(|| format!("Unsupported Include percent token: %{token}"))?;
         output.push_str(value);
     }
-    Ok(output)
+    Ok((output, needs_destination))
 }
 
-fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
+/// The keyword of a line in lower case, and what follows it.
+fn split_keyword(line: &str) -> (String, &str) {
     let line = line.trim();
     let boundary = line
         .char_indices()
@@ -639,10 +669,12 @@ fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String
             line[index + delimiter.len_utf8()..].trim_start(),
         )
     });
-    Ok((
-        keyword.to_ascii_lowercase(),
-        super::value::tokenize(remainder, line_number)?,
-    ))
+    (keyword.to_ascii_lowercase(), remainder)
+}
+
+fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
+    let (keyword, remainder) = split_keyword(line);
+    Ok((keyword, super::value::tokenize(remainder, line_number)?))
 }
 
 fn expand_include_environment(pattern: &str) -> Result<String> {
@@ -1100,7 +1132,10 @@ mod tests {
         let expanded = expand_include_percent("%h-%n-%r-%p-%k-%j-%%", &state).unwrap();
         assert_eq!(
             expanded,
-            "effective.example-alias-deploy-2200-key-alias-jump-%"
+            (
+                "effective.example-alias-deploy-2200-key-alias-jump-%".to_string(),
+                false
+            )
         );
         assert!(expand_include_percent("%Z", &state).is_err());
     }

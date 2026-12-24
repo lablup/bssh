@@ -198,7 +198,11 @@ impl ParallelExecutor {
         self
     }
 
-    /// Set SSH config for ProxyJump directive resolution.
+    /// Set the SSH config that gives each node its ProxyJump and its session
+    /// settings, such as `RequestTTY`.
+    ///
+    /// `StrictHostKeyChecking` and the other settings of the connection itself
+    /// come only from [`Self::with_ssh_connection_config_resolver`].
     pub fn with_ssh_config(mut self, ssh_config: Option<SshConfig>) -> Self {
         self.ssh_config = ssh_config;
         self

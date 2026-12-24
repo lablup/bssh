@@ -17,7 +17,7 @@
 //! This module handles finding matching host configurations and merging them
 //! according to SSH configuration precedence rules, including Match blocks.
 
-use super::match_directive::MatchContext;
+use super::match_directive::{MatchCondition, MatchContext};
 use super::pattern::matches_host_pattern;
 use super::types::{ConfigBlock, ConfigPass, SshHostConfig};
 use std::path::PathBuf;
@@ -177,15 +177,21 @@ fn conditions_match(
 }
 
 pub(super) fn requests_final_pass(hosts: &[SshHostConfig]) -> bool {
-    hosts.iter().any(|config| {
-        (match &config.block_type {
-            Some(ConfigBlock::Match(conditions)) => conditions.iter().any(requests_final),
-            _ => false,
-        }) || config.scope_guards.iter().any(|guard| match guard {
-            ConfigBlock::Match(conditions) => conditions.iter().any(requests_final),
+    has_match_condition(hosts, MatchCondition::requests_final_pass)
+}
+
+/// Whether `test` is true for a condition of any block, applicable or not.
+pub(super) fn has_match_condition(
+    hosts: &[SshHostConfig],
+    test: impl Fn(&MatchCondition) -> bool,
+) -> bool {
+    hosts
+        .iter()
+        .flat_map(|config| config.block_type.iter().chain(&config.scope_guards))
+        .any(|block| match block {
+            ConfigBlock::Match(conditions) => conditions.iter().any(&test),
             ConfigBlock::Host(_) => false,
         })
-    })
 }
 
 pub(super) fn requests_final_pass_for_host(hosts: &[SshHostConfig], hostname: &str) -> bool {
@@ -204,10 +210,6 @@ fn canonicalization_requested(config: &SshHostConfig) -> bool {
                 "yes" | "true" | "always"
             )
         })
-}
-
-fn requests_final(condition: &super::match_directive::MatchCondition) -> bool {
-    condition.requests_final_pass()
 }
 
 fn scopes_match(

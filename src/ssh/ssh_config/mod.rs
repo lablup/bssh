@@ -257,6 +257,12 @@ impl SshConfig {
             .any(|host| !host.unimplemented_option_sources.is_empty())
     }
 
+    /// Whether any block, applicable or not, has a `Match exec` that works only
+    /// with a shell.
+    pub(crate) fn has_match_that_needs_shell(&self) -> bool {
+        resolver::has_match_condition(&self.hosts, match_directive::MatchCondition::needs_shell)
+    }
+
     /// Parse the content of the file `path`, as [`Self::load_from_file`] does.
     pub async fn parse_from_file_with_content(path: &Path, content: &str) -> Result<Self> {
         let mut reported_diagnostics = HashSet::new();

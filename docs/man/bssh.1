@@ -397,7 +397,8 @@ Minimum value is 1 second. Without this option, the ssh_config ConnectTimeout
 of the destination (or of each jump host) applies, else 30 seconds.
 ConnectTimeout 0 in ssh_config (or -o ConnectTimeout=0) means no bssh-side
 timeout, leaving the operating system's TCP connect timeout;
-ConnectTimeout none is treated as unset.
+ConnectTimeout none is treated as unset. ssh_config also takes times such as 30s
+and 1m.
 .br
 This option is useful for:
 .RS
@@ -705,6 +706,17 @@ wherever that file is, and at /etc/ssh in /etc/ssh/ssh_config. This also applies
 to the files they include. With several hosts, bssh used to look beside the
 .B \-F
 file. It prints a warning if a path only matches there.
+
+With several hosts (\-H, \-\-cluster, pdsh mode), an Include path with a token that
+depends on the host (%C, %h, %j, %k, %n, %p, %r) is an error if it matches a
+file. Use Host blocks instead. Other tokens, such as %d, work.
+.B Match exec
+runs its command without a shell. If the command needs one, or is blocked, bssh
+prints a warning, because the settings of the block may not apply.
+
+Lists such as Ciphers and MACs may name algorithms that only OpenSSH implements,
+for example umac-128-etm@openssh.com. bssh never offers these. A list without any
+algorithm that bssh supports is an error, and so is an unknown name.
 
 In addition to standard SSH configuration directives, bssh supports advanced options for
 certificate-based authentication and port forwarding control:

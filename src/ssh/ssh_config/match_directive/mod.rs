@@ -19,8 +19,10 @@
 
 use anyhow::{Context, Result};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
+use super::diagnostic::escape_field;
 use super::pattern::matches_host_pattern;
 
 mod exec;
@@ -342,15 +344,33 @@ impl MatchCondition {
         if conditions.is_empty() {
             anyhow::bail!("Match directive requires at least one condition at line {line_number}");
         }
-        if conditions.iter().any(|condition| {
-            matches!(condition, MatchCondition::All)
-                || matches!(condition, MatchCondition::Negated(inner) if matches!(inner.as_ref(), MatchCondition::All))
-        }) && (conditions.len() != 1 || !matches!(conditions[0], MatchCondition::All))
+        if conditions
+            .iter()
+            .any(|condition| matches!(condition.attribute(), MatchCondition::All))
         {
-            anyhow::bail!("Match all must appear alone and non-negated at line {line_number}");
+            let is_valid = match conditions.as_slice() {
+                [MatchCondition::All] => true,
+                [pass, MatchCondition::All] => matches!(
+                    pass.attribute(),
+                    MatchCondition::Final | MatchCondition::Canonical
+                ),
+                _ => false,
+            };
+            anyhow::ensure!(
+                is_valid,
+                "Match all must be non-negated, and alone or after final or canonical, at line {line_number}"
+            );
         }
 
         Ok(conditions)
+    }
+
+    /// The condition without its negation.
+    fn attribute(&self) -> &Self {
+        match self {
+            Self::Negated(condition) => condition,
+            condition => condition,
+        }
     }
 
     /// Check if this condition matches the given context
@@ -372,7 +392,10 @@ impl MatchCondition {
                 Ok(matches_host_pattern(&context.local_user, patterns))
             }
             MatchCondition::Exec(command) => match context.exec_policy {
-                ExecPolicy::Direct => exec::execute_match_command_direct(command, context),
+                ExecPolicy::Direct => {
+                    warn_about_direct_exec(command);
+                    exec::execute_match_command_direct(command, context)
+                }
                 ExecPolicy::TrustedShell => execute_match_command(command, context),
             },
             MatchCondition::All => {
@@ -384,8 +407,32 @@ impl MatchCondition {
         }
     }
 
+    /// Whether this is a command that works only with a shell.
+    pub(crate) fn needs_shell(&self) -> bool {
+        matches!(self.attribute(), Self::Exec(command) if exec::direct_exec_problem(command).is_some())
+    }
+
     pub(crate) fn requests_final_pass(&self) -> bool {
         matches!(self, MatchCondition::Final)
+    }
+}
+
+/// Say once if a block may be missing because `command` runs without a shell.
+fn warn_about_direct_exec(command: &str) {
+    static REPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    let Some(problem) = exec::direct_exec_problem(command) else {
+        return;
+    };
+    let is_new = REPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(command.to_string());
+    if is_new {
+        crate::warningln!(
+            "Warning: Match exec '{}' does not work with several hosts: {problem}. The settings of its block may not apply",
+            escape_field(command)
+        );
     }
 }
 
@@ -456,6 +503,27 @@ mod tests {
         let conditions =
             MatchCondition::parse_match_line("Match host *.example.com user admin", 1).unwrap();
         assert_eq!(conditions.len(), 2);
+
+        // `all` may follow `final` and `canonical`
+        for (line, pass) in [
+            ("Match final all", MatchCondition::Final),
+            ("Match canonical all", MatchCondition::Canonical),
+            (
+                "Match !final all",
+                MatchCondition::Negated(Box::new(MatchCondition::Final)),
+            ),
+        ] {
+            let conditions = MatchCondition::parse_match_line(line, 1).unwrap();
+            assert_eq!(conditions, [pass, MatchCondition::All], "{line}");
+        }
+        for line in [
+            "Match all final",
+            "Match final !all",
+            "Match final canonical all",
+            "Match final all host x",
+        ] {
+            assert!(MatchCondition::parse_match_line(line, 1).is_err(), "{line}");
+        }
 
         // Test all condition
         let conditions = MatchCondition::parse_match_line("Match all", 1).unwrap();

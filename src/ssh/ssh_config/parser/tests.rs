@@ -1248,6 +1248,21 @@ Host example.com
 }
 
 #[test]
+fn pubkey_authentication_accepts_the_binding_modes_of_openssh() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    for (value, expected) in [
+        ("yes", true),
+        ("unbound", true),
+        ("Host-Bound", true),
+        ("no", false),
+    ] {
+        let hosts = parse(&format!("Host a\n PubkeyAuthentication {value}\n")).unwrap();
+        assert_eq!(hosts[0].pubkey_authentication, Some(expected), "{value}");
+    }
+    assert!(parse("Host a\n PubkeyAuthentication bound\n").is_err());
+}
+
+#[test]
 fn test_parse_pubkey_accepted_algorithms() {
     let content = r#"
 Host example.com

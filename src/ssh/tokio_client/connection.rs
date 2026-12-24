@@ -872,8 +872,9 @@ impl SshConnectionConfigResolver {
         let Some(ssh_config) = self.ssh_config.as_ref() else {
             return;
         };
-        // Resolving a host may run `Match exec`, so do it only when needed.
-        if !ssh_config.has_unimplemented_options() {
+        // Resolving a host may run `Match exec`, so do it only when needed. The
+        // lookup itself reports a `Match exec` that needs a shell.
+        if !ssh_config.has_unimplemented_options() && !ssh_config.has_match_that_needs_shell() {
             return;
         }
         let mut jump_hosts = std::collections::BTreeSet::new();

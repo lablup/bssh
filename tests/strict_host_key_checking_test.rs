@@ -321,6 +321,27 @@ async fn a_match_block_for_the_user_selects_the_value() {
     }
 }
 
+/// If a cluster names no user, the `User` of ssh_config selects the blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_without_a_user_selects_the_block_of_the_configured_user() {
+    let network = Network::start("User careful", "User careful").await;
+    network.configure(
+        "Match originalhost 127.0.0.1,localhost\n User careful\nMatch user careful\n StrictHostKeyChecking yes",
+        "",
+        "",
+    );
+    let cluster = format!(
+        "clusters:\n  web:\n    nodes:\n      - 127.0.0.1:{}\n      - host: localhost\n        port: {}\n",
+        network.one.port, network.two.port
+    );
+    network.work.write_private("cluster.yaml", &cluster);
+    for mode in ["exec", "interactive", "download -r"] {
+        let (_, output) = network.run(mode, true, &[]).await;
+        let context = format!("{mode}: {output}");
+        assert_eq!(network.take_result(), [REFUSED, REFUSED], "{context}");
+    }
+}
+
 /// The value belongs to the name that was typed, the alias only to known_hosts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_key_alias_does_not_select_the_value() {
@@ -677,6 +698,128 @@ async fn missing_files_are_no_errors() {
         let (success, output) = network.run("exec", true, &options).await;
         assert!(success, "{output}");
     }
+}
+
+// --------------------------------------- valid files that must not be errors
+
+/// Files that Linux distributions install in `/etc/ssh/ssh_config.d`, and what
+/// they include. They must neither stop a run nor lose their settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_linux_distributions_apply_to_all_hosts() {
+    let network = Network::start("", "").await;
+    let system = "Include stock/*.conf\nHost *\n    SendEnv LANG LC_*\n    HashKnownHosts no\n";
+    // From systemd. The comment has a quote.
+    let systemd = "Host unix/* unix,* vsock/* vsock,*\n        ProxyCommand /usr/lib/systemd/systemd-ssh-proxy %h %p\n        ProxyUseFdpass yes\n        CheckHostIP no\n\n        # Make sure we don't try to authenticate with GSSAPI\n        GSSAPIAuthentication no\n";
+    let redhat = "Match final all\n\t# Follow system-wide Crypto Policy, if defined:\n\tInclude policy\n\n\tGSSAPIAuthentication yes\n\tForwardX11Trusted yes\n";
+    let policy = "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr\nMACs hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,umac-128@openssh.com,hmac-sha2-512\nGSSAPIKeyExchange no\nKexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256\nCASignatureAlgorithms ecdsa-sha2-nistp256,sk-ecdsa-sha2-nistp256@openssh.com,ssh-ed25519,rsa-sha2-256,rsa-sha2-512\nRequiredRSASize 2048\n";
+    let config = fs::read_to_string(network.work.root.join(".ssh/config")).unwrap();
+    fs::create_dir(network.work.root.join(".ssh/stock")).unwrap();
+    for (name, content) in [
+        (".ssh/config", &format!("Include system\n{config}")),
+        (".ssh/system", &system.to_string()),
+        (".ssh/stock/20-systemd-ssh-proxy.conf", &systemd.to_string()),
+        (".ssh/stock/50-redhat.conf", &redhat.to_string()),
+    ] {
+        network.work.write_private(name, content);
+    }
+    for (last, expected) in [("", STORED), ("StrictHostKeyChecking yes\n", REFUSED)] {
+        network
+            .work
+            .write_private(".ssh/policy", &format!("{policy}{last}"));
+        for from_cluster in [false, true] {
+            let (_, output) = network.run("exec", from_cluster, &[]).await;
+            assert_eq!(network.take_result(), [expected; 2], "{output}");
+        }
+        let (_, output) = network.run_args(&["one", "true"]).await;
+        assert_eq!(network.take_result()[0], expected, "{output}");
+    }
+}
+
+// ------------------------- settings that several hosts cannot have completely
+
+/// `%h` and similar tokens have no value before the hosts are known. The others
+/// do, so `%d` works.
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_of_an_include_path_do_not_lose_the_file() {
+    let network = Network::start("", "").await;
+    let config = fs::read_to_string(network.work.root.join(".ssh/config")).unwrap();
+    fs::create_dir(network.work.root.join(".ssh/hosts")).unwrap();
+    let include = |path: &str| {
+        let config = format!("\nInclude {path}\n{config}");
+        network.work.write_private(".ssh/config", &config);
+    };
+    let strict = "StrictHostKeyChecking yes\n";
+    network.work.write_private(".ssh/extra", strict);
+    network.work.write_private(".ssh/100%", strict);
+    for path in ["%d/.ssh/extra", "100%%"] {
+        include(path);
+        for from_cluster in [false, true] {
+            let (_, output) = network.run("exec", from_cluster, &[]).await;
+            let context = format!("{path}: {output}");
+            assert_eq!(network.take_result(), [REFUSED; 2], "{context}");
+        }
+    }
+
+    // Nothing is lost while there is no file.
+    include("hosts/%h");
+    let (_, output) = network.run("exec", false, &[]).await;
+    assert_eq!(network.take_result(), [STORED; 2], "{output}");
+    network.work.write_private(".ssh/hosts/one", strict);
+    for (path, message) in [
+        ("hosts/%h", "one destination"),
+        ("hosts/%Z", "%Z"),
+        ("hosts/one%", "Incomplete"),
+    ] {
+        include(path);
+        for (mode, from_cluster) in [("exec", false), ("exec", true), ("pdsh", false)] {
+            let (success, output) = network.run(mode, from_cluster, &[]).await;
+            let context = format!("{path}: {output}");
+            assert_eq!(network.take_result(), [REFUSED; 2], "{context}");
+            assert!(!success, "{context}");
+            for part in ["/.ssh/config, line 2", message] {
+                assert!(output.contains(part), "{part:?} in {context}");
+            }
+        }
+    }
+    include("hosts/%h");
+    let (_, output) = network.run_args(&["one", "true"]).await;
+    assert_eq!(network.take_result()[0], REFUSED, "{output}");
+}
+
+/// Several hosts have no shell for `Match exec`. A block that is lost for this
+/// reason is reported once, and only if the condition was needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_match_exec_that_needs_a_shell_is_a_warning_with_several_hosts() {
+    let network = Network::start("", "").await;
+    for (condition, warned) in [
+        ("originalhost one,127.0.0.1 exec \"true | cat\"", true),
+        ("originalhost one,127.0.0.1 exec \"/bin/sh -c true\"", true),
+        ("originalhost one,127.0.0.1 exec \"test -d $HOME\"", true),
+        ("originalhost one,127.0.0.1 exec \"test -d ~\"", true),
+        ("originalhost one,127.0.0.1 exec \"! false\"", true),
+        ("originalhost one,127.0.0.1 exec \"test a = '$b'\"", false),
+        ("originalhost one,127.0.0.1 exec \"false\"", false),
+        ("originalhost other exec \"true | cat\"", false),
+    ] {
+        let block = format!("Match {condition}\n StrictHostKeyChecking yes");
+        network.configure(&block, "", "");
+        for from_cluster in [false, true] {
+            let (_, output) = network.run("exec", from_cluster, &[]).await;
+            let context = format!("{condition}: {output}");
+            assert_eq!(network.take_result(), [STORED; 2], "{context}");
+            let count = output.matches("Warning: Match exec").count();
+            assert_eq!(count, usize::from(warned), "{context}");
+        }
+    }
+    // One destination has a shell.
+    network.configure(
+        "Match originalhost one exec \"true | cat\"\n StrictHostKeyChecking yes",
+        "",
+        "",
+    );
+    let (_, output) = network.run_args(&["one", "true"]).await;
+    assert_eq!(network.take_result()[0], REFUSED, "{output}");
+    assert!(!output.contains("Match exec"), "{output}");
 }
 
 // ------------------------------------------------------------ system-wide file
