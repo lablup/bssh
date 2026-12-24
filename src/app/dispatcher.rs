@@ -701,6 +701,9 @@ async fn handle_control_master(
     };
     let mut ssh_client = SshClient::new(node.host.clone(), node.port, node.username.clone());
     let client = ssh_client.connect_authenticated(&connection).await?;
+    if !control.session_policy.forward_agent {
+        client.deny_agent_forwarding();
+    }
     let bootstrap_session = !control.fork_after_authentication
         && control.policy.persist.is_enabled()
         && background_worker.is_some();

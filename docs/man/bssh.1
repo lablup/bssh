@@ -92,7 +92,7 @@ A session on a master keeps its command, subsystem,
 and
 .BR SetEnv .
 .B \-A
-forwards the agent of the master. Options for the connection and the login, such as
+forwards the agent of the master, if the master was started with it, and otherwise gives a warning. Options for the connection and the login, such as
 .B \-i
 or
 .BR \-c ,
@@ -225,7 +225,8 @@ and a letter for a control character, or
 .BR none .
 Equivalent to the
 .I EscapeChar
-SSH configuration directive.
+SSH configuration directive. Input from a pipe or a file is passed on unchanged, also with
+.BR \-tt .
 
 .TP
 .BR \-T
@@ -600,6 +601,9 @@ or accept SUDO_PROMPT
 .IP \[bu] 2
 .B sudo \-p
 with another text: use a text with "[sudo]" in it. This option wins over SUDO_PROMPT, so bssh does not answer such a question at all on a server that accepts the variable
+.IP \[bu] 2
+.B passprompt
+in sudoers with a text of its own, on a server that does not accept SUDO_PROMPT: put "[sudo]" into that text
 .IP \[bu] 2
 A PAM module with a question of its own, for example of Kerberos: set
 .B Defaults passprompt_override

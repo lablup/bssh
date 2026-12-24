@@ -185,6 +185,9 @@ pub enum ControlResponseKind {
         /// Whether the master understands [`ControlMessage::Resize`].
         #[serde(default)]
         resizes: bool,
+        /// The session asked for the agent, and the master does not forward it.
+        #[serde(default)]
+        without_agent: bool,
     },
     ExitStatus {
         session_id: u64,
@@ -362,7 +365,8 @@ mod tests {
             serde_json::from_value::<ControlResponseKind>(opened).unwrap(),
             ControlResponseKind::SessionOpened {
                 session_id: 3,
-                resizes: false
+                resizes: false,
+                without_agent: false,
             }
         );
     }

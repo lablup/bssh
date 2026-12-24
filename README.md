@@ -165,7 +165,7 @@ The escape character, `~` by default, starts these commands at the beginning of 
 | `~?`   | List these commands |
 | `~~`   | Send one `~` |
 
-Choose another character with `-e` or `EscapeChar`, for example `-e ^A`, or turn it off with `-e none`. The other escape commands of OpenSSH are not supported.
+Choose another character with `-e` or `EscapeChar`, for example `-e ^A`, or turn it off with `-e none`. It only counts on the local terminal: input from a pipe or a file is passed on unchanged, also with `-tt`, while `ssh` obeys `~.` there. The other escape commands of OpenSSH are not supported.
 
 With several hosts or `--output-dir`, remote terminals get no input, and what is typed meanwhile is neither shown nor passed on.
 
@@ -222,7 +222,7 @@ What options do when a master is already running:
 |---------|--------|
 | `-M`, `ControlMaster=yes` | Makes its own connection and does not share it, with the message `ControlSocket PATH already exists, disabling multiplexing` |
 | Command, `-s`, `-n`, `-t`, `-T`, `-f`, `RemoteCommand`, `SessionType`, `SendEnv`, `SetEnv` | As without a master |
-| `-A` | Forwards the agent of the master |
+| `-A`, `ForwardAgent` | Forwards the agent of the master, if the master was started with it. Otherwise, bssh prints a warning and the session has no agent |
 | `-L`, `-R`, `-D` | Added to the master, until it ends or `-O cancel` removes them. If that fails, bssh prints a warning and makes its own connection. A master with `ControlMaster ask` asks first |
 | `-W` | Makes its own connection and never becomes a master |
 | `--sudo-password`, `--output-dir` with a command | Makes its own connection and does not become a master. An error with `-O proxy` |
@@ -896,6 +896,7 @@ If sudo is not recognized:
 
 - A script that calls sudo where it asks `Password:`: start it with `sudo -v && ./script.sh`, or accept `SUDO_PROMPT`
 - `sudo -p TEXT` with another text: use a text with `[sudo]` in it. This option wins over `SUDO_PROMPT`, so bssh does not answer such a question at all on a server that accepts the variable
+- `passprompt` in sudoers with a text of its own, on a server that does not accept `SUDO_PROMPT`: put `[sudo]` into that text
 - A PAM module with a question of its own, for example of Kerberos: set `Defaults passprompt_override` in sudoers
 
 **Environment Variable Alternative:**

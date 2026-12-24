@@ -2009,6 +2009,8 @@ impl ConnectionInfoState {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AgentForwardingState {
     active_leases: Arc<AtomicUsize>,
+    /// No session may have the agent.
+    is_denied: Arc<AtomicBool>,
     socket_path: Arc<Mutex<Option<String>>>,
     session_binding: Arc<Mutex<Option<russh::keys::agent::AgentSessionBinding>>>,
 }
@@ -2924,13 +2926,28 @@ impl Client {
         self.fatal_transport.take_error().unwrap_or(fallback)
     }
 
+    /// Never forward the agent on this connection, whatever a session asks for.
+    /// For a control master without `ForwardAgent`.
+    pub fn deny_agent_forwarding(&self) {
+        self.agent_forwarding
+            .is_denied
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether a session that asks for the agent gets it.
+    pub(crate) fn may_forward_agent(&self) -> bool {
+        !self.agent_forwarding.is_denied.load(Ordering::Acquire)
+            && !self.connection_info.has_changed_key()
+    }
+
     /// Request OpenSSH agent forwarding on a session channel.
     ///
     /// Permission becomes visible to the connection handler
     /// before the request is sent, so a server response cannot race the opt-in.
     /// The returned lease revokes that session's permission when dropped.
     ///
-    /// `None` if the host key has changed. The session goes on without the agent.
+    /// `None` if the host key has changed or [`Self::deny_agent_forwarding`] was
+    /// called. The session goes on without the agent.
     pub(crate) async fn request_agent_forwarding(
         &self,
         channel: &russh::Channel<russh::client::Msg>,
@@ -2939,6 +2956,9 @@ impl Client {
             crate::utils::diagnostics::write_line_once(
                 "Agent forwarding is disabled to avoid man-in-the-middle attacks.",
             );
+            return Ok(None);
+        }
+        if !self.may_forward_agent() {
             return Ok(None);
         }
         self.agent_forwarding

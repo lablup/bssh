@@ -413,3 +413,38 @@ async fn a_master_that_asks_also_asks_about_forwardings() {
     let asked = std::fs::read_to_string(questions).unwrap();
     assert_eq!(asked.matches(&question).count(), 2, "{asked}");
 }
+
+/// As in OpenSSH, both the client and the master have to want it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_is_only_forwarded_if_the_master_allows_it() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let print = "echo \"agent=${SSH_AUTH_SOCK:+yes}\"";
+    let new = setup.path("new");
+    for (master, expected) in [
+        ("ForwardAgent=no", "agent=\n"),
+        ("ForwardAgent=yes", "agent=yes\n"),
+    ] {
+        setup.start_master(&["-M", "-o", master], &[]).await;
+        let (output, _) = setup.share(&["here", print], "").await;
+        assert_eq!(stdout(&output), "agent=\n", "{output:?}");
+        assert_eq!(stderr(&output), "", "{output:?}");
+        let (output, logins) = setup.share(&["-A", "here", print], "").await;
+        assert_eq!(stdout(&output), expected, "{master}: {output:?}");
+        assert_eq!(logins, 0);
+        assert_eq!(
+            stderr(&output).contains("does not forward the agent"),
+            master == "ForwardAgent=no",
+            "{master}: {output:?}"
+        );
+        let exit = ["-S", &setup.socket(), "-O", "exit", "here"];
+        run(setup.work.command(&exit), "").await;
+        wait_until(|| std::fs::symlink_metadata(setup.socket()).is_err());
+
+        // Its first session is one of its own.
+        let first = ["-M", "-o", master, "-S", &new, "here", print];
+        let output = run(setup.work.command(&first), "").await;
+        assert_eq!(stdout(&output), expected, "{master}: {output:?}");
+    }
+}

@@ -15,6 +15,8 @@ pub enum Refusal {
     ByServer,
     /// The master has just ended.
     ByEndOfMaster,
+    /// The master has to ask the user first, and cannot.
+    WithoutQuestion,
 }
 
 impl fmt::Display for Refusal {
@@ -22,6 +24,9 @@ impl fmt::Display for Refusal {
         f.write_str(match self {
             Self::ByServer => "The server refuses more sessions on the shared connection",
             Self::ByEndOfMaster => "The control master ended before the session started",
+            Self::WithoutQuestion => {
+                "The control master could not ask whether to allow the session"
+            }
         })
     }
 }
@@ -95,6 +100,9 @@ mod unix {
 
     /// The code of the error that a master sends for [`Refusal::ByServer`].
     const SESSION_REFUSED: &str = "session_refused";
+    /// The error code if `ControlMaster ask` has nobody to ask.
+    const CANNOT_ASK: &str = "cannot_ask";
+    const PERMISSION_DENIED: &str = "permission_denied";
 
     /// The code of the error that a master sends for a session without an exit
     /// status.
@@ -360,10 +368,22 @@ mod unix {
                 ControlResponseKind::SessionOpened {
                     session_id,
                     resizes,
-                } => (session_id, resizes),
+                    without_agent,
+                } => {
+                    if without_agent {
+                        crate::diagnosticln!(
+                            "Warning: the control master does not forward the agent. Start it with -A, or use another connection with -S none."
+                        );
+                    }
+                    (session_id, resizes)
+                }
                 ControlResponseKind::Error { code, message } if code == SESSION_REFUSED => {
                     tracing::debug!("The shared connection takes no more sessions: {message}");
                     return Ok(PreparedSession::Refused(Refusal::ByServer));
+                }
+                ControlResponseKind::Error { code, message } if code == CANNOT_ASK => {
+                    tracing::debug!("The control master gives no permission: {message}");
+                    return Ok(PreparedSession::Refused(Refusal::WithoutQuestion));
                 }
                 ControlResponseKind::Error { code, message } => {
                     anyhow::bail!(shared_session_failed(format_args!(
@@ -818,14 +838,11 @@ mod unix {
             }
             ControlOperation::OpenSession(session) => {
                 let is_bootstrap = bootstrap_session.swap(false, Ordering::AcqRel);
-                if !is_bootstrap && !is_permitted(&permission, "Allow shared SSH session").await? {
-                    return send_error(
-                        &mut stream,
-                        request.request_id,
-                        "permission_denied",
-                        "control master did not approve the shared session",
-                    )
-                    .await;
+                if !is_bootstrap {
+                    let answer = is_permitted(&permission, "Allow shared SSH session").await;
+                    if let Some((code, message)) = denial(answer, "the shared session") {
+                        return send_error(&mut stream, request.request_id, code, &message).await;
+                    }
                 }
                 handle_remote_session(
                     stream,
@@ -844,37 +861,22 @@ mod unix {
                 forwards,
                 address_family,
             } => {
-                let question = match command {
-                    ControlCommand::Stop => Some("Stop sharing the SSH connection"),
-                    ControlCommand::Exit => Some("End the shared SSH connection"),
+                let end = |question| is_permitted(&permission, question);
+                let denied = match command {
+                    ControlCommand::Stop => {
+                        denial(end("Stop sharing the SSH connection").await, "its end")
+                    }
+                    ControlCommand::Exit => {
+                        denial(end("End the shared SSH connection").await, "its end")
+                    }
+                    ControlCommand::Forward => {
+                        let answer = may_forward(&permission, &approved_forwards, &forwards).await;
+                        denial(answer, "the forwardings")
+                    }
                     _ => None,
                 };
-                if let Some(question) = question {
-                    let refusal = match is_permitted(&permission, question).await {
-                        Ok(true) => None,
-                        Ok(false) => Some("control master did not approve its end".to_string()),
-                        Err(error) => Some(format!("{error:#}")),
-                    };
-                    if let Some(refusal) = refusal {
-                        return send_error(
-                            &mut stream,
-                            request.request_id,
-                            "permission_denied",
-                            &refusal,
-                        )
-                        .await;
-                    }
-                }
-                if matches!(command, ControlCommand::Forward)
-                    && !may_forward(&permission, &approved_forwards, &forwards).await?
-                {
-                    return send_error(
-                        &mut stream,
-                        request.request_id,
-                        "permission_denied",
-                        "control master did not approve the forwardings",
-                    )
-                    .await;
+                if let Some((code, message)) = denied {
+                    return send_error(&mut stream, request.request_id, code, &message).await;
                 }
                 if matches!(command, ControlCommand::Cancel) {
                     lock_approved(&approved_forwards).retain(|known| !forwards.contains(known));
@@ -1000,6 +1002,18 @@ mod unix {
             ForwardingDirective::Dynamic(value) => ("-D", value),
         };
         format!("{option} {}", escape_field(value))
+    }
+
+    /// The error code and the message for a request that is not permitted.
+    fn denial(is_permitted: Result<bool>, what: &str) -> Option<(&'static str, String)> {
+        match is_permitted {
+            Ok(true) => None,
+            Ok(false) => Some((
+                PERMISSION_DENIED,
+                format!("control master did not approve {what}"),
+            )),
+            Err(error) => Some((CANNOT_ASK, format!("{error:#}"))),
+        }
     }
 
     /// Asks `question` if the user wants to be asked. Takes the same turn as the
@@ -1216,6 +1230,7 @@ mod unix {
         let opened = ControlResponseKind::SessionOpened {
             session_id,
             resizes: true,
+            without_agent: session.policy.forward_agent && !client.may_forward_agent(),
         };
         if let Err(error) = send_response(&mut stream, request_id, opened).await {
             // The client has left. The server would keep the channel for it.

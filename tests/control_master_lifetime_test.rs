@@ -227,6 +227,18 @@ async fn a_master_that_asks_also_asks_about_its_end() {
         assert!(!output.status.success(), "{output:?}");
         assert!(stderr(&output).contains("could not ask"), "{output:?}");
     }
+    let forward = ["-O", "forward", "-L", "127.0.0.1:1:127.0.0.1:1", "here"];
+    let (output, _) = setup.share(&forward, "").await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr(&output).contains("could not ask"), "{output:?}");
+    // As in OpenSSH, a session then has its own connection.
+    let (output, logins) = setup.share(&["here", "echo own"], "").await;
+    assert_eq!(
+        (stdout(&output).as_str(), logins),
+        ("own\n", 1),
+        "{output:?}"
+    );
+    assert!(stderr(&output).contains("could not ask"), "{output:?}");
     let pid = master_at(&setup, &setup.socket()).await;
     kill(pid, Signal::SIGTERM).unwrap();
     wait_until(|| !Path::new(&setup.socket()).exists());

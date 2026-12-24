@@ -216,6 +216,10 @@ A shell, a command with `-t`, the first session of a control master and a sessio
 
 `exchange` also takes the answers of the server to the requests of the session, in their order. A refused command, shell or subsystem ends the session. So does a refused terminal that the user asked for (`SessionPolicy::pty_required`). Otherwise the local terminal gets its mode back, also in a client of a control master, which the master tells with `ControlMessage::TerminalRefused`.
 
+A signal that ends a control master also removes its socket (`RemovalAtExit` in `ssh/control/socket.rs`), whether a session, a prompt or nothing holds the signal back. The handler compares the device and the inode first, so the socket of another master stays.
+
+With `-f` or `ControlPersist`, `app/background.rs` starts a worker for the login. The worker ends if the connection to the process that started it closes before the worker reports that it goes on alone, so a signal, also SIGKILL, ends the whole login as in OpenSSH, where it is one process.
+
 `SilentTerminal` only turns the echo off. It is used where remote terminals exist but nothing reads the input, as with several hosts.
 
 ### Performance Characteristics
