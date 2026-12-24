@@ -77,10 +77,10 @@ Key features:
 
 Hierarchical configuration system with multiple sources:
 
-1. Backend.AI environment variables (auto-detection)
-2. Current directory (`./config.yaml`)
-3. XDG config directory (`~/.config/bssh/config.yaml`)
-4. CLI specified path (via `--config` flag)
+1. CLI specified path (via `--config` flag), and then no other
+2. Backend.AI environment variables (auto-detection)
+3. Current directory (`./config.yaml`)
+4. XDG config directory (`$XDG_CONFIG_HOME/bssh/config.yaml` or `~/.config/bssh/config.yaml`)
 
 Features:
 - YAML format for human readability

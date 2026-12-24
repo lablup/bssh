@@ -26,12 +26,8 @@ async fn test_backendai_env_auto_detection() {
     let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "node1.ai");
     let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "main");
 
-    // Create a temporary directory for the test
-    let temp_dir = tempfile::tempdir().unwrap();
-    let nonexistent_path = temp_dir.path().join("nonexistent.yaml");
-
     // Load config with priority (should detect Backend.AI env)
-    let config = Config::load_with_priority(&nonexistent_path)
+    let config = Config::load_with_priority(None)
         .await
         .expect("Config should load with Backend.AI env");
 
@@ -80,12 +76,8 @@ async fn test_backendai_env_with_single_host() {
     // Explicitly remove ROLE to avoid contamination from previous tests
     let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
 
-    // Create a temporary directory for the test
-    let temp_dir = tempfile::tempdir().unwrap();
-    let nonexistent_path = temp_dir.path().join("nonexistent.yaml");
-
     // Load config
-    let config = Config::load_with_priority(&nonexistent_path)
+    let config = Config::load_with_priority(None)
         .await
         .expect("Config should load");
 
@@ -107,9 +99,13 @@ async fn test_no_backendai_env() {
     let _hosts = EnvGuard::remove("BACKENDAI_CLUSTER_HOSTS");
     let _host = EnvGuard::remove("BACKENDAI_CLUSTER_HOST");
     let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
+    // The files of the user who runs this do not matter.
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("HOME", home.path());
+    let _xdg = EnvGuard::remove("XDG_CONFIG_HOME");
 
     // Load config without Backend.AI env
-    let config = Config::load_with_priority(&std::path::PathBuf::from("nonexistent.yaml"))
+    let config = Config::load_with_priority(None)
         .await
         .expect("Config should load");
 

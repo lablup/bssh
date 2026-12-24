@@ -21,6 +21,8 @@ use jiff::ZonedDateTime;
 use std::collections::VecDeque;
 use tracing::Level;
 
+use crate::utils::env_vars;
+
 /// Default maximum number of log entries to keep in buffer
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 
@@ -128,12 +130,8 @@ impl LogBuffer {
     /// - Minimum: 1
     /// - Maximum: 10000 (MAX_ENTRIES_UPPER_BOUND)
     pub fn from_env() -> Self {
-        let max_entries = std::env::var(MAX_ENTRIES_ENV_VAR)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map(|v: usize| v.clamp(1, MAX_ENTRIES_UPPER_BOUND))
-            .unwrap_or(DEFAULT_MAX_ENTRIES);
-        Self::new(max_entries)
+        let max_entries = env_vars::number(MAX_ENTRIES_ENV_VAR, DEFAULT_MAX_ENTRIES, "a number");
+        Self::new(max_entries.clamp(1, MAX_ENTRIES_UPPER_BOUND))
     }
 
     /// Push a new log entry to the buffer

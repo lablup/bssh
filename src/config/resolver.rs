@@ -19,9 +19,10 @@ use anyhow::Result;
 use crate::jump::parser::bracket_ipv6;
 use crate::node::{Node, parse_node_spec};
 use crate::ssh::ssh_config::SshConfig;
+use crate::ssh::ssh_config::diagnostic::escape_path;
 
 use super::types::{Cluster, Config, JumpHostConfig, NodeConfig};
-use super::utils::{expand_env_vars, get_current_username};
+use super::utils::{expand_env_vars, expand_set_env_vars, get_current_username};
 
 /// A node with the `user` of the configuration, or else the local user.
 fn new_node(host: String, port: u16, user: Option<String>) -> Node {
@@ -41,25 +42,27 @@ impl Config {
             .get_cluster(cluster_name)
             .ok_or_else(|| anyhow::anyhow!("Cluster '{}' not found in configuration.\nAvailable clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.", cluster_name, self.clusters.keys().cloned().collect::<Vec<_>>().join(", ")))?;
 
+        let default_user = cluster
+            .defaults
+            .user
+            .as_ref()
+            .or(self.defaults.user.as_ref());
+        let default_port = cluster.defaults.port.or(self.defaults.port).unwrap_or(22);
+
         let mut nodes = Vec::new();
 
-        for node_config in &cluster.nodes {
+        for (index, node_config) in cluster.nodes.iter().enumerate() {
+            let expand = |text: &String| {
+                self.expand_in_cluster(cluster_name, &format!("node {}", index + 1), text)
+            };
             let node = match node_config {
                 NodeConfig::Simple(host) => {
-                    // Expand environment variables in host
-                    let expanded_host = expand_env_vars(host);
-
-                    let default_user = cluster
-                        .defaults
-                        .user
-                        .as_ref()
-                        .or(self.defaults.user.as_ref())
-                        .map(|u| expand_env_vars(u));
-
-                    let default_port = cluster.defaults.port.or(self.defaults.port).unwrap_or(22);
-
+                    let expanded_host = expand(host)?;
                     let spec = parse_node_spec(&expanded_host)?;
-                    let user = spec.user.map(str::to_string).or(default_user);
+                    let user = match spec.user {
+                        Some(user) => Some(user.to_string()),
+                        None => default_user.map(expand).transpose()?,
+                    };
 
                     new_node(
                         spec.host.to_string(),
@@ -70,19 +73,8 @@ impl Config {
                 NodeConfig::Detailed {
                     host, port, user, ..
                 } => {
-                    // Expand environment variables
-                    let expanded_host = expand_env_vars(host);
-
-                    let user = user
-                        .as_ref()
-                        .map(|u| expand_env_vars(u))
-                        .or_else(|| cluster.defaults.user.as_ref().map(|u| expand_env_vars(u)))
-                        .or_else(|| self.defaults.user.as_ref().map(|u| expand_env_vars(u)));
-
-                    let port = port
-                        .or(cluster.defaults.port)
-                        .or(self.defaults.port)
-                        .unwrap_or(22);
+                    let expanded_host = expand(host)?;
+                    let user = user.as_ref().or(default_user).map(expand).transpose()?;
 
                     let normalized_host = if expanded_host.starts_with('[') {
                         parse_node_spec(&expanded_host)?.host.to_string()
@@ -90,7 +82,7 @@ impl Config {
                         expanded_host
                     };
 
-                    new_node(normalized_host, port, user)
+                    new_node(normalized_host, port.unwrap_or(default_port), user)
                 }
             };
 
@@ -98,6 +90,55 @@ impl Config {
         }
 
         Ok(nodes)
+    }
+
+    /// Expand the variables in `text`, which is at `place` in a cluster that is
+    /// used. An unset one is an error.
+    fn expand_in_cluster(&self, cluster_name: &str, place: &str, text: &str) -> Result<String> {
+        expand_set_env_vars(text).map_err(|name| {
+            let file = self.path.as_deref().map(escape_path);
+            let file = file.map(|path| format!(" ({path})")).unwrap_or_default();
+            anyhow::anyhow!(
+                "Cluster '{cluster_name}', {place}: environment variable {name} is not set{file}"
+            )
+        })
+    }
+
+    /// Check that all variables in the jump hosts of a cluster are set.
+    ///
+    /// This is no part of [`Self::resolve_nodes`], because the command line can
+    /// give another jump host.
+    pub fn check_jump_host_variables(&self, cluster_name: &str) -> Result<()> {
+        let Some(cluster) = self.get_cluster(cluster_name) else {
+            return Ok(());
+        };
+        let of_nodes = cluster
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let NodeConfig::Detailed { jump_host, .. } = node else {
+                    return None;
+                };
+                Some((format!("node {}", index + 1), jump_host.as_ref()?))
+            });
+        let of_cluster = cluster.defaults.jump_host.as_ref();
+        let of_cluster = of_cluster.or(self.defaults.jump_host.as_ref());
+        let of_cluster = of_cluster.map(|jump_host| ("jump_host".to_string(), jump_host));
+
+        for (place, jump_host) in of_nodes.chain(of_cluster) {
+            let texts = match jump_host {
+                // A reference to ssh_config has no variables.
+                JumpHostConfig::Simple(text) if text.starts_with('@') => [None, None],
+                JumpHostConfig::SshConfigHostRef { .. } => [None, None],
+                JumpHostConfig::Simple(text) => [Some(text), None],
+                JumpHostConfig::Detailed { host, user, .. } => [Some(host), user.as_ref()],
+            };
+            for text in texts.into_iter().flatten() {
+                self.expand_in_cluster(cluster_name, &place, text)?;
+            }
+        }
+        Ok(())
     }
 
     /// Get SSH key for a cluster.

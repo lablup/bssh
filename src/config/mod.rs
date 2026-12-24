@@ -15,6 +15,7 @@
 //! Configuration management for bssh.
 
 mod interactive;
+mod keys;
 mod loader;
 mod resolver;
 #[cfg(test)]
@@ -24,7 +25,7 @@ mod utils;
 
 // Re-export public types
 pub use types::{
-    Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, InteractiveConfigUpdate,
-    InteractiveMode, JumpHostConfig, KeyBindings, NodeConfig,
+    Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, InteractiveMode, JumpHostConfig,
+    KeyBindings, NodeConfig,
 };
 pub use utils::{expand_env_vars, expand_tilde};

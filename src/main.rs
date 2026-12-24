@@ -18,9 +18,11 @@ use std::process::ExitCode;
 use anyhow::Result;
 use bssh::cli::{
     Cli, Commands, PdshCli, has_pdsh_compat_flag, is_pdsh_compat_mode, remove_pdsh_compat_flag,
+    unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
 use bssh::hostlist;
+use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 use glob::Pattern;
 
@@ -102,6 +104,7 @@ async fn run() -> Result<()> {
             handle_query(query);
             return Ok(());
         }
+        warn_about_pdsh_compat_variable();
         if let Err(error) = handle_config_dump(&invocation).await {
             bssh::diagnosticln!("Error: {error:?}");
             std::process::exit(255);
@@ -181,7 +184,14 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
     };
 
     // Parse pdsh-style arguments
-    let pdsh_cli = PdshCli::parse_from(filtered_args.iter());
+    warn_about_pdsh_compat_variable();
+    let pdsh_cli = PdshCli::try_parse_from(&filtered_args).unwrap_or_else(|error| {
+        let Some(message) = unknown_option_message(&error) else {
+            error.exit();
+        };
+        bssh::diagnosticln!("Error: {message}");
+        std::process::exit(1);
+    });
 
     // Handle query mode (-q): show hosts and exit
     if pdsh_cli.is_query_mode() {
@@ -356,6 +366,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         bssh::utils::diagnostics::set_log_file(path)?;
     }
 
+    if background_worker.is_none() {
+        warn_about_pdsh_compat_variable();
+    }
+
     // Handle SSH query option (-Q)
     if let Some(ref query) = cli.query {
         handle_query(query);
@@ -366,8 +380,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     if matches!(cli.command, Some(Commands::List))
         || (cli.is_multi_server_mode() && cli.destination.as_deref() == Some("list"))
     {
-        // Load minimal config just for listing
-        let config = bssh::config::Config::load_with_priority(&cli.config).await?;
+        if cli.verbose > 0 {
+            init_logging_console_only(cli.verbose);
+        }
+        let config = bssh::config::Config::load_with_priority(cli.config.as_deref()).await?;
         bssh::commands::list::list_clusters(&config);
         return Ok(());
     }
@@ -390,7 +406,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
 
     // Initialize the application and load all configurations. A failure here is
     // a pre-connection failure, which `ping` reports as 255.
+    // The parent of a background worker has already printed all warnings.
+    bssh::utils::diagnostics::set_quiet_warnings(cli.quiet || background_worker.is_some());
     let init_result = initialize_app(&mut cli, &effective_args).await;
+    bssh::utils::diagnostics::set_quiet_warnings(cli.quiet);
     let ctx = match init_result {
         Ok(ctx) => ctx,
         Err(e) => return Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),

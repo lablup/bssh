@@ -228,6 +228,9 @@ pub async fn resolve_nodes(
     } else if let Some(cli_cluster_name) = &cli.cluster {
         // Get nodes from cluster configuration
         nodes = config.resolve_nodes(cli_cluster_name)?;
+        if cli.jump_hosts.is_none() {
+            config.check_jump_host_variables(cli_cluster_name)?;
+        }
         cluster_name = Some(cli_cluster_name.clone());
     } else {
         // Check if Backend.AI environment is detected (automatic cluster)

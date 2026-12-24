@@ -31,7 +31,7 @@ pub(crate) mod diagnostic;
 mod dump;
 #[cfg(test)]
 mod dump_tests;
-mod env_cache;
+pub(crate) mod env_cache;
 mod include;
 #[cfg(test)]
 mod integration_tests;

@@ -441,6 +441,7 @@ dependencies = [
  "smallvec",
  "socket2",
  "ssh-key",
+ "strsim",
  "surge-ping",
  "tempfile",
  "terminal_size",

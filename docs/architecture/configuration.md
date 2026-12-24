@@ -31,21 +31,29 @@ The configuration system is organized into focused modules:
 
 ## Configuration Loading Priority
 
-Configuration is loaded in the following priority order:
+The first of these is used:
 
-1. Backend.AI environment variables (auto-detection)
-2. Current directory (`./config.yaml`)
-3. XDG config directory (`$XDG_CONFIG_HOME/bssh/config.yaml` or `~/.config/bssh/config.yaml`)
-4. CLI specified path (via `--config` flag)
+1. The file of `--config`, and then no other. It has to exist.
+2. Backend.AI environment variables (auto-detection)
+3. Current directory (`./config.yaml`), unless the file belongs to another program
+4. `$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if `XDG_CONFIG_HOME` is not set, empty or a relative path
+
+A file that cannot be read or parsed is an error that names it, and no later file is used instead. No file at all and an empty file are valid.
+
+`config.yaml` is a common name, so other rules apply to `./config.yaml`:
+
+- A file without any of the keys `defaults`, `clusters` and `interactive` belongs to another program. It is skipped, which `-v` shows.
+- If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
 ## XDG Support
 
 The configuration system follows the XDG Base Directory specification:
 
 - Respects `$XDG_CONFIG_HOME` environment variable
-- Uses `directories` crate's `ProjectDirs` for platform-specific paths
-- Follows XDG Base Directory specification
-- Tilde expansion for paths using `shellexpand`
+- Uses `~/.config` on every platform if the variable is not set
+- Expands a leading `~/` in the path of `--config`
 
 ## Key Features
 
@@ -55,17 +63,18 @@ The configuration system follows the XDG Base Directory specification:
 - **Environment variable expansion**:
  - Supports `${VAR}` and `$VAR` syntax
  - Expands in hostnames and usernames
- - Graceful fallback for undefined variables
+ - Expands in `jump_host`
+ - An undefined variable is an error if its cluster is used
 
 ### Environment Variable Expansion Examples
 
 ```yaml
 clusters:
- production:
- nodes:
- - host: ${PROD_HOST}
- user: ${PROD_USER}
- - host: server.$DOMAIN
+  production:
+    nodes:
+      - host: ${PROD_HOST}
+        user: ${PROD_USER}
+      - host: server.$DOMAIN
 ```
 
 ## Data Model
@@ -76,8 +85,8 @@ The configuration system uses the following core data structures:
 pub struct Config {
     pub defaults: Defaults,
     pub clusters: HashMap<String, Cluster>,
-    pub default_cluster: Option<String>,
-    pub ssh_config: SshConfig,
+    pub interactive: InteractiveConfig,
+    pub path: Option<PathBuf>,  // The file this was loaded from, for messages
 }
 
 pub struct Defaults {
@@ -134,8 +143,6 @@ An empty string (`""`) explicitly disables jump host inheritance.
 ### Configuration File Example
 
 ```yaml
-default_cluster: production
-
 defaults:
   user: admin
   port: 22

@@ -36,27 +36,27 @@ pub const ABSOLUTE_MAX_JUMP_HOSTS: usize = 30;
 /// BSSH_MAX_JUMP_HOSTS=20 bssh -J host1,host2,...,host20 target
 /// ```
 pub fn get_max_jump_hosts() -> usize {
-    std::env::var("BSSH_MAX_JUMP_HOSTS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| {
-            if n == 0 {
-                tracing::warn!(
-                    "BSSH_MAX_JUMP_HOSTS cannot be 0, using default: {}",
-                    DEFAULT_MAX_JUMP_HOSTS
-                );
-                DEFAULT_MAX_JUMP_HOSTS
-            } else if n > ABSOLUTE_MAX_JUMP_HOSTS {
-                tracing::warn!(
-                    "BSSH_MAX_JUMP_HOSTS={} exceeds absolute maximum {}, capping at {}",
-                    n,
-                    ABSOLUTE_MAX_JUMP_HOSTS,
-                    ABSOLUTE_MAX_JUMP_HOSTS
-                );
-                ABSOLUTE_MAX_JUMP_HOSTS
-            } else {
-                n
-            }
-        })
-        .unwrap_or(DEFAULT_MAX_JUMP_HOSTS)
+    let configured = configured_max_jump_hosts();
+    if configured == 0 {
+        tracing::warn!(
+            "BSSH_MAX_JUMP_HOSTS cannot be 0, using default: {}",
+            DEFAULT_MAX_JUMP_HOSTS
+        );
+        DEFAULT_MAX_JUMP_HOSTS
+    } else if configured > ABSOLUTE_MAX_JUMP_HOSTS {
+        tracing::warn!(
+            "BSSH_MAX_JUMP_HOSTS={} exceeds absolute maximum {}, capping at {}",
+            configured,
+            ABSOLUTE_MAX_JUMP_HOSTS,
+            ABSOLUTE_MAX_JUMP_HOSTS
+        );
+        ABSOLUTE_MAX_JUMP_HOSTS
+    } else {
+        configured
+    }
+}
+
+/// `BSSH_MAX_JUMP_HOSTS` or its default, without the limits.
+pub(crate) fn configured_max_jump_hosts() -> usize {
+    crate::utils::env_vars::number("BSSH_MAX_JUMP_HOSTS", DEFAULT_MAX_JUMP_HOSTS, "a number")
 }

@@ -21,7 +21,7 @@
 //!
 //! pdsh compatibility mode is activated in three ways:
 //! 1. Binary name detection: When bssh is invoked as "pdsh" (via symlink)
-//! 2. Environment variable: `BSSH_PDSH_COMPAT=1` or `BSSH_PDSH_COMPAT=true`
+//! 2. Environment variable: `BSSH_PDSH_COMPAT=1`, or `true`, `yes` or `on`
 //! 3. CLI flag: `bssh --pdsh-compat ...`
 //!
 //! # Option Mapping
@@ -40,8 +40,11 @@
 //! | `-q` | (query mode) | Show hosts and exit |
 //! | `-S` | `--any-failure` | Return largest exit code |
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::path::Path;
+
+use crate::ssh::ssh_config::diagnostic::escape_field;
+use crate::utils::env_vars;
 
 /// pdsh-compatible CLI parser
 ///
@@ -126,8 +129,66 @@ pub struct PdshCli {
     pub any_failure: bool,
 
     /// Command to execute (trailing arguments)
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(trailing_var_arg = true)]
     pub command: Vec<String>,
+}
+
+/// Options of pdsh that bssh does not support, and what to do instead.
+const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[
+    ("-R", "bssh connects with SSH only."),
+    ("-M", "bssh has no modules."),
+    ("-L", "bssh has no modules."),
+    (
+        "-g",
+        "Define a cluster in config.yaml, and run 'bssh --cluster CLUSTER COMMAND'.",
+    ),
+    (
+        "-a",
+        "Define a cluster with all hosts in config.yaml, and run 'bssh --cluster CLUSTER COMMAND'.",
+    ),
+    (
+        "-A",
+        "Define a cluster with all hosts in config.yaml, and run 'bssh --cluster CLUSTER COMMAND'.",
+    ),
+    ("-X", "Use -x with the hosts of the group."),
+    ("-i", "Use the host names that you want to connect to."),
+    ("-j", "Use -w with the hosts of the job."),
+    ("-P", "Use -w with the hosts of the partition."),
+    ("-v", "Use -x with the hosts that are down."),
+    ("-d", "Run 'bssh -v -H HOSTS COMMAND' for more messages."),
+    ("-r", "bssh does not repeat failed connections."),
+    ("-c", "bssh has no such mode."),
+];
+
+/// The message for an option that pdsh mode does not know, or `None` if `error`
+/// has another reason.
+pub fn unknown_option_message(error: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    if error.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    if option == "-o" {
+        return Some(
+            "pdsh has no option -o. Set SSH options in ~/.ssh/config, or run \
+             'bssh -H HOSTS -o OPTION COMMAND'."
+                .to_string(),
+        );
+    }
+    let unsupported = UNSUPPORTED_OPTIONS.iter().find(|(name, _)| name == option);
+    Some(match unsupported {
+        Some((_, alternative)) => {
+            format!("Option {option} of pdsh is not supported by bssh. {alternative}")
+        }
+        None => format!(
+            "Unknown option {}.\n{}",
+            escape_field(option),
+            PdshCli::command().render_usage()
+        ),
+    })
 }
 
 /// Environment variable name for pdsh compatibility mode
@@ -136,7 +197,7 @@ pub const PDSH_COMPAT_ENV_VAR: &str = "BSSH_PDSH_COMPAT";
 /// Checks if pdsh compatibility mode should be enabled.
 ///
 /// Returns `true` if any of the following conditions are met:
-/// 1. The `BSSH_PDSH_COMPAT` environment variable is set to "1" or "true"
+/// 1. The `BSSH_PDSH_COMPAT` environment variable is set to `1`, `true`, `yes` or `on`
 /// 2. The binary name (argv[0]) is "pdsh" or starts with "pdsh."
 ///
 /// # Examples
@@ -149,11 +210,8 @@ pub const PDSH_COMPAT_ENV_VAR: &str = "BSSH_PDSH_COMPAT";
 /// ```
 pub fn is_pdsh_compat_mode() -> bool {
     // Check environment variable first
-    if let Ok(value) = std::env::var(PDSH_COMPAT_ENV_VAR) {
-        let value_lower = value.to_lowercase();
-        if value_lower == "1" || value_lower == "true" {
-            return true;
-        }
+    if env_vars::switch_without_warning(PDSH_COMPAT_ENV_VAR, false) {
+        return true;
     }
 
     // Check argv[0] for "pdsh" binary name
@@ -164,6 +222,13 @@ pub fn is_pdsh_compat_mode() -> bool {
     }
 
     false
+}
+
+/// Warn if `BSSH_PDSH_COMPAT` has a value that [`is_pdsh_compat_mode`] ignores.
+///
+/// The mode is needed before the options that say where warnings go.
+pub fn warn_about_pdsh_compat_variable() {
+    let _ = env_vars::switch(PDSH_COMPAT_ENV_VAR, false);
 }
 
 /// Return whether an argv[0] path selects the dedicated pdsh parser.
@@ -262,8 +327,6 @@ impl PdshCli {
     ///
     /// A `Cli` instance with options mapped from pdsh arguments
     pub fn to_bssh_cli(&self) -> super::Cli {
-        use std::path::PathBuf;
-
         super::Cli {
             forwarding_order: Vec::new(),
             // Map -w hosts to -H hosts
@@ -303,7 +366,7 @@ impl PdshCli {
             command: None,
             filter: None,
             cluster: None,
-            config: PathBuf::from("~/.config/bssh/config.yaml"),
+            config: None,
             identity: Vec::new(),
             use_agent: false,
             password: false,

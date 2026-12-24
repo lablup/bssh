@@ -30,7 +30,6 @@ pub use global::GLOBAL_ENV_CACHE;
 // These are only used in integration tests
 #[cfg(test)]
 pub use cache::EnvironmentCache;
-#[cfg(test)]
 pub use config::EnvCacheConfig;
 
 #[cfg(test)]

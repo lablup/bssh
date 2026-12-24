@@ -276,8 +276,10 @@ IPv6 address literals must be enclosed in brackets. They may have a zone, as in 
 Cluster name from the bssh configuration file.
 
 .TP
-.BR \-\-config " " \fICONFIG\fR
-Configuration file path (default: ~/.config/bssh/config.yaml)
+.BR \-\-config " " \fIFILE\fR
+Configuration file to use, and no other. It has to exist. See
+.B CONFIGURATION
+for the files that are used without this option.
 
 
 .TP
@@ -606,16 +608,29 @@ CLI arguments override configuration file settings.
 
 .SH CONFIGURATION
 .B bssh
-loads configuration from the following sources in priority order:
+uses the first of these sources:
 
 .IP 1. 4
-Backend.AI environment variables (automatic detection)
+The file of \-\-config, which has to exist, and then no other
 .IP 2. 4
-Current directory (./config.yaml)
+Backend.AI environment variables (automatic detection)
 .IP 3. 4
-XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml or ~/.config/bssh/config.yaml)
+Current directory (./config.yaml), unless the file belongs to another program
 .IP 4. 4
-CLI specified path (via --config flag)
+XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
+~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)
+.PP
+A file that cannot be read or parsed is an error, and no later file is used
+instead. Unknown keys give one warning, except top-level keys that begin with x-.
+.PP
+\&./config.yaml belongs to another program if it has none of the keys defaults,
+clusters and interactive. It is then skipped, which \-v shows. If it cannot be read
+or parsed, a run that names its hosts prints a warning and uses no configuration
+file, so the settings of defaults and interactive do not apply. For list and
+\-\-cluster it is an error.
+.PP
+An environment variable in a host, user or jump_host that is not set is an error
+if the cluster is used.
 
 .SS Configuration File Format
 .nf
@@ -1641,7 +1656,7 @@ Create a symlink to use bssh as pdsh:
 
 .TP
 .B Environment variable
-Set BSSH_PDSH_COMPAT to enable pdsh mode:
+Set BSSH_PDSH_COMPAT to 1, true, yes or on to enable pdsh mode:
 .nf
   BSSH_PDSH_COMPAT=1 bssh -w host1,host2 "uptime"
 .fi
@@ -2404,7 +2419,7 @@ to it. If /etc/ssh/ssh_config does not exist, /usr/etc/ssh/ssh_config is read.
 
 .TP
 .I ~/.config/bssh/config.yaml
-Default configuration file (XDG Base Directory standard)
+Configuration file when XDG_CONFIG_HOME is not set
 
 .TP
 .I $XDG_CONFIG_HOME/bssh/config.yaml
@@ -2424,6 +2439,10 @@ encrypted, bssh will prompt for the passphrase.
 SSH agent socket for agent-based authentication
 
 .SH ENVIRONMENT
+Switches take 1, true, yes, on, 0, false, no and off in any letter case. If a number
+or switch of BSSH_MAX_JUMP_HOSTS, BSSH_TUI_LOG_MAX_ENTRIES, BSSH_PDSH_COMPAT,
+BSSH_CACHE_* or BSSH_ENV_CACHE_* cannot be read, bssh prints one warning and uses
+the default.
 .TP
 .B BSSH_MAX_JUMP_HOSTS
 Maximum number of jump hosts allowed in a connection chain. Default is 10,

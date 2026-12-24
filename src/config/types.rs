@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Main configuration structure.
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -28,6 +29,10 @@ pub struct Config {
 
     #[serde(default)]
     pub interactive: InteractiveConfig,
+
+    /// The file this was loaded from, for messages.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 /// Jump host configuration format.
@@ -237,17 +242,6 @@ pub enum NodeConfig {
         #[serde(default)]
         jump_host: Option<JumpHostConfig>,
     },
-}
-
-/// Structure for updating interactive configuration preferences.
-#[derive(Debug, Default)]
-pub struct InteractiveConfigUpdate {
-    pub default_mode: Option<InteractiveMode>,
-    pub prompt_format: Option<String>,
-    pub history_file: Option<String>,
-    pub work_dir: Option<String>,
-    pub show_timestamps: Option<bool>,
-    pub colors: Option<HashMap<String, String>>,
 }
 
 // Default value functions for serde

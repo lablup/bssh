@@ -130,6 +130,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-o option #N` in option warnings counts the options as typed also with several hosts or `-F none` when flags such as `-p` or `-l` are given; `bssh -G` still counts those flags too (#384).
 - When the agent refuses to sign with a key, for example because a `confirm` question was declined, or does not answer in time, bssh no longer signs with the file of the same key. Authentication continues with the next identity or method, as in OpenSSH (#384).
 - An agent has 30 seconds instead of 5 to sign, so a `confirm` question or a touch can be answered (#384).
+- **A `config.yaml` that cannot be read or parsed is an error with the path, line and column.** It was ignored, or another file was used, so the message was `Cluster 'web' not found` or `No clusters configured`. A missing file given with `--config=FILE`, or with `--config FILE` for `list`, is an error too, and `--config` with the default path wins over `./config.yaml`. An empty or relative `XDG_CONFIG_HOME` means `~/.config` (#413).
+- **A `./config.yaml` without `defaults`, `clusters` and `interactive` belongs to another program and is skipped**, which `-v` shows. It used to hide the configuration in the home directory. If `./config.yaml` cannot be read or parsed, `bssh host` and `bssh -H hosts` print a warning and use no configuration file, and other runs fail (#413).
+- Unknown keys in `config.yaml`, such as `prot` for `port`, give one warning with their lines. Top-level keys that begin with `x-` do not (#413).
+- An environment variable in a host, user or `jump_host` of `config.yaml` that is not set is an error if the cluster is used. Its text was used as the name. User and host names with characters outside ASCII reach the server unchanged (#413).
+- `BSSH_*` variables for caches, jump hosts, the TUI log and pdsh mode take `yes`, `no`, `on` and `off` as well, so `BSSH_CACHE_ENABLED=off` turns the cache off and `BSSH_PDSH_COMPAT=yes` turns pdsh mode on. A value that cannot be read gives one warning (#413).
+- **In pdsh mode, an unknown option before the command, such as `-o` or `-R`, ends bssh with status 1 and a message.** It was run as a command on the hosts, or gave `No hosts specified`. Put `--` before a command that begins with `-` (#413).
+- Library: `Cli::config` is an `Option`, `Config::load_with_priority` takes an `Option<&Path>`, `Config::load` returns an error for a missing file, and `Config` has a new field `path`. `Config::save`, the method that saved interactive preferences and `InteractiveConfigUpdate` are removed, because no command used them and saving lost all comments (#413).
 
 ## [3.3.1] - 2026-12-21
 

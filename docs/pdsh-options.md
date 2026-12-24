@@ -205,7 +205,7 @@ pdsh -w hosts -b "long-running-command"
 pdsh -w servers -b "deploy-script.sh"
 
 # For automation where immediate termination is needed
-pdsh -w nodes -b --timeout 600 "backup-operation"
+bssh -H nodes --batch --timeout 600 "backup-operation"
 ```
 
 ### `-k` (--fail-fast)
@@ -355,7 +355,7 @@ pdsh -w db-servers -N "SELECT COUNT(*) FROM users;" | awk '{sum+=$1} END {print 
 
 **bssh Native**: `--stream`
 
-**pdsh Compat**: `--stream`
+**pdsh Compat**: Not exposed by the pdsh-compatible parser; use native bssh mode
 
 **Behavior**:
 - Forces stream mode (real-time output with prefixes)
@@ -365,19 +365,19 @@ pdsh -w db-servers -N "SELECT COUNT(*) FROM users;" | awk '{sum+=$1} END {print 
 **Syntax**:
 ```bash
 # Stream mode with prefixes
-pdsh -w hosts --stream "tail -f /var/log/syslog"
+bssh -H hosts --stream "tail -f /var/log/syslog"
 
 # Stream mode without prefixes
-pdsh -w hosts --stream -N "command"
+bssh -H hosts --stream --no-prefix "command"
 ```
 
 **Examples**:
 ```bash
 # Monitor logs in real-time
-pdsh -w webservers --stream "tail -f /var/log/nginx/access.log"
+bssh -H webservers --stream "tail -f /var/log/nginx/access.log"
 
 # Pipe to grep
-pdsh -w servers --stream "systemctl status nginx" | grep "active (running)"
+bssh -H servers --stream "systemctl status nginx" | grep "active (running)"
 ```
 
 ### `--output-dir <dir>` [bssh Extension]
@@ -386,7 +386,7 @@ pdsh -w servers --stream "systemctl status nginx" | grep "active (running)"
 
 **bssh Native**: `--output-dir <directory>`
 
-**pdsh Compat**: `--output-dir <directory>`
+**pdsh Compat**: Not exposed by the pdsh-compatible parser; use native bssh mode
 
 **Behavior**:
 - Saves each host's output to separate files
@@ -394,16 +394,16 @@ pdsh -w servers --stream "systemctl status nginx" | grep "active (running)"
 
 **Syntax**:
 ```bash
-pdsh -w hosts --output-dir ./results "command"
+bssh -H hosts --output-dir ./results "command"
 ```
 
 **Examples**:
 ```bash
 # Save diagnostic outputs
-pdsh -w servers --output-dir ./diagnostics-$(date +%Y%m%d) "system-info.sh"
+bssh -H servers --output-dir ./diagnostics-$(date +%Y%m%d) "system-info.sh"
 
 # Per-host logs
-pdsh -w cluster --output-dir ./logs "journalctl -n 100"
+bssh -H cluster --output-dir ./logs "journalctl -n 100"
 ```
 
 **Output Structure**:
@@ -451,21 +451,21 @@ pdsh -w devservers -l deploy "cd /app && git pull"
 
 **bssh Native**: `-i <path>` or `--identity <path>`
 
-**pdsh Compat**: `-i <path>`
+**pdsh Compat**: Not exposed by the pdsh-compatible parser; use native bssh mode
 
 **Syntax**:
 ```bash
 # Use specific SSH key
-pdsh -w hosts -i ~/.ssh/production_key "command"
+bssh -H hosts -i ~/.ssh/production_key "command"
 ```
 
 **Examples**:
 ```bash
 # Production key
-pdsh -w prod-servers -i ~/.ssh/prod_rsa "deploy.sh"
+bssh -H prod-servers -i ~/.ssh/prod_rsa "deploy.sh"
 
 # Encrypted key (will prompt for passphrase)
-pdsh -w servers -i ~/.ssh/encrypted_key "command"
+bssh -H servers -i ~/.ssh/encrypted_key "command"
 ```
 
 ### `--use-agent` [bssh Native Extension]
@@ -699,7 +699,7 @@ bssh -H hosts --check-all-nodes "mpirun ./simulation"
 
 ## Options Not Supported
 
-The following pdsh options are **not supported** in bssh:
+The following pdsh options are **not supported** in bssh. Before the command, each of them ends bssh with status 1 and a message that names the alternative, and nothing runs. The same applies to options that pdsh does not have either. Everything from the first word of the command on, or after `--`, belongs to the command.
 
 ### RCMD Module Options
 
@@ -707,6 +707,7 @@ The following pdsh options are **not supported** in bssh:
 |--------|-------------|-------------|
 | `-R <module>` | Select RCMD module | bssh uses SSH only |
 | `-M <module>,<module>,...` | Load specific modules | N/A |
+| `-L` | List modules | N/A |
 
 **Reason**: bssh uses SSH exclusively for better security and wider compatibility.
 
@@ -715,26 +716,25 @@ The following pdsh options are **not supported** in bssh:
 | Option | Description | Alternative |
 |--------|-------------|-------------|
 | `-g <group>` | Target host group | Use native bssh `--cluster <cluster>` with YAML config |
-| `-a` | Target all hosts | Define "all" cluster in config |
-| `-X <group>` | Exclude host group | Use `--exclude` with hostlist |
+| `-a`, `-A` | Target all hosts | Define "all" cluster in config, and use native bssh `--cluster all` |
+| `-X <group>` | Exclude host group | Use `-x` with a hostlist |
+| `-i` | Use alternate host names | Use the host names that you want to connect to |
 
 **Migration**: Convert GENDERS files to bssh YAML configuration.
 
-### Output Module Options
+### SSH Options
 
-| Option | Description | Alternative |
-|--------|-------------|-------------|
-| `-o <module>` | Select output module | Use `--stream` or built-in TUI |
-
-**Reason**: bssh has advanced built-in output handling (TUI, stream mode, file output).
+pdsh has no option `-o`. It passes options to `ssh` with the environment variables `PDSH_SSH_ARGS` and `PDSH_SSH_ARGS_APPEND`, which bssh does not read. Set SSH options in `~/.ssh/config`, or run `bssh -H <hosts> -o <option> <command>`.
 
 ### Other Options
 
 | Option | Description | Alternative |
 |--------|-------------|-------------|
-| `-d` | Enable debug output | Use `-v`, `-vv`, or `-vvv` |
+| `-j <jobs>`, `-P <partitions>` | Target the hosts of a job or partition | Use `-w` with these hosts |
+| `-v` | Skip hosts that are down | Use `-x` with these hosts |
+| `-d` | Enable debug output | Use native bssh with `-v`, `-vv`, or `-vvv` |
 | `-r <n>` | Retry on connection failure | Not supported |
-| `-c` | Connect to all hosts first | Automatic in bssh |
+| `-c` | Connect to all hosts first | Not supported |
 
 ## bssh-Specific Extensions
 
@@ -763,7 +763,7 @@ These options are available in native bssh mode, not through the pdsh-compatible
 **Example**:
 ```bash
 # Debug connection issues
-pdsh -vv -w problematic-host "command"
+bssh -vv -H problematic-host "command"
 ```
 
 ### Modern Output Modes
@@ -791,12 +791,12 @@ pdsh -vv -w problematic-host "command"
 | **Host Selection** | `-w`, `-x`, `-g`, `-a`, `-X` | ✅ Partial | `-w`, `-x` supported; use config for groups |
 | **Execution** | `-f`, `-b`, `-k` | ✅ Full | Direct mapping |
 | **Timeouts** | `-t`, `-u` | ✅ Full | Direct mapping |
-| **Output** | `-N`, `-o` | ✅ Partial | `-N` supported; use `--stream` instead of `-o` |
+| **Output** | `-N` | ✅ Full | Direct mapping; native bssh additionally provides `--stream` and `--output-dir` |
 | **Authentication** | `-l` | ✅ Full | Native bssh additionally provides `-i`, `--use-agent`, `--password`, and `--sudo-password` |
 | **Query** | `-q` | ✅ Full | Direct mapping |
 | **Exit Codes** | `-S` | ✅ Full | Plus additional strategies |
-| **RCMD Modules** | `-R`, `-M` | ❌ None | SSH-only by design |
-| **Debug** | `-d` | ✅ Partial | Use `-v`, `-vv`, `-vvv` |
+| **RCMD Modules** | `-R`, `-M`, `-L` | ❌ None | SSH-only by design |
+| **Debug** | `-d` | ❌ None | Use native bssh with `-v`, `-vv`, `-vvv` |
 
 ### Recommended Reading
 

@@ -763,6 +763,8 @@ bssh --sudo-password --cluster production "sudo apt update"
 
 bssh supports configuration via environment variables:
 
+Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any letter case. If a number or switch of `BSSH_MAX_JUMP_HOSTS`, `BSSH_TUI_LOG_MAX_ENTRIES`, `BSSH_PDSH_COMPAT`, `BSSH_CACHE_*` or `BSSH_ENV_CACHE_*` cannot be read, bssh prints one warning and uses the default.
+
 ### Jump Host Configuration
 
 - **`BSSH_MAX_JUMP_HOSTS`**: Maximum number of jump hosts allowed in a chain
@@ -803,12 +805,21 @@ bssh supports configuration via environment variables:
 
 ### Configuration Priority Order
 
-bssh loads configuration from the following sources in priority order:
+bssh uses the first of these sources:
 
-1. **Backend.AI Environment Variables** (automatic detection)
-2. **Current directory** (`./config.yaml`)
-3. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml` or `~/.config/bssh/config.yaml`)
-4. **CLI specified path** (via `--config` flag, default: `~/.config/bssh/config.yaml`)
+1. **CLI specified path** (via `--config` flag). The file has to exist, and no other is used
+2. **Backend.AI Environment Variables** (automatic detection)
+3. **Current directory** (`./config.yaml`), unless the file belongs to another program
+4. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if the variable is not set)
+
+A file that cannot be read or parsed is an error that names it, and no later file is used instead. No file at all and an empty file are valid.
+
+`config.yaml` is a common name, so other rules apply to `./config.yaml`:
+
+- A file without any of the keys `defaults`, `clusters` and `interactive` belongs to another program. It is skipped, which `-v` shows.
+- If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
 ### Backend.AI Multi-node Session Support
 
@@ -844,8 +855,9 @@ bssh -H specific-host "command"   # Use specific host
 
 Create a configuration file at any of these locations:
 - `./config.yaml` (current directory)
-- `~/.config/bssh/config.yaml` (user config directory)
-- `~/.bssh/config.yaml` (default location)
+- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`)
+
+Or select a file elsewhere with `--config`.
 
 ```yaml
 defaults:
@@ -933,6 +945,7 @@ clusters:
 
 **Notes:**
 - Empty string (`""`) explicitly disables jump host inheritance at any level
+- An environment variable that is not set is an error if the cluster is used, also in `nodes` and `user`
 - Environment variables (`${VAR}` or `$VAR`) are expanded in jump_host values
 - Node-level jump_host requires detailed node syntax (not simple hostname strings)
 
@@ -1342,7 +1355,7 @@ Options:
   --cluster <CLUSTER>                     Cluster name from configuration file
   --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
   --exclude <HOSTS>                       Exclude hosts from target list (comma-separated, supports wildcards)
-  --config <CONFIG>                       Configuration file path [default: ~/.config/bssh/config.yaml]
+  --config <FILE>                         Configuration file to use, and no other
   -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
   -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)
   -A                                      Enable authentication-agent forwarding
@@ -1455,6 +1468,8 @@ interactive:
 ```yaml
 clusters:
   production:
+    nodes:
+      - prod1.example.com
     interactive:
       default_mode: single_node  # Different mode for this cluster
       prompt_format: "PROD> "

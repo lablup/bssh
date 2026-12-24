@@ -227,7 +227,7 @@ bssh -H app-servers --sudo-password "sudo sed -i 's/^PORT=.*/PORT=8080/' /etc/my
 pdsh -w webservers "nginx -t"
 
 # Backup configurations
-pdsh -w servers --output-dir ./config-backup "cat /etc/myapp/config"
+bssh -H servers --output-dir ./config-backup "cat /etc/myapp/config"
 
 # Compare configurations across hosts
 pdsh -w web1,web2 "md5sum /etc/nginx/nginx.conf"
@@ -314,7 +314,7 @@ pdsh -w servers "df -h / | awk 'NR==2 {print $5}' | sed 's/%//'"
 
 ```bash
 # Collect system info to files
-pdsh -w servers --output-dir ./metrics-$(date +%Y%m%d) "
+bssh -H servers --output-dir ./metrics-$(date +%Y%m%d) "
     echo '=== System Info ===' &&
     uname -a &&
     echo '=== CPU ===' &&
@@ -326,7 +326,7 @@ pdsh -w servers --output-dir ./metrics-$(date +%Y%m%d) "
 "
 
 # Collect network statistics
-pdsh -w servers --output-dir ./network-stats "
+bssh -H servers --output-dir ./network-stats "
     ss -tan state established |
     awk '{print \$5}' |
     cut -d: -f1 |
@@ -336,7 +336,7 @@ pdsh -w servers --output-dir ./network-stats "
 "
 
 # Collect running processes
-pdsh -w servers --output-dir ./processes "ps auxf"
+bssh -H servers --output-dir ./processes "ps auxf"
 ```
 
 ### Inventory Management
@@ -362,15 +362,15 @@ pdsh -w servers "ip -4 addr show | grep inet | awk '{print \$2}'"
 
 ```bash
 # Collect last 100 lines of logs
-pdsh -w app-servers --output-dir ./logs "sudo tail -100 /var/log/myapp/app.log"
+bssh -H app-servers --output-dir ./logs "sudo tail -100 /var/log/myapp/app.log"
 
 # Collect logs from specific time range
-pdsh -w servers --output-dir ./system-logs "
+bssh -H servers --output-dir ./system-logs "
     sudo journalctl --since '2025-01-17 10:00' --until '2025-01-17 11:00'
 "
 
 # Collect error logs only
-pdsh -w webservers --output-dir ./error-logs "
+bssh -H webservers --output-dir ./error-logs "
     sudo grep -i error /var/log/nginx/error.log
 "
 ```
@@ -678,7 +678,7 @@ echo
 
 # Backup system configurations
 echo "Backing up configurations..."
-pdsh -w $CLUSTER --output-dir "$BACKUP_DIR/configs" "
+bssh -H $CLUSTER --output-dir "$BACKUP_DIR/configs" "
     tar czf - /etc/nginx /etc/myapp 2>/dev/null
 " || echo "Warning: Some config backups failed"
 

@@ -247,31 +247,11 @@ async fn upload_to_node(node: Node,
 - **`BSSH_MAX_JUMP_HOSTS`**: Maximum number of jump hosts allowed in a connection chain
  - **Default**: 10
  - **Absolute Maximum**: 30 (security cap to prevent DoS attacks)
- - **Behavior**: Invalid or zero values fall back to default with warning logs
+ - **Behavior**: Invalid or zero values fall back to default with a warning
  - **Security Rationale**: Prevents resource exhaustion and excessive connection chains
  - **Example**: `BSSH_MAX_JUMP_HOSTS=20 bssh -J host1,host2,...,host20 target`
 
-**Implementation:**
-```rust
-pub fn get_max_jump_hosts -> usize {
- std::env::var("BSSH_MAX_JUMP_HOSTS")
- .ok
- .and_then(|s| s.parse::<usize>.ok)
- .map(|n| {
- if n == 0 {
- tracing::warn!("BSSH_MAX_JUMP_HOSTS cannot be 0, using default: {}", DEFAULT_MAX_JUMP_HOSTS);
- DEFAULT_MAX_JUMP_HOSTS
- } else if n > ABSOLUTE_MAX_JUMP_HOSTS {
- tracing::warn!("BSSH_MAX_JUMP_HOSTS={} exceeds absolute maximum {}, capping at {}",
- n, ABSOLUTE_MAX_JUMP_HOSTS, ABSOLUTE_MAX_JUMP_HOSTS);
- ABSOLUTE_MAX_JUMP_HOSTS
- } else {
- n
- }
- })
- .unwrap_or(DEFAULT_MAX_JUMP_HOSTS)
-}
-```
+**Implementation:** `get_max_jump_hosts` in `src/jump/parser/config.rs`
 
 **Validation:**
 - Enforced at parse time in `jump::parser::parse_jump_hosts`
@@ -453,7 +433,7 @@ clusters:
 
 **Special Values:**
 - Empty string (`""`) - Explicitly disables jump host inheritance
-- Environment variables - Supports `${VAR}` and `$VAR` syntax
+- Environment variables - Supports `${VAR}` and `$VAR` syntax. An unset variable is an error for a cluster that is used, unless `-J` gives another jump host
 
 **Resolution Methods:**
 - `config.get_jump_host(cluster_name, node_index)` - Get effective jump host for a node
@@ -483,8 +463,8 @@ clusters:
     user: admin
     ssh_key: ~/.ssh/destination_key  # For destination nodes
 
-    # Legacy string format (uses cluster ssh_key for jump host)
-    jump_host: jumpuser@bastion.example.com
+    # Legacy string format (uses cluster ssh_key for jump host):
+    # jump_host: jumpuser@bastion.example.com
 
     # OR new structured format with dedicated jump host key:
     jump_host:

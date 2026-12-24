@@ -19,6 +19,7 @@ mod askpass;
 pub mod buffer_pool;
 pub(crate) mod convtime;
 pub mod diagnostics;
+pub mod env_vars;
 pub mod fs;
 pub mod logging;
 pub mod output;

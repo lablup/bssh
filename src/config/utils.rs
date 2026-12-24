@@ -28,8 +28,27 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 /// Expand environment variables in a string.
-/// Supports ${VAR} and $VAR syntax.
+/// Supports ${VAR} and $VAR syntax. An unset variable stays as it is written.
 pub fn expand_env_vars(input: &str) -> String {
+    expand(input, &mut |_| {})
+}
+
+/// Like [`expand_env_vars`], but an unset variable is an error with its name.
+pub(super) fn expand_set_env_vars(input: &str) -> Result<String, String> {
+    let mut unset = None;
+    let expanded = expand(input, &mut |name| {
+        // A value can look like it has a variable, too, but is just a value.
+        let is_written = |text: String| input.contains(&text);
+        if unset.is_none() && (is_written(format!("${{{name}}}")) || is_written(format!("${name}")))
+        {
+            unset = Some(name.to_string());
+        }
+    });
+    unset.map_or(Ok(expanded), Err)
+}
+
+/// Expand variables, and call `on_unset` with the name of each unset one.
+fn expand(input: &str, on_unset: &mut dyn FnMut(&str)) -> String {
     let mut result = input.to_string();
     let mut processed = 0;
 
@@ -43,6 +62,7 @@ pub fn expand_env_vars(input: &str) -> String {
                 {
                     let replacement = std::env::var(var_name).unwrap_or_else(|_| {
                         tracing::debug!("Environment variable {} not found", var_name);
+                        on_unset(var_name);
                         format!("${{{var_name}}}")
                     });
                     result.replace_range(abs_start..abs_start + end + 1, &replacement);
@@ -59,50 +79,29 @@ pub fn expand_env_vars(input: &str) -> String {
     }
 
     // Handle $VAR syntax (but be careful not to expand ${} again)
-    let mut i = 0;
-    let bytes = result.as_bytes();
-    let mut new_result = String::new();
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] != b'{' {
-            let start = i;
-            i += 1;
-
-            // Find the end of the variable name
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+    let mut expanded = String::with_capacity(result.len());
+    let mut rest = result.as_str();
+    while let Some(start) = rest.find('$') {
+        let (before, variable) = rest.split_at(start);
+        expanded.push_str(before);
+        let length = variable[1..]
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(variable.len() - 1);
+        let (variable, after) = variable.split_at(length + 1);
+        let name = &variable[1..];
+        match std::env::var(name) {
+            _ if name.is_empty() => expanded.push('$'),
+            Ok(value) => expanded.push_str(&value),
+            Err(_) => {
+                tracing::debug!("Environment variable {} not found", name);
+                on_unset(name);
+                expanded.push_str(variable);
             }
-
-            if i > start + 1 {
-                let var_name = match std::str::from_utf8(&bytes[start + 1..i]) {
-                    Ok(name) => name,
-                    Err(_) => {
-                        // Invalid UTF-8 in environment variable name, skip
-                        new_result.push('$');
-                        continue;
-                    }
-                };
-                let replacement = std::env::var(var_name).unwrap_or_else(|_| {
-                    tracing::debug!("Environment variable {} not found", var_name);
-                    match String::from_utf8(bytes[start..i].to_vec()) {
-                        Ok(original) => original,
-                        Err(_) => {
-                            // Invalid UTF-8, use placeholder
-                            format!("$INVALID_UTF8_{start}")
-                        }
-                    }
-                });
-                new_result.push_str(&replacement);
-            } else {
-                new_result.push('$');
-            }
-        } else {
-            new_result.push(bytes[i] as char);
-            i += 1;
         }
+        rest = after;
     }
-
-    new_result
+    expanded.push_str(rest);
+    expanded
 }
 
 /// Get current username from environment or system.
