@@ -22,6 +22,7 @@ use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 
 use super::pattern::matches_host_pattern;
+use super::value::{split_keyword, tokenize};
 
 mod exec;
 
@@ -245,11 +246,11 @@ fn local_uid() -> String {
 impl MatchCondition {
     /// Parse a Match directive line into conditions
     pub fn parse_match_line(line: &str, line_number: usize) -> Result<Vec<MatchCondition>> {
-        let (keyword, remainder) = super::value::split_line(line);
-        if !keyword.eq_ignore_ascii_case("match") {
+        let (keyword, value) = split_keyword(line);
+        if keyword != "match" {
             anyhow::bail!("Invalid Match directive at line {line_number}");
         }
-        let tokens = super::value::tokenize(remainder, line_number)?;
+        let tokens = tokenize(value, line_number)?;
         if tokens.is_empty() {
             anyhow::bail!("Match directive requires conditions at line {line_number}");
         }

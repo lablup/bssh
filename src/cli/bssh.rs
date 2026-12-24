@@ -280,7 +280,10 @@ pub struct Cli {
     )]
     pub no_remote_command: bool,
 
-    #[arg(short = 'f', help = "Go to the background after authentication")]
+    #[arg(
+        short = 'f',
+        help = "Go to the background after authentication; the command's output still appears"
+    )]
     pub fork_after_authentication: bool,
 
     #[arg(short = 'C', help = "Enable SSH transport compression")]
@@ -954,7 +957,8 @@ impl Cli {
         if self.disable_gssapi_credential_forwarding {
             options.push("GSSAPIDelegateCredentials=no".to_string());
         }
-        if let Some(address) = &self.bind_address {
+        // As in OpenSSH, an empty address is the same as none.
+        if let Some(address) = self.bind_address.as_ref().filter(|text| !text.is_empty()) {
             options.push(config_option("BindAddress", address)?);
         }
         if self.fork_after_authentication {

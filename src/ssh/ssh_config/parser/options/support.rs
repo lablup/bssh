@@ -32,8 +32,11 @@ pub(super) struct KeywordSpec {
 pub(super) enum ValueCount {
     One,
     UpToTwo,
-    /// Any number, a command line, or an option that OpenSSH ignores.
+    /// Any number.
     Several,
+    /// A command line, or an option that OpenSSH ignores. Only these may also
+    /// have an empty value.
+    Anything,
 }
 
 impl ValueCount {
@@ -41,8 +44,12 @@ impl ValueCount {
         match self {
             Self::One => count <= 1,
             Self::UpToTwo => count <= 2,
-            Self::Several => true,
+            Self::Several | Self::Anything => true,
         }
+    }
+
+    pub(super) fn allows_empty(self) -> bool {
+        self == Self::Anything
     }
 }
 
@@ -51,7 +58,7 @@ use RuntimeConsumer::{
     Authentication, ConfigParsing, Forwarding, HostVerification, Multiplexing, NodeResolution,
     Proxy, Session, Transport,
 };
-use ValueCount::{One, Several, UpToTwo};
+use ValueCount::{Anything, One, Several, UpToTwo};
 
 pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] = &[
     ("hostname", "hostname", Runtime(NodeResolution), One),
@@ -125,6 +132,33 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
         Unimplemented,
         One,
     ),
+    // From the GSSAPI key exchange patch of Debian, Fedora, RHEL and openSUSE.
+    ("gssapikeyexchange", "gssapikeyexchange", Unimplemented, One),
+    (
+        "gssapikexalgorithms",
+        "gssapikexalgorithms",
+        Unimplemented,
+        One,
+    ),
+    (
+        "gssapiclientidentity",
+        "gssapiclientidentity",
+        Unimplemented,
+        One,
+    ),
+    (
+        "gssapiserveridentity",
+        "gssapiserveridentity",
+        Unimplemented,
+        One,
+    ),
+    (
+        "gssapirenewalforcesrekey",
+        "gssapirenewalforcesrekey",
+        Unimplemented,
+        One,
+    ),
+    ("gssapitrustdns", "gssapitrustdns", Unimplemented, One),
     (
         "preferredauthentications",
         "preferredauthentications",
@@ -282,8 +316,8 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
     ("bindinterface", "bindinterface", Runtime(Transport), One),
     ("ipqos", "ipqos", Runtime(Transport), UpToTwo),
     ("rekeylimit", "rekeylimit", Runtime(Transport), UpToTwo),
-    ("proxyjump", "proxyjump", Runtime(Proxy), Several),
-    ("proxycommand", "proxycommand", Runtime(Proxy), Several),
+    ("proxyjump", "proxyjump", Runtime(Proxy), Anything),
+    ("proxycommand", "proxycommand", Runtime(Proxy), Anything),
     ("proxyusefdpass", "proxyusefdpass", Runtime(Proxy), One),
     ("controlmaster", "controlmaster", Runtime(Multiplexing), One),
     ("controlpath", "controlpath", Runtime(Multiplexing), One),
@@ -299,20 +333,20 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
     ("escapechar", "escapechar", Unimplemented, One),
     ("loglevel", "loglevel", Runtime(Session), One),
     ("syslogfacility", "syslogfacility", Unimplemented, One),
-    ("protocol", "protocol", Unimplemented, Several),
+    ("protocol", "protocol", Unimplemented, Anything),
     (
         "permitlocalcommand",
         "permitlocalcommand",
         Runtime(Session),
         One,
     ),
-    ("localcommand", "localcommand", Runtime(Session), Several),
-    ("remotecommand", "remotecommand", Runtime(Session), Several),
+    ("localcommand", "localcommand", Runtime(Session), Anything),
+    ("remotecommand", "remotecommand", Runtime(Session), Anything),
     (
         "knownhostscommand",
         "knownhostscommand",
         Runtime(HostVerification),
-        Several,
+        Anything,
     ),
     (
         "forkafterauthentication",
@@ -322,19 +356,19 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
     ),
     ("sessiontype", "sessiontype", Runtime(Session), One),
     ("stdinnull", "stdinnull", Runtime(Session), One),
-    ("cipher", "cipher", Unimplemented, Several),
-    ("fallbacktorsh", "fallbacktorsh", Unimplemented, Several),
+    ("cipher", "cipher", Unimplemented, Anything),
+    ("fallbacktorsh", "fallbacktorsh", Unimplemented, Anything),
     (
         "globalknownhostsfile2",
         "globalknownhostsfile2",
         Unimplemented,
-        Several,
+        Anything,
     ),
     (
         "rhostsauthentication",
         "rhostsauthentication",
         Unimplemented,
-        Several,
+        Anything,
     ),
     (
         "securitykeyprovider",
@@ -346,15 +380,15 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
         "userknownhostsfile2",
         "userknownhostsfile2",
         Unimplemented,
-        Several,
+        Anything,
     ),
-    ("useroaming", "useroaming", Unimplemented, Several),
-    ("usersh", "usersh", Unimplemented, Several),
+    ("useroaming", "useroaming", Unimplemented, Anything),
+    ("usersh", "usersh", Unimplemented, Anything),
     (
         "useprivilegedport",
         "useprivilegedport",
         Unimplemented,
-        Several,
+        Anything,
     ),
     ("tunneldevice", "tunneldevice", Unimplemented, One),
     (
@@ -428,6 +462,25 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
         Runtime(ConfigParsing),
         One,
     ),
+    // Older name of RHEL 9 and 10.
+    ("rsaminsize", "requiredrsasize", Unimplemented, One),
+    // Older names of `ServerAliveInterval` in Debian and Ubuntu.
+    (
+        "protocolkeepalives",
+        "protocolkeepalives",
+        Unimplemented,
+        One,
+    ),
+    ("setuptimeout", "setuptimeout", Unimplemented, One),
+    // Ignored by Debian and Ubuntu.
+    (
+        "useblacklistedkeys",
+        "useblacklistedkeys",
+        Unimplemented,
+        Anything,
+    ),
+    // From macOS.
+    ("applemultipath", "applemultipath", Unimplemented, One),
 ];
 
 pub(super) fn keyword_spec(keyword: &str) -> Option<KeywordSpec> {
@@ -447,9 +500,9 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ACCEPTED_SPELLING_COUNT: usize = 109;
+    const ACCEPTED_SPELLING_COUNT: usize = 120;
     const RUNTIME_SPELLING_COUNT: usize = 68;
-    const UNIMPLEMENTED_SPELLING_COUNT: usize = 41;
+    const UNIMPLEMENTED_SPELLING_COUNT: usize = 52;
 
     #[test]
     fn accepted_keywords_and_aliases_have_one_consistent_classification() {
@@ -582,6 +635,12 @@ mod tests {
             "identityagent",
             "gssapiauthentication",
             "gssapidelegatecredentials",
+            "gssapikeyexchange",
+            "gssapikexalgorithms",
+            "gssapiclientidentity",
+            "gssapiserveridentity",
+            "gssapirenewalforcesrekey",
+            "gssapitrustdns",
             "hostbasedauthentication",
             "hostbasedacceptedalgorithms",
             "enablesshkeysign",
@@ -619,6 +678,10 @@ mod tests {
             "tunnel",
             "warnweakcrypto",
             "xauthlocation",
+            "protocolkeepalives",
+            "setuptimeout",
+            "useblacklistedkeys",
+            "applemultipath",
         ];
         let unimplemented = ACCEPTED_KEYWORDS
             .iter()

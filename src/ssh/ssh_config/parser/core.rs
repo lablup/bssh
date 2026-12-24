@@ -24,7 +24,7 @@ use crate::ssh::ssh_config::match_directive::{MatchBlock, MatchCondition};
 use crate::ssh::ssh_config::pattern::matches_host_pattern;
 use crate::ssh::ssh_config::resolver::merge_host_config;
 use crate::ssh::ssh_config::types::{ConfigBlock, ConfigPass, SshHostConfig};
-use crate::ssh::ssh_config::value::{split_line, tokenize};
+use crate::ssh::ssh_config::value::{split_keyword, tokenize};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -355,8 +355,7 @@ fn parse_lines<'a>(
             continue;
         }
 
-        // Get lowercase version of line for keyword detection
-        let lower_line = line.to_lowercase();
+        let keyword = split_keyword(line).0;
 
         // Check for exact Include directive (should have been resolved in pass 1).
         if super::super::include::parse_include_line(line)?.is_some() {
@@ -369,11 +368,7 @@ fn parse_lines<'a>(
         }
 
         // Check for Match directive
-        if lower_line.starts_with("match ")
-            || lower_line.starts_with("match\t")
-            || lower_line == "match"
-            || lower_line.starts_with("match=")
-        {
+        if keyword == "match" {
             // Save previous config if any
             if let Some(config) = current_config.take() {
                 configs.push(config);
@@ -407,11 +402,7 @@ fn parse_lines<'a>(
         }
 
         // Check for Host directive (must be "host" not "hostname" etc.)
-        if lower_line.starts_with("host ")
-            || lower_line.starts_with("host\t")
-            || lower_line == "host"
-            || (lower_line.starts_with("host=") && !lower_line.starts_with("hostname="))
-        {
+        if keyword == "host" {
             // Save previous config if any
             if let Some(config) = current_config.take() {
                 configs.push(config);
@@ -517,7 +508,7 @@ fn parse_scope_guards(scopes: &[String], line_number: usize) -> Result<Vec<Confi
     scopes
         .iter()
         .map(|scope| {
-            if split_line(scope).0.eq_ignore_ascii_case("host") {
+            if split_keyword(scope).0 == "host" {
                 parse_host_line(scope, line_number).map(ConfigBlock::Host)
             } else {
                 MatchCondition::parse_match_line(scope, line_number).map(ConfigBlock::Match)
@@ -578,8 +569,8 @@ fn parse_option_line(
         return Ok((keyword, args));
     }
 
-    let (_, remainder) = split_line(line);
-    Ok((keyword, vec![normalize_command_remainder(remainder)]))
+    let (_, value) = split_keyword(line);
+    Ok((keyword, vec![normalize_command_remainder(value)]))
 }
 
 /// Collapse configuration separators without rewriting shell syntax. This
@@ -627,11 +618,13 @@ fn normalize_command_remainder(remainder: &str) -> String {
 
 /// Parse a Host directive line
 pub(super) fn parse_host_line(line: &str, line_number: usize) -> Result<Vec<String>> {
-    let (keyword, patterns) = parse_config_line(line, line_number, 4096)?;
+    let (keyword, value) = split_keyword(line);
     if keyword != "host" {
         anyhow::bail!("Invalid Host directive at line {line_number}");
     }
-    if patterns.is_empty() {
+    let patterns = tokenize(value, line_number)?;
+    // As in OpenSSH, a line with only a comment starts a block for no host.
+    if value.is_empty() || patterns.iter().any(String::is_empty) {
         anyhow::bail!("Host directive requires at least one pattern at line {line_number}");
     }
     Ok(patterns)
@@ -643,17 +636,16 @@ pub(super) fn parse_config_line(
     line_number: usize,
     max_value_length: usize,
 ) -> Result<(String, Vec<String>)> {
-    let (keyword, remainder) = split_line(line);
+    let (keyword, value) = split_keyword(line);
     if keyword.is_empty() {
-        return Ok((String::new(), Vec::new()));
+        return Ok((keyword, Vec::new()));
     }
-    if remainder.len() > max_value_length {
+    if value.len() > max_value_length {
         anyhow::bail!(
             "Value at line {line_number} exceeds maximum length of {max_value_length} bytes"
         );
     }
-    let keyword = keyword.to_ascii_lowercase();
-    let args = tokenize(remainder, line_number)?;
+    let args = tokenize(value, line_number)?;
     Ok((keyword, args))
 }
 

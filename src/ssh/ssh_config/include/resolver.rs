@@ -19,17 +19,19 @@ use std::path::PathBuf;
 
 use super::super::diagnostic::{escape_field, escape_path};
 use super::super::path::expand_path_internal;
+use super::super::value::{split_keyword, tokenize};
 use super::validation::validate_glob_pattern;
 use crate::ssh::ssh_config::include::IncludeContext;
 
 /// Parse an Include directive line
 pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
-    let (keyword, remainder) = super::super::value::split_line(line);
-    if !keyword.eq_ignore_ascii_case("include") {
+    let (keyword, value) = split_keyword(line);
+    if keyword != "include" {
         return Ok(None);
     }
-    let patterns = super::super::value::tokenize(remainder, 0)?;
-    if patterns.is_empty() {
+    let patterns = tokenize(value, 0)?;
+    // OpenSSH accepts a line with only a comment after the keyword.
+    if value.is_empty() || patterns.iter().any(String::is_empty) {
         anyhow::bail!("Include directive requires at least one path");
     }
     Ok(Some(patterns))

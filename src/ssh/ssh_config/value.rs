@@ -5,16 +5,42 @@
 
 use anyhow::Result;
 
-/// Split a line into its keyword and what follows. White space, one `=` or both
-/// separate them, as in OpenSSH.
-pub(super) fn split_line(line: &str) -> (&str, &str) {
-    let line = line.trim();
-    let Some(end) = line.find(|ch: char| ch.is_whitespace() || ch == '=') else {
-        return (line, "");
+/// The keyword of a configuration line in lower case, and what follows it.
+///
+/// This is the only place that decides where a keyword ends, so that no part of
+/// the parser takes a line for something else than another part. It follows
+/// `strdelim` of OpenSSH: any whitespace ends a keyword, one `=` may stand
+/// between keyword and value, an `=` before the keyword is skipped, and the
+/// keyword may be in double quotes. Other quotes stay in the keyword, and the
+/// parser refuses that.
+pub(crate) fn split_keyword(line: &str) -> (String, &str) {
+    let (keyword, value) = split_at_delimiter(line.trim());
+    if keyword.is_empty() {
+        split_at_delimiter(value)
+    } else {
+        (keyword, value)
+    }
+}
+
+fn split_at_delimiter(line: &str) -> (String, &str) {
+    let is_delimiter = |ch: char| ch.is_whitespace() || matches!(ch, '=' | '"');
+    let Some((start, rest)) = line
+        .find(is_delimiter)
+        .map(|index| (&line[..index], &line[index..]))
+    else {
+        return (line.to_ascii_lowercase(), "");
     };
-    let (keyword, rest) = line.split_at(end);
-    let rest = rest.trim_start();
-    (keyword, rest.strip_prefix('=').unwrap_or(rest).trim_start())
+    if let Some(quoted) = rest.strip_prefix('"') {
+        return match quoted.split_once('"') {
+            Some((keyword, value)) if start.is_empty() => {
+                (keyword.to_ascii_lowercase(), value.trim_start())
+            }
+            _ => (line.to_ascii_lowercase(), ""),
+        };
+    }
+    let value = rest.trim_start();
+    let value = value.strip_prefix('=').map_or(value, str::trim_start);
+    (start.to_ascii_lowercase(), value)
 }
 
 pub(super) fn tokenize(input: &str, line_number: usize) -> Result<Vec<String>> {
@@ -87,25 +113,43 @@ pub(crate) fn encode(value: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode, split_line, tokenize};
+    use super::{encode, split_keyword, tokenize};
 
     #[test]
-    fn one_equals_sign_with_or_without_spaces_follows_a_keyword() {
+    fn a_keyword_ends_where_openssh_ends_it() {
         for line in [
-            "Port 22",
-            "Port\t22",
-            "Port=22",
-            "Port= 22",
-            "Port =22",
-            " Port\t = 22 ",
+            "Host a b",
+            "HOST\ta b",
+            " host  \t a b ",
+            "Host=a b",
+            "Host = a b",
+            "Host\t=\ta b",
+            "Host =a b",
+            "=Host a b",
+            "\"Host\" a b",
+            "\"Host\"a b",
+            "Host\ra b",
+            "Host\x0ca b",
+            "Host\u{a0}a b",
+            "\tHost a b\r",
         ] {
-            assert_eq!(split_line(line), ("Port", "22"), "{line:?}");
+            assert_eq!(split_keyword(line), ("host".into(), "a b"), "{line:?}");
         }
-        assert_eq!(split_line("SetEnv = = a=b"), ("SetEnv", "= a=b"));
-        assert_eq!(split_line("SetEnv A=b"), ("SetEnv", "A=b"));
-        assert_eq!(split_line("Match"), ("Match", ""));
-        assert_eq!(split_line("= a"), ("", "a"));
-        assert_eq!(split_line(""), ("", ""));
+        for (line, keyword, value) in [
+            ("", "", ""),
+            ("=", "", ""),
+            ("Host", "host", ""),
+            ("Host==a", "host", "=a"),
+            ("\"Host\" = a", "host", "= a"),
+            ("HostName a", "hostname", "a"),
+            ("Host:a b", "host:a", "b"),
+            ("\u{feff}Host a", "\u{feff}host", "a"),
+            ("\"Host a", "\"host a", ""),
+            ("Host\"a\" b", "host\"a\" b", ""),
+            ("Host \"a b\" 'c'", "host", "\"a b\" 'c'"),
+        ] {
+            assert_eq!(split_keyword(line), (keyword.into(), value), "{line:?}");
+        }
     }
 
     #[test]

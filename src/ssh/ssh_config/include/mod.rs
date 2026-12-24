@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 use super::diagnostic::{escape_field, escape_path};
+use super::value::{split_keyword, tokenize};
 
 mod resolver;
 mod validation;
@@ -355,8 +356,10 @@ async fn process_file_with_includes(
             }
             pending_scope_restore = true;
         } else {
+            let keyword = split_keyword(trimmed).0;
+            let starts_scope = matches!(keyword.as_str(), "host" | "match");
             if pending_initial_scope && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                if !starts_scope(trimmed) {
+                if !starts_scope {
                     current_content.push_str(inherited_scope);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
@@ -366,7 +369,7 @@ async fn process_file_with_includes(
                 pending_initial_scope = false;
             }
             if pending_scope_restore && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                if !starts_scope(trimmed) {
+                if !starts_scope {
                     current_content.push_str(&active_scope);
                     current_content.push('\n');
                     current_source_lines.push(line_number);
@@ -381,9 +384,9 @@ async fn process_file_with_includes(
             current_source_lines.push(line_number);
             let mut precomputed_match = None;
             let mut precomputed_final_request = None;
-            if starts_scope(trimmed) {
+            if starts_scope {
                 active_scope = trimmed.to_string();
-                let is_match = has_keyword(trimmed, "match");
+                let is_match = keyword == "match";
                 let evaluation = if inherited_active {
                     scope_evaluation(trimmed, expansion)?
                 } else {
@@ -453,8 +456,9 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
             requests_final: false,
         });
     };
-    if has_keyword(line, "host") {
-        let (_, patterns) = split_directive(line, 0)?;
+    let (keyword, value) = split_keyword(line);
+    if keyword == "host" {
+        let patterns = tokenize(value, 0)?;
         return Ok(ScopeEvaluation {
             matched: super::pattern::matches_host_pattern(original_hostname, &patterns),
             requests_final: false,
@@ -485,7 +489,8 @@ fn scope_evaluation(line: &str, state: &IncludeExpansionState) -> Result<ScopeEv
 }
 
 fn update_expansion_state(line: &str, state: &mut IncludeExpansionState) -> Result<()> {
-    let (keyword, args) = split_directive(line, 0)?;
+    let (keyword, value) = split_keyword(line);
+    let args = tokenize(value, 0)?;
     if keyword == "hostname" && !state.hostname_obtained {
         let value = args.first().context("HostName requires a value")?;
         state.effective_hostname = Some(state.original_hostname.as_deref().map_or_else(
@@ -547,20 +552,6 @@ fn expand_include_percent(pattern: &str, state: &IncludeExpansionState) -> Resul
     Ok(output)
 }
 
-fn split_directive(line: &str, line_number: usize) -> Result<(String, Vec<String>)> {
-    let line = line.trim();
-    let boundary = line
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace() || *ch == '=');
-    let (keyword, remainder) = boundary.map_or((line, ""), |(index, _)| {
-        (&line[..index], super::value::split_line(line).1)
-    });
-    Ok((
-        keyword.to_ascii_lowercase(),
-        super::value::tokenize(remainder, line_number)?,
-    ))
-}
-
 fn expand_include_environment(pattern: &str) -> Result<String> {
     let mut output = String::with_capacity(pattern.len());
     let mut remaining = pattern;
@@ -588,17 +579,6 @@ fn expand_include_environment(pattern: &str) -> Result<String> {
     }
     output.push_str(remaining);
     Ok(output)
-}
-
-fn has_keyword(line: &str, keyword: &str) -> bool {
-    super::value::split_line(line)
-        .0
-        .eq_ignore_ascii_case(keyword)
-}
-
-/// Whether a `Host` or `Match` block starts here.
-fn starts_scope(line: &str) -> bool {
-    has_keyword(line, "host") || has_keyword(line, "match")
 }
 
 /// Combine multiple included files into a single configuration string

@@ -383,7 +383,7 @@ fn raw_dump_errors_use_status_255_and_post_destination_log_sink() {
 
 #[test]
 fn stdio_forward_validates_ipv6_ports_and_services_without_dns() {
-    for target in ["[::1]:22", "host:ssh", "host:22"] {
+    for target in ["[::1]:22", "[fe80::1%eth0]:22", "host:ssh", "host:22"] {
         let output = run(&["-GF", "none", "-W", target, "host"]);
         assert!(
             output.status.success(),
@@ -391,7 +391,12 @@ fn stdio_forward_validates_ipv6_ports_and_services_without_dns() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    for target in ["::1:22", "host:0", "host:definitely-not-a-service"] {
+    for target in [
+        "::1:22",
+        "[fe80::1%a b]:22",
+        "host:0",
+        "host:definitely-not-a-service",
+    ] {
         let output = run(&["-GF", "none", "-W", target, "host"]);
         assert_eq!(output.status.code(), Some(255), "{target}");
     }
@@ -631,6 +636,111 @@ fn cli_hostname_and_user_drive_streaming_include_and_match_selection() {
     assert!(stdout.contains("user cli-user\n"));
     assert!(stdout.contains("connectionattempts 4\n"));
     assert!(stdout.contains("port 2202\n"));
+}
+
+/// As in the default files of RHEL and Fedora. `GSSAPIKexAlgorithms` is only in the
+/// OpenSSH of distributions.
+#[test]
+fn keywords_of_distributions_do_not_end_the_dump() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    let policy = directory.path().join("openssh.config");
+    fs::write(
+        &policy,
+        "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com
+GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-
+KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
+RequiredRSASize 2048
+",
+    )
+    .unwrap();
+    let vendor = "    GSSAPIAuthentication yes
+    ForwardX11Trusted yes
+    GSSAPIKeyExchange no
+    GSSAPIClientIdentity a
+    GSSAPIServerIdentity b
+    GSSAPITrustDNS no
+    GSSAPIRenewalForcesRekey no
+    ProtocolKeepAlives 5
+    SetupTimeOut 5
+    UseBlacklistedKeys no
+    AppleMultiPath no
+";
+    fs::write(
+        &config,
+        format!("Match final\n    Include {}\n{vendor}", path(&policy)),
+    )
+    .unwrap();
+
+    let output = run(&["-GF", path(&config), "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    assert!(!errors.contains("Unknown"), "{errors}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "gssapikexalgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n",
+        "requiredrsasize 2048\n",
+        "gssapitrustdns no\n",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+
+    // RHEL had this name first.
+    fs::write(&config, "Host *\n    RSAMinSize 3072\n").unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("requiredrsasize 3072\n"), "{stdout}");
+
+    // Nobody knows this one.
+    fs::write(&config, "Host *\n    GSSAPINonsense yes\n").unwrap();
+    let output = run(&["-GF", path(&config), "host"]);
+    assert_eq!(output.status.code(), Some(255));
+}
+
+/// A script may pass a variable that is not set.
+#[test]
+fn an_empty_address_or_identity_on_the_command_line_is_ignored() {
+    let output = run(&["-GF", "none", "-b", "", "-i", "", "host"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("bindaddress"), "{stdout}");
+    for option in ["-l", "-S", "-c"] {
+        let output = run(&["-GF", "none", option, "", "host"]);
+        assert_eq!(output.status.code(), Some(255), "{option}");
+    }
+}
+
+/// ssh_config needs two values where these options have one.
+#[test]
+fn forwards_of_the_command_line_are_dumped_with_their_targets() {
+    for (option, spec, expected) in [
+        (
+            "-L",
+            "8080:localhost:80",
+            "localforward 8080 localhost:80\n",
+        ),
+        (
+            "-L",
+            "[::1]:8080:[::1]:80",
+            "localforward [::1]:8080 [::1]:80\n",
+        ),
+        ("-L", "/run/a:/run/b", "localforward /run/a /run/b\n"),
+        (
+            "-R",
+            "8080:localhost:80",
+            "remoteforward 8080 localhost:80\n",
+        ),
+        ("-R", "8080", "remoteforward 8080\n"),
+    ] {
+        let output = run(&["-GF", "none", option, spec, "host"]);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(expected), "{spec}: {stdout} {errors}");
+    }
+    let output = run(&["-GF", "none", "-L", "8080", "host"]);
+    assert_eq!(output.status.code(), Some(255));
 }
 
 #[test]

@@ -66,6 +66,11 @@ pub(super) fn parse_forwarding_option(
             if args.is_empty() {
                 anyhow::bail!("LocalForward requires a value at line {line_number}");
             }
+            if args.len() == 1 {
+                anyhow::bail!(
+                    "LocalForward requires two values at line {line_number}, for example 'LocalForward 8080 localhost:80'. The form with colons only is for -L"
+                );
+            }
             let value = args.join(" ");
             host.local_forward.push(value.clone());
             host.local_forward_args.push(args.to_vec());
@@ -75,6 +80,11 @@ pub(super) fn parse_forwarding_option(
         "remoteforward" => {
             if args.is_empty() {
                 anyhow::bail!("RemoteForward requires a value at line {line_number}");
+            }
+            if args.len() == 1 && !crate::forwarding::spec::is_listener(&args[0]) {
+                anyhow::bail!(
+                    "RemoteForward requires the target as a second value at line {line_number}, for example 'RemoteForward 8080 localhost:80'. The form with colons only is for -R"
+                );
             }
             let value = args.join(" ");
             host.remote_forward.push(value.clone());

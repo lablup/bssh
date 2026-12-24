@@ -29,6 +29,50 @@ use crate::ssh::tokio_client::AddressFamily;
 use anyhow::{Context, Result};
 use std::net::{IpAddr, Ipv4Addr};
 
+/// Split the value of `-L` or `-R` into where to listen and the target, by the
+/// field rules of `parse_forward` in OpenSSH. There is no target if the value
+/// only says where to listen, or if it is wrong.
+pub(crate) fn split_target(spec: &str) -> Option<(&str, &str)> {
+    let separators = field_separators(spec);
+    let separator = match separators.as_slice() {
+        [only] if is_path(&spec[only + 1..]) => only,
+        [first, second] if !is_path(&spec[..*first]) && is_path(&spec[second + 1..]) => second,
+        [first, _] => first,
+        [_, second, _] => second,
+        _ => return None,
+    };
+    Some((&spec[..*separator], &spec[separator + 1..]))
+}
+
+/// Whether `spec` only says where to listen: `[bind_address:]port` or a path.
+pub(crate) fn is_listener(spec: &str) -> bool {
+    match field_separators(spec).len() {
+        0 => true,
+        1 => !is_path(spec),
+        _ => false,
+    }
+}
+
+/// The colons outside of brackets.
+fn field_separators(spec: &str) -> Vec<usize> {
+    let mut is_bracketed = false;
+    let mut separators = Vec::new();
+    for (index, ch) in spec.char_indices() {
+        match ch {
+            '[' => is_bracketed = true,
+            ']' => is_bracketed = false,
+            ':' if !is_bracketed => separators.push(index),
+            _ => {}
+        }
+    }
+    separators
+}
+
+/// OpenSSH treats any field containing `/` as a Unix-domain socket path.
+fn is_path(field: &str) -> bool {
+    field.contains('/')
+}
+
 /// Port forwarding specification parser
 pub struct ForwardingSpec;
 
@@ -92,11 +136,6 @@ impl ForwardingSpec {
         }
     }
 
-    /// OpenSSH treats any field containing `/` as a Unix-domain socket path.
-    fn is_path_field(field: &str) -> bool {
-        field.contains('/')
-    }
-
     /// Resolve a `-L`/`-R` specification that names a Unix-domain socket on
     /// at least one side, following OpenSSH's `parse_forward` field rules:
     ///
@@ -112,10 +151,10 @@ impl ForwardingSpec {
         remote: bool,
         address_family: AddressFamily,
     ) -> Result<Option<(StreamListener, StreamEndpoint)>> {
-        if !parts.iter().any(|part| Self::is_path_field(part)) {
+        if !parts.iter().any(|part| is_path(part)) {
             return Ok(None);
         }
-        let is_path = |index: usize| Self::is_path_field(&parts[index]);
+        let is_path_at = |index: usize| is_path(&parts[index]);
         let unix_listener = |index: usize| StreamListener::Unix {
             path: parts[index].clone(),
         };
@@ -155,12 +194,12 @@ impl ForwardingSpec {
             })
         };
         let resolved = match parts.len() {
-            2 if is_path(0) && is_path(1) => (unix_listener(0), unix_endpoint(1)),
-            2 if is_path(1) => (tcp_listener(None, 0)?, unix_endpoint(1)),
-            3 if is_path(0) && !is_path(1) && !is_path(2) => {
+            2 if is_path_at(0) && is_path_at(1) => (unix_listener(0), unix_endpoint(1)),
+            2 if is_path_at(1) => (tcp_listener(None, 0)?, unix_endpoint(1)),
+            3 if is_path_at(0) && !is_path_at(1) && !is_path_at(2) => {
                 (unix_listener(0), tcp_endpoint(1, 2)?)
             }
-            3 if is_path(2) && !is_path(0) && !is_path(1) => {
+            3 if is_path_at(2) && !is_path_at(0) && !is_path_at(1) => {
                 (tcp_listener(Some(0), 1)?, unix_endpoint(2))
             }
             _ => anyhow::bail!(
@@ -505,6 +544,36 @@ impl ForwardingSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_is_split_before_the_target_as_in_openssh() {
+        for (spec, listener, target) in [
+            ("8080:localhost:80", "8080", "localhost:80"),
+            ("8080:[::1]:80", "8080", "[::1]:80"),
+            ("127.0.0.1:8080:h:80", "127.0.0.1:8080", "h:80"),
+            (
+                "[::1]:8080:[fe80::1%lo0]:80",
+                "[::1]:8080",
+                "[fe80::1%lo0]:80",
+            ),
+            (":8080:h:80", ":8080", "h:80"),
+            ("8080:/run/s", "8080", "/run/s"),
+            ("*:8080:/run/s", "*:8080", "/run/s"),
+            ("/run/a:/run/b", "/run/a", "/run/b"),
+            ("/run/a:h:80", "/run/a", "h:80"),
+        ] {
+            assert_eq!(split_target(spec), Some((listener, target)), "{spec}");
+            assert!(!is_listener(spec), "{spec}");
+        }
+        for spec in ["8080", "127.0.0.1:8080", "[::1]:8080", ":8080", "/run/a"] {
+            assert_eq!(split_target(spec), None, "{spec}");
+            assert!(is_listener(spec), "{spec}");
+        }
+        for spec in ["/run/a:80", "1:2:3:4:5"] {
+            assert_eq!(split_target(spec), None, "{spec}");
+            assert!(!is_listener(spec), "{spec}");
+        }
+    }
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn local_bind_addr(spec: &str, family: AddressFamily) -> IpAddr {

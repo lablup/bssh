@@ -8,11 +8,12 @@
 
 //! Order-preserving extraction of ssh_config command-line options.
 
-use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
+
+use crate::utils::sanitize::is_ipv6_address;
 
 /// Destination of an OpenSSH-compatible `-W host:port` stdio forwarding
 /// request.
@@ -33,8 +34,9 @@ impl FromStr for StdioForwardTarget {
             let host = bracketed
                 .strip_suffix(']')
                 .ok_or_else(|| format!("Invalid -W target '{value}'; expected [IPv6]:port"))?;
-            host.parse::<Ipv6Addr>()
-                .map_err(|_| format!("Invalid -W target '{value}'; expected [IPv6]:port"))?;
+            if !is_ipv6_address(host) {
+                return Err(format!("Invalid -W target '{value}'; expected [IPv6]:port"));
+            }
             host.to_string()
         } else if raw_host.is_empty() || raw_host.contains([':', '[', ']']) {
             return Err(format!("Invalid -W target '{value}'; expected host:port"));
@@ -418,7 +420,7 @@ fn parse_dump_destination(destination: &str) -> Result<crate::node::NodeSpec<'_>
     let (user, host) = destination
         .split_once('@')
         .map_or((None, destination), |(user, host)| (Some(user), host));
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+    if is_ipv6_address(host) {
         return Ok(crate::node::NodeSpec {
             user,
             host,
@@ -452,6 +454,9 @@ fn apply_value(
     query: &mut Option<String>,
 ) -> Result<()> {
     let option = match name {
+        // OpenSSH goes on as without these options, for example if a script
+        // passes a variable that is not set.
+        "identity" | "bind-address" if value.is_empty() => return Ok(()),
         "option" => canonicalize_proxy_jump_option(value)?,
         "login" => config_option("User", &literal_user(value)?)?,
         "port" => {
@@ -478,8 +483,8 @@ fn apply_value(
             set_priority(priority_overrides, "macs", config_option("MACs", value)?);
             return Ok(());
         }
-        "local-forward" => config_option("LocalForward", value)?,
-        "remote-forward" => config_option("RemoteForward", value)?,
+        "local-forward" => forward_option("LocalForward", value)?,
+        "remote-forward" => forward_option("RemoteForward", value)?,
         "dynamic-forward" => config_option("DynamicForward", value)?,
         "stdio-forward" => {
             value
@@ -528,6 +533,15 @@ pub(crate) fn canonicalize_proxy_jump_option(value: &str) -> Result<String> {
     let canonical = crate::jump::parser::canonicalize_jump_hosts(jump_spec)
         .context("Invalid ProxyJump command-line value")?;
     config_option("ProxyJump", &canonical)
+}
+
+/// The value of `-L` or `-R` as two values, which ssh_config needs.
+fn forward_option(keyword: &str, value: &str) -> Result<String> {
+    let Some((listener, target)) = crate::forwarding::spec::split_target(value) else {
+        return config_option(keyword, value);
+    };
+    let target = crate::ssh::ssh_config::encode_config_value(target)?;
+    Ok(format!("{} {target}", config_option(keyword, listener)?))
 }
 
 pub(super) fn config_option(keyword: &str, value: &str) -> Result<String> {

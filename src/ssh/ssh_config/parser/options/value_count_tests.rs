@@ -25,7 +25,8 @@ const ANY: usize = usize::MAX;
 /// line, and for options that it ignores as a whole.
 ///
 /// GSSAPI is part of the common builds, and others ignore its options.
-/// `UseKeychain` is only in the version of Apple, where it is a flag.
+/// `UseKeychain` is only in the version of Apple, where it is a flag. The end of
+/// the list has the additions of distributions, tried with their clients.
 const READCONF: &[(&str, usize, &str)] = &[
     ("hostname", 1, "host.example other"),
     ("user", 1, "name other"),
@@ -140,6 +141,36 @@ const READCONF: &[(&str, usize, &str)] = &[
     ("xauthlocation", 1, "/tmp/a /tmp/b"),
     ("revokedhostkeys", ANY, "/tmp/a /tmp/b /tmp/c"),
     ("ignoreunknown", 1, "a b"),
+    ("gssapikeyexchange", 1, "yes no"),
+    ("gssapikexalgorithms", 1, "gss-gex-sha1- gss-group14-sha1-"),
+    ("gssapiclientidentity", 1, "a b"),
+    ("gssapiserveridentity", 1, "a b"),
+    ("gssapirenewalforcesrekey", 1, "yes no"),
+    ("gssapitrustdns", 1, "yes no"),
+    ("rsaminsize", 1, "2048 3072"),
+    ("protocolkeepalives", 1, "1 2"),
+    ("setuptimeout", 1, "1 2"),
+    ("useblacklistedkeys", ANY, "a b c"),
+    ("applemultipath", 1, "yes no"),
+];
+
+/// The keywords for which OpenSSH 10.3p1 accepts `keyword ""`.
+const MAY_BE_EMPTY: &[&str] = &[
+    "proxyjump",
+    "proxycommand",
+    "protocol",
+    "localcommand",
+    "remotecommand",
+    "knownhostscommand",
+    "cipher",
+    "fallbacktorsh",
+    "globalknownhostsfile2",
+    "rhostsauthentication",
+    "userknownhostsfile2",
+    "useroaming",
+    "usersh",
+    "useprivilegedport",
+    "useblacklistedkeys",
 ];
 
 fn parse_file(line: &str) -> Result<(), String> {
@@ -169,6 +200,10 @@ fn every_keyword_takes_as_many_values_as_in_openssh() {
     for (keyword, limit, values) in READCONF {
         let values: Vec<_> = values.split(' ').collect();
         for count in 1..=values.len() {
+            if *keyword == "localforward" && count == 1 {
+                // Needs both values, see below.
+                continue;
+            }
             let values = values[..count].join(" ");
             for separator in [" ", "=", " = "] {
                 let line = format!("{keyword}{separator}{values}");
@@ -193,6 +228,74 @@ fn every_keyword_takes_as_many_values_as_in_openssh() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_empty_value_is_refused_where_openssh_refuses_it() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let mut wrong = Vec::new();
+    for (keyword, limit, values) in READCONF {
+        if MAY_BE_EMPTY.contains(keyword) {
+            // Whether bssh has a use for the value is not checked here.
+            continue;
+        }
+        let first = values.split(' ').next().unwrap();
+        let mut lines = vec![format!("{keyword} \"\""), format!("{keyword}=\"\"")];
+        if *limit > 1 {
+            lines.push(format!("{keyword} {first} \"\""));
+        }
+        for line in lines {
+            for (result, location) in [
+                (parse_file(&line), "line 2"),
+                (parse_option(line.clone()), "-o option #2"),
+            ] {
+                let expected =
+                    format!("keyword {keyword} requires a value that is not empty at {location}");
+                if !result
+                    .as_ref()
+                    .is_err_and(|error| error.contains(&expected))
+                {
+                    wrong.push(format!("{line} ({location}): {result:?}"));
+                }
+            }
+        }
+    }
+    for line in [
+        "Host \"\"",
+        "Host a \"\"",
+        "Match host \"\"",
+        "Match user \"\"",
+    ] {
+        if SshConfig::parse(&format!("{line}\n    Port 1\n")).is_ok() {
+            wrong.push(line.to_string());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The form with colons only belongs to `-L` and `-R`.
+#[test]
+fn a_forwarding_needs_its_target_as_a_second_value() {
+    for (line, is_valid) in [
+        ("LocalForward 8080:localhost:80", false),
+        ("LocalForward \"8080 localhost:80\"", false),
+        ("LocalForward 8080", false),
+        ("LocalForward 8080 localhost:80", true),
+        ("LocalForward /run/a /run/b", true),
+        ("RemoteForward 8080:localhost:80", false),
+        ("RemoteForward 127.0.0.1:8080:localhost:80", false),
+        ("RemoteForward /run/a:/run/b", false),
+        ("RemoteForward 8080 localhost:80", true),
+        // These open a SOCKS proxy on the server.
+        ("RemoteForward 8080", true),
+        ("RemoteForward [::1]:8080", true),
+        ("RemoteForward /run/a", true),
+    ] {
+        assert_eq!(parse_file(line).is_ok(), is_valid, "{line}");
+        assert_eq!(parse_option(line.to_string()).is_ok(), is_valid, "{line}");
+        let assigned = line.replacen(' ', "=", 1);
+        assert_eq!(parse_option(assigned).is_ok(), is_valid, "{line}");
+    }
 }
 
 #[test]
