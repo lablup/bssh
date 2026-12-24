@@ -38,7 +38,7 @@ mod login_server;
 mod terminal;
 
 use door::{Door, Fate};
-use login_server::{Mode, events, new_key, start_server};
+use login_server::{Mode, events, new_key, start_server, start_server_with_key};
 use terminal::{Reply, Workspace};
 
 const CODE: &str = "(tester@127.0.0.1) Code: ";
@@ -71,12 +71,15 @@ impl Hosts {
     }
 
     /// `b` is reached at `port`, and the door belongs to one of its jump hosts.
+    ///
+    /// New host keys are not recorded. That flushes the disk, which takes seconds
+    /// on a busy machine, and the door would hang up before the login starts.
     async fn with_port(work: Workspace, door: Door, port: u16, second: Log, extra: &str) -> Self {
         let (first_port, first) = start_server(Mode::Code).await;
         work.write_private(
             "ssh_config",
             &format!(
-                "Host a\n    Port {first_port}\nHost b\n    Port {port}\n    HostKeyAlias bee\n{extra}\nHost *\n    HostName 127.0.0.1\n    User tester\n"
+                "Host a\n    Port {first_port}\nHost b\n    Port {port}\n    HostKeyAlias bee\n{extra}\nHost *\n    HostName 127.0.0.1\n    User tester\n    UserKnownHostsFile none\n"
             ),
         );
         Self {
@@ -234,7 +237,7 @@ async fn after_a_visible_question_there_is_no_second_connection() {
     // `b` waits behind the first question of `a`, and `a` behind the first one
     // of `b`.
     let first = hosts.answer_first_when(
-        move || waiting.is_quiet_for(Duration::from_secs(1)),
+        move || waiting.is_quiet_for(Duration::from_millis(1500)),
         "000000\n",
     );
     let replies = vec![
@@ -348,10 +351,14 @@ async fn a_server_that_hangs_up_after_a_refusal_is_not_contacted_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_second_connection_checks_the_host_key_again() {
     let work = Workspace::new();
-    let (port, log) = start_server(Mode::Code).await;
+    let host_key = new_key();
+    let known = host_key.public_key().to_openssh().unwrap();
+    work.write_private("known_bee", &format!("bee {known}\n"));
+    let (port, log) = start_server_with_key(Mode::Code, host_key, None).await;
     let (other, other_log) = start_server(Mode::Code).await;
     let door = Door::new(port, &[Fate::HangUpWhenQuiet, Fate::ForwardTo(other)]).await;
-    let hosts = Hosts::with(work, door, log, ONLY_PASSWORD).await;
+    let extra = format!("{ONLY_PASSWORD}\n    UserKnownHostsFile ~/known_bee");
+    let hosts = Hosts::with(work, door, log, &extra).await;
     let mut command = hosts.work.program(env!("CARGO_BIN_EXE_bssh"));
     command
         .args(["-F", "ssh_config", "--strict-host-key-checking=accept-new"])
