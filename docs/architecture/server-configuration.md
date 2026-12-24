@@ -568,6 +568,8 @@ The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 5. Window resize events update PTY dimensions
 6. On disconnect, shell process receives SIGHUP
 
+Every program (shell, command, SCP, SFTP) runs in its own task and reads its channel there. The channel window follows what the program reads, so a program that does not read holds up only its own channel. A shell without a terminal request ends with the end of its input.
+
 **Platform Support:**
 - Unix/Linux: Full support using POSIX PTY APIs
 - Windows: Not yet supported (would require ConPTY)
@@ -589,7 +591,7 @@ SSH Client Request Flow:
         │
         v
 ┌───────────────┐     ┌─────────────────┐     ┌──────────────────┐
-│     data      │ --> │ Forward to PTY  │ --> │  User Typing     │
+│ channel data  │ --> │ I/O task to PTY │ --> │  User Typing     │
 └───────────────┘     └─────────────────┘     └──────────────────┘
         │
         v

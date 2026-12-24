@@ -327,6 +327,12 @@ Host key files should have permissions 0600 (owner read/write only)
 .IP \(bu 2
 Configuration files may contain password hashes; protect with permissions 0600
 .IP \(bu 2
+The Diffie-Hellman groups 15 to 18 are not offered, because a client can make
+the server compute with them before it logs in. Clients need an elliptic-curve
+or post-quantum method, the group exchange, or group 14
+.IP \(bu 2
+One connection can have at most 1024 open channels; the server refuses more
+.IP \(bu 2
 Use Ed25519 keys instead of RSA for better security and performance
 .IP \(bu 2
 Enable IP allowlists in production to restrict access to trusted networks

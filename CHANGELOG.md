@@ -15,8 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AddKeysToAgent` in ssh_config (and `-o AddKeysToAgent=...`) now takes effect for direct, jump-host, interactive, and file-transfer connections. It accepts `yes`, `no`, `ask`, `confirm`, a lifetime such as `1h`, and `confirm 1h`. A key read from a file is added to the agent after the server accepts it, once per run even across parallel hosts, so for a shared key the first host that tries to add it decides the lifetime and confirmation; problems with adding it never fail the connection. `bssh -G` prints the value as OpenSSH does, and an invalid value is now a configuration error. It has no effect for a host whose `IdentityAgent` is `none` or a socket other than `SSH_AUTH_SOCK` (#384).
 - With `AddKeysToAgent` enabled, a configured key that the agent already holds is signed by the agent without reading its file, so an encrypted key no longer asks for its passphrase on every run. The file is used only when the agent is unreachable, does not list the key, or closes the connection before it answers (#384).
 
+### Changed
+
+- The client no longer offers the key exchange methods `diffie-hellman-group15-sha512` and `diffie-hellman-group17-sha512`, which OpenSSH does not have either. Add them with `KexAlgorithms` if a server needs them, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. `diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512` stay in the default list, now in the order of OpenSSH (#400).
+- **bssh-server no longer offers `diffie-hellman-group15-sha512` to `diffie-hellman-group18-sha512`**, because a client can make the server compute with these large groups before it logs in. A client that is configured to use only these cannot connect anymore. It needs a Curve25519, NIST curve or post-quantum method, the group exchange, or group 14 (#400).
+- bssh-server refuses more than 1024 open channels on one connection (#400).
+- bssh refuses session, X11, direct-tcpip and direct-streamlocal channels that a server opens. They used to be accepted and kept without a use. Remote and agent forwarding are not affected (#400).
+
 ### Improvements
 
+- russh is updated to 0.67.1, which fixes several security advisories, and all other dependencies to their current versions (#400).
 - `--stream` and `bssh host command` take output as soon as it arrives instead of every 50 ms. Output in many small pieces is printed about twice as fast, and hosts whose output waits for a slow reader need about a quarter of the memory (#392).
 - The question for a login password names the host, as in OpenSSH: `user@host's password:`, with the `HostKeyAlias` if one is set. It used to name only the user, so with several hosts nobody could tell which one asked. `-o HostKeyAlias` means the destination, so a jump host asks in the name of its own alias or its real name. The password question of interactive mode after a refused key also uses the alias now (#389).
 - Questions are asked on the terminal even if standard input is redirected, as in OpenSSH. `bssh host command < file` used to skip passwords, prompts and passphrases. Scripts that must not ask should use `BatchMode yes` (#389).
@@ -30,6 +38,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- Security: when a server presents another host key in a later key exchange of the same connection, bssh checks it like the key of a new connection, as OpenSSH does: known_hosts, `KnownHostsCommand`, `RevokedHostKeys`, SSHFP, certificate authorities and `StrictHostKeyChecking`. A refused key ends the connection. It used to be accepted without a check. An unchanged key is not looked up again (#336, #400).
+- Security: a client can no longer start a new key exchange with bssh-server before it has logged in (#400).
+- bssh-server goes on when it cannot accept a connection, for example because it has no file descriptor left. It used to exit. The reason is in the log (#400).
+- An interactive shell on bssh-server no longer freezes after about 100 keys (#400).
+- `scp -O` uploads to bssh-server end. Small files arrived completely, but `scp` waited without end, and larger ones stopped after about 800 kB (#400).
+- `scp` and `sftp` to bssh-server return status 0 after a successful transfer. The server sent no exit status for the SFTP subsystem, so `scp` returned 1 although the file was complete (#400).
+- bssh-server sends the output of a command while it runs. It used to send nothing before the end, and a command with much output never ended (#400).
+- A running or waiting program on bssh-server no longer blocks the other channels of its connection. A command that writes to a channel that was closed is ended by it, and a shell without a terminal ends with its input (#400).
+- `-L`, `-R` and `-D` pass both directions at the same time. A transfer stopped after about 2 MB if the peer sent back what it read, and the end of one direction is now passed on without ending the other (#400).
+- bssh goes on reading from a connection while it waits to write. Large transfers in both directions could stop for good with a server that does not read while it writes, such as one built with russh (#400).
+- `bssh host command`, with input from a pipe or a file, no longer stops when the command prints a lot before it has read everything, also through jump hosts (#400).
+- Interactive sessions no longer lose input that arrives faster than the server takes it, such as a large paste, and pass on the end of redirected input (#400).
+- With `-tt` and output to a file or a pipe, the terminal reset sequences are not added to the output anymore (#400).
 - The port, user and `HostName` on the command line apply to the destination only, as in OpenSSH. They also replaced the ones of every jump host, so `bssh -p 2222 -J bastion target` contacted `bastion` on port 2222 even if `Host bastion` sets another `Port`. This applies to `-p`, `-l`, `user@host`, `host:port`, `ssh://user@host:port`, `-o Port=`, `-o User=` and `-o HostName=`, with jump hosts from `-J`, `ProxyJump` and `jump_host`. A jump host now uses the user and port of the jump specification, then what ssh_config gives it, then the local user and port 22. Its `HostName` comes from ssh_config (#397).
 - **If you relied on `-p` or `-l` reaching the bastion**, put the value into the jump specification, as in `-J user@bastion:2222`, or into `Host bastion` in ssh_config. The same applies to `user@host`, `host:port` and the `-o` forms (#397).
 - With `-H`, `--cluster` and in pdsh mode, `Match user` and `Match host` blocks are selected for a jump host by its own user and host name, not by those that the command line gives the destination. The user of the jump specification counts, so `-J spec@bastion` selects `Match user spec`, as in OpenSSH. It used to select the block of the `User` in `Host bastion`, or of the local user, with its `Port` and other settings. With a single destination, as in `bssh -J spec@bastion target`, `Match` blocks are still evaluated only for the destination, and its jump hosts reuse the results (#397).
