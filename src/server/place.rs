@@ -31,6 +31,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat, readlinkat, renameat};
@@ -238,7 +239,8 @@ pub(super) fn mode_bits(mode: u32) -> Mode {
 
 /// Seconds since 1970, as clients send them.
 fn time(seconds: u64) -> TimeSpec {
-    TimeSpec::new(libc::time_t::try_from(seconds).unwrap_or(0), 0)
+    // The limit is far in the future, and keeps the number positive.
+    TimeSpec::from_duration(Duration::from_secs(seconds.min(1 << 40)))
 }
 
 /// Set the times of an open file.
