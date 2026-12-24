@@ -2743,7 +2743,7 @@ There is no second connection if this host or one of its jump hosts has asked so
 .PP
 For keyboard-interactive questions, security key PINs and touches, and
 .BR "AddKeysToAgent ask" ,
-bssh notices the end of the connection only after the answer, because the SSH library russh (0.66 and 0.67) does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
+bssh notices the end of the connection only after the answer, because the SSH library russh 0.67.1 does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause. A question that is already visible stays until it is answered or its 30 seconds are over.
 
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.

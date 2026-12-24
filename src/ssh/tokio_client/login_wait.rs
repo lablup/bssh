@@ -23,7 +23,7 @@
 //! kept. An answer therefore never reaches another connection than the one that
 //! asked for it. What a server or the agent has refused is not tried again.
 //!
-//! russh (0.66 and 0.67) does not read the connection between a request of the
+//! russh 0.67.1 does not read the connection between a request of the
 //! server for answers or a signature and the reply to it. For
 //! keyboard-interactive answers, a security key PIN or touch, and
 //! `AddKeysToAgent ask`, the end of the connection therefore shows only after
