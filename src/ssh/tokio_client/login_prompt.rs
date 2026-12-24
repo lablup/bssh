@@ -74,6 +74,12 @@ pub(super) fn on_this_terminal<T>(task: impl Future<Output = T>) -> impl Future<
     OWN_TERMINAL.scope(terminal(), task)
 }
 
+/// How many prompts of a test are shown or waiting for their turn.
+#[cfg(test)]
+pub(super) fn prompts_due() -> usize {
+    terminal().prompts_due.load(Ordering::SeqCst)
+}
+
 struct PromptDue(&'static Terminal);
 
 impl PromptDue {

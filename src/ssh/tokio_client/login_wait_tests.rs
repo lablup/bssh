@@ -18,7 +18,7 @@ use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
 use russh::server::{Auth, Handler, run_stream};
 
 use super::super::login_prompt::{
-    on_own_terminal, on_this_terminal, prompt_is_due, timeout_except_prompts,
+    on_own_terminal, on_this_terminal, prompt_is_due, prompts_due, timeout_except_prompts,
 };
 use super::super::{AuthMethod, Client, Error, ServerCheckMethod};
 use super::*;
@@ -33,15 +33,19 @@ impl Handler for RefusingServer {
     }
 }
 
-/// Serve logins whose connection ends after two seconds, with a message or
+/// Serve logins whose connection ends when `time_is_over`, with a message or
 /// without. Returns the port and the number of connections.
-async fn start_impatient_server(sends_message: bool) -> (u16, Arc<AtomicUsize>) {
+async fn start_impatient_server(
+    key: PrivateKey,
+    sends_message: bool,
+    time_is_over: Arc<tokio::sync::Notify>,
+) -> (u16, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connections = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&connections);
     let config = Arc::new(russh::server::Config {
-        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+        keys: vec![key],
         ..Default::default()
     });
     tokio::spawn(async move {
@@ -53,10 +57,11 @@ async fn start_impatient_server(sends_message: bool) -> (u16, Arc<AtomicUsize>) 
             }
             let (mut inner, outer) = tokio::io::duplex(64 * 1024);
             let config = Arc::clone(&config);
+            let time_is_over = Arc::clone(&time_is_over);
             tokio::spawn(async move {
                 let login = async {
                     let session = run_stream(config, outer, RefusingServer).await.unwrap();
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    time_is_over.notified().await;
                     if sends_message {
                         let reason = russh::Disconnect::ByApplication;
                         let handle = session.handle();
@@ -94,7 +99,11 @@ async fn a_hang_up_leads_to_a_second_connection(sends_message: bool) {
     let key = key.encrypt(&mut rand::rng(), "secret").unwrap();
     std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
 
-    let (port, connections) = start_impatient_server(sends_message).await;
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let known = host_key.public_key().to_openssh().unwrap();
+    let time_is_over = Arc::new(tokio::sync::Notify::new());
+    let (port, connections) =
+        start_impatient_server(host_key, sends_message, Arc::clone(&time_is_over)).await;
     let turn = lock_auth_prompt().await;
     let mut auth = AuthMethod::with_key_file_policy(&path, None, Vec::new());
     if let AuthMethod::PrivateKeyFileWithPolicy {
@@ -106,14 +115,25 @@ async fn a_hang_up_leads_to_a_second_connection(sends_message: bool) {
     }
     // Any other method would write to the file of whoever runs the test.
     let known_hosts = directory.path().join("known_hosts");
+    std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {known}\n")).unwrap();
     let check = ServerCheckMethod::with_accept_new_known_hosts_file(known_hosts.to_str().unwrap());
     let login = tokio::spawn(on_this_terminal(async move {
         let address = ("127.0.0.1", port);
         Client::connect(address, "user", auth, check).await
     }));
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    drop(turn);
     let limit = Duration::from_secs(40);
+    let waits_for_turn = async {
+        while prompts_due() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(limit, waits_for_turn).await.unwrap();
+    // Earlier, the hang-up would be a refusal.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    time_is_over.notify_one();
+    // The client has to notice.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drop(turn);
     let error = tokio::time::timeout(limit, login)
         .await
         .unwrap()
