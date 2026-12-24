@@ -321,7 +321,7 @@ async fn try_existing_control_master(
                 eprint!("Master running (pid={pid})\r\n");
             }
             ControlResponseKind::Info { message } => {
-                print!("{message}");
+                bssh::out!("{message}");
             }
             ControlResponseKind::Ok => {
                 if !control.quiet_notifications {

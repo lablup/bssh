@@ -781,6 +781,11 @@ async fn a_closed_standard_output_ends_a_command_without_a_panic() {
     write(setup.work.root.join("config.yaml"), config);
     let run = async |args: &[&str]| {
         let mut command = setup.work.command(args);
+        if args[0] == "-G" {
+            // The options of the test are not for this.
+            command = setup.work.program(env!("CARGO_BIN_EXE_bssh"));
+            command.args(args);
+        }
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         command
@@ -814,6 +819,9 @@ async fn a_closed_standard_output_ends_a_command_without_a_panic() {
             "1",
         ],
         &["cache-stats"],
+        &["-H", "a,b", "interactive"],
+        &["-H", "a", "interactive"],
+        &["-G", "a"],
     ] {
         let (code, stderr) = run(args).await;
         assert_eq!(code, expected, "{args:?}: {stderr}");

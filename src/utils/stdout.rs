@@ -58,6 +58,12 @@ pub(crate) fn finish() {
 /// Print a line. Use [`outln!`](crate::outln).
 #[doc(hidden)]
 pub fn print_line(arguments: fmt::Arguments<'_>) {
+    print(format_args!("{arguments}\n"));
+}
+
+/// Print a text. Use [`out!`](crate::out).
+#[doc(hidden)]
+pub fn print(arguments: fmt::Arguments<'_>) {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let is_lost = |state: &State| matches!(state, State::GoOn { exit_code: Some(_) });
     if is_lost(&state) {
@@ -65,8 +71,8 @@ pub fn print_line(arguments: fmt::Arguments<'_>) {
     }
     // What a library has printed with `println!` comes first.
     let _ = io::stdout().flush();
-    let line = format!("{arguments}\n");
-    let Err(error) = Descriptor(libc::STDOUT_FILENO).write_all(line.as_bytes()) else {
+    let text = arguments.to_string();
+    let Err(error) = Descriptor(libc::STDOUT_FILENO).write_all(text.as_bytes()) else {
         return;
     };
     let lost_with = if error.kind() == io::ErrorKind::BrokenPipe {
@@ -87,5 +93,13 @@ pub fn print_line(arguments: fmt::Arguments<'_>) {
 macro_rules! outln {
     ($($argument:tt)*) => {
         $crate::utils::stdout::print_line(format_args!($($argument)*))
+    };
+}
+
+/// Like `print!` with a flush, for a standard output whose reader may be gone.
+#[macro_export]
+macro_rules! out {
+    ($($argument:tt)*) => {
+        $crate::utils::stdout::print(format_args!($($argument)*))
     };
 }

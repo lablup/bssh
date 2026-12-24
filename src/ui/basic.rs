@@ -392,7 +392,7 @@ pub fn print_welcome_banner() {
 │     Parallel Command Execution        │
 ╰───────────────────────────────────────╯
 ";
-    println!("{}", banner.cyan());
+    crate::outln!("{}", banner.cyan());
 }
 
 #[cfg(test)]

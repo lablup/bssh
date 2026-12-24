@@ -232,6 +232,12 @@ impl Node {
         self.label.as_deref().unwrap_or(&self.host)
     }
 
+    /// [`Self::label`], but `user@address` if the address is enough.
+    pub fn label_with_user(&self) -> String {
+        let label = self.label.clone();
+        label.unwrap_or_else(|| format!("{}@{}", self.username, self.host))
+    }
+
     /// Give nodes with the same address a label with the port, and also with the
     /// user if the port is the same too. If this is still the same, for example
     /// with two aliases in ssh_config, the name as given follows.

@@ -245,8 +245,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A warning lists hosts that a wildcard such as `'*2'` leaves out only because of their port or user. `--filter Alice@host` does not mean `alice@host` any more (#417).
 - `-q` of the pdsh mode prints exactly the hosts that a run uses. It resolved them on its own, and could leave out hosts that the run did not (#417).
 - A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names, and so is port 0 (#417).
-- `--stream` and the TUI show the port of hosts with the same address, and if needed the user and the name as given (#417).
-- `ping`, `network-ping`, `list`, `cache-stats`, `upload` and `download` end with status 141 instead of a panic if standard output is closed, as by `| head`. Transfers are finished first (#417).
+- `--stream`, `interactive` and the TUI show the port of hosts with the same address, and if needed the user and the name as given (#417).
+- `ping`, `network-ping`, `list`, `cache-stats`, `upload`, `download` and `interactive` end with status 141 instead of a panic if standard output is closed, as by `| head`. Transfers are finished first. `-G` had status 255 (#417).
 - Wrong examples in the documentation are corrected, and a test runs all examples with lists of hosts (#417).
 
 ## [3.3.1] - 2026-12-21
