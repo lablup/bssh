@@ -149,8 +149,12 @@ fn read_until(output: &mpsc::Receiver<Vec<u8>>, marker: &str) -> String {
 /// runs after ten seconds, so that nothing is left behind.
 fn run_in_background(launch: &str) -> String {
     let script = format!(
-        r#"# A zombie has ended, too. Not every init process waits for them.
-runs() {{ kill -0 "$pid" 2>/dev/null && ! grep -qs ') [ZX] ' "/proc/$pid/stat"; }}
+        r#"# A zombie has ended, too. Not every init process waits for them. If the
+# shell does so before grep, there is no file, and only the last kill tells.
+runs() {{
+    kill -0 "$pid" 2>/dev/null && ! grep -qs ') [ZX] ' "/proc/$pid/stat" &&
+        kill -0 "$pid" 2>/dev/null
+}}
 {launch}
 pid=$(cat pid)
 for _ in $(seq 100); do runs || break; sleep 0.1; done

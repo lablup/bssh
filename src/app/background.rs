@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result};
-use bssh::ssh::{SessionPolicy, control::SessionOpenRequest};
+use bssh::ssh::{SessionPolicy, SessionRequest, control::SessionOpenRequest};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -61,6 +61,53 @@ pub enum BackgroundEvent {
     },
 }
 
+/// Which output still goes where the program was started. A process in the
+/// background that keeps a pipe also keeps its reader waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptOutput {
+    /// Both outputs of the remote command, until [`Self::end_of_command`].
+    pub command: bool,
+    /// Messages of bssh on standard error. Those in a file of `-E` always stay.
+    pub messages: bool,
+}
+
+impl KeptOutput {
+    /// What a persistent master keeps, which outlives its first session.
+    pub const NOTHING: Self = Self {
+        command: false,
+        messages: false,
+    };
+
+    /// What `-f` keeps, as in OpenSSH: with `-v`, messages still appear, unless
+    /// they go to a file.
+    pub fn for_fork(session: &SessionPolicy, is_verbose: bool) -> Self {
+        Self {
+            command: !matches!(session.request, SessionRequest::None),
+            messages: is_verbose && !bssh::utils::diagnostics::has_log_file(),
+        }
+    }
+
+    /// Let the readers of the output see its end. The process may live on, for
+    /// example as the master of other sessions.
+    #[cfg(unix)]
+    pub fn end_of_command(self) -> Result<()> {
+        std::io::stdout().flush().ok();
+        redirect_to_null(&self.unused_after_command())
+    }
+
+    #[cfg(not(unix))]
+    pub fn end_of_command(self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn unused_after_command(self) -> Vec<libc::c_int> {
+        let mut unused = vec![libc::STDOUT_FILENO];
+        unused.extend((!self.messages).then_some(libc::STDERR_FILENO));
+        unused
+    }
+}
+
 /// Worker-side notification channel, present only in the re-executed process.
 #[derive(Debug, Clone)]
 pub struct BackgroundWorker {
@@ -89,8 +136,10 @@ impl BackgroundWorker {
     }
 
     /// Detach the authenticated worker and report readiness to the supervisor.
+    ///
+    /// The worker keeps what is in `kept` and prints nothing else from then on.
     #[cfg(unix)]
-    pub async fn detach(&self, event: &BackgroundEvent) -> Result<()> {
+    pub async fn detach(&self, event: &BackgroundEvent, kept: KeptOutput) -> Result<()> {
         // Connect before detaching so setup errors remain visible on the
         // foreground terminal and an absent supervisor is never mistaken for
         // successful backgrounding.
@@ -103,14 +152,14 @@ impl BackgroundWorker {
                 )
             })?;
         wait_for_supervisor_ack(&mut stream).await?;
-        detach_process()?;
+        detach_process(kept)?;
         write_event(&mut stream, event).await?;
         stream.shutdown().await?;
         Ok(())
     }
 
     #[cfg(not(unix))]
-    pub async fn detach(&self, _event: &BackgroundEvent) -> Result<()> {
+    pub async fn detach(&self, _event: &BackgroundEvent, _kept: KeptOutput) -> Result<()> {
         let _ = &self.socket_path;
         anyhow::bail!("background-after-authentication currently requires Unix")
     }
@@ -256,18 +305,30 @@ fn set_owner_only(path: &Path, mode: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn detach_process() -> Result<()> {
-    use std::os::fd::AsRawFd as _;
-
+fn detach_process(kept: KeptOutput) -> Result<()> {
     nix::unistd::setsid().context("Could not create background process session")?;
     std::io::stdout().flush().ok();
     std::io::stderr().flush().ok();
+    if !kept.messages {
+        bssh::utils::diagnostics::discard_unless_in_file()?;
+    }
+    redirect_to_null(&[libc::STDIN_FILENO])?;
+    if kept.command {
+        return Ok(());
+    }
+    redirect_to_null(&kept.unused_after_command())
+}
+
+#[cfg(unix)]
+fn redirect_to_null(descriptors: &[libc::c_int]) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+
     let null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
         .context("Could not open /dev/null for background process")?;
-    for descriptor in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+    for &descriptor in descriptors {
         // SAFETY: `null` remains open for the entire loop, and each target is a
         // conventional process-owned standard descriptor. `dup2` atomically
         // replaces only that descriptor and does not copy Tokio/russh memory.

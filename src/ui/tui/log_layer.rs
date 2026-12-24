@@ -76,8 +76,12 @@ impl Visit for MessageVisitor {
         if field.name() == "message" || self.message.is_empty() {
             self.message = format!("{value:?}");
             // Remove surrounding quotes if present
-            if self.message.starts_with('"') && self.message.ends_with('"') {
-                self.message = self.message[1..self.message.len() - 1].to_string();
+            let unquoted = self
+                .message
+                .strip_prefix('"')
+                .and_then(|message| message.strip_suffix('"'));
+            if let Some(unquoted) = unquoted {
+                self.message = unquoted.to_string();
             }
         }
     }
@@ -151,6 +155,20 @@ mod tests {
         assert!(entries[0].message.contains("Test message"));
         assert_eq!(entries[1].level, Level::WARN);
         assert_eq!(entries[2].level, Level::ERROR);
+    }
+
+    #[test]
+    fn a_message_of_one_quotation_mark_is_kept() {
+        let buffer = Arc::new(Mutex::new(LogBuffer::new(100)));
+        let layer = TuiLogLayer::new(Arc::clone(&buffer));
+        tracing::subscriber::with_default(Registry::default().with(layer), || {
+            tracing::info!("{}", '"');
+            tracing::info!("{}", "\"quoted\"");
+        });
+
+        let buffer = buffer.lock().unwrap();
+        let messages: Vec<_> = buffer.iter().map(|entry| &entry.message).collect();
+        assert_eq!(messages, ["\"", "quoted"]);
     }
 
     #[test]

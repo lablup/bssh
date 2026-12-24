@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::fmt;
-use std::net::Ipv6Addr;
 
 use anyhow::{Context, Result};
+
+use crate::utils::sanitize::is_ipv6_address;
 
 /// Parsed components of a `[user@]host[:port]` node specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +43,7 @@ pub fn parse_node_spec(node_str: &str) -> Result<NodeSpec<'_>> {
             .find(']')
             .context("Bracketed IPv6 address is missing a closing ']'")?;
         let host = &bracketed[..closing];
-        host.parse::<Ipv6Addr>()
-            .context("Invalid bracketed IPv6 address")?;
+        anyhow::ensure!(is_ipv6_address(host), "Invalid bracketed IPv6 address");
 
         let suffix = &bracketed[closing + 1..];
         let port = if suffix.is_empty() {
@@ -58,7 +58,7 @@ pub fn parse_node_spec(node_str: &str) -> Result<NodeSpec<'_>> {
         return Ok(NodeSpec { user, host, port });
     }
 
-    if host_part.parse::<Ipv6Addr>().is_ok() {
+    if is_ipv6_address(host_part) {
         anyhow::bail!("IPv6 address literals must be enclosed in brackets, for example '[::1]'");
     }
 
@@ -147,7 +147,7 @@ impl Node {
     }
 
     pub fn address(&self) -> String {
-        if self.host.parse::<Ipv6Addr>().is_ok() {
+        if is_ipv6_address(&self.host) {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
@@ -157,7 +157,7 @@ impl Node {
 
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.host.parse::<Ipv6Addr>().is_ok() {
+        if is_ipv6_address(&self.host) {
             write!(f, "{}@[{}]:{}", self.username, self.host, self.port)
         } else {
             write!(f, "{}@{}:{}", self.username, self.host, self.port)
@@ -216,8 +216,21 @@ mod tests {
 
     #[test]
     fn test_parse_unbracketed_ipv6_explains_required_syntax() {
-        let error = Node::parse("::1", None).unwrap_err();
-        assert!(error.to_string().contains("must be enclosed in brackets"));
+        for address in ["::1", "fe80::1%eth0"] {
+            let error = Node::parse(address, None).unwrap_err();
+            assert!(error.to_string().contains("must be enclosed in brackets"));
+        }
+    }
+
+    #[test]
+    fn an_ipv6_address_keeps_its_zone() {
+        let node = Node::parse("admin@[fe80::1%eth0.5]:2222", None).unwrap();
+        assert_eq!(node.host, "fe80::1%eth0.5");
+        assert_eq!(node.address(), "[fe80::1%eth0.5]:2222");
+        assert_eq!(node.to_string(), "admin@[fe80::1%eth0.5]:2222");
+        for zone in ["", "a b", "$(id)", "a/b", "a%b"] {
+            assert!(Node::parse(&format!("[fe80::1%{zone}]"), None).is_err());
+        }
     }
 
     #[test]

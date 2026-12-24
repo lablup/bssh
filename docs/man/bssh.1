@@ -49,7 +49,12 @@ Do not execute a remote command. This is normally used with port forwarding.
 .TP
 .BR \-f
 Go to the background after authentication. Authentication and requested
-forward setup complete before the foreground process exits.
+forward setup complete before the foreground process exits. The output of the
+command still goes where bssh was started, so a program that reads it to the end
+waits for the command. Messages of bssh appear there only with
+.B \-v
+and without
+.BR \-E .
 
 .TP
 .BR \-C
@@ -130,6 +135,10 @@ Disable pseudo-terminal allocation
 .BR \-J " " \fIdestination\fR
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
+.IP
+An IPv6 address must be in brackets, as in
+.IR "\-J [2001:db8::1]" ,
+because its last group could otherwise be a port.
 .IP
 The user and the port of a jump host each come from the specification
 .RI ([ user @] host [: port ]),
@@ -259,7 +268,7 @@ Hostlist expressions (range expansion):
 .IP \[bu] 2
 -H "^/path/to/hostfile" \[->] read hosts from file
 .PP
-IPv6 address literals must be enclosed in brackets. A bracket group is interpreted as IPv6 only when its complete contents are a syntactically valid IPv6 address; numeric groups such as [1] and [1-3] remain hostlist ranges. Bare forms such as ::1 are rejected with guidance to use [::1], because a trailing numeric IPv6 segment cannot otherwise be distinguished from a port.
+IPv6 address literals must be enclosed in brackets. They may have a zone, as in [fe80::1%eth0]. A bracket group is interpreted as IPv6 only when its complete contents are a syntactically valid IPv6 address; numeric groups such as [1] and [1-3] remain hostlist ranges. Bare forms such as ::1 are rejected with guidance to use [::1], because a trailing numeric IPv6 segment cannot otherwise be distinguished from a port.
 .RE
 
 .TP
@@ -732,6 +741,30 @@ Linux distributions enable for all hosts, is only mentioned with \-v.
 
 In addition to standard SSH configuration directives, bssh supports advanced options for
 certificate-based authentication and port forwarding control:
+
+.SS Lines With Several Values
+A line with more values than OpenSSH allows, such as
+.IR "HostName a b" ,
+is an error. A value with spaces needs quotes, and the entries of a list such as
+.B Ciphers
+are separated by commas without spaces. The same applies to
+.BR \-o .
+.PP
+An empty value, such as
+.IR "User \(dq\(dq" ,
+is an error, except for keywords where OpenSSH allows it.
+.B LocalForward
+and
+.B RemoteForward
+take the listener and the target as two words. Only
+.B RemoteForward
+may leave out the target, which makes it a dynamic forward.
+.PP
+Keywords that the OpenSSH packages of Linux distributions and macOS add, such as
+.BR GSSAPIKexAlgorithms ,
+are known, but have no effect.
+.B \-G
+prints them as given.
 
 .SS Connection Options
 .TP
@@ -1986,7 +2019,7 @@ TUI features:
 .br
 - Split view (press s): Monitor 2-4 nodes simultaneously
 .br
-- Diff view (press d): Compare outputs side-by-side
+- Diff view (press d): Compare outputs side-by-side, both scroll together
 .br
 - Log panel (press l): Toggle in-TUI log display
 .br
@@ -2252,6 +2285,16 @@ Main rank succeeded but other nodes failed
 .TP
 .B 2-255
 Main rank failed with this exit code
+
+.SS Largest Exit Code (--any-failure)
+With
+.BR --any-failure ,
+or
+.B -S
+in pdsh compatibility mode, the exit code is the largest one of all nodes. It cannot be combined with
+.B --require-all-success
+or
+.BR --check-all-nodes .
 
 .SS Exit Codes of All Strategies
 The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1. These exit codes do not depend on the strategy:

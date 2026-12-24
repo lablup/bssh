@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::background::{BackgroundEvent, BackgroundWorker};
+use super::background::{BackgroundEvent, BackgroundWorker, KeptOutput};
 #[cfg(target_os = "macos")]
 use super::initialization::determine_use_keychain;
 use super::initialization::{AppContext, determine_ssh_key_path};
@@ -338,14 +338,14 @@ async fn try_existing_control_master(
         else {
             return Ok(None);
         };
+        let kept = KeptOutput::for_fork(&control.session_policy, cli.verbose > 0);
         background_worker
             .context("-f requires the supervised SSH worker")?
-            .detach(&BackgroundEvent::Detached { exit_code: 0 })
+            .detach(&BackgroundEvent::Detached { exit_code: 0 }, kept)
             .await?;
-        return attached
-            .finish()
-            .await
-            .map(|status| Some(i32::try_from(status).unwrap_or(255)));
+        let status = attached.finish().await;
+        kept.end_of_command()?;
+        return status.map(|status| Some(i32::try_from(status).unwrap_or(255)));
     }
     match attach_session(
         &control.path,
@@ -499,21 +499,25 @@ async fn handle_control_master(
         }
     };
     let initial_request_was_none = matches!(control.session_policy.request, SessionRequest::None);
-    if control.fork_after_authentication {
+    let kept = control
+        .fork_after_authentication
+        .then(|| KeptOutput::for_fork(&control.session_policy, cli.verbose > 0));
+    if let Some(kept) = kept {
         control.session_policy.run_local_command().await?;
         background_worker
             .context("-f requires the supervised SSH worker")?
-            .detach(&BackgroundEvent::Detached { exit_code: 0 })
+            .detach(&BackgroundEvent::Detached { exit_code: 0 }, kept)
             .await?;
     } else if control.policy.persist.is_enabled()
         && let Some(background_worker) = background_worker
     {
+        let event = BackgroundEvent::PersistentMaster {
+            control_path: control.path.clone(),
+            session_request: Box::new(control.session_request.clone()),
+            invoking_policy: control.session_policy.clone(),
+        };
         background_worker
-            .detach(&BackgroundEvent::PersistentMaster {
-                control_path: control.path.clone(),
-                session_request: Box::new(control.session_request.clone()),
-                invoking_policy: control.session_policy.clone(),
-            })
+            .detach(&event, KeptOutput::NOTHING)
             .await?;
         master
             .finish_after_initial(control.policy.persist, true)
@@ -524,7 +528,11 @@ async fn handle_control_master(
     if control.fork_after_authentication {
         execution_policy.local_command = None;
     }
-    let status = match execute_initial_control_session(&client, &execution_policy).await {
+    let result = execute_initial_control_session(&client, &execution_policy).await;
+    if let Some(kept) = kept {
+        kept.end_of_command()?;
+    }
+    let status = match result {
         Ok(status) => status,
         Err(error) => {
             if let Err(shutdown_error) = master.shutdown_immediately().await {
@@ -584,10 +592,13 @@ async fn handle_direct_single_session(
 
     let operation = async {
         resolved_session.policy.run_local_command().await?;
-        if resolved_session.fork_after_authentication {
+        let kept = resolved_session
+            .fork_after_authentication
+            .then(|| KeptOutput::for_fork(&resolved_session.policy, cli.verbose > 0));
+        if let Some(kept) = kept {
             background_worker
                 .context("-f requires the supervised SSH worker")?
-                .detach(&BackgroundEvent::Detached { exit_code: 0 })
+                .detach(&BackgroundEvent::Detached { exit_code: 0 }, kept)
                 .await?;
         }
         if matches!(resolved_session.policy.request, SessionRequest::None) {
@@ -595,7 +606,11 @@ async fn handle_direct_single_session(
         }
         let mut remote_policy = resolved_session.policy.clone();
         remote_policy.local_command = None;
-        execute_initial_control_session(&client, &remote_policy).await
+        let status = execute_initial_control_session(&client, &remote_policy).await;
+        if let Some(kept) = kept {
+            kept.end_of_command()?;
+        }
+        status
     }
     .await;
     let disconnect = client.disconnect().await;
@@ -1433,6 +1448,7 @@ async fn handle_exec_command(
             jump_hosts: cli_jump_hosts.as_deref(),
             require_all_success: cli.require_all_success,
             check_all_nodes: cli.check_all_nodes,
+            any_failure: cli.any_failure,
             sudo_password,
             batch: cli.batch,
             fail_fast: cli.fail_fast,

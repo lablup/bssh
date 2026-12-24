@@ -135,7 +135,7 @@ fn handle_detail_keys(app: &mut TuiApp, key: KeyEvent, num_nodes: usize) {
             app.scroll_up(1);
         }
         KeyCode::Down => {
-            app.scroll_down(1, usize::MAX); // Max will be clamped in scroll_down
+            app.scroll_down(1, usize::MAX); // Drawing the view limits it
         }
         // Page up/down for faster scrolling
         KeyCode::PageUp => {
@@ -190,17 +190,15 @@ fn handle_split_keys(app: &mut TuiApp, key: KeyEvent, num_nodes: usize) {
     }
 }
 
-/// Handle keys in diff view
-fn handle_diff_keys(_app: &mut TuiApp, key: KeyEvent) {
+/// Handle keys in diff view. They move both columns.
+fn handle_diff_keys(app: &mut TuiApp, key: KeyEvent) {
     match key.code {
-        // Arrow keys for synchronized scrolling
-        KeyCode::Up => {
-            // TODO: Implement synchronized scrolling for diff view
-            // For now, we don't support scrolling in diff view
-        }
-        KeyCode::Down => {
-            // TODO: Implement synchronized scrolling for diff view
-        }
+        KeyCode::Up => app.scroll_diff_up(1),
+        KeyCode::Down => app.scroll_diff_down(1),
+        KeyCode::PageUp => app.scroll_diff_up(10),
+        KeyCode::PageDown => app.scroll_diff_down(10),
+        KeyCode::Home => app.scroll_diff_up(usize::MAX),
+        KeyCode::End => app.scroll_diff_down(usize::MAX),
         _ => {}
     }
 }

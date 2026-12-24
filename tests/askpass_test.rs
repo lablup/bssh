@@ -769,7 +769,7 @@ impl Client {
         unsafe {
             command.pre_exec(|| {
                 nix::unistd::setsid()?;
-                for signal in [Signal::SIGHUP, Signal::SIGINT] {
+                for signal in [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTERM] {
                     nix::sys::signal::signal(signal, nix::sys::signal::SigHandler::SigDfl)?;
                 }
                 Ok(())

@@ -62,12 +62,14 @@ impl Client {
             stderr_writer
         });
         command.stdin(Stdio::null()).stdout(stdout_writer);
-        // SAFETY: both calls are async-signal-safe.
+        // SAFETY: all calls are async-signal-safe.
         unsafe {
             command.pre_exec(|| {
                 nix::unistd::setsid()?;
-                // Tools that run tests in the background may ignore it.
-                signal(Signal::SIGINT, SigHandler::SigDfl)?;
+                // Tools that run tests in the background may ignore these.
+                for ignored in [Signal::SIGINT, Signal::SIGTERM] {
+                    signal(ignored, SigHandler::SigDfl)?;
+                }
                 Ok(())
             });
         }

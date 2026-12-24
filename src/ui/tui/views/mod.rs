@@ -17,5 +17,6 @@
 pub mod detail;
 pub mod diff;
 pub mod log_panel;
+mod output;
 pub mod split;
 pub mod summary;

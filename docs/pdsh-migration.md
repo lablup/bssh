@@ -310,12 +310,12 @@ pdsh -w hosts "cmd" | cat
 - **bssh**: Returns main rank exit code by default (v1.2.0+), supports multiple strategies
 
 **Migration**:
-- Add `--require-all-success` flag for pdsh-like behavior
-- Or use `-S` (equivalent to `--any-failure`) to return largest exit code
+- Use `-S` (equivalent to `--any-failure`) to return the largest exit code. A host that cannot be reached counts as 1
+- Or use `bssh` with `--require-all-success`, which returns 1 if any host fails. pdsh mode does not accept this option
 
 ```bash
 # pdsh-style behavior (fail if any host fails)
-pdsh -w hosts --require-all-success "cmd"
+bssh -H hosts --require-all-success "cmd"
 
 # Return largest exit code from any host
 pdsh -w hosts -S "cmd"
@@ -380,7 +380,7 @@ pdsh -w web[1-3].example.com "uptime"
 - [ ] Audit all scripts for pdsh usage
 - [ ] Test scripts with pdsh symlink (should work unchanged)
 - [ ] Update scripts using dshbak to use `--stream` or TUI
-- [ ] Add `--require-all-success` flag where needed
+- [ ] Add `-S` where the exit code must show any failure
 - [ ] Update documentation and comments
 
 ### Testing
@@ -472,10 +472,7 @@ pdsh -w "host[1-5]" -q
 
 **Solution**:
 ```bash
-# Add --require-all-success for pdsh-like behavior
-pdsh -w hosts --require-all-success "cmd"
-
-# Or use -S to return largest exit code
+# Add -S to return the largest exit code
 pdsh -w hosts -S "cmd"
 ```
 

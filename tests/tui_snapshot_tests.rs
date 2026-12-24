@@ -389,6 +389,26 @@ fn test_split_view_four_nodes() {
 }
 
 #[test]
+fn the_split_view_shows_the_end_of_long_lines() {
+    let mut manager = create_simple_test_manager();
+    let (sender, receiver) = mpsc::channel(1);
+    manager.add_stream(Node::new("long".into(), 22, "user".into()), receiver);
+    let output = format!("start {}\n{}end", "short\n".repeat(50), "x ".repeat(5000));
+    sender
+        .try_send(CommandOutput::StdOut(output.into_bytes().into()))
+        .unwrap();
+    manager.poll_all();
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| bssh::ui::tui::views::split::render(f, &manager, &[0, 3]))
+        .unwrap();
+    let output = buffer_to_string(terminal.backend().buffer());
+    assert!(output.contains("x end"), "{output}");
+    assert!(!output.contains("short"), "{output}");
+}
+
+#[test]
 fn test_split_view_single_node_error() {
     // Test split view with only 1 node (should show error)
     let backend = TestBackend::new(80, 24);
@@ -479,6 +499,56 @@ fn test_diff_view_no_output() {
         output.contains("no output"),
         "Should show 'no output' for empty streams"
     );
+}
+
+#[test]
+fn test_diff_view_scrolls_both_columns() {
+    let streams = [("node-a", 100), ("node-b", 25)].map(|(host, count)| {
+        let (tx, rx) = mpsc::channel::<CommandOutput>(1);
+        let output: String = (0..count).map(|line| format!("line {line}\n")).collect();
+        tx.try_send(CommandOutput::StdOut(output.into_bytes().into()))
+            .unwrap();
+        let node = Node::new(host.to_string(), 22, "user".to_string());
+        let mut stream = NodeStream::new(node, rx);
+        assert!(stream.poll());
+        stream
+    });
+
+    // 18 rows leave 10 for the output.
+    for (position, shown, first_a, first_b) in [
+        (0, 0, 0, 0),
+        (12, 12, 12, 12),
+        (20, 20, 20, 15),
+        (89, 89, 89, 15),
+        (90, 90, 90, 15),
+        (91, 90, 90, 15),
+        (usize::MAX, 90, 90, 15),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        let mut top = None;
+        terminal
+            .draw(|f| {
+                let [a, b] = &streams;
+                top = Some(bssh::ui::tui::views::diff::render(f, a, b, 0, 1, position));
+            })
+            .unwrap();
+        assert_eq!(top, Some(shown), "{position}");
+        let output = buffer_to_string(terminal.backend().buffer());
+        let rows: Vec<Vec<_>> = output
+            .lines()
+            .filter(|row| row.contains("line "))
+            .map(|row| {
+                row.split('│')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<_> = (0..10)
+            .map(|row| [first_a + row, first_b + row].map(|line| format!("line {line}")))
+            .collect();
+        assert_eq!(rows, expected, "{position}");
+    }
 }
 
 // ============================================================================
