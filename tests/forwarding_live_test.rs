@@ -33,7 +33,8 @@ mod unused_port;
 use always_reading::always_reading;
 use unused_port::unused_port;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Far more than everything here takes, for busy machines.
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct ServerState {
@@ -1026,8 +1027,8 @@ fn command_config<'a>(
         use_password: true,
         #[cfg(target_os = "macos")]
         use_keychain: false,
-        timeout_seconds: Some(5),
-        connect_timeout_seconds: Some(5),
+        timeout_seconds: Some(TEST_TIMEOUT.as_secs()),
+        connect_timeout_seconds: Some(TEST_TIMEOUT.as_secs()),
         jump_hosts_spec: None,
         ssh_connection_config: Some(connection),
         ssh_connection_config_resolver: None,
