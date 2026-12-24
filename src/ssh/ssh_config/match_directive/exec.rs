@@ -15,6 +15,8 @@
 //! The commands of `Match exec`.
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,16 +38,12 @@ fn execute_in_shell(command: &str, shell: &OsStr, timeout: Duration) -> Result<b
     validate_exec_command(command)?;
     tracing::debug!("Executing Match exec command: {command}");
     let mut shell = shell_command(shell, command)?;
+    // As in OpenSSH, it stays in the process group of bssh: Ctrl+C ends it, too,
+    // and it can ask a question on the terminal.
     shell
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // The timeout ends all processes of the command.
-        shell.process_group(0);
-    }
 
     let mut child = shell
         .spawn()
@@ -111,17 +109,46 @@ fn shell_command(shell: &OsStr, command: &str) -> Result<Command> {
     Ok(process)
 }
 
+/// End the shell and all processes that it started.
 #[cfg(unix)]
 fn kill_match_process(child: &mut std::process::Child) {
-    let pid = child.id();
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: a negative pid targets the process group created in pre_exec.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    // Without their parent, nothing says that they belong to the command.
+    let descendants = descendants(child.id());
+    let _ = child.kill();
+    for pid in descendants
+        .into_iter()
+        .filter_map(|pid| pid.try_into().ok())
+    {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+/// The processes that `process` and its children started. Without `ps`, none.
+#[cfg(unix)]
+fn descendants(process: u32) -> Vec<u32> {
+    let mut ps = Command::new("ps");
+    ps.args(["-A", "-o", "pid=", "-o", "ppid="]);
+    let output = ps.stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let output = output.map(|output| output.stdout).unwrap_or_default();
+    let output = String::from_utf8_lossy(&output);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in output.lines() {
+        let mut ids = line.split_whitespace().map(str::parse);
+        if let (Some(Ok(pid)), Some(Ok(parent))) = (ids.next(), ids.next()) {
+            children.entry(parent).or_default().push(pid);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let mut found = children.remove(&process).unwrap_or_default();
+    let mut index = 0;
+    while let Some(pid) = found.get(index) {
+        found.extend(children.remove(pid).unwrap_or_default());
+        index += 1;
+    }
+    found
 }
 
 #[cfg(not(unix))]

@@ -543,6 +543,13 @@ fn match_lines_see_the_session_of_the_command_line() {
             "{arguments:?}: {stdout}"
         );
         assert_eq!(stdout.contains("user late\n"), is_late, "{arguments:?}");
+        // OpenSSH also shows the type that the options select.
+        let has_no_session = ["-W", "-N"].contains(&arguments[0]);
+        assert_eq!(
+            stdout.contains("\nsessiontype none\n"),
+            has_no_session,
+            "{arguments:?}: {stdout}"
+        );
     }
 }
 

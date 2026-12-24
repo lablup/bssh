@@ -38,7 +38,10 @@ use super::pattern::{Case, matches_pattern_list};
 use super::resolver::{canonicalization_requested, effective_hostname, merge_host_config};
 use super::tokens::{HostTokens, UnsetVariable, expand_command, expand_path, local_user};
 use super::types::{ConfigBlock, SshHostConfig};
-use super::{validate_command_line_hostname, validate_trusted_shell_remote_user};
+use super::{
+    validate_command_line_hostname, validate_command_line_remote_user,
+    validate_trusted_shell_remote_user,
+};
 use crate::jump::{JumpHost, parse_jump_hosts};
 use crate::ssh::tokio_client::is_direct_proxy_jump;
 
@@ -156,6 +159,12 @@ pub(super) fn evaluate(
         config.tag.get_or_insert_default();
     }
     let given_user = target.user.clone().or_else(|| config.user.clone());
+    // As in OpenSSH. The names can become part of a shell command, for example of
+    // a `ProxyCommand`.
+    validate_command_line_hostname(&target.host)?;
+    if let Some(user) = &given_user {
+        validate_command_line_remote_user(user)?;
+    }
     let mut evaluation = Evaluation {
         target,
         given_user,
@@ -373,7 +382,6 @@ impl Evaluation<'_> {
     /// The values of the tokens. What the user typed may become part of a shell
     /// command here, so it must be harmless.
     fn tokens(&self) -> Result<HostTokens> {
-        validate_command_line_hostname(&self.target.host)?;
         if let Some(user) = self.given_user.as_deref() {
             validate_trusted_shell_remote_user(user)?;
         }

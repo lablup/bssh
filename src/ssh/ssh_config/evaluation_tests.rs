@@ -139,6 +139,47 @@ fn only_the_first_jump_host_uses_its_own_proxy_command() {
     assert_eq!(commands, [Some("nc %h %p".to_string()), None]);
 }
 
+/// `ProxyJump` and `ProxyCommand` have one place, which only `ProxyJump none`
+/// leaves open, also from the command line and across blocks and files.
+#[test]
+fn the_first_proxy_directive_counts() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    for (lines, command, jump) in [
+        (["ProxyCommand a", "ProxyJump b"], Some("a"), None),
+        (["ProxyJump b", "ProxyCommand a"], None, Some("b")),
+        (["ProxyCommand none", "ProxyJump b"], Some("none"), None),
+        (
+            ["ProxyJump none", "ProxyCommand a"],
+            Some("a"),
+            Some("none"),
+        ),
+        (
+            ["ProxyJump NONE", "ProxyCommand a"],
+            Some("a"),
+            Some("NONE"),
+        ),
+        (["ProxyJump none", "ProxyJump b"], None, Some("none")),
+    ] {
+        let one_block = config(&format!("Host x\n {}\n {}\n", lines[0], lines[1]), &[]);
+        let two_blocks = config(
+            &format!("Host x\n {}\nHost *\n {}\n", lines[0], lines[1]),
+            &[],
+        );
+        let options = config(
+            &format!("Host x\n {}\n", lines[1]),
+            &[&lines[0].replacen(' ', "=", 1)],
+        );
+        for config in [one_block, two_blocks, options] {
+            let found = config.find_host_config("x");
+            assert_eq!(found.proxy_command.as_deref(), command, "{lines:?}");
+            assert_eq!(found.proxy_jump.as_deref(), jump, "{lines:?}");
+        }
+    }
+    let content = "Host x\n ProxyJump none\nHost *\n ProxyJump b\n ProxyCommand a\n";
+    let found = config(content, &[]).find_host_config("x");
+    assert_eq!(found.proxy_command.as_deref(), Some("a"));
+}
+
 /// The way through `jump_hosts`, or the error.
 fn route(config: &SshConfig, jump_hosts: &str) -> Result<String, String> {
     let route = config.route(&parse_jump_hosts(jump_hosts).unwrap());
@@ -224,7 +265,7 @@ fn a_loop_and_a_long_chain_of_jump_hosts_are_errors() {
             "Host inner\n ProxyJump outer\nHost outer\n ProxyJump inner",
             ["lead back", "'inner'"],
         ),
-        ("Host inner\n ProxyJump a:b", ["'inner'", "not valid"]),
+        ("Host inner\n ProxyJump a:0", ["'inner'", "not valid"]),
         (
             "Host inner\n ProxyJump 1,2,3,4,5,6,7,8,9,10",
             ["'inner'", "11 jump hosts (maximum allowed: 10)"],
@@ -325,4 +366,13 @@ fn unsafe_names_do_not_reach_a_command() {
         let hop = Hop::first(JumpHost::new(host.into(), Some(user.into()), None));
         assert!(config.resolve_hop(&hop).0.evaluation_error.is_some());
     }
+    // OpenSSH refuses them without a command, too.
+    let config = SshConfig::new();
+    for (host, user) in [("a;b", "user"), ("host", "a;b"), ("host", "-x")] {
+        assert!(config.evaluate_destination(host, Some(user), None).is_err());
+        let hop = Hop::first(JumpHost::new(host.into(), Some(user.into()), None));
+        assert!(config.resolve_hop(&hop).0.evaluation_error.is_some());
+    }
+    let user = Some("DOMAIN\\a b$");
+    assert!(config.evaluate_destination("host", user, None).is_ok());
 }

@@ -21,7 +21,10 @@ use bssh::{
     config::Config,
     jump::parse_jump_hosts,
     node::Node,
-    ssh::{SshConfig, ssh_config::SessionContext},
+    ssh::{
+        SshConfig,
+        ssh_config::{HostToEvaluate, SessionContext},
+    },
     utils::init_logging,
 };
 use std::path::PathBuf;
@@ -286,8 +289,12 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         jump_hosts,
         max_parallel,
     };
-    // This one makes no login, so jump hosts do not matter to it.
-    if !matches!(cli.command, Some(Commands::NetworkPing { .. })) {
+    if matches!(cli.command, Some(Commands::NetworkPing { .. })) {
+        // This one makes no login, so jump hosts do not matter to it.
+        let destinations = context.nodes.iter().map(HostToEvaluate::destination);
+        let ssh_config = &context.ssh_config;
+        ssh_config.evaluate_hosts(destinations.collect()).await?;
+    } else {
         super::dispatcher::evaluate_ssh_config(cli, &context).await?;
     }
     Ok(context)

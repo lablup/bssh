@@ -509,6 +509,11 @@ fn parse_option_first_with_emission(
         reported_diagnostics,
         emit_diagnostics,
     )?;
+    // A ProxyJump before it in the block does not hide it yet, because an earlier
+    // block may have `ProxyJump none`.
+    if target.proxy_command.is_none() {
+        target.proxy_command.clone_from(&parsed.proxy_command);
+    }
     merge_host_config(target, &parsed, false);
     Ok(())
 }

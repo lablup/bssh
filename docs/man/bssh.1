@@ -176,8 +176,20 @@ and
 does not. A command of
 .B Match exec
 therefore runs for jump hosts too. The first jump host uses its own
-.BR ProxyCommand .
+.B ProxyJump
+or
+.BR ProxyCommand ,
+whichever ssh_config gives it first, so jump hosts of a jump host are used, too.
 The later ones ignore theirs, because they are reached through the one before.
+A loop, or more jump hosts than
+.B BSSH_MAX_JUMP_HOSTS
+allows, is an error before any connection. If a
+.I Host *
+block sets
+.BR ProxyJump ,
+add a block with
+.I ProxyJump none
+before it for the jump host itself.
 .IP
 .B Options for jump hosts.
 OpenSSH gives a jump host no
@@ -465,6 +477,8 @@ Password is never logged or printed in any output
 .BR \-\-filter " " \fIPATTERN\fR
 Filter hosts by pattern. Supports both wildcards and hostlist expressions.
 Use with -H or --cluster to execute on a subset of hosts.
+With -H, the pattern is compared with the names you gave. Only if none matches, it
+is compared with the HostName, user and port of ssh_config.
 .RS
 .PP
 Examples:
@@ -481,6 +495,8 @@ Examples:
 Exclude hosts from target list (comma-separated).
 Supports wildcards, glob patterns, and hostlist expressions.
 Applied after --filter option.
+With -H, they are compared with the names you gave and with the HostName, user and
+port of ssh_config.
 .RS
 .PP
 Glob patterns:
@@ -847,7 +863,9 @@ file. It prints a warning if a path only matches there.
 Each destination and each jump host has its own evaluation of the files, with one
 host as with several, and the rules of OpenSSH 10.3 apply. An Include path with a
 token that depends on the host, such as conf.d/%h, loads the file of each host for
-that host only.
+that host only. A path with an environment variable that is not set is an error if
+the line applies to a host of the run. OpenSSH prints a message and goes on without
+the file. Hosts that \-\-filter or \-\-exclude removes are not evaluated.
 
 .B Match
 knows all, canonical, final, host, originalhost, user, localuser, tagged, command,
@@ -865,7 +883,9 @@ and a jump host has no command and no tag from the command line.
 runs its command in the shell of the environment variable SHELL, else /bin/sh, at
 most once per run for each different command after its tokens are replaced. bssh
 refuses commands of more than 8192 bytes and commands with control characters other
-than a tab, and it ends a command after 30 seconds. A command that is refused,
+than a tab, and it ends a command after 30 seconds. The output of the command,
+also its error messages, is not shown. With \-f or ControlPersist, the process in
+the background uses the results that are already there. A command that is refused,
 killed or too slow is an error. Any other exit status than 0 means that the block
 does not apply.
 
@@ -1019,7 +1039,8 @@ identifier. The command template itself remains trusted executable code.
 .I ProxyCommand none
 explicitly selects a direct connection. When ProxyCommand and ProxyJump both
 appear in ssh_config, the first obtained value is used; command-line -J takes
-precedence over both.
+precedence over both. ProxyJump none and \-J none only turn off jump hosts, so a
+ProxyCommand that comes later is used.
 .br
 Example:
 .I ProxyCommand nc %h %p

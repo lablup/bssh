@@ -939,12 +939,16 @@ impl SshConnectionConfigResolver {
         host_config: Option<&SshHostConfig>,
         host_key_alias: Option<String>,
     ) -> Option<ProxyMode> {
+        let command =
+            || host_config.and_then(|host| proxy_command_mode(hostname, host, host_key_alias));
         if let Some(jump) = self.cli_proxy_jump.as_deref() {
-            return Some(proxy_jump_mode(jump));
+            // As in OpenSSH, `-J none` is only about jump hosts.
+            let command = jump.eq_ignore_ascii_case("none").then(command);
+            return command.flatten().or_else(|| Some(proxy_jump_mode(jump)));
         }
 
         if let Some(host_config) = host_config {
-            if let Some(mode) = proxy_command_mode(hostname, host_config, host_key_alias) {
+            if let Some(mode) = command() {
                 return Some(mode);
             }
             if let Some(jump) = host_config.proxy_jump.as_deref() {

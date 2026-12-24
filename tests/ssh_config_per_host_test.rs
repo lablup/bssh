@@ -297,3 +297,351 @@ async fn a_tag_selects_blocks_of_its_own_host() {
     assert_eq!(users(&bastion), ["from-hop"], "{output}");
     assert_eq!(users(&target), ["from-cli"], "{output}");
 }
+
+/// The servers and ssh_config for a connection through `outer` and `inner`.
+struct Route {
+    setup: Setup,
+    outer: RunningServer,
+    inner: RunningServer,
+    target: RunningServer,
+}
+
+impl Route {
+    /// `content` before the addresses of the hosts.
+    async fn new(content: &str) -> Self {
+        let (outer, inner, target) = (server().await, server().await, server().await);
+        let setup = Setup::new();
+        let mut config = content.to_string();
+        for (name, server) in [("outer", &outer), ("inner", &inner), ("target", &target)] {
+            config.push_str(&format!(
+                "\nHost {name}\n HostName 127.0.0.1\n Port {}\n User user-{name}\n",
+                server.port
+            ));
+        }
+        setup.config(&config);
+        setup.work.write_private(
+            "bssh.yaml",
+            &format!(
+                "clusters:\n  direct:\n    nodes:\n      - {{host: 127.0.0.1, port: {port}, user: yaml}}\n  jump:\n    nodes:\n      - {{host: 127.0.0.1, port: {port}, user: yaml}}\n    jump_host: inner\n",
+                port = target.port
+            ),
+        );
+        Self {
+            setup,
+            outer,
+            inner,
+            target,
+        }
+    }
+
+    fn has_no_login(&self) -> bool {
+        [&self.outer, &self.inner, &self.target]
+            .iter()
+            .all(|server| server.log.lock().unwrap().is_empty())
+    }
+}
+
+/// OpenSSH starts `inner` as an `ssh` without `-J`, which follows its settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_is_reached_through_its_own_jump_hosts() {
+    const FROM_FILE: &str = "Host target\n ProxyJump inner\nHost inner\n ProxyJump outer";
+    const JUMP_ONLY: &str = "Host inner\n ProxyJump outer";
+    let upload = ["-H", "target", "upload", "bssh.yaml", "/tmp/unused"];
+    for (content, args) in [
+        (FROM_FILE, &["target", "true"][..]),
+        (FROM_FILE, &["-H", "target", "true"]),
+        (FROM_FILE, &["-H", "target", "ping"]),
+        (FROM_FILE, &upload),
+        (JUMP_ONLY, &["-J", "inner", "target", "true"]),
+        (JUMP_ONLY, &["-J", "inner", "-H", "target", "true"]),
+        (
+            JUMP_ONLY,
+            &["--config", "bssh.yaml", "--cluster", "jump", "true"],
+        ),
+    ] {
+        let route = Route::new(content).await;
+        // The server refuses the upload after the login.
+        let (_, output) = route.setup.run(args).await;
+        for (server, name) in [(&route.outer, "outer"), (&route.inner, "inner")] {
+            assert_eq!(events(&server.log), ["key", "jump"], "{args:?}: {output}");
+            assert_eq!(users(server), [format!("user-{name}")], "{args:?}");
+        }
+        assert_eq!(users(&route.target).len(), 1, "{args:?}: {output}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interactive_session_uses_the_jump_hosts_of_a_jump_host() {
+    let route = Route::new("Host target\n ProxyJump inner\nHost inner\n ProxyJump outer").await;
+    let mut command = route.setup.work.program(BSSH);
+    command
+        .arg("-F")
+        .arg(route.setup.work.root.join(".ssh/config"))
+        .arg("target");
+    let (_, output) = route.setup.work.run_command_on_tty(command, vec![]).await;
+    for server in [&route.outer, &route.inner] {
+        assert_eq!(events(&server.log), ["key", "jump"], "{output}");
+    }
+    assert_eq!(events(&route.target.log), ["key", "shell"], "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_jump_none_connects_to_a_jump_host_directly() {
+    let content = "Host inner\n ProxyJump none\nHost inner target\n ProxyJump inner";
+    let route = Route::new(content).await;
+    let (success, output) = route.setup.run(&["target", "true"]).await;
+    assert!(success, "{output}");
+    assert_eq!(events(&route.inner.log), ["key", "jump"], "{output}");
+    assert_eq!(users(&route.target).len(), 1, "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_that_cannot_be_used_stops_the_run_before_any_connection() {
+    for (content, parts) in [
+        ("Host *\n ProxyJump inner", ["lead back", "'inner'"]),
+        (
+            "Host target\n ProxyJump inner\nHost inner\n ProxyJump 1,2,3,4,5,6,7,8,9,10",
+            ["maximum allowed: 10", "'inner'"],
+        ),
+        ("Host target\n ProxyJump a:0", ["a:0", "'target'"]),
+    ] {
+        for args in [
+            &["target", "true"][..],
+            // The first host could be connected already.
+            &["-H", "127.0.0.1,target", "true"],
+        ] {
+            let route = Route::new(content).await;
+            let (success, output) = route.setup.run(args).await;
+            assert!(!success, "{content} {args:?}: {output}");
+            for part in parts {
+                assert!(output.contains(part), "{content} {args:?}: {output}");
+            }
+            assert!(route.has_no_login(), "{content} {args:?}: {output}");
+        }
+    }
+}
+
+/// Neither an error nor a command of a host that is left out matters.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_that_are_left_out_are_not_evaluated() {
+    for (args, is_evaluated) in [
+        (&["--exclude", "bad"][..], false),
+        (&["--exclude", "b*"], false),
+        (&["--exclude", "bad[1-2],bad"], false),
+        (&["--filter", "good"], false),
+        (&["--filter", "g*"], false),
+        // Only the settings say what this means.
+        (&["--exclude", "192.0.2.1"], true),
+        (&["--filter", "127.0.0.1"], true),
+        (&["--filter", "from-good@*"], true),
+    ] {
+        let good = server().await;
+        let setup = Setup::new();
+        setup.config(&format!(
+            "Match originalhost bad exec \"echo %n >> LOG; false\"\nHost good\n HostName 127.0.0.1\n Port {}\n User from-good\nHost bad\n HostName 192.0.2.1\n",
+            good.port
+        ));
+        let args = [&["-H", "good,bad"], args, &["true"]].concat();
+        let (success, output) = setup.run(&args).await;
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(users(&good), ["from-good"], "{args:?}: {output}");
+        let expected: &[&str] = if is_evaluated { &["bad"] } else { &[] };
+        assert_eq!(setup.logged(), expected, "{args:?}: {output}");
+        if !is_evaluated {
+            setup.config(&format!(
+                "Match originalhost bad exec \"kill -9 $$\"\nHost good\n HostName 127.0.0.1\n Port {}\n",
+                good.port
+            ));
+            let (success, output) = setup.run(&args).await;
+            assert!(success, "{args:?}: {output}");
+        }
+    }
+}
+
+/// `-f` starts a second process, which connects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_runs_once_with_a_process_in_the_background() {
+    let (bastion, target) = (server().await, server().await);
+    let setup = Setup::new();
+    // The second result would be another one.
+    setup.config(&format!(
+        "Match originalhost target exec \"echo %n >> LOG; test $(wc -l < LOG) -eq 1\"\n HostName 127.0.0.1\n Port {}\nMatch originalhost bastion exec \"echo %n >> LOG\"\n HostName 127.0.0.1\n Port {}\n",
+        target.port, bastion.port
+    ));
+    let args = ["-f", "-J", "bastion", "target", "true"];
+    let (success, output) = setup.run(&args).await;
+    assert!(success, "{output}");
+    assert_eq!(setup.logged(), ["bastion", "target"], "{output}");
+    assert_eq!(users(&target).len(), 1, "{output}");
+}
+
+/// OpenSSH goes on without the file, which could leave out a stricter setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_variable_in_an_include_is_an_error_for_the_hosts_of_the_line() {
+    for (args, success) in [
+        (&["good", "true"][..], true),
+        (&["-H", "good", "true"], true),
+        (&["bad", "true"], false),
+        (&["-H", "good,bad", "true"], false),
+        (&["-J", "bad", "good", "true"], false),
+    ] {
+        let good = server().await;
+        let setup = Setup::new();
+        setup.config(&format!(
+            "Host bad\n Include ${{BSSH_TEST_NOT_SET}}/conf\nHost *\n HostName 127.0.0.1\n Port {}\n",
+            good.port
+        ));
+        let (has_run, output) = setup.run(args).await;
+        assert_eq!(has_run, success, "{args:?}: {output}");
+        assert_eq!(users(&good).len(), usize::from(success), "{args:?}");
+        if !success {
+            for part in ["BSSH_TEST_NOT_SET", "'bad'", "line 2"] {
+                assert!(output.contains(part), "{args:?}: {output}");
+            }
+        }
+    }
+}
+
+/// The names can become part of the shell command of a `ProxyCommand`.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_with_shell_characters_are_refused_in_every_mode() {
+    const NAME: &str = "x$(touch${IFS}LOG)";
+    for source in ["host", "user", "jump_host", "jump_user"] {
+        let target = server().await;
+        let setup = Setup::new();
+        setup.config(&format!(
+            "Match originalhost {}\n ProxyCommand sh -c 'true %n %h %r; exec nc 127.0.0.1 {}'\n",
+            // A `ProxyCommand` of the destination would hide the jump host.
+            if source.starts_with("jump") {
+                "*,!host"
+            } else {
+                "*"
+            },
+            target.port
+        ));
+        let name = NAME.replace("LOG", setup.log.to_str().unwrap());
+        let (host, user, jump) = match source {
+            "host" => (name.as_str(), "user", String::new()),
+            "user" => ("host", name.as_str(), String::new()),
+            "jump_host" => ("host", "user", name.clone()),
+            _ => ("host", "user", format!("{name}@jump")),
+        };
+        let mut content =
+            format!("clusters:\n  c:\n    nodes:\n      - {{host: '{host}', user: '{user}'}}\n");
+        if !jump.is_empty() {
+            content.push_str(&format!("    jump_host: '{jump}'\n"));
+        }
+        let content = setup.work.write_private("bssh.yaml", &content);
+        let content = content.to_str().unwrap();
+        let jumps = ["-J", &jump];
+        let mut runs = vec![vec!["--config", content, "--cluster", "c", "true"]];
+        let destination = format!("{user}@{host}");
+        let with_jump = if jump.is_empty() { &[][..] } else { &jumps };
+        for last in [
+            vec!["-l", user, host, "true"],
+            vec![&destination, "true"],
+            vec!["-H", &destination, "true"],
+        ] {
+            runs.push([with_jump, &last].concat());
+        }
+        for args in runs {
+            let (success, output) = setup.run(&args).await;
+            assert!(!success, "{args:?}: {output}");
+            assert!(!setup.log.exists(), "{args:?}: {output}");
+            assert!(target.log.lock().unwrap().is_empty(), "{args:?}: {output}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_can_ask_a_question_on_the_terminal() {
+    let target = server().await;
+    let setup = Setup::new();
+    setup.config(&format!(
+        "Match exec \"echo Question > /dev/tty; read answer < /dev/tty; test $answer = yes\"\n HostName 127.0.0.1\n Port {}\n",
+        target.port
+    ));
+    let mut command = setup.work.program(BSSH);
+    command
+        .arg("-F")
+        .arg(setup.work.root.join(".ssh/config"))
+        .args(["target", "true"]);
+    let replies = vec![("Question", terminal::Reply::Type("yes\n"))];
+    let (success, output) = setup.work.run_command_on_tty(command, replies).await;
+    assert!(success, "{output}");
+    assert_eq!(users(&target).len(), 1, "{output}");
+}
+
+/// The command keeps the pipe open for as long as one of its processes lives.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_the_commands_of_all_hosts() {
+    use std::io::Read as _;
+
+    let setup = Setup::new();
+    nix::unistd::mkfifo(&setup.log, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    setup.config(
+        "Match exec \"exec 3> LOG; echo %n >&3; echo started > /dev/tty; sleep 90; true\"\n",
+    );
+    let pipe = setup.log.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        fs::File::open(pipe)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let _ = sender.send(text);
+    });
+    let mut command = setup.work.program(BSSH);
+    command
+        .arg("-F")
+        .arg(setup.work.root.join(".ssh/config"))
+        .args(["-H", "one,two", "true"]);
+    let replies = vec![
+        ("started", terminal::Reply::Type("")),
+        ("started", terminal::Reply::Type("\u{3}")),
+    ];
+    let (success, output) = setup.work.run_command_on_tty(command, replies).await;
+    assert!(!success, "{output}");
+    let names = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("a command still runs: {output}"));
+    let mut names: Vec<_> = names.lines().collect();
+    names.sort_unstable();
+    assert_eq!(names, ["one", "two"], "{output}");
+}
+
+/// As in OpenSSH, `ProxyJump none` and `-J none` leave the place open for a
+/// `ProxyCommand` that comes later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_command_after_proxy_jump_none_is_used() {
+    for args in [
+        &["after-none", "true"][..],
+        &["-H", "after-none", "true"],
+        &["-J", "after-none", "target", "true"],
+        &["-J", "none", "command", "true"],
+        &["-J", "none", "-H", "command", "true"],
+    ] {
+        let (proxied, target) = (server().await, server().await);
+        let setup = Setup::new();
+        setup.config(&format!(
+            "Host after-none\n ProxyJump none\nHost after-none command\n ProxyCommand nc 127.0.0.1 {}\nHost target\n Port {}\nHost *\n HostName 127.0.0.1\n Port 1\n",
+            proxied.port, target.port
+        ));
+        let (success, output) = setup.run(args).await;
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(users(&proxied).len(), 1, "{args:?}: {output}");
+    }
+}
+
+/// It makes no login, but the address family comes from ssh_config.
+#[tokio::test(flavor = "multi_thread")]
+async fn network_ping_of_a_cluster_reports_an_error_in_ssh_config() {
+    let route = Route::new("Match exec \"kill -9 $$\"\n AddressFamily inet6").await;
+    let ping = ["network-ping", "--count", "1", "--timeout", "1"];
+    let args = ["--config", "bssh.yaml", "--cluster", "direct"];
+    let (success, output) = route.setup.run(&[&args[..], &ping].concat()).await;
+    assert!(!success, "{output}");
+    assert!(output.contains("line 1"), "{output}");
+    assert!(!output.contains("Network Ping"), "{output}");
+}

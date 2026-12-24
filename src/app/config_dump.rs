@@ -41,6 +41,7 @@ pub async fn handle_config_dump(invocation: &SshDumpInvocation) -> Result<()> {
     if invocation.stdio_forward {
         resolved.clear_all_forwardings.get_or_insert(true);
         resolved.exit_on_forward_failure.get_or_insert(true);
+        resolved.session_type = Some("none".to_string());
     }
     bssh::ssh::ssh_config::warn_unsupported_options(&resolved);
     let rendered = render_resolved_config(&invocation.destination, &resolved)?;

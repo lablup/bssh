@@ -114,13 +114,14 @@ pub(super) fn merge_host_config(
     }
     // OpenSSH keeps the first obtained proxy directive. ProxyCommand and
     // ProxyJump compete for the same slot, so either one suppresses all later
-    // occurrences of both directives.
+    // occurrences of both directives. Only `ProxyJump none` leaves the slot open
+    // for a later ProxyCommand.
     if base.proxy_jump.is_none() && base.proxy_command.is_none() {
-        if base.proxy_jump.is_none() && overlay.proxy_jump.is_some() {
-            base.proxy_jump = overlay.proxy_jump.clone();
-        } else if base.proxy_command.is_none() && overlay.proxy_command.is_some() {
-            base.proxy_command = overlay.proxy_command.clone();
-        }
+        base.proxy_jump = overlay.proxy_jump.clone();
+    }
+    let is_none = |jump: &str| jump.eq_ignore_ascii_case("none");
+    if base.proxy_command.is_none() && base.proxy_jump.as_deref().is_none_or(is_none) {
+        base.proxy_command = overlay.proxy_command.clone();
     }
     if base.proxy_use_fdpass.is_none() && overlay.proxy_use_fdpass.is_some() {
         base.proxy_use_fdpass = overlay.proxy_use_fdpass;

@@ -110,10 +110,11 @@ Match all
 **exec Condition Security:**
 The command comes from a trusted file, so the shell of the user (`$SHELL`, else `/bin/sh`) runs it, with one host as with several:
 - **Checks:** Commands of more than 8,192 bytes and commands with control characters other than a tab are refused. Names and users that come from the command line and replace a token must not contain shell metacharacters
-- **Timeout:** 30 seconds. OpenSSH has none
+- **Timeout:** 30 seconds. OpenSSH has none. All processes of the command are ended
+- **Terminal:** The command stays in the process group of bssh, as in OpenSSH, so Ctrl+C ends it and it can ask a question on the terminal. Its output goes to `/dev/null`, also the error messages, which OpenSSH shows
 - **Errors:** A command that is refused, does not start, is killed or does not end in time is an error for its host, not a block that does not apply
 - **Tokens:** The same as in OpenSSH, including `%C`, `%j` and `%k`
-- **Once per run:** `RunResults` keeps the result for each command after its tokens are replaced. All hosts and lookups of a run share it
+- **Once per run:** `RunResults` keeps the result for each command after its tokens are replaced. All hosts and lookups of a run share it. `-f` and `ControlPersist` start another process, which gets the results in a file that only the user can read
 
 **Evaluation (`evaluation.rs`):**
 - `evaluate` applies the blocks of the command line, then the user's file, then the system-wide file to one `Target`, a destination or a jump host. The first value counts. If a `final` criterion or `CanonicalizeHostname` requests it, a second pass follows. There, `Host` lines compare with the final host name
