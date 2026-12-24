@@ -30,6 +30,9 @@ use serde_json::{Value, json};
 #[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
+// Not a file of its own in `tests`, because each of them is another large program.
+#[path = "server_filter/robustness.rs"]
+mod robustness;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{Client, Files, Running, Server, USER, connect, has_openssh, run};
@@ -80,7 +83,10 @@ impl std::ops::Deref for Sftp {
 
 impl Sftp {
     async fn start(server: &Server) -> Self {
-        let client = connect(server, USER).await;
+        Self::of(connect(server, USER).await).await
+    }
+
+    async fn of(client: Client) -> Self {
         let channel = client.channel_open_session().await.unwrap();
         channel.request_subsystem(true, "sftp").await.unwrap();
         let session = RawSftpSession::new(channel.into_stream());

@@ -15,22 +15,15 @@
 //! File transfers with unusual trees, names and numbers, which one client can
 //! ask for and all others have to live with.
 
-#![cfg(unix)]
-
 use std::path::Path;
 use std::process::Stdio;
 
-use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{OpenFlags, StatusCode};
 use serde_json::{Value, json};
 
-#[allow(dead_code)]
-#[path = "common/bssh_server.rs"]
-mod bssh_server;
-#[path = "common/unused_port.rs"]
-mod unused_port;
-use bssh_server::{Client, Files, Running, Server, USER, connect, has_openssh, run};
+use super::bssh_server::{self, Files, Running, Server, has_openssh, run};
+use super::{Sftp, filter};
 
 /// Ways to find a file: by the system, below a root, and with a filter.
 const KINDS: [&str; 3] = ["plain", "root", "filter"];
@@ -52,53 +45,11 @@ fn remote(kind: &str, name: &str) -> String {
     }
 }
 
-fn filter(rules: Value) -> Value {
-    json!({ "filter": { "enabled": true, "rules": rules } })
-}
-
 /// Files with the directory `home/data`.
 fn files() -> Files {
     let files = Files::new();
     std::fs::create_dir(files.path("home/data")).unwrap();
     files
-}
-
-/// An SFTP session whose requests are sent one by one.
-struct Sftp {
-    session: RawSftpSession,
-    _client: Client,
-}
-
-impl std::ops::Deref for Sftp {
-    type Target = RawSftpSession;
-
-    fn deref(&self) -> &RawSftpSession {
-        &self.session
-    }
-}
-
-impl Sftp {
-    async fn start(server: &Server) -> Self {
-        Self::of(connect(server, USER).await).await
-    }
-
-    async fn of(client: Client) -> Self {
-        let channel = client.channel_open_session().await.unwrap();
-        channel.request_subsystem(true, "sftp").await.unwrap();
-        let session = RawSftpSession::new(channel.into_stream());
-        session.set_timeout(bssh_server::LIMIT.as_secs());
-        session.init().await.unwrap();
-        Self {
-            session,
-            _client: client,
-        }
-    }
-
-    async fn file(&self, path: &str) -> Result<String, Error> {
-        let empty = FileAttributes::empty();
-        let handle = self.open(path, OpenFlags::READ, empty).await?;
-        Ok(String::from_utf8(handle.handle.as_ref().to_vec()).unwrap())
-    }
 }
 
 #[track_caller]
@@ -321,8 +272,8 @@ async fn open_directories_take_little_memory() {
 async fn a_device_can_be_read_at_each_offset() {
     let server = Server::start(json!({}));
     let sftp = Sftp::start(&server).await;
-    sftp.session.set_timeout(20);
-    let handle = sftp.file("/dev/zero").await.unwrap();
+    sftp.set_timeout(20);
+    let handle = sftp.file("/dev/zero", OpenFlags::READ).await.unwrap();
     for offset in [0, 1 << 40, u64::MAX - 10, u64::MAX] {
         // Not all systems allow each of them.
         match sftp.read(&*handle, offset, 100).await {
@@ -384,6 +335,7 @@ fn an_upload_that_ends_within_a_line_ends() {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_for_a_user_holds_for_each_spelling() {
+    use bssh_server::USER;
     use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
     let files = files();
     files.write("home/data/a.key", "secret");
@@ -403,9 +355,9 @@ async fn a_rule_for_a_user_holds_for_each_spelling() {
         }
         let sftp = Sftp::of(client).await;
         let path = |name: &str| server.files.text(&format!("home/data/{name}"));
-        let refused = sftp.file(&path("a.key")).await;
+        let refused = sftp.file(&path("a.key"), OpenFlags::READ).await;
         assert_status(&user, refused, StatusCode::PermissionDenied);
-        sftp.file(&path("b.txt")).await.unwrap();
+        sftp.file(&path("b.txt"), OpenFlags::READ).await.unwrap();
     }
 }
 
@@ -436,7 +388,7 @@ async fn the_process_of_the_server_is_not_a_file() {
             format!("/proc/{pid}/mem"),
             format!("/proc/{pid}/task/{pid}/mem"),
         ] {
-            let result = sftp.file(&path).await;
+            let result = sftp.file(&path, OpenFlags::READ).await;
             assert_status(&path, result, StatusCode::PermissionDenied);
         }
         if has_filter {
@@ -447,8 +399,8 @@ async fn the_process_of_the_server_is_not_a_file() {
         }
         // Others are as before.
         let other = format!("/proc/{}/status", std::process::id());
-        sftp.file(&other).await.unwrap();
-        sftp.file("/proc/uptime").await.unwrap();
+        sftp.file(&other, OpenFlags::READ).await.unwrap();
+        sftp.file("/proc/uptime", OpenFlags::READ).await.unwrap();
     }
 }
 
@@ -504,7 +456,7 @@ async fn a_file_with_a_lease_does_not_hold_up_the_end() {
         let sftp = std::sync::Arc::new(Sftp::start(&server).await);
         let open = || {
             let (sftp, path) = (std::sync::Arc::clone(&sftp), path.clone());
-            tokio::spawn(async move { sftp.file(&path).await })
+            tokio::spawn(async move { sftp.file(&path, OpenFlags::READ).await })
         };
         let opened = open();
         wait_for_open(&first);
