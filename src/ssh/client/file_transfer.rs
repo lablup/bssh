@@ -772,8 +772,6 @@ impl SshClient {
             )
             .await?;
 
-        let strict_mode = strict_mode.unwrap_or(ssh_connection_config.strict_host_key_checking);
-
         // Create client connection - either direct or through jump hosts.
         // Threading `pre_collected_password` here ensures jump-host auth
         // (when `--password` is combined with `-J`) consumes the dispatcher's

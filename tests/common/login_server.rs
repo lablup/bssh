@@ -256,7 +256,16 @@ pub async fn start_server_with_key(
     host_key: PrivateKey,
     certificate: Option<Certificate>,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let server = start_recording_server(mode, host_key, certificate).await;
+    start_server_with_keys(mode, vec![host_key], certificate).await
+}
+
+/// Like [`start_server_with_key`], with a key of each type.
+pub async fn start_server_with_keys(
+    mode: Mode,
+    host_keys: Vec<PrivateKey>,
+    certificate: Option<Certificate>,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let server = start_recording_server_with_keys(mode, host_keys, certificate).await;
     (server.port, server.log)
 }
 
@@ -271,6 +280,14 @@ pub struct RunningServer {
 pub async fn start_recording_server(
     mode: Mode,
     host_key: PrivateKey,
+    certificate: Option<Certificate>,
+) -> RunningServer {
+    start_recording_server_with_keys(mode, vec![host_key], certificate).await
+}
+
+async fn start_recording_server_with_keys(
+    mode: Mode,
+    host_keys: Vec<PrivateKey>,
     certificate: Option<Certificate>,
 ) -> RunningServer {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -293,7 +310,7 @@ pub async fn start_recording_server(
         ],
     };
     let mut config = server::Config::default();
-    config.keys = vec![host_key];
+    config.keys = host_keys;
     config.certificates = certificate.into_iter().collect();
     config.methods = MethodSet::from(methods);
     config.auth_rejection_time = Duration::ZERO;

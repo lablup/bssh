@@ -1225,6 +1225,40 @@ async fn jump_host_and_destination_follow_their_own_settings() {
     );
 }
 
+/// `-o AddKeysToAgent` means the destination. The key of a jump host is added
+/// only if ssh_config says so for the jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_option_for_the_destination_adds_no_key_of_a_jump_host() {
+    for (option, own, adds_jump_key) in [
+        ("AddKeysToAgent=yes", "", false),
+        ("AddKeysToAgent=no", "AddKeysToAgent yes", true),
+    ] {
+        let work = Workspace::new();
+        let (jump_key, target_key) = (new_key(), new_key());
+        let (jump_port, jump_log) = start_server(&[&jump_key]).await;
+        let (target_port, _) = start_server(&[&target_key]).await;
+        let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+        let jump_path = work.write_key("jump", &jump_key);
+        let target_path = work.write_key("target", &target_key);
+        work.write_private(
+            "ssh_config",
+            &format!(
+                "Host bastion\n    HostName 127.0.0.1\n    Port {jump_port}\n    IdentityFile {}\n    {own}\nHost target\n    HostName 127.0.0.1\n    Port {target_port}\n    IdentityFile {}\nHost *\n    User tester\n    IdentitiesOnly yes\n",
+                jump_path.display(),
+                target_path.display()
+            ),
+        );
+        let args = ["-J", "bastion", "-o", option, "target", "true"];
+        assert_success(&work.run(Some(&agent), &args).await);
+        assert_eq!(jump_log.requests.lock().unwrap().as_slice(), ["jump"]);
+        let added = agent.added.lock().unwrap();
+        let added: Vec<_> = added.iter().map(|added| added.public_key.clone()).collect();
+        let expected = if adds_jump_key { jump_key } else { target_key };
+        let expected = expected.public_key().key_data().clone();
+        assert_eq!(added, [expected], "{option} {own}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn interactive_sessions_and_file_transfers_add_the_key() {
     for mode in ["interactive", "upload", "download"] {
