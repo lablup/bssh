@@ -418,7 +418,9 @@ async fn ask_for_session(socket: &Path, command: &str) -> UnixStream {
         local_command: None,
         forward_agent: false,
         request_pty: false,
+        pty_required: false,
         stdin_null: true,
+        escape_char: Default::default(),
         request: SessionRequest::Exec(command.into()),
     };
     let hello = ControlOperation::Hello {
@@ -512,7 +514,7 @@ fn a_shared_connection_of_bssh_goes_on() {
 
     let (status, output, errors) = run(bssh(&["shared", "echo in"]));
     assert_eq!((status, &*output), (Some(0), "in\n"), "{errors}");
-    assert!(errors.contains("Opening another one"), "{errors}");
+    assert!(errors.contains("Opening another connection"), "{errors}");
     assert_eq!(local_commands(), "ran\n");
     assert_eq!(logins(), 2);
 

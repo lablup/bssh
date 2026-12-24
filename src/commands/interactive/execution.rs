@@ -72,6 +72,9 @@ impl InteractiveCommand {
                     agent_forwarding_leases.extend(agent_forwarding_lease);
                     connected_nodes.push(node);
                 }
+                // As for a command, the exit status tells it from the end of a
+                // remote shell.
+                Err(error) if ssh_compatible => return Err(error),
                 Err(e) => {
                     eprintln!(
                         "✗ Failed to connect to {}: {}",
@@ -91,6 +94,7 @@ impl InteractiveCommand {
         let mut session_config = self.pty_config.clone();
         if let Some(policy) = self.session_policy.take() {
             session_config.environment = policy.environment;
+            session_config.escape_char = policy.escape_char;
         }
 
         // Create raw stream manager and sessions. PtyConfig::disable_pty only
@@ -98,7 +102,7 @@ impl InteractiveCommand {
         let requested_remote_pty = !session_config.disable_pty;
         let mut pty_manager = PtyManager::new();
 
-        let session_result: Result<()> = async {
+        let session_result: Result<Option<u32>> = async {
             if self.single_node && channels.len() == 1 {
                 // Single PTY session
                 let session_id = pty_manager
@@ -108,7 +112,7 @@ impl InteractiveCommand {
                     )
                     .await?;
 
-                pty_manager.run_single_session(session_id).await?;
+                pty_manager.run_single_session(session_id).await
             } else {
                 // Multiple PTY sessions with multiplexing
                 let session_ids = pty_manager
@@ -116,8 +120,8 @@ impl InteractiveCommand {
                     .await?;
 
                 pty_manager.run_multiplex_sessions(session_ids).await?;
+                Ok(None)
             }
-            Ok(())
         }
         .await;
         drop(agent_forwarding_leases);
@@ -128,7 +132,7 @@ impl InteractiveCommand {
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
-        match (session_result, disconnect_result) {
+        let exit_status = match (session_result, disconnect_result) {
             (Err(session_error), Err(disconnect_error)) => {
                 tracing::warn!(
                     "Interactive session failed and SSH teardown also failed: {disconnect_error:#}"
@@ -136,14 +140,20 @@ impl InteractiveCommand {
                 return Err(session_error);
             }
             (Err(session_error), Ok(())) => return Err(session_error),
-            (Ok(()), Err(disconnect_error)) => return Err(disconnect_error),
-            (Ok(()), Ok(())) => {}
-        }
+            (Ok(exit_status), disconnected) => {
+                // The session is over, also if its connection was lost before.
+                if let Err(error) = disconnected {
+                    tracing::debug!("{error:#}");
+                }
+                exit_status
+            }
+        };
 
         Ok(InteractiveResult {
             duration: start_time.elapsed(),
             commands_executed: 0, // PTY mode doesn't count discrete commands
             nodes_connected,
+            exit_status,
         })
     }
 
@@ -214,6 +224,7 @@ impl InteractiveCommand {
             duration: start_time.elapsed(),
             commands_executed,
             nodes_connected,
+            exit_status: None,
         })
     }
 }

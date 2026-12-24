@@ -7,21 +7,30 @@
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::CString;
     use std::fs::{self, Metadata};
     use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
     use tokio::net::{UnixListener, UnixStream};
 
     use super::super::validate_control_socket_path;
+    use crate::utils::tty::ENDING;
 
     #[derive(Debug)]
     pub struct ControlSocketGuard {
         path: PathBuf,
         device: u64,
         inode: u64,
+        _removal: RemovalAtExit,
     }
 
     struct TemporarySocketGuard(Option<PathBuf>);
@@ -45,11 +54,12 @@ mod unix {
     }
 
     impl ControlSocketGuard {
-        fn published(path: PathBuf, metadata: &Metadata) -> Self {
+        fn published(path: PathBuf, metadata: &Metadata, removal: RemovalAtExit) -> Self {
             Self {
                 path,
                 device: metadata.dev(),
                 inode: metadata.ino(),
+                _removal: removal,
             }
         }
 
@@ -59,6 +69,112 @@ mod unix {
                     && metadata.dev() == self.device
                     && metadata.ino() == self.inode
             })
+        }
+    }
+
+    /// Removes a socket also when `exit` or a signal ends the process, which drops
+    /// nothing. Works for one socket at a time, until this is dropped.
+    #[derive(Debug)]
+    struct RemovalAtExit(&'static LastSocket);
+
+    impl RemovalAtExit {
+        fn new(paths: [&Path; 2], socket: &Metadata) -> io::Result<Self> {
+            static REGISTER: Once = Once::new();
+
+            let [first, second] = paths.map(|path| CString::new(path.as_os_str().as_bytes()));
+            // It is never freed, because a signal may come while it is in use.
+            let last: &'static LastSocket = Box::leak(Box::new(LastSocket {
+                paths: [first?, second?],
+                device: socket.dev(),
+                inode: socket.ino(),
+                process: std::process::id(),
+            }));
+            LAST_SOCKET.store(std::ptr::from_ref(last).cast_mut(), Ordering::SeqCst);
+            let removal = Self(last);
+            // SAFETY: the callback is a plain function that does not unwind.
+            // Without it a failed registration only leaves the socket behind.
+            REGISTER.call_once(|| unsafe {
+                libc::atexit(remove_last_socket);
+            });
+            for signal in ENDING {
+                let action = SigAction::new(
+                    SigHandler::Handler(end_without_socket),
+                    SaFlags::empty(),
+                    SigSet::empty(),
+                );
+                // What a session or a prompt installs comes before this and goes
+                // away again. What was ignored stays ignored.
+                // SAFETY: the handler is async-signal-safe.
+                unsafe {
+                    let previous = sigaction(signal, &action)?;
+                    if !matches!(previous.handler(), SigHandler::SigDfl) {
+                        sigaction(signal, &previous)?;
+                    }
+                }
+            }
+            Ok(removal)
+        }
+    }
+
+    impl Drop for RemovalAtExit {
+        fn drop(&mut self) {
+            // Another socket may get the number of this one.
+            let _ = LAST_SOCKET.compare_exchange(
+                std::ptr::from_ref(self.0).cast_mut(),
+                std::ptr::null_mut(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// What [`RemovalAtExit`] removes, for a signal handler.
+    #[derive(Debug)]
+    struct LastSocket {
+        /// The control path, and the name that the socket has before.
+        paths: [CString; 2],
+        device: u64,
+        inode: u64,
+        /// A new child process has the handlers of its parent for a moment.
+        process: u32,
+    }
+
+    static LAST_SOCKET: AtomicPtr<LastSocket> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Removes what [`RemovalAtExit`] stands for, if this process has a socket. For
+    /// code that ends the process with the default action of a signal. Only uses
+    /// calls that a signal handler may use.
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) extern "C" fn remove_last_socket() {
+        // SAFETY: the pointer is null or stays valid for the whole process.
+        // lstat(2) fills `status` if it succeeds, and the paths end with a null.
+        unsafe {
+            let Some(socket) = LAST_SOCKET.load(Ordering::SeqCst).as_ref() else {
+                return;
+            };
+            if libc::getpid() as u32 != socket.process {
+                return;
+            }
+            for path in &socket.paths {
+                let mut status = MaybeUninit::<libc::stat>::uninit();
+                if libc::lstat(path.as_ptr(), status.as_mut_ptr()) != 0 {
+                    continue;
+                }
+                let status = status.assume_init();
+                if status.st_dev as u64 == socket.device && status.st_ino as u64 == socket.inode {
+                    libc::unlink(path.as_ptr());
+                }
+            }
+        }
+    }
+
+    extern "C" fn end_without_socket(number: libc::c_int) {
+        remove_last_socket();
+        // SAFETY: both calls may be used here. The signal takes effect when this
+        // handler returns.
+        unsafe {
+            libc::signal(number, libc::SIG_DFL);
+            libc::raise(number);
         }
     }
 
@@ -76,10 +192,27 @@ mod unix {
         }
     }
 
+    /// How long to wait for a master that has no time for a new client, and for
+    /// how long in all.
+    const BUSY_PAUSE: Duration = Duration::from_millis(50);
+    const BUSY_LIMIT: Duration = Duration::from_secs(3);
+
     pub async fn connect_control_socket(path: &Path) -> io::Result<UnixStream> {
         validate_control_socket_path(path)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let stream = UnixStream::connect(path).await?;
+        let start = Instant::now();
+        let stream = loop {
+            match UnixStream::connect(path).await {
+                // Too many others wait. A blocking connect(2) would wait too.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > BUSY_LIMIT {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    tokio::time::sleep(BUSY_PAUSE).await;
+                }
+                result => break result?,
+            }
+        };
         verify_same_user(&stream)?;
         Ok(stream)
     }
@@ -99,15 +232,68 @@ mod unix {
         Ok(())
     }
 
+    /// What [`probe_control_socket`] found at a control path.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControlPathState {
+        Free,
+        InUse,
+        /// Nothing listens there anymore, as after a master that was killed. The
+        /// numbers tell this socket from a later one at the same path.
+        Stale {
+            device: u64,
+            inode: u64,
+        },
+    }
+
+    /// Whether something listens at `path`.
+    pub async fn probe_control_socket(path: &Path) -> io::Result<ControlPathState> {
+        /// Some systems also refuse a connection when too many others wait.
+        const ATTEMPTS: u32 = 4;
+
+        let mut stale = None;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(BUSY_PAUSE).await;
+            }
+            let found = match fs::symlink_metadata(path) {
+                Ok(metadata) => ControlPathState::Stale {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(ControlPathState::Free);
+                }
+                Err(error) => return Err(error),
+            };
+            match connect_control_socket(path).await {
+                Ok(_) => return Ok(ControlPathState::InUse),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(ControlPathState::Free);
+                }
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return Ok(ControlPathState::InUse);
+                }
+                Err(error) => return Err(error),
+            }
+            stale = Some(found);
+        }
+        Ok(stale.unwrap_or(ControlPathState::Free))
+    }
+
     /// Remove a refused socket only when it is still the exact same socket owned
-    /// by this uid. Regular files, symlinks, replacement sockets, and foreign
-    /// sockets are never removed.
-    pub fn remove_stale_control_socket(path: &Path) -> Result<bool> {
+    /// by this uid, whose numbers [`probe_control_socket`] returned. Regular
+    /// files, symlinks, replacement sockets, and foreign sockets are never
+    /// removed.
+    pub fn remove_stale_control_socket(path: &Path, device: u64, inode: u64) -> Result<bool> {
         let first = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error).context("Could not inspect stale control socket"),
         };
+        if (first.dev(), first.ino()) != (device, inode) {
+            return Ok(false);
+        }
         // SAFETY: geteuid() has no preconditions and only reads process credentials.
         let effective_uid = unsafe { libc::geteuid() };
         if !first.file_type().is_socket() || first.uid() != effective_uid {
@@ -161,6 +347,10 @@ mod unix {
             let mut cleanup_temporary = TemporarySocketGuard::new(temporary.clone());
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                 .context("Could not restrict control socket permissions")?;
+            // Before anybody can see it, because a signal may come at any time.
+            let removal = fs::symlink_metadata(&temporary)
+                .and_then(|metadata| RemovalAtExit::new([path, &temporary], &metadata))
+                .context("Could not prepare the removal of the control socket")?;
             fs::hard_link(&temporary, path).with_context(|| {
                 format!(
                     "Could not publish control socket '{}'; another master may already own it",
@@ -179,7 +369,7 @@ mod unix {
                 .context("Could not register control socket with Tokio")?;
             return Ok((
                 listener,
-                ControlSocketGuard::published(path.to_path_buf(), &metadata),
+                ControlSocketGuard::published(path.to_path_buf(), &metadata, removal),
             ));
         }
         Err(last_collision.unwrap_or_else(|| {
@@ -190,15 +380,17 @@ mod unix {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::remove_last_socket;
+#[cfg(unix)]
 pub use unix::{
-    ControlSocketGuard, bind_control_socket, connect_control_socket, remove_stale_control_socket,
-    verify_same_user,
+    ControlPathState, ControlSocketGuard, bind_control_socket, connect_control_socket,
+    probe_control_socket, remove_stale_control_socket, verify_same_user,
 };
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 
     use tempfile::TempDir;
 
@@ -232,12 +424,16 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let regular = directory.path().join("regular");
         fs::write(&regular, b"do not remove").unwrap();
-        assert!(!remove_stale_control_socket(&regular).unwrap());
+        let remove = |path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            remove_stale_control_socket(path, metadata.dev(), metadata.ino()).unwrap()
+        };
+        assert!(!remove(&regular));
         assert_eq!(fs::read(&regular).unwrap(), b"do not remove");
 
         let symlink = directory.path().join("symlink");
         std::os::unix::fs::symlink(&regular, &symlink).unwrap();
-        assert!(!remove_stale_control_socket(&symlink).unwrap());
+        assert!(!remove(&symlink));
         assert!(
             fs::symlink_metadata(&symlink)
                 .unwrap()
@@ -246,13 +442,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stale_owned_socket_is_removed() {
+    #[tokio::test]
+    async fn only_the_socket_that_was_found_stale_is_removed() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("stale");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let probe = || probe_control_socket(&path);
+        assert_eq!(probe().await.unwrap(), ControlPathState::Free);
+        let bind = || std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = bind();
+        assert_eq!(probe().await.unwrap(), ControlPathState::InUse);
+        // Another file, so that the next one cannot get the same number.
+        fs::hard_link(&path, directory.path().join("kept")).unwrap();
         drop(listener);
-        assert!(remove_stale_control_socket(&path).unwrap());
+        let ControlPathState::Stale { device, inode } = probe().await.unwrap() else {
+            panic!("it is not in use");
+        };
+
+        // Another client is faster and has become the master already.
+        fs::remove_file(&path).unwrap();
+        let listener = bind();
+        assert!(!remove_stale_control_socket(&path, device, inode).unwrap());
+        assert_eq!(probe().await.unwrap(), ControlPathState::InUse);
+
+        drop(listener);
+        let ControlPathState::Stale { device, inode } = probe().await.unwrap() else {
+            panic!("it is not in use");
+        };
+        assert!(remove_stale_control_socket(&path, device, inode).unwrap());
         assert!(!path.exists());
     }
 }
@@ -278,12 +494,24 @@ mod unsupported {
         anyhow::bail!("connection multiplexing requires Unix-domain sockets")
     }
 
-    pub fn remove_stale_control_socket(_path: &Path) -> Result<bool> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControlPathState {
+        Free,
+        InUse,
+        Stale { device: u64, inode: u64 },
+    }
+
+    pub async fn probe_control_socket(_path: &Path) -> io::Result<ControlPathState> {
+        Ok(ControlPathState::Free)
+    }
+
+    pub fn remove_stale_control_socket(_path: &Path, _device: u64, _inode: u64) -> Result<bool> {
         Ok(false)
     }
 }
 
 #[cfg(not(unix))]
 pub use unsupported::{
-    ControlSocketGuard, bind_control_socket, connect_control_socket, remove_stale_control_socket,
+    ControlPathState, ControlSocketGuard, bind_control_socket, connect_control_socket,
+    probe_control_socket, remove_stale_control_socket,
 };

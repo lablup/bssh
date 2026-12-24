@@ -21,13 +21,10 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result};
-use crossterm::{
-    event::EnableBracketedPaste,
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode},
-};
+use crossterm::{event::EnableBracketedPaste, execute};
 
 use crate::diagnosticln as eprintln;
+use crate::utils::tty::session::{self, SessionMode};
 
 use super::terminal_protocol::{ProtocolState, capture_protocol_state, write_terminal_cleanup};
 use super::terminal_screen::ScreenModeTracker;
@@ -37,11 +34,15 @@ use super::terminal_screen::ScreenModeTracker;
 static TERMINAL_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static SAVED_PROTOCOL_STATE: LazyLock<Mutex<Option<ProtocolState>>> =
     LazyLock::new(|| Mutex::new(None));
-static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_OWNER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn enable_raw_mode() -> Result<()> {
+    crate::utils::diagnostics::between_lines(|| session::enter(SessionMode::Raw))
+        .with_context(|| "Failed to enable raw mode")
 }
 
 fn publish_protocol_state(state: &ProtocolState) {
@@ -116,10 +117,8 @@ impl TerminalStateGuard {
 
         // Enter raw mode with global synchronization
         let _guard = TERMINAL_MUTEX.lock().unwrap();
-        if !RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            crate::utils::diagnostics::between_lines(enable_raw_mode)
-                .with_context(|| "Failed to enable raw mode")?;
-            RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+        if !session::is_active() {
+            enable_raw_mode()?;
             is_raw_mode_active.store(true, Ordering::Relaxed);
         }
 
@@ -147,6 +146,14 @@ impl TerminalStateGuard {
         })
     }
 
+    /// Create a guard that enters raw mode and changes nothing else, as OpenSSH
+    /// does for every session.
+    pub(crate) fn new_raw_mode_only() -> Result<Self> {
+        let guard = Self::new_without_raw_mode()?;
+        guard.enter_raw_mode()?;
+        Ok(guard)
+    }
+
     /// Create a terminal state guard without entering raw mode
     pub fn new_without_raw_mode() -> Result<Self> {
         let owner = TerminalOwner::acquire()?;
@@ -168,10 +175,8 @@ impl TerminalStateGuard {
     /// Manually enter raw mode
     pub fn enter_raw_mode(&self) -> Result<()> {
         let _guard = TERMINAL_MUTEX.lock().unwrap();
-        if !RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            crate::utils::diagnostics::between_lines(enable_raw_mode)
-                .with_context(|| "Failed to enable raw mode")?;
-            RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+        if !session::is_active() {
+            enable_raw_mode()?;
             self.is_raw_mode_active.store(true, Ordering::Relaxed);
         }
         self.needs_cleanup.store(true, Ordering::Release);
@@ -181,9 +186,8 @@ impl TerminalStateGuard {
     /// Manually exit raw mode
     pub fn exit_raw_mode(&self) -> Result<()> {
         let _guard = TERMINAL_MUTEX.lock().unwrap();
-        if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            disable_raw_mode().with_context(|| "Failed to disable raw mode")?;
-            RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
+        if session::is_active() {
+            session::leave().with_context(|| "Failed to disable raw mode")?;
             self.is_raw_mode_active.store(false, Ordering::Relaxed);
         }
         if !self.protocol_cleanup_needed {
@@ -248,12 +252,8 @@ impl TerminalStateGuard {
         }
 
         // Exit raw mode if it's globally active
-        if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-            if let Err(e) = disable_raw_mode() {
-                eprintln!("Warning: Failed to disable raw mode during cleanup: {e}");
-            } else {
-                RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
-            }
+        if let Err(e) = session::leave() {
+            eprintln!("Warning: Failed to disable raw mode during cleanup: {e}");
         }
 
         // Mark our local state as cleaned
@@ -297,7 +297,7 @@ fn reset_terminal(state: &ProtocolState) {
 /// `lock()` so it never deadlocks if the panicking thread already holds
 /// `TERMINAL_MUTEX` (re-entrant acquisition of `std::sync::Mutex` on the same thread
 /// would otherwise deadlock), and it tolerates a poisoned mutex without secondary
-/// panics. The underlying operations (stdout writes, `disable_raw_mode`) are
+/// panics. The underlying operations (stdout writes, the change of the mode) are
 /// individually safe to run without the mutex; the lock only serializes concurrent
 /// teardown attempts.
 ///
@@ -320,10 +320,7 @@ pub fn force_terminal_cleanup() {
     .unwrap_or_default();
     reset_terminal(&state);
 
-    if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
-        let _ = disable_raw_mode();
-        RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
-    }
+    let _ = session::leave();
 }
 
 /// Terminal operations for PTY sessions
@@ -417,8 +414,7 @@ mod tests {
 
     /// Calling force_terminal_cleanup() twice in succession must not panic.
     ///
-    /// In a non-TTY test environment RAW_MODE_ACTIVE is false (no test calls
-    /// enable_raw_mode), so disable_raw_mode() is never invoked. The escape-
+    /// In a non-TTY test environment no test enters raw mode. The escape-
     /// sequence writes succeed silently against cargo's stdout pipe.
     #[test]
     fn test_force_terminal_cleanup_idempotent() {

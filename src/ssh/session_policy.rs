@@ -56,6 +56,52 @@ pub enum SessionRequest {
     None,
 }
 
+/// The exit status of a session that the user left with `~.`, as in OpenSSH.
+pub const LEFT_SESSION_STATUS: u32 = 255;
+
+/// `EscapeChar`: the key that, at the start of a line, introduces a command for
+/// bssh itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EscapeChar(Option<u8>);
+
+impl EscapeChar {
+    /// `None` if every key goes to the remote side.
+    #[must_use]
+    pub fn byte(self) -> Option<u8> {
+        self.0
+    }
+}
+
+impl Default for EscapeChar {
+    fn default() -> Self {
+        Self(Some(b'~'))
+    }
+}
+
+impl std::str::FromStr for EscapeChar {
+    type Err = anyhow::Error;
+
+    /// One character, `^` and a letter for a control character, or `none`.
+    fn from_str(value: &str) -> Result<Self> {
+        match *value.as_bytes() {
+            _ if value == "none" => Ok(Self(None)),
+            [byte] => Ok(Self(Some(byte))),
+            [b'^', byte @ 64..128] => Ok(Self(Some(byte & 31))),
+            _ => anyhow::bail!("Bad escape character '{}'", value.escape_debug()),
+        }
+    }
+}
+
+impl std::fmt::Display for EscapeChar {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => formatter.write_str("none"),
+            Some(byte @ ..32) => write!(formatter, "^{}", char::from(byte + 64)),
+            Some(byte) => write!(formatter, "{}", char::from(byte)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionPolicy {
     pub environment: Vec<(String, String)>,
@@ -68,8 +114,15 @@ pub struct SessionPolicy {
     #[serde(default)]
     pub forward_agent: bool,
     pub request_pty: bool,
+    /// Whether the user asked for a remote terminal, so that the session cannot
+    /// go on without one if the server refuses it.
+    #[serde(default)]
+    pub pty_required: bool,
     pub stdin_null: bool,
     pub request: SessionRequest,
+    /// Only for the process that has the terminal of the user.
+    #[serde(default)]
+    pub escape_char: EscapeChar,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +142,17 @@ struct TokenContext {
 }
 
 impl SessionPolicy {
+    /// Whether the terminal of the user becomes the remote terminal.
+    #[must_use]
+    pub fn uses_local_terminal(&self) -> bool {
+        use std::io::IsTerminal as _;
+
+        self.request_pty
+            && !self.stdin_null
+            && !matches!(self.request, SessionRequest::None)
+            && std::io::stdin().is_terminal()
+    }
+
     #[must_use]
     pub fn purpose(&self) -> SessionPurpose {
         if self.request_pty {
@@ -236,21 +300,41 @@ impl SessionPolicy {
             };
         let interactive = matches!(request, SessionRequest::Shell);
         let stdin_null = config.stdin_null.unwrap_or(false);
-        let request_pty = resolve_request_pty(
+        let (request_pty, pty_required) = resolve_request_pty(
             cli_tty,
             config.request_tty.as_deref(),
             stdin_is_terminal && !stdin_null,
             interactive,
         )?;
 
+        let escape_char = match config.escape_char.as_deref() {
+            Some(value) => value.parse()?,
+            None => EscapeChar::default(),
+        };
+
         Ok(Self {
             environment,
             local_command,
             forward_agent: config.forward_agent.unwrap_or(false),
             request_pty,
+            pty_required,
             stdin_null,
             request,
+            escape_char,
         })
+    }
+
+    /// The policy for a command that gets the password of sudo, which asks for it
+    /// only on a terminal. `config` and `cli_tty` tell whether the user wants one.
+    pub(crate) fn for_sudo(mut self, config: &SshHostConfig, cli_tty: CliTtyMode) -> Self {
+        let configured = config.request_tty.as_deref().unwrap_or("auto");
+        if cli_tty == CliTtyMode::Default
+            && configured.eq_ignore_ascii_case("auto")
+            && matches!(self.request, SessionRequest::Exec(_))
+        {
+            self.request_pty = true;
+        }
+        self
     }
 
     /// Run the configured local command once after authentication.
@@ -481,22 +565,23 @@ fn expand_tokens(
     Ok(expanded)
 }
 
+/// Whether to request a terminal, and whether the session needs it.
 fn resolve_request_pty(
     cli: CliTtyMode,
     configured: Option<&str>,
     stdin_is_terminal: bool,
     interactive: bool,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     match cli {
-        CliTtyMode::Force => return Ok(true),
-        CliTtyMode::Disable => return Ok(false),
+        CliTtyMode::Force => return Ok((true, true)),
+        CliTtyMode::Disable => return Ok((false, false)),
         CliTtyMode::Default => {}
     }
     match configured.unwrap_or("auto").to_ascii_lowercase().as_str() {
-        "force" => Ok(true),
-        "yes" => Ok(stdin_is_terminal),
-        "auto" => Ok(interactive && stdin_is_terminal),
-        "no" => Ok(false),
+        "force" => Ok((true, true)),
+        "yes" => Ok((stdin_is_terminal, true)),
+        "auto" => Ok((interactive && stdin_is_terminal, false)),
+        "no" => Ok((false, false)),
         value => anyhow::bail!("Unsupported RequestTTY value: {value}"),
     }
 }

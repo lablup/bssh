@@ -85,6 +85,8 @@ pub struct InteractiveResult {
     pub duration: Duration,
     pub commands_executed: usize,
     pub nodes_connected: usize,
+    /// Of the remote shell, if there was one shell and it has one
+    pub exit_status: Option<u32>,
 }
 
 /// Represents the state of a connected node in interactive mode

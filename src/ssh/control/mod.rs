@@ -28,17 +28,20 @@ pub use path::{
 pub use protocol::{
     CONTROL_PROTOCOL_VERSION, ControlData, ControlDataStream, ControlMessage, ControlOperation,
     ControlProtocolError, ControlRequest, ControlResponse, ControlResponseKind,
-    MAX_CONTROL_DATA_BYTES, MAX_CONTROL_FRAME_BYTES, SessionOpenRequest, read_control_message,
-    write_control_message,
+    MAX_CONTROL_DATA_BYTES, MAX_CONTROL_FRAME_BYTES, SessionOpenRequest, WindowSize,
+    read_control_message, write_control_message,
 };
 pub use runtime::{
-    AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
-    prepare_attached_session, send_control_command, start_control_master,
+    AttachOutcome, AttachedSession, PreparedSession, Refusal, RunningControlMaster, attach_session,
+    attach_session_within, prepare_attached_session, send_control_command, start_control_master,
     start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };
 #[cfg(unix)]
+pub(crate) use socket::remove_last_socket;
+#[cfg(unix)]
 pub use socket::verify_same_user;
 pub use socket::{
-    ControlSocketGuard, bind_control_socket, connect_control_socket, remove_stale_control_socket,
+    ControlPathState, ControlSocketGuard, bind_control_socket, connect_control_socket,
+    probe_control_socket, remove_stale_control_socket,
 };

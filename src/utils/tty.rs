@@ -29,12 +29,41 @@ use super::diagnostics::HeldFromTerminal;
 use mode::AnswerMode;
 pub(super) use mode::WATCHED;
 pub(crate) use mode::{ENDING, SignalWatch};
+use session::InputPause;
 
 mod mode;
+pub(crate) mod session;
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Shorter in tests, because macOS does not accept longer lines from a terminal.
 pub(super) const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
+
+/// Holds back the signals that would end this process, so that another one can
+/// end first. Without [`Self::take_effect`], what arrives has no effect. What was
+/// ignored stays ignored. Nothing may ask a question meanwhile.
+pub struct HeldSignals(SignalWatch);
+
+impl HeldSignals {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(SignalWatch::install(&ENDING))
+    }
+
+    /// Returns when a signal has arrived.
+    pub async fn arrived(&self) -> Signal {
+        loop {
+            if let Some(signal) = self.0.caught().next() {
+                return signal;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// What has arrived does now what it would have done before.
+    pub fn take_effect(self) -> io::Result<()> {
+        self.0.release_and_raise().map(drop)
+    }
+}
 
 /// Run `operation` on a blocking thread and hold `guard` until it returns.
 ///
@@ -66,7 +95,16 @@ pub(super) fn confirm(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> io::Result<bool> {
+    let _turn = prompt_turn();
+    let _pause = InputPause::new();
     let _log = HeldFromTerminal::hold_log();
+    // A session shows nothing that is typed, and its output may be anywhere in
+    // a line.
+    let mut mode = None;
+    if session::is_active() {
+        mode = Some(AnswerMode::enter(&tty, true)?);
+        tty.write_all(b"\n")?;
+    }
     // Input typed before the question was shown must not answer it.
     let _ = termios::tcflush(&tty, termios::FlushArg::TCIFLUSH);
     tty.write_all(prompt.as_bytes())?;
@@ -75,6 +113,9 @@ pub(super) fn confirm(
     let deadline = Some(Instant::now() + timeout);
     let is_over = || cancelled.load(Ordering::Relaxed) || is_past(deadline);
     if let Some(answer) = read_line_until(&mut tty, &is_over)? {
+        if let Some(mode) = &mut mode {
+            mode.answered = true;
+        }
         return Ok(is_affirmative(&answer));
     }
     let _ = tty.write_all(b"\n");
@@ -105,6 +146,7 @@ pub(super) fn read_answer(
     cancelled: &AtomicBool,
 ) -> io::Result<Zeroizing<String>> {
     let _turn = prompt_turn();
+    let _pause = InputPause::new();
     loop {
         wait_for_foreground(&tty, timeout, cancelled)?;
         let deadline = timeout.map(|limit| Instant::now() + limit);

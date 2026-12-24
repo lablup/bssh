@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 use crate::commands::error_format::format_connection_error;
 use crate::diagnosticln as eprintln;
 use crate::node::Node;
+use crate::pty::SilentTerminal;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::local_files::Created;
@@ -407,6 +408,59 @@ impl ParallelExecutor {
         let jobs = Jobs::new("jobs", &tasks);
         let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
         self.collect_results(results)
+    }
+
+    /// The session policy of `node`, which needs an ssh_config.
+    fn session_policy_for(
+        &self,
+        node: &Node,
+        command: &str,
+        connection: &SshConnectionConfig,
+    ) -> Result<Option<SessionPolicy>> {
+        let Some(ssh_config) = &self.ssh_config else {
+            return Ok(None);
+        };
+        let jump_spec = self.jump_hosts.as_deref();
+        let effective = ssh_config.find_node_config(node);
+        let policy = SessionPolicy::resolve_with_jump_spec(
+            &effective,
+            node,
+            (!command.is_empty()).then_some(command),
+            self.tty_mode,
+            std::io::stdin().is_terminal(),
+            jump_spec.or_else(|| connection.jump_hosts_for_tokens()),
+        )?;
+        Ok(Some(if self.sudo_password.is_some() {
+            policy.for_sudo(&effective, self.tty_mode)
+        } else {
+            policy
+        }))
+    }
+
+    /// Remote terminals make the user expect that a question can be answered.
+    /// Where nothing reads the input, it must at least not appear.
+    fn silence_terminal(
+        &self,
+        command: &str,
+        output_mode: &OutputMode,
+    ) -> Result<Option<SilentTerminal>> {
+        let is_read = output_mode.is_tui() || self.owns_stdin(output_mode);
+        if is_read || !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        let has_remote_terminal = self.nodes.iter().any(|node| {
+            let connection = self.connection_config_for_node(node);
+            // Errors are reported for the node when it is its turn.
+            self.session_policy_for(node, command, &connection)
+                .is_ok_and(|policy| policy.is_some_and(|policy| policy.uses_local_terminal()))
+        });
+        has_remote_terminal.then(SilentTerminal::open).transpose()
+    }
+
+    /// A single OpenSSH-compatible destination owns stdin. Parallel fan-out must
+    /// not race multiple readers over the process input.
+    fn owns_stdin(&self, output_mode: &OutputMode) -> bool {
+        output_mode.is_raw_stream() && self.nodes.len() == 1
     }
 
     /// Execute a command with fail-fast mode enabled.
@@ -939,6 +993,7 @@ impl ParallelExecutor {
         output: &OutputWriter,
         ctrl_c: &mut Option<CtrlC>,
     ) -> Result<Vec<ExecutionResult>> {
+        let _silent = self.silence_terminal(command, output_mode)?;
         if output_mode.is_normal() {
             if self.fail_fast {
                 return self.execute_with_fail_fast(command).await;
@@ -961,10 +1016,8 @@ impl ParallelExecutor {
 
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let raw_stream = output_mode.is_raw_stream();
-        // A single OpenSSH-compatible destination owns piped stdin. Never let
-        // parallel fan-out race multiple readers over the process input, and
-        // leave terminal input to the interactive/PTY path.
-        let forward_stdin = raw_stream && self.nodes.len() == 1 && !std::io::stdin().is_terminal();
+        let owns_stdin = self.owns_stdin(output_mode);
+        let forward_stdin = owns_stdin && !std::io::stdin().is_terminal();
         let mut manager = MultiNodeStreamManager::new();
         let mut handles = Vec::new();
         // The TUI reads Ctrl+C as a key and leaves the signal alone.
@@ -972,9 +1025,6 @@ impl ParallelExecutor {
         if !is_tui {
             *ctrl_c = Some(CtrlC::listen(self.batch)?);
         }
-        let stdin_is_terminal = std::io::stdin().is_terminal();
-        let tty_mode = self.tty_mode;
-        let ssh_config_for_tasks = self.ssh_config.clone();
 
         // Spawn tasks for each node with streaming
         let capacity = if is_tui { TUI_CHANNEL } else { CHANNEL };
@@ -998,7 +1048,7 @@ impl ParallelExecutor {
             let semaphore = Arc::clone(&semaphore);
             let ssh_connection_config_resolver = self.ssh_connection_config_resolver.clone();
             let ssh_connection_config = self.connection_config_for_node(node);
-            let ssh_config = ssh_config_for_tasks.clone();
+            let session_policy = self.session_policy_for(node, &command, &ssh_connection_config);
 
             let handle = tokio::spawn(async move {
                 // Use defer pattern to ensure cleanup even on panic
@@ -1034,23 +1084,7 @@ impl ParallelExecutor {
                     node_clone.username.clone(),
                 );
 
-                let session_policy = match ssh_config
-                    .as_ref()
-                    .map(|ssh_config| {
-                        let effective = ssh_config.find_node_config(&node_clone);
-                        SessionPolicy::resolve_with_jump_spec(
-                            &effective,
-                            &node_clone,
-                            (!command.is_empty()).then_some(command.as_str()),
-                            tty_mode,
-                            stdin_is_terminal,
-                            jump_hosts
-                                .as_deref()
-                                .or_else(|| ssh_connection_config.jump_hosts_for_tokens()),
-                        )
-                    })
-                    .transpose()
-                {
+                let session_policy = match session_policy {
                     Ok(policy) => policy,
                     Err(error) => return (node_clone, Err(error)),
                 };
@@ -1072,7 +1106,16 @@ impl ParallelExecutor {
                 };
 
                 // Execute with or without sudo password support
-                let result = if let Some(ref sudo_pwd) = sudo_password {
+                let result = if owns_stdin
+                    && session_policy
+                        .as_ref()
+                        .is_some_and(SessionPolicy::uses_local_terminal)
+                {
+                    let status = client
+                        .connect_and_run_on_terminal(&config, sudo_password.as_deref())
+                        .await;
+                    (node_clone, status)
+                } else if let Some(ref sudo_pwd) = sudo_password {
                     match client
                         .connect_and_execute_with_sudo(&command, &config, tx.clone(), sudo_pwd)
                         .await

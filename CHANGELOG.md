@@ -84,12 +84,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `-W` makes its own connection when a control master exists, and does not become a master with `ControlMaster auto`. It used to open an ordinary session.
+- `-L`, `-R` and `-D` also take effect when a control master exists: they are added to it, as in OpenSSH. If the master cannot add them, bssh prints a warning and makes its own connection. They used to be ignored.
+- Commands with `--sudo-password` or `--output-dir` make their own connection when a control master exists, and do not become a master. These options used to be ignored. With `-O proxy`, they are an error.
+- `--timeout` and the timeout of the configuration file also limit a command over a shared connection, and in the first session of a control master. They used to be ignored. Other sessions go on.
+- `-N` holds a connection of its own when a control master exists, instead of ending at once. With `-f` or `ControlPersist`, it still ends at once, after it has added its forwardings to the master.
+- `--password` gives a warning when a control master makes it unnecessary.
+- `--sudo-password` with `-f` is an error, and `--timeout` and `--output-dir` with `-f` give a warning. They had no effect.
+- A master with `ControlMaster ask` or `autoask` asks before it adds a forwarding, as OpenSSH does.
+- The local terminal is in raw mode for every remote terminal, as in OpenSSH: for a command with `-t` or `RequestTTY`, with `--sudo-password`, and for every session of a control master. The remote terminal has the size and `TERM` of the local one and follows its changes, keys go to the remote program instead of being shown locally, and Ctrl+C reaches it. This used to be so only for a shell without a master. A command with `-t` got no input at all.
+- `~.` works in all these sessions, also if the server does not answer anymore. `~^Z`, `~?` and `~~` are new, and `EscapeChar` and `-e` (`--escape-char`) take effect.
+- The mode of the terminal is restored however a session ends, also after SIGTERM and SIGHUP, and while bssh is stopped.
+- With several hosts and `-t`, what is typed is no longer shown.
+- `bssh host` ends with the exit status of the remote shell, or with 255 if the connection is lost. It used to be 0.
+- A long paste into a shell arrives at once. The end of it could wait for the next key.
+- A session on a control master ends with its client, also if that is killed. It used to go on, took one of the sessions that the server allows for a connection, and `ControlPersist` did not count until the program ended.
+- `-M` goes on without sharing the connection if a control master exists, with the message of OpenSSH. It used to be an error.
+- A session over a shared connection that ends without an exit status, for example because the connection is lost, ends with 255 and the reason, as without sharing. It used to end with 1 and `control socket I/O failed: early eof`. If the control master ends before the command has started, bssh makes its own connection, as OpenSSH does.
+- If the server refuses a command, a subsystem, or a terminal with `-t`, bssh ends with 255 and says so. It used to wait without end, or to go on without a word. A shell goes on without a remote terminal, and the local terminal is usable.
+- `bssh -t host command &` waits in the background until `fg`. It used to fail with `Failed to enable raw mode`.
+- `bssh host` ends with 255 if it cannot connect, like `bssh host command`. It used to be 1.
+- `--sudo-password` answers a question of sudo when it waits for input, also if the question arrives in parts. "Permission denied" in the output of a command does not end the command anymore.
+- `--sudo-password` answers questions with `[sudo]`, also those of sudo-rs and in other languages, and `Password:` as often as the command contains the word `sudo`. Every other question about a password gets no answer, with a message, because it may come from another program. With `AcceptEnv SUDO_PROMPT` in the `sshd_config` of the server, bssh knows the questions of sudo with certainty. See "Sudo Password Support" in the README.
+- `--sudo-password` requests a remote terminal, unless `-T` or `RequestTTY` says otherwise. sudo asks only on a terminal, so without `-t` it failed with "a terminal is required to read the password".
+- A command with `--sudo-password` that has much output does not hang anymore until its time limit when the output is shown at its end.
+- A control master removes its socket when a signal ends it, and goes on when it has no free descriptor for another client. It used to end with all its sessions.
+- A signal that ends `bssh -f`, or bssh with `ControlPersist`, during the login also ends the login. It used to go on in the background.
+- A session on a control master gets the agent with `-A` or `ForwardAgent` only if the master was started with it too, as with OpenSSH. Otherwise, bssh prints a warning.
+- A master with `ControlMaster ask` or `autoask` asks before `-O stop` and `-O exit`, as OpenSSH does. If it cannot ask, the message says so, and a session gets its own connection.
+- `bssh host command | head -1` ends when nobody reads the output anymore, also with a control master. It used to go on until the end of the command.
+- Two clients that find the socket of a master that is gone cannot remove the socket of each other anymore.
+- Library: `SessionPolicy` and `PtyConfig` have the new public field `escape_char`, `SessionPolicy` also `pty_required`, and `InteractiveResult` has `exit_status`. `PtyManager::run_single_session` returns the exit status. `Error` has the variants `RequestRefused` and `SharedSessionFailed`, and `ssh::control::attach_session_within` takes a `TimeLimit`. `AttachOutcome::Refused` and `PreparedSession::Refused` have a `Refusal`. `ssh::control::probe_control_socket` returns a `ControlPathState`, whose device and inode `remove_stale_control_socket` now takes. `Client::deny_agent_forwarding` is for a master without agent forwarding, and `utils::HeldSignals` holds signals back so that another program can end first.
 - bssh-server checks passwords outside of the threads that serve sessions, and on at most half of the processors at a time, so sessions go on while many clients log in (#410).
 - After a login to bssh-server, the failed attempts for other users from the same address still count for a ban. Library: `AuthRateLimiter::record_failure` and `record_success` take the name of the user (#410).
 - Log messages of bssh-server about clients without a login have a limited length, and those about failed connections have the address. A login with a user name of more than 255 bytes fails (#410).
 - Error messages for the configuration of bssh-server and for `users_file` have the position and the key without the text of the file. An environment variable such as `BSSH_PORT` whose value is not UTF-8 is an error instead of having no effect (#410).
 - bssh-server only reads an `authorized_keys` file that is a regular file of at most 4 MiB (#410).
-- When a client of a shared connection (`ControlMaster`) ends before its command, the connection closes the session on the server as soon as the command prints something. The session used to stay open, and took one of those that the server allows for a connection (#410).
 - bssh-server removes its PID file also when it ends with an error, and listens on IPv6 addresses of `server.bind_address` such as `::` (#410).
 - Programs that bssh-server starts only get their own three descriptors, lead a session of their own, and have the default action for all signals, also if the server was started with `nohup` or with blocked signals. The programs that bssh starts, such as a `ProxyCommand`, get no other descriptors either (#410).
 - If bssh-server cannot start the shell of a user, for example because the home does not exist, the client gets a message. It used to end with status 1 only (#410).
