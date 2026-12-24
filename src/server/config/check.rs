@@ -21,9 +21,10 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use super::{ServerConfig, ServerFileConfig};
+use super::{FilterAction, ServerConfig, ServerFileConfig};
 use crate::server::auth::password::{is_supported_hash_format, load_users};
 use crate::server::environment;
+use crate::server::filter::{FilterPolicy, FilterResult};
 use crate::server::program::shell_problem;
 
 /// What is wrong with a configuration. Each message names its setting.
@@ -141,6 +142,7 @@ impl ServerConfig {
         self.check_login(&mut report);
         self.check_users(&mut report);
         self.check_programs(&mut report);
+        self.check_filter(&mut report);
         self.check_later_versions(&mut report);
         report
     }
@@ -293,19 +295,43 @@ impl ServerConfig {
         report.root("scp.root", self.scp_root.as_deref(), self.scp_enabled);
     }
 
+    fn check_filter(&self, report: &mut ConfigReport) {
+        let filter = &self.filter;
+        if !filter.enabled {
+            if !filter.rules.is_empty() {
+                report.warn("filter.rules has no effect, because filter.enabled is false");
+            } else if filter.default_action.is_some() {
+                report.warn("filter.default_action has no effect, because filter.enabled is false");
+            }
+            return;
+        }
+        if let Err(problems) = FilterPolicy::compile(filter) {
+            report.errors.extend(problems);
+        }
+        if !self.sftp_enabled && !self.scp_enabled {
+            report.warn("filter has no effect, because SFTP and SCP are disabled");
+        }
+        let is_action = |action: &FilterAction, other| FilterResult::from(action) == other;
+        let default = filter.default_action.as_ref();
+        if filter.rules.is_empty()
+            && default.is_none_or(|action| is_action(action, FilterResult::Allow))
+        {
+            report.warn("filter.enabled has no effect, because there are no rules");
+        }
+        let rules = filter.rules.iter().map(|rule| &rule.action);
+        let logs = |action: &FilterAction| is_action(action, FilterResult::Log);
+        if rules.chain(default).any(logs) && !self.audit.enabled {
+            report.warn(
+                "filter: the action log writes only to the log of the server, at the level info \
+                 (-v), because audit.enabled is false",
+            );
+        }
+        report.warn(format!("filter.enabled: {}", crate::server::filter::LIMITS));
+    }
+
     /// Settings that this version reads and does not implement.
     fn check_later_versions(&self, report: &mut ConfigReport) {
-        let (filter, audit) = (&self.filter, &self.audit);
-        if filter.enabled {
-            report.error(
-                "filter.enabled: the filter has no effect in this version; \
-                 set it to false or remove it to start without a filter",
-            );
-        } else if !filter.rules.is_empty() {
-            report.warn("filter.rules has no effect, because filter.enabled is false");
-        } else if filter.default_action.is_some() {
-            report.warn("filter.default_action has no effect, because filter.enabled is false");
-        }
+        let audit = &self.audit;
         if audit.enabled {
             report.error(
                 "audit.enabled: the audit log has no effect in this version; \

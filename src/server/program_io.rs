@@ -190,24 +190,31 @@ impl ChannelOutput {
 /// program takes it, so the client cannot send more than one window ahead.
 pub struct ClientInput {
     reader: ChannelReadHalf,
+    /// The client sends no more. It waits for the end of the program then, so
+    /// nothing else would come.
+    is_over: bool,
 }
 
 impl ClientInput {
     /// Read from `reader`.
     pub fn new(reader: ChannelReadHalf) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            is_over: false,
+        }
     }
 
     /// The next part, or `None` when the client sends no more. Its length says
     /// nothing: parts that arrive before they are read become one.
     pub async fn next(&mut self) -> Option<Bytes> {
-        loop {
-            match self.reader.wait().await? {
-                ChannelMsg::Data { data } => return Some(data),
-                ChannelMsg::Eof | ChannelMsg::Close => return None,
-                _ => {}
+        while !self.is_over {
+            match self.reader.wait().await {
+                Some(ChannelMsg::Data { data }) => return Some(data),
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => self.is_over = true,
+                Some(_) => {}
             }
         }
+        None
     }
 }
 

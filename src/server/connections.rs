@@ -38,6 +38,7 @@ use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::auth::AuthProvider;
+use super::filter::FilterPolicy;
 use super::limits::{self, Activity, ConnectionState, Watched};
 use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
@@ -139,6 +140,8 @@ pub(super) struct Connections {
     pub russh_config: Arc<russh::server::Config>,
     pub sessions: Arc<RwLock<SessionManager>>,
     pub auth_provider: Arc<dyn AuthProvider>,
+    /// The filter for file transfers, if it is enabled.
+    pub filter: Option<Arc<FilterPolicy>>,
     /// Limits the attempts to log in.
     pub rate_limiter: RateLimiter<String>,
     /// Bans addresses after failed attempts.
@@ -271,6 +274,7 @@ impl Connections {
                 Arc::clone(&self.auth_provider),
             )
             .with_rate_limiters(self.rate_limiter.clone(), self.auth_rate_limiter.clone())
+            .with_filter(self.filter.clone())
             .with_pending_login(login)
             .with_state(state.clone());
             let stream = Watched::new(stream, traffic.clone());
@@ -602,6 +606,7 @@ mod tests {
             .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
         let connections = Connections {
             auth_provider: Arc::new(AcceptAllAuthProvider),
+            filter: None,
             config: Arc::new(config),
             russh_config: Arc::new(russh_config),
             sessions: Arc::default(),

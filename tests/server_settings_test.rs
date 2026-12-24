@@ -489,8 +489,20 @@ fn settings_without_an_effect_end_the_start() {
         (json!({ "sftp": { "root": nowhere } }), &["sftp.root"]),
         (json!({ "scp": { "root": a_file } }), &["scp.root"]),
         (
-            json!({ "filter": { "enabled": true } }),
-            &["filter.enabled", "no effect in this version"],
+            json!({ "filter": { "enabled": true, "rules": [
+                { "name": "empty", "action": "deny" },
+                { "pattern": "[", "action": "deny" },
+                { "pattern": "*", "operations": ["read"], "action": "deny" },
+                { "min_size": 2, "max_size": 1, "action": "deny" },
+                { "composite": { "type": "or" }, "action": "deny" },
+            ] } }),
+            &[
+                "filter.rules[0] (empty): a rule needs a condition",
+                "filter.rules[1].pattern",
+                "filter.rules[2].operations",
+                "filter.rules[3]: min_size",
+                "filter.rules[4].composite",
+            ],
         ),
         (
             json!({ "audit": { "enabled": true } }),
@@ -498,8 +510,8 @@ fn settings_without_an_effect_end_the_start() {
         ),
         // All of them at once.
         (
-            json!({ "filter": { "enabled": true }, "sftp": { "root": nowhere } }),
-            &["filter.enabled", "sftp.root"],
+            json!({ "audit": { "enabled": true }, "sftp": { "root": nowhere } }),
+            &["audit.enabled", "sftp.root"],
         ),
     ] {
         files.configure(change.clone());
@@ -664,6 +676,18 @@ fn settings_that_are_not_used_are_reported() {
             "filter.default_action",
         ),
         (
+            json!({ "filter": { "enabled": true } }),
+            "filter.enabled has no effect, because there are no rules",
+        ),
+        (
+            json!({ "filter": { "enabled": true, "default_action": "log" } }),
+            "the action log writes only to the log of the server",
+        ),
+        (
+            json!({ "filter": { "enabled": true, "default_action": "deny" } }),
+            "The server cannot look into programs that it starts",
+        ),
+        (
             json!({ "audit": { "exporters": [{ "type": "file", "path": "/a" }] } }),
             "audit.exporters",
         ),
@@ -808,8 +832,8 @@ fn the_examples_of_the_documentation_are_valid() {
         "audit:",
         "security:",
     ];
-    /// The documentation says that these have to wait for another version.
-    const NOT_YET: &[&str] = &["filter.enabled", "audit.enabled"];
+    /// The documentation says that this has to wait for another version.
+    const NOT_YET: &[&str] = &["audit.enabled"];
     /// What is at these places belongs to the machine that runs the test.
     const NO_FILE: &[&str] = &[
         "No such file",
@@ -924,8 +948,7 @@ fn the_other_settings_take_effect() {
         errors.contains("Too many connections of this user"),
         "{errors}"
     );
-    let log = server.log();
-    assert!(log.contains("Per-user session limit reached"), "{log}");
+    server.log_with("Per-user session limit reached");
     drop(first.process.stdin.take());
     assert_eq!(first.finish().status.code(), Some(0));
 }

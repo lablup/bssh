@@ -7,6 +7,8 @@ compliance, and troubleshooting.
 
 This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
 
+The filter covers the built-in SFTP subsystem and the built-in SCP. The server cannot look into programs that it starts: `scp` called by its path or inside a longer command, `sftp-server` started as a command, `rsync`, `cat`, and everything in a shell. Those have the rights of the account that runs the server. For rules that must hold for commands and shells too, use the file permissions of the operating system. The audit log has the same limits for events about files.
+
 ## Table of Contents
 
 - [Overview](#overview)
