@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Linux, bssh-server keeps its memory from other programs of its account, as `sftp-server` of OpenSSH does. It leaves no core dump anymore (#410).
 - SFTP clients get the first part of the list of a large directory from bssh-server sooner, because the server reads it in parts. It used to read all of it before the first answer, and kept it in memory (#410).
 - Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `LocalLink`, `AtPath` and `SameLocalName`. `SftpClient` has `open_with_mode`, `upload_with_mode`, `stat` and `set_mode`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
+- **`upload` and `download` use one connection to each host for everything.** The hosts work on their files independently, and the results are still shown in the order of the files. `download -r` copies from all hosts at the same time instead of one after the other. For Ctrl+C, a host counts as completed when it is done with all files (#425).
+- If `upload` or `download` loses the connection to a host, bssh connects again once, with a warning, and repeats the file that was interrupted. If that fails, the rest of the files of this host are errors, without a login for each (#425).
+- `upload` and `download` have no time limit for a file as long as the server answers. It was 5 minutes for a file and 10 minutes for a directory of `download -r`, so large files could fail on slow connections (#425).
 
 ### Improvements
 
@@ -365,6 +368,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unknown host with strict checking is reported as `No ED25519 host key is known for [host]:port and you have requested strict checking.` Messages about changed and revoked keys name the file and the line, and a problem in a file is no longer reported as a problem of `KnownHostsCommand` (#412).
 - Runs with many hosts and large known_hosts files need less CPU time, because each file is read and parsed once (#412).
 - Library: `Error::HostKeyChanged` and `Error::HostKeyRevoked` have a `KnownHostsPlace` with file and line instead of `line`. `Error::HostKeyRefused`, `Error::HostKeyUnknown`, `Error::HostKeyUnusable`, `Error::HostKeyNotConfirmed`, `Error::SecretsWithheld` and `Error::SudoPasswordWithheld` are new, and so are `StrictHostKeyChecking::Ask` and `ServerCheckMethod::AskKnownHostsFiles`. `get_check_method` returns the variants of `ServerCheckMethod` for several files (#412).
+- `upload` and `download` with `-r`, a pattern or several files no longer log in for each file, which took most of the time and could ask for a one-time code each time (#425).
+- Ctrl+C ends `upload` and `download` while nobody reads the output (#425).
 
 ## [3.3.1] - 2026-12-21
 
