@@ -87,7 +87,7 @@ fn trusted_ca_with_matching_principal_is_accepted() {
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -105,7 +105,7 @@ fn unknown_ca_falls_back_to_plain_key_checking() {
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -118,7 +118,7 @@ fn unknown_ca_falls_back_to_plain_key_checking() {
         &cert,
         "node1.example.com",
         22,
-        &[unrelated],
+        (&[unrelated], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -141,7 +141,7 @@ fn negated_and_hashed_ca_host_patterns_follow_openssh() {
         &cert,
         "node1.example.com",
         22,
-        &[negated],
+        (&[negated], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -153,13 +153,13 @@ fn negated_and_hashed_ca_host_patterns_follow_openssh() {
         "a negated pattern must exclude the host from the CA's scope"
     );
 
-    let hashed = super::super::hostkey_rotation::hash_host_pattern("node1.example.com").unwrap();
+    let hashed = super::super::known_hosts_file::hash_host_name("node1.example.com").unwrap();
     let (_dir, path) = known_hosts_with(&[ca_line(&hashed, &ca).replacen(' ', "\t", 2)]);
     let verdict = verify_host_certificate(
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -190,7 +190,7 @@ fn wildcard_principal_matches_like_openssh() {
             &cert,
             "node1.example.com",
             22,
-            &paths,
+            (&paths, Unreadable::IsError),
             None,
             &defaults(),
             &[]
@@ -203,7 +203,7 @@ fn wildcard_principal_matches_like_openssh() {
             &cert,
             "node1.example.net",
             22,
-            &paths,
+            (&paths, Unreadable::IsError),
             None,
             &defaults(),
             &[]
@@ -216,12 +216,12 @@ fn wildcard_principal_matches_like_openssh() {
             &cert,
             "node1.example.net",
             22,
-            &[any_host],
+            (&[any_host], Unreadable::IsError),
             None,
             &defaults(),
             &[]
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 }
 
@@ -281,13 +281,13 @@ fn trusted_ca_with_invalid_certificate_is_rejected() {
             &cert,
             "node1.example.com",
             22,
-            &paths,
+            (&paths, Unreadable::IsError),
             None,
             &defaults(),
             &[],
         );
         assert!(
-            matches!(result, Err(super::super::Error::ServerCheckFailed)),
+            matches!(result, Ok(CertificateVerdict::Invalid(_))),
             "{case}: a trusted CA must not accept an invalid certificate, got {result:?}"
         );
     }
@@ -302,13 +302,13 @@ fn ca_signature_algorithm_policy_is_enforced() {
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &["rsa-sha2-512".to_string()],
         &[],
     );
     assert!(
-        matches!(result, Err(super::super::Error::ServerCheckFailed)),
+        matches!(result, Ok(CertificateVerdict::Invalid(_))),
         "an Ed25519 CA signature must be refused when CASignatureAlgorithms excludes it"
     );
 }
@@ -328,7 +328,7 @@ fn revoked_ca_or_certified_key_is_refused_before_trust() {
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[],
@@ -346,7 +346,7 @@ fn revoked_ca_or_certified_key_is_refused_before_trust() {
         &cert,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[revoked.to_str().unwrap().to_string()],
@@ -367,7 +367,7 @@ fn ca_lookup_retries_without_port_like_openssh() {
             &cert,
             "node1.example.com",
             2222,
-            &[path],
+            (&[path], Unreadable::IsError),
             None,
             &defaults(),
             &[]
@@ -382,7 +382,7 @@ fn ca_lookup_retries_without_port_like_openssh() {
             &cert,
             "node1.example.com",
             2222,
-            &[scoped],
+            (&[scoped], Unreadable::IsError),
             None,
             &defaults(),
             &[]
@@ -410,12 +410,12 @@ fn principals_match_case_sensitively_like_openssh() {
             &cert,
             "node1.example.com",
             22,
-            &[path],
+            (&[path], Unreadable::IsError),
             None,
             &defaults(),
             &[]
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 }
 
@@ -450,15 +450,12 @@ fn forged_certificate_with_pathological_principal_is_rejected_quickly() {
         &forged,
         "node1.example.com",
         22,
-        &[path],
+        (&[path], Unreadable::IsError),
         None,
         &defaults(),
         &[],
     );
-    assert!(matches!(
-        result,
-        Err(super::super::Error::ServerCheckFailed)
-    ));
+    assert!(matches!(result, Ok(CertificateVerdict::Invalid(_))));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
     let started = std::time::Instant::now();
@@ -484,7 +481,7 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
     );
     assert!(matches!(
         result,
-        Err(super::super::Error::ServerCheckFailed)
+        Err(super::super::Error::HostKeyRefused(_))
     ));
     let result = ensure_not_revoked_by_file(
         dir.path().join("missing").to_str().unwrap(),
@@ -494,7 +491,7 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
     );
     assert!(matches!(
         result,
-        Err(super::super::Error::ServerCheckFailed)
+        Err(super::super::Error::HostKeyRefused(_))
     ));
     let list = dir.path().join("list");
     std::fs::write(&list, "# comment\n\n").unwrap();
@@ -510,13 +507,23 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
 }
 
 #[test]
-fn cert_authority_text_core_applies_file_matching_rules() {
+fn cert_authority_lines_apply_file_matching_rules() {
     let (ca, other) = (generate_key(), generate_key());
     let ca_key = ca.public_key().clone();
     let find = |port: u16, text: &str| {
-        find_cert_authority_in_text("node1.example.com", port, &ca_key, "test", text)
+        let (_dir, path) = known_hosts_with(&[text.to_string()]);
+        let host = HostName::new("node1.example.com", Some(port));
+        let lookup = look_up(
+            &host,
+            &[path],
+            None,
+            Purpose::Certificate,
+            Unreadable::IsError,
+        )
+        .unwrap();
+        lookup.authority(&ca_key).map(|line| line.line)
     };
-    let hashed = super::super::hostkey_rotation::hash_host_pattern("node1.example.com").unwrap();
+    let hashed = super::super::known_hosts_file::hash_host_name("node1.example.com").unwrap();
     let text = [
         "# comment".to_string(),
         "@cert-authority *.example.com ssh-ed25519 not-base64".to_string(),
@@ -555,8 +562,8 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
             cert,
             "node1.example.com",
             22,
-            &paths,
-            Some(output),
+            (&paths, Unreadable::IsError),
+            Some(output.as_bytes()),
             &defaults(),
             &[],
         )
@@ -584,7 +591,7 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
     );
     assert!(matches!(
         verify(&wrong_principal, &output),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
     let expired = build_certificate(
         &subject,
@@ -596,19 +603,19 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
     );
     assert!(matches!(
         verify(&expired, &output),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
     assert!(matches!(
         verify_host_certificate(
             &cert,
             "node1.example.com",
             22,
-            &paths,
-            Some(&output),
+            (&paths, Unreadable::IsError),
+            Some(output.as_bytes()),
             &["rsa-sha2-512".to_string()],
             &[],
         ),
-        Err(super::super::Error::ServerCheckFailed)
+        Ok(CertificateVerdict::Invalid(_))
     ));
 
     for revoked in [&ca, &subject] {
@@ -619,7 +626,8 @@ fn command_output_vouches_after_the_files_with_the_same_checks() {
         assert!(
             matches!(
                 verify(&cert, &text),
-                Err(super::super::Error::HostKeyRevoked { line: 2, .. })
+                Err(super::super::Error::HostKeyRevoked { ref place, .. })
+                    if (place.path.as_str(), place.line) == ("KnownHostsCommand", 2)
             ),
             "a @revoked line in the command output refuses the certificate"
         );
@@ -643,7 +651,7 @@ fn every_revoked_host_keys_file_is_consulted_for_certificates() {
             &cert,
             "node1.example.com",
             22,
-            std::slice::from_ref(&path),
+            (std::slice::from_ref(&path), Unreadable::IsError),
             None,
             &defaults(),
             files,
@@ -671,7 +679,7 @@ fn every_revoked_host_keys_file_is_consulted_for_certificates() {
 fn hashed_and_tab_separated_revoked_lines_refuse_the_certificate() {
     let (ca, subject) = (generate_key(), generate_key());
     let cert = build_certificate(&subject, &ca, CertificateShape::default());
-    let hash = |host: &str| super::super::hostkey_rotation::hash_host_pattern(host).unwrap();
+    let hash = |host: &str| super::super::known_hosts_file::hash_host_name(host).unwrap();
     let revoked = |host: &str, key: &PrivateKey| {
         format!("@revoked {host} {}", key.public_key().to_openssh().unwrap())
     };
@@ -681,7 +689,7 @@ fn hashed_and_tab_separated_revoked_lines_refuse_the_certificate() {
         let (_dir2, file) = known_hosts_with(lines);
         let text = lines.join("\n");
         let (paths, output) = if in_command_output {
-            ([empty], Some(text.as_str()))
+            ([empty], Some(text.as_bytes()))
         } else {
             ([file], None)
         };
@@ -689,7 +697,7 @@ fn hashed_and_tab_separated_revoked_lines_refuse_the_certificate() {
             &cert,
             "node1.example.com",
             port,
-            &paths,
+            (&paths, Unreadable::IsError),
             output,
             &defaults(),
             &[],

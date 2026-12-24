@@ -182,6 +182,10 @@ fn ask_once(
         .iter()
         .position(|byte| matches!(byte, b'\n' | b'\r'))
         .unwrap_or(line.len());
+    if end == line.len() {
+        // Ctrl+D shows no line break.
+        let _ = tty.write_all(b"\n");
+    }
     if end > MAX_ANSWER_BYTES {
         // The unread rest is part of a secret. As the prompt does not count as
         // answered, it is discarded and cannot reach the shell.
@@ -415,6 +419,17 @@ mod tests {
             let visible = !expected.is_empty() && shown.contains(expected);
             assert_eq!(visible, echo, "{shown:?}");
             assert!(restored, "{input:?}");
+        }
+    }
+
+    /// The next message starts on a new line then, too.
+    #[test]
+    fn ctrl_d_ends_the_answer_and_its_line() {
+        for echo in [false, true] {
+            let timeout = Some(Duration::from_secs(10));
+            let (result, shown, restored) = answer(b"\x04", echo, timeout, &AtomicBool::new(false));
+            assert_eq!(result.unwrap().as_str(), "");
+            assert!(shown.ends_with('\n') && restored, "{shown:?}");
         }
     }
 

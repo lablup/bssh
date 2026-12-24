@@ -364,6 +364,18 @@ where
     T: Send + 'static,
 {
     super::login_wait::note_question();
+    ask_between_connections(guard, ask).await
+}
+
+/// [`run_blocking`] for a question that is not part of a login.
+pub(super) async fn ask_between_connections<G, T>(
+    guard: G,
+    ask: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(Arc::clone(&cancelled));
     crate::utils::tty::blocking_with_guard(guard, move || {

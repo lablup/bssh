@@ -20,32 +20,35 @@
 //! that has recorded keys, none of which match, is rejected with an
 //! OpenSSH-style warning. Host trust is checked without writes during the
 //! initial server-key callback; after the negotiated key type is verified,
-//! staged updates recheck trust under the process/file locks and replace the
-//! known_hosts file atomically. New files are private, existing permissions
-//! are preserved, and failed negotiations cannot create TOFU records.
+//! staged updates recheck trust under the process/file locks and add their lines
+//! at the end of the known_hosts file. New files are private, and failed
+//! negotiations cannot create TOFU records.
 //!
-//! The known_hosts lookup itself ([`lookup_known_host`]) also backs strict
-//! (`yes`) mode through [`verify_known_hosts_file`], so both modes agree on
-//! which keys verify and which count as changed. Both entry points also
-//! lowercase the hostname once before it is used for either the lookup or the
-//! recorded entry, matching OpenSSH's case-insensitive known_hosts matching
-//! (russh's own matcher is a plain byte compare), and scan for
-//! `@revoked`/`@cert-authority` marker lines before the ordinary lookup runs:
-//! russh's parser reads the marker itself as the literal first field of the
-//! host list, so a line like `@revoked node1 ssh-ed25519 <key>` never matches
-//! `node1` and is otherwise invisible to [`lookup_known_host`].
+//! The files are read by [`known_hosts_file`](super::known_hosts_file). All modes
+//! go through [`KeyCheck`], so they agree on which keys verify and which count as
+//! changed.
 
 use crate::diagnosticln as eprintln;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
-#[cfg(test)]
+
+use super::error::{Error, KnownHostsPlace};
+use super::host_key_question::NewKey;
+use super::known_hosts_file::{
+    COMMAND_OUTPUT, HostName, KeyResult, KnownHostsLookup, Purpose, Stamp, StoredLine, Unreadable,
+    append_lines, look_up, stamp,
+};
+pub(crate) use super::known_hosts_file::{ensure_readable, known_hosts_entry_name};
+use crate::ssh::ssh_config::diagnostic::escape_path;
+use crate::utils::diagnostics::is_new_warning;
 use std::sync::Mutex as StdMutex;
 use std::{
-    collections::HashMap,
-    fs::{File, OpenOptions},
-    io::{self, Write},
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions, TryLockError},
+    io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, PoisonError},
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
@@ -59,11 +62,9 @@ use tokio::sync::Mutex;
 /// process: whichever connection wins the race records the key, and the rest
 /// re-run the check under the lock and see the entry as already known.
 ///
-/// This is a `tokio::sync::Mutex` rather than `std::sync::Mutex`. The guard
-/// lives inside an async fn, and while the critical section is purely
-/// synchronous file I/O today, a tokio mutex keeps the guard sound if an
-/// await point is ever introduced and parks contending tasks instead of
-/// blocking runtime worker threads.
+/// This is a `tokio::sync::Mutex`, because the wait for the lock file is inside
+/// the critical section. It parks contending tasks instead of blocking runtime
+/// worker threads.
 pub(super) static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Host keys accepted earlier in this process, keyed by normalized host and
@@ -97,80 +98,6 @@ impl ProcessPinKey {
     }
 }
 
-/// The outcome of looking a host up in a known_hosts file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum KnownHostLookup {
-    /// One of the host's recorded keys is the offered key.
-    Match,
-    /// The host has recorded keys and none of them is the offered key.
-    /// `line` is the entry to report as the offending one.
-    Conflict { line: usize },
-    /// The host has no recorded keys at all.
-    Unknown,
-}
-
-/// Whether the known_hosts path can be read as a regular file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KnownHostsPathState {
-    Missing,
-    ReadableFile,
-}
-
-fn probe_known_hosts_path(known_hosts_path: &str) -> Result<KnownHostsPathState, super::Error> {
-    probe_known_hosts_path_once(known_hosts_path, true)
-}
-
-fn probe_known_hosts_path_once(
-    known_hosts_path: &str,
-    may_retry: bool,
-) -> Result<KnownHostsPathState, super::Error> {
-    let path = Path::new(known_hosts_path);
-    match std::fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            tracing::error!(
-                "Host key verification failed: {known_hosts_path} is not a regular file"
-            );
-            eprintln!(
-                "Host key verification failed: {known_hosts_path} exists but is not a regular file"
-            );
-            Err(super::Error::ServerCheckFailed)
-        }
-        Ok(_) => match File::open(path) {
-            Ok(_) => Ok(KnownHostsPathState::ReadableFile),
-            Err(e) => {
-                tracing::error!(
-                    "Host key verification failed: cannot read {known_hosts_path}: {e}"
-                );
-                eprintln!("Host key verification failed: cannot read {known_hosts_path}: {e}");
-                Err(super::Error::ServerCheckFailed)
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
-            Err(_) => Ok(KnownHostsPathState::Missing),
-            // The path appeared between the two calls, typically because a
-            // concurrent first connection just created the file: inspect it
-            // afresh instead of mistaking it for a dangling symlink.
-            Ok(entry) if !entry.file_type().is_symlink() && may_retry => {
-                probe_known_hosts_path_once(known_hosts_path, false)
-            }
-            Ok(_) => {
-                tracing::error!(
-                    "Host key verification failed: {known_hosts_path} exists but cannot be resolved"
-                );
-                eprintln!(
-                    "Host key verification failed: {known_hosts_path} exists but cannot be resolved"
-                );
-                Err(super::Error::ServerCheckFailed)
-            }
-        },
-        Err(e) => {
-            tracing::error!("Host key verification failed: cannot inspect {known_hosts_path}: {e}");
-            eprintln!("Host key verification failed: cannot inspect {known_hosts_path}: {e}");
-            Err(super::Error::ServerCheckFailed)
-        }
-    }
-}
-
 pub(super) struct KnownHostsFileLock {
     file: File,
 }
@@ -193,94 +120,89 @@ fn known_hosts_lock_path(known_hosts_path: &str) -> PathBuf {
     }
 }
 
-pub(super) fn acquire_known_hosts_file_lock(
-    known_hosts_path: &str,
-) -> Result<KnownHostsFileLock, super::Error> {
-    let lock_path = known_hosts_lock_path(known_hosts_path);
-    if let Some(parent) = lock_path.parent()
-        && !parent.exists()
-    {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(parent)
-                && e.kind() != io::ErrorKind::AlreadyExists
-            {
-                tracing::error!(
-                    "Host key verification failed: cannot create lock directory {}: {e}",
-                    parent.display()
-                );
-                eprintln!(
-                    "Host key verification failed: cannot create lock directory {}: {e}",
-                    parent.display()
-                );
-                return Err(super::Error::ServerCheckFailed);
-            }
-        }
-        #[cfg(not(unix))]
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::error!(
-                "Host key verification failed: cannot create lock directory {}: {e}",
-                parent.display()
-            );
-            eprintln!(
-                "Host key verification failed: cannot create lock directory {}: {e}",
-                parent.display()
-            );
-            return Err(super::Error::ServerCheckFailed);
-        }
-    } else if let Some(parent) = lock_path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        tracing::error!(
-            "Host key verification failed: cannot create lock directory {}: {e}",
-            parent.display()
-        );
-        eprintln!(
-            "Host key verification failed: cannot create lock directory {}: {e}",
-            parent.display()
-        );
-        return Err(super::Error::ServerCheckFailed);
+/// Create the directory of a lock file. Only a missing last part of the path is
+/// created, and only for the user.
+fn create_lock_directory(directory: &Path) -> io::Result<()> {
+    // The empty path is the current directory.
+    if directory.as_os_str().is_empty() || directory.exists() {
+        return Ok(());
     }
-
-    let existed = lock_path.exists();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| {
-            tracing::error!(
-                "Host key verification failed: cannot open lock file {}: {e}",
-                lock_path.display()
-            );
-            eprintln!(
-                "Host key verification failed: cannot open lock file {}: {e}",
-                lock_path.display()
-            );
-            super::Error::ServerCheckFailed
-        })?;
-
     #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("Failed to set mode 0600 on {}: {e}", lock_path.display());
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
         }
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(directory)
+}
 
-    file.lock().map_err(|e| {
-        tracing::error!(
-            "Host key verification failed: cannot lock {}: {e}",
-            lock_path.display()
-        );
-        eprintln!(
-            "Host key verification failed: cannot lock {}: {e}",
-            lock_path.display()
-        );
-        super::Error::ServerCheckFailed
-    })?;
+/// How long a new key waits for the lock file. It is only held while a program
+/// stores a key, so a program that holds it longer hangs.
+///
+/// This is less than the 30 seconds that a connection has by default, so that the
+/// message is about the lock.
+const LOCK_LIMIT: Duration = Duration::from_secs(25);
+/// The same if the connection does not depend on it.
+pub(super) const SHORT_LOCK_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long a new key may wait for the lock file with this `ConnectTimeout`,
+/// which also counts the time of the key exchange.
+pub(super) fn lock_limit(connect_timeout: Option<Duration>) -> Duration {
+    connect_timeout.map_or(LOCK_LIMIT, |limit| LOCK_LIMIT.min(limit / 6 * 5))
+}
+
+/// Take the lock file of a known_hosts file, which must be free `limit` after
+/// `start`. The error says what is wrong.
+pub(super) async fn lock_known_hosts_file(
+    known_hosts_path: &str,
+    start: Instant,
+    limit: Duration,
+) -> Result<KnownHostsFileLock, String> {
+    /// After this time, the user is told.
+    const NOTICE: Duration = Duration::from_secs(2);
+    const MAX_DELAY: Duration = Duration::from_millis(50);
+    /// Lock files that were not free in time. The many hosts of a run do not all
+    /// wait for them.
+    static STUCK: StdMutex<Option<HashSet<PathBuf>>> = StdMutex::new(None);
+
+    let lock_path = known_hosts_lock_path(known_hosts_path);
+    let shown = escape_path(&lock_path);
+    let file = open_lock_file(&lock_path)?;
+    let was_stuck = {
+        let stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+        (stuck.as_ref()).is_some_and(|stuck| stuck.contains(&lock_path))
+    };
+    let limit = if was_stuck { limit / 25 } else { limit };
+    let mut may_tell = limit > NOTICE * 2;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(error)) => return Err(format!("cannot lock {shown}: {error}")),
+        }
+        let waited = start.elapsed();
+        if waited >= limit {
+            let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+            stuck.get_or_insert_default().insert(lock_path.clone());
+            let time = if was_stuck {
+                String::new()
+            } else {
+                format!(" within {} seconds", limit.as_secs())
+            };
+            return Err(format!("another program has not unlocked {shown}{time}"));
+        }
+        if may_tell && waited >= NOTICE {
+            may_tell = false;
+            crate::warningln!("bssh waits until another program unlocks {shown}.");
+        }
+        tokio::time::sleep(delay.min(limit - waited)).await;
+        delay = (delay * 2).min(MAX_DELAY);
+    }
     #[cfg(test)]
     FILE_LOCK_ACQUISITIONS
         .lock()
@@ -290,20 +212,56 @@ pub(super) fn acquire_known_hosts_file_lock(
     Ok(KnownHostsFileLock { file })
 }
 
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    let fail = |action: &str, path: &Path, error: io::Error| {
+        format!("cannot {action} {}: {error}", escape_path(path))
+    };
+    if let Some(parent) = path.parent() {
+        create_lock_directory(parent).map_err(|error| fail("create", parent, error))?;
+    }
+
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| fail("write", path, error))?;
+
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("Failed to set mode 0600 on {}: {e}", path.display());
+        }
+    }
+    Ok(file)
+}
+
+/// Tell once in a run that the keys of hosts are not stored in a file.
+pub(super) fn warn_not_stored(known_hosts_path: &str, problem: &str) {
+    let path = escape_path(Path::new(known_hosts_path));
+    let subject = format!("host keys are not stored in {path}");
+    if is_new_warning(&subject) {
+        crate::warningln!("Warning: {subject}: {problem}.");
+    }
+}
+
 async fn verify_process_pin(
     hostname: &str,
     port: u16,
     trust_scope: Option<&str>,
     server_public_key: &PublicKey,
-) -> Result<(), super::Error> {
+) -> Result<(), Error> {
     let pins = PROCESS_HOST_PINS.lock().await;
     match pins.get(&ProcessPinKey::new(hostname, port, trust_scope)) {
         Some(pinned) if pinned != server_public_key => {
             print_process_pin_changed_warning(hostname, port, server_public_key);
-            Err(super::Error::HostKeyChanged {
+            Err(Error::HostKeyChanged {
                 host: hostname.to_string(),
                 port,
-                line: 0,
+                place: None,
             })
         }
         _ => Ok(()),
@@ -323,422 +281,235 @@ async fn remember_process_pin(
         .or_insert_with(|| server_public_key.clone());
 }
 
-/// Look `hostname`/`port` up in `known_hosts_path` using OpenSSH's matching
-/// rule: the host is trusted when *any* key recorded for it equals the offered
-/// key, and only a host that has recorded keys with none matching counts as
-/// changed.
-///
-/// This replaces `russh::keys::check_known_hosts_path`, which collects its
-/// per-line results with `collect::<Result<Vec<bool>, _>>()` and so reports
-/// `Err(KeyChanged)` as soon as *any* same-algorithm entry for the host
-/// differs, even when another entry holds exactly the offered key. A host that
-/// legitimately carries several keys of one algorithm (a stale entry kept
-/// beside a rotated one, or a comma-separated cluster line beside a per-node
-/// line) would otherwise be rejected with the man-in-the-middle banner where
-/// OpenSSH's `check_key_in_hostkeys` accepts. Reading the entries directly also
-/// parses the file once instead of twice on the unknown-host path.
-fn lookup_known_host(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) -> Result<KnownHostLookup, russh::keys::Error> {
-    let recorded =
-        russh::keys::known_hosts::known_host_keys_path(hostname, port, known_hosts_path)?;
-
-    if recorded.iter().any(|(_, key)| key == server_public_key) {
-        return Ok(KnownHostLookup::Match);
-    }
-
-    Ok(match offending_entry(&recorded, server_public_key) {
-        Some((line, _)) => KnownHostLookup::Conflict {
-            line: line_in_file(known_hosts_path, line),
-        },
-        None => KnownHostLookup::Unknown,
-    })
-}
-
-/// The entry to report for a key that is not among the `recorded` ones, and
-/// whether its key has the same type.
-///
-/// This is an entry with the same key algorithm when there is one, since that is
-/// the entry OpenSSH would call the offending key. Else it is the host's first
-/// entry, so an algorithm-only conflict (the alternate-algorithm pinning bypass)
-/// still points at a real line.
-fn offending_entry(recorded: &[(usize, PublicKey)], key: &PublicKey) -> Option<(usize, bool)> {
-    let same_type = recorded
-        .iter()
-        .find(|(_, recorded)| recorded.algorithm() == key.algorithm());
-    same_type
-        .map(|(line, _)| (*line, true))
-        .or_else(|| recorded.first().map(|(line, _)| (*line, false)))
-}
-
-/// The number of a line in the file at `path`. russh does not count the lines
-/// that begin with `#`, so `line` is too low after comments.
-fn line_in_file(path: &str, line: usize) -> usize {
-    let contents = std::fs::read_to_string(path).unwrap_or_default();
-    let mut counted = contents
-        .lines()
-        .enumerate()
-        .filter(|(_, text)| !text.starts_with('#'));
-    let found = line.checked_sub(1).and_then(|index| counted.nth(index));
-    found.map_or(line, |(index, _)| index + 1)
-}
-
-/// The text of a known_hosts file, or `None` if there is no such file.
-///
-/// Only a regular file is opened. A named pipe can block forever, and a device
-/// may have no end.
-pub(super) fn read_known_hosts(path: &str) -> io::Result<Option<String>> {
-    let is_symlink =
-        || std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_symlink());
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !is_symlink() => Ok(None),
-        Err(error) => Err(error),
-        Ok(metadata) if !metadata.is_file() => Err(io::Error::other("not a regular file")),
-        Ok(_) => std::fs::read_to_string(path).map(Some),
-    }
-}
-
-/// What the lines of a known_hosts file for a host say about a key.
+/// How the result of a check counts, as `StrictHostKeyChecking` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StoredKey {
-    Same,
-    /// Another key of the same type.
-    Other {
-        line: usize,
+pub(super) enum CheckMode {
+    Strict,
+    /// A new key is stored once the user has agreed to it.
+    Ask,
+    AcceptNew,
+    NoCheck,
+}
+
+impl CheckMode {
+    /// Whether the first key of a host counts for the rest of the run.
+    fn pins_first_key(self) -> bool {
+        matches!(self, Self::Ask | Self::AcceptNew)
+    }
+
+    /// Whether a known_hosts file that cannot be read is a reason to refuse a key.
+    pub fn unreadable(self) -> Unreadable {
+        match self {
+            Self::NoCheck => Unreadable::IsSkipped,
+            Self::Strict | Self::Ask | Self::AcceptNew => Unreadable::IsError,
+        }
+    }
+}
+
+/// What is known about a key that is not refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Known {
+        /// The file with the key, or `None` if only `KnownHostsCommand` has it.
+        file: Option<String>,
+        /// The key is stored for the host without its port.
+        without_port: bool,
     },
-    /// Only keys of other types.
-    OtherType {
-        line: usize,
-    },
-    /// A key that cannot be read, so nobody knows whether it is the same.
-    Unusable {
-        line: usize,
-    },
-    Unknown,
+    New,
+    /// Another key is stored, which `StrictHostKeyChecking no` accepts.
+    Changed(ChangedKey),
+    /// Only keys that cannot be read are stored, which `StrictHostKeyChecking no`
+    /// accepts.
+    Unusable,
 }
 
-/// Look a key up in the text of a known_hosts file, without a message. `@revoked`
-/// and `@cert-authority` lines are not considered.
-pub(super) fn stored_key(hostname: &str, port: u16, key: &PublicKey, contents: &str) -> StoredKey {
-    let identity = known_hosts_entry_name(&hostname.to_ascii_lowercase(), port);
-    let is_identity = |name: &str| {
-        if name.starts_with("|1|") {
-            super::hostkey_rotation::host_pattern_matches(name, &identity)
-        } else {
-            name.eq_ignore_ascii_case(&identity)
-        }
-    };
-    let mut recorded = Vec::new();
-    for (index, text) in contents.lines().enumerate() {
-        let line = index + 1;
-        let mut fields = text.split_whitespace();
-        let (Some(names), Some(algorithm), Some(encoded)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if names.starts_with(['#', '@']) || !names.split(',').any(is_identity) {
-            continue;
-        }
-        match russh::keys::parse_public_key_base64(encoded) {
-            Ok(stored) if stored.algorithm().as_str() == algorithm => {
-                recorded.push((line, stored));
-            }
-            _ => return StoredKey::Unusable { line },
-        }
-    }
-    if recorded.iter().any(|(_, recorded)| recorded == key) {
-        return StoredKey::Same;
-    }
-    match offending_entry(&recorded, key) {
-        Some((line, true)) => StoredKey::Other { line },
-        Some((line, false)) => StoredKey::OtherType { line },
-        None => StoredKey::Unknown,
-    }
+/// The line with another key than the offered one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChangedKey {
+    place: KnownHostsPlace,
+    /// The type of the stored key, as in messages.
+    stored_type: String,
 }
 
-/// The result of scanning known_hosts for `@revoked`/`@cert-authority`
-/// marker lines naming a host, ahead of the ordinary lookup.
-///
-/// russh's `known_host_keys_path` splits each line on `' '` and takes the
-/// *first* field as the host list, so on a marker line such as `@revoked
-/// node1 ssh-ed25519 <key>` that first field is the literal string
-/// `@revoked`, which never matches `node1`. The line is therefore invisible
-/// to [`lookup_known_host`], and without this scan a revoked key would look
-/// like an ordinary first use: recorded and accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MarkerScan {
-    /// A `@revoked` line names the host and its key field is exactly the
-    /// offered key: the caller must hard reject without recording or
-    /// accepting anything.
-    Revoked { line: usize },
-    /// A `@cert-authority` line names the host. CA lines vouch only for
-    /// certificates (see `host_certificate`), so a plain key continues
-    /// through the ordinary lookup, as OpenSSH does.
-    CertAuthority { line: usize },
-    /// No marker line applies to this host.
-    None,
-}
-
-/// Scan `known_hosts_path` for `@revoked` and `@cert-authority` lines naming
-/// `hostname`/`port`. `hostname` must already be normalized (lowercase) by
-/// the caller, the same convention [`lookup_known_host`] relies on.
-///
-/// An unreadable or missing file has nothing to scan and reports
-/// [`MarkerScan::None`], the same as [`lookup_known_host`] treats it as an
-/// unknown host: `record_host_key` is what actually creates the file.
-fn scan_known_hosts_markers(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) -> MarkerScan {
-    let Ok(contents) = std::fs::read_to_string(known_hosts_path) else {
-        return MarkerScan::None;
-    };
-    scan_known_hosts_marker_text(hostname, port, server_public_key, &contents)
-}
-
-/// [`scan_known_hosts_markers`] over known_hosts text already in memory, such
-/// as `KnownHostsCommand` output. Both sources share this one matcher.
-fn scan_known_hosts_marker_text(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    contents: &str,
-) -> MarkerScan {
-    let host_port = known_hosts_entry_name(hostname, port);
-    let mut cert_authority: Option<usize> = None;
-
-    for (idx, raw_line) in contents.lines().enumerate() {
-        let line = idx + 1;
-        let text = raw_line.trim_start();
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
-
-        // Space and tab both separate fields, as in OpenSSH and the other
-        // known_hosts readers here; a tab-separated `@revoked` line must not
-        // slip past as an unrecognized marker.
-        let mut fields = text.split_whitespace();
-        let Some(marker) = fields.next() else {
-            continue;
-        };
-        let is_revoked = marker == "@revoked";
-        if !is_revoked && marker != "@cert-authority" {
-            continue;
-        }
-        // Fields after the marker mirror an ordinary known_hosts line: host
-        // list, key type, base64 key. The key type itself is not needed here
-        // (`parse_public_key_base64` recovers the algorithm from the key
-        // blob), only skipped over to reach the base64 field, the same way
-        // russh's own `known_host_keys_path` does for ordinary lines.
-        let (Some(host_field), Some(_key_type), Some(key_field)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-
-        if !marker_host_matches(&host_port, hostname, host_field, is_revoked) {
-            continue;
-        }
-
-        if is_revoked {
-            if let Ok(key) = russh::keys::parse_public_key_base64(key_field)
-                && key == *server_public_key
-            {
-                return MarkerScan::Revoked { line };
-            }
-            // A `@revoked` line matching the host but holding a *different*
-            // key revokes some other key, not the one being offered now, so
-            // it must not block this one; keep scanning the rest of the file.
-        } else {
-            cert_authority.get_or_insert(line);
+impl ChangedKey {
+    fn new(line: &StoredLine) -> Self {
+        let stored_type = line.key.as_ref().map(algorithm_display_name);
+        Self {
+            place: KnownHostsPlace::new(line),
+            stored_type: stored_type.unwrap_or_default(),
         }
     }
 
-    match cert_authority {
-        Some(line) => MarkerScan::CertAuthority { line },
-        None => MarkerScan::None,
+    pub fn of(self, hostname: &str, port: u16) -> Changed {
+        Changed::Yes {
+            host: hostname.to_ascii_lowercase(),
+            port,
+            place: self.place,
+        }
     }
 }
 
-/// Whether a marker line's host field names `hostname`/`host_port`.
-///
-/// Supports the exact form, the comma-separated list form, simple `*` and `?`
-/// globs (`@cert-authority *.example.com`), and hashed `|1|salt|hash` fields.
-/// When `lenient` (used for `@revoked` only), a pattern that does not match
-/// the port-qualified form is also tried against the bare hostname: a
-/// `@revoked` line commonly omits the port, and failing to honor a revocation
-/// is worse than an unnecessary rejection.
-///
-/// A `!`-negated pattern never matches and does not veto the other patterns.
-/// For `@revoked` this over-matches, which is the fail-safe direction, so
-/// revocation deliberately gets no negation-veto semantics. The scan's
-/// `@cert-authority` result only feeds a debug note here; certificate trust
-/// uses the negation-aware matcher in `host_certificate`.
-fn marker_host_matches(
-    host_port: &str,
-    hostname: &str,
-    pattern_field: &str,
-    lenient: bool,
-) -> bool {
-    use super::hostkey_rotation::host_pattern_matches;
-    pattern_field.split(',').any(|pattern| {
-        let pattern = pattern.trim();
-        if pattern.is_empty() || pattern.starts_with('!') {
-            return false;
+/// A key, and the known_hosts files to compare it with.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KeyCheck<'a> {
+    pub key: &'a PublicKey,
+    pub files: &'a [String],
+    pub mode: CheckMode,
+}
+
+impl KeyCheck<'_> {
+    fn look_up(
+        &self,
+        host: &HostName,
+        command_output: Option<&[u8]>,
+    ) -> Result<KnownHostsLookup, Error> {
+        let unreadable = self.mode.unreadable();
+        look_up(host, self.files, command_output, Purpose::Key, unreadable)
+            .map_err(|unreadable| unreadable.report(self.files))
+    }
+
+    /// Look a host up in the files and in `command_output`, the output of
+    /// `KnownHostsCommand` for it. Every reason to refuse the key is an error,
+    /// except that it is new.
+    pub fn run(
+        &self,
+        hostname: &str,
+        port: u16,
+        command_output: Option<&[u8]>,
+    ) -> Result<Verdict, Error> {
+        if self.mode != CheckMode::NoCheck {
+            ensure_recordable_hostname(hostname)?;
         }
-        host_pattern_matches(pattern, host_port)
-            || (lenient && host_port != hostname && host_pattern_matches(pattern, hostname))
-    })
-}
-
-/// Minimal case-insensitive glob matcher supporting `*` (any sequence,
-/// including empty) and `?` (any single character). known_hosts marker
-/// patterns use only these two wildcards (no bracket classes), and matching
-/// is case-insensitive to agree with the hostname normalization elsewhere in
-/// this module.
-pub(super) fn glob_match(text: &str, pattern: &str) -> bool {
-    glob_match_with_case(text, pattern, false)
-}
-
-/// Case-sensitive form of [`glob_match`], matching OpenSSH's `match_pattern`.
-/// Certificate principals are compared this way, as `sshkey_cert_check_host`
-/// does.
-pub(super) fn glob_match_case_sensitive(text: &str, pattern: &str) -> bool {
-    glob_match_with_case(text, pattern, true)
-}
-
-/// Iterative wildcard matcher.
-///
-/// Patterns can come from a peer (certificate principals are read before the
-/// certificate's trust is settled), so this must not recurse per `*` or
-/// backtrack exponentially. Only the most recent `*` is ever retried, which
-/// bounds the work by `text.len() * pattern.len()` and uses constant stack.
-fn glob_match_with_case(text: &str, pattern: &str, case_sensitive: bool) -> bool {
-    let same = |a: char, b: char| {
-        if case_sensitive {
-            a == b
-        } else {
-            a.eq_ignore_ascii_case(&b)
-        }
-    };
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    let (mut ti, mut pi) = (0usize, 0usize);
-    // Position of the last `*` seen and the text index it is currently
-    // assumed to stop at.
-    let mut star: Option<(usize, usize)> = None;
-    while ti < text.len() {
-        match pattern.get(pi) {
-            Some('*') => {
-                star = Some((pi, ti));
-                pi += 1;
-            }
-            Some('?') => {
-                ti += 1;
-                pi += 1;
-            }
-            Some(&c) if same(c, text[ti]) => {
-                ti += 1;
-                pi += 1;
-            }
-            _ => match star {
-                Some((star_pi, star_ti)) => {
-                    pi = star_pi + 1;
-                    ti = star_ti + 1;
-                    star = Some((star_pi, star_ti + 1));
+        let host = HostName::new(hostname, Some(port));
+        let lookup = self.look_up(&host, command_output)?;
+        match lookup.check(self.key) {
+            KeyResult::Revoked(line) => Err(reject_revoked_key(&host, hostname, port, line)),
+            KeyResult::Found { line, without_port } => Ok(Verdict::Known {
+                file: line.file.map(|index| self.files[index].clone()),
+                without_port,
+            }),
+            KeyResult::New => Ok(Verdict::New),
+            KeyResult::Changed(line) => {
+                let changed = ChangedKey::new(line);
+                if self.mode == CheckMode::NoCheck {
+                    return Ok(Verdict::Changed(changed));
                 }
-                None => return false,
-            },
+                self.warn_about_changed_key(hostname, port, &changed);
+                Err(Error::HostKeyChanged {
+                    host: hostname.to_ascii_lowercase(),
+                    port,
+                    place: Some(changed.place),
+                })
+            }
+            KeyResult::Unusable(line) if self.mode == CheckMode::NoCheck => {
+                line.warn_if_unreadable(&host);
+                Ok(Verdict::Unusable)
+            }
+            KeyResult::Unusable(line) => {
+                let problem = line.key.as_ref().err().cloned().unwrap_or_default();
+                Err(Error::HostKeyUnusable {
+                    host: host.as_str().to_string(),
+                    place: KnownHostsPlace::new(line),
+                    problem,
+                })
+            }
         }
     }
-    pattern[pi..].iter().all(|&c| c == '*')
+
+    /// Only look for a `@revoked` line, which counts whoever else vouches for the
+    /// key.
+    pub fn ensure_not_revoked(
+        &self,
+        hostname: &str,
+        port: u16,
+        command_output: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let host = HostName::new(hostname, Some(port));
+        let lookup = self.look_up(&host, command_output)?;
+        match lookup.revocation(self.key) {
+            Some(line) => Err(reject_revoked_key(&host, hostname, port, line)),
+            None => Ok(()),
+        }
+    }
+
+    /// With `StrictHostKeyChecking no`, many hosts can have changed keys, for
+    /// example containers that get the addresses of older ones. Then only the
+    /// first warning is a long one.
+    pub fn warn_about_changed_key(&self, hostname: &str, port: u16, changed: &ChangedKey) {
+        /// As many hosts have a warning of their own.
+        const MAX_WARNINGS: usize = 10;
+        static HOSTS: StdMutex<Option<HashSet<String>>> = StdMutex::new(None);
+
+        let hostname = hostname.to_ascii_lowercase();
+        if self.mode != CheckMode::NoCheck {
+            return print_host_key_changed_warning(&hostname, port, self.key, changed);
+        }
+        let entry = known_hosts_entry_name(&hostname, port);
+        let position = {
+            let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let hosts = hosts.get_or_insert_default();
+            // Another connection to the same host.
+            if !hosts.insert(entry.clone()) {
+                return;
+            }
+            hosts.len()
+        };
+        if position == 1 {
+            return print_host_key_changed_warning(&hostname, port, self.key, changed);
+        }
+        let text = format!(
+            "the host key of '{entry}' has changed too. The {} key is {}, and {} has another one.",
+            algorithm_display_name(self.key),
+            self.key.fingerprint(HashAlg::Sha256),
+            changed.place,
+        );
+        if position <= MAX_WARNINGS {
+            eprintln!("Warning: {text}");
+            return;
+        }
+        if position == MAX_WARNINGS + 1 {
+            eprintln!("Warning: the host keys of more hosts have changed. -v shows them.");
+        }
+        tracing::info!("Warning: {text}");
+    }
+
+    /// Tell that the key of an address, which `CheckHostIP` looks up, is another
+    /// one. With `StrictHostKeyChecking no` that changes nothing.
+    pub fn warn_about_address(&self, hostname: &str, address: &str, changed: &ChangedKey) {
+        eprintln!(
+            "Warning: the {} host key for '{hostname}' differs from the key for the IP address '{address}' in {}.",
+            algorithm_display_name(self.key),
+            changed.place
+        );
+    }
+
+    /// The error for a key that is new, with strict checking.
+    pub fn unknown_host_error(&self, hostname: &str, port: u16) -> Error {
+        Error::HostKeyUnknown {
+            key_type: algorithm_display_name(self.key),
+            host: hostname.to_ascii_lowercase(),
+            port,
+        }
+    }
 }
 
-/// Line number of a `@revoked` marker naming `hostname`/`port` whose key is
-/// exactly `key`, if any. Used by certificate validation to refuse a revoked
-/// CA or certified key before trust is evaluated.
-pub(super) fn revoked_marker_line(
-    hostname: &str,
-    port: u16,
-    key: &PublicKey,
-    known_hosts_path: &str,
-) -> Option<usize> {
-    revoked_line(scan_known_hosts_markers(
-        hostname,
+/// Print a loud warning. `StrictHostKeyChecking no` does not accept such a key
+/// either.
+fn reject_revoked_key(host: &HostName, hostname: &str, port: u16, line: &StoredLine) -> Error {
+    let place = KnownHostsPlace::new(line);
+    let entry = host.as_str();
+    eprintln!(
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         @    WARNING: REVOKED HOST KEY!                           @\n\
+         @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         The key offered by '{entry}' matches a key explicitly revoked at {place}.\n\
+         This most likely means the key has been compromised. Connecting is refused.\n\
+         Do not remove the @revoked entry unless you are certain the revocation itself was a mistake."
+    );
+    Error::HostKeyRevoked {
+        host: hostname.to_ascii_lowercase(),
         port,
-        key,
-        known_hosts_path,
-    ))
-}
-
-/// [`revoked_marker_line`] over known_hosts text already in memory, such as
-/// `KnownHostsCommand` output.
-pub(super) fn revoked_marker_line_in_text(
-    hostname: &str,
-    port: u16,
-    key: &PublicKey,
-    contents: &str,
-) -> Option<usize> {
-    revoked_line(scan_known_hosts_marker_text(hostname, port, key, contents))
-}
-
-fn revoked_line(scan: MarkerScan) -> Option<usize> {
-    match scan {
-        MarkerScan::Revoked { line } => Some(line),
-        MarkerScan::CertAuthority { .. } | MarkerScan::None => None,
-    }
-}
-
-/// Act on any `@revoked`/`@cert-authority` marker line naming
-/// `hostname`/`port`, ahead of the ordinary lookup. `hostname` must already
-/// be normalized (lowercase).
-///
-/// A `@revoked` match is a hard stop: `Err` with the dedicated
-/// [`super::Error::HostKeyRevoked`], printed with a loud warning, and nothing
-/// is recorded or accepted. A `@cert-authority` line vouches for host
-/// certificates only (validated in `host_certificate`), so for a plain key
-/// it is noted and the ordinary lookup continues, as OpenSSH does. No marker
-/// at all is a silent `Ok(())`.
-fn check_marker_lines(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) -> Result<(), super::Error> {
-    match scan_known_hosts_markers(hostname, port, server_public_key, known_hosts_path) {
-        MarkerScan::Revoked { line } => {
-            let entry = known_hosts_entry_name(hostname, port);
-            tracing::error!(
-                "Refusing host key for '{entry}': revoked by {known_hosts_path}:{line}"
-            );
-            eprintln!(
-                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                 @    WARNING: REVOKED HOST KEY!                           @\n\
-                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                 The key offered by '{entry}' matches a key explicitly revoked at {known_hosts_path}:{line}.\n\
-                 This most likely means the key has been compromised. Connecting is refused.\n\
-                 Do not remove the @revoked entry unless you are certain the revocation itself was a mistake."
-            );
-            Err(super::Error::HostKeyRevoked {
-                host: hostname.to_string(),
-                port,
-                line,
-            })
-        }
-        MarkerScan::CertAuthority { line } => {
-            tracing::debug!(
-                "'{}' has a @cert-authority entry at {known_hosts_path}:{line}; the offered plain key is checked against ordinary entries",
-                known_hosts_entry_name(hostname, port)
-            );
-            Ok(())
-        }
-        MarkerScan::None => Ok(()),
+        place,
     }
 }
 
@@ -749,12 +520,11 @@ const MAX_KNOWN_HOSTS_HOSTNAME_LEN: usize = 255;
 
 /// Reject a hostname that cannot be represented as a known_hosts entry.
 ///
-/// `learn_known_hosts_path` writes `{host} <key>` (or `[{host}]:{port} <key>`)
-/// with no escaping, and russh's parser splits entries on `' '`, reads `,` as
-/// the host-list separator, skips any line whose first byte is `#`, and reads a
-/// leading `|1|` as a hashed host field. A hostname carrying any of those, or
-/// any whitespace or control character, therefore does not round-trip: it can
-/// forge a second entry that pins the offered key for a host the user never
+/// An entry is written as `{host} <key>` (or `[{host}]:{port} <key>`) with no
+/// escaping, a blank ends the host field, `,` separates its names, a line that
+/// begins with `#` is a comment, and `|1|` begins a hashed name. A hostname
+/// carrying any of those, or any whitespace or control character, therefore
+/// does not round-trip: it can forge a second entry that pins the offered key for a host the user never
 /// named, silently pin one key for a whole list of hosts, or write a line that
 /// can never match again, in which case every later connection is a fresh first
 /// use that accepts any key and appends yet another entry.
@@ -769,10 +539,8 @@ const MAX_KNOWN_HOSTS_HOSTNAME_LEN: usize = 255;
 ///
 /// A hostname that cannot be recorded also cannot be verified on any later
 /// connection, so this fails closed rather than connecting unverified.
-fn ensure_recordable_hostname(hostname: &str) -> Result<(), super::Error> {
-    // `*`, `?` and `!` are OpenSSH known_hosts pattern metacharacters. russh
-    // does not implement patterns, but the file is shared with OpenSSH, which
-    // would read such an entry as matching hosts it was never meant to.
+fn ensure_recordable_hostname(hostname: &str) -> Result<(), Error> {
+    // `*`, `?` and `!` make patterns, so the entry would match other hosts.
     const REJECTED: [char; 7] = ['#', ',', '|', '*', '?', '!', '\\'];
 
     let problem = if hostname.is_empty() {
@@ -792,48 +560,10 @@ fn ensure_recordable_hostname(hostname: &str) -> Result<(), super::Error> {
 
     match problem {
         None => Ok(()),
-        Some(problem) => {
-            tracing::error!(
-                "Refusing to verify host key: hostname is not representable in known_hosts because {problem}"
-            );
-            eprintln!(
-                "Host key verification failed: the hostname cannot be recorded in known_hosts because {problem}"
-            );
-            Err(super::Error::ServerCheckFailed)
-        }
+        Some(problem) => Err(Error::HostKeyRefused(format!(
+            "the name of the host cannot be stored in known_hosts, because {problem}"
+        ))),
     }
-}
-
-/// Verify a server key in accept-new (TOFU) mode against `known_hosts_path`.
-///
-/// Returns `Ok(true)` when the key matches any of the host's recorded keys, or
-/// when the host has no recorded keys at all (in which case the key is recorded
-/// first). Returns [`super::Error::HostKeyChanged`] when the host has recorded
-/// keys and none of them matches the offered key, without modifying the file,
-/// and [`super::Error::HostKeyRevoked`] when the offered key matches a
-/// known_hosts `@revoked` marker line. A hostname that cannot be represented
-/// in a known_hosts entry is rejected outright, before anything is looked up
-/// or written.
-#[cfg(test)]
-async fn verify_accept_new_with_hash(
-    hostname: &str,
-    port: u16,
-    key: &PublicKey,
-    path: &str,
-    hash: bool,
-) -> Result<bool, super::Error> {
-    let mut trust = HostKeyTrust::default();
-    trust
-        .accept_new(
-            &[(hostname, port)],
-            key,
-            &[path.to_string()],
-            Some(path),
-            hash,
-        )
-        .await?;
-    trust.commit().await?;
-    Ok(true)
 }
 
 /// Host-key trust changes staged until the negotiated key type is checked.
@@ -846,69 +576,114 @@ pub(super) struct HostKeyTrust {
     /// A certificate authority, `KnownHostsCommand` or DNS vouches for the key,
     /// so it is not new although no known_hosts file may have it.
     pub vouched: bool,
+    /// The user has to agree to the key before it is used.
+    pub question: Option<NewKey>,
+    /// What `StrictHostKeyChecking no` accepted although another key is stored.
+    pub changed: Changed,
+}
+
+/// Whether another key is stored for a host, which `StrictHostKeyChecking no`
+/// accepts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum Changed {
+    #[default]
+    No,
+    /// Only a known_hosts file of the destination has another key for this jump
+    /// host.
+    InFileOfDestination,
+    Yes {
+        host: String,
+        port: u16,
+        place: KnownHostsPlace,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct HostKeyUpdate {
+    /// The names whose key is new.
     identities: Vec<(String, u16)>,
     key: PublicKey,
     paths: Vec<String>,
+    /// The name of the host itself is new, not only its address.
+    is_new_host: bool,
     write_path: Option<String>,
     hash: bool,
-    accept_new: bool,
+    mode: CheckMode,
+    /// See [`lock_limit`].
+    lock_limit: Duration,
+}
+
+/// What became of a [`HostKeyUpdate`].
+enum Outcome {
+    Stored,
+    /// The host is accepted all the same.
+    NotStored,
+    /// Another key was stored meanwhile.
+    Changed(Changed),
+}
+
+impl HostKeyUpdate {
+    /// The files that one key in memory stands for.
+    fn pin_scope(&self) -> Option<String> {
+        (!self.paths.is_empty()).then(|| self.paths.join("\0"))
+    }
 }
 
 impl HostKeyTrust {
-    pub async fn accept_new(
+    /// Store the key later for each of `identities` whose verdict is
+    /// [`Verdict::New`]. Nothing is stored if one of them has another key. The
+    /// first one is the name of the host, about which the user may be asked, and
+    /// the other one its address.
+    ///
+    /// This takes no file lock, because that may create a lock file or a
+    /// directory before the key's negotiated type has been checked.
+    pub async fn stage(
         &mut self,
-        identities: &[(&str, u16)],
-        key: &PublicKey,
-        paths: &[String],
+        check: KeyCheck<'_>,
+        identities: &[(&str, u16, Verdict)],
         write_path: Option<&str>,
         hash: bool,
-    ) -> Result<(), super::Error> {
-        let scope = (!paths.is_empty()).then(|| paths.join("\0"));
-        // Do not acquire a file lock here: doing so may create a lock file or
-        // directory before the key's negotiated type has been checked.
-        for (hostname, port) in identities {
-            let hostname = hostname.to_ascii_lowercase();
-            ensure_recordable_hostname(&hostname)?;
-            reject_identity_conflict(&hostname, *port, key, paths)?;
-            verify_process_pin(&hostname, *port, scope.as_deref(), key).await?;
+        lock_limit: Duration,
+    ) -> Result<(), Error> {
+        let mut update = HostKeyUpdate {
+            identities: Vec::new(),
+            key: check.key.clone(),
+            paths: check.files.to_vec(),
+            is_new_host: matches!(identities, [(_, _, Verdict::New), ..]),
+            write_path: write_path.map(str::to_owned),
+            hash,
+            mode: check.mode,
+            lock_limit,
+        };
+        if check.mode == CheckMode::Strict {
+            return Ok(());
         }
-        self.updates.push(HostKeyUpdate {
-            identities: identities
-                .iter()
-                .map(|(h, p)| (h.to_string(), *p))
-                .collect(),
-            key: key.clone(),
-            paths: paths.to_vec(),
-            write_path: write_path.map(str::to_owned),
-            hash,
-            accept_new: true,
-        });
+        let scope = update.pin_scope();
+        for (index, (hostname, port, verdict)) in identities.iter().enumerate() {
+            let hostname = hostname.to_ascii_lowercase();
+            if check.mode.pins_first_key() {
+                verify_process_pin(&hostname, *port, scope.as_deref(), check.key).await?;
+            }
+            match verdict {
+                Verdict::New => {
+                    if check.mode == CheckMode::Ask && index == 0 {
+                        self.question = Some(NewKey {
+                            hostname: hostname.clone(),
+                            port: *port,
+                            key: check.key.clone(),
+                            files: check.files.to_vec(),
+                        });
+                    }
+                    update.identities.push((hostname, *port));
+                }
+                Verdict::Known { .. } => {}
+                Verdict::Changed(_) | Verdict::Unusable => return Ok(()),
+            }
+        }
+        if !update.identities.is_empty() {
+            self.updates.push(update);
+        }
         Ok(())
-    }
-
-    pub fn learn_accept_all(
-        &mut self,
-        identities: &[(&str, u16)],
-        key: &PublicKey,
-        paths: &[String],
-        write_path: Option<&str>,
-        hash: bool,
-    ) {
-        self.updates.push(HostKeyUpdate {
-            identities: identities
-                .iter()
-                .map(|(h, p)| (h.to_string(), *p))
-                .collect(),
-            key: key.clone(),
-            paths: paths.to_vec(),
-            write_path: write_path.map(str::to_owned),
-            hash,
-            accept_new: false,
-        });
     }
 
     /// Use the key for this connection only.
@@ -916,404 +691,174 @@ impl HostKeyTrust {
         self.updates.clear();
     }
 
-    pub async fn commit(&self) -> Result<(), super::Error> {
-        for update in &self.updates {
-            let identities = update
-                .identities
-                .iter()
-                .map(|(h, p)| (h.as_str(), *p))
-                .collect::<Vec<_>>();
-            // Recheck files and process pins under the existing locks: another
-            // connection may have recorded a conflicting key since preflight.
-            if update.accept_new {
-                verify_accept_new_identities_files_with_hash(
-                    &identities,
-                    &update.key,
-                    &update.paths,
-                    update.write_path.as_deref(),
-                    update.hash,
-                )
-                .await?;
-            } else {
-                learn_accept_all_identities_files_with_hash(
-                    &identities,
-                    &update.key,
-                    &update.paths,
-                    update.write_path.as_deref(),
-                    update.hash,
-                )
-                .await?;
+    /// Store the key. All names are checked again while the locks are held,
+    /// because another connection may have stored a key since [`Self::stage`].
+    ///
+    /// The caller has checked that the user agrees to it.
+    pub async fn commit(&mut self) -> Result<(), Error> {
+        for update in std::mem::take(&mut self.updates) {
+            match update.commit().await? {
+                Outcome::Stored => {}
+                // `UpdateHostKeys` could not store its keys either.
+                Outcome::NotStored => self.rotation_allowed = false,
+                Outcome::Changed(changed) => self.changed = changed,
             }
         }
         Ok(())
     }
 }
 
-/// Verify a server key in accept-new mode when no persistent known_hosts path
-/// can be determined.
-///
-/// The first key seen for a normalized host:port is accepted and kept in
-/// memory for the lifetime of this bssh process. A different key later in the
-/// same run is rejected, so the default mode no longer degrades to
-/// unconditional `NoCheck` in service/container environments without a home
-/// directory.
-#[cfg(test)]
-async fn verify_accept_new_in_memory(
-    hostname: &str,
-    port: u16,
-    key: &PublicKey,
-) -> Result<bool, super::Error> {
-    let mut trust = HostKeyTrust::default();
-    trust
-        .accept_new(&[(hostname, port)], key, &[], None, false)
-        .await?;
-    trust.commit().await?;
-    Ok(true)
-}
+impl HostKeyUpdate {
+    async fn commit(&self) -> Result<Outcome, Error> {
+        /// How often another program may change the file while it is read or
+        /// written.
+        const MAX_ATTEMPTS: usize = 10;
 
-/// Verify a server key against `known_hosts_path` without recording anything,
-/// for strict (`yes`) mode.
-///
-/// Returns `Ok(false)` for a host with no recorded keys so the caller's own
-/// unknown-host rejection applies, `Ok(true)` when one of the host's recorded
-/// keys is the offered key, [`super::Error::HostKeyChanged`] when the host is
-/// pinned and none of its keys match, and [`super::Error::HostKeyRevoked`]
-/// when the offered key matches a known_hosts `@revoked` marker line. Shares
-/// [`lookup_known_host`] with accept-new so both modes agree on what
-/// "changed" means, and the hostname is normalized (lowercase) the same way
-/// so both modes hit the same pin regardless of spelling. A hostname that
-/// cannot be represented in a known_hosts entry is rejected outright: strict
-/// mode never records, but such a hostname could not match a well-formed entry
-/// either, so this only replaces a misleading "unknown host" with the real
-/// reason.
-pub(super) fn verify_known_hosts_file(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) -> Result<bool, super::Error> {
-    let hostname = hostname.to_ascii_lowercase();
-    let hostname = hostname.as_str();
-
-    ensure_recordable_hostname(hostname)?;
-    probe_known_hosts_path(known_hosts_path)?;
-    check_marker_lines(hostname, port, server_public_key, known_hosts_path)?;
-
-    match lookup_known_host(hostname, port, server_public_key, known_hosts_path) {
-        Ok(KnownHostLookup::Match) => Ok(true),
-        Ok(KnownHostLookup::Unknown) => Ok(false),
-        Ok(KnownHostLookup::Conflict { line }) => Err(map_known_hosts_error(
-            hostname,
-            port,
-            server_public_key,
-            known_hosts_path,
-            russh::keys::Error::KeyChanged { line },
-        )),
-        Err(e) => Err(map_known_hosts_error(
-            hostname,
-            port,
-            server_public_key,
-            known_hosts_path,
-            e,
-        )),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KnownHostsFilesLookup {
-    Match,
-    Conflict { path: String, line: usize },
-    Unknown,
-}
-
-fn lookup_known_host_files(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_paths: &[String],
-) -> Result<KnownHostsFilesLookup, super::Error> {
-    for path in known_hosts_paths {
-        probe_known_hosts_path(path)?;
-        check_marker_lines(hostname, port, server_public_key, path)?;
-    }
-
-    let mut conflict = None;
-    for path in known_hosts_paths {
-        match lookup_known_host(hostname, port, server_public_key, path) {
-            Ok(KnownHostLookup::Match) => return Ok(KnownHostsFilesLookup::Match),
-            Ok(KnownHostLookup::Conflict { line }) => {
-                conflict.get_or_insert_with(|| KnownHostsFilesLookup::Conflict {
-                    path: path.clone(),
-                    line,
-                });
-            }
-            Ok(KnownHostLookup::Unknown) => {}
-            Err(error) => {
-                return Err(map_known_hosts_error(
-                    hostname,
-                    port,
-                    server_public_key,
-                    path,
-                    error,
-                ));
-            }
+        // Without a file, `accept-new` keeps the key in memory, and `no` does not.
+        if self.write_path.is_none() && self.mode == CheckMode::NoCheck {
+            return Ok(Outcome::Stored);
         }
-    }
-
-    Ok(conflict.unwrap_or(KnownHostsFilesLookup::Unknown))
-}
-
-/// Verify a server key against every configured user/global known-hosts file.
-pub(super) fn verify_known_hosts_files(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_paths: &[String],
-) -> Result<bool, super::Error> {
-    let hostname = hostname.to_ascii_lowercase();
-    let hostname = hostname.as_str();
-    ensure_recordable_hostname(hostname)?;
-
-    match lookup_known_host_files(hostname, port, server_public_key, known_hosts_paths)? {
-        KnownHostsFilesLookup::Match => Ok(true),
-        KnownHostsFilesLookup::Unknown => Ok(false),
-        KnownHostsFilesLookup::Conflict { path, line } => Err(map_known_hosts_error(
-            hostname,
-            port,
-            server_public_key,
-            &path,
-            russh::keys::Error::KeyChanged { line },
-        )),
-    }
-}
-
-/// Preflight and, when needed, record several accept-new identities as one transaction.
-///
-/// This is used by CheckHostIP so a conflicting address can reject the connection
-/// before the hostname is persisted. All identities are rechecked while holding one
-/// process/file lock, and newly learned hostname/address rows replace the file atomically.
-pub(super) async fn verify_accept_new_identities_files_with_hash(
-    identities: &[(&str, u16)],
-    server_public_key: &PublicKey,
-    known_hosts_paths: &[String],
-    write_path: Option<&str>,
-    hash_known_hosts: bool,
-) -> Result<(), super::Error> {
-    let identities = identities
-        .iter()
-        .map(|(hostname, port)| (hostname.to_ascii_lowercase(), *port))
-        .collect::<Vec<_>>();
-    for (hostname, _) in &identities {
-        ensure_recordable_hostname(hostname)?;
-    }
-    let trust_scope = (!known_hosts_paths.is_empty()).then(|| known_hosts_paths.join("\0"));
-
-    let mut all_known = true;
-    for (hostname, port) in &identities {
-        all_known &=
-            reject_identity_conflict(hostname, *port, server_public_key, known_hosts_paths)?;
-        verify_process_pin(hostname, *port, trust_scope.as_deref(), server_public_key).await?;
-    }
-    if all_known {
-        return Ok(());
-    }
-
-    let _guard = KNOWN_HOSTS_LOCK.lock().await;
-    let _file_lock = match write_path {
-        Some(path) => Some(acquire_known_hosts_file_lock(path)?),
-        None => None,
-    };
-
-    let mut unknown = Vec::new();
-    for (hostname, port) in &identities {
-        let matched =
-            reject_identity_conflict(hostname, *port, server_public_key, known_hosts_paths)?;
-        verify_process_pin(hostname, *port, trust_scope.as_deref(), server_public_key).await?;
-        if !matched {
-            unknown.push((hostname.as_str(), *port));
+        // The lookup has skipped a file that cannot be read, and told the user. The
+        // file and its lock are not touched.
+        if self.mode.unreadable() == Unreadable::IsSkipped
+            && (self.write_path.as_deref()).is_some_and(|path| stamp(Path::new(path)).is_err())
+        {
+            return Ok(Outcome::NotStored);
         }
-    }
-
-    if let Some(path) = write_path
-        && !unknown.is_empty()
-        && let Err(error) =
-            record_host_identities_atomically(&unknown, server_public_key, path, hash_known_hosts)
-    {
-        tracing::warn!("Failed to record host identities in {path}: {error}");
-        eprintln!("Warning: failed to update the list of known hosts ({path}): {error}");
-    }
-    for (hostname, port) in unknown {
-        remember_process_pin(hostname, port, trust_scope.as_deref(), server_public_key).await;
-    }
-    Ok(())
-}
-
-/// Learn unknown identities in OpenSSH StrictHostKeyChecking=no mode.
-///
-/// Existing matches are left untouched and any conflicting identity suppresses
-/// the whole write. This keeps accept-all semantics without appending attacker-
-/// supplied replacement keys beside an existing pin.
-pub(super) async fn learn_accept_all_identities_files_with_hash(
-    identities: &[(&str, u16)],
-    server_public_key: &PublicKey,
-    known_hosts_paths: &[String],
-    write_path: Option<&str>,
-    hash_known_hosts: bool,
-) -> Result<(), super::Error> {
-    let Some(write_path) = write_path else {
-        return Ok(());
-    };
-    let identities = identities
-        .iter()
-        .map(|(hostname, port)| (hostname.to_ascii_lowercase(), *port))
-        .collect::<Vec<_>>();
-    for (hostname, _) in &identities {
-        ensure_recordable_hostname(hostname)?;
-    }
-
-    let _guard = KNOWN_HOSTS_LOCK.lock().await;
-    let _file_lock = acquire_known_hosts_file_lock(write_path)?;
-    let mut unknown = Vec::new();
-    let mut conflict = false;
-    for (hostname, port) in &identities {
-        match lookup_known_host_files(hostname, *port, server_public_key, known_hosts_paths)? {
-            KnownHostsFilesLookup::Match => {}
-            KnownHostsFilesLookup::Conflict { .. } => conflict = true,
-            KnownHostsFilesLookup::Unknown => unknown.push((hostname.as_str(), *port)),
-        }
-    }
-    if conflict || unknown.is_empty() {
-        return Ok(());
-    }
-    if let Err(error) =
-        record_host_identities_atomically(&unknown, server_public_key, write_path, hash_known_hosts)
-    {
-        tracing::warn!("Failed to record host identities in {write_path}: {error}");
-        eprintln!("Warning: failed to update the list of known hosts ({write_path}): {error}");
-    }
-    Ok(())
-}
-
-fn reject_identity_conflict(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_paths: &[String],
-) -> Result<bool, super::Error> {
-    match lookup_known_host_files(hostname, port, server_public_key, known_hosts_paths)? {
-        KnownHostsFilesLookup::Match => Ok(true),
-        KnownHostsFilesLookup::Unknown => Ok(false),
-        KnownHostsFilesLookup::Conflict { path, line } => Err(map_known_hosts_error(
-            hostname,
-            port,
-            server_public_key,
-            &path,
-            russh::keys::Error::KeyChanged { line },
-        )),
-    }
-}
-
-fn record_host_identities_atomically(
-    identities: &[(&str, u16)],
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-    hash_known_hosts: bool,
-) -> Result<(), String> {
-    let configured_path = Path::new(known_hosts_path);
-    let resolved_path = match std::fs::symlink_metadata(configured_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Some(std::fs::canonicalize(configured_path).map_err(|error| {
-                format!("could not resolve {}: {error}", configured_path.display())
-            })?)
-        }
-        Ok(_) => None,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "could not inspect {}: {error}",
-                configured_path.display()
-            ));
-        }
-    };
-    let path = resolved_path.as_deref().unwrap_or(configured_path);
-    let mut contents = match std::fs::read(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-    };
-    if !contents.is_empty() && !contents.ends_with(b"\n") {
-        contents.push(b'\n');
-    }
-    let key = server_public_key
-        .to_openssh()
-        .map_err(|error| format!("could not format host key: {error}"))?;
-    for (hostname, port) in identities {
-        let identity = known_hosts_entry_name(hostname, *port);
-        let host_field = if hash_known_hosts {
-            super::hostkey_rotation::hash_host_pattern(&identity)?
+        let start = Instant::now();
+        let limit = if self.must_be_stored() {
+            self.lock_limit
         } else {
-            identity.clone()
+            self.lock_limit.min(SHORT_LOCK_LIMIT)
         };
-        writeln!(contents, "{host_field} {key}")
-            .map_err(|error| format!("could not build known_hosts update: {error}"))?;
+        let _guard = KNOWN_HOSTS_LOCK.lock().await;
+        let _file_lock = match &self.write_path {
+            Some(path) => match lock_known_hosts_file(path, start, limit).await {
+                Ok(lock) => Some(lock),
+                Err(problem) => return self.not_stored(path, &problem),
+            },
+            None => None,
+        };
+        let mut attempts = 0;
+        let new = loop {
+            attempts += 1;
+            // `ssh` does not take the lock, so the file can change at any time.
+            let before = self
+                .write_path
+                .as_deref()
+                .map(|path| stamp(Path::new(path)));
+            let new = match self.still_new().await? {
+                Ok(new) => new,
+                Err(outcome) => return Ok(outcome),
+            };
+            let (Some(path), false) = (&self.write_path, new.is_empty()) else {
+                break new;
+            };
+            let recorded = match before.transpose() {
+                Ok(before) => {
+                    let before = before.flatten();
+                    record_host_identities(&new, &self.key, path, before.as_ref(), self.hash)
+                }
+                Err(error) => {
+                    let path = escape_path(Path::new(path));
+                    Err(format!("cannot read {path}: {error}"))
+                }
+            };
+            let problem = match recorded {
+                Ok(true) => break new,
+                Ok(false) if attempts < MAX_ATTEMPTS => continue,
+                Ok(false) => "another program changes the file all the time".to_string(),
+                Err(problem) => problem,
+            };
+            return self.not_stored(path, &problem);
+        };
+        if self.mode.pins_first_key() {
+            let scope = self.pin_scope();
+            for (hostname, port) in new {
+                remember_process_pin(hostname, port, scope.as_deref(), &self.key).await;
+            }
+        }
+        Ok(Outcome::Stored)
     }
-    super::hostkey_rotation::atomic_replace(path, &contents)?;
-    for (hostname, port) in identities {
+
+    /// Whether the host is refused if its key cannot be stored. Else it would be
+    /// new each time, and `accept-new` would accept any key. As in OpenSSH, the
+    /// address of a host with a known key does not matter, and `no` goes on.
+    fn must_be_stored(&self) -> bool {
+        self.is_new_host && self.mode != CheckMode::NoCheck
+    }
+
+    fn not_stored(&self, path: &str, problem: &str) -> Result<Outcome, Error> {
+        if !self.must_be_stored() {
+            warn_not_stored(path, problem);
+            return Ok(Outcome::NotStored);
+        }
+        let name = (self.identities.first())
+            .map(|(hostname, port)| known_hosts_entry_name(hostname, *port))
+            .unwrap_or_default();
+        Err(Error::HostKeyRefused(format!(
+            "the key of '{name}' is new and cannot be stored: {problem}. Set UserKnownHostsFile to a file that can be written, or add the key to a known_hosts file beforehand"
+        )))
+    }
+
+    /// The names whose key is still new, or the reason to store none.
+    async fn still_new(&self) -> Result<Result<Vec<(&str, u16)>, Outcome>, Error> {
+        let check = KeyCheck {
+            key: &self.key,
+            files: &self.paths,
+            mode: self.mode,
+        };
+        let scope = self.pin_scope();
+        let mut new = Vec::new();
+        for (hostname, port) in &self.identities {
+            ensure_recordable_hostname(hostname)?;
+            let verdict = check.run(hostname, *port, None)?;
+            if self.mode.pins_first_key() {
+                verify_process_pin(hostname, *port, scope.as_deref(), &self.key).await?;
+            }
+            match verdict {
+                Verdict::New => new.push((hostname.as_str(), *port)),
+                Verdict::Known { .. } => {}
+                Verdict::Unusable => return Ok(Err(Outcome::Stored)),
+                Verdict::Changed(changed) => {
+                    check.warn_about_changed_key(hostname, *port, &changed);
+                    return Ok(Err(Outcome::Changed(changed.of(hostname, *port))));
+                }
+            }
+        }
+        Ok(Ok(new))
+    }
+}
+
+/// Add a line for each name, unless the file has changed since it had the stamp
+/// `since`. The caller holds the locks.
+fn record_host_identities(
+    identities: &[(&str, u16)],
+    server_public_key: &PublicKey,
+    known_hosts_path: &str,
+    since: Option<&Stamp>,
+    hash_known_hosts: bool,
+) -> Result<bool, String> {
+    let names = identities
+        .iter()
+        .map(|(hostname, port)| HostName::new(hostname, Some(*port)))
+        .collect::<Vec<_>>();
+    let mut lines = String::new();
+    for name in &names {
+        lines +=
+            &super::hostkey_rotation::host_key_lines(&[name], server_public_key, hash_known_hosts)?;
+    }
+    if !append_lines(known_hosts_path, lines.as_bytes(), since)? {
+        return Ok(false);
+    }
+    for name in &names {
         eprintln!(
             "Permanently added '{}' ({}) to the list of known hosts.",
-            known_hosts_entry_name(hostname, *port),
+            name.as_str(),
             algorithm_display_name(server_public_key)
         );
     }
-    Ok(())
-}
-
-/// Convert a known_hosts check failure into the crate error type.
-///
-/// A [`russh::keys::Error::KeyChanged`] becomes the dedicated
-/// [`super::Error::HostKeyChanged`] variant after printing an OpenSSH-style
-/// warning, so a changed key is distinguishable from an unreadable or
-/// malformed known_hosts file (which stays the generic `ServerCheckFailed`).
-/// Shared by the accept-new, `KnownHostsFile`, and `DefaultKnownHostsFile`
-/// check methods so strict mode reports changed keys just as clearly.
-pub(super) fn map_known_hosts_error(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_display: &str,
-    err: russh::keys::Error,
-) -> super::Error {
-    match err {
-        russh::keys::Error::KeyChanged { line } => {
-            print_host_key_changed_warning(
-                hostname,
-                port,
-                server_public_key,
-                known_hosts_display,
-                line,
-            );
-            super::Error::HostKeyChanged {
-                host: hostname.to_string(),
-                port,
-                line,
-            }
-        }
-        e => {
-            tracing::error!("Host key verification failed for '{hostname}': {e}");
-            super::Error::ServerCheckFailed
-        }
-    }
-}
-
-/// The host as it appears in the known_hosts entry: `[host]:port` for
-/// non-standard ports, the bare hostname otherwise. Mirrors the convention
-/// `learn_known_hosts_path` writes and `check_known_hosts_path` matches.
-pub(crate) fn known_hosts_entry_name(hostname: &str, port: u16) -> String {
-    if port == 22 {
-        hostname.to_string()
-    } else {
-        format!("[{hostname}]:{port}")
-    }
+    Ok(true)
 }
 
 /// OpenSSH-style short algorithm name for user-facing messages
@@ -1332,25 +877,49 @@ pub(super) fn algorithm_display_name(key: &PublicKey) -> String {
     }
 }
 
-/// Print the loud OpenSSH-style warning for a changed host key, including the
-/// SHA256 fingerprint of the offered key, the conflicting file and line, and
-/// a remediation hint. The conflicting entry is never modified.
+/// What the user can do about the line with the other key, if the change is
+/// right.
+///
+/// The command names the entry as known_hosts records it, so that it works for
+/// other ports. Both arguments are double quoted, because zsh refuses an
+/// unquoted `[host]:port` as a pattern without a match, and because the path may
+/// contain spaces. It removes the whole line, so it is not for shared ones. There
+/// is no command if a shell would read something else than the two names.
+pub(crate) fn changed_key_remedy(host: &str, port: u16, place: Option<&KnownHostsPlace>) -> String {
+    let is_plain = |text: &str| !text.contains(['"', '$', '`', '\\', '!', '\'']);
+    match place {
+        None => "run bssh again".to_string(),
+        Some(place) if place.path == COMMAND_OUTPUT => {
+            format!("correct the output of {COMMAND_OUTPUT}")
+        }
+        Some(place) if place.is_shared => {
+            format!("correct {place}, which other hosts may use too")
+        }
+        Some(place) if !is_plain(&place.path) || !is_plain(host) => {
+            format!("remove the old entry at {place}")
+        }
+        Some(place) => format!(
+            "remove the old entry with 'ssh-keygen -f \"{}\" -R \"{}\"'",
+            place.path,
+            known_hosts_entry_name(host, port)
+        ),
+    }
+}
+
+/// Print the loud OpenSSH-style warning for a changed host key. The stored line
+/// is never modified.
 fn print_host_key_changed_warning(
     hostname: &str,
     port: u16,
     server_public_key: &PublicKey,
-    known_hosts_display: &str,
-    line: usize,
+    changed: &ChangedKey,
 ) {
     let algo = algorithm_display_name(server_public_key);
+    let stored = &changed.stored_type;
     let fingerprint = server_public_key.fingerprint(HashAlg::Sha256);
-    // The removal command names the entry as known_hosts actually records it,
-    // so it works for non-standard ports: `ssh-keygen -R hostname` matches
-    // nothing when the entry is `[hostname]:port`. Both arguments are double
-    // quoted because an unquoted `[host]:port` is an unmatched glob that zsh
-    // refuses to run ("no matches found"), and because the resolved
-    // known_hosts path may contain spaces.
-    let entry_name = known_hosts_entry_name(hostname, port);
+    let place = &changed.place;
+    let path = &place.path;
+    let remedy = changed_key_remedy(hostname, port, Some(place));
     eprintln!(
         "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
          @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
@@ -1361,10 +930,9 @@ fn print_host_key_changed_warning(
          The fingerprint for the {algo} key sent by the remote host is\n\
          {fingerprint}.\n\
          Please contact your system administrator.\n\
-         Add correct host key in {known_hosts_display} to get rid of this message.\n\
-         Offending key in {known_hosts_display}:{line}\n\
-         If the key change is expected, remove the old entry with:\n\
-         \x20 ssh-keygen -f \"{known_hosts_display}\" -R \"{entry_name}\""
+         Add correct host key in {path} to get rid of this message.\n\
+         Offending {stored} key in {place}\n\
+         If the key change is expected, {remedy}."
     );
 }
 
@@ -1383,8 +951,77 @@ fn print_process_pin_changed_warning(hostname: &str, port: u16, server_public_ke
     );
 }
 
+/// Checks of a key without a connection.
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    /// Check a key for all of `names`, and store it where it is new and `mode`
+    /// allows that. `false` if it is new with strict checking.
+    pub async fn check_names(
+        check: KeyCheck<'_>,
+        names: &[(&str, u16)],
+        write_path: Option<&str>,
+        hash: bool,
+    ) -> Result<bool, super::Error> {
+        let mut identities = Vec::new();
+        for (hostname, port) in names {
+            let verdict = check.run(hostname, *port, None)?;
+            if verdict == Verdict::New && check.mode == CheckMode::Strict {
+                return Ok(false);
+            }
+            identities.push((*hostname, *port, verdict));
+        }
+        let mut trust = HostKeyTrust::default();
+        trust
+            .stage(check, &identities, write_path, hash, LOCK_LIMIT)
+            .await?;
+        trust.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn verify_accept_new(
+        hostname: &str,
+        port: u16,
+        key: &PublicKey,
+        path: &str,
+    ) -> Result<bool, super::Error> {
+        let check = KeyCheck {
+            key,
+            files: &[path.to_string()],
+            mode: CheckMode::AcceptNew,
+        };
+        check_names(check, &[(hostname, port)], Some(path), false).await
+    }
+
+    pub async fn verify_strict(
+        hostname: &str,
+        port: u16,
+        key: &PublicKey,
+        path: &str,
+    ) -> Result<bool, super::Error> {
+        let check = KeyCheck {
+            key,
+            files: &[path.to_string()],
+            mode: CheckMode::Strict,
+        };
+        check_names(check, &[(hostname, port)], None, false).await
+    }
+
+    /// Add a line for a host.
+    pub fn record_host_key(hostname: &str, port: u16, key: &PublicKey, path: &str) {
+        use std::io::Write as _;
+
+        let name = known_hosts_entry_name(hostname, port);
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.append(true).create(true).open(path).unwrap();
+        writeln!(file, "{name} {}", key.to_openssh().unwrap()).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
     use crate::ssh::tokio_client::{ClientHandler, Error, ServerCheckMethod};
     use russh::keys::PrivateKey;
@@ -1402,8 +1039,7 @@ mod tests {
     /// This is a checked-in fixture rather than `PrivateKey::random(..,
     /// Algorithm::Rsa { .. })` because ssh-key always generates 4096-bit RSA and
     /// the pure-Rust prime search costs minutes in an unoptimized test build.
-    /// Only the public half is ever needed: both `verify_accept_new` and
-    /// `learn_known_hosts_path` take a `&PublicKey`.
+    /// Only the public half is ever needed.
     const RSA_PUBLIC_KEY_FIXTURE: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQDHQLu1Tz0J6aMlXcWUot3RKzgkfGen5V0tlCTDCmvUsqdkNZyKjbXLz725KrF8D4KZadci68LKgJ1oqyMKnjFRH40l3JMlNUQaWSo7wROStyax3cyJB+h//z9l8BB/6diq2JZk1UOl0DflsFtKc1p0KgmUhG6hY/Gu8CZQx8L1Y0N2SC1L4LRgx0gYvGt3MisAyvjl5Hah2d3GVi+PS9Jb2Ckmfrr4JQ3BEO0x4vhJWUGn2D1Nh5asTIvW/7v5k6DfkUWY8unQv5Wu/aEOC9NfuIWX8dS5mClvm8g8HVZ7gXW7zwvCq5a7cKn3IggMehzdTG1nN/dtLUCh3FTJt7iV";
 
     fn rsa_public_key() -> PublicKey {
@@ -1416,9 +1052,7 @@ mod tests {
         key
     }
 
-    /// Non-empty known_hosts lines. `learn_known_hosts_path` prefixes its
-    /// first append to a fresh file with a newline, so blank lines are not
-    /// entries.
+    /// Non-empty known_hosts lines.
     fn entry_lines(path: &Path) -> Vec<String> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -1463,6 +1097,47 @@ mod tests {
         russh::keys::PublicKeyOrCertificate::Certificate(
             builder.sign(ca).expect("signing with an ED25519 CA works"),
         )
+    }
+
+    /// A path may come from a file that others can write, and is no command.
+    #[test]
+    fn a_command_is_only_suggested_if_a_shell_reads_it_literally() {
+        let remedy = |path: &str, host: &str| {
+            let place = KnownHostsPlace {
+                path: path.into(),
+                line: 7,
+                is_shared: false,
+            };
+            changed_key_remedy(host, 2222, Some(&place))
+        };
+        assert_eq!(
+            remedy("/a b/known_hosts", "node"),
+            "remove the old entry with 'ssh-keygen -f \"/a b/known_hosts\" -R \"[node]:2222\"'"
+        );
+        for special in ["$(id)", "`id`", "a\"b", "a\\b", "a!b", "a'b"] {
+            let path = format!("/{special}/known_hosts");
+            let expected = format!("remove the old entry at {path}:7");
+            assert_eq!(remedy(&path, "node"), expected);
+            assert!(!remedy("/known_hosts", special).contains("ssh-keygen"));
+        }
+    }
+
+    #[test]
+    fn only_the_last_directory_of_a_lock_file_is_created() {
+        let folder = TempDir::new().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        create_lock_directory(Path::new("")).unwrap();
+        create_lock_directory(folder.path()).unwrap();
+        create_lock_directory(&path("new")).unwrap();
+        create_lock_directory(&path("new")).unwrap();
+        #[cfg(unix)]
+        {
+            create_lock_directory(&path("missing/new")).unwrap_err();
+            assert!(!path("missing").exists());
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = path("new").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
     }
 
     #[tokio::test]
@@ -1533,10 +1208,10 @@ mod tests {
         let result =
             verify_accept_new("node1.example.com", 22, imposter.public_key(), &path_str).await;
         match result {
-            Err(Error::HostKeyChanged { host, port, line }) => {
+            Err(Error::HostKeyChanged { host, port, place }) => {
                 assert_eq!(host, "node1.example.com");
                 assert_eq!(port, 22);
-                assert!(line > 0);
+                assert_eq!(place.unwrap().path, path_str);
             }
             other => panic!("expected HostKeyChanged, got {other:?}"),
         }
@@ -1559,18 +1234,13 @@ mod tests {
         let recorded = entry_lines(&path);
         assert_eq!(recorded.len(), 1, "the ED25519 key must be pinned first");
 
-        // The host is pinned, just not with an RSA key, and russh's checker
-        // reports a changed key only when the algorithms match. This case used
-        // to be indistinguishable from a first use, so the offered key was
-        // appended next to the existing entry and accepted, which let an
-        // attacker who advertises support for only an algorithm the real host
-        // has not used yet bypass pinning entirely.
+        // The host is known, just not with an RSA key, so the key is not new.
         let result = verify_accept_new("node1.example.com", 22, &rsa_public_key(), &path_str).await;
         match result {
-            Err(Error::HostKeyChanged { host, port, line }) => {
+            Err(Error::HostKeyChanged { host, port, place }) => {
                 assert_eq!(host, "node1.example.com");
                 assert_eq!(port, 22);
-                assert!(line > 0);
+                assert_eq!(place.unwrap().path, path_str);
             }
             other => {
                 panic!("expected HostKeyChanged for an alternate-algorithm key, got {other:?}")
@@ -1593,11 +1263,7 @@ mod tests {
         // Two ED25519 entries for one host: a stale key kept beside the rotated
         // one. OpenSSH's `check_key_in_hostkeys` returns HOST_OK as soon as
         // *any* key recorded for the host matches, so both of these keys
-        // verify. russh's `check_known_hosts_path` instead collects its
-        // per-line results with `collect::<Result<Vec<bool>, _>>()`, so a
-        // non-matching same-algorithm entry short-circuits the whole check into
-        // `Err(KeyChanged)` no matter which line holds the matching key. That
-        // is why the entries are looked up directly here.
+        // verify.
         std::fs::write(
             &path,
             format!(
@@ -1664,10 +1330,7 @@ mod tests {
 
         // Cluster-style known_hosts: one comma-separated line pins a shared key
         // for every node, and a later line pins node2's own key. OpenSSH
-        // matches the host against both lines and accepts either key. The old
-        // `check_known_hosts_path` call rejected this layout with the
-        // man-in-the-middle banner, and pointed at the shared line rather than
-        // at any entry that actually conflicted.
+        // matches the host against both lines and accepts either key.
         std::fs::write(
             &path,
             format!(
@@ -1692,15 +1355,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_accept_new_conflict_reports_same_algorithm_line() {
+    async fn test_accept_new_conflict_reports_the_last_line() {
         let (_dir, path, path_str) = temp_known_hosts();
         let stale = generate_key();
         let imposter = generate_key();
 
-        // An RSA entry precedes the stale ED25519 one. OpenSSH names the key of
-        // the same type as the offending one, so the banner must point at line
-        // 2 rather than at the host's first entry, which is a key the operator
-        // would then be told to delete for no reason.
+        // As in OpenSSH, the last line with another key is the offending one.
         std::fs::write(
             &path,
             format!(
@@ -1716,12 +1376,13 @@ mod tests {
         let result =
             verify_accept_new("node1.example.com", 22, imposter.public_key(), &path_str).await;
         match result {
-            Err(Error::HostKeyChanged { host, port, line }) => {
+            Err(Error::HostKeyChanged { host, port, place }) => {
                 assert_eq!(host, "node1.example.com");
                 assert_eq!(port, 22);
                 assert_eq!(
-                    line, 2,
-                    "the same-algorithm entry must be reported as the offending one"
+                    place.unwrap().line,
+                    2,
+                    "the last entry must be reported as the offending one"
                 );
             }
             other => panic!("expected HostKeyChanged, got {other:?}"),
@@ -1734,7 +1395,7 @@ mod tests {
         );
     }
 
-    /// russh does not count comments, but editors and `ssh-keygen -F` do.
+    /// All lines count, as in editors and `ssh-keygen -F`.
     #[tokio::test]
     async fn test_conflict_line_counts_comments_and_empty_lines() {
         let (_dir, path, path_str) = temp_known_hosts();
@@ -1750,10 +1411,12 @@ mod tests {
             std::fs::write(&path, format!("{before}node1.example.com {entry}\n# end\n")).unwrap();
             let key = imposter.public_key();
             let accept_new = verify_accept_new("node1.example.com", 22, key, &path_str).await;
-            let strict = verify_known_hosts_file("node1.example.com", 22, key, &path_str);
+            let strict = verify_strict("node1.example.com", 22, key, &path_str).await;
             for result in [accept_new, strict] {
                 match result {
-                    Err(Error::HostKeyChanged { line, .. }) => assert_eq!(line, expected),
+                    Err(Error::HostKeyChanged { place, .. }) => {
+                        assert_eq!(place.unwrap().line, expected);
+                    }
                     other => panic!("expected HostKeyChanged, got {other:?}"),
                 }
             }
@@ -1776,16 +1439,13 @@ mod tests {
         )
         .unwrap();
 
-        // russh's own parser reads "@revoked" as the literal host list, so
-        // without marker handling this offered key would look like an
-        // ordinary first use and get recorded and accepted.
         let result =
             verify_accept_new("node1.example.com", 22, revoked.public_key(), &path_str).await;
         match result {
-            Err(Error::HostKeyRevoked { host, port, line }) => {
+            Err(Error::HostKeyRevoked { host, port, place }) => {
                 assert_eq!(host, "node1.example.com");
                 assert_eq!(port, 22);
-                assert_eq!(line, 1);
+                assert_eq!((place.path, place.line), (path_str.clone(), 1));
             }
             other => panic!("expected HostKeyRevoked, got {other:?}"),
         }
@@ -2005,13 +1665,7 @@ mod tests {
         let (_dir, _path, path_str) = temp_known_hosts();
         let key = generate_key();
 
-        russh::keys::known_hosts::learn_known_hosts_path(
-            "node1.example.com",
-            22,
-            key.public_key(),
-            &path_str,
-        )
-        .unwrap();
+        record_host_key("node1.example.com", 22, key.public_key(), &path_str);
 
         let mut handler = ClientHandler::new(
             "NODE1.example.com".to_string(),
@@ -2041,10 +1695,10 @@ mod tests {
         let result =
             verify_accept_new("node1.example.com", 2222, imposter.public_key(), &path_str).await;
         match result {
-            Err(Error::HostKeyChanged { host, port, line }) => {
+            Err(Error::HostKeyChanged { host, port, place }) => {
                 assert_eq!(host, "node1.example.com");
                 assert_eq!(port, 2222, "the error must carry the connection port");
-                assert!(line > 0);
+                assert_eq!(place.unwrap().path, path_str);
             }
             other => panic!("expected HostKeyChanged, got {other:?}"),
         }
@@ -2078,9 +1732,7 @@ mod tests {
         );
     }
 
-    /// The race fix in `probe_known_hosts_path` re-inspects a path that
-    /// appeared between `metadata` and `symlink_metadata`; a genuinely dangling
-    /// symlink must still fail closed and must not be written through.
+    /// A dangling symlink must fail closed and must not be written through.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_accept_new_dangling_symlink_known_hosts_fails_closed() {
@@ -2092,7 +1744,7 @@ mod tests {
         let result = verify_accept_new("node1.example.com", 22, key.public_key(), &path_str).await;
 
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "a dangling known_hosts symlink must be refused, got {result:?}"
         );
         assert!(
@@ -2124,9 +1776,18 @@ mod tests {
         let result =
             verify_accept_new("node1.example.com", 22, imposter.public_key(), &path_str).await;
         assert!(
-            matches!(result, Err(Error::HostKeyChanged { line: 0, .. })),
+            matches!(result, Err(Error::HostKeyChanged { place: None, .. })),
             "a key appended by another process must not override this process's existing pin, got {result:?}"
         );
+    }
+
+    async fn accept_new_in_memory(key: &PublicKey) -> Result<bool, Error> {
+        let check = KeyCheck {
+            key,
+            files: &[],
+            mode: CheckMode::AcceptNew,
+        };
+        check_names(check, &[("memory-only.example.com", 22)], None, false).await
     }
 
     #[tokio::test]
@@ -2134,14 +1795,12 @@ mod tests {
         let original = generate_key();
         let imposter = generate_key();
 
-        let result =
-            verify_accept_new_in_memory("memory-only.example.com", 22, original.public_key()).await;
+        let result = accept_new_in_memory(original.public_key()).await;
         assert!(matches!(result, Ok(true)));
 
-        let result =
-            verify_accept_new_in_memory("memory-only.example.com", 22, imposter.public_key()).await;
+        let result = accept_new_in_memory(imposter.public_key()).await;
         assert!(
-            matches!(result, Err(Error::HostKeyChanged { line: 0, .. })),
+            matches!(result, Err(Error::HostKeyChanged { place: None, .. })),
             "process-only accept-new must reject a changed key in the same run, got {result:?}"
         );
     }
@@ -2156,7 +1815,7 @@ mod tests {
 
         let result = verify_accept_new("node1.example.com", 22, key.public_key(), &path_str).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "an existing non-file known_hosts path must fail closed, got {result:?}"
         );
     }
@@ -2169,37 +1828,57 @@ mod tests {
         let path_str = path.to_str().unwrap().to_string();
         let key = generate_key();
 
-        let result = verify_known_hosts_file("node1.example.com", 22, key.public_key(), &path_str);
+        let result = verify_strict("node1.example.com", 22, key.public_key(), &path_str).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "strict mode must fail closed for an existing non-file known_hosts path, got {result:?}"
         );
     }
 
-    #[test]
-    fn test_known_hosts_file_lock_blocks_independent_handles() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
+    #[tokio::test]
+    async fn test_known_hosts_file_lock_blocks_independent_handles() {
         let (_dir, _path, path_str) = temp_known_hosts();
-        let first = acquire_known_hosts_file_lock(&path_str).expect("lock must be acquired");
-        let (tx, rx) = mpsc::channel();
-        let path_for_thread = path_str.clone();
-
-        let handle = std::thread::spawn(move || {
-            let _second = acquire_known_hosts_file_lock(&path_for_thread)
-                .expect("second lock must eventually be acquired");
-            tx.send(()).unwrap();
-        });
-
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "the second independent file handle must wait while the first lock is held"
-        );
+        let lock = |limit| lock_known_hosts_file(&path_str, Instant::now(), limit);
+        let first = lock(LOCK_LIMIT).await.expect("lock must be acquired");
+        let mut second = std::pin::pin!(lock(LOCK_LIMIT));
+        tokio::select! {
+            _ = &mut second => panic!("the second file handle must wait for the first"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
         drop(first);
-        rx.recv_timeout(Duration::from_secs(2))
+        second
+            .await
             .expect("the second lock must acquire after the first is released");
-        handle.join().unwrap();
+    }
+
+    /// The hosts of a run share the wait. A lock that gets free is used at once.
+    #[tokio::test]
+    async fn test_known_hosts_file_lock_wait_has_a_limit() {
+        let (_dir, _path, path_str) = temp_known_hosts();
+        let lock = |start, limit| lock_known_hosts_file(&path_str, start, limit);
+        let start = Instant::now();
+        let first = lock(start, LOCK_LIMIT).await.unwrap();
+        let limit = Duration::from_millis(1500);
+        let error = lock(start, limit).await.err().unwrap();
+        assert!(
+            error.contains("known_hosts.lock within 1 seconds"),
+            "{error}"
+        );
+        assert!(start.elapsed() >= limit);
+
+        let error = lock(Instant::now(), limit).await.err().unwrap();
+        assert!(error.ends_with("known_hosts.lock"), "{error}");
+        drop(first);
+        lock(start, Duration::ZERO).await.unwrap();
+    }
+
+    #[test]
+    fn the_lock_limit_is_below_the_connect_timeout() {
+        let limit = |seconds| lock_limit(Some(Duration::from_secs(seconds)));
+        assert_eq!(lock_limit(None), LOCK_LIMIT);
+        assert_eq!(limit(30), LOCK_LIMIT);
+        assert_eq!(limit(u64::MAX), LOCK_LIMIT);
+        assert_eq!(limit(6), Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -2278,36 +1957,6 @@ mod tests {
     }
 
     #[test]
-    fn test_map_known_hosts_error_distinguishes_key_changed() {
-        let key = generate_key();
-
-        let err = map_known_hosts_error(
-            "node1.example.com",
-            22,
-            key.public_key(),
-            "/tmp/known_hosts",
-            russh::keys::Error::KeyChanged { line: 7 },
-        );
-        match err {
-            Error::HostKeyChanged { host, port, line } => {
-                assert_eq!(host, "node1.example.com");
-                assert_eq!(port, 22);
-                assert_eq!(line, 7);
-            }
-            other => panic!("expected HostKeyChanged, got {other:?}"),
-        }
-
-        let err = map_known_hosts_error(
-            "node1.example.com",
-            22,
-            key.public_key(),
-            "/tmp/known_hosts",
-            russh::keys::Error::KeyIsCorrupt,
-        );
-        assert!(matches!(err, Error::ServerCheckFailed));
-    }
-
-    #[test]
     fn test_known_hosts_entry_name_forms() {
         assert_eq!(known_hosts_entry_name("host", 22), "host");
         assert_eq!(known_hosts_entry_name("host", 2222), "[host]:2222");
@@ -2347,13 +1996,7 @@ mod tests {
         let original = generate_key();
         let imposter = generate_key();
 
-        russh::keys::known_hosts::learn_known_hosts_path(
-            "node1.example.com",
-            22,
-            original.public_key(),
-            &path_str,
-        )
-        .unwrap();
+        record_host_key("node1.example.com", 22, original.public_key(), &path_str);
 
         let mut handler = handler_for(ServerCheckMethod::KnownHostsFile(path_str.clone()));
         let result = handler
@@ -2436,10 +2079,9 @@ mod tests {
         let key = generate_key();
         let over_long = "a".repeat(300);
 
-        // `learn_known_hosts_path` writes the hostname into the entry with no
-        // escaping at all, and russh's parser splits on ' ', treats ',' as the
-        // host-list separator, skips any line starting with '#', and reads a
-        // leading '|1|' as a hashed host. None of these hostnames survives that
+        // The hostname goes into the entry without escaping, a blank ends the
+        // host field, ',' separates its names, a line that begins with '#' is a
+        // comment, and '|1|' begins a hashed name. None of these hostnames survives that
         // round trip, so recording one is worse than refusing to connect.
         let unrecordable = [
             // The dangerous one: the embedded newline ends the forged entry and
@@ -2448,12 +2090,12 @@ mod tests {
             // connection to node1 then trusts the attacker's key or is refused
             // as a changed key.
             "victim]:2200 ssh-ed25519 AAAA\n[node1",
-            // A space makes russh read `plaintext` as the key field, which then
+            // A space makes `plaintext` the key type, which then
             // fails to parse, so the host stays permanently unconnectable with
             // only a generic "Server check failed".
             "evil.example.com plaintext",
             "evil.example.com\tplaintext",
-            // russh skips a line whose first byte is '#', so the entry can
+            // A line whose first byte is '#' is a comment, so the entry can
             // never match again: every connection is a fresh first use that
             // accepts whatever key is offered and appends yet another entry,
             // growing the file without bound.
@@ -2461,7 +2103,7 @@ mod tests {
             // A comma writes a host list, silently pinning one server's key for
             // every name in it.
             "node1,node2",
-            // A leading '|' is how russh spells a hashed host field.
+            // '|1|' begins a hashed name.
             "node1|node2",
             // OpenSSH reads this as a pattern and would match hosts the entry
             // was never meant to cover.
@@ -2474,7 +2116,7 @@ mod tests {
             let (_dir, path, path_str) = temp_known_hosts();
             let result = verify_accept_new(hostname, 2200, key.public_key(), &path_str).await;
             assert!(
-                matches!(result, Err(Error::ServerCheckFailed)),
+                matches!(result, Err(Error::HostKeyRefused(_))),
                 "hostname {hostname:?} must be refused, got {result:?}"
             );
             assert!(
@@ -2532,7 +2174,7 @@ mod tests {
         );
         let result = handler.verify_server_key(&host_key(key.public_key())).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "strict mode must refuse an unrecordable hostname, got {result:?}"
         );
     }
@@ -2660,7 +2302,7 @@ mod tests {
         let mut handler = handler_for(ServerCheckMethod::AcceptNewKnownHostsFile(path_str));
         let result = handler.verify_server_key(&cert).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "a trusted CA must not accept a certificate for another principal, got {result:?}"
         );
     }
@@ -2954,181 +2596,9 @@ mod tests {
     }
 }
 
-/// Match a known_hosts host field against `identity` with OpenSSH
-/// semantics: comma-separated globs, hashed `|1|` entries, and `!pattern`
-/// negations that veto an otherwise positive match.
-pub(super) fn command_host_field_matches(host_field: &str, identity: &str) -> bool {
-    let mut positive = false;
-    for raw_pattern in host_field.split(',') {
-        let raw_pattern = raw_pattern.trim();
-        let (negated, pattern) = match raw_pattern.strip_prefix('!') {
-            Some(pattern) => (true, pattern),
-            None => (false, raw_pattern),
-        };
-        let matches = if pattern.starts_with("|1|") {
-            super::hostkey_rotation::host_pattern_matches(pattern, identity)
-        } else {
-            glob_match(identity, pattern)
-        };
-        if matches && negated {
-            return false;
-        }
-        positive |= matches;
-    }
-    positive
-}
-
-/// Parse bounded KnownHostsCommand output without creating a temporary trust file.
-pub(super) fn lookup_known_host_data(
-    data: &str,
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-) -> Result<KnownHostLookup, super::Error> {
-    // OpenSSH canonicalizes hostnames before hashing them. Plain patterns are
-    // case-insensitive already, but hashed patterns compare their HMAC bytes,
-    // so use the same canonical identity for command-provided entries too.
-    let identity = known_hosts_entry_name(&hostname.to_ascii_lowercase(), port);
-    let mut recorded = Vec::new();
-    for (index, line) in data.lines().enumerate() {
-        let line_number = index + 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let fields = trimmed.split_whitespace().collect::<Vec<_>>();
-        let (host_field, declared_algorithm, encoded_key) =
-            if fields.first().is_some_and(|field| field.starts_with('@')) {
-                if fields.first() != Some(&"@revoked") || fields.len() < 4 {
-                    continue;
-                }
-                (fields[1], fields[2], fields[3])
-            } else {
-                if fields.len() < 3 {
-                    if fields
-                        .first()
-                        .is_some_and(|host| command_host_field_matches(host, &identity))
-                    {
-                        return Err(super::Error::KnownHostsCommandFailed {
-                            reason: format!("malformed matching output line {line_number}"),
-                        });
-                    }
-                    continue;
-                }
-                (fields[0], fields[1], fields[2])
-            };
-        if !command_host_field_matches(host_field, &identity) {
-            continue;
-        }
-        let key = russh::keys::parse_public_key_base64(encoded_key).map_err(|error| {
-            super::Error::KnownHostsCommandFailed {
-                reason: format!("invalid key on output line {line_number}: {error}"),
-            }
-        })?;
-        validate_declared_key_algorithm(declared_algorithm, &key, line_number)?;
-        if fields.first() == Some(&"@revoked") && key == *server_public_key {
-            return Err(super::Error::HostKeyRevoked {
-                host: hostname.to_string(),
-                port,
-                line: line_number,
-            });
-        }
-        recorded.push((line_number, key));
-    }
-
-    if recorded.iter().any(|(_, key)| key == server_public_key) {
-        return Ok(KnownHostLookup::Match);
-    }
-    let offending = recorded
-        .iter()
-        .find(|(_, key)| key.algorithm() == server_public_key.algorithm())
-        .or_else(|| recorded.first());
-    Ok(match offending {
-        Some((line, _)) => KnownHostLookup::Conflict { line: *line },
-        None => KnownHostLookup::Unknown,
-    })
-}
-
-pub(super) fn known_host_algorithms_data(
-    data: &str,
-    hostname: &str,
-    port: u16,
-) -> Result<Vec<ssh_key::Algorithm>, super::Error> {
-    let identity = known_hosts_entry_name(&hostname.to_ascii_lowercase(), port);
-    let mut algorithms = Vec::new();
-    for (index, line) in data.lines().enumerate() {
-        let line_number = index + 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let fields = trimmed.split_whitespace().collect::<Vec<_>>();
-        if fields.first().is_some_and(|field| field.starts_with('@')) {
-            continue;
-        }
-        if fields.len() < 3 || !command_host_field_matches(fields[0], &identity) {
-            continue;
-        }
-        let key = russh::keys::parse_public_key_base64(fields[2]).map_err(|error| {
-            super::Error::KnownHostsCommandFailed {
-                reason: format!("invalid key on ORDER output line {line_number}: {error}"),
-            }
-        })?;
-        validate_declared_key_algorithm(fields[1], &key, line_number)?;
-        let algorithm = key.algorithm();
-        if !algorithms.contains(&algorithm) {
-            algorithms.push(algorithm);
-        }
-    }
-    Ok(algorithms)
-}
-
-fn validate_declared_key_algorithm(
-    declared: &str,
-    key: &PublicKey,
-    line_number: usize,
-) -> Result<(), super::Error> {
-    let algorithm = key.algorithm();
-    let actual = algorithm.as_str();
-    if declared == actual {
-        Ok(())
-    } else {
-        Err(super::Error::KnownHostsCommandFailed {
-            reason: format!(
-                "key algorithm mismatch on output line {line_number}: declared '{declared}', decoded '{actual}'"
-            ),
-        })
-    }
-}
-
-#[cfg(test)]
-pub(super) async fn verify_accept_new(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) -> Result<bool, super::Error> {
-    verify_accept_new_with_hash(hostname, port, server_public_key, known_hosts_path, false).await
-}
-
-#[cfg(test)]
-fn record_host_key(
-    hostname: &str,
-    port: u16,
-    server_public_key: &PublicKey,
-    known_hosts_path: &str,
-) {
-    record_host_identities_atomically(
-        &[(hostname, port)],
-        server_public_key,
-        known_hosts_path,
-        false,
-    )
-    .unwrap();
-}
-
 #[cfg(test)]
 mod policy_extension_tests {
+    use super::test_support::*;
     use super::*;
     use russh::keys::{Algorithm, PrivateKey};
     use tempfile::tempdir;
@@ -3146,26 +2616,39 @@ mod policy_extension_tests {
         let path = directory.path().join("known_hosts");
         let offered = key();
 
-        assert!(
-            verify_accept_new_with_hash(
-                "hash.example",
-                2222,
-                &offered,
-                &path.to_string_lossy(),
-                true,
-            )
-            .await
-            .unwrap()
-        );
+        let path = path.to_string_lossy().into_owned();
+        let check = KeyCheck {
+            key: &offered,
+            files: std::slice::from_ref(&path),
+            mode: CheckMode::AcceptNew,
+        };
+        let names = [("hash.example", 2222)];
+        assert!(check_names(check, &names, Some(&path), true).await.unwrap());
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.starts_with("|1|"));
         assert!(!contents.contains("hash.example"));
         assert!(
-            verify_known_hosts_file("hash.example", 2222, &offered, &path.to_string_lossy(),)
+            verify_strict("hash.example", 2222, &offered, &path)
+                .await
                 .unwrap()
         );
     }
+
+    fn check_output(output: &str, hostname: &str, key: &PublicKey) -> Result<Verdict, String> {
+        let check = KeyCheck {
+            key,
+            files: &[],
+            mode: CheckMode::Strict,
+        };
+        let result = check.run(hostname, 22, Some(output.as_bytes()));
+        result.map_err(|error| error.to_string())
+    }
+
+    const BY_COMMAND: Result<Verdict, String> = Ok(Verdict::Known {
+        file: None,
+        without_port: false,
+    });
 
     #[test]
     fn command_output_honors_wildcards_negation_and_revocation() {
@@ -3173,61 +2656,44 @@ mod policy_extension_tests {
         let openssh = offered.to_openssh().unwrap();
         let wildcard = format!("*.example,!blocked.example {openssh}\n");
         assert_eq!(
-            lookup_known_host_data(&wildcard, "node.example", 22, &offered).unwrap(),
-            KnownHostLookup::Match
+            check_output(&wildcard, "node.example", &offered),
+            BY_COMMAND
         );
         assert_eq!(
-            lookup_known_host_data(&wildcard, "blocked.example", 22, &offered).unwrap(),
-            KnownHostLookup::Unknown
+            check_output(&wildcard, "blocked.example", &offered),
+            Ok(Verdict::New)
         );
 
         let revoked = format!("@revoked node.example {openssh}\n");
-        assert!(matches!(
-            lookup_known_host_data(&revoked, "node.example", 22, &offered),
-            Err(super::super::Error::HostKeyRevoked { .. })
-        ));
+        let error = check_output(&revoked, "node.example", &offered).unwrap_err();
+        assert!(error.contains("revoked") && error.contains("KnownHostsCommand:1"));
     }
 
     #[test]
     fn command_output_canonicalizes_hashed_hostnames_and_aliases() {
-        let pinned = key();
-        let changed = key();
-        let hashed = super::super::hostkey_rotation::hash_host_pattern("node.example").unwrap();
+        let (pinned, changed) = (key(), key());
+        let hashed = super::super::known_hosts_file::hash_host_name("node.example").unwrap();
         let output = format!("{hashed} {}\n", pinned.to_openssh().unwrap());
-
-        assert_eq!(
-            lookup_known_host_data(&output, "Node.Example", 22, &pinned).unwrap(),
-            KnownHostLookup::Match
-        );
-        assert!(matches!(
-            lookup_known_host_data(&output, "NODE.EXAMPLE", 22, &changed).unwrap(),
-            KnownHostLookup::Conflict { .. }
-        ));
-        assert_eq!(
-            known_host_algorithms_data(&output, "Node.Example", 22).unwrap(),
-            [pinned.algorithm()]
-        );
+        assert_eq!(check_output(&output, "Node.Example", &pinned), BY_COMMAND);
+        let error = check_output(&output, "NODE.EXAMPLE", &changed).unwrap_err();
+        assert!(error.contains("has changed") && error.contains("KnownHostsCommand:1"));
     }
 
     #[test]
-    fn command_output_rejects_declared_algorithm_mismatch() {
+    fn command_output_with_an_unusable_key_is_refused() {
         let offered = key();
         let encoded = offered.to_openssh().unwrap();
         let blob = encoded.split_whitespace().nth(1).unwrap();
-        let malicious = format!("node.example ssh-rsa {blob}\n");
-
-        assert!(matches!(
-            lookup_known_host_data(&malicious, "node.example", 22, &offered),
-            Err(super::super::Error::KnownHostsCommandFailed { .. })
-        ));
-        assert!(matches!(
-            known_host_algorithms_data(&malicious, "node.example", 22),
-            Err(super::super::Error::KnownHostsCommandFailed { .. })
-        ));
-        assert!(matches!(
-            lookup_known_host_data("node.example ssh-ed25519\n", "node.example", 22, &offered),
-            Err(super::super::Error::KnownHostsCommandFailed { .. })
-        ));
+        for output in [
+            format!("node.example ssh-rsa {blob}\n"),
+            "node.example ssh-ed25519\n".to_string(),
+        ] {
+            let error = check_output(&output, "node.example", &offered).unwrap_err();
+            assert!(
+                error.contains("KnownHostsCommand:1 cannot be used"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3240,10 +2706,14 @@ mod policy_extension_tests {
             let paths = vec![path_string.clone()];
             let offered = key();
 
-            learn_accept_all_identities_files_with_hash(
+            let check = KeyCheck {
+                key: &offered,
+                files: &paths,
+                mode: CheckMode::NoCheck,
+            };
+            check_names(
+                check,
                 &[("node.example", 22)],
-                &offered,
-                &paths,
                 Some(&path_string),
                 hash_known_hosts,
             )
@@ -3253,13 +2723,21 @@ mod policy_extension_tests {
             let learned = std::fs::read_to_string(&path).unwrap();
             assert_eq!(learned.lines().count(), 2);
             assert!(learned.starts_with("something\n"));
-            assert!(verify_known_hosts_file("node.example", 22, &offered, &path_string).unwrap());
+            assert!(
+                verify_strict("node.example", 22, &offered, &path_string)
+                    .await
+                    .unwrap()
+            );
 
             let changed = key();
-            learn_accept_all_identities_files_with_hash(
+            let check = KeyCheck {
+                key: &changed,
+                files: &paths,
+                mode: CheckMode::NoCheck,
+            };
+            check_names(
+                check,
                 &[("node.example", 22)],
-                &changed,
-                &paths,
                 Some(&path_string),
                 hash_known_hosts,
             )

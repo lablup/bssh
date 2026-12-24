@@ -388,12 +388,10 @@ impl InteractiveCommand {
             .as_ref()
             .is_some_and(|policy| policy.forward_agent)
         {
-            Some(
-                client
-                    .request_agent_forwarding(&channel)
-                    .await
-                    .context("Failed to request SSH agent forwarding")?,
-            )
+            client
+                .request_agent_forwarding(&channel)
+                .await
+                .context("Failed to request SSH agent forwarding")?
         } else {
             None
         };
@@ -1059,7 +1057,7 @@ Host effective-alpha
         let error = SshError::HostKeyChanged {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 3,
+            place: Some(crate::ssh::tokio_client::KnownHostsPlace::for_test()),
         };
         assert!(
             !is_auth_error_for_password_fallback(&error),
@@ -1074,7 +1072,7 @@ Host effective-alpha
         let error = SshError::HostKeyRevoked {
             host: "node1.example.com".to_string(),
             port: 22,
-            line: 3,
+            place: crate::ssh::tokio_client::KnownHostsPlace::for_test(),
         };
         assert!(
             !is_auth_error_for_password_fallback(&error),

@@ -83,10 +83,21 @@ pub(crate) async fn save_outputs(
     let timestamp = jiff::ZonedDateTime::now()
         .strftime("%Y%m%d_%H%M%S")
         .to_string();
+    save_outputs_at(&timestamp, results, partial, output_dir, command).await
+}
+
+/// [`save_outputs`] with the time for the file names.
+async fn save_outputs_at(
+    timestamp: &str,
+    results: &[ExecutionResult],
+    partial: &[PartialOutput],
+    output_dir: &Path,
+    command: &str,
+) -> SavedOutputs {
     let mut files = Files {
         output_dir,
         command,
-        timestamp: &timestamp,
+        timestamp,
         number: 1,
         report: format!(
             "\n{} {} {:?}\n\n",

@@ -102,7 +102,7 @@ pub(super) fn route(config: &SshConfig, jump_hosts: &[JumpHost]) -> Result<Vec<H
 /// get it. The reasons for the exceptions:
 ///
 /// - Without `BatchMode yes`, a script would wait for an answer.
-/// - Without `StrictHostKeyChecking yes`, a jump host would be checked less.
+/// - Without `StrictHostKeyChecking yes` or `ask`, a jump host would be checked less.
 ///   Other values could make the check weaker than ssh_config says.
 /// - Existing logins through a bastion depend on the identities.
 /// - The transport options concern the connection and cannot weaken the check of
@@ -158,6 +158,16 @@ pub(super) fn find_config(config: &SshConfig, target: &Target) -> Result<SshHost
     if let Some(given) = given {
         revoke_also(&mut found.revoked_host_keys, given);
     }
+    // `ask` is stricter than all other values but `yes`.
+    let mode = |value: Option<&str>| {
+        value.and_then(|value| StrictHostKeyChecking::from_config_value(value).ok())
+    };
+    let given = command_line(config, |block| block.strict_host_key_checking.as_deref());
+    if mode(given) == Some(StrictHostKeyChecking::Ask)
+        && mode(found.strict_host_key_checking.as_deref()) != Some(StrictHostKeyChecking::Yes)
+    {
+        found.strict_host_key_checking = given.map(str::to_owned);
+    }
     Ok(found)
 }
 
@@ -203,7 +213,7 @@ pub struct DestinationHostKeyOptions {
     pub(crate) global_known_hosts_file: Vec<String>,
     /// `-o KnownHostsCommand` names a command.
     pub(crate) known_hosts_command: bool,
-    /// `-o StrictHostKeyChecking` has a value other than `yes`.
+    /// `-o StrictHostKeyChecking` has a value other than `yes` and `ask`.
     pub(crate) weaker_mode: bool,
     /// Nothing sets `StrictHostKeyChecking` for the jump host.
     pub(crate) jump_host_has_default_mode: bool,
@@ -229,7 +239,8 @@ pub(super) fn destination_host_key_options(
             .is_some_and(|command| !command.eq_ignore_ascii_case("none")),
         weaker_mode: command_line(config, |block| block.strict_host_key_checking.as_deref())
             .is_some_and(|value| {
-                StrictHostKeyChecking::from_config_value(value) != Ok(StrictHostKeyChecking::Yes)
+                !StrictHostKeyChecking::from_config_value(value)
+                    .is_ok_and(StrictHostKeyChecking::is_strict)
             }),
         ..Default::default()
     }

@@ -106,6 +106,7 @@ struct Connection {
     client: russh::client::Handle<ClientHandler>,
     verified_key: Arc<Mutex<Option<russh::keys::PublicKey>>>,
     rotation_allowed: Arc<AtomicBool>,
+    info: ConnectionInfoState,
 }
 
 impl Connection {
@@ -155,6 +156,7 @@ impl Connection {
             ClientHandler::new_with_policy("rekey.example".into(), address, alias, policy);
         let verified_key = Arc::clone(&handler.verified_server_key);
         let rotation_allowed = Arc::clone(&handler.rotation_allowed);
+        let info = handler.connection_info.clone();
         let client_config = Arc::new(SshConnectionConfig::new().to_russh_config());
         let mut client = russh::client::connect(client_config, address, handler)
             .await
@@ -166,6 +168,7 @@ impl Connection {
             client,
             verified_key,
             rotation_allowed,
+            info,
         };
         connection.client.channel_open_session().await.unwrap();
         assert_eq!(connection.checks(), 1);
@@ -265,11 +268,7 @@ async fn an_unknown_host_key_ends_the_connection() {
         connection.change_key(&key, Vec::new());
         let error = connection.refusal().await;
         assert!(
-            matches!(
-                error,
-                super::super::Error::ServerCheckFailed
-                    | super::super::Error::SshError(russh::Error::UnknownKey)
-            ),
+            matches!(error, super::super::Error::HostKeyUnknown { .. }),
             "{error:?}"
         );
     }
@@ -301,6 +300,20 @@ async fn a_conflicting_host_key_is_not_saved_as_a_new_one() {
         connection.verified(),
         Some(first.public_key().key_data().clone())
     );
+}
+
+/// `UpdateHostKeys` needs a key that was known before or that the user confirmed.
+#[tokio::test]
+async fn a_key_that_is_accepted_unseen_does_not_vouch_for_others() {
+    let first = ed25519();
+    let connection = Connection::start_with(&first, |_, known_hosts| {
+        std::fs::remove_file(&known_hosts).unwrap();
+        ServerCheckMethod::AcceptNewKnownHostsFile(known_hosts)
+    })
+    .await;
+    let path = connection.directory.path().join("known_hosts");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), known(&first));
+    assert!(!connection.rotation_allowed.load(Ordering::Acquire));
 }
 
 #[tokio::test]
@@ -336,6 +349,99 @@ async fn an_unknown_host_key_is_saved_if_new_ones_are_accepted() {
     connection.change_key(&second, Vec::new());
     connection.assert_accepted().await;
     assert_eq!(connection.known_hosts(), known(&second));
+}
+
+/// Nobody can be asked in the middle of a connection. A key that the files know
+/// needs no question.
+#[tokio::test]
+async fn an_unknown_host_key_ends_the_connection_if_it_needs_an_answer() {
+    let (first, second) = (ed25519(), ed25519());
+    let both = known(&first) + &known(&second);
+    for (content, is_accepted) in [("", false), (&both, true)] {
+        let mut connection =
+            Connection::start_with(&first, |_, path| ServerCheckMethod::AskKnownHostsFiles {
+                files: vec![path.clone()],
+                write_path: Some(path),
+            })
+            .await;
+        connection.write("known_hosts", content);
+        connection.change_key(&second, Vec::new());
+        if is_accepted {
+            connection.assert_accepted().await;
+            assert_eq!(connection.known_hosts(), content);
+            continue;
+        }
+        assert!(connection.rekey().await.is_err());
+        assert_eq!(connection.known_hosts(), content);
+        assert_eq!(
+            connection.verified(),
+            Some(first.public_key().key_data().clone())
+        );
+        let error = connection.refusal().await;
+        assert!(
+            matches!(error, super::super::Error::HostKeyNotConfirmed { .. }),
+            "{error:?}"
+        );
+    }
+}
+
+/// `StrictHostKeyChecking no` goes on with another key, but not as before, and
+/// neither stores nor replaces a key.
+#[tokio::test]
+async fn a_changed_host_key_limits_the_connection_without_a_check() {
+    let (first, second) = (ed25519(), ed25519());
+    for exits_on_failure in [false, true] {
+        let mut connection = Connection::start_with(&first, |policy, path| {
+            policy.known_hosts_paths = vec![path];
+            policy.fails_without_forwarding = exits_on_failure;
+            ServerCheckMethod::NoCheck
+        })
+        .await;
+        assert!(!connection.info.has_changed_key());
+        connection.change_key(&second, Vec::new());
+        let before = connection.known_hosts();
+        if exits_on_failure {
+            let error = connection.refusal().await;
+            assert!(
+                matches!(error, super::super::Error::HostKeyChanged { .. }),
+                "{error:?}"
+            );
+            continue;
+        }
+        connection.assert_accepted().await;
+        assert!(connection.info.has_changed_key());
+        assert_eq!(connection.known_hosts(), before);
+    }
+}
+
+/// The later exchanges use the same matcher as the first one: every form of a
+/// name counts, and a line that is no use for the host is no reason.
+#[tokio::test]
+async fn a_later_host_key_is_compared_with_every_form_of_a_line() {
+    let (first, second) = (ed25519(), ed25519());
+    let key = |key: &PrivateKey| key.public_key().to_openssh().unwrap();
+    let (old, new) = (key(&first), key(&second));
+    let hashed = |key: &PrivateKey| {
+        let name = HostName::new("rekey.example", None);
+        super::super::hostkey_rotation::host_key_lines(&[&name], key.public_key(), true).unwrap()
+    };
+    for (line, is_accepted) in [
+        (format!("*.example {new}\n"), true),
+        (format!("other,REKEY.example {new}\n"), true),
+        (hashed(&second), true),
+        (format!("*.example {old}\n"), false),
+        (hashed(&first), false),
+        (format!("!rekey.example,*.example {new}\n"), false),
+        (format!("@revoked *.example {new}\n"), false),
+        (format!("[rekey.example]:2222 {new}\n"), false),
+    ] {
+        let mut connection = Connection::start(&first).await;
+        connection.write("known_hosts", &line);
+        connection.change_key(&second, Vec::new());
+        let result = connection.rekey().await;
+        assert_eq!(result.is_ok(), is_accepted, "{line}: {result:?}");
+        assert_eq!(connection.known_hosts(), line);
+    }
 }
 
 #[tokio::test]
