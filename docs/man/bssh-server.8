@@ -12,8 +12,7 @@ bssh-server \- Backend.AI SSH Server for container environments
 .SH DESCRIPTION
 .B bssh-server
 is a lightweight SSH server designed for container environments. It provides SSH, SFTP, and SCP
-functionality with built-in audit logging, file transfer filtering, and comprehensive security
-controls.
+functionality with comprehensive security controls.
 
 The server supports multiple authentication methods including public key and password authentication,
 with fine-grained access control through IP allowlists/blocklists and per-user session limits.
@@ -34,7 +33,10 @@ The password is asked for twice on the terminal, or with the SSH_ASKPASS program
 
 .TP
 .B check-config
-Validate the configuration file and display all settings.
+Check the configuration as the start does, including the options and environment
+variables, and display all settings. Errors, which would keep the server from
+starting, and warnings about settings without an effect go to standard error. With
+errors, the exit status is 1.
 
 .TP
 .B gen-host-key
@@ -65,7 +67,8 @@ are used only if none exists.
 
 .TP
 .BR \-b ", " \-\-bind-address " " \fIADDR\fR
-Address to bind the server to. Overrides configuration file setting.
+IP address to bind the server to, or a host name whose first address is used.
+Overrides configuration file setting.
 Default: 0.0.0.0
 
 .TP
@@ -92,7 +95,8 @@ Trace level logging
 
 .TP
 .BR \-D ", " \-\-foreground
-Run in foreground (do not daemonize). Useful for debugging and container deployments.
+Has no effect. The server always stays in the foreground, so a service manager or
+a container starts it.
 
 .TP
 .BR \-\-pid-file " " \fIFILE\fR
@@ -168,7 +172,7 @@ Comma-separated list of host key paths
 Maximum concurrent connections (default: 100)
 .TP
 .B BSSH_KEEPALIVE_INTERVAL
-Keepalive interval in seconds (default: 60)
+Seconds after which a silent client is asked for an answer (default: 60, 0: never)
 .TP
 .B BSSH_COMPRESSION
 Advertise SSH transport compression, "true" or "false" (default: false).
@@ -191,17 +195,22 @@ Directory containing per-user authorized_keys files
 Pattern for authorized_keys file paths ({user} placeholder)
 .TP
 .B BSSH_SHELL
-Default shell path (default: /bin/sh)
+Shell of users without one of their own (default: /bin/sh)
 .TP
 .B BSSH_COMMAND_TIMEOUT
 Command timeout in seconds (default: 3600)
 
 .SS Configuration Sections
+Unknown settings in the configuration file and in \fBusers_file\fR are errors.
 .TP
 .B server
 Network and connection settings (bind_address, port, host_keys,
 max_connections, timeout, keepalive_interval, compression,
 maximum_packet_size, window_size).
+\fBtimeout\fR (default 120) is the time in seconds that a client has to log in, 0 for
+no limit. After the login, a client that is silent for \fBkeepalive_interval\fR
+seconds (default 60, 0: never) is asked for an answer. The connection ends when it
+leaves three of these requests in a row unanswered, one interval after the other.
 \fBmaximum_packet_size\fR (default 65535) and \fBwindow_size\fR (default
 8388608) size the SSH channel: larger packets amortize the per-packet
 cipher and copy overhead of the transport, so bulk SFTP/SCP transfers are
@@ -218,12 +227,18 @@ Enable it only after verifying compression interoperability with every
 deployed client.
 .TP
 .B auth
-Authentication methods and settings (methods, publickey, password). If
-\fBpassword\fR is enabled, the server does not start without a valid
-\fBusers_file\fR, if one is set.
+Authentication methods and settings (methods, publickey, password). Only one of
+\fBauthorized_keys_dir\fR and \fBauthorized_keys_pattern\fR may be set. The users in
+\fBpassword\fR have a \fBname\fR, a \fBpassword_hash\fR, and optionally \fBshell\fR,
+\fBhome\fR and \fBenv\fR, which also hold for logins with a key. The server does not
+start without a valid \fBusers_file\fR, if one is set.
 .TP
 .B shell
-Shell execution settings (default, command_timeout, env)
+Shell execution settings (default, command_timeout, env). Commands and shells run
+with the shell of the user, or else with \fBdefault\fR, which must exist. Both get the
+variables of \fBenv\fR, and then those of the \fBenv\fR of the user. \fBHOME\fR,
+\fBUSER\fR, \fBLOGNAME\fR and \fBSHELL\fR always describe the user. Variables that make
+programs load or run other code, such as \fBLD_PRELOAD\fR and \fBBASH_ENV\fR, are errors.
 .TP
 .B sftp
 SFTP subsystem settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR sets a chroot
@@ -233,18 +248,23 @@ chroot root: absolute and relative client paths are both re-anchored under it
 is confined to \fB<root>/etc/passwd\fR and \fB..\fR cannot escape. When unset
 (default), absolute client paths are honored verbatim and relative paths
 resolve from the user's home directory, matching OpenSSH \fBsftp-server\fR
-behavior.
+behavior. The directory must exist. If \fBenabled\fR is false, clients get a failure
+for the subsystem.
 .TP
 .B scp
 SCP protocol settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR has the same
 semantics as \fBsftp.root\fR. When \fBscp.root\fR is unset, it falls back to
-\fBsftp.root\fR so a single setting governs both subsystems.
+\fBsftp.root\fR so a single setting governs both subsystems. If \fBenabled\fR is
+false, an \fBscp\fR command fails with a message. The \fBscp\fR of the system is not
+started instead, also not for commands other than \fBscp -t\fR and \fBscp -f\fR.
 .TP
 .B filter
-File transfer filtering (enabled, rules)
+File transfer filtering (enabled, default_action, rules). This version has no filter:
+the server does not start if \fBenabled\fR is true.
 .TP
 .B audit
-Audit logging settings (enabled, exporters)
+Audit logging settings (enabled, exporters). This version writes no audit log: the
+server does not start if \fBenabled\fR is true.
 .TP
 .B security
 Security and access control (max_auth_attempts, ban_time, allowed_ips, blocked_ips,
@@ -252,7 +272,12 @@ whitelist_ips, etc.). Connections from addresses that are not allowed or are ban
 are closed before authentication. \fBwhitelist_ips\fR takes addresses and networks
 that are never banned.
 .IP
-A client has 120 seconds to log in. At most 100 connections without a login exist at
+\fBidle_timeout\fR (default 3600) ends a connection after this many seconds without a
+request, input or output. Packets that only keep the connection open do not count.
+\fBsession_timeout\fR (default 0) ends it this many seconds after the login, with its
+programs: they get SIGHUP, and SIGKILL 5 seconds later. 0 means no limit for both.
+.IP
+At most 100 connections without a login exist at
 a time, and at most 50 of them from one address, for example of a jump host. More are
 closed at once with a line that says so. They do not count for
 \fBmax_connections\fR.
@@ -301,8 +326,8 @@ bssh-server
 # Start with specific config file
 bssh-server -c /etc/bssh/server.yaml
 
-# Start in foreground with verbose logging
-bssh-server -c /etc/bssh/server.yaml -D -vvv
+# Start with verbose logging
+bssh-server -c /etc/bssh/server.yaml -vvv
 
 # Start with CLI overrides
 bssh-server -c /etc/bssh/server.yaml -p 2222 -b 0.0.0.0
@@ -351,8 +376,6 @@ Use Ed25519 keys instead of RSA for better security and performance
 Enable IP allowlists in production to restrict access to trusted networks
 .IP \(bu 2
 Configure rate limiting to prevent brute-force attacks
-.IP \(bu 2
-Enable audit logging for security monitoring and compliance
 .IP \(bu 2
 When \fBsftp.root\fR or \fBscp.root\fR is set, symlinks are followed before a
 file is opened, also when they lead to a place that does not exist yet, and the

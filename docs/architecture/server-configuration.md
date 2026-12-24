@@ -54,6 +54,8 @@ let file_config = load_config(None)?;
 let server_config = file_config.into_server_config();
 ```
 
+`load_config` also checks the values. To change some of them first, use `read_config`, and then `ServerFileConfig::check`.
+
 ## File-Based Configuration
 
 ### Default Search Paths
@@ -73,7 +75,7 @@ On Unix systems, the loader checks file permissions and warns if the configurati
 ```yaml
 # Server network and connection settings
 server:
-  # Address to bind to
+  # IP address to bind to
   bind_address: "0.0.0.0"     # Default: "0.0.0.0"
 
   # Port to listen on
@@ -87,11 +89,19 @@ server:
   # Maximum concurrent connections with a login
   max_connections: 100         # Default: 100
 
-  # Connection timeout in seconds (0 to disable)
-  timeout: 300                 # Default: 300 (5 minutes)
+  # Seconds from the connection to the login (0 for no limit)
+  timeout: 120                 # Default: 120 (2 minutes)
 
-  # SSH keepalive interval in seconds (0 to disable)
+  # After the login, a client that is silent for this many seconds is asked for
+  # an answer (0 to disable)
   keepalive_interval: 60       # Default: 60 (1 minute)
+
+  # Offer transport compression
+  compression: false           # Default: false
+
+  # SSH channel sizes in bytes
+  maximum_packet_size: 65535   # Default: 65535 (from 4096 to 65535)
+  window_size: 8388608         # Default: 8388608 (at least one packet)
 
 # Authentication configuration
 auth:
@@ -106,36 +116,37 @@ auth:
     # Structure: {dir}/{username}/authorized_keys
     authorized_keys_dir: /etc/bssh/authorized_keys
 
-    # OR: Pattern for authorized_keys file path
+    # OR: Pattern for authorized_keys file path, not both
     # {user} placeholder replaced with username
-    authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
+    # Default without both: "/home/{user}/.ssh/authorized_keys"
+    # authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
 
-  # Password authentication settings
+  # The users. Their shell, home and env also hold for logins with a key, also
+  # if password is not in methods. Users need no entry here to use a key
   password:
-    # Path to YAML file with user definitions. With password authentication
-    # enabled, the server does not start if it cannot read this file. Later
-    # changes count for new connections. If the file has an error then, the log
-    # says so and the previous users stay
+    # Path to YAML file with user definitions. The server does not start if it
+    # cannot read this file. Later changes count for new connections. If the
+    # file has an error then, the log says so and the previous users stay
     users_file: /etc/bssh/users.yaml
 
     # Inline user definitions
     users:
       - name: testuser
         password_hash: "$argon2id$v=19$m=19456,t=2,p=1$..."  # bssh-server hash-password
-        shell: /bin/bash
-        home: /home/testuser
-        env:
+        shell: /bin/bash       # Default: shell.default. It must exist
+        home: /home/testuser   # Default: /home/<name>, /Users/<name> on macOS
+        env:                   # Replaces variables of shell.env
           LANG: en_US.UTF-8
 
 # Shell execution configuration
 shell:
-  # Default shell for command execution
+  # Shell of users without one of their own, for commands and shells
   default: /bin/sh             # Default: /bin/sh
 
   # Command execution timeout in seconds (0 for no timeout)
   command_timeout: 3600        # Default: 3600 (1 hour)
 
-  # Global environment variables
+  # Environment variables for the commands and shells of all users
   env:
     LANG: en_US.UTF-8
     PATH: /usr/local/bin:/usr/bin:/bin
@@ -259,11 +270,11 @@ security:
   # Max concurrent sessions per user
   max_sessions_per_user: 10    # Default: 10
 
-  # Idle session timeout (seconds, 0 to disable)
+  # Seconds without a request, input or output (0 to disable)
   idle_timeout: 3600           # Default: 3600 (1 hour)
 
-  # Maximum session duration (seconds, 0 to disable)
-  # Sessions are terminated after this duration regardless of activity
+  # Seconds from the login after which a connection ends with its programs,
+  # regardless of activity (0 to disable)
   session_timeout: 0           # Default: 0 (disabled)
 
   # IP allowlist (CIDR notation, empty = allow all)
@@ -311,12 +322,36 @@ The IP access control supports dynamic updates at runtime through the `SharedIpA
 
 A client that has not logged in yet is limited, as with `LoginGraceTime` and `MaxStartups` of OpenSSH:
 
-- It has 120 seconds to log in. Then the server closes the connection.
+- It has `server.timeout` seconds to log in, 120 by default. Then the server closes the connection.
 - At most 100 connections without a login exist at a time, and at most 50 of them from one address. More are closed at once with the line `Too many connections without a login`, and the log says so once per period.
 
 Many clients behind one address, for example a jump host, share the limit of 50. If they reach it, let fewer of them connect at a time, with bssh by a lower `--parallel`.
 
-These connections do not count for `max_connections`.
+These connections do not count for `max_connections`. The numbers 100 and 50 are fixed.
+
+### Limits after the Login
+
+| Setting | The connection ends | What the user sees |
+|---------|---------------------|--------------------|
+| `server.keepalive_interval` | when the client leaves three requests for an answer in a row unanswered, each one interval after the other | nothing, the client is gone |
+| `security.idle_timeout` | after this time without activity | `Idle time limit reached` |
+| `security.session_timeout` | this long after the login, with or without activity | `Session time limit reached` |
+
+Activity is a request, input, or output that the client takes. Packets that only keep the connection open are none, neither those of the server nor those of the client (`ServerAliveInterval`). A command that runs without output for longer than `idle_timeout` loses its connection.
+
+A client that does not take output for `keepalive_interval` seconds is asked as well, and is disconnected if it stays that way. The server asks nothing before the login, so that a user has all of `server.timeout` to type a password.
+
+When `session_timeout` ends a connection, its programs end too. They get SIGHUP, and SIGKILL if they still run 5 seconds later. This includes every program of their process group and the one in the foreground of a terminal. A program that has started a session of its own goes on. In the other cases programs go on or end as when the client leaves: a shell on a terminal gets SIGHUP, and a command ends when it reads or prints.
+
+### Shell and Environment
+
+A command runs as `<shell> -c <command>`, and a shell as `<shell> -l`, with the same shell and environment:
+
+- The shell is `shell` of the user, or else `shell.default`. A user whose shell is `nologin` can neither run commands nor get a shell. SFTP and SCP need no shell.
+- The environment has a default `PATH`, and `TERM` with a terminal. Then come the variables of `shell.env`, then those of the `env` of the user. `HOME`, `USER`, `LOGNAME` and `SHELL` always describe the user. Nothing comes from the environment of the server.
+- `LD_PRELOAD`, `LD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `PERL5LIB`, `PYTHONPATH` and `RUBYLIB` cannot be set. The server does not start with them.
+
+A user that is not in the configuration and logs in with a key has the default home and `shell.default`.
 
 ## Environment Variable Overrides
 
@@ -329,6 +364,9 @@ The following environment variables can override configuration file settings:
 | `BSSH_HOST_KEY` | Comma-separated host key paths | `/etc/ssh/key1,/etc/ssh/key2` |
 | `BSSH_MAX_CONNECTIONS` | Maximum concurrent connections | `100` |
 | `BSSH_KEEPALIVE_INTERVAL` | Keepalive interval in seconds | `60` |
+| `BSSH_COMPRESSION` | Offer transport compression | `false` |
+| `BSSH_MAX_PACKET_SIZE` | Maximum packet size of channels in bytes | `65535` |
+| `BSSH_WINDOW_SIZE` | Window size of channels in bytes | `8388608` |
 | `BSSH_AUTH_METHODS` | Comma-separated auth methods | `publickey,password` |
 | `BSSH_AUTHORIZED_KEYS_DIR` | Directory for authorized_keys | `/etc/bssh/keys` |
 | `BSSH_AUTHORIZED_KEYS_PATTERN` | Pattern for authorized_keys paths | `/home/{user}/.ssh/authorized_keys` |
@@ -337,26 +375,41 @@ The following environment variables can override configuration file settings:
 
 ## Configuration Validation
 
-The configuration system validates settings at load time. A configuration file with an error ends the start with a message that names the file, also one in a default location. The default settings are used only if there is no file.
+The server checks its configuration before it starts, including the environment variables and the options. It does not start if a setting is wrong or cannot take effect, and lists all these errors at once. A configuration file in a default location is no exception. The default settings are used only if there is no file.
 
-### Required Validations
+Settings that are valid and have no effect are warnings in the log. `bssh-server check-config` runs the same check with the same options and prints both.
+
+### Errors
+
+- A setting in the configuration file or in `users_file` that does not exist, for example because of a typing error
+- `filter.enabled: true` or `audit.enabled: true`, which this version does not implement
+
+Required settings:
 - At least one host key must be configured
 - At least one authentication method must be enabled
-- Host key files must exist
+- Host key files must be private keys that the server can read
 
-### Network Validations
+Connections:
 - `bind_address` must be a valid IP address (IPv4 or IPv6)
 - `port` cannot be 0
-- `max_connections` must be greater than 0
+- `max_connections`, `max_auth_attempts` and `max_sessions_per_user` must be greater than 0
+- The entries of `allowed_ips`, `blocked_ips` and `whitelist_ips` must be addresses or networks in CIDR notation
 
-### Security Validations
+Users and files:
+- Only one of `authorized_keys_dir` and `authorized_keys_pattern` may be set
 - `authorized_keys_pattern` must not contain `..` (path traversal prevention)
 - `authorized_keys_pattern` must use absolute paths
-- IP ranges in `allowed_ips` and `blocked_ips` must be valid CIDR notation
-- `users_file` must be readable and valid if password authentication is enabled
+- `users_file` must be readable and valid
+- `shell.default` and the `shell` of each user must exist
+- `shell.env` and the `env` of each user must have valid names that may be set
+- `sftp.root` and `scp.root` must be existing directories
 
-### Shell Validations
-- Default shell path must exist on the filesystem
+### Warnings
+
+- Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
+- `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
+- Channel sizes that are out of range, with the value that is used instead
+- Users whose password hash has an unknown format, or whose home is not a directory
 
 ## Data Model
 
@@ -503,7 +556,7 @@ The generated hash includes:
 - Time cost: 2 iterations
 - Parallelism: 1
 
-Note: bcrypt hashes are also supported for backward compatibility with existing configurations. SHA-crypt hashes (`$5$`, `$6$`, such as the output of `openssl passwd -6`) and values copied from `/etc/shadow` are not supported. The server logs a warning for each such user when it loads the configuration, and that user cannot log in with a password.
+Note: bcrypt hashes are also supported for backward compatibility with existing configurations. SHA-crypt hashes (`$5$`, `$6$`, such as the output of `openssl passwd -6`) and values copied from `/etc/shadow` are not supported. The server warns about each such user, and that user cannot log in with a password.
 
 ### Validate Configuration
 
@@ -515,7 +568,7 @@ bssh-server check-config
 bssh-server check-config -c /etc/bssh/server.yaml
 ```
 
-Displays all configuration settings and validates the file format.
+Checks the configuration as the start does, including the options (`-b`, `-p`, `-k`) and environment variables, see [Configuration Validation](#configuration-validation). Errors and warnings go to standard error, and errors end it with status 1. A valid configuration is displayed.
 
 ### Start Server
 
@@ -526,9 +579,11 @@ bssh-server -c /etc/bssh/server.yaml
 # Start with CLI overrides
 bssh-server -c /etc/bssh/server.yaml -p 2222 -b 0.0.0.0
 
-# Run in foreground with verbose logging
-bssh-server -c /etc/bssh/server.yaml -D -vvv
+# Run with verbose logging
+bssh-server -c /etc/bssh/server.yaml -vvv
 ```
+
+The server always stays in the foreground, so a service manager or a container starts it. The option `-D`/`--foreground` has no effect.
 
 ## Shell Session Architecture
 
@@ -566,8 +621,8 @@ let pty = PtyMaster::open(config)?;
 The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 
 **Features:**
-- Spawns user's login shell with `-l` flag
-- Sets up proper terminal environment (TERM, HOME, USER, SHELL, PATH)
+- Spawns the login shell of the user with `-l` flag
+- Sets the environment of the configuration, see [Shell and Environment](#shell-and-environment)
 - Creates new session and sets controlling terminal (setsid, TIOCSCTTY)
 - Bidirectional I/O forwarding between SSH channel and PTY
 - Window resize event forwarding
@@ -675,7 +730,11 @@ The SCP handler implements multiple security measures:
 
 ### Configuration
 
-SCP is enabled by default. To disable it:
+SCP is enabled by default. If it is disabled, a command that starts with `scp` fails with status 1 and the message `scp is disabled on this server`. Current versions of the OpenSSH `scp` use SFTP, which `sftp.enabled` controls: a disabled SFTP subsystem is refused.
+
+The server never starts the `scp` program of the system for such a command. If SCP is enabled, only the commands that a client sends for a transfer (`scp -t` and `scp -f`) are served, and others such as `scp a b` fail with a message. A command with a path, such as `/usr/bin/scp a b`, is an ordinary command. Users who may run commands have other ways to copy files, so these settings do not confine them.
+
+To disable it:
 
 **YAML Configuration:**
 ```yaml
@@ -734,6 +793,8 @@ scp -rp ./data/ user@bssh-server:/storage/backup/
 ---
 
 ## File Transfer Filtering
+
+This version has no filter: the server does not start with `filter.enabled: true`, and the error says so. The rules below are read, and unknown settings in them are errors.
 
 The bssh-server provides a comprehensive policy-based system for controlling file transfers in SFTP and SCP operations. The filter system allows administrators to allow, deny, or log file operations based on various criteria.
 

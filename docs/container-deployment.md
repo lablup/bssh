@@ -52,7 +52,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 
 # Run server
 ENTRYPOINT ["bssh-server"]
-CMD ["-c", "/etc/bssh/server.yaml", "-D"]
+CMD ["-c", "/etc/bssh/server.yaml"]
 ```
 
 ### Minimal Configuration for Containers
@@ -65,7 +65,7 @@ server:
   host_keys:
     - /etc/bssh/ssh_host_ed25519_key
   max_connections: 100
-  timeout: 300
+  timeout: 120
   keepalive_interval: 60
 
 auth:
@@ -134,7 +134,7 @@ if [ ! -f /etc/bssh/ssh_host_ed25519_key ]; then
 fi
 
 # Start server
-exec bssh-server -c /etc/bssh/server.yaml -D "$@"
+exec bssh-server -c /etc/bssh/server.yaml "$@"
 ```
 
 ## Docker Compose
@@ -299,7 +299,6 @@ spec:
         args:
         - "-c"
         - "/etc/bssh/server.yaml"
-        - "-D"
         volumeMounts:
         - name: config
           mountPath: /etc/bssh/server.yaml
@@ -482,6 +481,8 @@ readinessProbe:
 ## Logging and Monitoring
 
 ### Log Collection with Audit
+
+This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
 
 ```yaml
 # server.yaml

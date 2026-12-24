@@ -5,6 +5,8 @@
 This guide covers setting up and using audit logging in bssh-server for security monitoring,
 compliance, and troubleshooting.
 
+This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
+
 ## Table of Contents
 
 - [Overview](#overview)

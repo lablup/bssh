@@ -115,9 +115,9 @@ security:
     - "10.0.0.0/8"  # Internal network
 ```
 
-A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after 120 seconds, and at most 100 such connections exist at a time, 50 of them from one address.
+A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address.
 
-With password authentication enabled, the server does not start if `users_file` is missing or invalid.
+The server does not start if `users_file` is missing or invalid.
 
 ## Network Security
 
@@ -162,7 +162,7 @@ server:
   bind_address: "10.0.0.1"
 
   # Or all interfaces (for containers)
-  bind_address: "0.0.0.0"
+  # bind_address: "0.0.0.0"
 ```
 
 ### Port Selection
@@ -173,7 +173,7 @@ server:
   port: 2222
 
   # Or standard port 22 (requires root or capabilities)
-  port: 22
+  # port: 22
 ```
 
 ## Session Security
@@ -187,7 +187,7 @@ security:
   # Maximum sessions per user
   max_sessions_per_user: 10
 
-  # Idle session timeout (1 hour)
+  # Time without a request, input or output (1 hour)
   idle_timeout: 3600
 
   # Maximum session duration (24 hours, 0 = disabled)
@@ -197,12 +197,14 @@ server:
   # Maximum total connections with a login
   max_connections: 100
 
-  # Connection timeout (5 minutes)
-  timeout: 300
+  # Time to log in (2 minutes)
+  timeout: 120
 
-  # SSH keepalive interval
+  # Silent clients are asked for an answer (1 minute)
   keepalive_interval: 60
 ```
+
+`session_timeout` also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -228,8 +230,10 @@ auth:
     users:
       - name: sftp-only
         password_hash: "..."
-        shell: /usr/sbin/nologin  # No shell access
+        shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
+
+The shell of a user holds for commands and shells, also after a login with a key, and must exist. SFTP and SCP do not use it. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 
@@ -242,9 +246,13 @@ sftp:
 
 scp:
   enabled: false
+```
 
+Clients get a failure for a disabled transfer method. This does not confine users who may run commands. Give them a shell such as `nologin` if they should not.
+
+```yaml
 # Or enable with chroot. SCP falls back to sftp.root when scp.root is unset,
-# so a single setting governs both subsystems.
+# so a single setting governs both subsystems. The directory must exist.
 sftp:
   enabled: true
   root: /data/sftp  # Confine SFTP and SCP to this directory.
@@ -283,6 +291,8 @@ WebUI's "Download SSH key / SCP example" snippet, or `bssh upload
 /abs/remote.bin`).
 
 ### File Transfer Filtering
+
+This version has no filter: the server does not start with `filter.enabled: true`, and the error says so. The rules below are read, and unknown settings in them are errors.
 
 Block dangerous file types:
 
@@ -358,6 +368,8 @@ Rotate host keys periodically (annually) or when:
 ## Audit and Compliance
 
 ### Enable Audit Logging
+
+This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
 
 ```yaml
 audit:
@@ -455,7 +467,7 @@ EOF
 
 ## Security Configuration Example
 
-Complete security-focused configuration:
+Complete security-focused configuration. Check it with `bssh-server check-config` after you have adapted it:
 
 ```yaml
 # /etc/bssh/server.yaml - High Security Configuration
@@ -487,24 +499,6 @@ sftp:
 
 scp:
   enabled: false
-
-filter:
-  enabled: true
-  rules:
-    - pattern: "*.exe"
-      action: deny
-    - pattern: "*.dll"
-      action: deny
-    - path_prefix: "/etc/"
-      action: deny
-
-audit:
-  enabled: true
-  exporters:
-    - type: file
-      path: /var/log/bssh/audit.log
-    - type: otel
-      endpoint: http://siem:4317
 
 security:
   max_auth_attempts: 3
