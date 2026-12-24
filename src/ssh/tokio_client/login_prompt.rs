@@ -306,8 +306,8 @@ where
         })
 }
 
-/// Run `ask`, which asks the user, on a blocking thread, which holds `guard`, and stop it when the
-/// returned future is dropped.
+/// Run `ask`, which asks the user, on a blocking thread, which holds `guard`, and
+/// stop it when the returned future is dropped.
 async fn run_blocking<G, T>(
     guard: G,
     ask: impl FnOnce(&AtomicBool) -> T + Send + 'static,
