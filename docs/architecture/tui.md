@@ -80,7 +80,9 @@ pub enum ViewMode {
  - `1-4`: Focus on specific node
 
 - **Diff view keys**:
- - `↑/↓`: Synchronized scrolling (TODO: implementation pending)
+ - `↑/↓`: Scroll both columns by 1 line
+ - `PgUp/PgDn`: Scroll both columns by 10 lines
+ - `Home/End`: Jump to the top, or to the end of the longer output
 
 - **Log panel keys** (when visible):
  - `l`: Toggle log panel visibility
@@ -309,7 +311,11 @@ Uses 2x2 grid layout for 3-4 nodes
 - Side-by-side output comparison
 - Line-by-line alignment
 - Visual difference highlighting
-- Synchronized scrolling (TODO: not yet implemented)
+- Both columns share one scroll position (`TuiApp::diff_scroll`). It ends with the longer output, and the shorter one stops at its own end
+
+##### Scroll positions (`output.rs`)
+
+The detail and the diff view count rows after wrapping. Only drawing knows the width and the output, so the key handlers move the position without a limit, and `render_ui` stores the row that the view has shown. The rows are made here instead of by `Paragraph`, whose scroll offset is a `u16`, and `Paragraph` gets only the visible ones.
 
 ### Event Handling and State Management
 
@@ -552,16 +558,14 @@ pub enum TuiExitReason {
 
 ### Known Limitations
 
-1. **Diff View Scrolling**: Synchronized scrolling not yet implemented
-2. **Terminal Size**: Minimum 40x10 required (graceful error if smaller)
-3. **Color Support**: Assumes 256-color terminal (graceful fallback to 16 colors)
-4. **Mouse Support**: Not implemented (keyboard-only navigation)
-5. **Search/Filter**: Not implemented (planned for future)
+1. **Terminal Size**: Minimum 40x10 required (graceful error if smaller)
+2. **Color Support**: Assumes 256-color terminal (graceful fallback to 16 colors)
+3. **Mouse Support**: Not implemented (keyboard-only navigation)
+4. **Search/Filter**: Not implemented (planned for future)
 
 ### Future Enhancements
 
 **Planned Features:**
-- Synchronized scrolling in diff view
 - Search/filter functionality in detail view
 - Mouse support for view navigation
 - Configurable key bindings

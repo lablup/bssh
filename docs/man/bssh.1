@@ -131,6 +131,10 @@ Disable pseudo-terminal allocation
 Connect via jump host(s) (ProxyJump). Supports comma-separated list for multiple jump hosts.
 Example: -J jump1@proxy1,jump2@proxy2
 .IP
+An IPv6 address must be in brackets, as in
+.IR "\-J [2001:db8::1]" ,
+because its last group could otherwise be a port.
+.IP
 The user and the port of a jump host each come from the specification
 .RI ([ user @] host [: port ]),
 else from the ssh_config blocks that match the jump host, else they are the local user and 22. Its
@@ -693,6 +697,13 @@ clusters:
 supports OpenSSH-compatible configuration via the
 .B -F
 flag or default SSH config files (~/.ssh/config, /etc/ssh/ssh_config).
+
+A file with an error ends bssh. This includes a line with more values than OpenSSH allows, such as
+.IR "HostName a b" .
+A value with spaces needs quotes, and the entries of a list such as
+.B Ciphers
+are separated by commas without spaces. The same applies to
+.BR \-o .
 
 In addition to standard SSH configuration directives, bssh supports advanced options for
 certificate-based authentication and port forwarding control:
@@ -1915,7 +1926,7 @@ TUI features:
 .br
 - Split view (press s): Monitor 2-4 nodes simultaneously
 .br
-- Diff view (press d): Compare outputs side-by-side
+- Diff view (press d): Compare outputs side-by-side, both scroll together
 .br
 - Log panel (press l): Toggle in-TUI log display
 .br
@@ -2181,6 +2192,16 @@ Main rank succeeded but other nodes failed
 .TP
 .B 2-255
 Main rank failed with this exit code
+
+.SS Largest Exit Code (--any-failure)
+With
+.BR --any-failure ,
+or
+.B -S
+in pdsh compatibility mode, the exit code is the largest one of all nodes. It cannot be combined with
+.B --require-all-success
+or
+.BR --check-all-nodes .
 
 .SS Exit Codes of All Strategies
 The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1. These exit codes do not depend on the strategy:

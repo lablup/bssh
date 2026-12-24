@@ -205,7 +205,7 @@ bssh -J "jump1@proxy1,jump2@proxy2" user@final-destination
 # Jump host with custom port
 bssh -J admin@bastion:2222 user@internal-host
 
-# IPv6 jump host
+# IPv6 jump host. The brackets are needed: without them, the last group could be a port
 bssh -J "[2001:db8::1]:22" user@destination
 
 # Combine with cluster operations
@@ -372,15 +372,15 @@ bssh --cluster production "apt-get update"
 | **Split View** |||
 | `1-4` | Split | Focus on specific node (switch to detail view) |
 | **Diff View** |||
-| `↑/↓` | Diff | Scroll* |
+| `↑/↓` | Diff | Scroll both columns by 1 line |
+| `PgUp/PgDn` | Diff | Scroll both columns by 10 lines |
+| `Home/End` | Diff | Jump to the top, or to the end of the longer output |
 | **Log Panel** (when visible) |||
 | `j` | Log panel | Scroll log up |
 | `k` | Log panel | Scroll log down |
 | `+` | Log panel | Increase log panel height |
 | `-` | Log panel | Decrease log panel height |
 | `t` | Log panel | Toggle timestamps |
-
-*\*Note: Diff view scroll is planned but not yet implemented.*
 
 **Log Panel:**
 
@@ -615,6 +615,7 @@ when a workflow must account for every node.
 | Default | Return the main rank's actual exit code | MPI workloads and CI/CD |
 | `--require-all-success` | Return 0 only when every node succeeds; otherwise return 1 | Health checks |
 | `--check-all-nodes` | Return the main rank's code, or 1 if the main rank succeeds but another node fails | Cluster validation |
+| `--any-failure` | Return the largest exit code of all nodes, like `pdsh -S`. Cannot be combined with the two options above | Finding the worst failure |
 
 ### Examples
 ```bash
@@ -955,6 +956,8 @@ If jump host authentication fails due to username mismatch, specify the username
 ## SSH Configuration Support
 
 bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
+
+A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces.
 
 ### Certificate Authentication Options
 

@@ -66,7 +66,7 @@ SSH jump host support enables connections through intermediate bastion hosts usi
 **Parser Features:**
 - OpenSSH ProxyJump format parsing
 - Multiple jump hosts support (comma-separated)
-- IPv6 address handling with bracket notation
+- IPv6 address handling with bracket notation, also with a zone. In `-J` and in a `jump_host` string the brackets are required, because the last group could be a port. The `host` field in YAML and `HostName` get them from `bracket_ipv6`
 - User and port specifications
 - Comprehensive validation and error handling
 
