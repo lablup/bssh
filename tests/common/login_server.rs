@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::keys::{Algorithm, Certificate, PrivateKey};
+use russh::keys::{Algorithm, Certificate, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 
@@ -59,6 +59,10 @@ struct TestServer {
     log: Arc<Mutex<Vec<String>>>,
     /// The user name of each verified key, in order.
     users: Arc<Mutex<Vec<String>>>,
+    /// The verified keys, in the same order.
+    keys: Arc<Mutex<Vec<PublicKey>>>,
+    /// `NAME=value` of each environment request.
+    environment: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -128,10 +132,11 @@ impl server::Handler for TestServer {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        _key: server::VerifiedPublicKey<'_>,
+        key: server::VerifiedPublicKey<'_>,
     ) -> anyhow::Result<Auth> {
         self.log("key");
         self.users.lock().unwrap().push(user.to_owned());
+        self.keys.lock().unwrap().push(key.public_key.clone());
         match self.mode {
             Mode::KeyThenCode => Ok(Auth::Reject {
                 // Keys stay listed, so the client has to skip used ones.
@@ -232,6 +237,18 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    async fn env_request(
+        &mut self,
+        _id: ChannelId,
+        name: &str,
+        value: &str,
+        _session: &mut Session,
+    ) -> anyhow::Result<()> {
+        let request = format!("{name}={value}");
+        self.environment.lock().unwrap().push(request);
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         id: ChannelId,
@@ -314,6 +331,10 @@ pub struct RunningServer {
     pub log: Arc<Mutex<Vec<String>>>,
     /// The user names of logins with a key. They are not in `log`.
     pub users: Arc<Mutex<Vec<String>>>,
+    /// The keys of these logins.
+    pub keys: Arc<Mutex<Vec<PublicKey>>>,
+    /// `NAME=value` of each environment request. They are not in `log` either.
+    pub environment: Arc<Mutex<Vec<String>>>,
 }
 
 /// Like [`start_server_with_key`], for tests that look at the user name.
@@ -336,10 +357,14 @@ async fn start_recording_server_with_keys(
     let port = listener.local_addr().unwrap().port();
     let log = Arc::default();
     let users = Arc::default();
+    let keys = Arc::default();
+    let environment = Arc::default();
     let mut server = TestServer {
         mode,
         log: Arc::clone(&log),
         users: Arc::clone(&users),
+        keys: Arc::clone(&keys),
+        environment: Arc::clone(&environment),
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
@@ -357,7 +382,13 @@ async fn start_recording_server_with_keys(
     config.auth_rejection_time_initial = Some(Duration::ZERO);
     let config = Arc::new(config);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
-    RunningServer { port, log, users }
+    RunningServer {
+        port,
+        log,
+        users,
+        keys,
+        environment,
+    }
 }
 
 pub fn new_key() -> PrivateKey {

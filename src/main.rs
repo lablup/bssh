@@ -18,10 +18,12 @@ use std::process::ExitCode;
 use anyhow::Result;
 use bssh::cli::{
     Cli, Commands, PdshCli, has_pdsh_compat_flag, is_pdsh_compat_mode, remove_pdsh_compat_flag,
+    unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
 use bssh::hostlist;
 use bssh::utils::diagnostics::printable;
+use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 use glob::Pattern;
 
@@ -109,6 +111,7 @@ async fn run() -> Result<()> {
             handle_query(query);
             return Ok(());
         }
+        warn_about_pdsh_compat_variable();
         if let Err(error) = handle_config_dump(&invocation).await {
             report(&error);
             std::process::exit(255);
@@ -132,7 +135,8 @@ async fn dispatch_and_exit(
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<()> {
     match dispatch_command_with_background(cli, ctx, background_worker).await {
-        Ok(0) => Ok(()),
+        // Returning would wait for the thread that reads standard input, until a
+        // key is pressed.
         Ok(exit_code) => std::process::exit(exit_code),
         Err(e) => Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),
     }
@@ -186,7 +190,16 @@ async fn run_pdsh_mode(args: &[String]) -> Result<()> {
     };
 
     // Parse pdsh-style arguments
-    let pdsh_cli = PdshCli::parse_from(filtered_args.iter());
+    warn_about_pdsh_compat_variable();
+    let pdsh_cli = PdshCli::try_parse_args(&filtered_args).unwrap_or_else(|error| {
+        if let Some(message) = unknown_option_message(&error) {
+            bssh::diagnosticln!("Error: {message}");
+        } else {
+            let _ = error.print();
+        }
+        // pdsh ends with 1 for every wrong command line. Help is no error.
+        std::process::exit(i32::from(error.use_stderr()));
+    });
 
     // Handle query mode (-q): show hosts and exit
     if pdsh_cli.is_query_mode() {
@@ -238,7 +251,9 @@ async fn handle_pdsh_query_mode(pdsh_cli: &PdshCli) -> Result<()> {
             let mut expanded = Vec::new();
             let mut globs = Vec::new();
 
-            for pattern in exclude_str.split(',').map(|s| s.trim()) {
+            let parts: Vec<_> = exclude_str.split(',').map(str::to_string).collect();
+            for pattern in &hostlist::rejoin_brackets(&parts) {
+                let pattern = pattern.trim();
                 // Security: Validate pattern length
                 const MAX_PATTERN_LENGTH: usize = 256;
                 if pattern.len() > MAX_PATTERN_LENGTH {
@@ -361,6 +376,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         bssh::utils::diagnostics::set_log_file(path)?;
     }
 
+    if background_worker.is_none() {
+        warn_about_pdsh_compat_variable();
+    }
+
     // Handle SSH query option (-Q)
     if let Some(ref query) = cli.query {
         handle_query(query);
@@ -371,8 +390,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     if matches!(cli.command, Some(Commands::List))
         || (cli.is_multi_server_mode() && cli.destination.as_deref() == Some("list"))
     {
-        // Load minimal config just for listing
-        let config = bssh::config::Config::load_with_priority(&cli.config).await?;
+        if cli.verbose > 0 {
+            init_logging_console_only(cli.verbose);
+        }
+        let config = bssh::config::Config::load_with_priority(cli.config.as_deref()).await?;
         bssh::commands::list::list_clusters(&config);
         return Ok(());
     }
@@ -395,7 +416,10 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
 
     // Initialize the application and load all configurations. A failure here is
     // a pre-connection failure, which `ping` reports as 255.
+    // The parent of a background worker has already printed all warnings.
+    bssh::utils::diagnostics::set_quiet_warnings(cli.quiet || background_worker.is_some());
     let init_result = initialize_app(&mut cli, &effective_args).await;
+    bssh::utils::diagnostics::set_quiet_warnings(cli.quiet);
     let ctx = match init_result {
         Ok(ctx) => ctx,
         Err(e) => return Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),
@@ -415,9 +439,6 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         let exit_code = background::supervise(&effective_args)
             .await
             .map_err(|error| map_hard_failure(&cli.command, true, error))?;
-        if exit_code == 0 {
-            return Ok(());
-        }
         std::process::exit(exit_code);
     }
 

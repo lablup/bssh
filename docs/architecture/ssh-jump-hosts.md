@@ -247,31 +247,11 @@ async fn upload_to_node(node: Node,
 - **`BSSH_MAX_JUMP_HOSTS`**: Maximum number of jump hosts allowed in a connection chain
  - **Default**: 10
  - **Absolute Maximum**: 30 (security cap to prevent DoS attacks)
- - **Behavior**: Invalid or zero values fall back to default with warning logs
+ - **Behavior**: Invalid or zero values fall back to default with a warning
  - **Security Rationale**: Prevents resource exhaustion and excessive connection chains
  - **Example**: `BSSH_MAX_JUMP_HOSTS=20 bssh -J host1,host2,...,host20 target`
 
-**Implementation:**
-```rust
-pub fn get_max_jump_hosts -> usize {
- std::env::var("BSSH_MAX_JUMP_HOSTS")
- .ok
- .and_then(|s| s.parse::<usize>.ok)
- .map(|n| {
- if n == 0 {
- tracing::warn!("BSSH_MAX_JUMP_HOSTS cannot be 0, using default: {}", DEFAULT_MAX_JUMP_HOSTS);
- DEFAULT_MAX_JUMP_HOSTS
- } else if n > ABSOLUTE_MAX_JUMP_HOSTS {
- tracing::warn!("BSSH_MAX_JUMP_HOSTS={} exceeds absolute maximum {}, capping at {}",
- n, ABSOLUTE_MAX_JUMP_HOSTS, ABSOLUTE_MAX_JUMP_HOSTS);
- ABSOLUTE_MAX_JUMP_HOSTS
- } else {
- n
- }
- })
- .unwrap_or(DEFAULT_MAX_JUMP_HOSTS)
-}
-```
+**Implementation:** `get_max_jump_hosts` in `src/jump/parser/config.rs`
 
 **Validation:**
 - Enforced at parse time in `jump::parser::parse_jump_hosts`
@@ -476,16 +456,18 @@ clusters:
 ```
 
 **Special Values:**
-- Empty string (`""`) - Explicitly disables jump host inheritance
-- Environment variables - Supports `${VAR}` and `$VAR` syntax
+- Empty string (`""`) or `none` - Explicitly disables jump host inheritance. A key without a value inherits
+- Environment variables - Supports `${VAR}` and `$VAR` syntax, but not in a name of ssh_config
 
-**Resolution Methods:**
-- `config.get_jump_host(cluster_name, node_index)` - Get effective jump host for a node
-- `config.get_cluster_jump_host(Some(cluster_name))` - Get cluster-level jump host
+**Resolution:**
+
+`with_configured_jump_hosts` in `src/app/nodes.rs` calls `Config::configured_jump_host(cluster_name, node_index)` for each node of a run and puts the result, a `ConfiguredJumpHost` with the hosts and the key, into the `Node`. `SshConnectionConfigResolver::resolve_for_node` uses it if nothing with a higher priority selects a proxy, so all modes behave the same.
+
+A value that cannot be used (an unset variable, a variable with an empty value, an invalid host or port, a missing name) is an error that names the file, the cluster and the node. There is never a direct connection instead. The error is left out if `-J` or ssh_config replaces the value, and for `network-ping`, which uses no jump hosts.
 
 **Priority with CLI and SSH Config:**
-1. CLI `-J` option (highest)
-2. SSH config `ProxyJump` directive
+1. CLI `-J` option (highest), also `-J none`
+2. SSH config `ProxyJump` or `ProxyCommand`, also from `-o`, and `ProxyJump none`
 3. YAML config (node → cluster → global)
 
 ### Per-Jump-Host SSH Key Configuration
@@ -507,8 +489,8 @@ clusters:
     user: admin
     ssh_key: ~/.ssh/destination_key  # For destination nodes
 
-    # Legacy string format (uses cluster ssh_key for jump host)
-    jump_host: jumpuser@bastion.example.com
+    # Legacy string format (uses cluster ssh_key for jump host):
+    # jump_host: jumpuser@bastion.example.com
 
     # OR new structured format with dedicated jump host key:
     jump_host:
@@ -546,7 +528,9 @@ When authenticating to jump hosts, the following priority is used:
 **Implementation Details:**
 
 - `JumpHost` struct now has `ssh_key: Option<String>` field
-- `JumpHostConfig` enum supports both `Simple(String)` and `Detailed { host, user, port, ssh_key }`
+- `JumpHostConfig` enum supports `Simple(String)`, `Detailed { host, user, port, ssh_key }` and `SshConfigHostRef { ssh_config_host }`
+- `SshConnectionConfig::proxy_jump_key` holds the `ssh_key` of a `jump_host`. It is used for this jump host only, not for one that `-J` or ssh_config selects
+- `user`, `port` and `ssh_key` beside `ssh_config_host` are unknown keys, because ssh_config gives these values
 - `#[serde(untagged)]` enables seamless deserialization of both formats
 - Environment variable expansion works in `ssh_key` paths (e.g., `$HOME/.ssh/key`)
 - Path expansion supports `~` tilde notation
@@ -575,6 +559,7 @@ clusters:
 
 **Tests:**
 
+- `tests/config_jump_host_test.rs` runs the real program in every mode with every level and form
 - Unit tests in `tests/jump_host_config_test.rs`
 - Auth priority tests in `src/jump/chain/auth.rs::tests`
 - Validates both simple and structured format deserialization

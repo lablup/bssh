@@ -67,7 +67,6 @@ alias pdsh='bssh --pdsh-compat'
 - **pdsh compatibility alias**: Makes `pdsh` command use bssh
 - **Cluster shortcuts**: Quick access to common clusters
 - **Helper functions**: Simplified command execution
-- **Environment variables**: Default configuration paths
 
 ### Zsh-Specific
 
@@ -227,27 +226,21 @@ end
 
 ## Environment Variables
 
-All configurations support these environment variables:
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `BSSH_CONFIG` | Configuration file path | `~/.config/bssh/config.yaml` |
-| `BSSH_PDSH_COMPAT` | Enable pdsh mode globally | unset (disabled) |
-| `BSSH_PARALLEL` | Default parallel connections | 10 |
-| `BSSH_CONNECT_TIMEOUT` | Default connection timeout | 30 seconds |
-| `BSSH_COMMAND_TIMEOUT` | Default command timeout | 300 seconds |
-
-Set in your shell configuration:
+`BSSH_PDSH_COMPAT` turns on pdsh mode for every call of bssh. The [README](../../README.md#environment-variables) lists all variables that bssh reads.
 
 ```bash
-# Bash/Zsh
-export BSSH_PDSH_COMPAT=1
-export BSSH_PARALLEL=20
-
-# Fish
-set -gx BSSH_PDSH_COMPAT 1
-set -gx BSSH_PARALLEL 20
+export BSSH_PDSH_COMPAT=1       # Bash/Zsh
+set -gx BSSH_PDSH_COMPAT 1      # Fish
 ```
+
+There are no variables for these settings:
+
+| Setting | Place |
+|---------|-------|
+| Configuration file | `bssh --config <file>`, or `~/.config/bssh/config.yaml` |
+| Parallel connections | `--parallel <n>`, or `parallel` in the `defaults` of `config.yaml` |
+| Command timeout | `--timeout <seconds>`, or `timeout` in the `defaults` of `config.yaml` |
+| Connection timeout | `--connect-timeout <seconds>`, or `ConnectTimeout` in `~/.ssh/config` |
 
 ## Examples
 
@@ -270,8 +263,8 @@ bssh-health production
 ### Using pdsh Compatibility
 
 ```bash
-# All existing pdsh scripts work unchanged
-pdsh -w node[1-5] "df -h"
+# Usual pdsh command lines work unchanged
+pdsh -w "node[1-5]" "df -h"
 pdsh -w servers -f 10 "uptime"
 pdsh -w hosts -x badhost "systemctl status nginx"
 ```
@@ -315,16 +308,9 @@ type bssh-all         # Should show function definition
 # Re-source configuration file
 ```
 
-### Environment Variables Not Set
+### Another Configuration File Is Used
 
-```bash
-# Check if variable is set
-echo $BSSH_CONFIG     # Should show path
-
-# Set manually if needed
-export BSSH_CONFIG="$HOME/.config/bssh/config.yaml"  # Bash/Zsh
-set -gx BSSH_CONFIG "$HOME/.config/bssh/config.yaml"  # Fish
-```
+`bssh -vv list` shows which configuration file bssh uses, and why it skips one.
 
 ## See Also
 

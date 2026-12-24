@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 
 use super::tokio_client::{AuthMethod, Error as SshError, SshAuthenticationPolicy};
 use crate::security::Password;
+use crate::utils::diagnostics::log_warning_once;
 
 /// Maximum username length to prevent DoS attacks
 const MAX_USERNAME_LENGTH: usize = 256;
@@ -425,7 +426,7 @@ impl AuthContext {
                 let companion = PathBuf::from(companion);
                 let Ok(canonical_companion) = companion.canonicalize() else {
                     if required {
-                        tracing::warn!(
+                        log_warning_once!(
                             "Identity file '{}' is not accessible; later authentication methods will still be tried",
                             path.display()
                         );
@@ -435,7 +436,7 @@ impl AuthContext {
                 };
                 if !canonical_companion.is_file() {
                     if required {
-                        tracing::warn!(
+                        log_warning_once!(
                             "Identity file '{}' is not accessible; later authentication methods will still be tried",
                             path.display()
                         );
@@ -445,7 +446,7 @@ impl AuthContext {
                 }
                 let Ok(public_key) = russh::keys::load_public_key(&canonical_companion) else {
                     if required {
-                        tracing::warn!(
+                        log_warning_once!(
                             "Identity file '{}' is not accessible and its public companion is invalid; later authentication methods will still be tried",
                             path.display()
                         );
@@ -474,7 +475,7 @@ impl AuthContext {
         let key_contents = match tokio::fs::read_to_string(&canonical_path).await {
             Ok(contents) => Zeroizing::new(contents),
             Err(error) if required => {
-                tracing::warn!(
+                log_warning_once!(
                     "Identity file '{}' could not be read ({error}); later authentication methods will still be tried",
                     canonical_path.display()
                 );

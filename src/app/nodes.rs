@@ -16,7 +16,7 @@
 
 use anyhow::{Context, Result};
 use bssh::{
-    cli::Cli,
+    cli::{Cli, Commands},
     config::Config,
     hostlist,
     node::{Node, parse_node_spec},
@@ -174,6 +174,39 @@ mod ipv6_tests {
     }
 }
 
+/// Add the jump host of the configuration file to each node. A value that cannot
+/// be used is an error, unless something else is used in its place.
+fn with_configured_jump_hosts(
+    cli: &Cli,
+    config: &Config,
+    ssh_config: &SshConfig,
+    cluster_name: &Option<String>,
+    nodes: Vec<Node>,
+) -> Result<Vec<Node>> {
+    if cli.jump_hosts.is_some() {
+        return Ok(nodes);
+    }
+    let is_unused = |node: &Node| {
+        let is_direct = matches!(cli.command, Some(Commands::NetworkPing { .. }));
+        is_direct || {
+            let options =
+                ssh_config.find_host_config_with_user(node.config_host(), node.config_user());
+            options.proxy_jump.is_some() || options.proxy_command.is_some()
+        }
+    };
+    nodes
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, node)| match config.configured_jump_host(cluster_name.as_deref(), index) {
+                Ok(jump_host) => Ok(node.with_jump_host(jump_host)),
+                Err(_) if is_unused(&node) => Ok(node),
+                Err(error) => Err(error),
+            },
+        )
+        .collect()
+}
+
 /// Resolve nodes from CLI arguments and configuration
 pub async fn resolve_nodes(
     cli: &Cli,
@@ -215,7 +248,7 @@ pub async fn resolve_nodes(
         nodes.push(node);
     } else if let Some(hosts) = &cli.hosts {
         // Parse hosts from CLI with hostlist expression expansion
-        for host_str in hosts {
+        for host_str in &hostlist::rejoin_brackets(hosts) {
             // Expand hostlist expressions (e.g., node[1-5], rack[1-2]-node[1-3])
             let expanded_hosts = hostlist::expander::expand_host_specs(host_str)
                 .with_context(|| format!("Failed to expand host expression: {host_str}"))?;
@@ -237,6 +270,9 @@ pub async fn resolve_nodes(
             cluster_name = Some("bai_auto".to_string());
         }
     }
+
+    // Before nodes are left out, while their positions are those in the cluster
+    let mut nodes = with_configured_jump_hosts(cli, config, ssh_config, &cluster_name, nodes)?;
 
     // Apply host filter if destination is used as a filter pattern
     if let Some(filter) = cli.get_host_filter() {
@@ -265,7 +301,28 @@ pub async fn resolve_nodes(
 
 /// Check if a pattern matches a node (hostname or full node string)
 fn pattern_matches_node(pattern: &Pattern, node: &Node) -> bool {
-    pattern.matches(&node.host) || pattern.matches(&node.to_string())
+    has_name(node, |name| pattern.matches(name))
+}
+
+/// Whether one of the names that the user may use for `node` is the right one:
+/// its address, the name for which ssh_config has this address, and both with the
+/// user and port.
+fn has_name(node: &Node, is_right: impl Fn(&str) -> bool) -> bool {
+    is_right(&node.host)
+        || is_right(&node.to_string())
+        || node.original_host != node.host
+            && (is_right(&node.original_host) || {
+                let mut named = node.clone();
+                named.host.clone_from(&node.original_host);
+                is_right(&named.to_string())
+            })
+}
+
+/// Whether `text` without wildcards means `node`. A part of the name is enough.
+fn text_matches_node(text: &str, node: &Node) -> bool {
+    has_name(node, |name| name == text)
+        || node.host.contains(text)
+        || node.original_host.contains(text)
 }
 
 /// Exclude nodes based on patterns (supports wildcards)
@@ -340,9 +397,7 @@ pub fn exclude_nodes(nodes: Vec<Node>, patterns: &[String]) -> Result<Vec<Node>>
                     && !raw_pattern.contains('?')
                     && !raw_pattern.contains('[')
                 {
-                    node.host == *raw_pattern
-                        || node.to_string() == *raw_pattern
-                        || node.host.contains(raw_pattern.as_str())
+                    text_matches_node(raw_pattern, node)
                 } else {
                     pattern_matches_node(glob_pattern, node)
                 }
@@ -409,14 +464,7 @@ pub fn filter_nodes(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
 
         for node in nodes {
             // Security: Limit matching to prevent excessive computation
-            let host_matches = glob_pattern.matches(&node.host);
-            let full_matches = if !host_matches {
-                glob_pattern.matches(&node.to_string())
-            } else {
-                true
-            };
-
-            if host_matches || full_matches {
+            if pattern_matches_node(&glob_pattern, &node) {
                 matched_nodes.push(node);
             }
         }
@@ -427,9 +475,7 @@ pub fn filter_nodes(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>> {
         // Performance: Pre-compute pattern once for contains check
         Ok(nodes
             .into_iter()
-            .filter(|node| {
-                node.host == pattern || node.to_string() == pattern || node.host.contains(pattern)
-            })
+            .filter(|node| text_matches_node(pattern, node))
             .collect())
     }
 }
@@ -458,10 +504,7 @@ pub fn filter_nodes_with_hostlist(nodes: Vec<Node>, pattern: &str) -> Result<Vec
         // Filter nodes that match any expanded pattern
         let filtered: Vec<Node> = nodes
             .into_iter()
-            .filter(|node| {
-                pattern_set.contains(node.host.as_str())
-                    || pattern_set.contains(node.to_string().as_str())
-            })
+            .filter(|node| has_name(node, |name| pattern_set.contains(name)))
             .collect();
 
         Ok(filtered)
@@ -483,7 +526,7 @@ pub fn exclude_nodes_with_hostlist(nodes: Vec<Node>, patterns: &[String]) -> Res
     let mut expanded_patterns = Vec::new();
     let mut glob_patterns = Vec::new();
 
-    for pattern in patterns {
+    for pattern in &hostlist::rejoin_brackets(patterns) {
         if hostlist::is_hostlist_expression(pattern) {
             // Expand hostlist expression
             let expanded = hostlist::expander::expand_host_specs(pattern)
@@ -502,10 +545,7 @@ pub fn exclude_nodes_with_hostlist(nodes: Vec<Node>, patterns: &[String]) -> Res
     // First filter by expanded hostlist patterns
     let mut filtered: Vec<Node> = nodes
         .into_iter()
-        .filter(|node| {
-            !expanded_set.contains(node.host.as_str())
-                && !expanded_set.contains(node.to_string().as_str())
-        })
+        .filter(|node| !has_name(node, |name| expanded_set.contains(name)))
         .collect();
 
     // Then apply glob patterns using existing exclude_nodes

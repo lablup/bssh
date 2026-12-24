@@ -72,6 +72,24 @@ pub fn parse_node_spec(node_str: &str) -> Result<NodeSpec<'_>> {
     Ok(NodeSpec { user, host, port })
 }
 
+/// The jump host that the configuration file of bssh gives a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredJumpHost {
+    /// One or more hosts as for `-J`. An empty text asks for a direct connection.
+    pub hosts: String,
+    /// The private key for the jump host, as written in the file.
+    pub ssh_key: Option<String>,
+}
+
+impl ConfiguredJumpHost {
+    pub fn new(hosts: impl Into<String>) -> Self {
+        Self {
+            hosts: hosts.into(),
+            ssh_key: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub host: String,
@@ -82,6 +100,7 @@ pub struct Node {
     /// Whether nothing named the user, so that ssh_config or the environment
     /// supplied it.
     has_default_user: bool,
+    jump_host: Option<ConfiguredJumpHost>,
 }
 
 impl Node {
@@ -93,6 +112,7 @@ impl Node {
             port,
             username,
             has_default_user: false,
+            jump_host: None,
         }
     }
 
@@ -107,6 +127,18 @@ impl Node {
     pub fn with_original_host(mut self, original_host: String) -> Self {
         self.original_host = original_host;
         self
+    }
+
+    /// Set the jump host of the configuration file. The command line and the
+    /// proxy settings of ssh_config win over it.
+    #[must_use]
+    pub fn with_jump_host(mut self, jump_host: Option<ConfiguredJumpHost>) -> Self {
+        self.jump_host = jump_host;
+        self
+    }
+
+    pub fn jump_host(&self) -> Option<&ConfiguredJumpHost> {
+        self.jump_host.as_ref()
     }
 
     /// Host name used to match ssh_config and expand ProxyCommand `%n`.
@@ -143,6 +175,7 @@ impl Node {
             port: spec.port.unwrap_or(22),
             username,
             has_default_user: given_user.is_none(),
+            jump_host: None,
         })
     }
 

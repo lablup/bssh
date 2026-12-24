@@ -1064,7 +1064,9 @@ impl ParallelExecutor {
                             (!command.is_empty()).then_some(command.as_str()),
                             tty_mode,
                             stdin_is_terminal,
-                            jump_hosts.as_deref(),
+                            jump_hosts
+                                .as_deref()
+                                .or_else(|| ssh_connection_config.jump_hosts_for_tokens()),
                         )
                     })
                     .transpose()

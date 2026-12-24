@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::core::SshClient;
-use crate::jump::{JumpHostChain, parse_jump_hosts, parser::JumpHost};
+use crate::jump::{JumpHostChain, parser::JumpHost};
 use crate::security::Password;
 use crate::ssh::SessionPurpose;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::{
-    AuthMethod, Client, SshConnectionConfig, SshConnectionConfigResolver, select_proxy_jump,
+    AuthMethod, Client, SshConnectionConfig, SshConnectionConfigResolver,
 };
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -44,13 +44,6 @@ fn build_client_jump_chain(
         chain = chain.with_ssh_connection_config_resolver(resolver.clone());
     }
     chain.with_session_purpose(session_purpose)
-}
-
-fn client_jump_spec<'a>(
-    target_config: &'a SshConnectionConfig,
-    requested_jump_hosts: Option<&'a str>,
-) -> Option<&'a str> {
-    select_proxy_jump(requested_jump_hosts, target_config.proxy_mode.as_ref())
 }
 
 /// Build the friendly, outer-context message for a failed direct SSH
@@ -298,51 +291,35 @@ impl SshClient {
         let ssh_connection_config = Some(&selected_config);
         // Without an override, each host has the mode of its own configuration.
         let direct_strict_mode = strict_mode.unwrap_or(selected_config.strict_host_key_checking);
-        let jump_hosts_spec = client_jump_spec(&selected_config, jump_hosts_spec);
+        let jump_hosts = selected_config.jump_hosts(jump_hosts_spec)?;
 
-        if let Some(jump_spec) = jump_hosts_spec {
-            // Parse jump hosts
-            let jump_hosts = parse_jump_hosts(jump_spec).with_context(|| {
-                format!("Failed to parse jump host specification: '{jump_spec}'")
-            })?;
+        if !jump_hosts.is_empty() {
+            tracing::info!(
+                "Connecting to {}:{} via {} jump host(s): {}",
+                self.host,
+                self.port,
+                jump_hosts.len(),
+                jump_hosts
+                    .iter()
+                    .map(|j| j.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            );
 
-            if jump_hosts.is_empty() {
-                tracing::debug!("No valid jump hosts found, using direct connection");
-                self.connect_direct(
-                    auth_method,
-                    direct_strict_mode,
-                    connect_timeout_seconds,
-                    ssh_connection_config,
-                )
-                .await
-            } else {
-                tracing::info!(
-                    "Connecting to {}:{} via {} jump host(s): {}",
-                    self.host,
-                    self.port,
-                    jump_hosts.len(),
-                    jump_hosts
-                        .iter()
-                        .map(|j| j.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" -> ")
-                );
-
-                self.connect_via_jump_hosts(
-                    &jump_hosts,
-                    auth_method,
-                    strict_mode,
-                    key_path,
-                    use_agent,
-                    use_password,
-                    connect_timeout_seconds,
-                    ssh_connection_config,
-                    ssh_connection_config_resolver,
-                    pre_collected_password,
-                    session_purpose,
-                )
-                .await
-            }
+            self.connect_via_jump_hosts(
+                &jump_hosts,
+                auth_method,
+                strict_mode,
+                key_path,
+                use_agent,
+                use_password,
+                connect_timeout_seconds,
+                ssh_connection_config,
+                ssh_connection_config_resolver,
+                pre_collected_password,
+                session_purpose,
+            )
+            .await
         } else {
             // Direct connection
             tracing::debug!("Using direct connection (no jump hosts)");
@@ -373,6 +350,13 @@ mod tests {
 
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         std::fs::write(path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    }
+
+    /// The jump hosts that a connection uses, or `None` for a direct one.
+    fn jump_spec(config: &SshConnectionConfig, requested: Option<&str>) -> Option<String> {
+        let hops = config.jump_hosts(requested).unwrap();
+        let hops: Vec<_> = hops.iter().map(JumpHost::to_connection_string).collect();
+        (!hops.is_empty()).then(|| hops.join(","))
     }
 
     #[test]
@@ -420,19 +404,19 @@ Host effective-target
             destination.proxy_mode.as_ref(),
             Some(ProxyMode::Jump(jump)) if jump == "bastion"
         ));
-        assert_eq!(client_jump_spec(&destination, None), Some("bastion"));
+        assert_eq!(jump_spec(&destination, None).as_deref(), Some("bastion"));
         assert_eq!(
-            client_jump_spec(&destination, Some("manual-bastion")),
+            jump_spec(&destination, Some("manual-bastion")).as_deref(),
             Some("manual-bastion")
         );
         for direct in ["", "none", "direct", " NONE "] {
-            assert_eq!(client_jump_spec(&destination, Some(direct)), None);
+            assert_eq!(jump_spec(&destination, Some(direct)).as_deref(), None);
         }
 
         let direct_destination =
             SshConnectionConfig::new().with_proxy_mode(Some(ProxyMode::Direct));
         assert_eq!(
-            client_jump_spec(&direct_destination, Some("cli-bastion")),
+            jump_spec(&direct_destination, Some("cli-bastion")).as_deref(),
             Some("cli-bastion")
         );
 

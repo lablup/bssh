@@ -20,6 +20,7 @@ pub mod buffer_pool;
 pub(crate) mod convtime;
 pub(crate) mod descriptors;
 pub mod diagnostics;
+pub mod env_vars;
 pub mod fs;
 pub mod logging;
 pub mod output;
@@ -31,6 +32,6 @@ pub mod yaml_scalar;
 
 pub use buffer_pool::{BufferPool, PooledBuffer, global_buffer_pool};
 pub use fs::{format_bytes, resolve_source_files, walk_directory};
-pub use logging::{disable_fmt_logging, enable_fmt_logging, get_log_buffer, init_logging};
+pub use logging::{get_log_buffer, init_logging};
 pub use output::save_outputs_to_files;
 pub use sanitize::{sanitize_command, sanitize_hostname, sanitize_username};

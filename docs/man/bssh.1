@@ -382,8 +382,10 @@ IPv6 address literals must be enclosed in brackets. They may have a zone, as in 
 Cluster name from the bssh configuration file.
 
 .TP
-.BR \-\-config " " \fICONFIG\fR
-Configuration file path (default: ~/.config/bssh/config.yaml)
+.BR \-\-config " " \fIFILE\fR
+Configuration file to use, and no other. It has to exist. See
+.B CONFIGURATION
+for the files that are used without this option.
 
 
 .TP
@@ -465,7 +467,8 @@ Examples:
 .BR \-\-exclude " " \fIHOSTS\fR
 Exclude hosts from target list (comma-separated).
 Supports wildcards, glob patterns, and hostlist expressions.
-Applied after --filter option.
+Applied after --filter option. A host is meant by the name that you gave, and by the
+address that ssh_config has for this name.
 .RS
 .PP
 Glob patterns:
@@ -590,7 +593,10 @@ for strict error handling.
 
 .TP
 .BR \-v ", " \-\-verbose
-Increase verbosity (can be used multiple times: -v, -vv, -vvv)
+Increase verbosity (can be used multiple times: -v, -vv, -vvv). The log goes to
+standard error, or to the file of
+.BR \-E .
+What is logged while the TUI is on the screen follows when it ends.
 
 .TP
 .BR \-\-strict\-host\-key\-checking " " \fIMODE\fR
@@ -717,16 +723,46 @@ CLI arguments override configuration file settings.
 
 .SH CONFIGURATION
 .B bssh
-loads configuration from the following sources in priority order:
+uses the first of these sources:
 
 .IP 1. 4
-Backend.AI environment variables (automatic detection)
+The file of \-\-config, which has to exist, and then no other
 .IP 2. 4
-Current directory (./config.yaml)
+Backend.AI environment variables (automatic detection)
 .IP 3. 4
-XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml or ~/.config/bssh/config.yaml)
+Current directory (./config.yaml), unless the file belongs to another program, or to
+another user
 .IP 4. 4
-CLI specified path (via --config flag)
+XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
+~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)
+.PP
+A file that cannot be read or parsed is an error, and no later file is used
+instead. A file can have at most 16 MiB. Unknown keys give one warning, except top-level keys that begin with x-.
+.PP
+A key without a value counts as missing. parallel: 0 is an error if the value is used.
+.PP
+\&./config.yaml belongs to another program if it has none of the keys defaults,
+clusters and interactive, if one of them has a list or a single value, or if the
+file has several documents. It is then skipped, which \-v shows with the reason.
+Without access to the current directory, the file does not count. If it cannot be read
+or parsed, a run that names its hosts prints a warning and uses no configuration
+file, so the settings of defaults and interactive do not apply. For list and
+\-\-cluster it is an error.
+.PP
+bssh uses ./config.yaml without being asked, so the file has to belong to you or to
+root, and must not be writable for everybody. For a symbolic link, the owner of the
+link and the owner and mode of its target count. Any other file is skipped with a
+warning that names the reason, and the next source is used.
+.B \-\-config ./config.yaml
+uses it regardless. This is needed with sudo in the directory of a user, and where
+files have other owners or modes, as in some containers and on network or Windows
+drives.
+.PP
+The file in the home or XDG directory is always used. If another user owns it, or
+everybody can write to it, a warning says so.
+.PP
+An environment variable in a host, user or jump_host that is not set is an error
+if the cluster is used.
 
 .SS Configuration File Format
 .nf
@@ -773,24 +809,44 @@ clusters:
 .fi
 
 .SS Jump Host Configuration in YAML
-Jump hosts can be configured at three levels with the following priority:
+Jump hosts can be configured at three levels with the following priority. They
+apply to commands, interactive mode, ping, upload and download:
 
 .IP 1. 4
 \fBNode-level\fR (highest priority) - applies to specific node only
 .IP 2. 4
 \fBCluster-level\fR - applies to all nodes in the cluster
 .IP 3. 4
-\fBGlobal defaults\fR - applies to all clusters without explicit jump_host
+\fBGlobal defaults\fR - applies to all clusters without explicit jump_host, and to hosts of the command line
 
 .PP
-The CLI \fB-J\fR option always takes precedence over configuration file settings.
+The \fB-J\fR option takes precedence over the configuration file, and so does a
+.B ProxyJump
+or
+.B ProxyCommand
+that ssh_config or \fB-o\fR gives the node. \fB-J none\fR and \fBProxyJump none\fR
+select a direct connection.
 
 .PP
-Special values:
+Values:
 .IP \[bu] 2
-Empty string (\fB""\fR) - explicitly disables jump host inheritance
+\fB[user@]host[:port]\fR, or several with commas for a chain
+.IP \[bu] 2
+\fB"@alias"\fR or \fB{ssh_config_host: alias}\fR - a Host of ssh_config with its
+address, user, port and key
+.IP \[bu] 2
+\fB{host: bastion, user: me, port: 2222, ssh_key: ~/.ssh/bastion_key}\fR - only host
+is required, and the key is used for this jump host only
+.IP \[bu] 2
+Empty string (\fB""\fR) or \fBnone\fR - explicitly disables jump host inheritance. A
+jump_host without a value inherits
 .IP \[bu] 2
 Environment variables supported: \fB${VAR}\fR or \fB$VAR\fR syntax
+
+.PP
+A jump_host that cannot be used, for example because its variable is not set or empty,
+is an error, and bssh connects to no host. It does not count if \fB-J\fR or ssh_config
+replaces it.
 
 .PP
 Example with all levels:
@@ -1769,7 +1825,7 @@ Create a symlink to use bssh as pdsh:
 
 .TP
 .B Environment variable
-Set BSSH_PDSH_COMPAT to enable pdsh mode:
+Set BSSH_PDSH_COMPAT to 1, true, yes or on to enable pdsh mode:
 .nf
   BSSH_PDSH_COMPAT=1 bssh -w host1,host2 "uptime"
 .fi
@@ -2532,7 +2588,7 @@ to it. If /etc/ssh/ssh_config does not exist, /usr/etc/ssh/ssh_config is read.
 
 .TP
 .I ~/.config/bssh/config.yaml
-Default configuration file (XDG Base Directory standard)
+Configuration file when XDG_CONFIG_HOME is not set
 
 .TP
 .I $XDG_CONFIG_HOME/bssh/config.yaml
@@ -2552,6 +2608,10 @@ encrypted, bssh will prompt for the passphrase.
 SSH agent socket for agent-based authentication
 
 .SH ENVIRONMENT
+Switches take 1, true, yes, on, 0, false, no and off in any letter case. If a number
+or switch of BSSH_MAX_JUMP_HOSTS, BSSH_TUI_LOG_MAX_ENTRIES, BSSH_PDSH_COMPAT,
+BSSH_CACHE_* or BSSH_ENV_CACHE_* cannot be read, bssh prints one warning and uses
+the default.
 .TP
 .B BSSH_MAX_JUMP_HOSTS
 Maximum number of jump hosts allowed in a connection chain. Default is 10,
@@ -2671,7 +2731,8 @@ always uses it. Case is ignored, and any other value has no effect.
 
 .TP
 .B BSSH_TUI_LOG_MAX_ENTRIES
-Maximum number of log entries to keep in the TUI log panel buffer.
+Maximum number of log entries to keep in the TUI log panel buffer, and to print
+on standard error when the TUI ends.
 .br
 Default: 1000
 .br
@@ -2726,9 +2787,8 @@ Parallel hosts ask for passwords, passphrases and codes one at a time, so with m
 If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or
 .BR ProxyCommand ,
 and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With
-.B \-v \-E
-.IR file ,
-the log file tells when bssh connects again.
+.BR \-v ,
+the log tells when bssh connects again.
 If the second connection fails too, the error names the length of the wait. A lower
 .B \-\-parallel
 helps then.

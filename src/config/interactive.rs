@@ -14,9 +14,7 @@
 
 //! Interactive configuration management.
 
-use anyhow::Result;
-
-use super::types::{Config, InteractiveConfig, InteractiveConfigUpdate};
+use super::types::{Config, InteractiveConfig};
 
 impl Config {
     /// Get interactive configuration for a cluster (with fallback to global).
@@ -78,57 +76,5 @@ impl Config {
         }
 
         config
-    }
-
-    /// Update interactive preferences and save to the default config file.
-    pub async fn update_interactive_preferences(
-        &mut self,
-        cluster_name: Option<&str>,
-        updates: InteractiveConfigUpdate,
-    ) -> Result<()> {
-        let target_config = if let Some(cluster_name) = cluster_name {
-            if let Some(cluster) = self.clusters.get_mut(cluster_name) {
-                // Update cluster-specific config
-                if cluster.interactive.is_none() {
-                    cluster.interactive = Some(InteractiveConfig::default());
-                }
-                cluster
-                    .interactive
-                    .as_mut()
-                    .expect("interactive config should exist after initialization")
-            } else {
-                // Update global config
-                &mut self.interactive
-            }
-        } else {
-            // Update global config
-            &mut self.interactive
-        };
-
-        // Apply updates
-        if let Some(mode) = updates.default_mode {
-            target_config.default_mode = mode;
-        }
-        if let Some(prompt) = updates.prompt_format {
-            target_config.prompt_format = prompt;
-        }
-        if let Some(history) = updates.history_file {
-            target_config.history_file = Some(history);
-        }
-        if let Some(work_dir) = updates.work_dir {
-            target_config.work_dir = Some(work_dir);
-        }
-        if let Some(timestamps) = updates.show_timestamps {
-            target_config.show_timestamps = timestamps;
-        }
-        if let Some(colors) = updates.colors {
-            target_config.colors.extend(colors);
-        }
-
-        // Save to the appropriate config file
-        let config_path = self.get_config_path()?;
-        self.save(&config_path).await?;
-
-        Ok(())
     }
 }
