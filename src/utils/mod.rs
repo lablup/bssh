@@ -22,6 +22,7 @@ pub mod descriptors;
 pub mod diagnostics;
 pub mod env_vars;
 pub mod fs;
+pub mod interruption;
 pub mod logging;
 pub mod output;
 pub(crate) mod progress;

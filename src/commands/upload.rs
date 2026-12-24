@@ -24,6 +24,7 @@ use crate::ssh::tokio_client::SshConnectionConfigResolver;
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
 use crate::utils::fs::{format_bytes, resolve_source_files};
+use crate::utils::interruption;
 
 pub struct FileTransferParams<'a> {
     pub nodes: Vec<Node>,
@@ -257,7 +258,7 @@ pub async fn upload_file(
     );
 
     if total_failed > 0 {
-        std::process::exit(1);
+        std::process::exit(interruption::exit_code(1));
     }
 
     Ok(())

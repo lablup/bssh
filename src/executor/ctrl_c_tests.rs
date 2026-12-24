@@ -24,6 +24,7 @@ use tokio::time::{Duration, advance, sleep, timeout};
 use super::super::parallel::ParallelExecutor;
 use super::{CtrlC, Jobs};
 use crate::node::Node;
+use crate::utils::interruption::Interruption;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -36,7 +37,8 @@ fn end_of_process() -> ! {
 pub(in crate::executor) fn injected(batch: bool) -> (CtrlC, mpsc::UnboundedSender<()>) {
     let (key, mut presses) = mpsc::unbounded_channel();
     let presses = futures::stream::poll_fn(move |context| presses.poll_recv(context));
-    let ctrl_c = CtrlC::with_source(presses.boxed(), batch, end_of_process);
+    let questions = Interruption::default();
+    let ctrl_c = CtrlC::with_source(presses.boxed(), batch, questions, end_of_process);
     (ctrl_c, key)
 }
 
@@ -185,4 +187,73 @@ async fn a_press_between_two_steps_of_a_transfer_is_handled() {
         .unwrap();
     assert_eq!(results.len(), 2);
     assert!(ctrl_c.first_press.is_some());
+}
+
+/// The press takes longer than the work. The question was that of the only host,
+/// or of the last one, so nobody has to confirm.
+#[tokio::test(start_paused = true)]
+async fn a_press_at_the_last_question_ends_the_run_also_if_it_arrives_late() {
+    for other_hosts in 0..2 {
+        let (mut ctrl_c, key) = injected(false);
+        let questions = ctrl_c.questions.clone();
+        let (finish, may_finish) = oneshot::channel::<()>();
+        let mut tasks: Vec<_> = (0..other_hosts).map(|_| tokio::spawn(async {})).collect();
+        while tasks.iter().any(|task| !task.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+        tasks.push(tokio::spawn(async move {
+            may_finish.await.unwrap();
+        }));
+        let jobs = Jobs::new("jobs", &tasks);
+        assert_eq!(jobs.count(), (1, other_hosts));
+        let work = async {
+            questions.question_starts();
+            questions.question_ends();
+            finish.send(()).unwrap();
+            futures::future::join_all(tasks).await;
+            // The work has ended when the press arrives.
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(500)).await;
+                key.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+        };
+        timeout(LIMIT, ctrl_c.wait_for(work, &jobs)).await.unwrap();
+        assert!(questions.is_over());
+        assert!(!questions.is_unheard());
+        assert!(ctrl_c.messages.0.is_none(), "there is a message");
+    }
+}
+
+/// The host that goes on decides.
+#[tokio::test(start_paused = true)]
+async fn a_press_at_a_question_leaves_other_hosts_alone() {
+    let (mut ctrl_c, key) = injected(false);
+    let questions = ctrl_c.questions.clone();
+    let jobs = Jobs::in_sequence("jobs", 2, 0);
+    let work = async {
+        questions.question_ends();
+        key.send(()).unwrap();
+        sleep(Duration::from_secs(3)).await;
+    };
+    ctrl_c.wait_for(work, &jobs).await;
+    assert!(!questions.is_over());
+    assert!(ctrl_c.messages.0.is_some());
+}
+
+/// The next step of the same command does not start, but its results are shown.
+#[tokio::test]
+async fn nothing_starts_after_the_user_has_ended_the_run() {
+    let ended = |running| {
+        ends_the_process(async move {
+            let (mut ctrl_c, _key) = injected(false);
+            ctrl_c.questions.watch(|| 1);
+            ctrl_c.questions.question_ends();
+            ctrl_c.questions.hear();
+            let jobs = Jobs::in_sequence("jobs", running, 0);
+            ctrl_c.wait_for(async {}, &jobs).await;
+        })
+    };
+    assert!(ended(1).await);
+    assert!(!ended(0).await);
 }

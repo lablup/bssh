@@ -25,6 +25,7 @@ use crate::security::{Password, SudoPassword};
 use crate::ssh::tokio_client::{Error as SshError, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
+use crate::utils::interruption;
 
 pub struct ExecuteCommandParams<'a> {
     pub nodes: Vec<Node>,
@@ -112,7 +113,10 @@ pub async fn execute_command(params: ExecuteCommandParams<'_>) -> Result<()> {
 
     match execute_in_mode(params, &output_mode).await {
         Ok(0) => Ok(()),
-        Ok(exit_code) => std::process::exit(process_exit_code(exit_code, &output_mode)),
+        Ok(exit_code) => std::process::exit(interruption::exit_code(process_exit_code(
+            exit_code,
+            &output_mode,
+        ))),
         // Without a message, as programs that SIGPIPE ends. It wins over the
         // exit code strategies, since results may be missing.
         Err(error) if error.is::<StdoutClosed>() => {

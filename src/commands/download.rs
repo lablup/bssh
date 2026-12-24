@@ -22,6 +22,7 @@ use crate::commands::error_format::format_connection_error;
 use crate::executor::{self, CtrlC, Jobs};
 use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::ui::OutputFormatter;
+use crate::utils::interruption;
 
 use super::upload::FileTransferParams;
 
@@ -342,7 +343,7 @@ pub async fn download_file(
         );
 
         if total_failed > 0 {
-            std::process::exit(1);
+            std::process::exit(interruption::exit_code(1));
         }
     } else if has_glob {
         println!(
@@ -448,7 +449,7 @@ pub async fn download_file(
         );
 
         if total_failed > 0 {
-            std::process::exit(1);
+            std::process::exit(interruption::exit_code(1));
         }
     } else {
         // Single file download
@@ -485,7 +486,7 @@ pub async fn download_file(
         );
 
         if failed_count > 0 {
-            std::process::exit(1);
+            std::process::exit(interruption::exit_code(1));
         }
     }
 
