@@ -27,6 +27,9 @@ use russh::keys::ssh_key::public::{KeyData, RsaPublicKey};
 /// (`SSH_RSA_MINIMUM_MODULUS_SIZE`).
 pub const MIN_RSA_BITS: u32 = 1024;
 
+/// russh cannot verify a signature of a larger key.
+const MAX_RSA_BITS: u32 = 8192;
+
 /// An RSA key that is too small to be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RsaSizeProblem {
@@ -71,6 +74,14 @@ fn bits(key: &RsaPublicKey) -> u32 {
     };
     let bytes = u32::try_from(modulus.len()).unwrap_or(u32::MAX / 8);
     bytes.saturating_mul(8) - first.leading_zeros()
+}
+
+/// The size of `key` if it is too large to verify its signatures.
+pub(crate) fn bits_above_maximum(key: &KeyData) -> Option<u32> {
+    let KeyData::Rsa(key) = key else {
+        return None;
+    };
+    Some(bits(key)).filter(|bits| *bits > MAX_RSA_BITS)
 }
 
 /// Fail if `key` is an RSA key with fewer bits than `required`, or than

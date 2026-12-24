@@ -1960,7 +1960,7 @@ async fn run_plan<H: Handler>(
     let mut attempted = Vec::new();
     let mut attempted_identities = Vec::new();
     let mut still_required = None;
-    let mut unasked = Vec::new();
+    let mut unusable = Vec::new();
     // Partial success restarts the plan without the attempt that succeeded.
     // This ends because every restart uses up either an entry of the plan or,
     // for an entry that covers all agent keys, one more key.
@@ -2042,12 +2042,12 @@ async fn run_plan<H: Handler>(
                 super::Error::KeyPassphraseUnavailable { .. }
                     | super::Error::SecurityKeyPinUnavailable { .. }
             ) {
-                unasked.push(error.to_string());
+                unusable.push(error.to_string());
             }
             // OpenSSH also names a key that it cannot load.
             if let Some(problem) = plan[index].load_problem(&error) {
                 crate::utils::diagnostics::write_warning_line_once(&problem);
-                unasked.push(problem);
+                unusable.push(problem);
             }
         }
         break;
@@ -2058,9 +2058,9 @@ async fn run_plan<H: Handler>(
     } else {
         format!("attempted {}", attempted_identities.join(", "))
     };
-    unasked.sort();
-    unasked.dedup();
-    for problem in unasked
+    unusable.sort();
+    unusable.dedup();
+    for problem in unusable
         .iter()
         .map(String::as_str)
         .chain(session.unused_keys().iter().map(String::as_str))
