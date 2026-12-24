@@ -43,12 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- Security: when a server presents another host key in a later key exchange of the same connection, bssh checks it like the key of a new connection, as OpenSSH does: known_hosts, `KnownHostsCommand`, `RevokedHostKeys`, SSHFP, certificate authorities and `StrictHostKeyChecking`. A refused key ends the connection. It used to be accepted without a check. An unchanged key is not looked up again (#336, #400).
+- Security: when a server presents another host key in a later key exchange of the same connection, bssh checks it like the key of a new connection, as OpenSSH does: known_hosts, `KnownHostsCommand`, `RevokedHostKeys`, SSHFP, certificate authorities and `StrictHostKeyChecking`, and for a jump host also the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile`. A refused key ends the connection. It used to be accepted without a check. An unchanged key is not looked up again (#336, #400).
 - Security: a client can no longer start a new key exchange with bssh-server before it has logged in (#400).
 - Connections to bssh-server from addresses that are not allowed or are banned are closed before the key exchange and authentication. A ban also applies to further attempts on open connections. IPv4 rules also match IPv4 clients of an IPv6 listener, and `whitelist_ips` accepts networks such as `10.0.0.0/8` (#400).
 - With `sftp.root` or `scp.root`, bssh-server follows symbolic links before it opens a file, also in names that a client sends in a recursive copy and in links to files that do not exist yet, and refuses results outside of the root directory. SFTP requests for a link itself, such as `ls -l`, `rename` and `rm`, work with every link inside, and `readlink` returns a target inside the root as an absolute path (#400).
 - `KexAlgorithms` never selects the name `none`, also not with a pattern (#400).
-- Control characters in the banner of a server, in its host certificate and in error messages are shown in an escaped form. The same applies to all values in the log of bssh and bssh-server, whose events stay recognizable when a value has line breaks (#400).
+- Control characters in the banner of a server, in its host certificate and in error messages are shown in an escaped form. The same applies to all values in the log of bssh and bssh-server, whose events stay recognizable when a value has line breaks. A banner that arrives while the TUI runs is printed when the TUI leaves the screen (#400).
 - bssh-server goes on when it cannot accept a connection, for example because it has no file descriptor left. It used to exit. The reason is in the log (#400).
 - An interactive shell on bssh-server no longer freezes after about 100 keys (#400).
 - `scp -O` uploads to bssh-server end. Small files arrived completely, but `scp` waited without end, and larger ones stopped after about 800 kB (#400).

@@ -3962,23 +3962,15 @@ impl Handler for ClientHandler {
         Ok(())
     }
 
-    fn auth_banner(
+    async fn auth_banner(
         &mut self,
         banner: &str,
         _session: &mut russh::client::Session,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        let suppress = self.suppress_auth_banner;
-        let banner = crate::utils::diagnostics::printable(banner);
-        async move {
-            if !suppress {
-                use std::io::Write as _;
-
-                let mut stderr = std::io::stderr().lock();
-                stderr.write_all(banner.as_bytes())?;
-                stderr.flush()?;
-            }
-            Ok(())
+    ) -> Result<(), Self::Error> {
+        if !self.suppress_auth_banner {
+            crate::utils::diagnostics::write_banner(banner);
         }
+        Ok(())
     }
 
     async fn disconnected(

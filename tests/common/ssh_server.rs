@@ -50,6 +50,8 @@ pub struct TestServer {
     pub status: u32,
     /// Lets the command `ask` go on.
     pub answer: Arc<AtomicBool>,
+    /// Sent before the login.
+    pub banner: Option<&'static str>,
     pub log: Log,
     pub _connection: Option<Arc<Connection>>,
 }
@@ -61,6 +63,7 @@ impl Default for TestServer {
             limit: None,
             status: 0,
             answer: Arc::default(),
+            banner: None,
             log: Log::default(),
             _connection: None,
         }
@@ -150,6 +153,10 @@ impl server::Server for TestServer {
 
 impl server::Handler for TestServer {
     type Error = anyhow::Error;
+
+    async fn authentication_banner(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(self.banner.map(str::to_owned))
+    }
 
     async fn auth_publickey_offered(
         &mut self,

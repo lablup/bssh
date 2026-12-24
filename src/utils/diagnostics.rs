@@ -136,13 +136,24 @@ fn write(bytes: &[u8], wait: Wait) -> io::Result<()> {
             .lock()
             .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?
             .clone();
-        if may_block(destination.as_deref())
-            && let Some(is_written) = queue::add(destination, bytes, wait)
-        {
-            return leaving_the_worker(|| is_written.recv().unwrap_or(Ok(())));
+        if let Some(result) = write_on_thread(destination, bytes, wait) {
+            return result;
         }
     }
     write_now(bytes)
+}
+
+/// `None` if the caller should write the bytes itself.
+fn write_on_thread(
+    destination: Option<Arc<File>>,
+    bytes: &[u8],
+    wait: Wait,
+) -> Option<io::Result<()>> {
+    if !MAY_LEAVE_WORKER.load(Ordering::Relaxed) || !may_block(destination.as_deref()) {
+        return None;
+    }
+    let is_written = queue::add(destination, bytes, wait)?;
+    Some(leaving_the_worker(|| is_written.recv().unwrap_or(Ok(()))))
 }
 
 fn leaving_the_worker<T>(work: impl FnOnce() -> T) -> T {
@@ -251,6 +262,16 @@ pub fn printable(text: &str) -> String {
         printable.push_str(&part[words.len()..]);
     }
     printable
+}
+
+/// Write what a server says before the login. As in OpenSSH, it goes to standard
+/// error also if there is a log file.
+pub(crate) fn write_banner(banner: &str) {
+    let banner = printable(banner);
+    let bytes = banner.as_bytes();
+    if write_on_thread(None, bytes, Wait::UntilReleased).is_none() {
+        let _ = write_to(None, bytes);
+    }
 }
 
 /// Write one human-facing diagnostic line to the configured destination.
