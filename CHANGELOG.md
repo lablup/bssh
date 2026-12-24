@@ -276,6 +276,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `download -r` and patterns work with bssh-server, which refused the commands that they ran. An error of the server is shown instead of "No files found" (#417).
 - `upload` creates missing directories of the destination, as its help says, and shows the reason if it cannot. The summary of a transfer counts hosts and files separately (#417).
 - A warning has the number of links and special files that `upload -r` and `download -r` leave out. An error in a directory names the file. Downloading a pipe or a device is an error, instead of an empty file or a timeout (#417).
+- `upload -r` also copies empty directories. They were left out without a message (#417).
 - A transfer of a directory whose list has no end stops with an error. It did not end (#417).
 - Files without a size, such as those in `/proc`, are downloaded completely. The local file was empty, and the download was reported as a success (#417).
 - **`--exclude` and `-x` leave out a host under all its names.** With `-w a1,a2 -x a1`, the command ran on `a2` also if ssh_config gives both names the same address and port. A warning lists such hosts. Other forms of an address, such as `127.1`, and names with a dot at the end are recognized (#417).

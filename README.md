@@ -663,7 +663,7 @@ Transfers use SFTP for everything, so they need no shell on the host.
 - **Access modes:** as with `scp` without `-p`, a new file or directory has the mode of its source, less what the umask takes away, and never the setuid, setgid and sticky bits. For a download, this is your umask, and for an upload that of the server. You can always write to a new file that you download. A file or directory that exists keeps its mode. An upload of directories without write permission needs one more login at the end.
 - **Local links:** a link in the place where a download saves a file or a directory is an error, and nothing is written to what it leads to. The destination that you name, and the directories above it, can be links.
 - **Errors:** the first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
-- **Uploads:** missing directories of the destination are created. The destination is a directory if it ends with `/`, takes several files, or if `-r` copies a directory. If one cannot be created, nothing is uploaded to this host. Two files with the same target are an error before the first upload.
+- **Uploads:** missing directories of the destination are created, and `-r` also copies empty directories. The destination is a directory if it ends with `/`, takes several files, or if `-r` copies a directory. If one cannot be created, nothing is uploaded to this host. Two files with the same target are an error before the first upload.
 - **Summary:** with several files, it counts hosts and files, and each copy of a file as one transfer.
 
 #### Direct ICMP network ping

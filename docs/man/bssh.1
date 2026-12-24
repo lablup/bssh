@@ -729,7 +729,7 @@ SOURCE can be a single file path or a glob pattern (e.g., *.txt, logs/*.log).
 DESTINATION is a directory if it ends with /, if several files are uploaded, or if \fB-r\fR copies a directory.
 Missing directories are created. If one cannot be created, nothing is uploaded to this host.
 Two files with the same target are an error before the first upload.
-In a directory, symbolic links and special files are left out, and a warning has their number.
+In a directory, symbolic links and special files are left out, and a warning has their number. Empty directories are copied.
 A new file or directory has the mode of its source, less what the umask of the server takes away, and without the setuid, setgid and sticky bits. One that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR. Directories without write permission get their modes after the last file, with one more login.
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE

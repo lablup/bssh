@@ -281,6 +281,26 @@ async fn a_directory_has_the_mode_of_its_source() {
     for index in [0, 1] {
         check_directories(&setup.output_directory(index));
     }
+    // Directories without a file are copied too, in both directions.
+    let empty = setup.path("tree/sticky/none/empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    set_mode(&empty, 0o500);
+    symlink("none", setup.path("tree/sticky/link")).unwrap();
+    setup.succeed(&["upload", "-r", "tree", "/empty"]).await;
+    setup.succeed(&["upload", "-r", "tree/s*", "/empty2"]).await;
+    let args = ["download", "-r", "/empty/sticky", "output"];
+    setup.succeed(&args).await;
+    for index in [0, 1] {
+        let host = setup.path(["a", "b"][index]);
+        for copy in [
+            host.join("empty/sticky/none/empty"),
+            host.join("empty2/sticky/none/empty"),
+            setup.output_directory(index).join("none/empty"),
+        ] {
+            assert_eq!(mode(&copy), 0o500, "{}", copy.display());
+            assert_eq!(std::fs::read_dir(copy).unwrap().count(), 0);
+        }
+    }
     // A pattern makes no copy of the directory in which it looks.
     setup
         .succeed(&["upload", "-r", "tree/f*", "/pattern"])

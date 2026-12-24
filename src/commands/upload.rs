@@ -263,7 +263,8 @@ pub async fn upload_file(
 
     // Collect all files matching the pattern
     let SourceFiles {
-        files,
+        mut files,
+        empty_directories,
         directories,
         skipped,
     } = resolve_source_files(&validated_source, params.recursive)?;
@@ -284,12 +285,23 @@ pub async fn upload_file(
         anyhow::bail!("No files found matching pattern: {source:?}");
     }
 
-    let remote_paths = remote_paths(
+    // A path in each empty directory takes part in everything but the upload.
+    let count = files.len();
+    files.extend(empty_directories.iter().map(|path| path.join("none")));
+    let mut remote_paths = remote_paths(
         &files,
         &validated_source,
         without_home(&validated_destination),
         params.recursive,
     )?;
+    let directories = parents(&remote_paths);
+    let modes = if params.recursive {
+        directory_modes(&files, &validated_source, &remote_paths)
+    } else {
+        HashMap::new()
+    };
+    files.truncate(count);
+    remote_paths.truncate(count);
     // Before the first upload, so that nothing is left half done.
     if let Some((first, second)) = check_targets(&files, &remote_paths)? {
         crate::warningln!(
@@ -330,15 +342,9 @@ pub async fn upload_file(
 
     let mut failed_nodes = 0;
     let mut ready_nodes = params.nodes.clone();
-    // One file takes care of its directory during its own login.
-    let directories = parents(&remote_paths);
-    let modes = if params.recursive {
-        directory_modes(&files, &validated_source, &remote_paths)
-    } else {
-        HashMap::new()
-    };
     // The modes that directories get when their files are there.
     let mut final_modes: HashMap<_, Vec<_>> = HashMap::new();
+    // One file takes care of its directory during its own login.
     if !directories.is_empty() && (files.len() > 1 || !modes.is_empty()) {
         let work = Arc::new((directories, modes));
         let create = move |sftp: SftpClient| {

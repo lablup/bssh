@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct SourceFiles {
     pub files: Vec<PathBuf>,
+    /// Directories below the source with no file or directory to upload.
+    pub empty_directories: Vec<PathBuf>,
     /// Directories that match a pattern without `recursive`.
     pub directories: usize,
     /// Links and special files, which are left out.
@@ -44,10 +46,12 @@ impl SourceFiles {
     /// Add the files below `directory`.
     fn add_directory(&mut self, directory: &Path) -> Result<()> {
         let cannot_read = || format!("Cannot read the directory {directory:?}");
+        let mut is_empty = true;
         for entry in std::fs::read_dir(directory).with_context(cannot_read)? {
             let entry = entry.with_context(cannot_read)?;
             // This does not follow a link.
             let kind = entry.file_type().with_context(cannot_read)?;
+            is_empty &= !kind.is_file() && !kind.is_dir();
             if kind.is_file() {
                 self.files.push(entry.path());
             } else if kind.is_dir() {
@@ -55,6 +59,9 @@ impl SourceFiles {
             } else {
                 self.skipped += 1;
             }
+        }
+        if is_empty {
+            self.empty_directories.push(directory.to_path_buf());
         }
         Ok(())
     }

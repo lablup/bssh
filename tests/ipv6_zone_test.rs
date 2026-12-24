@@ -54,8 +54,8 @@ async fn a_zone_works_as_destination_in_a_list_and_in_yaml() {
 
     let line = format!("[{HOST}] out");
     let line = line.as_str();
-    // The cluster has the same node twice.
-    let full = format!("[tester@{address}] out");
+    // The cluster has the same node twice, so the label has all that is known.
+    let full = format!("[tester@{address} ({HOST})] out");
     let full = full.as_str();
     for (args, stdout) in [
         (&[address.as_str(), "both"][..], &["out"][..]),
