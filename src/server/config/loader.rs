@@ -22,6 +22,7 @@
 //! 4. Default values
 
 use super::types::ServerFileConfig;
+use super::yaml;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -53,7 +54,7 @@ use std::path::{Path, PathBuf};
 /// - `BSSH_PORT` - Server port (e.g., "2222")
 /// - `BSSH_BIND_ADDRESS` - Bind address (e.g., "0.0.0.0")
 /// - `BSSH_HOST_KEY` - Comma-separated host key paths
-/// - `BSSH_MAX_CONNECTIONS` - Maximum concurrent connections
+/// - `BSSH_MAX_CONNECTIONS` - Maximum connections with a login, 0 for no limit
 /// - `BSSH_KEEPALIVE_INTERVAL` - Keepalive interval in seconds
 /// - `BSSH_COMPRESSION` - Advertise SSH transport compression ("true"/"false"; default false because delayed-zlib interoperability is limited)
 /// - `BSSH_MAX_PACKET_SIZE` - Maximum SSH channel packet size in bytes (default 65535, clamped to at most 65535)
@@ -63,6 +64,11 @@ use std::path::{Path, PathBuf};
 /// - `BSSH_AUTHORIZED_KEYS_PATTERN` - Pattern for authorized_keys paths
 /// - `BSSH_SHELL` - Default shell path
 /// - `BSSH_COMMAND_TIMEOUT` - Command timeout in seconds
+/// - `BSSH_MAX_SESSIONS_PER_USER` - Maximum connections with a login of one user, 0 for no limit
+/// - `BSSH_MAX_PENDING_LOGINS` - Maximum connections without a login
+/// - `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` - The same for one address
+/// - `BSSH_IDLE_TIMEOUT` - Idle timeout in seconds, 0 for no limit
+/// - `BSSH_SESSION_TIMEOUT` - Session timeout in seconds, 0 for no limit
 ///
 /// # Example
 ///
@@ -84,30 +90,41 @@ use std::path::{Path, PathBuf};
 /// Returns an error if:
 /// - Configuration file cannot be read or parsed
 /// - Environment variables have invalid values
-/// - Configuration validation fails
+/// - Unknown settings are in the configuration file
+/// - Settings are wrong or cannot take effect, see [`ServerFileConfig::check`]
 pub fn load_config(config_path: Option<&Path>) -> Result<ServerFileConfig> {
-    // Start with defaults
-    let mut config = ServerFileConfig::default();
-
-    // Load from file if specified or found in default locations
-    if let Some(path) = config_path {
-        config = load_config_file(path).context("Failed to load configuration file")?;
-        tracing::info!(path = %path.display(), "Loaded configuration from file");
-    } else {
-        // Try default locations
-        if let Some(path) = default_config_file() {
-            config = load_config_file(&path).context("Failed to load configuration file")?;
-            tracing::info!(path = %path.display(), "Loaded configuration from file");
-        }
+    let config = read_config(config_path)?;
+    let report = config.check();
+    for warning in &report.warnings {
+        tracing::warn!("{warning}");
     }
-
-    // Apply environment variable overrides
-    config = apply_env_overrides(config)?;
-
-    // Validate configuration
-    validate_config(&config)?;
-
+    report.into_result()?;
     Ok(config)
+}
+
+/// Like [`load_config`], but without the check of the values, for a caller that
+/// changes some of them and calls [`ServerFileConfig::check`] then.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Configuration file cannot be read or parsed, or has unknown settings
+/// - Environment variables have invalid values
+pub fn read_config(config_path: Option<&Path>) -> Result<ServerFileConfig> {
+    let path = config_path.map(Path::to_owned).or_else(default_config_file);
+    let config = match path {
+        Some(path) => {
+            let config = load_config_file(&path)
+                .with_context(|| format!("Failed to load config from {}", path.display()))?;
+            tracing::info!(path = %path.display(), "Loaded configuration from file");
+            config
+        }
+        None => {
+            tracing::warn!("No configuration file found, using defaults");
+            ServerFileConfig::default()
+        }
+    };
+    apply_env_overrides(config)
 }
 
 /// Generate a configuration template as YAML string.
@@ -124,27 +141,7 @@ pub fn load_config(config_path: Option<&Path>) -> Result<ServerFileConfig> {
 /// std::fs::write("bssh-server.yaml", template).unwrap();
 /// ```
 pub fn generate_config_template() -> String {
-    let config = ServerFileConfig::default();
-    let mut yaml = String::new();
-
-    // Add header comment
-    yaml.push_str("# bssh-server configuration file\n");
-    yaml.push_str("#\n");
-    yaml.push_str(
-        "# This is a comprehensive configuration template showing all available options.\n",
-    );
-    yaml.push_str("# Uncomment and modify options as needed.\n");
-    yaml.push_str("#\n");
-    yaml.push_str("# Configuration hierarchy (highest to lowest precedence):\n");
-    yaml.push_str("# 1. CLI arguments\n");
-    yaml.push_str("# 2. Environment variables (BSSH_* prefix)\n");
-    yaml.push_str("# 3. This configuration file\n");
-    yaml.push_str("# 4. Default values\n\n");
-
-    // Serialize config with defaults
-    yaml.push_str(&serde_saphyr::to_string(&config).unwrap_or_default());
-
-    yaml
+    include_str!("template.yaml").to_string()
 }
 
 /// Load configuration from a YAML file.
@@ -156,7 +153,7 @@ fn load_config_file(path: &Path) -> Result<ServerFileConfig> {
     let content =
         std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
 
-    serde_saphyr::from_str(&content).context(format!("Failed to parse {}", path.display()))
+    yaml::parse(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
 /// Check configuration file permissions on Unix systems.
@@ -215,7 +212,7 @@ fn default_config_paths() -> Vec<PathBuf> {
 /// Apply environment variable overrides to configuration.
 fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig> {
     // BSSH_PORT
-    if let Ok(port_str) = std::env::var("BSSH_PORT") {
+    if let Some(port_str) = variable("BSSH_PORT")? {
         config.server.port = port_str
             .parse()
             .context(format!("Invalid BSSH_PORT value: {port_str}"))?;
@@ -223,13 +220,13 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_BIND_ADDRESS
-    if let Ok(addr) = std::env::var("BSSH_BIND_ADDRESS") {
+    if let Some(addr) = variable("BSSH_BIND_ADDRESS")? {
         config.server.bind_address = addr.clone();
         tracing::debug!(address = %addr, "Applied BSSH_BIND_ADDRESS override");
     }
 
     // BSSH_HOST_KEY (comma-separated list)
-    if let Ok(keys) = std::env::var("BSSH_HOST_KEY") {
+    if let Some(keys) = variable("BSSH_HOST_KEY")? {
         config.server.host_keys = keys.split(',').map(|s| PathBuf::from(s.trim())).collect();
         tracing::debug!(
             key_count = config.server.host_keys.len(),
@@ -238,7 +235,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_MAX_CONNECTIONS
-    if let Ok(max_str) = std::env::var("BSSH_MAX_CONNECTIONS") {
+    if let Some(max_str) = variable("BSSH_MAX_CONNECTIONS")? {
         config.server.max_connections = max_str
             .parse()
             .context(format!("Invalid BSSH_MAX_CONNECTIONS value: {max_str}"))?;
@@ -249,7 +246,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_KEEPALIVE_INTERVAL
-    if let Ok(interval_str) = std::env::var("BSSH_KEEPALIVE_INTERVAL") {
+    if let Some(interval_str) = variable("BSSH_KEEPALIVE_INTERVAL")? {
         config.server.keepalive_interval = interval_str.parse().context(format!(
             "Invalid BSSH_KEEPALIVE_INTERVAL value: {interval_str}"
         ))?;
@@ -260,7 +257,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_COMPRESSION
-    if let Ok(compression_str) = std::env::var("BSSH_COMPRESSION") {
+    if let Some(compression_str) = variable("BSSH_COMPRESSION")? {
         config.server.compression = compression_str.parse().context(format!(
             "Invalid BSSH_COMPRESSION value (expected \"true\" or \"false\"): {compression_str}"
         ))?;
@@ -271,7 +268,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_MAX_PACKET_SIZE
-    if let Ok(size_str) = std::env::var("BSSH_MAX_PACKET_SIZE") {
+    if let Some(size_str) = variable("BSSH_MAX_PACKET_SIZE")? {
         config.server.maximum_packet_size = size_str
             .parse()
             .context(format!("Invalid BSSH_MAX_PACKET_SIZE value: {size_str}"))?;
@@ -282,7 +279,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_WINDOW_SIZE
-    if let Ok(size_str) = std::env::var("BSSH_WINDOW_SIZE") {
+    if let Some(size_str) = variable("BSSH_WINDOW_SIZE")? {
         config.server.window_size = size_str
             .parse()
             .context(format!("Invalid BSSH_WINDOW_SIZE value: {size_str}"))?;
@@ -293,7 +290,7 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_AUTH_METHODS (comma-separated: "publickey,password")
-    if let Ok(methods_str) = std::env::var("BSSH_AUTH_METHODS") {
+    if let Some(methods_str) = variable("BSSH_AUTH_METHODS")? {
         use super::types::AuthMethod;
         let mut methods = Vec::new();
         for method in methods_str.split(',') {
@@ -314,14 +311,14 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_AUTHORIZED_KEYS_DIR
-    if let Ok(dir) = std::env::var("BSSH_AUTHORIZED_KEYS_DIR") {
+    if let Some(dir) = variable("BSSH_AUTHORIZED_KEYS_DIR")? {
         config.auth.publickey.authorized_keys_dir = Some(PathBuf::from(dir.clone()));
         config.auth.publickey.authorized_keys_pattern = None;
         tracing::debug!(dir = %dir, "Applied BSSH_AUTHORIZED_KEYS_DIR override");
     }
 
     // BSSH_AUTHORIZED_KEYS_PATTERN
-    if let Ok(pattern) = std::env::var("BSSH_AUTHORIZED_KEYS_PATTERN") {
+    if let Some(pattern) = variable("BSSH_AUTHORIZED_KEYS_PATTERN")? {
         config.auth.publickey.authorized_keys_pattern = Some(pattern.clone());
         config.auth.publickey.authorized_keys_dir = None;
         tracing::debug!(
@@ -331,13 +328,13 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
     }
 
     // BSSH_SHELL
-    if let Ok(shell) = std::env::var("BSSH_SHELL") {
+    if let Some(shell) = variable("BSSH_SHELL")? {
         config.shell.default = PathBuf::from(shell.clone());
         tracing::debug!(shell = %shell, "Applied BSSH_SHELL override");
     }
 
     // BSSH_COMMAND_TIMEOUT
-    if let Ok(timeout_str) = std::env::var("BSSH_COMMAND_TIMEOUT") {
+    if let Some(timeout_str) = variable("BSSH_COMMAND_TIMEOUT")? {
         config.shell.command_timeout = timeout_str
             .parse()
             .context(format!("Invalid BSSH_COMMAND_TIMEOUT value: {timeout_str}"))?;
@@ -347,99 +344,45 @@ fn apply_env_overrides(mut config: ServerFileConfig) -> Result<ServerFileConfig>
         );
     }
 
+    let security = &mut config.security;
+    override_number(
+        "BSSH_MAX_SESSIONS_PER_USER",
+        &mut security.max_sessions_per_user,
+    )?;
+    override_number("BSSH_MAX_PENDING_LOGINS", &mut security.max_pending_logins)?;
+    override_number(
+        "BSSH_MAX_PENDING_LOGINS_PER_ADDRESS",
+        &mut security.max_pending_logins_per_address,
+    )?;
+    override_number("BSSH_IDLE_TIMEOUT", &mut security.idle_timeout)?;
+    override_number("BSSH_SESSION_TIMEOUT", &mut security.session_timeout)?;
+
     Ok(config)
 }
 
-/// Validate configuration for correctness.
-fn validate_config(config: &ServerFileConfig) -> Result<()> {
-    // Validate host keys exist
-    if config.server.host_keys.is_empty() {
-        anyhow::bail!(
-            "At least one host key must be configured (server.host_keys or BSSH_HOST_KEY)"
-        );
+/// Replace `setting` with the number in the environment variable `name`, if
+/// there is one.
+fn override_number<T>(name: &str, setting: &mut T) -> Result<()>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display,
+{
+    if let Some(value) = variable(name)? {
+        *setting = value
+            .parse()
+            .with_context(|| format!("Invalid {name} value: {value}"))?;
+        tracing::debug!(value = %setting, "Applied {name} override");
     }
-
-    for key_path in &config.server.host_keys {
-        if !key_path.exists() {
-            anyhow::bail!("Host key file not found: {}", key_path.display());
-        }
-    }
-
-    // Validate authentication configuration
-    if config.auth.methods.is_empty() {
-        anyhow::bail!("At least one authentication method must be enabled (auth.methods)");
-    }
-
-    // HIGH: Validate bind_address is a valid IP address
-    config
-        .server
-        .bind_address
-        .parse::<std::net::IpAddr>()
-        .context(format!(
-            "Invalid bind_address: {}",
-            config.server.bind_address
-        ))?;
-
-    // HIGH: Validate authorized_keys_pattern for path traversal
-    if let Some(ref pattern) = config.auth.publickey.authorized_keys_pattern {
-        // Ensure pattern doesn't contain ".." after substitution
-        if pattern.contains("..") {
-            anyhow::bail!(
-                "authorized_keys_pattern contains '..' which could lead to path traversal: {}",
-                pattern
-            );
-        }
-
-        // For patterns with {user} placeholder, validate structure
-        if pattern.contains("{user}") {
-            // After removing {user}, the pattern should start with absolute path
-            let without_placeholder = pattern.replace("{user}", "");
-            if !without_placeholder.starts_with('/') && !without_placeholder.starts_with("./") {
-                anyhow::bail!(
-                    "authorized_keys_pattern must use absolute paths: {}",
-                    pattern
-                );
-            }
-        } else if !pattern.starts_with('/') {
-            // If no placeholder, must be absolute path
-            anyhow::bail!(
-                "authorized_keys_pattern must use absolute paths: {}",
-                pattern
-            );
-        }
-    }
-
-    // MEDIUM: Validate shell path exists
-    if !config.shell.default.exists() {
-        anyhow::bail!(
-            "Default shell does not exist: {}",
-            config.shell.default.display()
-        );
-    }
-
-    // Validate IP ranges (CIDR notation)
-    for cidr in &config.security.allowed_ips {
-        cidr.parse::<ipnetwork::IpNetwork>()
-            .context(format!("Invalid CIDR notation in allowed_ips: {cidr}"))?;
-    }
-
-    for cidr in &config.security.blocked_ips {
-        cidr.parse::<ipnetwork::IpNetwork>()
-            .context(format!("Invalid CIDR notation in blocked_ips: {cidr}"))?;
-    }
-
-    // Validate port number
-    if config.server.port == 0 {
-        anyhow::bail!("Server port cannot be 0");
-    }
-
-    // Validate max connections
-    if config.server.max_connections == 0 {
-        anyhow::bail!("max_connections must be greater than 0");
-    }
-
-    tracing::info!("Configuration validation passed");
     Ok(())
+}
+
+/// The value of the environment variable `name`, if there is one. It would have
+/// no effect if it is not text.
+fn variable(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("The value of {name} is not UTF-8"),
+    }
 }
 
 #[cfg(test)]
@@ -457,9 +400,58 @@ mod tests {
         assert!(template.contains("auth:"));
         assert!(template.contains("shell:"));
 
-        // Template should be valid YAML
-        let parsed: Result<ServerFileConfig, _> = serde_saphyr::from_str(&template);
-        assert!(parsed.is_ok());
+        // It has all settings that have a default, with that default.
+        let parsed: ServerFileConfig = serde_saphyr::from_str(&template).unwrap();
+        let json = |config: &ServerFileConfig| serde_json::to_value(config).unwrap();
+        assert_eq!(json(&parsed), json(&ServerFileConfig::default()));
+        for (section, settings) in json(&parsed).as_object().unwrap() {
+            assert!(template.contains(&format!("\n{section}:\n")), "{section}");
+            for name in settings.as_object().unwrap().keys() {
+                assert!(template.contains(&format!("  {name}:")), "{section}.{name}");
+            }
+        }
+
+        // The example is valid as well.
+        let start = template.find("    # users:\n").unwrap();
+        let end = template.find("    users_file: null").unwrap();
+        let example = template[start..end].replace("    # ", "    ");
+        let example = format!("auth:\n  password:\n{example}");
+        let parsed: ServerFileConfig = serde_saphyr::from_str(&example).unwrap();
+        assert_eq!(parsed.auth.password.users[0].env.len(), 1);
+    }
+
+    /// Nobody should copy a setting that the server refuses.
+    #[test]
+    fn documented_configurations_can_be_read() {
+        const SECTIONS: [&str; 8] = [
+            "server", "auth", "shell", "sftp", "scp", "filter", "audit", "security",
+        ];
+        let mut count = 0;
+        for name in [
+            "architecture/server-configuration.md",
+            "audit-logging.md",
+            "container-deployment.md",
+            "quick-start.md",
+            "security.md",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs")
+                .join(name);
+            let text = std::fs::read_to_string(path).unwrap();
+            for block in text.split("```yaml\n").skip(1) {
+                let block = block.split("```").next().unwrap();
+                let is_config = block
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .any(|(key, _)| SECTIONS.contains(&key));
+                if is_config {
+                    count += 1;
+                    let parsed = serde_saphyr::from_str::<ServerFileConfig>(block);
+                    assert!(parsed.is_ok(), "{name}: {parsed:?}\n{block}");
+                }
+            }
+        }
+        assert!(count > 20, "{count}");
     }
 
     #[test]
@@ -567,222 +559,113 @@ auth:
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_validate_config_no_host_keys() {
+    /// The defaults with a host key, which is in the file as long as it exists.
+    fn valid_config() -> (ServerFileConfig, NamedTempFile) {
+        // Only the owner can read it.
+        let mut key = NamedTempFile::new().unwrap();
+        key.write_all(include_bytes!("../../../test_keys/ssh_host_ed25519_key"))
+            .unwrap();
         let mut config = ServerFileConfig::default();
-        config.server.host_keys.clear();
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("At least one host key")
-        );
+        config.server.host_keys.push(key.path().into());
+        (config, key)
     }
 
     #[test]
-    fn test_validate_config_no_auth_methods() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.auth.methods.clear();
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("authentication method")
-        );
+    fn valid_values_pass_the_check() {
+        type Change = fn(&mut ServerFileConfig);
+        let changes: [Change; 8] = [
+            |_| {},
+            |config| config.server.bind_address = "::1".into(),
+            |config| config.server.bind_address = "[::1]".into(),
+            |config| config.security.allowed_ips.push("192.168.1.0/24".into()),
+            |config| config.security.blocked_ips.push("10.0.0.0/8".into()),
+            |config| config.security.whitelist_ips.push("::1".into()),
+            |config| {
+                config.auth.publickey.authorized_keys_pattern =
+                    Some("/home/{user}/.ssh/authorized_keys".into());
+            },
+            |config| {
+                config.auth.publickey.authorized_keys_pattern =
+                    Some("/etc/bssh/authorized_keys".into());
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let (mut config, _key) = valid_config();
+            change(&mut config);
+            assert_eq!(config.check(), Default::default(), "{index}");
+        }
     }
 
     #[test]
-    fn test_validate_config_invalid_cidr() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.security.allowed_ips.push("invalid-cidr".to_string());
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("CIDR"));
-    }
-
-    #[test]
-    fn test_validate_config_valid_cidr() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config
-            .security
-            .allowed_ips
-            .push("192.168.1.0/24".to_string());
-        config.security.blocked_ips.push("10.0.0.0/8".to_string());
-
-        // Should pass validation with valid CIDR
-        let result = validate_config(&config);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_config_zero_port() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.server.port = 0;
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("port cannot be 0"));
-    }
-
-    #[test]
-    fn test_validate_config_zero_max_connections() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.server.max_connections = 0;
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("max_connections must be greater than 0")
-        );
-    }
-
-    #[test]
-    fn test_validate_config_invalid_bind_address() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.server.bind_address = "not-an-ip-address".to_string();
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid bind_address")
-        );
-    }
-
-    #[test]
-    fn test_validate_config_valid_bind_address() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-
-        // Test IPv4
-        config.server.bind_address = "127.0.0.1".to_string();
-        assert!(validate_config(&config).is_ok());
-
-        // Test IPv6
-        config.server.bind_address = "::1".to_string();
-        assert!(validate_config(&config).is_ok());
-
-        // Test wildcard
-        config.server.bind_address = "0.0.0.0".to_string();
-        assert!(validate_config(&config).is_ok());
-    }
-
-    #[test]
-    fn test_validate_config_authorized_keys_pattern_path_traversal() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-
-        // Test pattern with ".."
-        config.auth.publickey.authorized_keys_pattern = Some("/home/../etc/passwd".to_string());
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("path traversal"));
-    }
-
-    #[test]
-    fn test_validate_config_authorized_keys_pattern_relative_path() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-
-        // Test relative path without placeholder
-        config.auth.publickey.authorized_keys_pattern = Some("relative/path".to_string());
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("absolute paths"));
-    }
-
-    #[test]
-    fn test_validate_config_authorized_keys_pattern_valid() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-
-        // Test valid absolute path with placeholder
-        config.auth.publickey.authorized_keys_pattern =
-            Some("/home/{user}/.ssh/authorized_keys".to_string());
-        assert!(validate_config(&config).is_ok());
-
-        // Test valid absolute path without placeholder
-        config.auth.publickey.authorized_keys_pattern =
-            Some("/etc/bssh/authorized_keys".to_string());
-        assert!(validate_config(&config).is_ok());
-    }
-
-    #[test]
-    fn test_validate_config_shell_not_exists() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"fake host key").unwrap();
-        temp_file.flush().unwrap();
-
-        let mut config = ServerFileConfig::default();
-        config.server.host_keys.push(temp_file.path().to_path_buf());
-        config.shell.default = PathBuf::from("/nonexistent/shell");
-
-        let result = validate_config(&config);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Default shell does not exist")
-        );
+    fn wrong_values_are_named() {
+        type Change = fn(&mut ServerFileConfig);
+        let changes: [(Change, &str); 14] = [
+            (|config| config.server.host_keys.clear(), "server.host_keys"),
+            (
+                |config| config.server.host_keys.push("/nonexistent/key".into()),
+                "server.host_keys",
+            ),
+            (|config| config.server.port = 0, "server.port"),
+            (
+                |config| config.server.bind_address = "[127.0.0.1]".into(),
+                "server.bind_address",
+            ),
+            (
+                |config| config.server.bind_address = "localhost".into(),
+                "server.bind_address",
+            ),
+            (
+                |config| config.security.max_pending_logins = 0,
+                "security.max_pending_logins",
+            ),
+            (|config| config.auth.methods.clear(), "auth.methods"),
+            (
+                |config| config.security.allowed_ips.push("invalid".into()),
+                "security.allowed_ips",
+            ),
+            (
+                |config| config.shell.default = "/nonexistent/shell".into(),
+                "shell.default",
+            ),
+            (
+                |config| {
+                    config.auth.publickey.authorized_keys_pattern =
+                        Some("/home/../etc/passwd".into());
+                },
+                "path traversal",
+            ),
+            (
+                |config| {
+                    config.auth.publickey.authorized_keys_pattern = Some("relative/path".into());
+                },
+                "absolute paths",
+            ),
+            (
+                |config| {
+                    config.auth.publickey.authorized_keys_pattern = Some("{user}/keys".into());
+                    config.auth.publickey.authorized_keys_dir = None;
+                },
+                "",
+            ),
+            (|config| config.filter.enabled = true, "filter.enabled"),
+            (|config| config.audit.enabled = true, "audit.enabled"),
+        ];
+        for (change, name) in changes {
+            let (mut config, _key) = valid_config();
+            change(&mut config);
+            if name.is_empty() {
+                // `/keys` is what is left without the user.
+                assert_eq!(config.check(), Default::default());
+                continue;
+            }
+            let errors = config.check().errors;
+            assert!(
+                matches!(&*errors, [error] if error.contains(name)),
+                "{name}: {errors:?}"
+            );
+            let error = config.check().into_result().unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
     }
 
     #[cfg(unix)]

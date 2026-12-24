@@ -15,12 +15,13 @@
 //! Input and output of one remote session, while both go on at the same time.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc::{self, Sender};
 use zeroize::Zeroizing;
@@ -161,6 +162,11 @@ pub(crate) async fn exchange(
     sudo_password: Option<&SudoPassword>,
 ) -> Result<Ended, Error> {
     let (mut reader, writer) = channel.split();
+    let writer = Arc::new(writer);
+    let mut end = CloseOnDrop {
+        channel: Arc::clone(&writer),
+        is_closed: false,
+    };
     let (answer, answers) = mpsc::unbounded_channel();
     let mut sudo = sudo_password.map(|password| Sudo {
         password,
@@ -197,7 +203,10 @@ pub(crate) async fn exchange(
         tokio::select! {
             biased;
             result = &mut download => match result {
-                Ok((status, false)) => return Ok(Ended::Remotely(status)),
+                Ok((status, false)) => {
+                    end.is_closed = true;
+                    return Ok(Ended::Remotely(status));
+                }
                 Ok((status, true)) => Ok(Ended::Remotely(status)),
                 // Nobody sees the output anymore.
                 Err(Error::IoError(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
@@ -208,19 +217,45 @@ pub(crate) async fn exchange(
             result = &mut upload => result.map(|()| Ended::Locally),
         }
     };
-    // What still waits to be sent does not keep the end waiting for long.
-    if tokio::time::timeout(CLOSE_LIMIT, writer.close())
-        .await
-        .is_err()
-    {
-        tracing::debug!("The server did not take the end of the session");
-    }
+    end.close().await;
     result
+}
+
+/// Closes the channel of a session that is given up. Its connection may go on for
+/// others, and the server would keep the program and the channel.
+struct CloseOnDrop {
+    channel: Arc<ChannelWriteHalf<Msg>>,
+    is_closed: bool,
+}
+
+impl CloseOnDrop {
+    /// What still waits to be sent does not keep the end waiting for long.
+    async fn close(mut self) {
+        self.is_closed = true;
+        if tokio::time::timeout(CLOSE_LIMIT, self.channel.close())
+            .await
+            .is_err()
+        {
+            tracing::debug!("The server did not take the end of the session");
+        }
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if !self.is_closed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let channel = Arc::clone(&self.channel);
+            // It fails if the connection has ended.
+            runtime.spawn(async move { channel.close().await });
+        }
+    }
 }
 
 /// Returns when the input asks for the end of the session.
 async fn upload(
-    writer: &russh::ChannelWriteHalf<Msg>,
+    writer: &ChannelWriteHalf<Msg>,
     input: &mut impl SessionInput,
     mut answers: mpsc::UnboundedReceiver<Zeroizing<Vec<u8>>>,
 ) -> Result<(), Error> {

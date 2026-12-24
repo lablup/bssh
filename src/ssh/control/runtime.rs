@@ -54,8 +54,22 @@ mod unix {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachOutcome {
         NoMaster,
+        /// The server allows no more sessions on the connection of the master.
+        /// Nothing has started. LocalCommand has run.
+        Refused,
         ExitStatus(u32),
     }
+
+    /// What [`prepare_attached_session`] has reached.
+    pub enum PreparedSession {
+        NoMaster,
+        /// See [`AttachOutcome::Refused`].
+        Refused,
+        Opened(AttachedSession),
+    }
+
+    /// The code of the error that a master sends for [`AttachOutcome::Refused`].
+    const SESSION_REFUSED: &str = "session_refused";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum MasterSignal {
@@ -194,10 +208,13 @@ mod unix {
         session: SessionOpenRequest,
         invoking_policy: &crate::ssh::SessionPolicy,
     ) -> Result<AttachOutcome> {
-        let Some(attached) = prepare_attached_session(path, session, invoking_policy).await? else {
-            return Ok(AttachOutcome::NoMaster);
-        };
-        attached.finish().await.map(AttachOutcome::ExitStatus)
+        match prepare_attached_session(path, session, invoking_policy).await? {
+            PreparedSession::NoMaster => Ok(AttachOutcome::NoMaster),
+            PreparedSession::Refused => Ok(AttachOutcome::Refused),
+            PreparedSession::Opened(attached) => {
+                attached.finish().await.map(AttachOutcome::ExitStatus)
+            }
+        }
     }
 
     /// Complete the hello and OpenSession exchange without starting local I/O.
@@ -207,7 +224,7 @@ mod unix {
         path: &Path,
         session: SessionOpenRequest,
         invoking_policy: &crate::ssh::SessionPolicy,
-    ) -> Result<Option<AttachedSession>> {
+    ) -> Result<PreparedSession> {
         let mut stream = match tokio::time::timeout(
             CONTROL_HANDSHAKE_TIMEOUT,
             connect_control_socket(path),
@@ -217,7 +234,7 @@ mod unix {
             Ok(Ok(stream)) => stream,
             Err(_) => {
                 tracing::debug!(path = %path.display(), "Control master connect timed out; falling back");
-                return Ok(None);
+                return Ok(PreparedSession::NoMaster);
             }
             Ok(Err(error))
                 if matches!(
@@ -225,7 +242,7 @@ mod unix {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                return Ok(None);
+                return Ok(PreparedSession::NoMaster);
             }
             Ok(Err(error)) => {
                 return Err(error).with_context(|| {
@@ -237,15 +254,15 @@ mod unix {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::debug!(path = %path.display(), "Control master handshake failed; falling back: {error:#}");
-                return Ok(None);
+                return Ok(PreparedSession::NoMaster);
             }
             Err(_) => {
                 tracing::debug!(path = %path.display(), "Control master handshake timed out; falling back");
-                return Ok(None);
+                return Ok(PreparedSession::NoMaster);
             }
         }
         invoking_policy.run_local_command().await?;
-        AttachedSession::open(stream, session).await.map(Some)
+        AttachedSession::open(stream, session).await
     }
 
     pub struct AttachedSession {
@@ -256,7 +273,10 @@ mod unix {
     }
 
     impl AttachedSession {
-        async fn open(mut stream: UnixStream, mut session: SessionOpenRequest) -> Result<Self> {
+        async fn open(
+            mut stream: UnixStream,
+            mut session: SessionOpenRequest,
+        ) -> Result<PreparedSession> {
             if session.policy.uses_local_terminal() {
                 session.size = crate::pty::get_terminal_size()
                     .ok()
@@ -276,6 +296,10 @@ mod unix {
                     session_id,
                     resizes,
                 } => (session_id, resizes),
+                ControlResponseKind::Error { code, message } if code == SESSION_REFUSED => {
+                    tracing::debug!("The shared connection takes no more sessions: {message}");
+                    return Ok(PreparedSession::Refused);
+                }
                 ControlResponseKind::Error { code, message } => {
                     anyhow::bail!("control master rejected session ({code}): {message}")
                 }
@@ -283,12 +307,12 @@ mod unix {
                     anyhow::bail!("unexpected control response while opening session: {response:?}")
                 }
             };
-            Ok(Self {
+            Ok(PreparedSession::Opened(Self {
                 stream,
                 session_id,
                 policy: session.policy,
                 resizes,
-            })
+            }))
         }
 
         pub async fn finish(self) -> Result<u32> {
@@ -1031,15 +1055,30 @@ mod unix {
             active_sessions,
             &session.policy,
         );
-        send_response(
-            &mut stream,
-            request_id,
-            ControlResponseKind::SessionOpened {
-                session_id,
-                resizes: true,
-            },
-        )
-        .await?;
+        // The client only sends its input, which nobody could give back, after
+        // the server has accepted the session.
+        let channel = if matches!(session.policy.request, SessionRequest::None) {
+            None
+        } else {
+            match client.open_session_channel().await {
+                Ok(channel) => Some(channel),
+                Err(error) => {
+                    let message = format!("{:#}", anyhow::Error::from(error));
+                    return send_error(&mut stream, request_id, SESSION_REFUSED, &message).await;
+                }
+            }
+        };
+        let opened = ControlResponseKind::SessionOpened {
+            session_id,
+            resizes: true,
+        };
+        if let Err(error) = send_response(&mut stream, request_id, opened).await {
+            // The client has left. The server would keep the channel for it.
+            if let Some(channel) = channel {
+                let _ = channel.close().await;
+            }
+            return Err(error);
+        }
         let connection = nix::unistd::dup(&stream)?;
         let (reader, mut writer) = stream.into_split();
         let gone = CancellationToken::new();
@@ -1062,8 +1101,17 @@ mod unix {
                     name: session.terminal.as_deref(),
                     size: session.size.map(|size| (size.columns, size.rows)),
                 };
+                let Some(channel) = channel else {
+                    return Ok(0);
+                };
                 client
-                    .run_session(&session.policy, terminal, output_tx, &mut input)
+                    .run_session_in_channel(
+                        channel,
+                        &session.policy,
+                        terminal,
+                        output_tx,
+                        &mut input,
+                    )
                     .await
             }
         });
@@ -1325,8 +1373,9 @@ mod unix {
 
 #[cfg(unix)]
 pub use unix::{
-    AttachOutcome, AttachedSession, RunningControlMaster, attach_session, prepare_attached_session,
-    send_control_command, start_control_master, start_control_master_with_bootstrap_session,
+    AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
+    prepare_attached_session, send_control_command, start_control_master,
+    start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };
 
@@ -1344,12 +1393,19 @@ mod unsupported {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachOutcome {
         NoMaster,
+        Refused,
         ExitStatus(u32),
     }
 
     pub struct RunningControlMaster;
 
     pub struct AttachedSession;
+
+    pub enum PreparedSession {
+        NoMaster,
+        Refused,
+        Opened(AttachedSession),
+    }
 
     impl AttachedSession {
         pub async fn finish(self) -> Result<u32> {
@@ -1410,8 +1466,8 @@ mod unsupported {
         _path: &Path,
         _session: SessionOpenRequest,
         _invoking_policy: &crate::ssh::SessionPolicy,
-    ) -> Result<Option<AttachedSession>> {
-        Ok(None)
+    ) -> Result<PreparedSession> {
+        Ok(PreparedSession::NoMaster)
     }
 
     pub async fn send_control_command(
@@ -1426,7 +1482,8 @@ mod unsupported {
 
 #[cfg(not(unix))]
 pub use unsupported::{
-    AttachOutcome, AttachedSession, RunningControlMaster, attach_session, prepare_attached_session,
-    send_control_command, start_control_master, start_control_master_with_bootstrap_session,
+    AttachOutcome, AttachedSession, PreparedSession, RunningControlMaster, attach_session,
+    prepare_attached_session, send_control_command, start_control_master,
+    start_control_master_with_bootstrap_session,
     start_control_master_with_bootstrap_session_and_forwarding_policy,
 };

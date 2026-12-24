@@ -66,24 +66,41 @@ impl Client {
     where
         R: AsyncRead + Unpin + Send,
     {
+        if matches!(policy.request, SessionRequest::None) {
+            return Ok(0);
+        }
+        let channel = self.open_session_channel().await?;
         let mut input = StreamInput::new(input);
-        self.run_session(policy, TerminalRequest::default(), sender, &mut input)
+        self.run_session_in_channel(
+            channel,
+            policy,
+            TerminalRequest::default(),
+            sender,
+            &mut input,
+        )
+        .await
+    }
+
+    /// Open a channel for [`Self::run_session_in_channel`]. The server may
+    /// refuse it, for example because the connection has too many already.
+    pub(crate) async fn open_session_channel(&self) -> Result<Channel<Msg>, super::Error> {
+        self.connection_handle
+            .channel_open_session()
             .await
+            .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))
     }
 
     /// Run a session with any input. An end that the input asks for is
     /// [`super::Error::CommandDidntExit`].
-    pub(crate) async fn run_session(
+    pub(crate) async fn run_session_in_channel(
         &self,
+        channel: Channel<Msg>,
         policy: &SessionPolicy,
         terminal: TerminalRequest<'_>,
         sender: Sender<CommandOutput>,
         input: &mut impl SessionInput,
     ) -> Result<u32, super::Error> {
-        if matches!(policy.request, SessionRequest::None) {
-            return Ok(0);
-        }
-        let (channel, _agent_forwarding_lease) = self.open_policy_channel(policy, terminal).await?;
+        let _agent_forwarding_lease = self.request_policy(&channel, policy, terminal).await?;
         match exchange(channel, input, &mut OutputQueue::new(&sender), None).await? {
             Ended::Remotely(status) => {
                 status.ok_or_else(|| self.session_error_or(super::Error::CommandDidntExit))
@@ -107,7 +124,8 @@ impl Client {
             name: None,
             size: crate::pty::get_terminal_size().ok(),
         };
-        let (channel, _agent_forwarding_lease) = self.open_policy_channel(policy, request).await?;
+        let channel = self.open_session_channel().await?;
+        let _agent_forwarding_lease = self.request_policy(&channel, policy, request).await?;
         let mut terminal = LocalTerminal::open(policy)
             .map_err(|error| super::Error::IoError(std::io::Error::other(format!("{error:#}"))))?;
         let ended = exchange(
@@ -144,19 +162,14 @@ impl Client {
         })
     }
 
-    pub(super) async fn open_policy_channel(
+    pub(super) async fn request_policy(
         &self,
+        channel: &Channel<Msg>,
         policy: &SessionPolicy,
         terminal: TerminalRequest<'_>,
-    ) -> Result<(Channel<Msg>, Option<AgentForwardingLease>), super::Error> {
-        let channel = self
-            .connection_handle
-            .channel_open_session()
-            .await
-            .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))?;
-
+    ) -> Result<Option<AgentForwardingLease>, super::Error> {
         let agent_forwarding_lease = if policy.forward_agent {
-            self.request_agent_forwarding(&channel).await?
+            self.request_agent_forwarding(channel).await?
         } else {
             None
         };
@@ -218,6 +231,6 @@ impl Client {
                 source,
             })
         })?;
-        Ok((channel, agent_forwarding_lease))
+        Ok(agent_forwarding_lease)
     }
 }

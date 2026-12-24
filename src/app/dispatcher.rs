@@ -36,8 +36,9 @@ use bssh::{
         client::ConnectionConfig,
         control::{
             AttachOutcome, ControlCommand, ControlPathContext, ControlPolicy, ControlResponseKind,
-            SessionOpenRequest, attach_session, connect_control_socket, expand_control_path,
-            prepare_attached_session, remove_stale_control_socket, send_control_command,
+            PreparedSession, SessionOpenRequest, attach_session, connect_control_socket,
+            expand_control_path, prepare_attached_session, remove_stale_control_socket,
+            send_control_command,
             start_control_master_with_bootstrap_session_and_forwarding_policy,
         },
         tokens::last_jump_host,
@@ -145,6 +146,8 @@ enum ExistingMaster {
     Missing,
     /// There is one, but this run has to connect for itself.
     Unsuitable,
+    /// It cannot take one more session. LocalCommand has run.
+    Refused,
 }
 
 /// The name of `defaults.timeout` and of the timeout of a cluster.
@@ -409,15 +412,30 @@ async fn try_existing_control_master(
     if let Some(outcome) = prepare_existing_master(cli, control, proxy_session).await? {
         return Ok(outcome);
     }
+    let refused = || {
+        anyhow::ensure!(
+            !proxy_session,
+            "The server refuses more sessions on the connection of the control master at '{}'",
+            control.path.display()
+        );
+        if !control.quiet_notifications {
+            eprint!(
+                "The server refuses more sessions on the shared connection. Opening another one.\r\n"
+            );
+        }
+        Ok(ExistingMaster::Refused)
+    };
     if control.fork_after_authentication {
-        let Some(attached) = prepare_attached_session(
+        let prepared = prepare_attached_session(
             &control.path,
             control.session_request.clone(),
             &control.session_policy,
         )
-        .await?
-        else {
-            return Ok(ExistingMaster::Missing);
+        .await?;
+        let attached = match prepared {
+            PreparedSession::NoMaster => return Ok(ExistingMaster::Missing),
+            PreparedSession::Refused => return refused(),
+            PreparedSession::Opened(attached) => attached,
         };
         let kept = KeptOutput::for_fork(&control.session_policy, cli.verbose > 0);
         background_worker
@@ -440,6 +458,7 @@ async fn try_existing_control_master(
             control.path.display()
         ),
         AttachOutcome::NoMaster => Ok(ExistingMaster::Missing),
+        AttachOutcome::Refused => refused(),
         AttachOutcome::ExitStatus(status) => Ok(ExistingMaster::Finished(
             i32::try_from(status).unwrap_or(255),
         )),
@@ -728,7 +747,9 @@ async fn handle_direct_single_session(
     ssh_password: Option<Arc<Password>>,
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<i32> {
-    if !matches!(resolved_session.policy.request, SessionRequest::None) {
+    if resolved_session.fork_after_authentication
+        && !matches!(resolved_session.policy.request, SessionRequest::None)
+    {
         anyhow::ensure!(
             !cli.sudo_password,
             "--sudo-password cannot be used with -f, which leaves nothing in the foreground to answer sudo"
@@ -1002,6 +1023,7 @@ pub async fn dispatch_command_with_background(
     // network authentication. This is the invariant that guarantees repeated
     // invocations reuse the master's one authenticated transport.
     let mut control = resolve_control_invocation(cli, ctx, &command)?;
+    let mut was_refused_by_master = false;
     if let Some(resolved) = control.as_ref() {
         match try_existing_control_master(cli, resolved, background_worker).await? {
             ExistingMaster::Finished(exit_code) => return Ok(exit_code),
@@ -1019,6 +1041,12 @@ pub async fn dispatch_command_with_background(
                 }
                 control = None;
             }
+            // As with OpenSSH, this invocation goes on without sharing. The
+            // master keeps its socket.
+            ExistingMaster::Refused => {
+                control = None;
+                was_refused_by_master = true;
+            }
         }
     }
     if let Some(resolved) = control.as_ref()
@@ -1034,7 +1062,7 @@ pub async fn dispatch_command_with_background(
             control = None;
         }
     }
-    let direct_session = if cli.is_ssh_mode()
+    let mut direct_session = if cli.is_ssh_mode()
         && cli.stdio_forward.is_none()
         && control
             .as_ref()
@@ -1044,6 +1072,10 @@ pub async fn dispatch_command_with_background(
     } else {
         None
     };
+    // This has run before the master was asked.
+    if was_refused_by_master && let Some(session) = &mut direct_session {
+        session.policy.local_command = None;
+    }
     #[cfg(not(unix))]
     if control
         .as_ref()
@@ -1078,7 +1110,8 @@ pub async fn dispatch_command_with_background(
     })?;
 
     if let Some(direct_session) = direct_session.as_ref()
-        && (direct_session.fork_after_authentication
+        && (was_refused_by_master
+            || direct_session.fork_after_authentication
             || matches!(direct_session.policy.request, SessionRequest::None))
     {
         return handle_direct_single_session(

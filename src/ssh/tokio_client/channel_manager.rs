@@ -537,7 +537,8 @@ impl Client {
                 name: Some("xterm"),
                 size: None,
             };
-            let (channel, _) = self.open_policy_channel(&policy, terminal).await?;
+            let channel = self.open_session_channel().await?;
+            self.request_policy(&channel, &policy, terminal).await?;
             let mut output = OutputQueue::new(&sender);
             let ended = exchange(channel, &mut NoInput, &mut output, Some(sudo_password)).await?;
             let Ended::Remotely(result) = ended else {

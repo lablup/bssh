@@ -45,14 +45,14 @@ auth:
     authorized_keys_dir: /etc/bssh/authorized_keys
     # Structure: /etc/bssh/authorized_keys/{username}/authorized_keys
 
-    # OR pattern-based (for existing systems)
-    authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
+    # OR pattern-based (for existing systems), instead of authorized_keys_dir
+    # authorized_keys_pattern: "/home/{user}/.ssh/authorized_keys"
 ```
 
 **Best Practices:**
 - Use elliptic curve keys: `bssh-keygen` generates ECDSA P-384 by default, and `bssh-keygen -t ed25519` generates Ed25519
 - Protect private keys with passphrases
-- Restrict authorized_keys file permissions to 0600
+- Restrict authorized_keys file permissions to 0600. The file has to be a regular file of at most 4 MiB
 - Regularly rotate keys (annually or when personnel changes)
 
 ### Security-key user authentication
@@ -115,9 +115,11 @@ security:
     - "10.0.0.0/8"  # Internal network
 ```
 
-A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after 120 seconds, and at most 100 such connections exist at a time, 50 of them from one address.
+A login clears the failed attempts of its own user from this address. Those for other users still count. A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after `server.timeout` seconds (120 by default), and at most 100 such connections exist at a time, 50 of them from one address (`max_pending_logins` and `max_pending_logins_per_address`).
 
-With password authentication enabled, the server does not start if `users_file` is missing or invalid.
+The server checks passwords on at most half of its processors at a time, so sessions go on while many clients try to log in. The log has at most the first 255 bytes of a user name.
+
+The server does not start if `users_file` is missing or invalid. YAML errors in the configuration and in this file name the position and the key, and do not show the text of the file.
 
 ## Network Security
 
@@ -162,7 +164,7 @@ server:
   bind_address: "10.0.0.1"
 
   # Or all interfaces (for containers)
-  bind_address: "0.0.0.0"
+  # bind_address: "0.0.0.0"
 ```
 
 ### Port Selection
@@ -173,36 +175,43 @@ server:
   port: 2222
 
   # Or standard port 22 (requires root or capabilities)
-  port: 22
+  # port: 22
 ```
 
 ## Session Security
 
 ### Session Limits
 
-Prevent resource exhaustion and detect compromised accounts:
+After the login, bssh-server has no limits by default, as OpenSSH. Set them on a server that several people share, so that one user, a mistake in a script, or a stolen account cannot take all processes and memory, and forgotten shells do not stay open forever:
 
 ```yaml
 security:
-  # Maximum sessions per user
+  # Maximum connections with a login per user (default: no limit)
   max_sessions_per_user: 10
 
-  # Idle session timeout (1 hour)
+  # Maximum connections without a login, and those of one address
+  max_pending_logins: 100
+  max_pending_logins_per_address: 50
+
+  # Time without a request, input or output (1 hour, default: no limit).
+  # Commands without a terminal, SFTP and SCP may be silent for longer.
   idle_timeout: 3600
 
-  # Maximum session duration (24 hours, 0 = disabled)
+  # Maximum session duration (24 hours, default: no limit)
   session_timeout: 86400
 
 server:
-  # Maximum total connections with a login
+  # Maximum total connections with a login (default: no limit)
   max_connections: 100
 
-  # Connection timeout (5 minutes)
-  timeout: 300
+  # Time to log in (2 minutes)
+  timeout: 120
 
-  # SSH keepalive interval
+  # Silent clients are asked for an answer (1 minute)
   keepalive_interval: 60
 ```
+
+`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. Only `session_timeout` limits every connection, and it also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -228,8 +237,10 @@ auth:
     users:
       - name: sftp-only
         password_hash: "..."
-        shell: /usr/sbin/nologin  # No shell access
+        shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
+
+The shell of a user holds for commands and shells, also after a login with a key. SFTP and SCP do not start it, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 
@@ -242,9 +253,15 @@ sftp:
 
 scp:
   enabled: false
+```
 
+Clients get a failure for a disabled transfer method.
+
+These settings and the roots below are no boundary for users who may run commands. Only a command whose first word is `scp` counts as SCP. `/usr/bin/scp`, `env scp`, `sh -c 'scp ...'` or `cat` are ordinary commands. Give users a shell such as `nologin` if they should only transfer files.
+
+```yaml
 # Or enable with chroot. SCP falls back to sftp.root when scp.root is unset,
-# so a single setting governs both subsystems.
+# so a single setting governs both subsystems. The directory must exist.
 sftp:
   enabled: true
   root: /data/sftp  # Confine SFTP and SCP to this directory.
@@ -283,6 +300,8 @@ WebUI's "Download SSH key / SCP example" snippet, or `bssh upload
 /abs/remote.bin`).
 
 ### File Transfer Filtering
+
+This version has no filter: the server does not start with `filter.enabled: true`, and the error says so. The rules below are read, and unknown settings in them are errors.
 
 Block dangerous file types:
 
@@ -358,6 +377,8 @@ Rotate host keys periodically (annually) or when:
 ## Audit and Compliance
 
 ### Enable Audit Logging
+
+This version writes no audit log: the server does not start with `audit.enabled: true`, and the error says so. The exporters below are read, and unknown settings in them are errors.
 
 ```yaml
 audit:
@@ -455,7 +476,7 @@ EOF
 
 ## Security Configuration Example
 
-Complete security-focused configuration:
+Complete security-focused configuration. Check it with `bssh-server check-config` after you have adapted it:
 
 ```yaml
 # /etc/bssh/server.yaml - High Security Configuration
@@ -487,24 +508,6 @@ sftp:
 
 scp:
   enabled: false
-
-filter:
-  enabled: true
-  rules:
-    - pattern: "*.exe"
-      action: deny
-    - pattern: "*.dll"
-      action: deny
-    - path_prefix: "/etc/"
-      action: deny
-
-audit:
-  enabled: true
-  exporters:
-    - type: file
-      path: /var/log/bssh/audit.log
-    - type: otel
-      endpoint: http://siem:4317
 
 security:
   max_auth_attempts: 3

@@ -19,6 +19,7 @@
 //! and automatically bans IPs that exceed the configured threshold.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher as _, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,6 +98,9 @@ impl AuthRateLimitConfig {
 struct FailureRecord {
     /// Number of failed attempts.
     count: u32,
+    /// The same for each user, by the hash of the name. Names come from clients,
+    /// and may be long.
+    of_users: HashMap<u64, u32>,
     /// Timestamp of the first failure in the current window.
     first_failure: Instant,
     /// Timestamp of the most recent failure.
@@ -127,6 +131,8 @@ pub struct AuthRateLimiter {
     failures: Arc<RwLock<HashMap<IpAddr, FailureRecord>>>,
     /// Banned IPs with expiration time.
     bans: Arc<RwLock<HashMap<IpAddr, Instant>>>,
+    /// Hashes the names of users.
+    hasher: RandomState,
     /// Configuration.
     config: AuthRateLimitConfig,
 }
@@ -137,6 +143,7 @@ impl AuthRateLimiter {
         Self {
             failures: Arc::new(RwLock::new(HashMap::new())),
             bans: Arc::new(RwLock::new(HashMap::new())),
+            hasher: RandomState::new(),
             config,
         }
     }
@@ -160,7 +167,7 @@ impl AuthRateLimiter {
         false
     }
 
-    /// Record a failed authentication attempt.
+    /// Record a failed attempt to log in as `user`.
     ///
     /// Increments the failure count for the IP. If the IP exceeds the maximum
     /// allowed attempts within the time window, it will be banned.
@@ -169,7 +176,7 @@ impl AuthRateLimiter {
     ///
     /// Returns `true` if the IP was banned as a result of this failure,
     /// `false` otherwise.
-    pub async fn record_failure(&self, ip: IpAddr) -> bool {
+    pub async fn record_failure(&self, ip: IpAddr, user: &str) -> bool {
         // Skip whitelisted IPs
         if self.is_whitelisted(&ip) {
             return false;
@@ -200,17 +207,22 @@ impl AuthRateLimiter {
 
             let record = failures.entry(ip).or_insert_with(|| FailureRecord {
                 count: 0,
+                of_users: HashMap::new(),
                 first_failure: now,
                 last_failure: now,
             });
 
             // Reset if window expired
             if now.duration_since(record.first_failure) > self.config.window {
-                record.count = 1;
+                record.count = 0;
+                record.of_users.clear();
                 record.first_failure = now;
-            } else {
-                record.count += 1;
             }
+            record.count += 1;
+            *record
+                .of_users
+                .entry(self.hasher.hash_one(user))
+                .or_default() += 1;
             record.last_failure = now;
 
             // Check if should ban - record the decision while holding the lock
@@ -232,12 +244,19 @@ impl AuthRateLimiter {
         false
     }
 
-    /// Record a successful authentication.
+    /// Record a login as `user`.
     ///
-    /// Clears the failure record for the IP, allowing a fresh start.
-    pub async fn record_success(&self, ip: &IpAddr) {
+    /// Clears the failures of this user at the IP. Those of other users still
+    /// count, because the login says nothing about them.
+    pub async fn record_success(&self, ip: &IpAddr, user: &str) {
         let mut failures = self.failures.write().await;
-        failures.remove(ip);
+        if let Some(record) = failures.get_mut(ip) {
+            let of_user = record.of_users.remove(&self.hasher.hash_one(user));
+            record.count -= of_user.unwrap_or(0);
+            if record.count == 0 {
+                failures.remove(ip);
+            }
+        }
     }
 
     /// Ban an IP address.
@@ -380,6 +399,7 @@ impl Clone for AuthRateLimiter {
         Self {
             failures: Arc::clone(&self.failures),
             bans: Arc::clone(&self.bans),
+            hasher: self.hasher.clone(),
             config: self.config.clone(),
         }
     }
@@ -411,7 +431,7 @@ mod tests {
 
         // Record failures without triggering ban
         for i in 1..5 {
-            let banned = limiter.record_failure(ip).await;
+            let banned = limiter.record_failure(ip, "user").await;
             assert!(!banned, "Should not be banned after {i} failures");
             assert_eq!(
                 limiter.remaining_attempts(&ip).await,
@@ -430,12 +450,12 @@ mod tests {
         let ip = test_ip();
 
         // First two failures
-        assert!(!limiter.record_failure(ip).await);
-        assert!(!limiter.record_failure(ip).await);
+        assert!(!limiter.record_failure(ip, "user").await);
+        assert!(!limiter.record_failure(ip, "user").await);
         assert!(!limiter.is_banned(&ip).await);
 
         // Third failure should trigger ban
-        assert!(limiter.record_failure(ip).await);
+        assert!(limiter.record_failure(ip, "user").await);
         assert!(limiter.is_banned(&ip).await);
     }
 
@@ -447,8 +467,8 @@ mod tests {
         let ip = test_ip();
 
         // Trigger ban
-        limiter.record_failure(ip).await;
-        assert!(limiter.record_failure(ip).await);
+        limiter.record_failure(ip, "user").await;
+        assert!(limiter.record_failure(ip, "user").await);
 
         // Ban should have expired immediately (or very quickly)
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -464,11 +484,11 @@ mod tests {
         let not_whitelisted = test_ip();
 
         // Whitelisted IP should never be banned
-        assert!(!limiter.record_failure(whitelisted).await);
+        assert!(!limiter.record_failure(whitelisted, "user").await);
         assert!(!limiter.is_banned(&whitelisted).await);
 
         // Non-whitelisted should be banned after 1 failure
-        assert!(limiter.record_failure(not_whitelisted).await);
+        assert!(limiter.record_failure(not_whitelisted, "user").await);
         assert!(limiter.is_banned(&not_whitelisted).await);
 
         assert!(limiter.is_whitelisted(&whitelisted));
@@ -483,20 +503,34 @@ mod tests {
         let ip = test_ip();
 
         // Record 2 failures
-        limiter.record_failure(ip).await;
-        limiter.record_failure(ip).await;
+        limiter.record_failure(ip, "user").await;
+        limiter.record_failure(ip, "user").await;
         assert_eq!(limiter.remaining_attempts(&ip).await, 1);
 
         // Successful auth resets failures
-        limiter.record_success(&ip).await;
+        limiter.record_success(&ip, "user").await;
         assert_eq!(limiter.remaining_attempts(&ip).await, 3);
 
         // Should need 3 more failures to ban
-        limiter.record_failure(ip).await;
-        limiter.record_failure(ip).await;
+        limiter.record_failure(ip, "user").await;
+        limiter.record_failure(ip, "user").await;
         assert!(!limiter.is_banned(&ip).await);
-        limiter.record_failure(ip).await;
+        limiter.record_failure(ip, "user").await;
         assert!(limiter.is_banned(&ip).await);
+    }
+
+    #[tokio::test]
+    async fn a_success_clears_the_failures_of_its_user() {
+        let limiter = AuthRateLimiter::new(AuthRateLimitConfig::new(5, 300, 300));
+        let ip = test_ip();
+        for user in ["a", "a", "b"] {
+            assert!(!limiter.record_failure(ip, user).await);
+        }
+        for (user, remaining) in [("c", 2), ("a", 4), ("a", 4), ("b", 5)] {
+            limiter.record_success(&ip, user).await;
+            assert_eq!(limiter.remaining_attempts(&ip).await, remaining, "{user}");
+        }
+        assert_eq!(limiter.tracked_count().await, 0);
     }
 
     #[tokio::test]
@@ -514,8 +548,8 @@ mod tests {
         let ip = test_ip();
 
         // Record 2 failures
-        limiter.record_failure(ip).await;
-        limiter.record_failure(ip).await;
+        limiter.record_failure(ip, "user").await;
+        limiter.record_failure(ip, "user").await;
         assert_eq!(limiter.remaining_attempts(&ip).await, 1);
 
         // Wait for window to expire
@@ -525,7 +559,7 @@ mod tests {
         assert_eq!(limiter.remaining_attempts(&ip).await, 3);
 
         // New failure should start fresh count
-        assert!(!limiter.record_failure(ip).await);
+        assert!(!limiter.record_failure(ip, "user").await);
     }
 
     #[tokio::test]
@@ -543,9 +577,9 @@ mod tests {
         let ip2 = test_ip2();
 
         // Create some records
-        limiter.record_failure(ip1).await;
-        limiter.record_failure(ip2).await;
-        limiter.record_failure(ip2).await; // This triggers ban
+        limiter.record_failure(ip1, "user").await;
+        limiter.record_failure(ip2, "user").await;
+        limiter.record_failure(ip2, "user").await; // This triggers ban
 
         assert_eq!(limiter.tracked_count().await, 1); // ip1 still tracked
         assert_eq!(limiter.banned_count().await, 1); // ip2 banned
@@ -585,8 +619,8 @@ mod tests {
         let ip2 = test_ip2();
 
         // Ban two IPs
-        limiter.record_failure(ip1).await;
-        limiter.record_failure(ip2).await;
+        limiter.record_failure(ip1, "user").await;
+        limiter.record_failure(ip2, "user").await;
 
         let bans = limiter.get_bans().await;
         assert_eq!(bans.len(), 2);
@@ -611,14 +645,14 @@ mod tests {
         let ip = test_ip();
 
         // Record failures on limiter1
-        limiter1.record_failure(ip).await;
-        limiter1.record_failure(ip).await;
+        limiter1.record_failure(ip, "user").await;
+        limiter1.record_failure(ip, "user").await;
 
         // limiter2 should see the same state
         assert_eq!(limiter2.remaining_attempts(&ip).await, 1);
 
         // Ban via limiter2
-        limiter2.record_failure(ip).await;
+        limiter2.record_failure(ip, "user").await;
 
         // limiter1 should see the ban
         assert!(limiter1.is_banned(&ip).await);
@@ -633,14 +667,14 @@ mod tests {
         let ip2 = test_ip2();
 
         // Record failure for ip1
-        limiter.record_failure(ip1).await;
+        limiter.record_failure(ip1, "user").await;
 
         // ip2 should be unaffected
         assert_eq!(limiter.remaining_attempts(&ip2).await, 2);
         assert!(!limiter.is_banned(&ip2).await);
 
         // Ban ip1
-        limiter.record_failure(ip1).await;
+        limiter.record_failure(ip1, "user").await;
         assert!(limiter.is_banned(&ip1).await);
 
         // ip2 still unaffected
@@ -669,13 +703,13 @@ mod tests {
         let ip4: IpAddr = "192.168.1.4".parse().unwrap();
 
         // Record failures for first 3 IPs
-        limiter.record_failure(ip1).await;
-        limiter.record_failure(ip2).await;
-        limiter.record_failure(ip3).await;
+        limiter.record_failure(ip1, "user").await;
+        limiter.record_failure(ip2, "user").await;
+        limiter.record_failure(ip3, "user").await;
         assert_eq!(limiter.tracked_count().await, 3);
 
         // Recording for 4th IP should evict the oldest
-        limiter.record_failure(ip4).await;
+        limiter.record_failure(ip4, "user").await;
         assert_eq!(limiter.tracked_count().await, 3);
 
         // ip4 should be tracked, ip1 should be evicted (it was oldest)
