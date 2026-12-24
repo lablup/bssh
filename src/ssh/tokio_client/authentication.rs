@@ -1037,6 +1037,15 @@ async fn default_hashes<H: Handler>(
     }
 }
 
+/// The hash for the methods that have no list of algorithms and make one attempt.
+async fn signature_hash<H: Handler>(
+    handle: &mut Handle<H>,
+    algorithm: &russh::keys::ssh_key::Algorithm,
+) -> Result<Option<russh::keys::ssh_key::HashAlg>, super::Error> {
+    let hashes = default_hashes(handle, algorithm).await?;
+    Ok(hashes.into_iter().next().flatten())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn authenticate_private_key_with_policy<H: Handler>(
     handle: &mut Handle<H>,
@@ -2127,15 +2136,9 @@ async fn authenticate_single<H: Handler>(
             let cprivk = private_key::decode(key_data, key_pass).await?;
             let public_key = cprivk.public_key().key_data().clone();
             ensure_usable(session, &public_key)?;
-            let result = handle
-                .authenticate_publickey(
-                    username,
-                    russh::keys::PrivateKeyWithHashAlg::new(
-                        Arc::new(cprivk),
-                        handle.best_supported_rsa_hash().await?.flatten(),
-                    ),
-                )
-                .await?;
+            let hash = signature_hash(handle, &public_key.algorithm()).await?;
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(cprivk), hash);
+            let result = handle.authenticate_publickey(username, key).await?;
             Ok(session.record_key(result, &public_key))
         }
         AuthMethod::PrivateKeyFile {
@@ -2145,15 +2148,9 @@ async fn authenticate_single<H: Handler>(
             let cprivk = private_key::load(&key_file_path, key_pass.as_ref()).await?;
             let public_key = cprivk.public_key().key_data().clone();
             ensure_usable(session, &public_key)?;
-            let result = handle
-                .authenticate_publickey(
-                    username,
-                    russh::keys::PrivateKeyWithHashAlg::new(
-                        Arc::new(cprivk),
-                        handle.best_supported_rsa_hash().await?.flatten(),
-                    ),
-                )
-                .await?;
+            let hash = signature_hash(handle, &public_key.algorithm()).await?;
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(cprivk), hash);
+            let result = handle.authenticate_publickey(username, key).await?;
             Ok(session.record_key(result, &public_key))
         }
         AuthMethod::PrivateKeyFileWithPolicy {
@@ -2277,13 +2274,9 @@ async fn authenticate_single<H: Handler>(
                 signer: &mut agent,
                 action: "sign public key",
             };
+            let hash = signature_hash(handle, &cpubk.algorithm()).await?;
             let result = handle
-                .authenticate_publickey_with(
-                    username,
-                    cpubk.clone(),
-                    handle.best_supported_rsa_hash().await?.flatten(),
-                    &mut signer,
-                )
+                .authenticate_publickey_with(username, cpubk.clone(), hash, &mut signer)
                 .await
                 .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
             Ok(session.record_key(result, cpubk.key_data()))
@@ -2317,13 +2310,9 @@ async fn authenticate_single<H: Handler>(
                     signer: &mut agent,
                     action: "sign public key",
                 };
+                let hash = signature_hash(handle, &public_key.algorithm()).await?;
                 let result = handle
-                    .authenticate_publickey_with(
-                        username,
-                        public_key.clone(),
-                        handle.best_supported_rsa_hash().await?.flatten(),
-                        &mut signer,
-                    )
+                    .authenticate_publickey_with(username, public_key.clone(), hash, &mut signer)
                     .await
                     .inspect_err(|error| {
                         note_declined(&mut session.agent, public_key.key_data(), error)
@@ -2498,7 +2487,13 @@ mod policy_execution_tests {
     }
 
     async fn start_server(server: ScriptedAuthServer) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let mut config = russh::server::Config::default();
+        start_server_with(server, russh::server::Config::default()).await
+    }
+
+    async fn start_server_with(
+        server: ScriptedAuthServer,
+        mut config: russh::server::Config,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         config.auth_rejection_time = std::time::Duration::ZERO;
         config.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
         config.inactivity_timeout = None;
@@ -2892,6 +2887,36 @@ mod policy_execution_tests {
             "{error:?}"
         );
         task.abort();
+    }
+
+    /// Also if the server does not say that it takes SHA-2, or says that it does
+    /// not.
+    #[tokio::test]
+    async fn no_method_signs_with_sha1_by_itself() {
+        use russh::keys::ssh_key::HashAlg;
+
+        let rsa = |hash| Algorithm::Rsa { hash };
+        for (announced, expected) in [
+            (vec![], HashAlg::Sha512),
+            (vec![rsa(None)], HashAlg::Sha512),
+            (vec![rsa(None), rsa(Some(HashAlg::Sha256))], HashAlg::Sha256),
+        ] {
+            let mut config = russh::server::Config::default();
+            config.preferred.key = [vec![Algorithm::Ed25519], announced].concat().into();
+            let server = ScriptedAuthServer {
+                attempts: Arc::default(),
+                key_names: HashMap::new(),
+                accepted_key: None,
+                accepted_certificate: None,
+            };
+            let (address, task) = start_server_with(server, config).await;
+            let mut handle = connect(address).await;
+            let hash = signature_hash(&mut handle, &rsa(None)).await.unwrap();
+            assert_eq!(hash, Some(expected));
+            let hash = signature_hash(&mut handle, &Algorithm::Ed25519).await;
+            assert_eq!(hash.unwrap(), None);
+            task.abort();
+        }
     }
 
     /// An agent with one key, which takes long to say that it cannot sign.
