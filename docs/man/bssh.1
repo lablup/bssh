@@ -592,7 +592,10 @@ for strict error handling.
 
 .TP
 .BR \-v ", " \-\-verbose
-Increase verbosity (can be used multiple times: -v, -vv, -vvv)
+Increase verbosity (can be used multiple times: -v, -vv, -vvv). The log goes to
+standard error, or to the file of
+.BR \-E .
+What is logged while the TUI is on the screen follows when it ends.
 
 .TP
 .BR \-\-strict\-host\-key\-checking " " \fIMODE\fR
@@ -2734,9 +2737,8 @@ Parallel hosts ask for passwords, passphrases and codes one at a time, so with m
 If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or
 .BR ProxyCommand ,
 and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With
-.B \-v \-E
-.IR file ,
-the log file tells when bssh connects again.
+.BR \-v ,
+the log tells when bssh connects again.
 If the second connection fails too, the error names the length of the wait. A lower
 .B \-\-parallel
 helps then.
