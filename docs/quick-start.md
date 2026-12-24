@@ -124,12 +124,14 @@ auth:
 ### 5. Start the Server
 
 ```bash
-# Start in foreground for testing
-sudo bssh-server -c /etc/bssh/server.yaml -D -v
+# Check the configuration
+sudo bssh-server check-config -c /etc/bssh/server.yaml
 
-# Or run as daemon
-sudo bssh-server -c /etc/bssh/server.yaml
+# Start with some log messages, for testing
+sudo bssh-server -c /etc/bssh/server.yaml -v
 ```
+
+The server stays in the foreground. To run it in the background, see [Running as a Service](#running-as-a-service).
 
 ## Basic Configuration
 
@@ -226,10 +228,10 @@ scp -P 2222 youruser@localhost:/etc/hostname ./
 
 ### View Server Logs
 
-Run server in foreground with verbose logging:
+Run the server with verbose logging:
 
 ```bash
-sudo bssh-server -c /etc/bssh/server.yaml -D -vvv
+sudo bssh-server -c /etc/bssh/server.yaml -vvv
 ```
 
 ## Next Steps
@@ -252,8 +254,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/bssh-server -c /etc/bssh/server.yaml -D
-ExecReload=/bin/kill -HUP $MAINPID
+ExecStart=/usr/local/bin/bssh-server -c /etc/bssh/server.yaml
 Restart=always
 RestartSec=5
 User=root
@@ -269,6 +270,12 @@ sudo systemctl daemon-reload
 sudo systemctl enable bssh-server
 sudo systemctl start bssh-server
 sudo systemctl status bssh-server
+```
+
+The server reads its configuration only when it starts, except for the users in `users_file`. After a change, check it and restart the server. This ends all connections and their programs:
+
+```bash
+sudo bssh-server check-config -c /etc/bssh/server.yaml && sudo systemctl restart bssh-server
 ```
 
 View logs:

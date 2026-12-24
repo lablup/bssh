@@ -23,6 +23,7 @@
 //! - [`UserInfo`]: Information about an authenticated user
 //! - [`AuthMethod`]: Available authentication methods
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// The result of an authentication attempt.
@@ -146,6 +147,9 @@ pub struct UserInfo {
 
     /// Display name or full name of the user.
     pub display_name: Option<String>,
+
+    /// Environment variables for the programs of this user.
+    pub env: HashMap<String, String>,
 }
 
 impl UserInfo {
@@ -204,6 +208,7 @@ impl UserInfo {
             gid: None,
             groups: Vec::new(),
             display_name: None,
+            env: HashMap::new(),
         }
     }
 
@@ -240,6 +245,12 @@ impl UserInfo {
     /// Set the display name.
     pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
         self.display_name = Some(name.into());
+        self
+    }
+
+    /// Set the environment variables for the programs of this user.
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.env = env;
         self
     }
 }

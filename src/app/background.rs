@@ -232,6 +232,9 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
                     invoking_policy,
                 } => match attach_session(&control_path, *session_request, &invoking_policy).await? {
                     AttachOutcome::ExitStatus(status) => Ok(i32::try_from(status).unwrap_or(255)),
+                    AttachOutcome::Refused => {
+                        anyhow::bail!("The server refuses a session on the new connection")
+                    }
                     AttachOutcome::NoMaster => anyhow::bail!(
                         "Persistent control master disappeared before the initial session attached"
                     ),

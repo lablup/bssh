@@ -65,10 +65,10 @@ print_result() {
 
     if [ "$result" = "PASS" ]; then
         echo -e "${GREEN}[PASS]${NC} $test_name"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
     else
         echo -e "${RED}[FAIL]${NC} $test_name"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 }
 
@@ -110,8 +110,6 @@ auth:
     authorized_keys_dir: $AUTH_DIR
 shell:
   default: /bin/sh
-logging:
-  level: info
 EOF
 
     echo "Configuration file created: $CONFIG_FILE"
@@ -153,7 +151,7 @@ start_server() {
             return 0
         fi
         sleep 0.5
-        ((attempt++))
+        attempt=$((attempt + 1))
     done
 
     echo -e "${RED}Error: Server failed to start within 15 seconds${NC}"

@@ -49,9 +49,12 @@ pub mod auth;
 pub mod config;
 mod confine;
 mod connections;
+mod environment;
 pub mod exec;
 pub mod filter;
 pub mod handler;
+pub mod limits;
+mod program;
 pub mod program_io;
 pub mod pty;
 pub mod scp;
@@ -68,11 +71,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::shared::rate_limit::RateLimiter;
 
 pub use self::config::{ServerConfig, ServerConfigBuilder};
-use self::connections::{Connections, LOGIN_TIME};
+use self::connections::Connections;
 pub use self::exec::{CommandExecutor, ExecConfig};
 pub use self::handler::SshHandler;
 pub use self::pty::{PtyConfig as PtyMasterConfig, PtyMaster};
@@ -84,6 +88,17 @@ pub use self::session::{
     SessionManager, SessionStats,
 };
 pub use self::shell::ShellSession;
+
+/// Let this process open as many files as the system allows, because each
+/// connection needs some. The programs that it starts for clients get the limit
+/// that it has had before.
+///
+/// This is for programs that are only a server, such as `bssh-server`.
+pub fn raise_open_file_limit() {
+    if let Err(error) = crate::utils::descriptors::raise_limit() {
+        tracing::warn!("Cannot raise the limit of open files: {error}");
+    }
+}
 
 /// The main SSH server struct.
 ///
@@ -140,8 +155,7 @@ impl BsshServer {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - No host keys are configured
-    /// - Host keys cannot be loaded
+    /// - The configuration has errors, see [`ServerConfig::check`]
     /// - The server fails to bind to the configured address
     ///
     /// # Example
@@ -161,11 +175,27 @@ impl BsshServer {
     /// }
     /// ```
     pub async fn run(&self) -> Result<()> {
-        let addr = &self.config.listen_address;
-        tracing::info!(address = %addr, "Starting SSH server");
+        self.run_until(std::future::pending()).await
+    }
 
-        let russh_config = self.build_russh_config()?;
-        self.run_on_address(Arc::new(russh_config), addr).await
+    /// Like [`Self::run`], until `stop` is done.
+    ///
+    /// The server then accepts no more connections and ends those that it has,
+    /// with their programs: they get SIGHUP, and SIGKILL if they still run after
+    /// 5 seconds. This returns when all have ended, after less than 10 seconds.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::run`].
+    pub async fn run_until(&self, stop: impl Future<Output = ()>) -> Result<()> {
+        let token = CancellationToken::new();
+        let run = self.run_on_address(&self.config.listen_address, token.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => return result,
+            () = stop => token.cancel(),
+        }
+        run.await
     }
 
     /// Run the SSH server on a specific address.
@@ -176,18 +206,21 @@ impl BsshServer {
     ///
     /// * `addr` - The address to listen on
     pub async fn run_at(&self, addr: impl ToSocketAddrs + std::fmt::Debug) -> Result<()> {
-        tracing::info!(address = ?addr, "Starting SSH server");
+        self.run_on_address(addr, CancellationToken::new()).await
+    }
 
-        let russh_config = self.build_russh_config()?;
-        self.run_on_address(Arc::new(russh_config), addr).await
+    /// Refuse to start with settings that cannot take effect, and tell about
+    /// those that are not used.
+    fn check_config(&self) -> Result<()> {
+        let report = self.config.check();
+        for warning in &report.warnings {
+            tracing::warn!("{warning}");
+        }
+        report.into_result()
     }
 
     /// Build the russh server configuration from our config.
     fn build_russh_config(&self) -> Result<russh::server::Config> {
-        if !self.config.has_host_keys() {
-            anyhow::bail!("No host keys configured. At least one host key is required.");
-        }
-
         let mut keys = Vec::new();
         for key_path in &self.config.host_keys {
             let key = load_host_key(key_path)?;
@@ -231,42 +264,19 @@ impl BsshServer {
         // (maximum_packet_size 32768, window_size 2 MiB) fragment a 256 KiB
         // SFTP write into 8 CHANNEL_DATA packets, multiplying per-packet
         // cipher and copy overhead. Advertise larger, configurable values.
-        // russh rejects channel packets above a TCP frame, so clamp there.
-        const RUSSH_MAX_PACKET_SIZE: u32 = 65535;
-        // Floor keeps a misconfiguration from advertising a packet size that
-        // cannot even carry an SFTP header round trip.
-        const MIN_PACKET_SIZE: u32 = 4096;
-        let maximum_packet_size = self
-            .config
-            .maximum_packet_size
-            .clamp(MIN_PACKET_SIZE, RUSSH_MAX_PACKET_SIZE);
-        if maximum_packet_size != self.config.maximum_packet_size {
-            tracing::warn!(
-                configured = self.config.maximum_packet_size,
-                effective = maximum_packet_size,
-                "maximum_packet_size out of range [{MIN_PACKET_SIZE}, {RUSSH_MAX_PACKET_SIZE}], clamped"
-            );
-        }
-        // A window smaller than one packet would deadlock the channel before
-        // the first packet completes; keep it at least one packet wide.
-        let window_size = self.config.window_size.max(maximum_packet_size);
-        if window_size != self.config.window_size {
-            tracing::warn!(
-                configured = self.config.window_size,
-                effective = window_size,
-                "window_size smaller than maximum_packet_size, raised"
-            );
-        }
-
         let mut config = russh::server::Config::default();
         config.keys = keys;
         config.preferred = preferred;
         config.auth_rejection_time = Duration::from_secs(3);
         config.auth_rejection_time_initial = Some(Duration::from_secs(0));
-        config.max_auth_attempts = self.config.max_auth_attempts as usize;
-        config.inactivity_timeout = self.config.idle_timeout();
-        config.maximum_packet_size = maximum_packet_size;
-        config.window_size = window_size;
+        // Clients begin with the method `none`, to learn the others. Here this
+        // counts as an attempt, for OpenSSH and `SshHandler` it does not.
+        config.max_auth_attempts = (self.config.max_auth_attempts as usize).saturating_add(1);
+        // See `limits` for the timers that are used instead.
+        config.inactivity_timeout = None;
+        config.keepalive_interval = None;
+        config.maximum_packet_size = self.config.effective_packet_size();
+        config.window_size = self.config.effective_window_size();
         // TCP_NODELAY on accepted sockets, matching OpenSSH. russh defaults
         // this off, which leaves Nagle's algorithm to interact with delayed
         // ACKs: request/response SFTP traffic then stalls ~40 ms per round
@@ -275,12 +285,16 @@ impl BsshServer {
         Ok(config)
     }
 
-    /// Internal method to run the server on an address.
+    /// Internal method to run the server on an address, until `stop` is
+    /// cancelled.
     async fn run_on_address(
         &self,
-        russh_config: Arc<russh::server::Config>,
-        addr: impl ToSocketAddrs,
+        addr: impl ToSocketAddrs + std::fmt::Debug,
+        stop: CancellationToken,
     ) -> Result<()> {
+        self.check_config()?;
+        tracing::info!(address = ?addr, "Starting SSH server");
+        let russh_config = Arc::new(self.build_russh_config()?);
         let auth_provider = self.config.create_auth_provider()?;
         let socket = TcpListener::bind(addr)
             .await
@@ -292,27 +306,24 @@ impl BsshServer {
         );
 
         // Create shared rate limiter for all handlers
-        // Allow burst of 100 auth attempts, refill 10 attempts per second
-        // This allows rapid testing while still providing protection against brute force
+        // Attempts that fail, for each address: 100 at once, and then 10 per
+        // second.
         let rate_limiter = RateLimiter::with_simple_config(100, 10.0);
 
         // Create auth rate limiter with configuration
         let whitelist = self.config.whitelist_ips.iter();
         let whitelist: Vec<ipnetwork::IpNetwork> = whitelist
-            .filter_map(|entry| {
-                entry
-                    .parse()
-                    .inspect_err(|error| {
-                        tracing::warn!(%entry, %error, "Skipping an invalid entry of whitelist_ips");
-                    })
-                    .ok()
+            .map(|entry| {
+                let network = entry.parse();
+                network.with_context(|| format!("Invalid entry of whitelist_ips: {entry}"))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         let auth_config = AuthRateLimitConfig::new(
             self.config.max_auth_attempts,
             self.config.auth_window_secs,
-            self.config.ban_time_secs,
+            // The clock cannot count much further.
+            self.config.ban_time_secs.min(u32::MAX.into()),
         )
         .with_whitelist(whitelist);
 
@@ -333,15 +344,14 @@ impl BsshServer {
 
         let shared_ip_access = SharedIpAccessControl::new(ip_access_control);
 
-        // Start background cleanup task for auth rate limiter
         let cleanup_limiter = auth_rate_limiter.clone();
-        tokio::spawn(async move {
+        let cleanup = async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
                 cleanup_limiter.cleanup().await;
             }
-        });
+        };
 
         let connections = Connections {
             config: Arc::clone(&self.config),
@@ -351,9 +361,11 @@ impl BsshServer {
             rate_limiter,
             auth_rate_limiter,
             ip_access_control: shared_ip_access,
-            login_time: LOGIN_TIME,
         };
-        connections.serve(&socket).await
+        tokio::select! {
+            result = connections.serve(socket, stop) => result,
+            () = cleanup => Ok(()),
+        }
     }
 
     /// Get the number of active sessions.
@@ -380,7 +392,10 @@ fn load_host_key(path: impl AsRef<Path>) -> Result<russh::keys::PrivateKey> {
     let path = path.as_ref();
     tracing::debug!(path = %path.display(), "Loading host key");
 
-    russh::keys::PrivateKey::read_openssh_file(path)
+    // The error of the system says more than the one of the key format.
+    std::fs::File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| Ok(russh::keys::PrivateKey::read_openssh_file(path)?))
         .with_context(|| format!("Failed to load host key from {}", path.display()))
 }
 
@@ -439,13 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn test_build_russh_config_no_keys() {
-        let config = ServerConfig::builder().build();
-        let server = BsshServer::new(config);
-
-        let result = server.build_russh_config();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("No host keys"));
+    fn test_config_without_keys() {
+        let server = BsshServer::new(ServerConfig::builder().build());
+        let error = server.check_config().unwrap_err().to_string();
+        assert!(error.contains("No host keys"), "{error}");
     }
 
     #[test]

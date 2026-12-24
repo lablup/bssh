@@ -30,8 +30,7 @@
 //!
 //! - **Per-user session limits**: Limit concurrent sessions per user
 //! - **Total session limits**: Limit total concurrent sessions
-//! - **Idle timeout detection**: Identify sessions with no activity
-//! - **Session activity tracking**: Track last activity for each session
+//! - **Session activity tracking**: Tell when each session was used last
 //! - **Admin operations**: List sessions, force disconnect
 //!
 //! # Example
@@ -49,9 +48,6 @@
 //!
 //! // Create a session
 //! if let Some(info) = manager.create_session(None) {
-//!     // Touch the session to update activity
-//!     manager.touch(info.id);
-//!
 //!     // Authenticate the session
 //!     manager.authenticate_session(info.id, "user1");
 //! }
@@ -59,7 +55,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -69,28 +65,32 @@ use thiserror::Error;
 use tokio::task::AbortHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::limits::Activity;
 use super::program_io::ClientInput;
 use super::pty::PtyMaster;
 
 /// Configuration for session management.
 ///
 /// Controls limits on concurrent sessions and timeout behavior.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionConfig {
-    /// Maximum sessions per authenticated user.
+    /// Maximum sessions per authenticated user. 0 means no limit.
     ///
-    /// Default: 10
+    /// Default: 0
     pub max_sessions_per_user: usize,
 
-    /// Maximum total concurrent sessions.
+    /// Maximum total concurrent sessions. 0 means no limit.
     ///
-    /// Default: 1000
+    /// Default: 0
     pub max_total_sessions: usize,
 
     /// Idle timeout duration.
     ///
-    /// Sessions with no activity for this duration are considered idle.
-    /// Default: 1 hour
+    /// Sessions with no activity for this duration count as idle in the
+    /// statistics. Their connections end themselves. Zero means that no session
+    /// is idle.
+    ///
+    /// Default: zero
     pub idle_timeout: Duration,
 
     /// Maximum session duration (optional).
@@ -100,48 +100,25 @@ pub struct SessionConfig {
     pub session_timeout: Option<Duration>,
 }
 
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            max_sessions_per_user: 10,
-            max_total_sessions: 1000,
-            idle_timeout: Duration::from_secs(3600), // 1 hour
-            session_timeout: None,
-        }
-    }
-}
-
 impl SessionConfig {
-    /// Minimum allowed value for max_sessions_per_user.
-    pub const MIN_SESSIONS_PER_USER: usize = 1;
-
-    /// Minimum allowed value for max_total_sessions.
-    pub const MIN_TOTAL_SESSIONS: usize = 1;
-
-    /// Create a new session configuration with default values.
+    /// Create a new session configuration without limits, as with OpenSSH.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the maximum sessions per user.
-    ///
-    /// The value is clamped to a minimum of 1 to prevent misconfiguration
-    /// that would deny all users from authenticating.
+    /// Set the maximum sessions per user. 0 means no limit.
     pub fn with_max_sessions_per_user(mut self, max: usize) -> Self {
-        self.max_sessions_per_user = max.max(Self::MIN_SESSIONS_PER_USER);
+        self.max_sessions_per_user = max;
         self
     }
 
-    /// Set the maximum total sessions.
-    ///
-    /// The value is clamped to a minimum of 1 to prevent misconfiguration
-    /// that would deny all connections.
+    /// Set the maximum total sessions. 0 means no limit.
     pub fn with_max_total_sessions(mut self, max: usize) -> Self {
-        self.max_total_sessions = max.max(Self::MIN_TOTAL_SESSIONS);
+        self.max_total_sessions = max;
         self
     }
 
-    /// Set the idle timeout.
+    /// Set the idle timeout. Zero means that no session is idle.
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
@@ -159,17 +136,11 @@ impl SessionConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
 
-        if self.max_sessions_per_user > self.max_total_sessions {
+        if self.max_total_sessions != 0 && self.max_sessions_per_user > self.max_total_sessions {
             warnings.push(format!(
                 "max_sessions_per_user ({}) > max_total_sessions ({}) - per-user limit will never be reached",
                 self.max_sessions_per_user, self.max_total_sessions
             ));
-        }
-
-        if self.idle_timeout.as_secs() == 0 {
-            warnings.push(
-                "idle_timeout is 0 - sessions will be immediately considered idle".to_string(),
-            );
         }
 
         if let Some(session_timeout) = self.session_timeout
@@ -183,6 +154,11 @@ impl SessionConfig {
 
         warnings
     }
+}
+
+/// Whether there are as many as `limit` allows, where 0 means no limit.
+fn is_reached(limit: usize, count: usize) -> bool {
+    limit != 0 && count >= limit
 }
 
 /// Errors that can occur during session management.
@@ -271,8 +247,8 @@ pub struct SessionInfo {
     /// Timestamp when the session was created.
     pub started_at: Instant,
 
-    /// Timestamp of last activity on this session.
-    pub last_activity: Instant,
+    /// When the session was used last. Its copies share this.
+    pub activity: Activity,
 
     /// Whether the user has been authenticated.
     pub authenticated: bool,
@@ -281,13 +257,12 @@ pub struct SessionInfo {
 impl SessionInfo {
     /// Create a new session info with the given peer address.
     pub fn new(peer_addr: Option<SocketAddr>) -> Self {
-        let now = Instant::now();
         Self {
             id: SessionId::new(),
             user: None,
             peer_addr,
-            started_at: now,
-            last_activity: now,
+            started_at: Instant::now(),
+            activity: Activity::default(),
             authenticated: false,
         }
     }
@@ -296,12 +271,12 @@ impl SessionInfo {
     pub fn authenticate(&mut self, username: impl Into<String>) {
         self.user = Some(username.into());
         self.authenticated = true;
-        self.last_activity = Instant::now();
+        self.activity.touch();
     }
 
     /// Update the last activity timestamp.
-    pub fn touch(&mut self) {
-        self.last_activity = Instant::now();
+    pub fn touch(&self) {
+        self.activity.touch();
     }
 
     /// Get the session duration in seconds.
@@ -311,12 +286,12 @@ impl SessionInfo {
 
     /// Get the time since last activity in seconds.
     pub fn idle_secs(&self) -> u64 {
-        self.last_activity.elapsed().as_secs()
+        self.activity.idle().as_secs()
     }
 
     /// Check if the session has been idle for longer than the given duration.
     pub fn is_idle(&self, timeout: Duration) -> bool {
-        self.last_activity.elapsed() > timeout
+        self.activity.idle() > timeout
     }
 
     /// Check if the session has exceeded the maximum duration.
@@ -417,6 +392,9 @@ pub struct ChannelState {
     /// The task of the program.
     task: Option<AbortHandle>,
 
+    /// Set right before this side closes the channel.
+    is_closing: Arc<AtomicBool>,
+
     /// Whether EOF has been received from the client.
     pub eof_received: bool,
 }
@@ -447,6 +425,7 @@ impl ChannelState {
             shell_pty: Weak::new(),
             program: None,
             task: None,
+            is_closing: Arc::default(),
             eof_received: false,
         }
     }
@@ -486,12 +465,13 @@ impl ChannelState {
 
     /// Start the program of this channel, of which there can be only one.
     ///
-    /// The token is cancelled when the channel or the connection is gone.
-    pub fn start_program(&mut self) -> Option<CancellationToken> {
-        if self.program.is_some() {
+    /// The token is cancelled when the channel or the connection is gone, or
+    /// with `stop`, after which nothing starts.
+    pub fn start_program(&mut self, stop: &CancellationToken) -> Option<CancellationToken> {
+        if self.program.is_some() || stop.is_cancelled() {
             return None;
         }
-        let closed = CancellationToken::new();
+        let closed = stop.child_token();
         self.program = Some(closed.clone().drop_guard());
         Some(closed)
     }
@@ -501,10 +481,17 @@ impl ChannelState {
         self.task = Some(task.abort_handle());
     }
 
+    /// To be set right before this side closes the channel. The task of the
+    /// program may take longer to end than the client to open the next channel.
+    pub(super) fn closing_mark(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.is_closing)
+    }
+
     /// Whether the program has ended and has closed the channel. russh does not
     /// report the close of a channel that this side closed first.
     pub fn is_finished(&self) -> bool {
-        self.task.as_ref().is_some_and(AbortHandle::is_finished)
+        self.is_closing.load(Ordering::Acquire)
+            || self.task.as_ref().is_some_and(AbortHandle::is_finished)
     }
 
     /// Check if the channel has a PTY attached.
@@ -554,7 +541,7 @@ impl ChannelState {
 /// Manages all active SSH sessions.
 ///
 /// Provides methods for creating, tracking, and cleaning up sessions.
-/// Supports per-user session limits and idle timeout detection.
+/// Supports per-user session limits.
 #[derive(Debug)]
 pub struct SessionManager {
     /// Map of session ID to session info.
@@ -600,7 +587,16 @@ impl SessionManager {
     ///
     /// Returns `None` if the maximum number of sessions has been reached.
     pub fn create_session(&mut self, peer_addr: Option<SocketAddr>) -> Option<SessionInfo> {
-        if self.sessions.len() >= self.config.max_total_sessions {
+        self.create_session_with(peer_addr, Activity::default())
+    }
+
+    /// Like [`Self::create_session`], for a connection with this `activity`.
+    pub fn create_session_with(
+        &mut self,
+        peer_addr: Option<SocketAddr>,
+        activity: Activity,
+    ) -> Option<SessionInfo> {
+        if self.is_at_capacity() {
             tracing::warn!(
                 current = self.sessions.len(),
                 limit = self.config.max_total_sessions,
@@ -609,7 +605,8 @@ impl SessionManager {
             return None;
         }
 
-        let info = SessionInfo::new(peer_addr);
+        let mut info = SessionInfo::new(peer_addr);
+        info.activity = activity;
         let id = info.id;
         self.sessions.insert(id, info.clone());
 
@@ -643,7 +640,7 @@ impl SessionManager {
             .map(|v| v.len())
             .unwrap_or(0);
 
-        if current_user_sessions >= self.config.max_sessions_per_user {
+        if self.is_user_at_capacity(username) {
             tracing::warn!(
                 user = %username,
                 current = current_user_sessions,
@@ -750,66 +747,24 @@ impl SessionManager {
 
     /// Check if the session limit has been reached.
     pub fn is_at_capacity(&self) -> bool {
-        self.sessions.len() >= self.config.max_total_sessions
+        is_reached(self.config.max_total_sessions, self.sessions.len())
     }
 
     /// Check if a user has reached their session limit.
     pub fn is_user_at_capacity(&self, username: &str) -> bool {
-        self.user_session_count(username) >= self.config.max_sessions_per_user
-    }
-
-    /// Get sessions that should be timed out.
-    ///
-    /// Returns session IDs that are either:
-    /// - Idle for longer than the idle timeout
-    /// - Exceeding the maximum session duration (if configured)
-    pub fn get_idle_sessions(&self) -> Vec<SessionId> {
-        self.sessions
-            .iter()
-            .filter_map(|(id, info)| {
-                // Check idle timeout
-                if info.is_idle(self.config.idle_timeout) {
-                    return Some(*id);
-                }
-                // Check session timeout
-                if let Some(max_duration) = self.config.session_timeout
-                    && info.is_expired(max_duration)
-                {
-                    return Some(*id);
-                }
-                None
-            })
-            .collect()
+        let limit = self.config.max_sessions_per_user;
+        is_reached(limit, self.user_session_count(username))
     }
 
     /// Get the number of idle sessions.
     pub fn idle_session_count(&self) -> usize {
+        if self.config.idle_timeout.is_zero() {
+            return 0;
+        }
         self.sessions
             .values()
             .filter(|info| info.is_idle(self.config.idle_timeout))
             .count()
-    }
-
-    /// Clean up sessions that have been idle for too long.
-    ///
-    /// Returns the number of sessions removed.
-    ///
-    /// Note: This uses the configured idle timeout, not the legacy behavior
-    /// which only cleaned up unauthenticated sessions.
-    pub fn cleanup_idle_sessions(&mut self, max_idle_secs: u64) -> usize {
-        let idle_timeout = Duration::from_secs(max_idle_secs);
-        let to_remove: Vec<SessionId> = self
-            .sessions
-            .iter()
-            .filter(|(_, info)| info.is_idle(idle_timeout) && !info.authenticated)
-            .map(|(id, _)| *id)
-            .collect();
-
-        let count = to_remove.len();
-        for id in to_remove {
-            self.remove(id);
-        }
-        count
     }
 
     /// Get current session statistics.
@@ -841,7 +796,8 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
-    /// Force disconnect a session (admin operation).
+    /// Forget a session, which then does not count for the limits anymore. Its
+    /// connection stays open.
     ///
     /// Returns true if the session existed and was removed.
     pub fn kill_session(&mut self, session_id: SessionId) -> bool {
@@ -850,15 +806,15 @@ impl SessionManager {
             self.remove(session_id);
             tracing::info!(
                 session_id = %session_id,
-                "Session killed by admin"
+                "Session removed"
             );
         }
         existed
     }
 
-    /// Kill all sessions for a specific user (admin operation).
+    /// Forget all sessions of a user, as with [`Self::kill_session`].
     ///
-    /// Returns the number of sessions killed.
+    /// Returns the number of sessions.
     pub fn kill_user_sessions(&mut self, username: &str) -> usize {
         let session_ids: Vec<SessionId> = self
             .user_sessions
@@ -875,7 +831,7 @@ impl SessionManager {
             tracing::info!(
                 user = %username,
                 count = count,
-                "User sessions killed by admin"
+                "Sessions of a user removed"
             );
         }
 
@@ -942,19 +898,6 @@ mod tests {
     }
 
     #[test]
-    fn test_session_info_touch() {
-        let mut info = SessionInfo::new(Some(test_addr()));
-        let initial_activity = info.last_activity;
-
-        // Sleep briefly and touch
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        info.touch();
-
-        // Last activity should be updated
-        assert!(info.last_activity > initial_activity);
-    }
-
-    #[test]
     fn test_session_info_idle_secs() {
         let info = SessionInfo::new(Some(test_addr()));
         // Idle time should be 0 or very small immediately after creation
@@ -995,9 +938,9 @@ mod tests {
     #[test]
     fn test_session_config_default() {
         let config = SessionConfig::default();
-        assert_eq!(config.max_sessions_per_user, 10);
-        assert_eq!(config.max_total_sessions, 1000);
-        assert_eq!(config.idle_timeout, Duration::from_secs(3600));
+        assert_eq!(config.max_sessions_per_user, 0);
+        assert_eq!(config.max_total_sessions, 0);
+        assert_eq!(config.idle_timeout, Duration::ZERO);
         assert!(config.session_timeout.is_none());
     }
 
@@ -1016,14 +959,22 @@ mod tests {
     }
 
     #[test]
-    fn test_session_config_validation_clamping() {
-        // Setting max_sessions_per_user to 0 should clamp to 1
-        let config = SessionConfig::new().with_max_sessions_per_user(0);
-        assert_eq!(config.max_sessions_per_user, 1);
-
-        // Setting max_total_sessions to 0 should clamp to 1
-        let config = SessionConfig::new().with_max_total_sessions(0);
-        assert_eq!(config.max_total_sessions, 1);
+    fn zero_means_no_limit() {
+        let explicit = SessionConfig::new()
+            .with_max_sessions_per_user(0)
+            .with_max_total_sessions(0)
+            .with_idle_timeout(Duration::ZERO);
+        for config in [explicit, SessionConfig::new()] {
+            assert!(config.validate().is_empty());
+            let mut manager = SessionManager::with_config(config);
+            // More than each limit that was a default once.
+            for _ in 0..1100 {
+                let info = manager.create_session(Some(test_addr())).unwrap();
+                manager.authenticate_session(info.id, "user").unwrap();
+            }
+            assert!(!manager.is_at_capacity() && !manager.is_user_at_capacity("user"));
+            assert_eq!(manager.get_stats().idle_sessions, 0);
+        }
     }
 
     #[test]
@@ -1032,6 +983,10 @@ mod tests {
         let config = SessionConfig::new();
         let warnings = config.validate();
         assert!(warnings.is_empty());
+
+        // Without a total limit, a limit per user takes effect
+        let config = SessionConfig::new().with_max_sessions_per_user(100);
+        assert!(config.validate().is_empty());
 
         // Per-user > total should warn
         let config = SessionConfig::new()
@@ -1142,15 +1097,14 @@ mod tests {
     fn test_session_manager_touch() {
         let mut manager = SessionManager::new();
         let info = manager.create_session(Some(test_addr())).unwrap();
-        let initial_activity = manager.get(info.id).unwrap().last_activity;
+        std::thread::sleep(Duration::from_millis(20));
 
-        // Sleep briefly and touch
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // The copy of the connection knows it as well. The time is kept in
+        // milliseconds.
+        let before = Instant::now();
         manager.touch(info.id);
-
-        // Last activity should be updated
-        let updated_activity = manager.get(info.id).unwrap().last_activity;
-        assert!(updated_activity > initial_activity);
+        let idle = info.activity.idle();
+        assert!(idle <= before.elapsed() + Duration::from_millis(1));
     }
 
     #[test]
@@ -1305,36 +1259,6 @@ mod tests {
         assert_eq!(killed, 2);
         assert_eq!(manager.user_session_count("user1"), 0);
         assert_eq!(manager.user_session_count("user2"), 1);
-    }
-
-    #[test]
-    fn test_session_manager_cleanup_idle() {
-        let mut manager = SessionManager::new();
-
-        // Create unauthenticated session
-        let _info = manager.create_session(Some(test_addr())).unwrap();
-
-        // Duration of a just-created session is 0 seconds, so max_idle_secs of 0
-        // means only sessions with duration > 0 would be removed.
-        // Since the session duration is 0 (or very close), it won't be removed.
-        // Use a very high threshold to verify the function works correctly.
-        let removed = manager.cleanup_idle_sessions(1000);
-        assert_eq!(removed, 0);
-        assert_eq!(manager.session_count(), 1);
-    }
-
-    #[test]
-    fn test_session_manager_cleanup_preserves_authenticated() {
-        let mut manager = SessionManager::new();
-
-        // Create and authenticate a session
-        let info = manager.create_session(Some(test_addr())).unwrap();
-        manager.authenticate_session(info.id, "user").unwrap();
-
-        // Cleanup should not remove authenticated sessions
-        let removed = manager.cleanup_idle_sessions(0);
-        assert_eq!(removed, 0);
-        assert_eq!(manager.session_count(), 1);
     }
 
     #[test]

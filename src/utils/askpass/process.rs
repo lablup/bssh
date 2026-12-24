@@ -25,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Hint;
+use crate::utils::descriptors::only_standard_streams;
 
 /// How long a program may take to react to SIGTERM.
 const TERM_LIMIT: Duration = Duration::from_secs(1);
@@ -102,22 +103,14 @@ impl Running {
             return Err(super::interrupted());
         }
         keep_exit_statuses();
-        // As late as possible, because other threads open descriptors, too.
-        let descriptors = open_descriptors();
-        // SAFETY: both calls are async-signal-safe, and nothing is allocated.
+        // SAFETY: the call is async-signal-safe, and nothing is allocated.
         unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                for descriptor in &descriptors {
-                    // Closed only by exec, because one of them reports its
-                    // failure. One that is closed already does not matter.
-                    libc::fcntl(*descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-                Ok(())
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
             });
         }
+        only_standard_streams(&mut command);
         let mut child = command.spawn()?;
         let leader = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
         registry.running.push(leader);
@@ -252,18 +245,6 @@ fn success(leader: libc::pid_t) -> io::Result<Option<bool>> {
             return Err(error);
         }
     }
-}
-
-/// The descriptors above standard error. Those this program opens are closed by
-/// exec anyway, but it may have inherited others.
-fn open_descriptors() -> Vec<libc::c_int> {
-    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
-        return (3..1024).collect();
-    };
-    entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|descriptor| *descriptor > libc::STDERR_FILENO)
-        .collect()
 }
 
 /// A parent may have left SIGCHLD ignored, and then no exit status is kept.

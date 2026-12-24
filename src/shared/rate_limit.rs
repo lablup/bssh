@@ -285,6 +285,14 @@ where
         }
     }
 
+    /// Give back a token that [`Self::try_acquire`] took, for an operation that
+    /// does not count in the end.
+    pub async fn give_back(&self, key: &K) {
+        if let Some(bucket) = self.buckets.write().await.get_mut(key) {
+            bucket.tokens = (bucket.tokens + 1.0).min(self.config.max_tokens as f64);
+        }
+    }
+
     /// Check if a key is currently rate limited without consuming a token.
     ///
     /// This is useful for checking rate limit status without affecting the bucket.
@@ -413,6 +421,17 @@ mod tests {
 
         // 4th should fail
         assert!(limiter.try_acquire(&"test.com".to_string()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn operations_that_do_not_count_are_not_limited() {
+        let limiter: RateLimiter<&str> = RateLimiter::with_simple_config(1, 0.001);
+        for _ in 0..10 {
+            limiter.try_acquire(&"test.com").await.unwrap();
+            limiter.give_back(&"test.com").await;
+        }
+        limiter.try_acquire(&"test.com").await.unwrap();
+        assert!(limiter.try_acquire(&"test.com").await.is_err());
     }
 
     #[tokio::test]

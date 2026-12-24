@@ -68,6 +68,9 @@ use super::confine::resolve_inside;
 use super::program_io::{ChannelOutput, ClientInput, OutputStream};
 use crate::shared::auth_types::UserInfo;
 
+/// The name of the command that a client sends.
+const PROGRAM: &str = "scp";
+
 /// SCP protocol status codes.
 const SCP_OK: u8 = 0;
 const SCP_WARNING: u8 = 1;
@@ -191,7 +194,11 @@ pub struct ScpCommand {
 impl ScpCommand {
     /// Parse an SCP command string.
     ///
-    /// The command format is: `scp [-r] [-p] [-d] [-v] (-t|-f) path`
+    /// The command format is: `scp [-r] [-p] [-d] [-v] (-t|-f) [--] path`
+    ///
+    /// Words are split and unquoted as in a shell, and `~/` is the home of the
+    /// user. Nothing else is expanded: a `*` or `$HOME` in the path is part of a
+    /// name.
     ///
     /// # Arguments
     ///
@@ -212,15 +219,10 @@ impl ScpCommand {
     /// assert!(cmd.recursive);
     /// ```
     pub fn parse(command: &str) -> Result<Self> {
-        let args: Vec<&str> = command.split_whitespace().collect();
-
-        if args.is_empty() {
-            anyhow::bail!("Empty command");
-        }
-
-        // First argument must be "scp"
-        if args[0] != "scp" {
-            anyhow::bail!("Not an SCP command: {}", args[0]);
+        let words = shell_words::split(command).context("The command has an open quote")?;
+        let mut words = words.into_iter();
+        if words.next().as_deref() != Some(PROGRAM) {
+            anyhow::bail!("Not an SCP command");
         }
 
         let mut mode = None;
@@ -228,38 +230,43 @@ impl ScpCommand {
         let mut preserve_times = false;
         let mut target_is_directory = false;
         let mut verbose = false;
-        let mut path = None;
-
-        let mut i = 1;
-        while i < args.len() {
-            let arg = args[i];
-
-            if arg.starts_with('-') && arg.len() > 1 {
-                // Handle combined flags like "-tpr"
-                for ch in arg[1..].chars() {
-                    match ch {
-                        't' => mode = Some(ScpMode::Sink),
-                        'f' => mode = Some(ScpMode::Source),
-                        'r' => recursive = true,
-                        'p' => preserve_times = true,
-                        'd' => target_is_directory = true,
-                        'v' => verbose = true,
-                        // Ignore other flags we don't care about
-                        _ => {}
-                    }
-                }
-            } else if !arg.starts_with('-') {
-                // This is the path argument
-                if path.is_none() {
-                    path = Some(PathBuf::from(arg));
+        let mut paths = Vec::new();
+        let mut has_flags = true;
+        for word in words {
+            if !has_flags || !word.starts_with('-') || word == "-" {
+                paths.push(word);
+                continue;
+            }
+            if word == "--" {
+                has_flags = false;
+            }
+            // Handle combined flags like "-tpr"
+            for flag in word.chars() {
+                match flag {
+                    't' => mode = Some(ScpMode::Sink),
+                    'f' => mode = Some(ScpMode::Source),
+                    'r' => recursive = true,
+                    'p' => preserve_times = true,
+                    'd' => target_is_directory = true,
+                    'v' => verbose = true,
+                    // Ignore other flags we don't care about
+                    _ => {}
                 }
             }
-
-            i += 1;
         }
 
-        let mode = mode.ok_or_else(|| anyhow::anyhow!("Missing -t or -f flag"))?;
-        let path = path.ok_or_else(|| anyhow::anyhow!("Missing path argument"))?;
+        let mode = mode.context("Missing -t or -f flag")?;
+        let path = match <[String; 1]>::try_from(paths) {
+            Ok([path]) => match path.strip_prefix('~') {
+                // Relative paths start at the home of the user.
+                Some("") => ".".into(),
+                Some(rest) if rest.starts_with('/') => format!(".{rest}").into(),
+                _ => path.into(),
+            },
+            Err(paths) if paths.is_empty() => anyhow::bail!("Missing path argument"),
+            // Serving only the first one would look like a success.
+            Err(_) => anyhow::bail!("Only one path can be served at a time"),
+        };
 
         Ok(Self {
             mode,
@@ -271,12 +278,17 @@ impl ScpCommand {
         })
     }
 
-    /// Check if a command string is an SCP command.
+    /// Check if a command string is an SCP command, which is one whose first
+    /// word is `scp`, also in quotes.
     ///
-    /// This is a quick check without full parsing.
+    /// Everything else that starts an `scp` is an ordinary command, such as
+    /// `/usr/bin/scp`, `env scp` or `sh -c scp`.
     pub fn is_scp_command(command: &str) -> bool {
-        let trimmed = command.trim();
-        trimmed.starts_with("scp ") || trimmed == "scp"
+        match shell_words::split(command) {
+            Ok(words) => words.first().is_some_and(|word| word == PROGRAM),
+            // The shell would complain as well, so nothing else is lost.
+            Err(_) => command.split_ascii_whitespace().next() == Some(PROGRAM),
+        }
     }
 }
 
@@ -569,7 +581,10 @@ impl ScpHandler {
     /// Run sink mode (receive files from client).
     async fn run_sink(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
         // Resolve the target path
-        let target = self.resolve_path(&self.target_path)?;
+        let target = match self.resolve_path(&self.target_path) {
+            Ok(target) => target,
+            Err(error) => return self.refuse_path(output, error).await,
+        };
 
         // Send initial ready signal
         self.send_ok(output).await?;
@@ -883,14 +898,19 @@ impl ScpHandler {
 
     /// Run source mode (send files to client).
     async fn run_source(&mut self, output: &ChannelOutput, input: &mut Reader) -> Result<()> {
-        // Resolve the source path
-        let source = self.resolve_path(&self.target_path)?;
-
         // Wait for ready signal from client
         input.confirmation().await?;
 
-        // Check if source exists
-        let metadata = fs::symlink_metadata(&source).await?;
+        // Resolve the source path, and check if it exists
+        let found = async {
+            let source = self.resolve_path(&self.target_path)?;
+            let metadata = fs::symlink_metadata(&source).await?;
+            anyhow::Ok((source, metadata))
+        };
+        let (source, metadata) = match found.await {
+            Ok(found) => found,
+            Err(error) => return self.refuse_path(output, error).await,
+        };
 
         if metadata.is_dir() {
             if self.recursive {
@@ -1094,6 +1114,21 @@ impl ScpHandler {
         let error_msg = format!("{}{}\n", char::from(SCP_ERROR), message);
         self.send_data(output, error_msg.as_bytes()).await
     }
+
+    /// Tell the client why the path that it asked for cannot be used, in the
+    /// words of OpenSSH. Otherwise its `scp` fails without a message.
+    async fn refuse_path(&self, output: &ChannelOutput, error: anyhow::Error) -> Result<()> {
+        use std::io::ErrorKind;
+        let reason = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+            Some(ErrorKind::NotFound) => "No such file or directory",
+            // Other reasons may contain paths of the server.
+            _ => "Permission denied",
+        };
+        let path = name_for_header(&self.target_path.to_string_lossy());
+        let message = format!("scp: {path}: {reason}");
+        self.send_error(output, &message).await?;
+        Err(error)
+    }
 }
 
 #[cfg(test)]
@@ -1170,7 +1205,58 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_words_of_a_shell() {
+        for (command, path) in [
+            ("scp -t 'a b'", "a b"),
+            ("scp -t \"/a b/it's\"", "/a b/it's"),
+            ("scp -r -t a\\ b", "a b"),
+            ("scp -f -- -name", "-name"),
+            ("scp -t -", "-"),
+            ("scp\t-f\t*.txt", "*.txt"),
+            ("'scp' -f $HOME", "$HOME"),
+            ("scp -t ~", "."),
+            ("scp -t ~/a", "./a"),
+            ("scp -t ~other/a", "~other/a"),
+            // These run no other command.
+            ("scp -f a;id", "a;id"),
+            ("scp -f `id`", "`id`"),
+        ] {
+            let found = ScpCommand::parse(command).unwrap().path;
+            assert_eq!(found, Path::new(path), "{command}");
+        }
+        for (command, problem) in [
+            ("scp -f a b", "Only one path"),
+            ("scp -f a; id", "Only one path"),
+            ("scp -t a\nid", "Only one path"),
+            ("scp -t 'a", "open quote"),
+            ("scp -t --", "Missing path"),
+            ("scp -- -t a", "Missing -t or -f"),
+        ] {
+            let error = ScpCommand::parse(command).unwrap_err().to_string();
+            assert!(error.contains(problem), "{command}: {error}");
+        }
+    }
+
+    #[test]
     fn test_scp_command_is_scp_command() {
+        for command in [
+            "scp",
+            "scp\t-t a",
+            "\"scp\" -t a",
+            "s\\cp -t a",
+            "scp -t 'a",
+        ] {
+            assert!(ScpCommand::is_scp_command(command), "{command}");
+        }
+        for command in [
+            "/bin/scp -t a",
+            "env scp -t a",
+            "sh -c 'scp -t a'",
+            "A=1 scp",
+            "",
+        ] {
+            assert!(!ScpCommand::is_scp_command(command), "{command}");
+        }
         assert!(ScpCommand::is_scp_command("scp -t /tmp"));
         assert!(ScpCommand::is_scp_command("scp -f /home/user/file"));
         assert!(ScpCommand::is_scp_command("  scp -t /tmp  "));

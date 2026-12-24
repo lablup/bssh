@@ -50,7 +50,9 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -61,11 +63,12 @@ use argon2::{
 use async_trait::async_trait;
 use russh::keys::ssh_key::PublicKey;
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use zeroize::Zeroizing;
 
 use super::provider::AuthProvider;
-use crate::server::config::UserDefinition;
+use crate::server::config::{UserDefinition, yaml};
+use crate::server::environment;
 use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::validation::validate_username;
 
@@ -111,14 +114,10 @@ pub struct PasswordVerifier {
     /// Loaded users (keyed by username).
     users: RwLock<HashMap<String, UserDefinition>>,
 
-    /// Pre-computed dummy hash for timing attack mitigation.
-    /// This hash is verified against when the user doesn't exist.
-    dummy_hash: String,
+    /// The shell of users without one.
+    default_shell: Option<PathBuf>,
 
-    /// Number of `verify_dummy_hash` calls, used by tests to check that every
-    /// failure path does the same hashing work without relying on wall-clock time.
-    #[cfg(test)]
-    dummy_hash_calls: std::sync::atomic::AtomicUsize,
+    hashing: Arc<Hashing>,
 }
 
 impl PasswordVerifier {
@@ -134,74 +133,59 @@ impl PasswordVerifier {
     ///
     /// A new password verifier, or an error if user loading fails.
     pub async fn new(config: PasswordAuthConfig) -> Result<Self> {
-        // Generate a dummy hash for timing attack mitigation
-        let dummy_hash = hash_password("dummy_password_for_timing_attack_mitigation")?;
+        Self::load(config)
+    }
 
-        let verifier = Self {
+    /// Like [`Self::new`], outside of asynchronous code.
+    pub fn load(config: PasswordAuthConfig) -> Result<Self> {
+        let users = load_users(&config)?;
+        tracing::info!(user_count = users.len(), "Users loaded");
+        Ok(Self {
             config,
-            users: RwLock::new(HashMap::new()),
-            dummy_hash,
-            #[cfg(test)]
-            dummy_hash_calls: std::sync::atomic::AtomicUsize::new(0),
-        };
+            users: RwLock::new(users),
+            default_shell: None,
+            hashing: Arc::new(Hashing::new()?),
+        })
+    }
 
-        verifier.reload_users().await?;
-        Ok(verifier)
+    /// Set the shell of the users that have none of their own.
+    pub fn with_default_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.default_shell = Some(shell.into());
+        self
     }
 
     /// Reload users from configuration.
     ///
     /// This method reloads users from both the users file (if configured)
     /// and inline user definitions. Inline users override file users.
+    ///
+    /// # Errors
+    ///
+    /// The users file cannot be read, or a user of it has wrong settings. The
+    /// users stay as they were then.
     pub async fn reload_users(&self) -> Result<()> {
-        let mut users = HashMap::new();
-
-        // Load from file if specified
-        if let Some(ref path) = self.config.users_file {
-            match tokio::fs::read_to_string(path).await {
-                Ok(content) => {
-                    let file_users: UsersFile =
-                        serde_saphyr::from_str(&content).with_context(|| {
-                            format!("Failed to parse users file: {}", path.display())
-                        })?;
-
-                    for user in file_users.users {
-                        tracing::debug!(user = %user.name, "Loaded user from file");
-                        users.insert(user.name.clone(), user);
-                    }
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to read users file: {}", path.display()));
-                }
-            }
-        }
-
-        // Add inline users (override file users)
-        for user in &self.config.users {
-            tracing::debug!(user = %user.name, "Loaded inline user");
-            users.insert(user.name.clone(), user.clone());
-        }
-
-        // Flag users that can never log in. The auth path already fails closed,
-        // this only surfaces the misconfiguration at load time. Never log the hash.
+        let content = match &self.config.users_file {
+            Some(path) => Some(
+                tokio::fs::read_to_string(path)
+                    .await
+                    .with_context(|| cannot_read(path))?,
+            ),
+            None => None,
+        };
+        let users = merge_users(&self.config, content.as_deref())?;
+        let mut current = self.users.write().await;
+        // Flag changed users that can never log in. The auth path already fails
+        // closed, this only surfaces the misconfiguration. Never log the hash.
         for (name, user) in &users {
-            if !is_supported_hash_format(&user.password_hash) {
+            if !is_supported_hash_format(&user.password_hash) && current.get(name) != Some(user) {
                 tracing::warn!(
                     user = %name,
                     "Unsupported password hash format; supported formats are Argon2id (bssh-server hash-password) and bcrypt ($2a$/$2b$/$2x$/$2y$). This user cannot log in with a password."
                 );
             }
         }
-
-        let user_count = users.len();
-        *self.users.write().await = users;
-
-        tracing::info!(
-            user_count = %user_count,
-            "Users loaded for password authentication"
-        );
-
+        tracing::debug!(user_count = users.len(), "Users loaded again");
+        *current = users;
         Ok(())
     }
 
@@ -240,125 +224,32 @@ impl PasswordVerifier {
 
     /// Internal verification logic.
     async fn verify_internal(&self, username: &str, password: &Zeroizing<String>) -> Result<bool> {
-        // Validate username first
-        let validated_username = match validate_username(username) {
-            Ok(name) => name,
-            Err(_) => {
-                // Invalid username - do dummy verification to prevent timing attacks
-                let _ = self.verify_dummy_hash(password);
-                tracing::debug!(
-                    user = %username,
-                    "Password authentication failed: invalid username"
-                );
-                return Ok(false);
+        let hash = match validate_username(username) {
+            // The hash is copied, so that the users can change during the check.
+            Ok(name) => {
+                let users = self.users.read().await;
+                users.get(&name).map(|user| user.password_hash.clone())
             }
+            Err(_) => None,
         };
-
-        let users: tokio::sync::RwLockReadGuard<'_, HashMap<String, UserDefinition>> =
-            self.users.read().await;
-
-        let user = match users.get(&validated_username) {
-            Some(u) => u,
-            None => {
-                // User doesn't exist - do dummy verification to prevent timing attacks
-                let _ = self.verify_dummy_hash(password);
-                tracing::debug!(
-                    user = %validated_username,
-                    "Password authentication failed: user not found"
-                );
-                return Ok(false);
+        let is_user = hash.is_some();
+        let hash = hash.filter(|hash| {
+            let is_known = hash.starts_with("$argon2") || hash.starts_with("$2");
+            if !is_known {
+                tracing::warn!(user = %username, "Unknown password hash format");
             }
-        };
-
-        // Verify password against stored hash
-        let hash_str = &user.password_hash;
-
-        // Try Argon2id first, then fall back to bcrypt for compatibility
-        let verified = if hash_str.starts_with("$argon2") {
-            match self.verify_argon2(password.as_bytes(), hash_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    // Malformed hash fails fast; do the dummy work so the
-                    // response time matches users with a usable hash.
-                    let _ = self.verify_dummy_hash(password);
-                    return Err(e);
-                }
-            }
-        } else if hash_str.starts_with("$2") {
-            // bcrypt hash format ($2a$, $2b$, $2x$, $2y$)
-            self.verify_bcrypt(password, hash_str)?
-        } else {
-            tracing::warn!(
-                user = %validated_username,
-                "Unknown password hash format"
-            );
-            // No hash work happened for this user; match the other failure paths.
-            let _ = self.verify_dummy_hash(password);
-            return Ok(false);
-        };
-
+            is_known
+        });
+        // Without a hash, the check fails after the same work.
+        let verified = self.hashing.verify(password.clone(), hash).await?;
         if verified {
-            tracing::info!(
-                user = %validated_username,
-                "Password authentication successful"
-            );
-            Ok(true)
+            tracing::info!(user = %username, "Password authentication successful");
+        } else if is_user {
+            tracing::debug!(user = %username, "Password authentication failed: incorrect password");
         } else {
-            tracing::debug!(
-                user = %validated_username,
-                "Password authentication failed: incorrect password"
-            );
-            Ok(false)
+            tracing::debug!(user = %username, "Password authentication failed: no such user");
         }
-    }
-
-    /// Verify password against an Argon2 hash.
-    fn verify_argon2(&self, password: &[u8], hash_str: &str) -> Result<bool> {
-        let hash = PasswordHash::new(hash_str)
-            .map_err(|e| anyhow::anyhow!("Invalid Argon2 hash format: {}", e))?;
-        if !is_complete_argon2(&hash) {
-            // argon2 reports PasswordInvalid for these without hashing anything,
-            // so surface them as malformed to keep the dummy-hash timing path.
-            anyhow::bail!("Invalid Argon2 hash format: missing salt or hash output");
-        }
-
-        let argon2 = Argon2::default();
-
-        match argon2.verify_password(password, &hash) {
-            Ok(()) => Ok(true),
-            Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
-            Err(e) => Err(anyhow::anyhow!("Argon2 verification error: {}", e)),
-        }
-    }
-
-    /// Verify password against a bcrypt hash.
-    fn verify_bcrypt(&self, password: &Zeroizing<String>, hash_str: &str) -> Result<bool> {
-        match bcrypt::verify(password.as_str(), hash_str) {
-            Ok(verified) => Ok(verified),
-            Err(e) => {
-                tracing::warn!(error = %e, "bcrypt verification error");
-                // Malformed hash fails before any hashing; do the dummy work.
-                let _ = self.verify_dummy_hash(password);
-                Ok(false)
-            }
-        }
-    }
-
-    /// Perform dummy hash verification for timing attack mitigation.
-    ///
-    /// This ensures that verification takes the same amount of time
-    /// regardless of whether the user exists.
-    fn verify_dummy_hash(&self, password: &Zeroizing<String>) -> bool {
-        #[cfg(test)]
-        self.dummy_hash_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Verify against the pre-computed dummy hash
-        if let Ok(hash) = PasswordHash::new(&self.dummy_hash) {
-            let argon2 = Argon2::default();
-            argon2.verify_password(password.as_bytes(), &hash).is_ok()
-        } else {
-            false
-        }
+        Ok(verified)
     }
 
     /// Get user information for an authenticated user.
@@ -374,12 +265,12 @@ impl PasswordVerifier {
         let users: tokio::sync::RwLockReadGuard<'_, HashMap<String, UserDefinition>> =
             self.users.read().await;
         users.get(username).map(|u| {
-            let mut info = UserInfo::new(&u.name);
+            let mut info = UserInfo::new(&u.name).with_env(u.env.clone());
 
             if let Some(home) = &u.home {
                 info = info.with_home_dir(home.clone());
             }
-            if let Some(shell) = &u.shell {
+            if let Some(shell) = u.shell.as_ref().or(self.default_shell.as_ref()) {
                 info = info.with_shell(shell.clone());
             }
 
@@ -397,6 +288,104 @@ impl PasswordVerifier {
         let users: tokio::sync::RwLockReadGuard<'_, HashMap<String, UserDefinition>> =
             self.users.read().await;
         users.contains_key(username)
+    }
+}
+
+/// Checks passwords against hashes.
+///
+/// A check takes many milliseconds and megabytes on purpose, and clients can ask
+/// for one without a login. So the checks have threads of their own, and use at
+/// most half of the processors at a time. The others wait in order.
+struct Hashing {
+    permits: Arc<Semaphore>,
+
+    /// Pre-computed dummy hash for timing attack mitigation.
+    /// This hash is verified against when the user doesn't exist.
+    dummy_hash: String,
+
+    /// Number of `verify_dummy_hash` calls, used by tests to check that every
+    /// failure path does the same hashing work without relying on wall-clock time.
+    #[cfg(test)]
+    dummy_hash_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Hashing {
+    fn new() -> Result<Self> {
+        let processors = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Ok(Self {
+            permits: Arc::new(Semaphore::new((processors / 2).max(1))),
+            dummy_hash: hash_password("dummy_password_for_timing_attack_mitigation")?,
+            #[cfg(test)]
+            dummy_hash_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Whether `password` has this `hash`, which is Argon2 or bcrypt.
+    async fn verify(
+        self: &Arc<Self>,
+        password: Zeroizing<String>,
+        hash: Option<String>,
+    ) -> Result<bool> {
+        let permit = Arc::clone(&self.permits).acquire_owned().await?;
+        let hashing = Arc::clone(self);
+        let check = move || {
+            // The check goes on when the client leaves, and counts until its end.
+            let _permit = permit;
+            hashing.verify_now(&password, hash.as_deref())
+        };
+        tokio::task::spawn_blocking(check)
+            .await
+            .context("The check of a password has failed")?
+    }
+
+    fn verify_now(&self, password: &Zeroizing<String>, hash: Option<&str>) -> Result<bool> {
+        let Some(hash) = hash else {
+            self.verify_dummy_hash(password);
+            return Ok(false);
+        };
+        if hash.starts_with("$argon2") {
+            // Malformed hash fails fast; do the dummy work so the response time
+            // matches users with a usable hash.
+            return verify_argon2(password.as_bytes(), hash).inspect_err(|_| {
+                self.verify_dummy_hash(password);
+            });
+        }
+        // bcrypt hash format ($2a$, $2b$, $2x$, $2y$)
+        Ok(
+            bcrypt::verify(password.as_str(), hash).unwrap_or_else(|error| {
+                tracing::warn!(%error, "bcrypt verification error");
+                // Malformed hash fails before any hashing; do the dummy work.
+                self.verify_dummy_hash(password);
+                false
+            }),
+        )
+    }
+
+    /// Perform dummy hash verification for timing attack mitigation.
+    ///
+    /// This ensures that verification takes the same amount of time
+    /// regardless of whether the user exists.
+    fn verify_dummy_hash(&self, password: &Zeroizing<String>) {
+        #[cfg(test)]
+        self.dummy_hash_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = verify_password_hash(password, &self.dummy_hash);
+    }
+}
+
+/// Verify password against an Argon2 hash.
+fn verify_argon2(password: &[u8], hash_str: &str) -> Result<bool> {
+    let hash = PasswordHash::new(hash_str)
+        .map_err(|e| anyhow::anyhow!("Invalid Argon2 hash format: {}", e))?;
+    if !is_complete_argon2(&hash) {
+        // argon2 reports PasswordInvalid for these without hashing anything,
+        // so surface them as malformed to keep the dummy-hash timing path.
+        anyhow::bail!("Invalid Argon2 hash format: missing salt or hash output");
+    }
+    match Argon2::default().verify_password(password, &hash) {
+        Ok(()) => Ok(true),
+        Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
+        Err(e) => Err(anyhow::anyhow!("Argon2 verification error: {}", e)),
     }
 }
 
@@ -446,8 +435,61 @@ impl AuthProvider for PasswordVerifier {
 
 /// Users file structure for YAML parsing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UsersFile {
     users: Vec<UserDefinition>,
+}
+
+fn cannot_read(path: &Path) -> String {
+    format!("Failed to read users_file: {}", path.display())
+}
+
+/// Load the users of `config`, by name.
+///
+/// # Errors
+///
+/// The users file cannot be read, or a user has wrong settings.
+pub(in crate::server) fn load_users(
+    config: &PasswordAuthConfig,
+) -> Result<HashMap<String, UserDefinition>> {
+    let content = match &config.users_file {
+        Some(path) => Some(std::fs::read_to_string(path).with_context(|| cannot_read(path))?),
+        None => None,
+    };
+    merge_users(config, content.as_deref())
+}
+
+/// The users of the file with this `content`, and those of `config`, which
+/// replace users of the file.
+fn merge_users(
+    config: &PasswordAuthConfig,
+    content: Option<&str>,
+) -> Result<HashMap<String, UserDefinition>> {
+    let mut users = HashMap::new();
+    if let (Some(path), Some(content)) = (&config.users_file, content) {
+        let of_file: UsersFile = yaml::parse(content)
+            .with_context(|| format!("Failed to parse users_file: {}", path.display()))?;
+        for user in of_file.users {
+            check_user(&user).with_context(|| format!("users_file: {}", path.display()))?;
+            users.insert(user.name.clone(), user);
+        }
+    }
+    for user in &config.users {
+        check_user(user).context("users")?;
+        users.insert(user.name.clone(), user.clone());
+    }
+    Ok(users)
+}
+
+/// Check the settings of a user that can never be right. The shell may still
+/// come, and the login looks for it.
+fn check_user(user: &UserDefinition) -> Result<()> {
+    for (name, value) in &user.env {
+        if let Some(problem) = environment::problem(name, value) {
+            anyhow::bail!("user {}: env: {name:?} {problem}", user.name);
+        }
+    }
+    Ok(())
 }
 
 /// Generate an Argon2id password hash.
@@ -519,9 +561,9 @@ pub fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
 
 /// Check whether a stored hash is in a format the verifier can handle.
 ///
-/// Mirrors the formats accepted by `verify_internal` (Argon2 and bcrypt) without
-/// changing its dispatch. Used only to warn at load time.
-fn is_supported_hash_format(hash: &str) -> bool {
+/// Mirrors the formats accepted by [`Hashing`] (Argon2 and bcrypt) without
+/// changing its dispatch. Used only to warn.
+pub(in crate::server) fn is_supported_hash_format(hash: &str) -> bool {
     if hash.starts_with("$argon2") {
         return PasswordHash::new(hash).is_ok_and(|h| is_complete_argon2(&h));
     }
@@ -540,6 +582,7 @@ fn is_complete_argon2(hash: &PasswordHash) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
 
     #[test]
@@ -935,11 +978,11 @@ mod tests {
         password: &str,
     ) -> (usize, Result<bool>) {
         use std::sync::atomic::Ordering;
-        let before = verifier.dummy_hash_calls.load(Ordering::Relaxed);
+        let before = verifier.hashing.dummy_hash_calls.load(Ordering::Relaxed);
         let result = verifier
             .verify_internal(user, &Zeroizing::new(password.to_string()))
             .await;
-        let after = verifier.dummy_hash_calls.load(Ordering::Relaxed);
+        let after = verifier.hashing.dummy_hash_calls.load(Ordering::Relaxed);
         (after - before, result)
     }
 
@@ -1001,6 +1044,50 @@ mod tests {
             assert_eq!(calls, 0, "valid {name} must not run the dummy hash");
             assert!(!result.unwrap());
         }
+    }
+
+    /// A check takes many milliseconds. On a thread of the runtime, it would hold
+    /// up the sessions of others, and with the users a new connection.
+    #[tokio::test]
+    async fn a_password_check_does_not_hold_up_others() {
+        let users = vec![user_with_hash("user", hash_password("right").unwrap())];
+        let verifier = PasswordVerifier::new(PasswordAuthConfig::with_users(users))
+            .await
+            .unwrap();
+        for (user, password, expected) in [
+            ("user", "right", true),
+            ("user", "wrong", false),
+            ("nobody", "right", false),
+            ("not valid", "right", false),
+        ] {
+            let password = Zeroizing::new(password.to_string());
+            let mut check = std::pin::pin!(verifier.verify_internal(user, &password));
+            assert!(futures::poll!(&mut check).is_pending(), "{user}");
+            assert!(verifier.users.try_write().is_ok(), "{user}");
+            assert_eq!(check.await.unwrap(), expected, "{user}");
+        }
+    }
+
+    /// However many clients ask, some processors stay free for others.
+    #[tokio::test]
+    async fn password_checks_wait_for_each_other() {
+        let verifier = PasswordVerifier::new(PasswordAuthConfig::default())
+            .await
+            .unwrap();
+        let permits = &verifier.hashing.permits;
+        let most = permits.available_permits();
+        let processors = std::thread::available_parallelism().unwrap().get();
+        assert!(most == 1 || most <= processors / 2, "{most}");
+        let all = u32::try_from(most).unwrap();
+        let running = permits.acquire_many(all).await.unwrap();
+        let password = Zeroizing::new("password".to_string());
+        let mut check = std::pin::pin!(verifier.verify_internal("nobody", &password));
+        assert!(futures::poll!(&mut check).is_pending());
+        assert_eq!(verifier.hashing.dummy_hash_calls.load(Relaxed), 0);
+        drop(running);
+        assert!(!check.await.unwrap());
+        assert_eq!(verifier.hashing.dummy_hash_calls.load(Relaxed), 1);
+        assert_eq!(permits.available_permits(), most);
     }
 
     #[tokio::test]

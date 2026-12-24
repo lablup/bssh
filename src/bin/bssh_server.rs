@@ -18,14 +18,12 @@
 
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
-use bssh::server::config::{
-    ServerFileConfig, default_config_file, generate_config_template, load_config,
-};
+use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Broadcast SSH Server - A lightweight SSH server for containers
 #[derive(Parser, Debug)]
@@ -41,7 +39,7 @@ struct Cli {
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Bind address
+    /// Bind address, or a host name
     #[arg(short = 'b', long, global = true, value_name = "ADDR")]
     bind_address: Option<String>,
 
@@ -57,7 +55,7 @@ struct Cli {
     #[arg(short, long, action = ArgAction::Count, global = true)]
     verbose: u8,
 
-    /// Run in foreground (don't daemonize)
+    /// Has no effect: the server always stays in the foreground
     #[arg(short = 'D', long, global = true)]
     foreground: bool,
 
@@ -157,36 +155,11 @@ async fn main() -> Result<()> {
 /// Run the SSH server
 async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("Starting bssh-server");
+    bssh::server::raise_open_file_limit();
 
-    // Load configuration from file
-    let mut file_config = if let Some(config_path) = &cli.config {
-        load_config(Some(config_path))
-            .with_context(|| format!("Failed to load config from {}", config_path.display()))?
-    } else {
-        match (load_config(None), default_config_file()) {
-            (Ok(config), _) => config,
-            (Err(error), Some(path)) => {
-                return Err(error.context(format!("Failed to load config from {}", path.display())));
-            }
-            (Err(_), None) => {
-                tracing::warn!("No configuration file found, using defaults");
-                ServerFileConfig::default()
-            }
-        }
-    };
-
-    // Apply CLI overrides
-    if let Some(bind_address) = &cli.bind_address {
-        file_config.server.bind_address = bind_address.clone();
-    }
-    if let Some(port) = cli.port {
-        file_config.server.port = port;
-    }
-    if !cli.host_keys.is_empty() {
-        file_config.server.host_keys = cli.host_keys.clone();
-    }
-
-    // Convert to ServerConfig
+    let file_config = load_settings(cli)?;
+    // The server logs the warnings itself.
+    file_config.check().into_result()?;
     let config = file_config.into_server_config();
 
     tracing::info!(
@@ -195,44 +168,24 @@ async fn run_server(cli: &Cli) -> Result<()> {
         "Server configuration loaded"
     );
 
-    // Validate that we have at least one host key
-    if !config.has_host_keys() {
-        anyhow::bail!(
-            "No host keys configured. Use -k/--host-key or configure in config file. \
-             Generate keys with: bssh-server gen-host-key -o /path/to/key"
-        );
-    }
-
-    // Write PID file if requested
-    if let Some(pid_file) = &cli.pid_file {
-        write_pid_file(pid_file)?;
-    }
-
-    // Create and run server
-    let server = BsshServer::new(config);
-
-    // Setup signal handlers for graceful shutdown
+    // Before anything that a signal could leave behind
     let shutdown_signal = setup_signal_handlers()?;
 
-    tracing::info!("SSH server started successfully");
+    // Kept until the end, because it shows that this server runs
+    let pid_file = cli.pid_file.as_deref().map(write_pid_file).transpose()?;
 
     // Run server with graceful shutdown
-    tokio::select! {
-        result = server.run() => {
-            result.context("Server error")?;
-        }
-        _ = shutdown_signal => {
-            tracing::info!("Received shutdown signal");
-        }
-    }
+    let server = BsshServer::new(config);
+    let result = server.run_until(shutdown_signal).await;
+    let result = result.context("Server error");
 
-    // Cleanup PID file
-    if let Some(pid_file) = &cli.pid_file {
-        let _ = fs::remove_file(pid_file);
+    if let Some(path) = &cli.pid_file {
+        let _ = fs::remove_file(path);
     }
+    drop(pid_file);
 
     tracing::info!("Server stopped");
-    Ok(())
+    result
 }
 
 /// Generate a configuration file template
@@ -320,58 +273,182 @@ async fn hash_password() -> Result<()> {
     Ok(())
 }
 
-/// Check configuration file for errors
+/// The settings of the file, the environment and the options, unchecked.
+fn load_settings(cli: &Cli) -> Result<ServerFileConfig> {
+    let mut config = read_config(cli.config.as_deref())?;
+    if let Some(name) = &cli.bind_address {
+        config.server.bind_address = resolve_bind_address(name)?;
+    }
+    if let Some(port) = cli.port {
+        config.server.port = port;
+    }
+    if !cli.host_keys.is_empty() {
+        config.server.host_keys = cli.host_keys.clone();
+    }
+    Ok(config)
+}
+
+/// The option also takes a host name, whose first address is used.
+fn resolve_bind_address(name: &str) -> Result<String> {
+    use std::net::{IpAddr, ToSocketAddrs};
+
+    let bare = name.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(name.to_string());
+    }
+    let mut addresses = (name, 0)
+        .to_socket_addrs()
+        .with_context(|| format!("Cannot resolve the bind address {name}"))?;
+    let address = addresses
+        .next()
+        .with_context(|| format!("The bind address {name} has no address"))?;
+    Ok(address.ip().to_string())
+}
+
+/// Check the configuration as the start does, and show it
 fn check_config(cli: &Cli) -> Result<()> {
-    let config = if let Some(config_path) = &cli.config {
-        load_config(Some(config_path))
-            .with_context(|| format!("Failed to load config from {}", config_path.display()))?
-    } else {
-        load_config(None).context("Failed to load configuration")?
-    };
+    let config = load_settings(cli)?;
+    let report = config.check();
+    for warning in &report.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    report.into_result()?;
 
     println!("✓ Configuration is valid\n");
-    println!("Server Configuration:");
-    println!("  Bind address: {}", config.server.bind_address);
-    println!("  Port: {}", config.server.port);
-    println!("  Host keys: {}", config.server.host_keys.len());
-    for key in &config.server.host_keys {
-        println!("    - {}", key.display());
-    }
-    println!("  Max connections: {}", config.server.max_connections);
-    println!("  Timeout: {}s", config.server.timeout);
-    println!("  Keepalive: {}s", config.server.keepalive_interval);
-
-    println!("\nAuthentication:");
-    println!("  Methods: {:?}", config.auth.methods);
-    if let Some(pattern) = &config.auth.publickey.authorized_keys_pattern {
-        println!("  Authorized keys pattern: {}", pattern);
-    }
-    if let Some(dir) = &config.auth.publickey.authorized_keys_dir {
-        println!("  Authorized keys directory: {}", dir.display());
-    }
-
-    println!("\nShell Configuration:");
-    println!("  Default shell: {}", config.shell.default.display());
-    println!("  Command timeout: {}s", config.shell.command_timeout);
-    println!("  Environment variables: {}", config.shell.env.len());
-
-    println!("\nSecurity:");
-    println!("  Max auth attempts: {}", config.security.max_auth_attempts);
-    println!("  Ban time: {}s", config.security.ban_time);
-    println!(
-        "  Max sessions per user: {}",
-        config.security.max_sessions_per_user
-    );
-    println!("  Idle timeout: {}s", config.security.idle_timeout);
-
-    if !config.security.allowed_ips.is_empty() {
-        println!("  Allowed IPs: {:?}", config.security.allowed_ips);
-    }
-    if !config.security.blocked_ips.is_empty() {
-        println!("  Blocked IPs: {:?}", config.security.blocked_ips);
-    }
-
+    print!("{}", describe(&config));
     Ok(())
+}
+
+/// The values of all settings, without passwords and the values of variables.
+fn describe(config: &ServerFileConfig) -> String {
+    let limit = |seconds: u64| match seconds {
+        0 => "off".to_string(),
+        seconds => format!("{seconds}s"),
+    };
+    let count = |number: usize| match number {
+        0 => "no limit".to_string(),
+        number => number.to_string(),
+    };
+    let state = |is_on: bool| if is_on { "enabled" } else { "disabled" };
+    let path = |path: &Option<PathBuf>| match path {
+        Some(path) => path.display().to_string(),
+        None => "none".to_string(),
+    };
+    let list = |entries: &[String]| match entries {
+        [] => "none".to_string(),
+        entries => entries.join(", "),
+    };
+    let (server, auth, security) = (&config.server, &config.auth, &config.security);
+    let keys: Vec<_> = server
+        .host_keys
+        .iter()
+        .map(|key| key.display().to_string())
+        .collect();
+    let methods: Vec<_> = auth
+        .methods
+        .iter()
+        .map(|method| format!("{method:?}"))
+        .collect();
+    let authorized_keys = match (
+        &auth.publickey.authorized_keys_dir,
+        &auth.publickey.authorized_keys_pattern,
+    ) {
+        (Some(dir), _) => dir.join("{user}/authorized_keys").display().to_string(),
+        (None, Some(pattern)) => pattern.clone(),
+        (None, None) => "/home/{user}/.ssh/authorized_keys".to_string(),
+    };
+    let users: Vec<_> = auth
+        .password
+        .users
+        .iter()
+        .map(|user| user.name.clone())
+        .collect();
+    let mut variables: Vec<_> = config.shell.env.keys().cloned().collect();
+    variables.sort_unstable();
+    let scp_root = config.scp.root.clone().or_else(|| config.sftp.root.clone());
+
+    let sections = [
+        (
+            "Server",
+            vec![
+                ("Bind address", server.bind_address.clone()),
+                ("Port", server.port.to_string()),
+                ("Host keys", list(&keys)),
+                ("Max connections", count(server.max_connections)),
+                ("Time to log in", limit(server.timeout)),
+                ("Keepalive interval", limit(server.keepalive_interval)),
+                ("Compression", state(server.compression).to_string()),
+                (
+                    "Maximum packet size",
+                    server.maximum_packet_size.to_string(),
+                ),
+                ("Window size", server.window_size.to_string()),
+            ],
+        ),
+        (
+            "Authentication",
+            vec![
+                ("Methods", list(&methods)),
+                ("Authorized keys", authorized_keys),
+                ("Users file", path(&auth.password.users_file)),
+                ("Users", list(&users)),
+            ],
+        ),
+        (
+            "Shell",
+            vec![
+                ("Default shell", config.shell.default.display().to_string()),
+                ("Command timeout", limit(config.shell.command_timeout)),
+                ("Environment variables", list(&variables)),
+            ],
+        ),
+        (
+            "File transfer",
+            vec![
+                ("SFTP", state(config.sftp.enabled).to_string()),
+                ("SFTP root", path(&config.sftp.root)),
+                ("SCP", state(config.scp.enabled).to_string()),
+                ("SCP root", path(&scp_root)),
+                ("Filter", state(config.filter.enabled).to_string()),
+                ("Audit log", state(config.audit.enabled).to_string()),
+            ],
+        ),
+        (
+            "Security",
+            vec![
+                ("Max auth attempts", security.max_auth_attempts.to_string()),
+                ("Auth window", limit(security.auth_window)),
+                ("Ban time", limit(security.ban_time)),
+                ("Never banned", list(&security.whitelist_ips)),
+                (
+                    "Max sessions per user",
+                    count(security.max_sessions_per_user),
+                ),
+                (
+                    "Max pending logins",
+                    format!(
+                        "{}, {} per address",
+                        security.max_pending_logins, security.max_pending_logins_per_address
+                    ),
+                ),
+                ("Idle timeout", limit(security.idle_timeout)),
+                ("Session timeout", limit(security.session_timeout)),
+                ("Allowed IPs", list(&security.allowed_ips)),
+                ("Blocked IPs", list(&security.blocked_ips)),
+            ],
+        ),
+    ];
+    let mut text = String::new();
+    for (index, (section, settings)) in sections.into_iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text += &format!("{section}:\n");
+        for (name, value) in settings {
+            text += &format!("  {name}: {value}\n");
+        }
+    }
+    text
 }
 
 /// Decide whether `gen-host-key` may replace the file at `output`.
@@ -487,78 +564,84 @@ fn show_version() -> Result<()> {
     Ok(())
 }
 
-/// Setup signal handlers for graceful shutdown
-fn setup_signal_handlers() -> Result<impl std::future::Future<Output = ()>> {
-    use tokio::signal;
+/// Setup signal handlers for graceful shutdown. The result is done when the
+/// server has to end.
+#[cfg(unix)]
+fn setup_signal_handlers() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
 
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
+    let handle = |kind| signal(kind).context("Cannot handle signals");
+    let mut interrupt = handle(SignalKind::interrupt())?;
+    let mut terminate = handle(SignalKind::terminate())?;
+    let mut hangup = handle(SignalKind::hangup())?;
     Ok(async move {
-        tokio::select! {
-            _ = ctrl_c => {
-                tracing::info!("Received SIGINT (Ctrl+C)");
-            }
-            _ = terminate => {
-                tracing::info!("Received SIGTERM");
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => return tracing::info!("Received SIGINT"),
+                _ = terminate.recv() => return tracing::info!("Received SIGTERM"),
+                // Other servers read their configuration again. Ending this one
+                // would cut off everybody's work for that.
+                _ = hangup.recv() => tracing::warn!(
+                    "Received SIGHUP. Nothing changes: the server reads its configuration \
+                     only when it starts"
+                ),
             }
         }
     })
 }
 
-/// Write the current process ID to a PID file
-fn write_pid_file(path: &PathBuf) -> Result<()> {
-    // Check if PID file already exists and refers to a running process
-    if path.exists()
-        && let Ok(existing_pid_str) = fs::read_to_string(path)
-        && let Ok(existing_pid) = existing_pid_str.trim().parse::<i32>()
-    {
-        // Check if process is still running
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::kill;
-            use nix::unistd::Pid;
-
-            let pid = Pid::from_raw(existing_pid);
-            // Use signal 0 (None) to check if process exists without sending actual signal
-            if kill(pid, None).is_ok() {
-                anyhow::bail!(
-                    "Another instance is already running with PID {}. \
-                             If this is incorrect, remove {} and try again.",
-                    existing_pid,
-                    path.display()
-                );
-            }
+#[cfg(not(unix))]
+fn setup_signal_handlers() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("Received Ctrl+C"),
+            Err(_) => std::future::pending().await,
         }
+    })
+}
 
-        #[cfg(not(unix))]
-        {
-            // On non-Unix systems, warn but allow overwrite
-            tracing::warn!(
-                "PID file exists with PID {}. Overwriting (process check not available on this platform).",
-                existing_pid
+/// Write the current process ID to a PID file.
+///
+/// The server keeps the result as long as it runs, because the lock on it tells
+/// other instances so. The ID in the file does not: after a crash it may belong
+/// to another process, and in a container that starts again even to this one.
+#[cfg(unix)]
+fn write_pid_file(path: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    let options = options.read(true).write(true).create(true).truncate(false);
+    let file = options.open(path);
+    let file = file.with_context(|| format!("Cannot open the PID file {}", path.display()))?;
+    let mut file = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(file) => file,
+        Err((mut file, nix::errno::Errno::EWOULDBLOCK)) => {
+            let mut pid = String::new();
+            let _ = file.read_to_string(&mut pid);
+            anyhow::bail!(
+                "Another instance is already running with PID {} (PID file {})",
+                pid.trim(),
+                path.display()
             );
         }
-    }
-
+        Err((_, error)) => {
+            return Err(error)
+                .with_context(|| format!("Cannot lock the PID file {}", path.display()));
+        }
+    };
     let pid = std::process::id();
-    fs::write(path, pid.to_string()).context("Failed to write PID file")?;
-    tracing::debug!(path = %path.display(), pid = pid, "PID file written");
-    Ok(())
+    file.set_len(0)
+        .and_then(|()| file.write_all(pid.to_string().as_bytes()))
+        .context("Failed to write PID file")?;
+    tracing::debug!(path = %path.display(), pid, "PID file written");
+    Ok(file)
+}
+
+/// Write the current process ID to a PID file.
+#[cfg(not(unix))]
+fn write_pid_file(path: &Path) -> Result<()> {
+    fs::write(path, std::process::id().to_string()).context("Failed to write PID file")
 }
 
 #[cfg(test)]
@@ -981,50 +1064,33 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// What is in the file does not matter, only whether an instance holds it.
     #[test]
-    fn test_write_pid_file() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
-
-        // Verify file was created with current PID
-        let content = fs::read_to_string(&pid_path).unwrap();
-        let pid: u32 = content.parse().unwrap();
-        assert_eq!(pid, std::process::id());
-    }
-
-    #[test]
-    fn test_write_pid_file_overwrite_stale() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        // Write a stale PID (non-existent process)
-        // PID 1 is init and always exists, so use a very high unlikely PID
-        fs::write(&pid_path, "999999999").unwrap();
-
-        // Should succeed because the process doesn't exist
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
-
-        // Verify file was updated with current PID
-        let content = fs::read_to_string(&pid_path).unwrap();
-        let pid: u32 = content.parse().unwrap();
-        assert_eq!(pid, std::process::id());
-    }
-
-    #[test]
-    fn test_write_pid_file_invalid_content() {
-        let temp_dir = tempdir().unwrap();
-        let pid_path = temp_dir.path().join("test.pid");
-
-        // Write invalid content
-        fs::write(&pid_path, "not-a-pid").unwrap();
-
-        // Should succeed because the content is not a valid PID
-        let result = write_pid_file(&pid_path);
-        assert!(result.is_ok());
+    #[cfg(unix)]
+    fn a_pid_file_has_one_owner() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("test.pid");
+        let own = std::process::id().to_string();
+        // Process 1 runs, but is no instance.
+        for before in [
+            None,
+            Some("999999999"),
+            Some("1"),
+            Some(&*own),
+            Some("no-pid"),
+        ] {
+            if let Some(before) = before {
+                fs::write(&path, before).unwrap();
+            }
+            let file = write_pid_file(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), own);
+            let error = write_pid_file(&path).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("running with PID {own}")),
+                "{error}"
+            );
+            drop(file);
+        }
     }
 
     #[test]

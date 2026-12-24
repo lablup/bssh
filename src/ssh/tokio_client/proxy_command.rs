@@ -399,6 +399,7 @@ fn shell_command(command: &str) -> Command {
         .unwrap_or_else(|| OsString::from("/bin/sh"));
     let mut process = Command::new(shell);
     process.arg("-c").arg(format!("exec {command}"));
+    crate::utils::descriptors::only_standard_streams(process.as_std_mut());
     process
 }
 

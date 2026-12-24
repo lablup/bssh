@@ -553,6 +553,7 @@ fn local_uid() -> String {
 fn local_shell(command: &str) -> Command {
     let mut child = Command::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
     child.arg("-c").arg(command);
+    crate::utils::descriptors::only_standard_streams(child.as_std_mut());
     child
 }
 
