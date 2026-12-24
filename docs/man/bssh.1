@@ -1174,7 +1174,8 @@ With
 ends the connection before it asks and connects again after a yes, so that the
 server and
 .B ConnectTimeout
-do not limit the time for the answer. There are 120 seconds for it. Several hosts
+do not limit the time for the answer. There are 120 seconds for it. The answer is
+for one key: if the server has another one then, the host is refused. Several hosts
 are asked about one after the other, and an answer counts for the whole run, also
 for a jump host that many hosts share. The question appears on the terminal or in
 the program of
@@ -1198,10 +1199,23 @@ the host is refused. A jump host is always refused, because it is only good for
 forwarding, unless a block of ssh_config that matches the jump host sets
 .BR "ExitOnForwardFailure no" .
 .IP
-If the key of a new host has to be stored, but the directory of the known_hosts
-file cannot be written, the host is refused. Set
+If the key of a new host cannot be stored, because the known_hosts file, its
+directory or the lock file known_hosts.lock next to it cannot be written, or
+because another program does not unlock the lock file, the host is refused with
+.B ask
+and
+.BR accept-new .
+Set
 .B UserKnownHostsFile
 to a file that can be written, or add the key to a known_hosts file beforehand.
+With
+.BR no ,
+.B bssh
+prints one warning for the whole run and goes on, as OpenSSH does. The lock file
+must get free within 25 seconds, or 5/6 of
+.B ConnectTimeout
+if that is less, and within 3 seconds with
+.BR no .
 .IP
 The first of these that is set decides: the flag
 .BR \-\-strict\-host\-key\-checking ,
@@ -1376,6 +1390,10 @@ whether they should be automatically accepted. Possible values:
 - Ask the user before accepting
 .RE
 .IP
+The key of the host must have been in known_hosts before, or the user must have
+confirmed it, so the first connection with
+.B accept-new
+adds no other keys.
 Lines with keys that stay valid are kept as they are, with their comments.
 Nothing changes if a line for the host has a marker, a pattern or more than two
 names.

@@ -302,6 +302,20 @@ async fn a_conflicting_host_key_is_not_saved_as_a_new_one() {
     );
 }
 
+/// `UpdateHostKeys` needs a key that was known before or that the user confirmed.
+#[tokio::test]
+async fn a_key_that_is_accepted_unseen_does_not_vouch_for_others() {
+    let first = ed25519();
+    let connection = Connection::start_with(&first, |_, known_hosts| {
+        std::fs::remove_file(&known_hosts).unwrap();
+        ServerCheckMethod::AcceptNewKnownHostsFile(known_hosts)
+    })
+    .await;
+    let path = connection.directory.path().join("known_hosts");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), known(&first));
+    assert!(!connection.rotation_allowed.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn a_known_host_key_replaces_the_first_one() {
     let (first, second) = (ed25519(), ecdsa());

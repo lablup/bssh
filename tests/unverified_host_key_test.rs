@@ -21,14 +21,18 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+#[path = "common/door.rs"]
+mod door;
 #[path = "common/login_server.rs"]
 mod login_server;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use door::{Door, Fate};
 use login_server::{Mode, events, new_key, start_server_with_key};
 use russh::keys::{HashAlg, PrivateKey};
 use terminal::{Reply, Workspace};
@@ -611,37 +615,340 @@ async fn an_unreadable_key_limits_nothing_without_a_check() {
     assert!(success && !output.contains(PASSWORDS_OFF), "{output}");
 }
 
-// ---------------------------------------------------------- nothing to write to
-
-/// The message says what to do about a new host whose key cannot be stored.
+/// Containers get the addresses of older ones, so in a cluster all keys can be
+/// new ones.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_host_is_refused_with_advice_if_its_key_cannot_be_stored() {
+async fn every_way_works_with_a_key_and_many_changed_keys_give_a_short_warning() {
+    const HOSTS: usize = 30;
     let one = Host::start("one", Mode::AcceptKey).await;
-    let client = Client::new(&[(&one, "")], "");
-    // Only one missing directory is made, also for root.
-    let missing = client.0.root.join("absent/deep/known_hosts");
-    let store = format!("UserKnownHostsFile={}", missing.display());
-    let (success, output) = client.run(&["-o", &store, "one", "true"]).await;
-    assert!(!success, "{output}");
-    assert!(
-        output.contains("UserKnownHostsFile to a file that can be written"),
+    let other = public(&new_key());
+    let client = Client::new(&[(&one, "")], NO);
+    let names: Vec<_> = (0..HOSTS).map(|index| format!("node{index}")).collect();
+    let config: String = names
+        .iter()
+        .map(|name| {
+            let port = one.port;
+            format!("Host {name}\n HostName 127.0.0.1\n Port {port}\n HostKeyAlias {name}\n")
+        })
+        .collect();
+    let stored: String = names
+        .iter()
+        .map(|name| format!("{name} {other}\n"))
+        .collect();
+    client.write(".ssh/config", &(config + &client.read(".ssh/config")));
+    client.write(STORE, &(one.other_line() + &stored));
+
+    let hosts = names.join(",");
+    let (success, output) = client.run(&["--stream", "-H", &hosts, "true"]).await;
+    assert!(success, "{output}");
+    assert_eq!(output.matches("HAS CHANGED").count(), 1, "{output}");
+    assert_eq!(output.matches("has changed too").count(), 9, "{output}");
+    assert_eq!(
+        output.matches("more hosts have changed").count(),
+        1,
         "{output}"
     );
-    assert!(output.contains("beforehand"), "{output}");
-    assert!(one.take_events().is_empty(), "{output}");
+    assert_eq!(one.take_events().len(), 2 * HOSTS, "{output}");
 
-    let directory = client.0.root.join("closed");
-    fs::create_dir(&directory).unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-    if fs::write(directory.join("test"), "").is_ok() {
+    let (success, output) = client.run_on_tty(&["one"], &[]).await;
+    assert!(success && output.contains("HAS CHANGED"), "{output}");
+    assert_eq!(one.take_events(), ["key", "shell"], "{output}");
+    // The server ends a transfer once it has started.
+    client.write("file", "");
+    for transfer in [["upload", "file", "/tmp/"], ["download", "/tmp/file", "."]] {
+        let args = [&["-H", "one"][..], &transfer].concat();
+        let (_, output) = client.run(&args).await;
+        assert!(output.contains("HAS CHANGED"), "{output}");
+        let events = one.take_events();
+        assert!(events.contains(&"sftp".to_string()), "{events:?}: {output}");
+    }
+}
+
+// ------------------------------------------------------- the key of the answer
+
+/// The user agrees to one key. The next connection may meet another server.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_key_of_the_question_is_accepted() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let another = Host::start("another", Mode::AcceptKey).await;
+    let door = Door::new(one.port, &[Fate::Forward, Fate::ForwardTo(another.port)]).await;
+    door.open();
+    let host = Host {
+        port: door.port,
+        ..one
+    };
+    let client = Client::new(&[(&host, "")], ASK);
+    let (success, output) = client
+        .run_on_tty(&["one", "true"], &[(QUESTION, "yes\n")])
+        .await;
+    assert!(!success, "{output}");
+    assert_eq!(output.matches(QUESTION).count(), 1, "{output}");
+    assert!(output.contains("had another key before"), "{output}");
+    assert_eq!(door.connections(), 2, "{output}");
+    assert_eq!(client.read(STORE), "", "{output}");
+    assert!(another.take_events().is_empty(), "{output}");
+}
+
+// --------------------------------------------- a key that cannot be written
+
+const ADVICE: &str = "Set UserKnownHostsFile to a file that can be written, or add the key";
+const NOT_STORED: &str = "Warning: host keys are not stored in";
+
+/// Three hosts, and what runs of bssh say if none of the keys can be stored in
+/// `store`.
+async fn check_a_store_that_cannot_be_written(
+    client: &Client,
+    hosts: &[Host],
+    store: &str,
+    why: &str,
+) {
+    let store = format!("UserKnownHostsFile={store}");
+    let run = |mode: &'static str| {
+        let mode = format!("StrictHostKeyChecking={mode}");
+        let store = store.clone();
+        async move {
+            let args = ["-o", &store, "-o", &mode, "--stream", "-H", "a,b,c", "true"];
+            client.run(&args).await
+        }
+    };
+    let (success, output) = run("accept-new").await;
+    assert!(!success, "{output}");
+    // Once for each host, and not in the log too.
+    for text in [ADVICE, why] {
+        assert_eq!(output.matches(text).count(), 3, "{text}: {output}");
+    }
+    assert!(
+        !output.contains("ERROR") && !output.contains("WARN"),
+        "{output}"
+    );
+    for host in hosts {
+        assert!(host.take_events().is_empty(), "{output}");
+    }
+
+    let (success, output) = run("no").await;
+    assert!(success, "{output}");
+    for text in [NOT_STORED, why] {
+        assert_eq!(output.matches(text).count(), 1, "{text}: {output}");
+    }
+    assert!(
+        !output.contains("ERROR") && !output.contains("WARN"),
+        "{output}"
+    );
+    for host in hosts {
+        assert_eq!(host.take_events(), ["key", "exec"], "{output}");
+    }
+}
+
+/// Without its key, a host would be new each time, and `accept-new` would accept
+/// any key. `no` does that anyway, so it only tells the user once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_host_is_only_accepted_without_a_check_if_its_key_cannot_be_stored() {
+    let hosts = [
+        Host::start("a", Mode::AcceptKey).await,
+        Host::start("b", Mode::AcceptKey).await,
+        Host::start("c", Mode::AcceptKey).await,
+    ];
+    let client = Client::new(&[(&hosts[0], ""), (&hosts[1], ""), (&hosts[2], "")], "");
+    let path = |name: &str| client.0.root.join(name).display().to_string();
+    let set_mode = |name: &str, mode: u32| {
+        fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let check = |store: &'static str, why: &'static str| {
+        let store = path(store);
+        let (client, hosts) = (&client, &hosts);
+        async move { check_a_store_that_cannot_be_written(client, hosts, &store, why).await }
+    };
+
+    // Only one missing directory is made, also for root.
+    check("absent/deep/known_hosts", "cannot create").await;
+
+    fs::create_dir(path("closed")).unwrap();
+    set_mode("closed", 0o500);
+    if fs::write(path("closed/test"), "").is_ok() {
         return; // root
     }
-    let store = format!("UserKnownHostsFile={}/known_hosts", directory.display());
-    let (success, output) = client.run(&["-o", &store, "one", "true"]).await;
+    check("closed/known_hosts", "cannot write").await;
+    set_mode("closed", 0o700);
+
+    // The lock is free, but the file cannot be made or changed.
+    client.write("closed/known_hosts.lock", "");
+    set_mode("closed", 0o500);
+    check("closed/known_hosts", "cannot write").await;
+    set_mode("closed", 0o700);
+    client.write("closed/known_hosts", "# mine\n");
+    set_mode("closed/known_hosts", 0o400);
+    check("closed/known_hosts", "cannot write").await;
+    assert_eq!(client.read("closed/known_hosts"), "# mine\n");
+    set_mode("closed/known_hosts", 0o600);
+    set_mode("closed/known_hosts.lock", 0o400);
+    check("closed/known_hosts", "known_hosts.lock: ").await;
+    assert_eq!(client.read("closed/known_hosts"), "# mine\n");
+}
+
+/// Only a new name counts. With `CheckHostIP`, a host with a known key can have a
+/// new address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_host_is_accepted_if_its_address_cannot_be_stored() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "CheckHostIP yes\n AddressFamily inet");
+    let stored = one.line().replace("127.0.0.1", "localhost");
+    client.write(STORE, &stored);
+    client.write(&format!("{STORE}.lock"), "");
+    let path = client.0.root.join(STORE);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::File::options().append(true).open(&path).is_ok() {
+        return; // root
+    }
+    let args = ["-o", "HostName=localhost", "one", "true"];
+    let (success, output) = client.run(&args).await;
+    assert!(success, "{output}");
+    assert_eq!(output.matches(NOT_STORED).count(), 1, "{output}");
+    assert_eq!(client.read(STORE), stored);
+}
+
+/// The disk takes a part of the line. A limit for the size of a file has the same
+/// effect as a full disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_leaves_no_part_of_a_line() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "");
+    let old = "# a file with forty characters in total\n";
+    // Less than a line, because macOS compares it with the length of the write if
+    // a program adds to the end.
+    let limit = 60;
+    for (mode, is_accepted) in [("accept-new", false), ("no", true)] {
+        client.write(STORE, old);
+        let mode = format!("StrictHostKeyChecking={mode}");
+        let mut command = client.command(&["-o", &mode, "one", "true"]);
+        // SAFETY: these calls are safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                nix::libc::signal(nix::libc::SIGXFSZ, nix::libc::SIG_IGN);
+                let limit = nix::libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                match nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let (success, output) = client.0.run_without_tty(command, Stdio::null()).await;
+        assert_eq!(success, is_accepted, "{output}");
+        let text = if is_accepted { NOT_STORED } else { ADVICE };
+        assert_eq!(output.matches(text).count(), 1, "{output}");
+        assert_eq!(client.read(STORE), old, "{output}");
+    }
+}
+
+/// The wait for the lock file ends before `ConnectTimeout`, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_that_stays_is_named() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "ConnectTimeout 6");
+    client.write(&format!("{STORE}.lock"), "");
+    let lock = fs::File::options()
+        .write(true)
+        .open(client.0.root.join(format!("{STORE}.lock")))
+        .unwrap();
+    lock.lock().unwrap();
+    let (success, output) = client.run(&["one", "true"]).await;
     assert!(!success, "{output}");
-    assert!(
-        output.contains("UserKnownHostsFile to a file that can be written"),
-        "{output}"
-    );
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(output.contains("has not unlocked"), "{output}");
+    assert!(output.contains("known_hosts.lock"), "{output}");
+    assert!(output.contains(ADVICE), "{output}");
+    assert!(one.take_events().is_empty(), "{output}");
+
+    let option = ["-o", "StrictHostKeyChecking=no"];
+    let (success, output) = client.run(&[&option[..], &["one", "true"]].concat()).await;
+    assert!(success && output.contains(NOT_STORED), "{output}");
+    assert_eq!(client.read(STORE), "", "{output}");
+
+    drop(lock);
+    let (success, output) = client.run(&["one", "true"]).await;
+    assert!(success, "{output}");
+    assert_eq!(client.read(STORE), one.line(), "{output}");
+}
+
+/// Many programs with the same new hosts, as when a parallel job starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_that_run_at_the_same_time_store_each_key_once() {
+    let hosts = [
+        Host::start("a", Mode::AcceptKey).await,
+        Host::start("b", Mode::AcceptKey).await,
+        Host::start("c", Mode::AcceptKey).await,
+    ];
+    for mode in [NO, "StrictHostKeyChecking accept-new"] {
+        let client = Client::new(&[(&hosts[0], ""), (&hosts[1], ""), (&hosts[2], "")], mode);
+        let runs = (0..8).map(|_| client.run(&["--stream", "-H", "a,b,c", "true"]));
+        for (success, output) in futures::future::join_all(runs).await {
+            assert!(success && !output.contains(NOT_STORED), "{output}");
+        }
+        let stored = client.read(STORE);
+        let mut lines: Vec<_> = stored.lines().map(|line| format!("{line}\n")).collect();
+        let mut expected: Vec<_> = hosts.iter().map(Host::line).collect();
+        lines.sort();
+        expected.sort();
+        assert_eq!(lines, expected, "{mode}");
+    }
+}
+
+/// The path can be a name without a directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_stored_in_the_current_directory() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "UserKnownHostsFile store");
+    let (success, output) = client.run(&["one", "true"]).await;
+    assert!(success && !output.contains("Warning"), "{output}");
+    assert_eq!(client.read("store"), one.line(), "{output}");
+}
+
+// ---------------------------------------------------------- one message for each
+
+/// The error says everything, so the log on the terminal does not repeat it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_reported_once() {
+    let one = Host::start("one", Mode::AcceptKey).await;
+    let client = Client::new(&[(&one, "")], "");
+    let root = client.0.root.display().to_string();
+    client.write("revoked", &format!("{}\n", one.key));
+    client.write("invalid", "ssh-ed25519 AAAA\n");
+    client.write("krl", "SSHKRL\n\0");
+    client.write("marked", &format!("@revoked {}", one.line()));
+    fs::create_dir(client.0.root.join("directory")).unwrap();
+    for (option, text) in [
+        (
+            format!("UserKnownHostsFile={root}/directory"),
+            "not a regular file",
+        ),
+        (
+            format!("UserKnownHostsFile={root}/marked"),
+            "is explicitly revoked by",
+        ),
+        (
+            format!("RevokedHostKeys={root}/revoked"),
+            "is explicitly revoked by",
+        ),
+        (format!("RevokedHostKeys={root}/absent"), "cannot read"),
+        (
+            format!("RevokedHostKeys={root}/invalid"),
+            "every host key is refused",
+        ),
+        (format!("RevokedHostKeys={root}/krl"), "binary KRL"),
+    ] {
+        for is_on_tty in [false, true] {
+            let args = ["-o", &option, "one", "true"];
+            let (success, output) = if is_on_tty {
+                client.run_on_tty(&args, &[]).await
+            } else {
+                client.run(&args).await
+            };
+            assert!(!success, "{output}");
+            assert_eq!(output.matches(text).count(), 1, "{option}: {output}");
+            assert!(!output.contains("ERROR"), "{option}: {output}");
+            assert!(!output.contains("not recognized"), "{option}: {output}");
+            assert!(one.take_events().is_empty(), "{output}");
+        }
+    }
 }

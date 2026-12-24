@@ -481,7 +481,7 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
     );
     assert!(matches!(
         result,
-        Err(super::super::Error::ServerCheckFailed)
+        Err(super::super::Error::HostKeyRefused(_))
     ));
     let result = ensure_not_revoked_by_file(
         dir.path().join("missing").to_str().unwrap(),
@@ -491,7 +491,7 @@ fn krl_and_unreadable_revocation_files_fail_closed() {
     );
     assert!(matches!(
         result,
-        Err(super::super::Error::ServerCheckFailed)
+        Err(super::super::Error::HostKeyRefused(_))
     ));
     let list = dir.path().join("list");
     std::fs::write(&list, "# comment\n\n").unwrap();

@@ -18,7 +18,8 @@
 //! `ConnectTimeout` may not wait as long as the user. With parallel hosts, which
 //! ask one at a time, that would be the rule. So a connection with a new key ends
 //! here, [`with_answers`] asks the user, and connects that host again. The answer
-//! counts for this key only and for the whole run, so that parallel connections to
+//! counts for this key only, so a server that has another one afterwards is
+//! refused. It counts for the whole run, so that parallel connections to
 //! a host, such as a shared jump host, ask only once.
 
 use std::net::IpAddr;
@@ -39,9 +40,6 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// How often the question is repeated, because a program may never give a valid
 /// answer.
 const MAX_ANSWERS: usize = 5;
-/// A server that has another key on each connection would lead to one question
-/// after the other.
-const MAX_QUESTIONS: usize = 3;
 
 /// A new key, and where it would be stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +55,23 @@ pub(super) struct NewKey {
 static ANSWERS: Mutex<Vec<(NewKey, bool)>> = Mutex::new(Vec::new());
 
 impl NewKey {
-    pub fn answer(&self) -> Option<bool> {
+    /// What follows from the answer about this host, if the user was asked. It is
+    /// a refusal for every key but the one of the question.
+    pub fn decision(&self) -> Option<Result<(), super::Error>> {
         let answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-        let answer = answers.iter().find(|(asked, _)| asked == self);
-        answer.map(|(_, is_accepted)| *is_accepted)
+        let (asked, is_accepted) = answers.iter().find(|(asked, _)| {
+            asked.hostname == self.hostname && asked.port == self.port && asked.files == self.files
+        })?;
+        Some(if asked.key != self.key {
+            Err(self.refusal(format!(
+                "the server had another key before, and the question was about that one: {}",
+                asked.fingerprint()
+            )))
+        } else if *is_accepted {
+            Ok(())
+        } else {
+            Err(self.refusal("the answer was no"))
+        })
     }
 
     fn remember(&self, is_accepted: bool) {
@@ -130,20 +141,13 @@ impl Question {
     /// Ask the user, unless the answer is known. Fails if it is not a yes.
     async fn ask(self) -> Result<(), super::Error> {
         let new_key = self.new_key;
-        let check = |is_accepted| {
-            if is_accepted {
-                Ok(())
-            } else {
-                Err(new_key.refusal("the answer was no"))
-            }
-        };
         let nobody = |reason: &str| {
             Err(new_key.refusal(format!(
                 "nobody can be asked: {reason}. Add the key to a known_hosts file beforehand, or set StrictHostKeyChecking to accept-new"
             )))
         };
-        if let Some(answer) = new_key.answer() {
-            return check(answer);
+        if let Some(decision) = new_key.decision() {
+            return decision;
         }
         if self.batch_mode {
             return nobody("BatchMode is on");
@@ -153,15 +157,19 @@ impl Question {
         }
         let turn = Arc::new(super::login_wait::take_turn_between_connections().await);
         // Another connection may have asked while this one waited.
-        if let Some(answer) = new_key.answer() {
-            return check(answer);
+        if let Some(decision) = new_key.decision() {
+            return decision;
         }
         let question = new_key.question(self.address);
         match ask(Arc::clone(&turn), question, new_key.fingerprint()).await {
             Ok(answer) => {
                 // Before the next one has its turn.
                 new_key.remember(answer);
-                check(answer)
+                if answer {
+                    Ok(())
+                } else {
+                    Err(new_key.refusal("the answer was no"))
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                 let seconds = LIMIT.as_secs();
@@ -216,25 +224,23 @@ fn decide(answer: &str, fingerprint: &str) -> Option<bool> {
 /// Run `connect`, which makes one connection. If that fails because the key of
 /// the host is new and needs an answer, ask for it, and run `connect` again after
 /// a yes.
+///
+/// This ends, because there is one question at most for the destination and for
+/// each jump host.
 pub(crate) async fn with_answers<T, E, Fut>(connect: impl Fn(QuestionSlot) -> Fut) -> Result<T, E>
 where
     E: From<super::Error>,
     Fut: Future<Output = Result<T, E>>,
 {
-    for asked in 0.. {
+    loop {
         let slot = QuestionSlot::default();
         // On the heap, as in `connect_again_once`.
         let result = Box::pin(connect(slot.clone())).await;
         let Some(question) = slot.take().filter(|_| result.is_err()) else {
             return result;
         };
-        if asked == MAX_QUESTIONS {
-            let reason = "it has another new key on each connection";
-            return Err(question.new_key.refusal(reason).into());
-        }
         question.ask().await?;
     }
-    unreachable!("the loop only ends with a result")
 }
 
 #[cfg(test)]
@@ -285,39 +291,52 @@ mod tests {
         assert!(new_key.question(None).contains("]:2222' can't be"));
     }
 
-    /// An answer is for one key of one host.
+    /// An answer is for one key of one host, and that host is not asked about
+    /// again if it has another key.
     #[test]
     fn an_answer_does_not_count_for_another_key_host_or_file() {
-        let asked = new_key();
-        asked.remember(true);
-        assert_eq!(asked.answer(), Some(true));
-        let other = |change: fn(&mut NewKey)| {
-            let mut other = asked.clone();
-            change(&mut other);
-            other.answer()
-        };
-        assert_eq!(other(|it| it.port = 22), None);
-        assert_eq!(other(|it| it.hostname = "other.example".into()), None);
-        assert_eq!(other(|it| it.files = vec!["file".into()]), None);
-        assert_eq!(other(|it| it.key = new_key().key), None);
+        for is_accepted in [true, false] {
+            let asked = NewKey {
+                port: if is_accepted { 2201 } else { 2202 },
+                ..new_key()
+            };
+            asked.remember(is_accepted);
+            assert_eq!(asked.decision().unwrap().is_ok(), is_accepted);
+            let other = |change: fn(&mut NewKey)| {
+                let mut other = asked.clone();
+                change(&mut other);
+                other.decision()
+            };
+            assert!(other(|it| it.port = 22).is_none());
+            assert!(other(|it| it.hostname = "other.example".into()).is_none());
+            assert!(other(|it| it.files = vec!["file".into()]).is_none());
+            let refusal = other(|it| it.key = new_key().key).unwrap().unwrap_err();
+            let text = refusal.to_string();
+            assert!(text.contains("another key before"), "{text}");
+            assert!(text.contains(&asked.fingerprint()), "{text}");
+        }
     }
 
-    /// Everything but an answer ends the question, also a server that never has
-    /// the same key again.
+    /// Also a server that never has the same key again gets one question.
     #[tokio::test]
-    async fn the_number_of_connections_is_limited() {
+    async fn another_key_after_the_answer_ends_the_run() {
         let connections = Cell::new(0);
         let result = with_answers(|slot| {
             connections.set(connections.get() + 1);
-            let new_key = new_key();
-            new_key.remember(true);
+            let new_key = NewKey {
+                port: 2203,
+                ..new_key()
+            };
+            if connections.get() == 1 {
+                new_key.remember(true);
+            }
             slot.put(new_key, None, false);
             async { Err::<(), _>(super::super::Error::ServerCheckFailed) }
         })
         .await;
-        assert_eq!(connections.get(), MAX_QUESTIONS + 1);
+        assert_eq!(connections.get(), 2);
         let error = result.unwrap_err().to_string();
-        assert!(error.contains("another new key"), "{error}");
+        assert!(error.contains("another key before"), "{error}");
     }
 
     #[tokio::test]

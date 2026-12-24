@@ -44,11 +44,10 @@ use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::{Certificate, HashAlg};
 
 use super::error::KnownHostsPlace;
-use super::host_verification::known_hosts_entry_name;
 use super::known_hosts_file::{
     HostName, Purpose, glob_match_case_sensitive, look_up, read_revoked_key,
 };
-use crate::ssh::ssh_config::diagnostic::escape_path;
+use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
 
 /// Outcome of validating a presented host certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +93,11 @@ pub(super) fn verify_host_certificate(
     // hard stop even when no CA line would have matched.
     for key in [&ca_key, &certified_key] {
         if let Some(line) = lookup.revocation(key) {
-            return Err(reject_revoked(&hostname, port, KnownHostsPlace::new(line)));
+            return Err(super::Error::HostKeyRevoked {
+                host: hostname,
+                port,
+                place: KnownHostsPlace::new(line),
+            });
         }
     }
     for path in revoked_host_keys {
@@ -184,18 +187,19 @@ pub(super) fn ensure_not_revoked_by_file(
     hostname: &str,
     port: u16,
 ) -> Result<(), super::Error> {
+    let shown = escape_path(Path::new(path));
     let contents = match std::fs::read(path) {
         Ok(contents) => contents,
         Err(error) => {
-            tracing::error!("Cannot read RevokedHostKeys file {path}: {error}; refusing host key");
-            return Err(super::Error::ServerCheckFailed);
+            return Err(super::Error::HostKeyRefused(format!(
+                "cannot read {shown}, a file of RevokedHostKeys: {error}"
+            )));
         }
     };
     if contents.starts_with(KRL_MAGIC) {
-        tracing::error!(
-            "RevokedHostKeys file {path} is a binary KRL, which bssh cannot evaluate; refusing host key"
-        );
-        return Err(super::Error::ServerCheckFailed);
+        return Err(super::Error::HostKeyRefused(format!(
+            "{shown}, a file of RevokedHostKeys, is a binary KRL, which bssh cannot read. Use a list of public keys"
+        )));
     }
     let text = String::from_utf8_lossy(&contents);
     for (index, raw_line) in text.lines().enumerate() {
@@ -216,36 +220,26 @@ pub(super) fn ensure_not_revoked_by_file(
         };
         match revoked {
             Ok(revoked) if keys.iter().any(|key| revoked.key_data() == key.key_data()) => {
-                return Err(reject_revoked(hostname, port, place));
+                return Err(super::Error::HostKeyRevoked {
+                    host: hostname.to_string(),
+                    port,
+                    place,
+                });
             }
             Ok(_) => {}
             Err(problem) => {
-                tracing::error!("Cannot read the key in {place}: {problem}; refusing host key");
-                crate::diagnosticln!(
-                    "Every host key is refused, because the key in {place} of RevokedHostKeys cannot be read: {problem}. Correct or remove this line."
-                );
-                return Err(super::Error::ServerCheckFailed);
+                return Err(super::Error::HostKeyRefused(format!(
+                    "every host key is refused, because the key in {place} of RevokedHostKeys cannot be read: {problem}. Correct or remove this line"
+                )));
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn reject(hostname: &str, reason: &str) -> super::Error {
-    tracing::error!("Refusing host certificate for '{hostname}': {reason}");
-    crate::diagnosticln!("{}", crate::utils::diagnostics::printable(reason));
-    super::Error::ServerCheckFailed
-}
-
-fn reject_revoked(hostname: &str, port: u16, place: KnownHostsPlace) -> super::Error {
-    let entry = known_hosts_entry_name(hostname, port);
-    tracing::error!("Refusing host key for '{entry}': revoked by {place}");
-    crate::diagnosticln!("Host key for '{entry}' is revoked by {place}; connecting is refused");
-    super::Error::HostKeyRevoked {
-        host: hostname.to_string(),
-        port,
-        place,
-    }
+/// The error for a certificate that is not valid.
+pub(super) fn reject(reason: &str) -> super::Error {
+    super::Error::HostKeyRefused(escape_field(reason).into_owned())
 }
 
 #[cfg(test)]

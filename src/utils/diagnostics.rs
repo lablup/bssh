@@ -454,11 +454,18 @@ macro_rules! log_warning_once {
 }
 pub(crate) use log_warning_once;
 
-/// Whether [`log_warning_once`] has not logged this message yet.
+/// Whether this is the first call with this message.
 pub(crate) fn is_new_warning(message: &str) -> bool {
     static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
     !logged.contains(message) && logged.insert(message.to_string())
+}
+
+/// Write a message only the first time in a run, for what every host repeats.
+pub(crate) fn write_line_once(message: &str) {
+    if is_new_warning(message) {
+        write_line(format_args!("{message}"));
+    }
 }
 
 /// Write one warning unless OpenSSH-compatible quiet mode is active.

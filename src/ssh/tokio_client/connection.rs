@@ -2761,8 +2761,8 @@ impl Client {
         channel: &russh::Channel<russh::client::Msg>,
     ) -> Result<Option<AgentForwardingLease>, super::Error> {
         if self.connection_info.has_changed_key() {
-            crate::diagnosticln!(
-                "Agent forwarding is disabled to avoid man-in-the-middle attacks."
+            crate::utils::diagnostics::write_line_once(
+                "Agent forwarding is disabled to avoid man-in-the-middle attacks.",
             );
             return Ok(None);
         }
@@ -2861,7 +2861,7 @@ impl Client {
     ) -> Result<(), super::Error> {
         if self.connection_info.has_changed_key() {
             if !plan.is_empty() {
-                crate::diagnosticln!("{PORT_FORWARDING_DISABLED}");
+                crate::utils::diagnostics::write_line_once(PORT_FORWARDING_DISABLED);
             }
             return Ok(());
         }
@@ -3097,6 +3097,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     jump_host_key_check: Option<JumpHostKeyCheck>,
     /// `BatchMode`: nobody is asked about a new key.
     batch_mode: bool,
+    /// Limits how long the key of a new host waits to be stored.
+    connect_timeout: Option<Duration>,
     /// A host whose key has changed is refused, because it must not be used for
     /// forwarding.
     fails_without_forwarding: bool,
@@ -3161,13 +3163,9 @@ impl RevokedHostKeysPolicy {
         match self {
             Self::Disabled => Ok(&[]),
             Self::Files(paths) => Ok(paths),
-            Self::Unusable(template) => {
-                tracing::error!("RevokedHostKeys {template} cannot be applied; refusing host key");
-                crate::diagnosticln!(
-                    "RevokedHostKeys {template} cannot be applied; refusing host key"
-                );
-                Err(super::Error::ServerCheckFailed)
-            }
+            Self::Unusable(template) => Err(super::Error::HostKeyRefused(format!(
+                "RevokedHostKeys {template} cannot be applied"
+            ))),
         }
     }
 }
@@ -3195,6 +3193,7 @@ impl KnownHostRuntimePolicy {
             revoked_host_keys: RevokedHostKeysPolicy::Disabled,
             jump_host_key_check: None,
             batch_mode: false,
+            connect_timeout: None,
             fails_without_forwarding: false,
             jump_host_name: None,
         }
@@ -3237,6 +3236,7 @@ impl KnownHostRuntimePolicy {
             original_host: original_host.to_string(),
             proxy_jump,
             batch_mode: config.auth_policy.batch_mode,
+            connect_timeout: config.effective_connect_timeout(None),
             fails_without_forwarding: config.forwarding_plan.exit_on_failure,
             jump_host_name: config
                 .destination_host_key_options
@@ -3542,7 +3542,8 @@ impl ClientHandler {
                         file: Some(file),
                         without_port: false,
                     } => rotation_paths.contains(file),
-                    verdict => *verdict == Verdict::New,
+                    // As in OpenSSH, somebody has to have confirmed the key.
+                    verdict => *verdict == Verdict::New && mode == CheckMode::Ask,
                 },
             vouched: matches!(verdict, Verdict::Known { file: None, .. }),
         };
@@ -3586,6 +3587,7 @@ impl ClientHandler {
                 &identities,
                 write_path.map(String::as_str),
                 self.policy.hash_known_hosts,
+                super::host_verification::lock_limit(self.policy.connect_timeout),
             )
             .await?;
         Ok(verification)
@@ -4233,8 +4235,8 @@ impl ClientHandler {
     /// Fail if the user has not agreed to a new key, and leave the question where
     /// the connection was started.
     fn ensure_confirmed(&self, new_key: NewKey) -> Result<(), super::Error> {
-        if new_key.answer() == Some(true) {
-            return Ok(());
+        if let Some(decision) = new_key.decision() {
+            return decision;
         }
         if self.initial_host_key_verified {
             return Err(new_key.refusal("the server presented it after the login"));
@@ -4410,7 +4412,7 @@ impl ClientHandler {
                     CertificateVerdict::Invalid(reason)
                         if !matches!(method, ServerCheckMethod::NoCheck) =>
                     {
-                        return Err(super::host_certificate::reject(hostname, &reason));
+                        return Err(super::host_certificate::reject(&reason));
                     }
                     verdict => {
                         if let CertificateVerdict::Invalid(reason) = verdict {
@@ -4428,13 +4430,9 @@ impl ClientHandler {
                             &self.policy.host_key_algorithms,
                             &plain_algorithm,
                         ) {
-                            tracing::error!(
+                            return Err(super::Error::HostKeyRefused(format!(
                                 "host key {plain_algorithm} not permitted by HostKeyAlgorithms"
-                            );
-                            crate::diagnosticln!(
-                                "host key {plain_algorithm} not permitted by HostKeyAlgorithms"
-                            );
-                            return Err(super::Error::ServerCheckFailed);
+                            )));
                         }
                         // verify_host_certificate already checked this key
                         // against RevokedHostKeys.
@@ -5112,7 +5110,7 @@ mod revoked_host_keys_policy_tests {
             );
             assert!(matches!(
                 policy.files(),
-                Err(super::super::Error::ServerCheckFailed)
+                Err(super::super::Error::HostKeyRefused(_))
             ));
         }
     }
@@ -5224,7 +5222,7 @@ mod revoked_host_keys_policy_tests {
             ] {
                 let result = check_with_revoked_host_keys(&value, &key).await;
                 assert!(
-                    matches!(result, Err(super::super::Error::ServerCheckFailed)),
+                    matches!(result, Err(super::super::Error::HostKeyRefused(_))),
                     "RevokedHostKeys {value}: must fail closed, got {result:?}"
                 );
             }
@@ -5298,7 +5296,7 @@ mod host_certificate_policy_tests {
                 .verify_server_key(&cert)
                 .await;
             assert!(
-                matches!(result, Err(super::super::Error::ServerCheckFailed)),
+                matches!(result, Err(super::super::Error::HostKeyRefused(_))),
                 "{method:?}: a certificate-only HostKeyAlgorithms must not accept the plain key, got {result:?}"
             );
         }
@@ -5517,7 +5515,7 @@ mod host_certificate_policy_tests {
         );
         let result = handler(method, policy).verify_server_key(&cert).await;
         assert!(
-            matches!(result, Err(super::super::Error::ServerCheckFailed)),
+            matches!(result, Err(super::super::Error::HostKeyRefused(_))),
             "an invalid certificate from a command-trusted CA must be refused, got {result:?}"
         );
     }

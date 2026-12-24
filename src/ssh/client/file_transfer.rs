@@ -830,7 +830,7 @@ fn format_ssh_error(context: &str, e: &crate::ssh::tokio_client::Error) -> Strin
         // deliberately to blocklist this exact key, not a stale pin.
         crate::ssh::tokio_client::Error::HostKeyRevoked { .. } => {
             format!(
-                "{context} failed: The offered host key is explicitly revoked in known_hosts, refusing to connect"
+                "{context} failed: Do not connect unless you can independently verify the server's identity out of band"
             )
         }
         crate::ssh::tokio_client::Error::PasswordWrong => {
@@ -1003,11 +1003,11 @@ mod tests {
 
         let detailed = format_ssh_error(&context, &e);
         assert!(
-            detailed.contains("explicitly revoked"),
-            "guidance must warn about revocation, got: {detailed}"
+            detailed.contains("verify the server's identity"),
+            "guidance must warn about the server, got: {detailed}"
         );
         assert!(
-            !detailed.contains("is explicitly revoked by the known_hosts entry at"),
+            !detailed.contains("explicitly revoked"),
             "context must not restate the cause, got: {detailed}"
         );
 

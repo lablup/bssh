@@ -378,6 +378,9 @@ pub enum Error {
     CommandDidntExit,
     #[error("Host key verification failed")]
     ServerCheckFailed,
+    /// The host key is refused for a reason that has no error of its own.
+    #[error("Host key verification failed: {0}")]
+    HostKeyRefused(String),
     /// The server's host key (or certified key) does not have the type the
     /// key exchange negotiated; OpenSSH's `kex_verify_host_key` fails the
     /// same case with `SSH_ERR_KEY_TYPE_MISMATCH`.
@@ -454,13 +457,14 @@ bssh: Password and keyboard-interactive authentication are not used, because the
         place: Option<KnownHostsPlace>,
     },
     /// The offered key exactly matches a key an operator explicitly
-    /// blocklisted with a known_hosts `@revoked` marker line. `port` is
+    /// blocklisted with a known_hosts `@revoked` marker line, or in a
+    /// `RevokedHostKeys` file. `port` is
     /// carried for the same reason `HostKeyChanged` carries it (naming the
     /// actual known_hosts entry in client-facing guidance), but unlike a
     /// changed key there is no `ssh-keygen -R` remediation to suggest: the
     /// marker was placed deliberately, and removing it would silence the
     /// warning rather than fix anything.
-    #[error("Host key for '{host}' is explicitly revoked by the known_hosts entry at {place}")]
+    #[error("Host key for '{host}' is explicitly revoked by the entry at {place}")]
     HostKeyRevoked {
         host: String,
         port: u16,
@@ -586,6 +590,7 @@ impl Error {
                 | Self::NoAddressForFamily { .. }
                 | Self::CommandDidntExit
                 | Self::ServerCheckFailed
+                | Self::HostKeyRefused(_)
                 | Self::HostKeyTypeMismatch { .. }
                 | Self::KnownHostsCommandFailed { .. }
                 | Self::HostKeyUnknown { .. }

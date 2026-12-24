@@ -20,9 +20,9 @@
 //! that has recorded keys, none of which match, is rejected with an
 //! OpenSSH-style warning. Host trust is checked without writes during the
 //! initial server-key callback; after the negotiated key type is verified,
-//! staged updates recheck trust under the process/file locks and replace the
-//! known_hosts file atomically. New files are private, existing permissions
-//! are preserved, and failed negotiations cannot create TOFU records.
+//! staged updates recheck trust under the process/file locks and add their lines
+//! at the end of the known_hosts file. New files are private, and failed
+//! negotiations cannot create TOFU records.
 //!
 //! The files are read by [`known_hosts_file`](super::known_hosts_file). All modes
 //! go through [`KeyCheck`], so they agree on which keys verify and which count as
@@ -32,21 +32,22 @@ use crate::diagnosticln as eprintln;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 
-use super::error::KnownHostsPlace;
+use super::error::{Error, KnownHostsPlace};
 use super::host_key_question::NewKey;
 use super::known_hosts_file::{
     COMMAND_OUTPUT, HostName, KeyResult, Purpose, Stamp, StoredLine, append_lines, look_up, stamp,
 };
 pub(crate) use super::known_hosts_file::{ensure_readable, known_hosts_entry_name};
 use crate::ssh::ssh_config::diagnostic::escape_path;
-#[cfg(test)]
+use crate::utils::diagnostics::is_new_warning;
 use std::sync::Mutex as StdMutex;
 use std::{
-    collections::HashMap,
-    fs::{File, OpenOptions},
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, PoisonError},
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
@@ -60,11 +61,9 @@ use tokio::sync::Mutex;
 /// process: whichever connection wins the race records the key, and the rest
 /// re-run the check under the lock and see the entry as already known.
 ///
-/// This is a `tokio::sync::Mutex` rather than `std::sync::Mutex`. The guard
-/// lives inside an async fn, and while the critical section is purely
-/// synchronous file I/O today, a tokio mutex keeps the guard sound if an
-/// await point is ever introduced and parks contending tasks instead of
-/// blocking runtime worker threads.
+/// This is a `tokio::sync::Mutex`, because the wait for the lock file is inside
+/// the critical section. It parks contending tasks instead of blocking runtime
+/// worker threads.
 pub(super) static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Host keys accepted earlier in this process, keyed by normalized host and
@@ -139,41 +138,70 @@ fn create_lock_directory(directory: &Path) -> io::Result<()> {
     std::fs::create_dir_all(directory)
 }
 
-pub(super) fn acquire_known_hosts_file_lock(
+/// How long a new key waits for the lock file. It is only held while a program
+/// stores a key, so a program that holds it longer hangs.
+///
+/// This is less than the 30 seconds that a connection has by default, so that the
+/// message is about the lock.
+const LOCK_LIMIT: Duration = Duration::from_secs(25);
+/// The same if the connection does not depend on it.
+pub(super) const SHORT_LOCK_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long a new key may wait for the lock file with this `ConnectTimeout`,
+/// which also counts the time of the key exchange.
+pub(super) fn lock_limit(connect_timeout: Option<Duration>) -> Duration {
+    connect_timeout.map_or(LOCK_LIMIT, |limit| LOCK_LIMIT.min(limit / 6 * 5))
+}
+
+/// Take the lock file of a known_hosts file, which must be free `limit` after
+/// `start`. The error says what is wrong.
+pub(super) async fn lock_known_hosts_file(
     known_hosts_path: &str,
-) -> Result<KnownHostsFileLock, super::Error> {
+    start: Instant,
+    limit: Duration,
+) -> Result<KnownHostsFileLock, String> {
+    /// After this time, the user is told.
+    const NOTICE: Duration = Duration::from_secs(2);
+    const MAX_DELAY: Duration = Duration::from_millis(50);
+    /// Lock files that were not free in time. The many hosts of a run do not all
+    /// wait for them.
+    static STUCK: StdMutex<Option<HashSet<PathBuf>>> = StdMutex::new(None);
+
     let lock_path = known_hosts_lock_path(known_hosts_path);
-    let fail = |action: &str, path: &Path, error: io::Error| {
-        let path = escape_path(path);
-        tracing::error!("Host key verification failed: cannot {action} {path}: {error}");
-        eprintln!(
-            "Host key verification failed: cannot {action} {path}: {error}. The key of a new host has to be stored. Set UserKnownHostsFile to a file that can be written, or add the key to a known_hosts file beforehand."
-        );
-        super::Error::ServerCheckFailed
+    let shown = escape_path(&lock_path);
+    let file = open_lock_file(&lock_path)?;
+    let was_stuck = {
+        let stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+        (stuck.as_ref()).is_some_and(|stuck| stuck.contains(&lock_path))
     };
-    if let Some(parent) = lock_path.parent() {
-        create_lock_directory(parent).map_err(|error| fail("create", parent, error))?;
-    }
-
-    let existed = lock_path.exists();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| fail("open", &lock_path, error))?;
-
-    #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("Failed to set mode 0600 on {}: {e}", lock_path.display());
+    let limit = if was_stuck { limit / 25 } else { limit };
+    let mut may_tell = limit > NOTICE * 2;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(error)) => return Err(format!("cannot lock {shown}: {error}")),
         }
+        let waited = start.elapsed();
+        if waited >= limit {
+            let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+            stuck.get_or_insert_default().insert(lock_path.clone());
+            let time = if was_stuck {
+                String::new()
+            } else {
+                format!(" within {} seconds", limit.as_secs())
+            };
+            return Err(format!("another program has not unlocked {shown}{time}"));
+        }
+        if may_tell && waited >= NOTICE {
+            may_tell = false;
+            crate::warningln!("bssh waits until another program unlocks {shown}.");
+        }
+        tokio::time::sleep(delay.min(limit - waited)).await;
+        delay = (delay * 2).min(MAX_DELAY);
     }
-
-    file.lock()
-        .map_err(|error| fail("lock", &lock_path, error))?;
     #[cfg(test)]
     FILE_LOCK_ACQUISITIONS
         .lock()
@@ -183,17 +211,53 @@ pub(super) fn acquire_known_hosts_file_lock(
     Ok(KnownHostsFileLock { file })
 }
 
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    let fail = |action: &str, path: &Path, error: io::Error| {
+        format!("cannot {action} {}: {error}", escape_path(path))
+    };
+    if let Some(parent) = path.parent() {
+        create_lock_directory(parent).map_err(|error| fail("create", parent, error))?;
+    }
+
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| fail("write", path, error))?;
+
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("Failed to set mode 0600 on {}: {e}", path.display());
+        }
+    }
+    Ok(file)
+}
+
+/// Tell once in a run that the keys of hosts are not stored in a file.
+pub(super) fn warn_not_stored(known_hosts_path: &str, problem: &str) {
+    let path = escape_path(Path::new(known_hosts_path));
+    let subject = format!("host keys are not stored in {path}");
+    if is_new_warning(&subject) {
+        crate::warningln!("Warning: {subject}: {problem}.");
+    }
+}
+
 async fn verify_process_pin(
     hostname: &str,
     port: u16,
     trust_scope: Option<&str>,
     server_public_key: &PublicKey,
-) -> Result<(), super::Error> {
+) -> Result<(), Error> {
     let pins = PROCESS_HOST_PINS.lock().await;
     match pins.get(&ProcessPinKey::new(hostname, port, trust_scope)) {
         Some(pinned) if pinned != server_public_key => {
             print_process_pin_changed_warning(hostname, port, server_public_key);
-            Err(super::Error::HostKeyChanged {
+            Err(Error::HostKeyChanged {
                 host: hostname.to_string(),
                 port,
                 place: None,
@@ -293,7 +357,7 @@ impl KeyCheck<'_> {
         hostname: &str,
         port: u16,
         command_output: Option<&[u8]>,
-    ) -> Result<Verdict, super::Error> {
+    ) -> Result<Verdict, Error> {
         if self.mode != CheckMode::NoCheck {
             ensure_recordable_hostname(hostname)?;
         }
@@ -313,7 +377,7 @@ impl KeyCheck<'_> {
                     return Ok(Verdict::Changed(changed));
                 }
                 self.warn_about_changed_key(hostname, port, &changed);
-                Err(super::Error::HostKeyChanged {
+                Err(Error::HostKeyChanged {
                     host: hostname.to_ascii_lowercase(),
                     port,
                     place: Some(changed.place),
@@ -325,7 +389,7 @@ impl KeyCheck<'_> {
             }
             KeyResult::Unusable(line) => {
                 let problem = line.key.as_ref().err().cloned().unwrap_or_default();
-                Err(super::Error::HostKeyUnusable {
+                Err(Error::HostKeyUnusable {
                     host: host.as_str().to_string(),
                     place: KnownHostsPlace::new(line),
                     problem,
@@ -341,7 +405,7 @@ impl KeyCheck<'_> {
         hostname: &str,
         port: u16,
         command_output: Option<&[u8]>,
-    ) -> Result<(), super::Error> {
+    ) -> Result<(), Error> {
         let host = HostName::new(hostname, Some(port));
         let lookup = look_up(&host, self.files, command_output, Purpose::Key)
             .map_err(|unreadable| unreadable.report(self.files))?;
@@ -351,9 +415,45 @@ impl KeyCheck<'_> {
         }
     }
 
+    /// With `StrictHostKeyChecking no`, many hosts can have changed keys, for
+    /// example containers that get the addresses of older ones. Then only the
+    /// first warning is a long one.
     pub fn warn_about_changed_key(&self, hostname: &str, port: u16, changed: &ChangedKey) {
+        /// As many hosts have a warning of their own.
+        const MAX_WARNINGS: usize = 10;
+        static HOSTS: StdMutex<Option<HashSet<String>>> = StdMutex::new(None);
+
         let hostname = hostname.to_ascii_lowercase();
-        print_host_key_changed_warning(&hostname, port, self.key, changed);
+        if self.mode != CheckMode::NoCheck {
+            return print_host_key_changed_warning(&hostname, port, self.key, changed);
+        }
+        let entry = known_hosts_entry_name(&hostname, port);
+        let position = {
+            let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let hosts = hosts.get_or_insert_default();
+            // Another connection to the same host.
+            if !hosts.insert(entry.clone()) {
+                return;
+            }
+            hosts.len()
+        };
+        if position == 1 {
+            return print_host_key_changed_warning(&hostname, port, self.key, changed);
+        }
+        let text = format!(
+            "the host key of '{entry}' has changed too. The {} key is {}, and {} has another one.",
+            algorithm_display_name(self.key),
+            self.key.fingerprint(HashAlg::Sha256),
+            changed.place,
+        );
+        if position <= MAX_WARNINGS {
+            eprintln!("Warning: {text}");
+            return;
+        }
+        if position == MAX_WARNINGS + 1 {
+            eprintln!("Warning: the host keys of more hosts have changed. -v shows them.");
+        }
+        tracing::info!("Warning: {text}");
     }
 
     /// Tell that the key of an address, which `CheckHostIP` looks up, is another
@@ -367,8 +467,8 @@ impl KeyCheck<'_> {
     }
 
     /// The error for a key that is new, with strict checking.
-    pub fn unknown_host_error(&self, hostname: &str, port: u16) -> super::Error {
-        super::Error::HostKeyUnknown {
+    pub fn unknown_host_error(&self, hostname: &str, port: u16) -> Error {
+        Error::HostKeyUnknown {
             key_type: algorithm_display_name(self.key),
             host: hostname.to_ascii_lowercase(),
             port,
@@ -378,15 +478,9 @@ impl KeyCheck<'_> {
 
 /// Print a loud warning. `StrictHostKeyChecking no` does not accept such a key
 /// either.
-fn reject_revoked_key(
-    host: &HostName,
-    hostname: &str,
-    port: u16,
-    line: &StoredLine,
-) -> super::Error {
+fn reject_revoked_key(host: &HostName, hostname: &str, port: u16, line: &StoredLine) -> Error {
     let place = KnownHostsPlace::new(line);
     let entry = host.as_str();
-    tracing::error!("Refusing host key for '{entry}': revoked by {place}");
     eprintln!(
         "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
          @    WARNING: REVOKED HOST KEY!                           @\n\
@@ -395,7 +489,7 @@ fn reject_revoked_key(
          This most likely means the key has been compromised. Connecting is refused.\n\
          Do not remove the @revoked entry unless you are certain the revocation itself was a mistake."
     );
-    super::Error::HostKeyRevoked {
+    Error::HostKeyRevoked {
         host: hostname.to_ascii_lowercase(),
         port,
         place,
@@ -428,7 +522,7 @@ const MAX_KNOWN_HOSTS_HOSTNAME_LEN: usize = 255;
 ///
 /// A hostname that cannot be recorded also cannot be verified on any later
 /// connection, so this fails closed rather than connecting unverified.
-fn ensure_recordable_hostname(hostname: &str) -> Result<(), super::Error> {
+fn ensure_recordable_hostname(hostname: &str) -> Result<(), Error> {
     // `*`, `?` and `!` make patterns, so the entry would match other hosts.
     const REJECTED: [char; 7] = ['#', ',', '|', '*', '?', '!', '\\'];
 
@@ -449,15 +543,9 @@ fn ensure_recordable_hostname(hostname: &str) -> Result<(), super::Error> {
 
     match problem {
         None => Ok(()),
-        Some(problem) => {
-            tracing::error!(
-                "Refusing to verify host key: hostname is not representable in known_hosts because {problem}"
-            );
-            eprintln!(
-                "Host key verification failed: the hostname cannot be recorded in known_hosts because {problem}"
-            );
-            Err(super::Error::ServerCheckFailed)
-        }
+        Some(problem) => Err(Error::HostKeyRefused(format!(
+            "the name of the host cannot be stored in known_hosts, because {problem}"
+        ))),
     }
 }
 
@@ -499,9 +587,22 @@ struct HostKeyUpdate {
     identities: Vec<(String, u16)>,
     key: PublicKey,
     paths: Vec<String>,
+    /// The name of the host itself is new, not only its address.
+    is_new_host: bool,
     write_path: Option<String>,
     hash: bool,
     mode: CheckMode,
+    /// See [`lock_limit`].
+    lock_limit: Duration,
+}
+
+/// What became of a [`HostKeyUpdate`].
+enum Outcome {
+    Stored,
+    /// The host is accepted all the same.
+    NotStored,
+    /// Another key was stored meanwhile.
+    Changed(Changed),
 }
 
 impl HostKeyUpdate {
@@ -525,14 +626,17 @@ impl HostKeyTrust {
         identities: &[(&str, u16, Verdict)],
         write_path: Option<&str>,
         hash: bool,
-    ) -> Result<(), super::Error> {
+        lock_limit: Duration,
+    ) -> Result<(), Error> {
         let mut update = HostKeyUpdate {
             identities: Vec::new(),
             key: check.key.clone(),
             paths: check.files.to_vec(),
+            is_new_host: matches!(identities, [(_, _, Verdict::New), ..]),
             write_path: write_path.map(str::to_owned),
             hash,
             mode: check.mode,
+            lock_limit,
         };
         if check.mode == CheckMode::Strict {
             return Ok(());
@@ -572,14 +676,15 @@ impl HostKeyTrust {
 
     /// Store the key. All names are checked again while the locks are held,
     /// because another connection may have stored a key since [`Self::stage`].
-    /// The file is replaced once for all of them.
     ///
     /// The caller has checked that the user agrees to it.
-    pub async fn commit(&mut self) -> Result<(), super::Error> {
+    pub async fn commit(&mut self) -> Result<(), Error> {
         for update in std::mem::take(&mut self.updates) {
-            let changed = update.commit().await?;
-            if changed != Changed::No {
-                self.changed = changed;
+            match update.commit().await? {
+                Outcome::Stored => {}
+                // `UpdateHostKeys` could not store its keys either.
+                Outcome::NotStored => self.rotation_allowed = false,
+                Outcome::Changed(changed) => self.changed = changed,
             }
         }
         Ok(())
@@ -587,19 +692,27 @@ impl HostKeyTrust {
 }
 
 impl HostKeyUpdate {
-    /// Store the key, and tell whether another one was stored meanwhile.
-    async fn commit(&self) -> Result<Changed, super::Error> {
+    async fn commit(&self) -> Result<Outcome, Error> {
         /// How often another program may change the file while it is read or
         /// written.
         const MAX_ATTEMPTS: usize = 10;
 
         // Without a file, `accept-new` keeps the key in memory, and `no` does not.
         if self.write_path.is_none() && self.mode == CheckMode::NoCheck {
-            return Ok(Changed::No);
+            return Ok(Outcome::Stored);
         }
+        let start = Instant::now();
+        let limit = if self.must_be_stored() {
+            self.lock_limit
+        } else {
+            self.lock_limit.min(SHORT_LOCK_LIMIT)
+        };
         let _guard = KNOWN_HOSTS_LOCK.lock().await;
         let _file_lock = match &self.write_path {
-            Some(path) => Some(acquire_known_hosts_file_lock(path)?),
+            Some(path) => match lock_known_hosts_file(path, start, limit).await {
+                Ok(lock) => Some(lock),
+                Err(problem) => return self.not_stored(path, &problem),
+            },
             None => None,
         };
         let mut attempts = 0;
@@ -612,7 +725,7 @@ impl HostKeyUpdate {
                 .map(|path| stamp(Path::new(path)));
             let new = match self.still_new().await? {
                 Ok(new) => new,
-                Err(changed) => return Ok(changed),
+                Err(outcome) => return Ok(outcome),
             };
             let (Some(path), false) = (&self.write_path, new.is_empty()) else {
                 break new;
@@ -622,17 +735,18 @@ impl HostKeyUpdate {
                     let before = before.flatten();
                     record_host_identities(&new, &self.key, path, before.as_ref(), self.hash)
                 }
-                Err(error) => Err(format!("could not read it: {error}")),
+                Err(error) => {
+                    let path = escape_path(Path::new(path));
+                    Err(format!("cannot read {path}: {error}"))
+                }
             };
-            let error = match recorded {
+            let problem = match recorded {
                 Ok(true) => break new,
                 Ok(false) if attempts < MAX_ATTEMPTS => continue,
-                Ok(false) => "another program changes it all the time".to_string(),
-                Err(error) => error,
+                Ok(false) => "another program changes the file all the time".to_string(),
+                Err(problem) => problem,
             };
-            tracing::warn!("Failed to record host identities in {path}: {error}");
-            eprintln!("Warning: failed to update the list of known hosts ({path}): {error}");
-            break new;
+            return self.not_stored(path, &problem);
         };
         if self.mode.pins_first_key() {
             let scope = self.pin_scope();
@@ -640,11 +754,31 @@ impl HostKeyUpdate {
                 remember_process_pin(hostname, port, scope.as_deref(), &self.key).await;
             }
         }
-        Ok(Changed::No)
+        Ok(Outcome::Stored)
+    }
+
+    /// Whether the host is refused if its key cannot be stored. Else it would be
+    /// new each time, and `accept-new` would accept any key. As in OpenSSH, the
+    /// address of a host with a known key does not matter, and `no` goes on.
+    fn must_be_stored(&self) -> bool {
+        self.is_new_host && self.mode != CheckMode::NoCheck
+    }
+
+    fn not_stored(&self, path: &str, problem: &str) -> Result<Outcome, Error> {
+        if !self.must_be_stored() {
+            warn_not_stored(path, problem);
+            return Ok(Outcome::NotStored);
+        }
+        let name = (self.identities.first())
+            .map(|(hostname, port)| known_hosts_entry_name(hostname, *port))
+            .unwrap_or_default();
+        Err(Error::HostKeyRefused(format!(
+            "the key of '{name}' is new and cannot be stored: {problem}. Set UserKnownHostsFile to a file that can be written, or add the key to a known_hosts file beforehand"
+        )))
     }
 
     /// The names whose key is still new, or the reason to store none.
-    async fn still_new(&self) -> Result<Result<Vec<(&str, u16)>, Changed>, super::Error> {
+    async fn still_new(&self) -> Result<Result<Vec<(&str, u16)>, Outcome>, Error> {
         let check = KeyCheck {
             key: &self.key,
             files: &self.paths,
@@ -661,10 +795,10 @@ impl HostKeyUpdate {
             match verdict {
                 Verdict::New => new.push((hostname.as_str(), *port)),
                 Verdict::Known { .. } => {}
-                Verdict::Unusable => return Ok(Err(Changed::No)),
+                Verdict::Unusable => return Ok(Err(Outcome::Stored)),
                 Verdict::Changed(changed) => {
                     check.warn_about_changed_key(hostname, *port, &changed);
-                    return Ok(Err(changed.of(hostname, *port)));
+                    return Ok(Err(Outcome::Changed(changed.of(hostname, *port))));
                 }
             }
         }
@@ -805,7 +939,7 @@ pub(super) mod test_support {
         names: &[(&str, u16)],
         write_path: Option<&str>,
         hash: bool,
-    ) -> Result<bool, super::super::Error> {
+    ) -> Result<bool, super::Error> {
         let mut identities = Vec::new();
         for (hostname, port) in names {
             let verdict = check.run(hostname, *port, None)?;
@@ -815,7 +949,9 @@ pub(super) mod test_support {
             identities.push((*hostname, *port, verdict));
         }
         let mut trust = HostKeyTrust::default();
-        trust.stage(check, &identities, write_path, hash).await?;
+        trust
+            .stage(check, &identities, write_path, hash, LOCK_LIMIT)
+            .await?;
         trust.commit().await?;
         Ok(true)
     }
@@ -825,7 +961,7 @@ pub(super) mod test_support {
         port: u16,
         key: &PublicKey,
         path: &str,
-    ) -> Result<bool, super::super::Error> {
+    ) -> Result<bool, super::Error> {
         let check = KeyCheck {
             key,
             files: &[path.to_string()],
@@ -839,7 +975,7 @@ pub(super) mod test_support {
         port: u16,
         key: &PublicKey,
         path: &str,
-    ) -> Result<bool, super::super::Error> {
+    ) -> Result<bool, super::Error> {
         let check = KeyCheck {
             key,
             files: &[path.to_string()],
@@ -1584,7 +1720,7 @@ mod tests {
         let result = verify_accept_new("node1.example.com", 22, key.public_key(), &path_str).await;
 
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "a dangling known_hosts symlink must be refused, got {result:?}"
         );
         assert!(
@@ -1655,7 +1791,7 @@ mod tests {
 
         let result = verify_accept_new("node1.example.com", 22, key.public_key(), &path_str).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "an existing non-file known_hosts path must fail closed, got {result:?}"
         );
     }
@@ -1670,35 +1806,55 @@ mod tests {
 
         let result = verify_strict("node1.example.com", 22, key.public_key(), &path_str).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "strict mode must fail closed for an existing non-file known_hosts path, got {result:?}"
         );
     }
 
-    #[test]
-    fn test_known_hosts_file_lock_blocks_independent_handles() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
+    #[tokio::test]
+    async fn test_known_hosts_file_lock_blocks_independent_handles() {
         let (_dir, _path, path_str) = temp_known_hosts();
-        let first = acquire_known_hosts_file_lock(&path_str).expect("lock must be acquired");
-        let (tx, rx) = mpsc::channel();
-        let path_for_thread = path_str.clone();
-
-        let handle = std::thread::spawn(move || {
-            let _second = acquire_known_hosts_file_lock(&path_for_thread)
-                .expect("second lock must eventually be acquired");
-            tx.send(()).unwrap();
-        });
-
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "the second independent file handle must wait while the first lock is held"
-        );
+        let lock = |limit| lock_known_hosts_file(&path_str, Instant::now(), limit);
+        let first = lock(LOCK_LIMIT).await.expect("lock must be acquired");
+        let mut second = std::pin::pin!(lock(LOCK_LIMIT));
+        tokio::select! {
+            _ = &mut second => panic!("the second file handle must wait for the first"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
         drop(first);
-        rx.recv_timeout(Duration::from_secs(2))
+        second
+            .await
             .expect("the second lock must acquire after the first is released");
-        handle.join().unwrap();
+    }
+
+    /// The hosts of a run share the wait. A lock that gets free is used at once.
+    #[tokio::test]
+    async fn test_known_hosts_file_lock_wait_has_a_limit() {
+        let (_dir, _path, path_str) = temp_known_hosts();
+        let lock = |start, limit| lock_known_hosts_file(&path_str, start, limit);
+        let start = Instant::now();
+        let first = lock(start, LOCK_LIMIT).await.unwrap();
+        let limit = Duration::from_millis(1500);
+        let error = lock(start, limit).await.err().unwrap();
+        assert!(
+            error.contains("known_hosts.lock within 1 seconds"),
+            "{error}"
+        );
+        assert!(start.elapsed() >= limit);
+
+        let error = lock(Instant::now(), limit).await.err().unwrap();
+        assert!(error.ends_with("known_hosts.lock"), "{error}");
+        drop(first);
+        lock(start, Duration::ZERO).await.unwrap();
+    }
+
+    #[test]
+    fn the_lock_limit_is_below_the_connect_timeout() {
+        let limit = |seconds| lock_limit(Some(Duration::from_secs(seconds)));
+        assert_eq!(lock_limit(None), LOCK_LIMIT);
+        assert_eq!(limit(30), LOCK_LIMIT);
+        assert_eq!(limit(u64::MAX), LOCK_LIMIT);
+        assert_eq!(limit(6), Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -1936,7 +2092,7 @@ mod tests {
             let (_dir, path, path_str) = temp_known_hosts();
             let result = verify_accept_new(hostname, 2200, key.public_key(), &path_str).await;
             assert!(
-                matches!(result, Err(Error::ServerCheckFailed)),
+                matches!(result, Err(Error::HostKeyRefused(_))),
                 "hostname {hostname:?} must be refused, got {result:?}"
             );
             assert!(
@@ -1994,7 +2150,7 @@ mod tests {
         );
         let result = handler.verify_server_key(&host_key(key.public_key())).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "strict mode must refuse an unrecordable hostname, got {result:?}"
         );
     }
@@ -2122,7 +2278,7 @@ mod tests {
         let mut handler = handler_for(ServerCheckMethod::AcceptNewKnownHostsFile(path_str));
         let result = handler.verify_server_key(&cert).await;
         assert!(
-            matches!(result, Err(Error::ServerCheckFailed)),
+            matches!(result, Err(Error::HostKeyRefused(_))),
             "a trusted CA must not accept a certificate for another principal, got {result:?}"
         );
     }

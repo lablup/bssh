@@ -601,6 +601,68 @@ fn lines_are_added_behind_a_symbolic_link() {
     assert_eq!(mode & 0o777, 0o640);
 }
 
+/// So all names of the file stay the same, and its access rights, which can be
+/// more than a mode. A read-only directory does not matter, but a read-only file
+/// does.
+#[cfg(unix)]
+#[test]
+fn lines_are_added_to_the_same_file() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "other.example KEY");
+    let second = folder.0.path().join("second");
+    std::fs::hard_link(&path, &second).unwrap();
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    set_mode(folder.0.path(), 0o500);
+    add(&path, "node.example KEY\n");
+    set_mode(folder.0.path(), 0o700);
+    let expected = "other.example KEY\nnode.example KEY\n";
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), expected);
+
+    set_mode(Path::new(&path), 0o400);
+    if File::options().append(true).open(&path).is_ok() {
+        return; // root
+    }
+    let since = stamp(Path::new(&path)).unwrap();
+    let error = append_lines(&path, b"new\n", since.as_ref()).unwrap_err();
+    assert!(error.starts_with("cannot write"), "{error}");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), expected);
+}
+
+/// `ssh` and other runs of bssh can write a line in two steps.
+#[test]
+fn a_line_is_not_read_while_it_is_written() {
+    let folder = Folder::new();
+    let path = folder.write("known_hosts", "node.exa");
+    let read = |changes: &[Option<&str>]| {
+        let changes = std::cell::RefCell::new(changes.iter());
+        let first = open(Path::new(&path)).unwrap().unwrap();
+        let result = read_whole_lines(first, || {
+            match changes.borrow_mut().next() {
+                Some(Some(content)) => std::fs::write(&path, content).unwrap(),
+                Some(None) => std::fs::remove_file(&path).unwrap(),
+                None => {}
+            }
+            open(Path::new(&path))
+        });
+        result
+            .unwrap()
+            .map(|(bytes, _)| String::from_utf8(bytes).unwrap())
+    };
+    let whole = "node.example KEY\n";
+    let read_later = read(&[Some("node.example K"), Some(whole)]);
+    assert_eq!(read_later.as_deref(), Some(whole));
+    // A file can also end like this, which only costs a moment.
+    std::fs::write(&path, "node.example KEY").unwrap();
+    assert_eq!(read(&[]).as_deref(), Some("node.example KEY"));
+    assert_eq!(read(&[None]), None);
+}
+
 /// `ssh` adds lines without the lock of bssh. They must not get lost, and a line
 /// that they make wrong must not be added.
 #[test]

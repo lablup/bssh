@@ -29,7 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
@@ -559,9 +559,11 @@ impl Slot {
         };
         if !self.loaded.as_ref().is_some_and(|copy| copy.shows(&stamp)) {
             self.loaded = None;
+            let Some((bytes, stamp)) = read_whole_lines((file, stamp), || open(path))? else {
+                return Ok(None);
+            };
             // A change while the file is read makes this stamp an old one.
             let is_uncertain = stamp.is_recent();
-            let bytes = read_all(file)?;
             #[cfg(test)]
             {
                 self.reads += 1;
@@ -646,6 +648,33 @@ fn read_all(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read a file. If it has just changed and the last line has no end, another
+/// program may be writing that line, so look again for a moment. Half a line would
+/// be a key that cannot be read.
+fn read_whole_lines(
+    first: (File, Stamp),
+    open_again: impl Fn() -> io::Result<Option<(File, Stamp)>>,
+) -> io::Result<Option<(Vec<u8>, Stamp)>> {
+    const PAUSE: Duration = Duration::from_millis(2);
+    const MAX_PAUSES: usize = 5;
+
+    let (mut file, mut stamp) = first;
+    let mut pauses = 0;
+    loop {
+        let bytes = read_all(file)?;
+        let is_whole = bytes.last().is_none_or(|last| *last == b'\n');
+        if is_whole || pauses == MAX_PAUSES || !stamp.is_recent() {
+            return Ok(Some((bytes, stamp)));
+        }
+        pauses += 1;
+        std::thread::sleep(PAUSE);
+        let Some(again) = open_again()? else {
+            return Ok(None);
+        };
+        (file, stamp) = again;
+    }
+}
+
 /// The current state of a file. `None` if there is no such file.
 pub(super) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
     Ok(open(path)?.map(|(_, stamp)| stamp))
@@ -673,20 +702,130 @@ pub(crate) fn ensure_readable(path: &str) -> io::Result<bool> {
 /// done if the file has changed since it had the stamp `since`, because the lines
 /// may not be right anymore. `ssh` changes it without the lock of bssh.
 ///
+/// As in OpenSSH, the lines are written behind the others. So a line that `ssh`
+/// adds at the same moment stays, and so do the owner, the access rights and all
+/// names of the file, also in a directory that cannot be written.
+///
 /// The caller holds the locks for writing.
 pub(super) fn append_lines(
     path: &str,
     lines: &[u8],
     since: Option<&Stamp>,
 ) -> Result<bool, String> {
-    write(path, |loaded| {
-        if loaded.as_ref().map(|copy| &copy.stamp) != since {
-            return None;
+    let path = Path::new(path);
+    let shown = escape_path(path);
+    let slot = slot(path);
+    let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
+    slot.refresh(path)
+        .map_err(|error| format!("cannot read {shown}: {error}"))?;
+    if slot.loaded.as_ref().map(|copy| &copy.stamp) != since {
+        return Ok(false);
+    }
+
+    let mut options = File::options();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.create_new(since.is_none()).open(path) {
+        Ok(file) => file,
+        // Another program has made or removed the file.
+        Err(error) if since.is_none() && error.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(false);
         }
-        let mut file = loaded.map(|copy| copy.file).unwrap_or_default();
+        Err(error) if since.is_some() && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(format!("cannot write {shown}: {error}")),
+    };
+    let state = || file.metadata().map(|metadata| Stamp::new(&metadata));
+    let cannot_write = |error: io::Error| format!("cannot write {shown}: {error}");
+    let before = state().map_err(cannot_write)?;
+    if since.is_some_and(|since| *since != before) {
+        return Ok(false);
+    }
+
+    let mut added = Vec::with_capacity(lines.len() + 1);
+    let last = slot.loaded.as_ref().and_then(|copy| copy.file.bytes.last());
+    if last.is_some_and(|last| *last != b'\n') {
+        added.push(b'\n');
+    }
+    added.extend_from_slice(lines);
+    append_or_undo(&file, &added, before.length).map_err(cannot_write)?;
+
+    let mut copy = slot.loaded.take();
+    let after = state().map_err(cannot_write)?;
+    match stamp(path) {
+        Ok(Some(now)) if now == after => {}
+        // Another program has changed the file since. The lines are in it, unless
+        // it has replaced the file.
+        #[cfg(unix)]
+        Ok(Some(now)) => return Ok(now.identity == after.identity),
+        #[cfg(not(unix))]
+        Ok(Some(_)) => return Ok(true),
+        _ => return Ok(false),
+    }
+    if after.length == before.length + added.len() as u64 {
+        let mut file = copy.take().map(|copy| copy.file).unwrap_or_default();
         file.append(lines);
-        Some(file)
-    })
+        slot.loaded = Some(Loaded {
+            stamp: after,
+            is_uncertain: false,
+            file,
+        });
+    }
+    Ok(true)
+}
+
+/// Write `added` at the end of a file that had `length` bytes. If the disk is
+/// full, take back the part that was written, because half a line would be a key
+/// that cannot be read.
+fn append_or_undo(mut file: &File, added: &[u8], length: u64) -> io::Result<()> {
+    let mut written = 0;
+    let result = loop {
+        match file.write(&added[written..]) {
+            Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+        if written == added.len() {
+            break sync(file);
+        }
+    };
+    // Unless another program has added lines meanwhile.
+    if result.is_err()
+        && written > 0
+        && (file.metadata()).is_ok_and(|now| now.len() == length + written as u64)
+        && let Err(error) = file.set_len(length)
+    {
+        tracing::warn!("Cannot remove an incomplete line from a known_hosts file: {error}");
+    }
+    result
+}
+
+/// Hand the content to the disk or the file server, which may only then report
+/// that there is no room. `sync_all` would also wait for the cache of the disk on
+/// macOS, which takes long if many hosts are new.
+fn sync(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the descriptor belongs to `file`, which is open.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // Not every file system can do this.
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => Ok(()),
+            _ => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    file.sync_all()
 }
 
 /// Replace the content `old` of a file, where `None` is a file that does not
@@ -779,15 +918,13 @@ pub(super) struct UnreadableFile {
 }
 
 impl UnreadableFile {
-    /// Tell the user. `files` is the list of the lookup.
+    /// The error for the user. `files` is the list of the lookup.
     pub fn report(self, files: &[String]) -> super::Error {
         let path = escape_path(Path::new(&files[self.index]));
-        let error = self.error;
-        tracing::error!("Host key verification failed: cannot read {path}: {error}");
-        crate::diagnosticln!(
-            "Host key verification failed: cannot read {path}: {error}. Correct this, or use other files with UserKnownHostsFile and GlobalKnownHostsFile."
-        );
-        super::Error::ServerCheckFailed
+        super::Error::HostKeyRefused(format!(
+            "cannot read {path}: {}. Correct this, or use other files with UserKnownHostsFile and GlobalKnownHostsFile",
+            self.error
+        ))
     }
 }
 

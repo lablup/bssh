@@ -23,12 +23,15 @@ use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Instant,
 };
 
 use russh::keys::PublicKey;
 
-use super::host_verification::{KNOWN_HOSTS_LOCK, acquire_known_hosts_file_lock};
+use super::host_verification::{
+    KNOWN_HOSTS_LOCK, SHORT_LOCK_LIMIT, lock_known_hosts_file, warn_not_stored,
+};
 use super::known_hosts_file::{
     HostName, KeyUpdate, Stamp, hash_host_name, plan_key_update, replace_content,
 };
@@ -120,19 +123,27 @@ pub(crate) async fn rotate_proven_host_keys(
     let mut lock_paths = unique_paths.clone();
     lock_paths.sort();
 
+    let start = Instant::now();
     let _process_guard = KNOWN_HOSTS_LOCK.lock().await;
     let mut file_guards = Vec::with_capacity(lock_paths.len());
     for path in &lock_paths {
-        file_guards.push(
-            acquire_known_hosts_file_lock(path)
-                .map_err(|error| format!("could not lock known_hosts '{path}': {error}"))?,
-        );
+        match lock_known_hosts_file(path, start, SHORT_LOCK_LIMIT).await {
+            Ok(lock) => file_guards.push(lock),
+            Err(problem) => {
+                // The same for every host.
+                warn_not_stored(path, &problem);
+                return Ok(());
+            }
+        }
     }
 
     let updates = plan_key_update(&unique_paths, &identities, &desired, |names, key| {
         host_key_lines(names, key, hash_known_hosts)
     })?;
-    commit_rewrites(updates)
+    if let Err(problem) = commit_rewrites(updates) {
+        warn_not_stored(&unique_paths[0], &problem);
+    }
+    Ok(())
 }
 
 /// The lines that store a key: one for all names, or one for each hashed name.
@@ -222,8 +233,22 @@ pub(super) fn atomic_replace(
     contents: &[u8],
     may_replace: impl FnOnce() -> bool,
 ) -> Result<Option<Stamp>, String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    create_private_parent(parent)
+    // A file that the user has write-protected stays as it is.
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("cannot write {}: {error}", path.display()));
+        }
+        _ => {}
+    }
+    let parent = directory_of(path);
+    create_private_parent(&parent)
         .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     let filename = path
         .file_name()
@@ -368,10 +393,18 @@ fn replace_file(temporary: &Path, destination: &Path) -> Result<(), String> {
     }
 }
 
+/// The directory with a file. A path can be only a name.
+pub(super) fn directory_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        _ => PathBuf::from("."),
+    }
+}
+
 #[cfg(unix)]
 fn sync_parent_directory(destination: &Path) -> Result<(), String> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    File::open(parent)
+    let parent = directory_of(destination);
+    File::open(&parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("could not sync {}: {error}", parent.display()))
 }
@@ -560,6 +593,31 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
         assert_eq!(metadata.gid(), other.unwrap_or(own));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_written_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if OpenOptions::new().append(true).open(&path).is_ok() {
+            return; // root
+        }
+        let error = atomic_replace(&path, b"new\n", || true).unwrap_err();
+        assert!(error.starts_with("cannot write"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\n");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_name_without_a_directory_is_in_the_current_one() {
+        for (path, directory) in [("name", "."), ("a/name", "a"), ("/name", "/")] {
+            assert_eq!(directory_of(Path::new(path)), Path::new(directory));
+        }
     }
 
     #[tokio::test]

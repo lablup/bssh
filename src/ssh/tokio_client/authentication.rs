@@ -1752,9 +1752,9 @@ pub(crate) async fn authenticate<H: Handler>(
     }
     let (auth, withheld) = without_secrets(auth);
     for method in &withheld {
-        crate::diagnosticln!(
+        crate::utils::diagnostics::write_line_once(&format!(
             "{method} authentication is disabled to avoid man-in-the-middle attacks."
-        );
+        ));
     }
     let is_empty = matches!(&auth, AuthMethod::Methods(plan) if plan.is_empty());
     let result = if is_empty {

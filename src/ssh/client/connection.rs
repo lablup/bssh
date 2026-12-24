@@ -81,7 +81,7 @@ fn connect_error_message(e: &crate::ssh::tokio_client::Error) -> Option<String> 
         // key, and the entry it points at is the `@revoked` line itself, not
         // a stale pin to remove.
         crate::ssh::tokio_client::Error::HostKeyRevoked { .. } => Some(
-            "The offered host key matches a key explicitly revoked in known_hosts; do not connect unless you can independently verify the server's identity out of band"
+            "Do not connect unless you can independently verify the server's identity out of band"
                 .to_string(),
         ),
         crate::ssh::tokio_client::Error::HostKeyUnknown { .. } => Some(
@@ -804,11 +804,11 @@ Host effective-target
         let cause_text = e.to_string();
         let message = connect_error_message(&e).expect("HostKeyRevoked adds guidance");
         assert!(
-            message.contains("explicitly revoked"),
-            "guidance must warn about revocation, got: {message}"
+            message.contains("verify the server's identity"),
+            "guidance must warn about the server, got: {message}"
         );
         assert!(
-            !message.contains("is explicitly revoked by the known_hosts entry at"),
+            !message.contains("explicitly revoked"),
             "context must not restate the cause, got: {message}"
         );
 
