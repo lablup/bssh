@@ -17,7 +17,7 @@
 use super::background::BackgroundWorker;
 use anyhow::{Context, Result};
 use bssh::{
-    cli::{Cli, Commands},
+    cli::{Cli, Commands, PdshCli},
     config::Config,
     jump::parse_jump_hosts,
     node::Node,
@@ -25,7 +25,7 @@ use bssh::{
         SshConfig,
         ssh_config::{HostToEvaluate, SessionContext},
     },
-    utils::init_logging,
+    utils::{env_vars::warn_about_wrong_values, init_logging},
 };
 use std::path::PathBuf;
 
@@ -139,7 +139,8 @@ pub fn looks_like_host_specification(s: &str) -> bool {
 /// Initialize the application, load configs, and resolve nodes
 pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext> {
     // Initialize logging
-    init_logging(cli.verbose);
+    init_logging(cli.verbose, cli.quiet);
+    warn_about_wrong_values();
     cli.record_forwarding_order(args);
     if let Some(path) = &cli.log_file {
         tracing::debug!(path = %path.display(), "Appending bssh diagnostics to log file");
@@ -162,32 +163,22 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         tracing::debug!("Auto-detected Backend.AI environment, setting cluster to 'bai_auto'");
     }
 
-    // Check if user explicitly specified options
-    let has_explicit_config = args.iter().any(|arg| arg == "--config");
-    let has_explicit_parallel = args
-        .iter()
-        .any(|arg| arg == "--parallel" || arg.starts_with("--parallel="));
+    // Check if user explicitly specified --parallel, or -f in pdsh mode
+    let has_explicit_parallel = if cli.pdsh_compat {
+        PdshCli::has_fanout(args)
+    } else {
+        args.iter()
+            .any(|arg| arg == "--parallel" || arg.starts_with("--parallel="))
+    };
 
-    // If user explicitly specified --config, ensure the file exists
-    if has_explicit_config {
-        let expanded_path = if cli.config.starts_with("~") {
-            let path_str = cli.config.to_string_lossy();
-            if let Ok(home) = std::env::var("HOME") {
-                PathBuf::from(path_str.replacen("~", &home, 1))
-            } else {
-                cli.config.clone()
-            }
-        } else {
-            cli.config.clone()
-        };
-
-        if !expanded_path.exists() {
-            anyhow::bail!("Config file not found: {expanded_path:?}");
-        }
-    }
-
-    // Load configuration with priority
-    let config = Config::load_with_priority(&cli.config).await?;
+    // Hosts of the command line need no configuration, unless the settings of a
+    // cluster are asked for.
+    let names_hosts = cli.cluster.is_none() && (cli.hosts.is_some() || cli.is_ssh_mode());
+    let config = if names_hosts {
+        Config::load_for_named_hosts(cli.config.as_deref()).await?
+    } else {
+        Config::load_with_priority(cli.config.as_deref()).await?
+    };
 
     let ssh_destination = if cli.is_ssh_mode() {
         cli.parse_destination_result()?
@@ -238,8 +229,8 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     if nodes.is_empty() {
         anyhow::bail!(
             "No hosts specified. Please use one of the following options:\n  \
-             -H <hosts>    Specify comma-separated hosts (e.g., -H user@host1,user@host2)\n  \
-             -c <cluster>  Use a cluster from your configuration file"
+             -H <hosts>           Specify comma-separated hosts (e.g., -H user@host1,user@host2)\n  \
+             --cluster <cluster>  Use a cluster from your configuration file"
         );
     }
 
@@ -277,7 +268,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         cli.parallel
     } else {
         config
-            .get_parallel(actual_cluster_name.as_deref().or(cli.cluster.as_deref()))
+            .checked_parallel(actual_cluster_name.as_deref().or(cli.cluster.as_deref()))?
             .unwrap_or(cli.parallel) // Fall back to CLI default (10)
     };
 

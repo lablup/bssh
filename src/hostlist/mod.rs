@@ -187,6 +187,12 @@ pub fn expand_hostlist_patterns(expr: &str) -> Result<Vec<String>, HostlistError
     deduplicate_hosts(all_hosts)
 }
 
+/// The entries of a list whose text was split at every comma, also at those inside
+/// brackets as in `node[1,3]`. Without matching brackets the parts stay as they are.
+pub fn rejoin_brackets(parts: &[String]) -> Vec<String> {
+    split_patterns(&parts.join(",")).unwrap_or_else(|_| parts.to_vec())
+}
+
 /// Split a hostlist expression by commas, respecting bracket boundaries
 fn split_patterns(expr: &str) -> Result<Vec<String>, HostlistError> {
     let mut patterns = Vec::new();

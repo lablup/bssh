@@ -419,7 +419,7 @@ bssh --cluster production "apt-get update"
 
 **Log Panel:**
 
-The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution. Messages for the user, such as `Permanently added`, the banner of a server or the reason why a host key is refused, are printed when the TUI leaves the screen.
+The TUI includes an in-app log panel that captures error and warning messages without breaking the alternate screen. This prevents log messages from corrupting the TUI display during execution. Messages for the user, such as `Permanently added`, the banner of a server or the reason why a host key is refused, are printed when the TUI leaves the screen. So are the last log messages, as many as the panel keeps. All other runs write log messages to standard error at once.
 
 - Toggle visibility with `l` key
 - Color-coded by level: ERROR (red), WARN (yellow), INFO (white), DEBUG (gray)
@@ -546,7 +546,7 @@ alias pdsh='bssh --pdsh-compat'
 | pdsh option | bssh equivalent | Description |
 |-------------|-----------------|-------------|
 | `-w hosts` | `-H hosts` | Target hosts (comma-separated) |
-| `-x hosts` | `--exclude hosts` | Exclude hosts from target list |
+| `-x hosts` | `--exclude hosts` | Exclude hosts from target list, by their names or their addresses in ssh_config |
 | `-f N` | `--parallel N` | Fanout (parallel connections, default: 32) |
 | `-l user` | `-l user` | Remote username |
 | `-t N` | `--connect-timeout N` | Connection timeout in seconds |
@@ -708,7 +708,7 @@ bssh supports multiple authentication methods:
 
 ### Waiting for Other Hosts' Questions
 Parallel hosts ask one at a time, so with many hosts one of them can wait longer than its server allows for a login (`LoginGraceTime`, 120 seconds by default in OpenSSH).
-- If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or `ProxyCommand`, and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With `-v -E <file>`, the log file tells when bssh connects again
+- If the server hangs up while a host waits for its turn, no password or passphrase is asked for the ended connection. bssh connects this host again once, with a new host key check and through the same jump hosts or `ProxyCommand`, and then asks at once. If it takes more than 10 seconds to get that far, the other hosts go on asking, and this one waits for its turn again. With `-v`, the log tells when bssh connects again
 - The second connection is a whole new login. Keys and a password given with `--password` are sent again, and a `ProxyCommand` that asks something itself asks again. A password that the server has refused is not sent again, because that could lock the account, and an agent that declined a key is not asked for it again
 - There is no second connection if this host or one of its jump hosts has asked something already, if a security key was to be touched, if an agent or the macOS Keychain took a second or longer (it may have asked), or if the server hung up within a second after its last answer, because that is a refusal
 - For keyboard-interactive questions, security key PINs and touches, and `AddKeysToAgent ask`, bssh notices the end of the connection only after the answer, because russh 0.67.1 does not read the connection until then. The question is still shown, the login fails, and the error names the wait as a possible cause
@@ -810,6 +810,8 @@ bssh --sudo-password --cluster production "sudo apt update"
 
 bssh supports configuration via environment variables:
 
+Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any letter case. If a number or switch of `BSSH_MAX_JUMP_HOSTS`, `BSSH_TUI_LOG_MAX_ENTRIES`, `BSSH_PDSH_COMPAT`, `BSSH_CACHE_*` or `BSSH_ENV_CACHE_*` cannot be read, bssh prints one warning and uses the default.
+
 ### Jump Host Configuration
 
 - **`BSSH_MAX_JUMP_HOSTS`**: Maximum number of jump hosts allowed in a chain
@@ -850,12 +852,28 @@ bssh supports configuration via environment variables:
 
 ### Configuration Priority Order
 
-bssh loads configuration from the following sources in priority order:
+bssh uses the first of these sources:
 
-1. **Backend.AI Environment Variables** (automatic detection)
-2. **Current directory** (`./config.yaml`)
-3. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml` or `~/.config/bssh/config.yaml`)
-4. **CLI specified path** (via `--config` flag, default: `~/.config/bssh/config.yaml`)
+1. **CLI specified path** (via `--config` flag). The file has to exist, and no other is used
+2. **Backend.AI Environment Variables** (automatic detection)
+3. **Current directory** (`./config.yaml`), unless the file belongs to another program, or to another user
+4. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if the variable is not set)
+
+A file that cannot be read or parsed is an error that names it, and no later file is used instead. A file can have at most 16 MiB. No file at all and an empty file are valid.
+
+`config.yaml` is a common name, so other rules apply to `./config.yaml`:
+
+- A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
+- If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
+- If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
+
+bssh uses `./config.yaml` without being asked, so it checks which file that is. The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file is skipped with a warning that names the reason, and the next source is used. If the cluster of `--cluster` is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
+
+The file in the home or XDG directory is always used. If another user owns it, or everybody can write to it, a warning says so. A file that its group can write to is fine in both places.
+
+A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.
+
+Unknown keys give one warning with their lines, and are ignored. Top-level keys that begin with `x-` give none, so they are a place for YAML anchors.
 
 ### Backend.AI Multi-node Session Support
 
@@ -869,7 +887,7 @@ Backend.AI environment variables used:
 Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured.
 
 **Automatic Detection:**
-When these environment variables are set, bssh automatically creates a "backendai" cluster and uses it by default when no `-c` or `-H` options are specified.
+When these environment variables are set, bssh automatically creates a "backendai" cluster and uses it by default when no `--cluster` or `-H` options are specified.
 
 Example:
 ```bash
@@ -890,9 +908,10 @@ bssh -H specific-host "command"   # Use specific host
 ### Manual Configuration File
 
 Create a configuration file at any of these locations:
-- `./config.yaml` (current directory)
-- `~/.config/bssh/config.yaml` (user config directory)
-- `~/.bssh/config.yaml` (default location)
+- `./config.yaml` (current directory), if the file is yours or that of root, and not writable for everybody
+- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`)
+
+Or select a file elsewhere with `--config`.
 
 ```yaml
 defaults:
@@ -951,13 +970,24 @@ clusters:
 
 ### Jump Host Configuration in config.yaml
 
-bssh supports configuring jump hosts at three levels in your configuration file, with environment variable support:
+The configuration file can give jump hosts at three levels. They apply to commands, interactive mode, `ping`, `upload` and `download`.
 
 **Priority Order** (highest to lowest):
-1. **CLI `-J` option** - Always takes precedence
-2. **Node-level** - Per-node `jump_host` in detailed node config
-3. **Cluster-level** - `jump_host` in cluster defaults
-4. **Global default** - `jump_host` in top-level defaults
+1. **CLI `-J` option**, also `-J none` for direct connections
+2. **`ProxyJump` or `ProxyCommand`** that ssh_config or `-o` gives the node, also `ProxyJump none`
+3. **Node-level** - Per-node `jump_host` in detailed node config
+4. **Cluster-level** - `jump_host` in cluster defaults
+5. **Global default** - `jump_host` in top-level defaults, also for hosts given with `-H` or as `bssh host`
+
+**Forms:**
+
+| Value | Meaning |
+|-------|---------|
+| `bastion`, `user@bastion:2222`, `"user@[2001:db8::22]:22"` | One jump host |
+| `first,second` | A chain of jump hosts |
+| `"@alias"` or `{ssh_config_host: alias}` | A `Host` of ssh_config with its address, user, port and key |
+| `{host: bastion, user: me, port: 2222, ssh_key: ~/.ssh/bastion_key}` | One jump host. Only `host` is required. The key is used for this jump host only |
+| `""` or `none` | Direct connection |
 
 **Example:**
 ```yaml
@@ -979,8 +1009,10 @@ clusters:
 ```
 
 **Notes:**
-- Empty string (`""`) explicitly disables jump host inheritance at any level
-- Environment variables (`${VAR}` or `$VAR`) are expanded in jump_host values
+- An empty string (`""`) or `none` disables jump host inheritance at any level. A `jump_host:` without a value inherits
+- Environment variables (`${VAR}` or `$VAR`) are expanded in jump_host values, but not in a name of ssh_config
+- An environment variable that is not set is an error if the cluster is used, also in `nodes` and `user`
+- A `jump_host` that cannot be used, for example because its variable is empty or its port is invalid, is an error that names the node or cluster. bssh connects to no host then. It does not count if `-J` or ssh_config replaces it
 - Node-level jump_host requires detailed node syntax (not simple hostname strings)
 
 **Important: Username Handling**
@@ -1392,8 +1424,8 @@ Options:
   -f                                      Go to background after authentication; the output still appears
   --cluster <CLUSTER>                     Cluster name from configuration file
   --filter <PATTERN>                      Filter hosts by pattern (supports wildcards like 'web*')
-  --exclude <HOSTS>                       Exclude hosts from target list (comma-separated, supports wildcards)
-  --config <CONFIG>                       Configuration file path [default: ~/.config/bssh/config.yaml]
+  --exclude <HOSTS>                       Exclude hosts from target list by name or address (comma-separated, supports wildcards)
+  --config <FILE>                         Configuration file to use, and no other
   -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
   -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)
   -A                                      Enable authentication-agent forwarding
@@ -1506,6 +1538,8 @@ interactive:
 ```yaml
 clusters:
   production:
+    nodes:
+      - prod1.example.com
     interactive:
       default_mode: single_node  # Different mode for this cluster
       prompt_format: "PROD> "

@@ -30,7 +30,7 @@ pub(crate) mod diagnostic;
 mod dump;
 #[cfg(test)]
 mod dump_tests;
-mod env_cache;
+pub(crate) mod env_cache;
 mod evaluation;
 #[cfg(test)]
 mod evaluation_tests;

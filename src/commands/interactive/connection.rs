@@ -22,7 +22,7 @@ use std::io::{self, Write};
 use tokio::time::Duration;
 use zeroize::Zeroizing;
 
-use crate::jump::{JumpHostChain, parse_jump_hosts, parser::JumpHost};
+use crate::jump::{JumpHostChain, parser::JumpHost};
 use crate::node::Node;
 use crate::ssh::{
     SessionPolicy, SessionPurpose, SessionRequest,
@@ -33,7 +33,6 @@ use crate::ssh::{
         authentication::password_question,
         login_prompt::{ask_password, timeout_except_prompts},
         login_wait::connect_again_once,
-        select_proxy_jump,
     },
 };
 
@@ -101,13 +100,6 @@ fn interactive_target_connection_config(
         || fixed_config.clone(),
         |resolver| resolver.resolve_for_node(node),
     )
-}
-
-fn interactive_jump_spec<'a>(
-    target_config: &'a SshConnectionConfig,
-    fallback: Option<&'a str>,
-) -> Option<&'a str> {
-    select_proxy_jump(fallback, target_config.proxy_mode.as_ref())
 }
 
 impl InteractiveCommand {
@@ -434,42 +426,16 @@ impl InteractiveCommand {
         let addr = (node.host.as_str(), node.port);
 
         // Create client connection - either direct or through jump hosts
-        let client = if let Some(jump_spec) =
-            interactive_jump_spec(&target_config, self.jump_hosts.as_deref())
-        {
-            // Parse jump hosts
-            let jump_hosts = parse_jump_hosts(jump_spec).with_context(|| {
-                format!("Failed to parse jump host specification: '{jump_spec}'")
-            })?;
-
-            if jump_hosts.is_empty() {
-                tracing::debug!("No valid jump hosts found, using direct connection");
-
-                // Use the helper function to establish connection
-                // Enable password fallback for interactive mode (matches OpenSSH behavior)
-                Self::establish_connection(
-                    addr,
-                    &node.username,
-                    auth_method.clone(),
-                    check_method.clone(),
-                    &node.host,
-                    node.port,
-                    !self.use_password, // Allow fallback unless explicit password mode
-                    &target_config,
-                    self.session_purpose(),
-                    self.connect_timeout,
-                )
-                .await?
-            } else {
-                self.connect_through_jump_chain(
-                    &node,
-                    jump_hosts,
-                    auth_method.clone(),
-                    &target_config,
-                    "interactive session",
-                )
-                .await?
-            }
+        let jump_hosts = target_config.jump_hosts(self.jump_hosts.as_deref())?;
+        let client = if !jump_hosts.is_empty() {
+            self.connect_through_jump_chain(
+                &node,
+                jump_hosts,
+                auth_method,
+                &target_config,
+                "interactive session",
+            )
+            .await?
         } else {
             // Direct connection
             tracing::debug!("Using direct connection (no jump hosts)");
@@ -559,42 +525,16 @@ impl InteractiveCommand {
         let addr = (node.host.as_str(), node.port);
 
         // Create client connection - either direct or through jump hosts
-        let client = if let Some(jump_spec) =
-            interactive_jump_spec(&target_config, self.jump_hosts.as_deref())
-        {
-            // Parse jump hosts
-            let jump_hosts = parse_jump_hosts(jump_spec).with_context(|| {
-                format!("Failed to parse jump host specification: '{jump_spec}'")
-            })?;
-
-            if jump_hosts.is_empty() {
-                tracing::debug!("No valid jump hosts found, using direct connection for PTY");
-
-                // Use the helper function to establish connection
-                // Enable password fallback for interactive mode (matches OpenSSH behavior)
-                Self::establish_connection(
-                    addr,
-                    &node.username,
-                    auth_method.clone(),
-                    check_method.clone(),
-                    &node.host,
-                    node.port,
-                    !self.use_password, // Allow fallback unless explicit password mode
-                    &target_config,
-                    self.session_purpose(),
-                    self.connect_timeout,
-                )
-                .await?
-            } else {
-                self.connect_through_jump_chain(
-                    &node,
-                    jump_hosts,
-                    auth_method.clone(),
-                    &target_config,
-                    "PTY session",
-                )
-                .await?
-            }
+        let jump_hosts = target_config.jump_hosts(self.jump_hosts.as_deref())?;
+        let client = if !jump_hosts.is_empty() {
+            self.connect_through_jump_chain(
+                &node,
+                jump_hosts,
+                auth_method,
+                &target_config,
+                "PTY session",
+            )
+            .await?
         } else {
             // Direct connection
             tracing::debug!("Using direct connection for PTY (no jump hosts)");
@@ -694,6 +634,7 @@ pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
 mod tests {
     use super::*;
     use crate::config::{Config, InteractiveConfig};
+    use crate::node::ConfiguredJumpHost;
     use crate::pty::PtyConfig;
     use crate::ssh::ssh_config::{IpQosPolicy, IpQosValue, SshConfig};
     use crate::ssh::tokio_client::ProxyMode;
@@ -872,17 +813,24 @@ Host beta
         assert_eq!(config.selected_ip_qos(), IpQosValue::Class(0x20));
     }
 
+    /// The jump hosts that a connection uses, or `None` for a direct one.
+    fn jump_spec(config: &SshConnectionConfig, requested: Option<&str>) -> Option<String> {
+        let hops = config.jump_hosts(requested).unwrap();
+        let hops: Vec<_> = hops.iter().map(JumpHost::to_connection_string).collect();
+        (!hops.is_empty()).then(|| hops.join(","))
+    }
+
     #[test]
     fn interactive_jump_selection_is_cli_then_ssh_config_then_yaml() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
         let node = Node::new("effective-target".to_string(), 22, "user".to_string())
-            .with_original_host("target-alias".to_string());
+            .with_original_host("target-alias".to_string())
+            .with_jump_host(Some(ConfiguredJumpHost::new("yaml-bastion")));
         let resolve = |ssh_config: SshConfig, cli_jump: Option<&str>| {
             SshConnectionConfigResolver::new()
                 .with_ssh_config(Some(ssh_config))
                 .with_cli_proxy_jump(cli_jump.map(str::to_owned))
-                .with_yaml_proxy_jump(Some("yaml-bastion".to_string()))
-                .resolve_for_host(node.config_host())
+                .resolve_for_node(&node)
         };
 
         let config_jump = SshConfig::parse(
@@ -894,13 +842,13 @@ Host target-alias
         )
         .unwrap();
         let target = resolve(config_jump.clone(), None);
-        assert_eq!(interactive_jump_spec(&target, None), Some("config-bastion"));
+        assert_eq!(jump_spec(&target, None).as_deref(), Some("config-bastion"));
         assert_eq!(
-            interactive_jump_spec(&target, Some("cli-bastion")),
+            jump_spec(&target, Some("cli-bastion")).as_deref(),
             Some("cli-bastion")
         );
         for cli_direct in ["none", "direct"] {
-            assert_eq!(interactive_jump_spec(&target, Some(cli_direct)), None);
+            assert_eq!(jump_spec(&target, Some(cli_direct)).as_deref(), None);
         }
 
         for config_direct in ["none", "direct"] {
@@ -909,17 +857,17 @@ Host target-alias
             ))
             .unwrap();
             let target = resolve(ssh_config, None);
-            assert_eq!(interactive_jump_spec(&target, None), None);
+            assert_eq!(jump_spec(&target, None).as_deref(), None);
         }
 
         let yaml_target = resolve(SshConfig::new(), None);
         assert_eq!(
-            interactive_jump_spec(&yaml_target, None),
+            jump_spec(&yaml_target, None).as_deref(),
             Some("yaml-bastion")
         );
         let cli_target = resolve(config_jump, Some("cli-bastion"));
         assert_eq!(
-            interactive_jump_spec(&cli_target, Some("cli-bastion")),
+            jump_spec(&cli_target, Some("cli-bastion")).as_deref(),
             Some("cli-bastion")
         );
     }
@@ -977,16 +925,16 @@ Host effective-alpha
         assert_eq!(beta_config.bind_interface.as_deref(), Some("beta0"));
         assert_eq!(beta_config.host_key_alias.as_deref(), Some("beta-key"));
         assert_eq!(beta_config.ip_qos.bulk, IpQosValue::Class(0x60));
-        assert_eq!(interactive_jump_spec(&alpha_config, None), Some("bastion"));
+        assert_eq!(jump_spec(&alpha_config, None).as_deref(), Some("bastion"));
         assert_eq!(
-            interactive_jump_spec(&alpha_config, Some("manual-bastion")),
+            jump_spec(&alpha_config, Some("manual-bastion")).as_deref(),
             Some("manual-bastion")
         );
         for direct in ["", "none", "direct", " NONE "] {
-            assert_eq!(interactive_jump_spec(&alpha_config, Some(direct)), None);
+            assert_eq!(jump_spec(&alpha_config, Some(direct)).as_deref(), None);
         }
         assert_eq!(
-            interactive_jump_spec(&beta_config, None),
+            jump_spec(&beta_config, None).as_deref(),
             Some("beta-bastion")
         );
 

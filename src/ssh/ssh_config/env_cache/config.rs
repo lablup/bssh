@@ -16,6 +16,8 @@
 
 use std::time::Duration;
 
+use crate::utils::env_vars;
+
 /// Configuration for the environment variable cache
 #[derive(Debug, Clone)]
 pub struct EnvCacheConfig {
@@ -33,6 +35,23 @@ impl Default for EnvCacheConfig {
             ttl: Duration::from_secs(30), // 30 seconds TTL for environment variables
             enabled: true,
             max_entries: 50, // Conservative limit for environment variables
+        }
+    }
+}
+
+impl EnvCacheConfig {
+    /// Create a cache configuration from environment variables
+    pub fn from_env() -> Self {
+        let default = Self::default();
+        let seconds = env_vars::number(
+            "BSSH_ENV_CACHE_TTL",
+            default.ttl.as_secs(),
+            "a number of seconds",
+        );
+        Self {
+            ttl: Duration::from_secs(seconds),
+            enabled: env_vars::switch("BSSH_ENV_CACHE_ENABLED", default.enabled),
+            max_entries: env_vars::number("BSSH_ENV_CACHE_SIZE", default.max_entries, "a number"),
         }
     }
 }

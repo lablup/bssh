@@ -80,7 +80,6 @@ fn build_ssh_connection_config_resolver(
         .with_cli_quiet(cli.quiet)
         .with_cli_strict_host_key_checking(cli.strict_host_key_checking)
         .with_cli_proxy_jump(cli.jump_hosts.clone())
-        .with_yaml_proxy_jump(ctx.config.get_cluster_jump_host(cluster_name))
         .with_cli_forwarding_order(cli.forwarding_order.clone())
         .with_cli_forwardings(
             cli.local_forwards.clone(),
@@ -154,8 +153,9 @@ fn resolve_direct_session(
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
     let resolved_connection = resolver.resolve_for_node(node);
-    let jump_spec =
-        session_policy_jump_spec(resolved_connection.proxy_mode.as_ref()).map(str::to_string);
+    let jump_spec = resolved_connection
+        .jump_hosts_for_tokens()
+        .map(str::to_string);
     let mut policy = SessionPolicy::resolve_with_jump_spec(
         &effective,
         node,
@@ -221,8 +221,9 @@ fn resolve_control_invocation(
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
     let resolved_connection = resolver.resolve_for_node(node);
-    let jump_spec =
-        session_policy_jump_spec(resolved_connection.proxy_mode.as_ref()).map(str::to_string);
+    let jump_spec = resolved_connection
+        .jump_hosts_for_tokens()
+        .map(str::to_string);
     let local_host = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
     let home = dirs::home_dir().unwrap_or_default();
     let mut path_context = ControlPathContext::new(
@@ -1207,16 +1208,6 @@ fn resolve_ssh_mode_interactive_policy(
     Ok((matches!(policy.request, SessionRequest::Shell) && !policy.stdin_null).then_some(policy))
 }
 
-fn session_policy_jump_spec(proxy_mode: Option<&ProxyMode>) -> Option<&str> {
-    match proxy_mode {
-        Some(ProxyMode::Jump(jump)) => Some(jump.as_str()),
-        // An empty authoritative value suppresses SessionPolicy's raw
-        // ssh_config fallback for explicit direct and ProxyCommand modes.
-        Some(ProxyMode::Direct | ProxyMode::Command(_)) => Some(""),
-        None => None,
-    }
-}
-
 /// Handle exec command or SSH mode interactive session
 async fn handle_exec_command(
     cli: &Cli,
@@ -1279,7 +1270,7 @@ async fn handle_exec_command(
         let connection_config =
             build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name)
                 .resolve_for_node(node);
-        let jump_spec = session_policy_jump_spec(connection_config.proxy_mode.as_ref());
+        let jump_spec = connection_config.jump_hosts_for_tokens();
         resolve_ssh_mode_interactive_policy(
             &effective,
             node,
@@ -1385,20 +1376,10 @@ async fn handle_exec_command(
         #[cfg(target_os = "macos")]
         let use_keychain = determine_use_keychain(&ctx.ssh_config, hostname.as_deref());
 
-        // Preserve source precedence in the resolver. Downstream receives only
-        // the explicit CLI override and must not mistake YAML for CLI input.
+        // The jump hosts of ssh_config and of the configuration file are part of
+        // the settings of each node. Only the command line has one for all.
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
-        let config_jump_host = ctx.config.get_cluster_jump_host(effective_cluster_name);
         let cli_jump_hosts = cli.jump_hosts.clone();
-
-        // Debug logging for jump host resolution
-        tracing::debug!(
-            "Jump host sources: cli={:?}, yaml={:?}, cluster={:?}",
-            cli.jump_hosts,
-            config_jump_host,
-            effective_cluster_name
-        );
-
         if let Some(ref jump_hosts) = cli_jump_hosts {
             tracing::info!("Using CLI jump host override: {jump_hosts}");
         }
@@ -1468,17 +1449,6 @@ mod tests {
             history_file: PathBuf::from("~/.bssh_history"),
             work_dir: None,
         })
-    }
-
-    #[test]
-    fn ssh_mode_policy_uses_the_resolved_proxy_decision() {
-        let jump = ProxyMode::Jump("resolved-bastion".to_string());
-        assert_eq!(
-            session_policy_jump_spec(Some(&jump)),
-            Some("resolved-bastion")
-        );
-        assert_eq!(session_policy_jump_spec(Some(&ProxyMode::Direct)), Some(""));
-        assert_eq!(session_policy_jump_spec(None), None);
     }
 
     #[test]

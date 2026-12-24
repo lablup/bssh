@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use super::types::{Config, InteractiveMode, NodeConfig};
-use super::utils::{expand_env_vars, expand_tilde};
+use super::utils::{expand_env_vars, expand_set_env_vars, expand_tilde};
 use crate::node::Node;
 use crate::ssh::ssh_config::SshConfig;
 use crate::test_helpers::EnvGuard;
@@ -49,6 +49,48 @@ fn test_expand_env_vars() {
 
     // Test no variables
     assert_eq!(expand_env_vars("no variables here"), "no variables here");
+
+    // Characters outside ASCII, and dollar signs without a name
+    assert_eq!(expand_env_vars("josé$TEST_VARé한"), "josétest_valueé한");
+    assert_eq!(expand_env_vars("$é$$TEST_USER$"), "$é$testuser$");
+    assert_eq!(expand_env_vars("${é"), "${é");
+
+    // Braces without a name in them
+    assert_eq!(expand_env_vars("${a-$TEST_USER}${}"), "${a-testuser}${}");
+}
+
+/// A value is no text of the file, so its dollar signs name no variables.
+#[test]
+#[serial]
+fn values_are_not_expanded_again() {
+    let _other = EnvGuard::set("TEST_USER", "testuser");
+    for value in ["a$TEST_USER", "a${TEST_USER}", "$", "${"] {
+        let _value = EnvGuard::set("TEST_VAR", value);
+        for text in ["$TEST_VAR", "${TEST_VAR}"] {
+            assert_eq!(expand_env_vars(text), value);
+        }
+        assert_eq!(
+            expand_env_vars("${TEST_VAR}TEST_USER}"),
+            format!("{value}TEST_USER}}")
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn unset_variables_are_reported_only_as_written() {
+    let _value = EnvGuard::set("TEST_WITH_DOLLAR", "a$NONEXISTENT");
+    let _unset = EnvGuard::remove("NONEXISTENT");
+    for (text, expected) in [
+        ("plain$", Ok("plain$")),
+        ("$TEST_WITH_DOLLAR", Ok("a$NONEXISTENT")),
+        ("${TEST_WITH_DOLLAR}", Ok("a$NONEXISTENT")),
+        ("x$NONEXISTENT.y", Err("NONEXISTENT")),
+        ("${NONEXISTENT}", Err("NONEXISTENT")),
+    ] {
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        assert_eq!(expand_set_env_vars(text), expected, "{text}");
+    }
 }
 
 #[test]

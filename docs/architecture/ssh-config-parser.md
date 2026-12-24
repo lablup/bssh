@@ -316,9 +316,11 @@ GLOBAL_CACHE.maintain;
 ```
 
 **Configuration (Environment Variables):**
-- `BSSH_CACHE_ENABLED=true/false` - Enable/disable caching (default: true)
+- `BSSH_CACHE_ENABLED=yes/no` - Enable/disable caching (default: yes)
 - `BSSH_CACHE_SIZE=100` - Maximum entries (default: 100)
 - `BSSH_CACHE_TTL=300` - TTL in seconds (default: 300)
+
+Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any letter case. Any other value, and a number that cannot be read, gives one warning, and the default is used.
 
 **Performance Impact:**
 - **Cache Hits:** 10-100x faster than file access
