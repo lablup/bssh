@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The client no longer offers the key exchange methods `diffie-hellman-group15-sha512` and `diffie-hellman-group17-sha512`, which OpenSSH does not have either. Add them with `KexAlgorithms` if a server needs them, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. `diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512` stay in the default list, now in the order of OpenSSH (#400).
 - **bssh-server no longer offers `diffie-hellman-group15-sha512` to `diffie-hellman-group18-sha512`**, because a client can make the server compute with these large groups before it logs in. A client that is configured to use only these cannot connect anymore. It needs a Curve25519, NIST curve or post-quantum method, the group exchange, or group 14 (#400).
 - bssh-server refuses more than 1024 open channels on one connection (#400).
+- **A bssh-server shell without a request for a terminal, as with `ssh -T host` or `ssh host < script`, runs with pipes, as with OpenSSH.** It used to run on a terminal, which repeated the input, showed prompts, ended lines with CRLF, mixed both output streams and changed binary data. It is still a login shell, but not an interactive one: it shows no prompt, and does not read files such as `.bashrc` on its own. Request a terminal with `ssh -tt` if a script needs one (#400).
 - bssh refuses session, X11, direct-tcpip and direct-streamlocal channels that a server opens. They used to be accepted and kept without a use. Remote and agent forwarding are not affected (#400).
 
 ### Improvements
@@ -44,9 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interactive shell on bssh-server no longer freezes after about 100 keys (#400).
 - `scp -O` uploads to bssh-server end. Small files arrived completely, but `scp` waited without end, and larger ones stopped after about 800 kB (#400).
 - `scp` and `sftp` to bssh-server return status 0 after a successful transfer. The server sent no exit status for the SFTP subsystem, so `scp` returned 1 although the file was complete (#400).
+- An SFTP upload to bssh-server fails if the end of a file cannot be written, for example on a full disk. The server replied before it had written the data, so `scp` and `sftp` reported success for a file that lacked its end, or that was complete only a moment later (#400).
 - bssh-server sends the output of a command while it runs. It used to send nothing before the end, and a command with much output never ended (#400).
-- A running or waiting program on bssh-server no longer blocks the other channels of its connection. A command that writes to a channel that was closed is ended by it, and a shell without a terminal ends with its input (#400).
-- `-L`, `-R` and `-D` pass both directions at the same time. A transfer stopped after about 2 MB if the peer sent back what it read, and the end of one direction is now passed on without ending the other (#400).
+- A running or waiting program on bssh-server no longer blocks the other channels of its connection, also when the client does not read its output. A command that writes to a channel that was closed is ended by it, and a shell without a terminal ends with its input (#400).
+- A shell that has ended on bssh-server closes its terminal at once. It used to stay open until the end of the connection, so a long connection with many shells, as with `ControlMaster`, could run out of terminals (#400).
+- When a command on bssh-server exceeds its time limit, its last output arrives before the message about the limit (#400).
+- `-L`, `-R` and `-D` pass both directions at the same time. A transfer stopped after about 2 MB if the peer sent back what it read, and the end of one direction is now passed on without ending the other. Data that a program sent before it closed its connection arrives, even if the answer can no longer be delivered (#400).
 - bssh goes on reading from a connection while it waits to write. Large transfers in both directions could stop for good with a server that does not read while it writes, such as one built with russh (#400).
 - `bssh host command`, with input from a pipe or a file, no longer stops when the command prints a lot before it has read everything, also through jump hosts (#400).
 - Interactive sessions no longer lose input that arrives faster than the server takes it, such as a large paste, and pass on the end of redirected input (#400).

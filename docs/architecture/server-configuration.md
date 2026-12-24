@@ -561,14 +561,16 @@ The shell module (`src/server/shell.rs`) manages interactive SSH shell sessions:
 **Session Lifecycle:**
 1. SSH client sends `pty-request` with terminal configuration
 2. SSH client sends `shell` request
-3. Server creates PTY pair and spawns shell process
+3. Server creates PTY pair and spawns shell process, which owns the PTY until it ends
 4. I/O forwarding tasks handle data flow:
    - PTY master -> SSH channel (stdout/stderr)
    - SSH channel -> PTY master (stdin)
 5. Window resize events update PTY dimensions
 6. On disconnect, shell process receives SIGHUP
 
-Every program (shell, command, SCP, SFTP) runs in its own task and reads its channel there. The channel window follows what the program reads, so a program that does not read holds up only its own channel. A shell without a terminal request ends with the end of its input.
+Every program (shell, command, SCP, SFTP) runs in its own task and reads its channel there. The channel window follows what the program reads, so a program that does not read holds up only its own channel. Output of shells, commands and SCP goes through `ChannelOutput` in `src/server/program_io.rs`, which waits for the window of the client, so a client that does not read holds up only that channel as well. `russh::server::Handle::data` does not wait: the session keeps what exceeds the window and sends nothing for any channel until that client reads.
+
+A shell without a `pty-request` (`ssh -T host`, `ssh host < script`) gets pipes instead of a PTY. Its output is unchanged, standard error is separate, and it ends with its input. When the client leaves, its pipes close. It gets no SIGHUP, so a program that neither reads nor prints runs to its end, like that of an exec request.
 
 **Platform Support:**
 - Unix/Linux: Full support using POSIX PTY APIs
