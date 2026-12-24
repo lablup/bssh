@@ -842,11 +842,15 @@ impl russh_sftp::server::Handler for SftpHandler {
                 _ => return Err(SftpError::invalid_handle()),
             };
 
+            // A tokio file accepts data before it is written, and reports a
+            // failure to the next call. `flush` waits for this write, so that
+            // the reply is about it.
             if flags.contains(OpenFlags::APPEND) {
                 // O_APPEND writes always land at EOF regardless of the file
                 // cursor, so seeking is pointless and the position stays
                 // untracked (`None`, set at open time).
                 file.write_all(&data).await?;
+                file.flush().await?;
             } else {
                 // Seek only when the cursor is not already at the requested
                 // offset; sequential uploads take the fast path. The tracked
@@ -858,6 +862,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     file.seek(SeekFrom::Start(offset)).await?;
                 }
                 file.write_all(&data).await?;
+                file.flush().await?;
                 *pos = Some(offset + data.len() as u64);
             }
 
@@ -2099,5 +2104,79 @@ mod tests {
         assert_eq!(on_disk, chroot.join("etc/passwd"));
         assert!(on_disk.starts_with(&chroot));
         assert_ne!(on_disk, PathBuf::from("/etc/passwd"));
+    }
+
+    /// A handler for `directory`, and a file in it that is open for writing.
+    async fn file_to_write(directory: &Path) -> (SftpHandler, SftpHandle) {
+        use russh_sftp::server::Handler as _;
+
+        let user = UserInfo::new("testuser");
+        let mut handler = SftpHandler::new(user, None, directory.to_path_buf());
+        let flags = OpenFlags::CREATE | OpenFlags::WRITE;
+        let handle = handler
+            .open(1, "file".to_string(), flags, FileAttributes::default())
+            .await
+            .unwrap();
+        (handler, handle.handle)
+    }
+
+    /// The client takes the reply as the end of the write.
+    #[tokio::test]
+    async fn written_data_is_in_the_file_before_the_reply() {
+        use russh_sftp::server::Handler as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut handler, handle) = file_to_write(directory.path()).await;
+        for count in 1..=500 {
+            handler
+                .write(2, handle.clone(), count - 1, vec![b'x'])
+                .await
+                .unwrap();
+            let size = std::fs::metadata(directory.path().join("file"))
+                .unwrap()
+                .len();
+            assert_eq!(size, count);
+        }
+        handler.close(3, handle).await.unwrap();
+    }
+
+    /// Otherwise a client reports success for a file that lacks its end, for
+    /// example on a full disk.
+    #[test]
+    fn a_write_that_fails_is_not_reported_as_done() {
+        use russh_sftp::server::Handler as _;
+
+        // In a process of its own, because the limit applies to all of it.
+        const VARIABLE: &str = "BSSH_TEST_FILE_LIMIT";
+        const NAME: &str = "server::sftp::tests::a_write_that_fails_is_not_reported_as_done";
+        if std::env::var_os(VARIABLE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(VARIABLE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        let limit = nix::libc::rlimit {
+            rlim_cur: 1000,
+            rlim_max: 1000,
+        };
+        // SAFETY: `limit` is valid during the call, and ignoring a signal runs
+        // no code.
+        unsafe {
+            nix::libc::signal(nix::libc::SIGXFSZ, nix::libc::SIG_IGN);
+            assert_eq!(nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut handler, handle) = file_to_write(directory.path()).await;
+            let written = handler.write(2, handle.clone(), 0, vec![b'x'; 1000]).await;
+            assert!(written.is_ok());
+            let written = handler.write(3, handle, 1000, vec![b'x'; 10]).await;
+            assert!(written.is_err());
+        });
     }
 }
