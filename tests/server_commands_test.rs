@@ -1311,6 +1311,26 @@ async fn input_that_waits_does_not_stop_the_output() {
     }
 }
 
+/// A program in the background that goes on printing to the terminal does not keep
+/// the session of a shell that has ended.
+#[test]
+fn a_shell_ends_although_a_program_in_the_background_prints() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    for pause in [":", "sleep 0.05"] {
+        // The program ends itself when the terminal is gone.
+        let input = format!(
+            "stty -echo\n(while echo x; do {pause}; done) &\necho the last output\nexit 3\n"
+        );
+        let (status, output, errors) = run_with_input(server.ssh(&["-tt"], ""), input);
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(status, Some(3), "{pause}: {errors}");
+        assert!(output.contains("the last output"), "{pause}: {output}");
+    }
+}
+
 /// Requests take no part of the window of a channel. The server ends a
 /// connection that sends more of them than any client needs.
 #[tokio::test(flavor = "multi_thread")]

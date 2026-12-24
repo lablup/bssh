@@ -127,7 +127,7 @@ impl From<&Cli> for CliArgs {
 }
 
 /// How long the end of the program waits for operations on files.
-const FILE_GRACE: Duration = Duration::from_secs(1);
+const FILE_GRACE: Duration = Duration::from_secs(3);
 
 fn main() -> Result<()> {
     run_to_end(execute())

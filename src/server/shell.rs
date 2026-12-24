@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use russh::ChannelId;
@@ -60,6 +60,12 @@ const IO_BUFFER_SIZE: usize = 8192;
 /// How long the terminal must be quiet after the end of the shell, when another
 /// program still holds it, before the session ends.
 const QUIET_AFTER_EXIT: Duration = Duration::from_millis(250);
+
+/// How long the session waits for output of other programs after the end of the
+/// shell. sshd ends as soon as the terminal has nothing more to read. The time
+/// that the client needs to take the output does not count, because the last
+/// output of the shell can be a part of it.
+const MAX_WAIT_AFTER_EXIT: Duration = Duration::from_secs(5);
 
 /// The most output of other programs that is sent after the end of the shell.
 const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
@@ -243,15 +249,20 @@ pub async fn run_shell_io(
     let output = async {
         let mut buffer = vec![0u8; IO_BUFFER_SIZE];
         let mut after_exit = 0;
-        while after_exit < MAX_OUTPUT_AFTER_EXIT {
+        let mut wait_after_exit = MAX_WAIT_AFTER_EXIT;
+        while after_exit < MAX_OUTPUT_AFTER_EXIT && !wait_after_exit.is_zero() {
+            let start = exited.is_cancelled().then(Instant::now);
             let read = tokio::select! {
                 biased;
                 read = pty.read(&mut buffer) => read,
                 () = async {
                     exited.cancelled().await;
-                    tokio::time::sleep(QUIET_AFTER_EXIT).await;
+                    tokio::time::sleep(QUIET_AFTER_EXIT.min(wait_after_exit)).await;
                 } => break,
             };
+            if let Some(start) = start {
+                wait_after_exit = wait_after_exit.saturating_sub(start.elapsed());
+            }
             let count = match read {
                 Ok(0) => break,
                 Ok(count) => count,
