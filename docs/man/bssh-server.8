@@ -59,6 +59,9 @@ Path to configuration file. If not specified, searches default locations in orde
 .IP 3. 3
 \fI$XDG_CONFIG_HOME/bssh/server.yaml\fR or \fI~/.config/bssh/server.yaml\fR (user-specific)
 .RE
+.IP
+The server does not start if the first of them has an error. The default settings
+are used only if none exists.
 
 .TP
 .BR \-b ", " \-\-bind-address " " \fIADDR\fR
@@ -215,7 +218,9 @@ Enable it only after verifying compression interoperability with every
 deployed client.
 .TP
 .B auth
-Authentication methods and settings (methods, publickey, password)
+Authentication methods and settings (methods, publickey, password). If
+\fBpassword\fR is enabled, the server does not start without a valid
+\fBusers_file\fR, if one is set.
 .TP
 .B shell
 Shell execution settings (default, command_timeout, env)
@@ -242,7 +247,14 @@ File transfer filtering (enabled, rules)
 Audit logging settings (enabled, exporters)
 .TP
 .B security
-Security and access control (max_auth_attempts, ban_time, allowed_ips, blocked_ips, etc.)
+Security and access control (max_auth_attempts, ban_time, allowed_ips, blocked_ips,
+whitelist_ips, etc.). Connections from addresses that are not allowed or are banned
+are closed before authentication. \fBwhitelist_ips\fR takes addresses and networks
+that are never banned.
+.IP
+A client has 120 seconds to log in. At most 100 connections without a login exist at
+a time, and at most 50 of them from one address. They do not count for
+\fBmax_connections\fR.
 
 .SH EXAMPLES
 .SS Generate Configuration Template
@@ -341,10 +353,10 @@ Configure rate limiting to prevent brute-force attacks
 .IP \(bu 2
 Enable audit logging for security monitoring and compliance
 .IP \(bu 2
-When \fBsftp.root\fR or \fBscp.root\fR is set, the chroot resolver
-canonicalizes the closest existing ancestor of the requested path and verifies
-it stays inside the configured root. This blocks attacks that route writes
-outside the chroot through intermediate-directory symlinks inside it.
+When \fBsftp.root\fR or \fBscp.root\fR is set, symlinks are followed before a
+file is opened, also when they lead to a place that does not exist yet, and the
+result must be inside the root. This is not a \fBchroot\fR(2): users who may run
+commands are not confined.
 
 .SH EXIT STATUS
 .TP

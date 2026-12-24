@@ -209,7 +209,7 @@ Security features for the SSH server (`src/server/security/`):
   - Automatic banning after exceeding configurable threshold
   - Time-windowed failure counting (failures outside window not counted)
   - Configurable ban duration with automatic expiration
-  - IP whitelist for exempting trusted addresses from banning
+  - Whitelist of addresses and networks that are never banned
   - Memory-safe with configurable maximum tracked IPs
   - Automatic cleanup of expired records via background task
   - Thread-safe async implementation with `Arc<RwLock<>>`
@@ -220,8 +220,7 @@ Security features for the SSH server (`src/server/security/`):
   - Blacklist takes priority over whitelist (blocked IPs are always denied)
   - Support for both IPv4 and IPv6 addresses and CIDR notation
   - Dynamic updates: Add/remove rules at runtime via `SharedIpAccessControl`
-  - Early rejection at connection level before handler creation
-  - Thread-safe with fail-closed behavior on lock contention
+  - Connections that are not allowed are closed in the accept loop (`src/server/connections.rs`), before the SSH handshake
   - Configuration via `allowed_ips` and `blocked_ips` in server config
 
 ### File Transfer Filter Module
@@ -527,7 +526,9 @@ SSH server implementation using the russh library for accepting incoming connect
 - `config/types.rs` - Comprehensive configuration types with serde
 - `config/loader.rs` - Config loader with validation and environment overrides
 - `handler.rs` - `SshHandler` implementing `russh::server::Handler` trait
+- `connections.rs` - Accept loop: IP rules, bans, and the limits for connections without a login
 - `session.rs` - Session state management (`SessionManager`, `SessionInfo`, `ChannelState`)
+- `confine.rs` - Resolves paths inside the root directory of SFTP and SCP
 - `exec.rs` - Command execution for SSH exec requests
 - `sftp.rs` - SFTP subsystem handler with path traversal prevention
 - `scp.rs` - SCP protocol handler with sink/source modes

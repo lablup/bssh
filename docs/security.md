@@ -108,12 +108,16 @@ security:
   # Ban duration (5 minutes)
   ban_time: 300
 
-  # IPs exempt from rate limiting
+  # Addresses and networks that are never banned
   whitelist_ips:
     - "127.0.0.1"
     - "::1"
     - "10.0.0.0/8"  # Internal network
 ```
+
+A ban closes new connections of the address before the key exchange, and refuses further attempts on its open ones. Without a login, a connection ends after 120 seconds, and at most 100 such connections exist at a time, 50 of them from one address.
+
+With password authentication enabled, the server does not start if `users_file` is missing or invalid.
 
 ## Network Security
 
@@ -139,6 +143,8 @@ security:
 1. Blocked IPs are always denied (highest priority)
 2. If allowed_ips is configured, only those IPs are permitted
 3. If allowed_ips is empty, all IPs (except blocked) are permitted
+
+Connections from addresses that are not allowed are closed before the key exchange and authentication. IPv4 rules also apply to IPv4 clients of an IPv6 listener.
 
 **Best Practices:**
 - Use CIDR notation for precise control
@@ -188,7 +194,7 @@ security:
   session_timeout: 86400
 
 server:
-  # Maximum total connections
+  # Maximum total connections with a login
   max_connections: 100
 
   # Connection timeout (5 minutes)
@@ -259,12 +265,13 @@ way:
 - A host-looking path such as `/etc/passwd` is confined to `<root>/etc/passwd`,
   never the host file.
 - `..` traversal is clamped at the chroot boundary and can never escape.
-- Path-traversal and symlink-escape protections apply, including for paths
-  whose final component does not exist yet: the closest existing ancestor is
-  canonicalized and verified to stay inside `root`, which blocks
-  intermediate-directory symlinks pointing outside the chroot. An absolute
-  SFTP symlink target is itself re-anchored under `root`, so a created link can
-  never point at the host filesystem.
+- Symlinks are followed before a file is opened, also when they lead to a place
+  that does not exist yet, and the result must be inside `root`. An absolute
+  SFTP symlink target is itself re-anchored under `root`.
+- The server checks a path and then opens it. It does not use `chroot(2)`, so
+  the directory must not be changed at the same time by other programs of
+  clients that should be confined, and users who may run commands are not
+  confined.
 
 When `root` is unset (the default), the handler runs
 without chroot. Absolute paths are honored verbatim and relative paths
