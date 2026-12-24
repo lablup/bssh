@@ -74,6 +74,8 @@ pub(super) async fn determine_auth_method(
 /// * `auth_method` - The authentication method to use
 /// * `host_description` - A description of the host (e.g., "jump host 'bastion.example.com:22'")
 /// * `end` - Where the handler of the connection records its end
+/// * `has_changed_key` - Whether the host key is not the stored one
+/// * `required_rsa_size` - `RequiredRSASize` of this host
 pub(super) async fn authenticate_connection(
     handle: &mut russh::client::Handle<ClientHandler>,
     username: &str,
@@ -81,6 +83,7 @@ pub(super) async fn authenticate_connection(
     host_description: &str,
     end: ConnectionEnd,
     has_changed_key: bool,
+    required_rsa_size: u32,
 ) -> Result<()> {
     crate::ssh::tokio_client::authentication::authenticate(
         handle,
@@ -88,6 +91,7 @@ pub(super) async fn authenticate_connection(
         auth_method,
         end,
         has_changed_key,
+        required_rsa_size,
     )
     .await
     .with_context(|| format!("Authentication failed for {host_description} (user: {username})"))

@@ -35,6 +35,7 @@ const REACHES: &[(&str, &str)] = &[
     ("loglevel", "DEBUG"),
     ("macs", "hmac-sha2-512"),
     ("rekeylimit", "4K"),
+    ("requiredrsasize", "3072"),
     ("revokedhostkeys", "/given"),
     ("securitykeyprovider", "/given"),
     ("serveralivecountmax", "7"),
@@ -118,7 +119,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("remotecommand", "given"),
     ("remoteforward", "8080 localhost:80"),
     ("requesttty", "force"),
-    ("requiredrsasize", "3072"),
+    ("requiredrsasize", "1024"),
     ("revokedhostkeys", "none"),
     ("rhostsauthentication", "yes"),
     ("sendenv", "GIVEN"),
@@ -199,6 +200,34 @@ fn only_the_listed_options_reach_a_jump_host() {
                 assert_ne!(destination, nothing, "{option} is not in the block");
             }
         }
+    }
+}
+
+/// `RequiredRSASize` of the command line can only make a jump host stricter.
+#[test]
+fn a_larger_rsa_size_of_the_command_line_reaches_a_jump_host() {
+    // What the files say, the command line, and the values of the two hosts.
+    for (file, given, hop, destination) in [
+        (None, None, None, None),
+        (None, Some(3072), Some(3072), Some(3072)),
+        (None, Some(1024), None, Some(1024)),
+        (None, Some(0), None, Some(0)),
+        (Some(2048), None, Some(2048), Some(2048)),
+        (Some(2048), Some(3072), Some(3072), Some(3072)),
+        (Some(2048), Some(1024), Some(2048), Some(1024)),
+        (Some(4096), Some(3072), Some(4096), Some(3072)),
+    ] {
+        let line = file.map_or(String::new(), |size| format!("RequiredRSASize {size}\n"));
+        let mut config = SshConfig::parse(&line).unwrap();
+        if let Some(size) = given {
+            config
+                .apply_cli_options(&[format!("RequiredRSASize={size}")])
+                .unwrap();
+        }
+        let found = config.find_jump_host_config("host", None).required_rsa_size;
+        assert_eq!(found, hop, "jump host: {file:?}, {given:?}");
+        let found = config.find_host_config("host").required_rsa_size;
+        assert_eq!(found, destination, "destination: {file:?}, {given:?}");
     }
 }
 

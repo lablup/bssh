@@ -587,3 +587,54 @@ async fn a_new_key_of_a_jump_host_is_compared_with_the_files_of_the_destination(
         }
     }
 }
+
+/// The size counts in every mode, also for a key that known_hosts has.
+#[tokio::test]
+async fn a_small_rsa_key_ends_the_connection() {
+    use StrictHostKeyChecking::{AcceptNew, No, Yes};
+
+    let first = ed25519();
+    let small = PrivateKey::new(
+        russh::keys::ssh_key::private::KeypairData::Rsa(
+            russh::keys::ssh_key::private::RsaKeypair::random(&mut rand::rng(), 1024).unwrap(),
+        ),
+        "",
+    )
+    .unwrap();
+    for (mode, limit, is_accepted) in [
+        (Yes, 2048, false),
+        (AcceptNew, 2048, false),
+        (No, 2048, false),
+        (Yes, 1024, true),
+        (Yes, 0, true),
+    ] {
+        let mut connection = Connection::start_with(&first, |policy, known_hosts| {
+            policy.required_rsa_size = limit;
+            let config = SshConnectionConfig {
+                user_known_hosts_files: Some(vec![known_hosts]),
+                global_known_hosts_files: Some(Vec::new()),
+                ..Default::default()
+            };
+            crate::ssh::known_hosts::get_check_method_for_target(
+                mode,
+                &config,
+                "rekey.example",
+                22,
+                "user",
+            )
+        })
+        .await;
+        connection.write("known_hosts", &(known(&first) + &known(&small)));
+        connection.change_key(&small, Vec::new());
+        if is_accepted {
+            connection.assert_accepted().await;
+            continue;
+        }
+        let error = connection.refusal().await;
+        assert!(
+            matches!(&error, super::super::Error::HostKeyTooSmall { problem, .. }
+                if (problem.bits, problem.limit) == (1024, 2048)),
+            "{mode:?}: {error:?}"
+        );
+    }
+}

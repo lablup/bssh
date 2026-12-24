@@ -483,14 +483,16 @@ impl AuthContext {
             }
             Err(_) => return Ok(None),
         };
-        let metadata = russh::keys::PrivateKey::from_openssh(key_contents.as_bytes())
-            .map(|key| (key.algorithm(), key.public_key().key_data().clone()))
-            .or_else(|_| {
-                russh::keys::load_secret_key(&canonical_path, None)
-                    .map(|key| (key.algorithm(), key.public_key().key_data().clone()))
-            });
-        let (algorithm, public_key) = match metadata {
-            Ok((algorithm, public_key)) => (Some(algorithm), Some(public_key)),
+        // Only the OpenSSH format shows the public half of an encrypted key.
+        let key = match russh::keys::PrivateKey::from_openssh(key_contents.as_bytes()) {
+            Ok(key) => Ok(key),
+            Err(_) => super::private_key::decode(key_contents, None).await,
+        };
+        let (algorithm, public_key) = match key {
+            Ok(key) => (
+                Some(key.algorithm()),
+                Some(key.public_key().key_data().clone()),
+            ),
             Err(_) => {
                 let mut companion = canonical_path.as_os_str().to_os_string();
                 companion.push(".pub");
