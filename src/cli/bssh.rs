@@ -523,7 +523,7 @@ pub enum Commands {
 
     #[command(
         about = "Upload files to remote hosts",
-        long_about = "Uploads local file(s) to all specified remote hosts in parallel using SFTP.\nSupports glob patterns for batch uploads (e.g., *.txt, logs/*.log).\nMissing directories of the destination are created.\nTwo files with the same target are an error.\nUses secure SFTP protocol with progress indicators for each transfer.\n\nRequirements: Remote SSH servers must have SFTP subsystem enabled.",
+        long_about = "Uploads local file(s) to all specified remote hosts in parallel using SFTP.\nSupports glob patterns for batch uploads (e.g., *.txt, logs/*.log).\nMissing directories of the destination are created.\nTwo files with the same target are an error.\nNew files have the access mode of their source, less the umask of the server.\nUses secure SFTP protocol with progress indicators for each transfer.\n\nRequirements: Remote SSH servers must have SFTP subsystem enabled.",
         after_help = "Examples:\n  bssh upload config.yaml /etc/app/      # Single file to directory\n  bssh upload app.tar.gz /tmp/app.tar.gz # Single file with rename\n  bssh upload \"*.log\" /var/logs/        # Multiple files with glob\n  bssh upload -r ./configs/ /etc/app/    # Recursive directory upload"
     )]
     Upload {
@@ -543,7 +543,7 @@ pub enum Commands {
 
     #[command(
         about = "Download files from remote hosts",
-        long_about = "Downloads remote file(s) from all specified hosts to local destination using SFTP.\nEach file is prefixed with the address of its host (e.g., host1_file.txt), and with the port and the user if several hosts have this address.\nSupports glob patterns for batch downloads (e.g., /var/log/*.log).\nUses secure SFTP protocol with progress indicators and parallel transfers.\n\nNote: Creates destination directory if it doesn't exist.",
+        long_about = "Downloads remote file(s) from all specified hosts to local destination using SFTP.\nEach file is prefixed with the address of its host (e.g., host1_file.txt), and with the port and the user if several hosts have this address.\nNew files have the access mode of their source, less your umask.\nSupports glob patterns for batch downloads (e.g., /var/log/*.log).\nUses secure SFTP protocol with progress indicators and parallel transfers.\n\nNote: Creates destination directory if it doesn't exist.",
         after_help = "Examples:\n  bssh download /etc/passwd ./configs/      # Single file from all hosts\n  bssh download \"/var/log/*.log\" ./logs/   # Multiple logs with glob\n  bssh download -r /etc/nginx/ ./backups/   # Recursive directory download\n\nFiles saved as: hostname_filename (e.g., web1_passwd, web2_passwd)"
     )]
     Download {
