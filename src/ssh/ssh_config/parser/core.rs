@@ -32,7 +32,7 @@ use std::path::Path;
 
 use super::diagnostic::DiagnosticSource;
 use super::options;
-use crate::ssh::ssh_config::diagnostic::{escape_path, invalid_line};
+use crate::ssh::ssh_config::diagnostic::{escape_error, escape_path, invalid_line};
 
 /// Parse SSH configuration content with Include and Match support
 #[cfg(test)]
@@ -198,6 +198,7 @@ pub(super) fn parse_without_includes(
         }),
         reported_diagnostics,
     )
+    .map_err(escape_error)
 }
 
 /// Parse raw `-o Key=Value` arguments into a leading `Host *` overlay.
@@ -347,9 +348,12 @@ fn parse_included_files(
                 })
         })
         .inspect(|line| position.set(line.path.map(|path| (path, line.number))));
-    parse_lines(lines, reported_diagnostics).map_err(|error| match position.get() {
-        Some((path, line_number)) => error.context(invalid_line(path, line_number)),
-        None => error,
+    parse_lines(lines, reported_diagnostics).map_err(|error| {
+        let error = escape_error(error);
+        match position.get() {
+            Some((path, line_number)) => error.context(invalid_line(path, line_number)),
+            None => error,
+        }
     })
 }
 

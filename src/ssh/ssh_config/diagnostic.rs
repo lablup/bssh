@@ -37,6 +37,29 @@ pub(crate) fn escape_path(path: &Path) -> Cow<'_, str> {
     }
 }
 
+/// Escape control characters in all messages of `error`, which may quote a line
+/// of a configuration file. Only line breaks remain, because no line has one.
+pub(crate) fn escape_error(error: anyhow::Error) -> anyhow::Error {
+    let must_escape = |character: char| character.is_control() && character != '\n';
+    if !error
+        .chain()
+        .any(|cause| cause.to_string().contains(must_escape))
+    {
+        return error;
+    }
+    let messages = error.chain().map(|cause| {
+        let message = cause.to_string();
+        let lines: Vec<_> = message.split('\n').map(escape_field).collect();
+        lines.join("\n")
+    });
+    let mut messages: Vec<String> = messages.collect();
+    let cause = messages.pop().unwrap_or_default();
+    messages
+        .into_iter()
+        .rev()
+        .fold(anyhow::Error::msg(cause), anyhow::Error::context)
+}
+
 /// Where an error in a configuration file is.
 pub(crate) fn invalid_line(path: &Path, line_number: usize) -> String {
     format!(
@@ -56,6 +79,15 @@ mod tests {
             "경로/é/λ\\r\\n\\t\\u{1b}\\u{7f}\\u{85}"
         );
         assert!(matches!(escape_field("경로/é/λ"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn errors_keep_their_causes_and_line_breaks() {
+        let error = |text: &str| anyhow::anyhow!("cause {text}").context("first\nsecond");
+        assert_eq!(
+            format!("{:?}", escape_error(error("\u{1b}[2K\r"))),
+            format!("{:?}", error("\\u{1b}[2K\\r"))
+        );
     }
 
     #[test]

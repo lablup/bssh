@@ -282,3 +282,41 @@ async fn match_exec_has_one_result_for_all_lookups_of_a_host() {
     let config = SshConfig::load_from_file(&path).await.unwrap();
     assert_eq!(config.find_host_config("one").user, None);
 }
+
+/// An error prints parts of the line, which must not control the terminal.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn errors_escape_the_control_characters_of_a_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _environment = crate::test_helpers::EnvGuard::set("HOME", home.path());
+    let directory = home.path().join(".ssh");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("config");
+    for line in [
+        "Bad\u{1b}[31mKeyword yes",
+        "Port \u{1b}[31m22",
+        "Port 22\r\u{1b}[2K",
+        "StrictHostKeyChecking \u{1b}[31myes",
+        "Ciphers \u{1b}[31maes",
+        "Match \u{1b}[31mall",
+        "Match user \"\u{1b}[31m",
+        "Host \"\u{1b}[31m",
+        "Include \"\u{1b}[31m",
+        "Include ${\u{1b}[31m}",
+    ] {
+        for (main, inc) in [(line, ""), ("Host one\n Include inc", line)] {
+            write(&path, &format!("{main}\n"));
+            write(&directory.join("inc"), &format!("{inc}\n"));
+            for (config, way) in load(&path, "one").await.into_iter().zip(["one", "several"]) {
+                let Err(error) = config else {
+                    panic!("loaded for {way}: {main:?} with {inc:?} is accepted");
+                };
+                let text = format!("{error:?}");
+                assert!(
+                    !text.contains(['\u{1b}', '\r']),
+                    "loaded for {way}: {main:?} with {inc:?}: {text:?}"
+                );
+            }
+        }
+    }
+}

@@ -20,7 +20,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use super::diagnostic::{escape_field, escape_path, invalid_line};
+use super::diagnostic::{escape_error, escape_field, escape_path, invalid_line};
 use super::types::ScopeId;
 use super::value::{split_keyword, tokenize};
 
@@ -277,6 +277,7 @@ async fn resolve_top_level_file(
         None,
     )
     .await
+    .map_err(escape_error)
 }
 
 #[derive(Debug)]
