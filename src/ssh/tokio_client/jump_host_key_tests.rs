@@ -111,13 +111,13 @@ impl Files {
         self.check_key(key, None, false).err()
     }
 
-    /// Whether the key may be stored, or why it is refused.
+    /// How far the key may be used, or why it is refused.
     fn check_key(
         &self,
         key: impl Into<PublicKeyOrCertificate>,
         address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Contradiction, Refusal> {
         let result = self
             .check()
             .ensure_not_contradicted(&key.into(), address, vouched);
@@ -152,7 +152,7 @@ fn a_new_key_is_compared_with_the_keys_of_the_file() {
     let name = format!("[{HOST}]:{PORT}");
     let with_name = |text: &str, new: &str| text.replace(&name, new);
     let hashed = |text: &str| {
-        let hash = super::super::hostkey_rotation::hash_host_pattern(&name).unwrap();
+        let hash = super::super::known_hosts_file::hash_host_name(&name).unwrap();
         with_name(text, &hash)
     };
     let unusable = format!("{name} ssh-ed25519 AAAA\n");
@@ -227,37 +227,88 @@ fn a_new_key_is_compared_with_the_keys_of_the_file() {
         files.mode = StrictHostKeyChecking::No;
         let result = files.check_key(offered(), None, false);
         assert_eq!(result.err(), revoked, "no: {given} {own}");
-        // A key that the file contradicts is used, but not stored.
+        // A key that the file contradicts is used, but not stored. Only another
+        // key in the file makes it a changed one.
         if revoked.is_none() && own.is_empty() {
-            assert_eq!(result, Ok(expected.is_none()), "no: {given}");
+            let expected = match expected {
+                None => Contradiction::None,
+                Some((_, UnusableKey)) => Contradiction::Irrelevant,
+                Some(_) => Contradiction::Changed,
+            };
+            assert_eq!(result, Ok(expected), "no: {given}");
         }
     }
 }
 
-/// The file may revoke the key, so this counts in every mode.
+/// The file may revoke the key, so this counts also if the key is known, but not
+/// with `StrictHostKeyChecking no`.
 #[test]
 fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
     let key = new_key();
     let offered = || key.public_key().clone();
-    for mode in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+    for mode in [
+        StrictHostKeyChecking::Yes,
+        StrictHostKeyChecking::Ask,
+        StrictHostKeyChecking::AcceptNew,
+        StrictHostKeyChecking::No,
+    ] {
         let mut files = Files::new("", &line("", &key));
         files.mode = mode;
+        let expected = (mode != StrictHostKeyChecking::No).then_some((None, UnreadableFile));
         let given = files.path("given");
-        fs::write(&given, b"\xff\n").unwrap();
-        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        // Bytes that are not UTF-8 only matter for their own line.
+        fs::write(&given, b"\xff \xff\n").unwrap();
+        assert_eq!(files.refusal(offered()), None);
         // A missing file says nothing.
         fs::remove_file(&given).unwrap();
         assert_eq!(files.refusal(offered()), None);
         fs::create_dir(&given).unwrap();
-        assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
+        assert_eq!(files.refusal(offered()), expected);
         fs::remove_dir(&given).unwrap();
         #[cfg(unix)]
         for target in ["nowhere", "/dev/zero"] {
             std::os::unix::fs::symlink(target, &given).unwrap();
-            assert_eq!(files.refusal(offered()), Some((None, UnreadableFile)));
-            assert!(files.check().known_algorithms().is_empty());
+            assert_eq!(files.refusal(offered()), expected);
+            assert_eq!(files.check().known_algorithms(), (vec![], false));
             fs::remove_file(&given).unwrap();
         }
+    }
+}
+
+/// With `StrictHostKeyChecking no`, the other files count as always.
+#[test]
+fn a_file_that_cannot_be_read_does_not_hide_the_others() {
+    let key = new_key();
+    let mut files = Files::new("", "");
+    files.mode = StrictHostKeyChecking::No;
+    let bad = files.path("bad");
+    fs::create_dir(&bad).unwrap();
+    let (other, revoked) = (line("", &ecdsa_key()), line("@revoked ", &key));
+    let nistp256 = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    for (given, own, expected) in [
+        ("", "", Ok(Contradiction::None)),
+        (&*other, "", Ok(Contradiction::Changed)),
+        (&other, &*line("", &key), Ok(Contradiction::Irrelevant)),
+        (&revoked, &line("", &key), Err((Some(1), Revoked))),
+    ] {
+        fs::write(files.path("given"), given).unwrap();
+        fs::write(files.path("own"), own).unwrap();
+        let mut check = files.check();
+        check.files.insert(0, check.files[0].clone());
+        check.files[0].path = bad.clone();
+        check.own_files.insert(0, bad.clone());
+        if given == other {
+            assert_eq!(check.known_algorithms(), (vec![nistp256.clone()], false));
+        }
+        let offered = key.public_key().clone().into();
+        let result = check.ensure_not_contradicted(&offered, None, false);
+        let result = result.map_err(|error| match error {
+            Error::JumpHostKeyRefused { line, reason, .. } => (line, reason),
+            error => panic!("{error}"),
+        });
+        assert_eq!(result, expected, "{given} {own}");
     }
 }
 
@@ -265,6 +316,7 @@ fn a_file_that_cannot_be_read_is_a_reason_to_refuse() {
 fn the_types_of_the_stored_keys_are_known() {
     let (key, ecdsa) = (line("", &new_key()), line("", &ecdsa_key()));
     let revoked = line("@revoked ", &new_key());
+    let authority = line("@cert-authority ", &new_key());
     let nistp256 = Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     };
@@ -275,8 +327,15 @@ fn the_types_of_the_stored_keys_are_known() {
         (&revoked, vec![]),
         (&key.replace(HOST, "elsewhere"), vec![]),
     ] {
-        let files = Files::new(given, "");
-        assert_eq!(files.check().known_algorithms(), expected, "{given}");
+        for has_authority in [false, true] {
+            let mut given = given.to_string();
+            if has_authority {
+                given += &authority;
+            }
+            let files = Files::new(&given, "");
+            let expected = (expected.clone(), has_authority);
+            assert_eq!(files.check().known_algorithms(), expected, "{given}");
+        }
     }
 }
 
@@ -291,7 +350,7 @@ fn an_address_counts_like_the_name() {
     let address = Some(("192.0.2.1", PORT));
     for (given, own, expected) in [
         (&other, "", Err((Some(1), AnotherKey))),
-        (&other, &*own, Ok(true)),
+        (&other, &*own, Ok(Contradiction::None)),
         // The name is right, but not the address.
         (&format!("{own}{other}"), "", Err((Some(2), AnotherKey))),
         (&revoked, &own, Err((Some(1), Revoked))),
@@ -306,13 +365,19 @@ fn an_address_counts_like_the_name() {
         assert_eq!(files.check_key(offered(), address, false), expected);
     }
     let files = Files::new(&other, "");
-    assert_eq!(files.check_key(offered(), None, false), Ok(true));
+    assert_eq!(
+        files.check_key(offered(), None, false),
+        Ok(Contradiction::None)
+    );
     // A certificate is not for the address.
     let ca = new_key();
     let given = on_address(line("@cert-authority ", &ca));
     let files = Files::new(&given, "");
     let certificate = certificate(&key, &ca, HOST);
-    assert_eq!(files.check_key(certificate, address, false), Ok(true));
+    assert_eq!(
+        files.check_key(certificate, address, false),
+        Ok(Contradiction::None)
+    );
 }
 
 #[test]
@@ -410,8 +475,7 @@ fn there_is_nothing_to_check_without_a_setting_of_the_destination() {
 /// the detail from the server.
 #[test]
 fn a_message_contains_no_control_characters() {
-    let mut files = Files::new("", "");
-    files.mode = StrictHostKeyChecking::No;
+    let files = Files::new("", "");
     let mut check = files.check();
     check.options.jump_host = "bas\u{1b}[31mtion\r".into();
     check.own_user_file = Some("/tmp/\u{1b}[2Jown\n".into());

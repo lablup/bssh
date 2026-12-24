@@ -283,7 +283,7 @@ OpenSSH gives no `-o` option to a jump host. bssh gives it only these, which dif
 | Options | For jump hosts |
 |---------|----------------|
 | `BatchMode` | only `yes` |
-| `StrictHostKeyChecking` | only `yes`. The flag `--strict-host-key-checking` applies to all hosts with every value |
+| `StrictHostKeyChecking` | only `yes`, and `ask` unless ssh_config has `yes` for the jump host. The flag `--strict-host-key-checking` applies to all hosts with every value |
 | `RevokedHostKeys` | in addition to the files that ssh_config gives the jump host. `none` is for the destination only |
 | `-i`, `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | yes |
 | `Ciphers` (`-c`), `MACs` (`-m`), `KexAlgorithms`, `Compression` (`-C`), `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress` (`-b`), `RekeyLimit`, `LogLevel` | yes |
@@ -301,9 +301,10 @@ Although the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are 
 | In the file | Key that the files of the jump host have | New key | New key with `StrictHostKeyChecking no` for the jump host |
 |---|---|---|---|
 | `@revoked` line for the key, or for the authority of its certificate | refused | refused | refused |
-| only other keys for the jump host, also of another type, or a key that cannot be read | accepted | refused | accepted, but not stored |
+| only other keys for the jump host, also of another type | accepted | refused | accepted, but not stored, and the jump host gets [no password](#a-changed-key-with-stricthostkeychecking-no) |
+| only a key that cannot be read | accepted | refused | accepted, but not stored |
 | the authority of its certificate, but the certificate is not valid | accepted | refused | accepted, but not stored |
-| the file cannot be read, or is not a regular file | refused | refused | refused |
+| the file cannot be read, or is not a regular file | refused | refused | the file does not count, also if the key is known |
 | nothing about the jump host, or the file does not exist | accepted | as `StrictHostKeyChecking` of the jump host says | accepted |
 
 If the jump host has keys of several types and its own files have none, bssh asks for a type that the file has.
@@ -1161,7 +1162,7 @@ These options provide enhanced security and host key management features:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **StrictHostKeyChecking** | How to check host keys, for each host (yes/no/accept-new, default: accept-new). See [How host keys are checked](#how-host-keys-are-checked) | `StrictHostKeyChecking yes` |
+| **StrictHostKeyChecking** | How to check host keys, for each host (yes/ask/accept-new/no, default: accept-new). See [How host keys are checked](#how-host-keys-are-checked) | `StrictHostKeyChecking yes` |
 | **NoHostAuthenticationForLocalhost** | Skip host key verification for localhost (yes/no, default: no) | `NoHostAuthenticationForLocalhost yes` |
 | **HashKnownHosts** | Hash hostnames in known_hosts file for security (yes/no, default: no) | `HashKnownHosts yes` |
 | **CheckHostIP** | Check host IP address in known_hosts (yes/no, default: no) | `CheckHostIP no` |
@@ -1175,21 +1176,90 @@ These options provide enhanced security and host key management features:
 | Mode | Unknown host | Changed key |
 |------|--------------|-------------|
 | `yes`, `true` | refused | refused |
-| `accept-new`, `ask` | key is stored in known_hosts, then accepted | refused |
-| `no`, `off`, `false` | accepted | accepted |
+| `ask` | bssh asks. After a yes, the key is stored in known_hosts and accepted | refused |
+| `accept-new` | key is stored in known_hosts, then accepted | refused |
+| `no`, `off`, `false` | key is stored in known_hosts if possible, and accepted | accepted with [limits](#a-changed-key-with-stricthostkeychecking-no), but not stored |
 
-bssh never asks about a host key, so `ask` means `accept-new`. The flag also takes `tofu` for `accept-new`. The first of these that is set decides:
+A key with a matching `@revoked` line is refused in every mode.
+
+The flag also takes `tofu` for `accept-new`. The first of these that is set decides:
 
 1. `--strict-host-key-checking MODE`, for all hosts
-2. `-o StrictHostKeyChecking=MODE`, for all destinations, and for jump hosts only with `yes`
+2. `-o StrictHostKeyChecking=MODE`, for all destinations, and for jump hosts only with `yes`, or with `ask` unless ssh_config has `yes` for them
 3. `StrictHostKeyChecking` in the first `Host` or `Match` block of ssh_config that applies to the host and sets it
 4. `accept-new`
 
 This is the same for one host and for several, with `-H`, `--cluster`, in pdsh mode and for file transfers, so hosts in one run can have different modes. With `yes`, add the keys of all hosts to known_hosts before the run. **`no` turns off the protection against a man in the middle**, also with several hosts.
 
-Each jump host has its own mode from this list, also with one destination. The mode that ssh_config gives the destination does not apply to its jump hosts, so with `StrictHostKeyChecking yes` only in the block of the destination, a new key of a jump host is stored and accepted. bssh prints a warning when this happens. Use `Host *`, a block for the jump host or `--strict-host-key-checking=yes` to refuse it. `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination only too, so set them in a `Host` block of the jump host if its key is in another file.
+Each jump host has its own mode from this list, also with one destination. The mode that ssh_config gives the destination does not apply to its jump hosts, so with `StrictHostKeyChecking yes` or `ask` only in the block of the destination, a new key of a jump host is stored and accepted. bssh prints a warning when this happens. Use `Host *`, a block for the jump host or `--strict-host-key-checking=yes` to refuse it. `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are for the destination only too, so set them in a `Host` block of the jump host if its key is in another file.
 
 Any other value is an error, and so are a line that bssh cannot parse and a file that it cannot read. bssh then ends before it connects to a host, and names the file and the line. This also applies to `~/.ssh/config`, `/etc/ssh/ssh_config` and the files they include. OpenSSH silently skips a default file that it cannot open, but bssh does not, because the file may contain `StrictHostKeyChecking yes`. A file that does not exist is not an error.
+
+If the key of a new host cannot be stored, the result depends on the mode. This is so if the known_hosts file, its directory or the lock file `known_hosts.lock` next to it cannot be written, for example in a read-only home directory or on a full disk, or if another program does not unlock the lock file:
+
+- With `ask` and `accept-new`, **the host is refused**, because its key would be new again each time, and any key would be accepted. Set `UserKnownHostsFile` to a file that can be written, or add the key to a known_hosts file beforehand. bssh waits up to 25 seconds for the lock file, or 5/6 of `ConnectTimeout` if that is less.
+- With `no`, bssh prints one warning for the whole run and goes on, as OpenSSH does. It waits up to 3 seconds for the lock file.
+
+`UserKnownHostsFile /dev/null` or `none` stores no key on purpose. bssh adds new lines at the end of the file, so it stays the same file for links to it, and keeps its owner and access rights.
+
+#### The question of `ask`
+
+```
+The authenticity of host '[node1.example.com]:2222' (192.0.2.1) can't be established.
+ED25519 key fingerprint is: SHA256:...
+Are you sure you want to continue connecting (yes/no/[fingerprint])?
+```
+
+- Answer `yes`, or paste the fingerprint from a trusted source, and bssh compares it. `no`, an empty answer and no answer within 120 seconds refuse the host.
+- bssh ends the connection before it asks and connects again after a yes, so the server and `ConnectTimeout` do not limit the time for the answer. The answer is for one key: if the server has another one then, the host is refused.
+- With several hosts, bssh asks about one after the other. An answer counts for the whole run, so a jump host that many hosts share is asked about once. Jump hosts in a chain are asked about one by one.
+- bssh asks on the terminal, or with the program of `SSH_ASKPASS`, as for a password. **If nobody can be asked, a new host is refused**: without a terminal and `SSH_ASKPASS`, and with `BatchMode yes`. For scripts, add the keys to known_hosts beforehand or use `accept-new`.
+- A key that is new in the middle of a connection, when both sides exchange keys again, ends the connection.
+
+#### A changed key with `StrictHostKeyChecking no`
+
+If known_hosts has another key for the host, bssh prints a warning and goes on, but as in OpenSSH, someone in between must not get anything of value. If the keys of many hosts have changed, the first one gets the long warning, nine more one line each, and `-v` shows the others.
+
+- Password and keyboard-interactive authentication are off. Only keys and the agent can log in.
+- `--sudo-password` does not send the password, and the command fails.
+- `-A` and `ForwardAgent` do not forward the agent, and `-L`, `-R` and `-D` forward nothing. With `ExitOnForwardFailure yes`, the host is refused.
+- **A jump host is refused**, because it is only good for forwarding. To go on, set `ExitOnForwardFailure no` in a block of ssh_config that matches the jump host. The value for the destination does not count. If only a file of `-o UserKnownHostsFile` or `-o GlobalKnownHostsFile` has another key, the jump host is used, but gets no password.
+
+Better remove the old line from known_hosts, if the change is right.
+
+#### How known_hosts files are read
+
+bssh reads known_hosts files with the rules of OpenSSH, for destinations, jump hosts, `CheckHostIP`, `UpdateHostKeys` and the output of `KnownHostsCommand`:
+
+- **Files:** `~/.ssh/known_hosts` and `~/.ssh/known_hosts2`, then `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2`. `UserKnownHostsFile` replaces the first two, and `GlobalKnownHostsFile` the last two. All files count as one list. New keys go to the first user file.
+- **Paths:** `~`, percent tokens such as `%h` and environment variables such as `${NAME}` have their values. A path in `UserKnownHostsFile`, `GlobalKnownHostsFile` or `RevokedHostKeys` with a variable that is not set is an error before the first connection, if the option applies to a host or jump host of the run. So are a token that does not exist and `~name`, the home directory of another user.
+- **Lines:** an optional marker (`@cert-authority` or `@revoked`), a list of names, the type of the key, the key and an optional comment, separated by any number of spaces and tabs. Blanks may come before the first field, and lines may end with CRLF. Letter case does not matter in names.
+- **Names:** a list separated by commas. `*` matches any text and `?` one character. A name with `!` in front excludes hosts. Names may be hashed, as with `HashKnownHosts yes`.
+- **Ports:** a host with another port than 22 is `[host]:port`, also for patterns: `[*.example.com]:2222` matches `[a.example.com]:2222`, but `*.example.com` does not. If no line has this name, a line for `host` without the port counts if it has the key.
+
+| Lines for the host | Result |
+|---|---|
+| a `@revoked` line has the key | refused |
+| a line has the key | accepted, nothing is stored |
+| only other keys, also of another type | changed key |
+| only keys that cannot be read: invalid, of another type than the line says, or of a type that bssh does not support | as a changed key. The message names the file and the line |
+| none | unknown host |
+
+A line with a key that cannot be read gives a warning if the host has another line with a readable key. A `@revoked` line may have a host certificate instead of a key, and then counts for the key in it. In every other line, a certificate is a key that cannot be read.
+
+If a file exists but cannot be read, is not a regular file, or is larger than 256 MiB, it can have another key for the host. So the host is refused with `yes`, `ask` and `accept-new`. With `StrictHostKeyChecking no`, bssh goes on without the file, as OpenSSH does, and prints one warning for the whole run with the path and the reason. A host that only this file has is a new one then, so it can get a password. The other files count as always: a host with another key there gets the [limits](#a-changed-key-with-stricthostkeychecking-no), and a `@revoked` key is refused. bssh does not write to such a file. The two default files in `/etc/ssh` are ignored in every mode, and `-v` shows it. A file of `RevokedHostKeys` that cannot be read refuses every host in every mode.
+
+These differences from OpenSSH are intended:
+
+- A `@revoked` line for `host` counts for all its ports, and names with `!` do not limit it.
+- A tab may follow a marker, also if there are spaces later in the line.
+- A hashed name may be one of several names, and a pattern may be longer than 1023 characters.
+- A host that only has keys that cannot be read is not an unknown host.
+- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`.
+- If no line has `[host]:port`, bssh asks the server first for the types of the keys that `host` without the port has.
+- A host certificate of an authority that no line trusts is worth as much as its key: it is refused if `[host]:port` has only other keys, also if `host` without the port has this one. A certificate that is not valid is refused if its authority is trusted, except with `StrictHostKeyChecking no`.
+
+bssh asks a server for its host certificate first. If the host has no `@cert-authority` line, but a key of another type, bssh only asks for certificates of the known types, so that the known key can be compared.
 
 ### Additional Authentication Options
 

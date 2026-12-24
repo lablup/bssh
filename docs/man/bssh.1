@@ -305,7 +305,8 @@ bssh differs for the options in this list, which apply to the destination and to
 The value no applies to the destination only.
 .IP \(bu 2
 .BR StrictHostKeyChecking=yes ,
-also written as true. All other values apply to the destination only. The flag
+also written as true, and ask, unless ssh_config has yes for the jump host. All
+other values apply to the destination only. The flag
 .B \-\-strict\-host\-key\-checking
 applies to all hosts with every value.
 .IP \(bu 2
@@ -372,17 +373,20 @@ if the file has only other keys for the jump host, also of another type, or a ke
 that cannot be read, or if the file trusts the authority of a certificate that is
 not valid. With
 .B StrictHostKeyChecking no
-for the jump host, such a key is accepted, but not stored. With
+for the jump host, such a key is accepted, but not stored, and the jump host gets
+no password if the file has another key for it. With
 .B CheckHostIP yes
 for the jump host, its address is looked up too. If the jump host has keys of
 several types and its own files have none,
 .B bssh
 asks for a type that the file has. A file that cannot be read, or is not a regular
-file, refuses the jump host in every mode. A file without a line for the jump host,
-or one that does not exist, changes nothing.
+file, refuses the jump host, but does not count with
+.B StrictHostKeyChecking no
+for the jump host. A file without a line for the jump host, or one that does not
+exist, changes nothing.
 .IP
 .B StrictHostKeyChecking yes
-in the ssh_config block of the destination does not apply to its jump hosts. If a
+or ask in the ssh_config block of the destination does not apply to its jump hosts. If a
 new key of a jump host is stored and accepted for this reason, a warning appears.
 .IP
 .B \-o PasswordAuthentication=no
@@ -729,8 +733,8 @@ What is logged while the TUI is on the screen follows when it ends.
 
 .TP
 .BR \-\-strict\-host\-key\-checking " " \fIMODE\fR
-Host key checking mode for all hosts: yes (or true), no (or off, false), or
-accept-new (or ask, tofu). Without this option,
+Host key checking mode for all hosts: yes (or true), ask, accept-new (or tofu),
+or no (or off, false). Without this option,
 .B \-o StrictHostKeyChecking
 and then ssh_config decide for each host, and accept-new is the default. See
 .B StrictHostKeyChecking
@@ -1343,14 +1347,65 @@ Example:
 How to check host keys.
 .B yes
 (or true) refuses unknown hosts and changed keys.
-.B accept-new
-(or ask) stores the key of an unknown host in known_hosts and refuses changed
-keys.
-.B no
-(or off, false) accepts every key, which gives no protection against a man in
-the middle. bssh never asks about a host key, so
 .B ask
-means accept-new.
+shows the fingerprint of an unknown host and asks. After a yes, or the right
+fingerprint as the answer, the key is stored in known_hosts. Changed keys are
+refused.
+.B accept-new
+stores the key of an unknown host in known_hosts and refuses changed keys.
+.B no
+(or off, false) accepts every key that is not revoked, which gives no protection
+against a man in the middle. It stores the key of an unknown host, but not a
+changed key.
+.IP
+With
+.BR ask ,
+.B bssh
+ends the connection before it asks and connects again after a yes, so that the
+server and
+.B ConnectTimeout
+do not limit the time for the answer. There are 120 seconds for it. The answer is
+for one key: if the server has another one then, the host is refused. Several hosts
+are asked about one after the other, and an answer counts for the whole run, also
+for a jump host that many hosts share. The question appears on the terminal or in
+the program of
+.BR SSH_ASKPASS .
+If nobody can be asked, that is without both or with
+.BR "BatchMode yes" ,
+an unknown host is refused. For scripts, add the keys to known_hosts beforehand or
+use accept-new. A key that is new when a connection exchanges keys again ends the
+connection.
+.IP
+With
+.B no
+and a changed key,
+.B bssh
+prints a warning and goes on with limits, as OpenSSH does: password and
+keyboard-interactive authentication are off, the password of
+.B \-\-sudo\-password
+is not sent, and neither the agent nor a port is forwarded. With
+.B ExitOnForwardFailure yes
+the host is refused. A jump host is always refused, because it is only good for
+forwarding, unless a block of ssh_config that matches the jump host sets
+.BR "ExitOnForwardFailure no" .
+.IP
+If the key of a new host cannot be stored, because the known_hosts file, its
+directory or the lock file known_hosts.lock next to it cannot be written, or
+because another program does not unlock the lock file, the host is refused with
+.B ask
+and
+.BR accept-new .
+Set
+.B UserKnownHostsFile
+to a file that can be written, or add the key to a known_hosts file beforehand.
+With
+.BR no ,
+.B bssh
+prints one warning for the whole run and goes on, as OpenSSH does. The lock file
+must get free within 25 seconds, or 5/6 of
+.B ConnectTimeout
+if that is less, and within 3 seconds with
+.BR no .
 .IP
 The first of these that is set decides: the flag
 .BR \-\-strict\-host\-key\-checking ,
@@ -1363,7 +1418,7 @@ modes.
 Each jump host has its own mode, also with one destination. The flag applies to
 it with every value, and
 .B \-o StrictHostKeyChecking
-only with yes. Else the Host or Match block of ssh_config that applies to the
+only with yes, or with ask unless ssh_config has yes for the jump host. Else the Host or Match block of ssh_config that applies to the
 jump host decides, and else it is accept-new. The mode that ssh_config gives the
 destination does not apply to its jump hosts.
 .IP
@@ -1375,6 +1430,52 @@ error.
 .br
 Example:
 .I StrictHostKeyChecking yes
+
+.TP
+.BR UserKnownHostsFile ", " GlobalKnownHostsFile
+Files with the keys of known hosts, separated by spaces. The defaults are
+~/.ssh/known_hosts and ~/.ssh/known_hosts2 for the user, and
+/etc/ssh/ssh_known_hosts and /etc/ssh/ssh_known_hosts2 for the system. Each
+option replaces only its own two files. All files count as one list, and new
+keys go to the first user file.
+.IP
+A path may contain ~ for your home directory, percent tokens such as %h, and
+environment variables such as ${NAME}. A path with a variable that is not set, a
+token that does not exist or the home directory of another user (~name) is an
+error before the first connection, if the option applies to a host or jump host
+of the run.
+.IP
+If a file exists but cannot be read, is not a regular file, or is larger than
+256 MiB, the host is refused, because the file can have another key for it. With
+.BR "StrictHostKeyChecking no" ,
+.B bssh
+goes on without the file, as OpenSSH does, does not write to it, and prints one
+warning for the whole run with the path and the reason. The other files count as
+always. The two default files of the system are ignored in every mode.
+.IP
+Lines are read as in OpenSSH: any number of spaces and tabs separates fields,
+letter case does not matter in names, and a list of names may contain patterns
+with * and ?, excluded names with ! and hashed names. A host with another port
+than 22 is [host]:port, also for patterns. If no line has this name, a line for
+the host without the port counts if it has the key.
+.IP
+A key is refused if a @revoked line has it, and it is a changed key if the host
+has only other keys, also of another type. A host whose only keys cannot be read
+is refused too, and the message names the file and the line. A @revoked line may
+have a host certificate, and then counts for the key in it. In every other line,
+a certificate is a key that cannot be read. These differences
+from OpenSSH are intended: a @revoked line for a host counts for all its ports,
+and names with ! do not limit it; a tab may follow a marker, also if there are
+spaces later in the line; a hashed name may be one of several names; a pattern
+may be longer than 1023 characters; a host that only has keys that cannot be
+read is not an unknown host; CheckHostIP also applies to loopback addresses, but
+does nothing with HostKeyAlias; if no line has [host]:port, the server is asked
+first for the types of the keys that the host without the port has; and a host
+certificate of an authority that no line trusts is refused if [host]:port has
+only other keys.
+.br
+Example:
+.I UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts_work
 
 .TP
 .B NoHostAuthenticationForLocalhost
@@ -1401,6 +1502,8 @@ Specifies whether to check the host IP address in the known_hosts file.
 Helps detect DNS spoofing attacks by verifying the IP address matches the known_hosts entry.
 .br
 Default is no, as in OpenSSH since version 8.5.
+A new address is stored next to the name, but not if only the output of
+KnownHostsCommand has the name. With HostKeyAlias, this option does nothing.
 .br
 Example:
 .I CheckHostIP no
@@ -1428,17 +1531,17 @@ Example:
 
 .TP
 .B HostKeyAlgorithms
-Host key signature algorithms offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers. Certificate forms (\fI*-cert-v01@openssh.com\fR) are accepted and, by default, the certificate form of every default algorithm is offered ahead of the plain forms, so a server holding a host certificate presents it. bssh always sends certificate names before plain names regardless of their relative order in the list.
+Host key signature algorithms offered to the server, in preference order, with the OpenSSH +, - and ^ modifiers. Certificate forms (\fI*-cert-v01@openssh.com\fR) are accepted and, by default, the certificate form of every default algorithm is offered ahead of the plain forms, so a server holding a host certificate presents it. If the host has no @cert-authority line, but a key of another type in known_hosts, bssh only asks for certificates of the known types. bssh always sends certificate names before plain names regardless of their relative order in the list.
 .br
 A presented host certificate is accepted only when a
 .B @cert-authority
 line in a known_hosts file, or in the KnownHostsCommand output, names the host (or its HostKeyAlias) with the signing CA key (negated !pattern entries exclude a host, and hashed host fields are matched), the certificate is a host certificate with a principal matching that name (principals may be case-sensitive wildcard patterns), its signature by the CA verifies, it is inside its validity window, it carries no critical options, its CA signature uses an algorithm permitted by CASignatureAlgorithms, and neither the CA key nor the certified key is revoked by a
 .B @revoked
-line or by RevokedHostKeys. On a non-default port a @cert-authority line naming the bare host also matches. If no @cert-authority line matches, the certified key is checked as a plain host key under the usual StrictHostKeyChecking rules, provided HostKeyAlgorithms permits its plain key type; a certificate-only HostKeyAlgorithms list refuses the connection instead. A certificate from a matching CA that fails any other check is refused outright. UpdateHostKeys is not applied to certificate-authenticated hosts.
+line or by RevokedHostKeys. On a non-default port a @cert-authority line naming the bare host also matches, if it is in a file. If no @cert-authority line matches, the certified key is checked as a plain host key under the usual StrictHostKeyChecking rules, provided HostKeyAlgorithms permits its plain key type; a certificate-only HostKeyAlgorithms list refuses the connection instead. A certificate from a matching CA that fails any other check is refused outright, except with StrictHostKeyChecking no, which uses its key instead. UpdateHostKeys is not applied to certificate-authenticated hosts.
 
 .TP
 .B RevokedHostKeys
-One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded (an unset environment variable or an unsupported token) refuses every host key. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read, anywhere in the list refuses every host key until it is replaced.
+One or more files listing revoked host keys and host CA keys, one OpenSSH public key per line. A key or certificate listed in any of the files is refused, and a certificate in a line counts for its key. Each path may use the same percent tokens as UserKnownHostsFile; a path that cannot be expanded is an error before the first connection, as for UserKnownHostsFile. The value none (or /dev/null) disables the check and must be the only value. Binary key revocation lists (KRL) are not supported: a KRL file, or a file that cannot be read or is not a regular file, anywhere in the list refuses every host key until it is replaced. A line without a readable key does the same until it is corrected, and the message names the line.
 
 .TP
 .B HostKeyAlias
@@ -1488,6 +1591,14 @@ whether they should be automatically accepted. Possible values:
 .B ask
 - Ask the user before accepting
 .RE
+.IP
+The key of the host must have been in known_hosts before, or the user must have
+confirmed it, so the first connection with
+.B accept-new
+adds no other keys.
+Lines with keys that stay valid are kept as they are, with their comments.
+Nothing changes if a line for the host has a marker, a pattern or more than two
+names.
 .IP
 Example:
 .I UpdateHostKeys ask
@@ -2781,8 +2892,8 @@ Configuration file when XDG_CONFIG_HOME is not set
 Configuration file when XDG_CONFIG_HOME is set
 
 .TP
-.I ~/.ssh/known_hosts
-SSH known hosts file for host key verification
+.IR ~/.ssh/known_hosts ", " ~/.ssh/known_hosts2 ", " /etc/ssh/ssh_known_hosts ", " /etc/ssh/ssh_known_hosts2
+Files with the keys of known hosts. New keys go to the first one.
 
 .TP
 .I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa

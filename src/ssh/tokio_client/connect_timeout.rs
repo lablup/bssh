@@ -35,8 +35,9 @@
 //! single total with the budget left over from the carrier connect. That is
 //! stricter than OpenSSH only for a KEX whose packets each arrive in time but
 //! whose sum exceeds the budget. The host-key callback never waits on the
-//! user (`StrictHostKeyChecking=ask` is not offered and `UpdateHostKeys=ask`
-//! refuses non-interactively), so no prompt time is charged to the budget.
+//! user (`StrictHostKeyChecking=ask` asks after the connection has ended, see
+//! `host_key_question`, and `UpdateHostKeys=ask` refuses non-interactively), so
+//! no prompt time is charged to the budget.
 
 use std::future::Future;
 use std::io;

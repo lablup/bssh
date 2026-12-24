@@ -81,6 +81,7 @@ fn spawn(
     command
         .env_clear()
         .env("HOME", home.path())
+        .env("BSSH_TEST_SYSTEM_KNOWN_HOSTS", "/nonexistent/known_hosts")
         .env("PATH", "/usr/bin:/bin")
         .current_dir(home.path())
         .args(args)

@@ -30,10 +30,10 @@ use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey, PublicKeyOrCertifi
 
 use super::connection::SshConnectionConfig;
 use super::error::JumpHostKeyRefusal;
-use super::host_certificate::{check_certificate, find_cert_authority_in_text};
-use super::host_verification::{
-    StoredKey, algorithm_display_name, known_host_algorithms_data, read_known_hosts,
-    revoked_marker_line_in_text, stored_key,
+use super::host_certificate::check_certificate;
+use super::host_verification::algorithm_display_name;
+use super::known_hosts_file::{
+    HostName, KeyResult, KnownHostsLookup, Purpose, StoredLine, Unreadable, UnreadableFile, look_up,
 };
 use crate::ssh::known_hosts::{StrictHostKeyChecking, expand_known_hosts_path};
 use crate::ssh::ssh_config::DestinationHostKeyOptions;
@@ -109,6 +109,16 @@ impl<'a> OfferedKey<'a> {
     }
 }
 
+/// What the files of the destination have against a key that is not refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Contradiction {
+    None,
+    /// The key must not be stored.
+    Irrelevant,
+    /// The key must not be stored, and it counts as changed.
+    Changed,
+}
+
 /// The settings of the destination, ready for a look into their files.
 #[derive(Debug, Clone)]
 pub(super) struct JumpHostKeyCheck {
@@ -136,7 +146,8 @@ impl JumpHostKeyCheck {
         let options = config.destination_host_key_options.clone()?;
         let expand = |option, templates: &[String]| {
             let paths = templates.iter().filter_map(|template| {
-                expand_known_hosts_path(template, config, hostname, port, user)
+                // `check_configured_file` has reported an error.
+                expand_known_hosts_path(template, config, hostname, port, user).ok()?
             });
             paths
                 .map(|path| GivenFile { option, path })
@@ -166,24 +177,25 @@ impl JumpHostKeyCheck {
         })
     }
 
-    /// The types of the keys that the files have for the jump host. A file that
-    /// cannot be used counts later, when the key is checked.
-    pub(super) fn known_algorithms(&self) -> Vec<Algorithm> {
-        let of_file = |file: &GivenFile| {
-            let text = read_known_hosts(&file.path).ok()??;
-            known_host_algorithms_data(&text, &self.host.0, self.host.1).ok()
-        };
-        self.files.iter().filter_map(of_file).flatten().collect()
+    /// The types of the keys that the files have for the jump host, and whether
+    /// they have an authority for it. A file that cannot be used counts later,
+    /// when the key is checked.
+    pub(super) fn known_algorithms(&self) -> (Vec<Algorithm>, bool) {
+        let host = HostName::new(&self.host.0, Some(self.host.1));
+        self.look_up_in(&self.given_paths(), &host)
+            .map(|lookup| (lookup.key_types(), lookup.has_authority()))
+            .unwrap_or_default()
     }
 
-    /// Check a key that the settings of the jump host accept, and tell whether it
-    /// may be stored. `address` is the one that `CheckHostIP` of the jump host
+    /// Check a key that the settings of the jump host accept, and tell how far it
+    /// may be used. `address` is the one that `CheckHostIP` of the jump host
     /// checks, with its port, and `vouched` is [`HostKeyTrust::vouched`].
     ///
     /// The key is refused if a file of the destination revokes it. If it is new to
     /// the jump host, it is also refused if such a file has another key for it.
     /// `StrictHostKeyChecking no` accepts the other key, as in OpenSSH, but does
-    /// not store it.
+    /// not store it, and counts it as changed. It also goes on without a file that
+    /// cannot be read, which is a reason to refuse the key in the other modes.
     ///
     /// [`HostKeyTrust::vouched`]: super::host_verification::HostKeyTrust::vouched
     pub(super) fn ensure_not_contradicted(
@@ -191,12 +203,9 @@ impl JumpHostKeyCheck {
         key: &PublicKeyOrCertificate,
         address: Option<(&str, u16)>,
         vouched: bool,
-    ) -> Result<bool, super::Error> {
+    ) -> Result<Contradiction, super::Error> {
         let key = &OfferedKey::new(key);
-        let is_new = || {
-            let is_trusted = |path: &String| self.is_trusted_by(path, key);
-            !vouched && !self.own_files.iter().any(is_trusted)
-        };
+        let is_new = || !vouched && !self.is_trusted_by_own_files(key);
 
         let Finding::Against(objection) = self.look_up(key, address) else {
             if self.options.destination_is_strict
@@ -205,18 +214,32 @@ impl JumpHostKeyCheck {
             {
                 let name = self.name();
                 report(&format!(
-                    "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
+                    "WARNING: the {} of jump host '{name}' is accepted as new. StrictHostKeyChecking yes or ask in ssh_config is for the destination only. To refuse unknown keys of the jump host too, set it in a 'Host {name}' block, or use --strict-host-key-checking=yes.",
                     key.description(),
                 ));
             }
-            return Ok(true);
+            return Ok(Contradiction::None);
         };
         if !objection.reason.is_final() {
+            let is_other_key = matches!(
+                objection.reason,
+                JumpHostKeyRefusal::AnotherKey | JumpHostKeyRefusal::AnotherType
+            );
+            let is_new = is_new();
             if self.mode == StrictHostKeyChecking::No {
-                return Ok(false);
+                if !is_new || !is_other_key {
+                    return Ok(Contradiction::Irrelevant);
+                }
+                report(&format!(
+                    "WARNING: {} has another key for it than jump host '{}' sent, the {}, and its own known_hosts files have none. Someone may be intercepting the connection. StrictHostKeyChecking is no, so it goes on, but without a password.",
+                    objection.place(),
+                    self.name(),
+                    key.description(),
+                ));
+                return Ok(Contradiction::Changed);
             }
-            if !is_new() {
-                return Ok(true);
+            if !is_new {
+                return Ok(Contradiction::None);
             }
         }
         report(&self.explanation(&objection, key));
@@ -300,30 +323,16 @@ impl JumpHostKeyCheck {
                 self.advice("KnownHostsCommand")
             )
         } else if self.options.weaker_mode {
-            "and -o StrictHostKeyChecking applies to the destination only, unless it is yes. The jump host uses its own setting in ssh_config, or accept-new.".to_owned()
+            "and -o StrictHostKeyChecking applies to the destination only, unless it is yes or ask. The jump host uses its own setting in ssh_config, or accept-new.".to_owned()
         } else {
             return;
         };
         report(&format!("Jump host '{name}' is refused, {reason}"));
     }
 
-    /// Look into each file once, for the name of the jump host and for `address`.
+    /// Look into each file for the name of the jump host and for `address`.
     fn look_up(&self, key: &OfferedKey<'_>, address: Option<(&str, u16)>) -> Finding<'_> {
-        let mut texts = Vec::with_capacity(self.files.len());
-        for file in &self.files {
-            match read_known_hosts(&file.path) {
-                Ok(text) => texts.extend(text.map(|text| (file, text))),
-                Err(error) => {
-                    return Finding::Against(Objection {
-                        reason: JumpHostKeyRefusal::UnreadableFile,
-                        file,
-                        line: None,
-                        detail: error.to_string(),
-                    });
-                }
-            }
-        }
-        let by_name = self.compare(&texts, (&self.host.0, self.host.1), key);
+        let by_name = self.compare((&self.host.0, self.host.1), key);
         let is_final =
             |finding: &Finding<'_>| matches!(finding, Finding::Against(o) if o.reason.is_final());
         let Some(address) = address.filter(|_| !is_final(&by_name)) else {
@@ -334,7 +343,7 @@ impl JumpHostKeyCheck {
             key: key.key.clone(),
             certificate: None,
         };
-        let by_address = self.compare(&texts, address, key);
+        let by_address = self.compare(address, key);
         match (&by_name, &by_address) {
             (Finding::Against(_), other) if !is_final(other) => by_name,
             (_, Finding::Against(_)) => by_address,
@@ -342,87 +351,101 @@ impl JumpHostKeyCheck {
         }
     }
 
-    /// Revocation counts first, then the authority of a certificate, and then any
-    /// file that has the key, as among the files of one host.
-    fn compare<'a>(
+    fn look_up_in(
         &self,
-        texts: &[(&'a GivenFile, String)],
-        (hostname, port): (&str, u16),
-        key: &OfferedKey<'_>,
-    ) -> Finding<'a> {
-        let hostname = &hostname.to_ascii_lowercase();
+        files: &[String],
+        host: &HostName,
+    ) -> Result<KnownHostsLookup, UnreadableFile> {
+        let unreadable = match self.mode {
+            StrictHostKeyChecking::No => Unreadable::IsSkipped,
+            _ => Unreadable::IsError,
+        };
+        look_up(host, files, None, Purpose::Certificate, unreadable)
+    }
+
+    fn given_paths(&self) -> Vec<String> {
+        self.files.iter().map(|file| file.path.clone()).collect()
+    }
+
+    /// Revocation counts first, then the authority of a certificate, then a key
+    /// that cannot be read, and then any line that has the key.
+    fn compare(&self, (hostname, port): (&str, u16), key: &OfferedKey<'_>) -> Finding<'_> {
+        let host = HostName::new(hostname, Some(port));
+        let lookup = match self.look_up_in(&self.given_paths(), &host) {
+            Ok(lookup) => lookup,
+            Err(UnreadableFile { index, error }) => {
+                return Finding::Against(Objection {
+                    reason: JumpHostKeyRefusal::UnreadableFile,
+                    file: &self.files[index],
+                    line: None,
+                    detail: error.to_string(),
+                });
+            }
+        };
+        let file = |line: &StoredLine| &self.files[line.file.unwrap_or_default()];
+        let against = |reason, line: &StoredLine| Objection::new(reason, file(line), line.line);
+
         let authority = key.authority();
-        for (file, text) in texts {
-            let revoked = |key| revoked_marker_line_in_text(hostname, port, key, text);
-            for (reason, key) in [
-                (JumpHostKeyRefusal::RevokedAuthority, authority.as_ref()),
-                (JumpHostKeyRefusal::Revoked, Some(&key.key)),
-            ] {
-                if let Some(line) = key.and_then(revoked) {
-                    return Finding::Against(Objection::new(reason, file, line));
-                }
+        for (reason, key) in [
+            (JumpHostKeyRefusal::RevokedAuthority, authority.as_ref()),
+            (JumpHostKeyRefusal::Revoked, Some(&key.key)),
+        ] {
+            if let Some(line) = key.and_then(|key| lookup.revocation(key)) {
+                return Finding::Against(against(reason, line));
             }
         }
-        for (file, text) in texts {
-            match self.certification(&file.path, text, (hostname, port), key) {
-                Some((_, Ok(()))) => return Finding::Trusted(file),
-                Some((line, Err(detail))) => {
-                    let reason = JumpHostKeyRefusal::InvalidCertificate;
-                    return Finding::Against(Objection {
-                        detail,
-                        ..Objection::new(reason, file, line)
-                    });
-                }
-                None => {}
+        match self.certification(&lookup, hostname, key) {
+            Some((line, Ok(()))) => return Finding::Trusted(file(line)),
+            Some((line, Err(detail))) => {
+                return Finding::Against(Objection {
+                    detail,
+                    ..against(JumpHostKeyRefusal::InvalidCertificate, line)
+                });
             }
+            None => {}
         }
-        let mut trusted = None;
-        // From the strongest reason to the weakest.
-        let mut objections = [None, None, None];
-        for (file, text) in texts {
-            let (index, reason, line) = match stored_key(hostname, port, &key.key, text) {
-                StoredKey::Unusable { line } => (0, JumpHostKeyRefusal::UnusableKey, line),
-                StoredKey::Other { line } => (1, JumpHostKeyRefusal::AnotherKey, line),
-                StoredKey::OtherType { line } => (2, JumpHostKeyRefusal::AnotherType, line),
-                StoredKey::Same => {
-                    trusted.get_or_insert(*file);
-                    continue;
-                }
-                StoredKey::Unknown => continue,
-            };
-            objections[index].get_or_insert_with(|| Objection::new(reason, file, line));
+        if let Some(line) = lookup.unreadable_key() {
+            return Finding::Against(against(JumpHostKeyRefusal::UnusableKey, line));
         }
-        let [unusable, other, other_type] = objections;
-        match (unusable, trusted, other.or(other_type)) {
-            (Some(objection), _, _) | (None, None, Some(objection)) => Finding::Against(objection),
-            (None, Some(file), _) => Finding::Trusted(file),
-            (None, None, None) => Finding::Nothing,
+        match lookup.check(&key.key) {
+            KeyResult::Found { line, .. } => Finding::Trusted(file(line)),
+            KeyResult::Changed(line) => Finding::Against(match lookup.key_of_same_type(&key.key) {
+                Some(line) => against(JumpHostKeyRefusal::AnotherKey, line),
+                None => against(JumpHostKeyRefusal::AnotherType, line),
+            }),
+            KeyResult::Unusable(line) => {
+                Finding::Against(against(JumpHostKeyRefusal::UnusableKey, line))
+            }
+            KeyResult::Revoked(line) => {
+                Finding::Against(against(JumpHostKeyRefusal::Revoked, line))
+            }
+            KeyResult::New => Finding::Nothing,
         }
     }
 
-    /// The line in `text` with the authority of the certificate for a host, and
-    /// what is wrong with the certificate.
-    fn certification(
+    /// The line with the authority of the certificate for a host, and what is
+    /// wrong with the certificate.
+    fn certification<'b>(
         &self,
-        path: &str,
-        text: &str,
-        (hostname, port): (&str, u16),
+        lookup: &'b KnownHostsLookup,
+        hostname: &str,
         key: &OfferedKey<'_>,
-    ) -> Option<(usize, Result<(), String>)> {
+    ) -> Option<(&'b StoredLine, Result<(), String>)> {
         let (certificate, authority) = (key.certificate?, key.authority()?);
-        let line = find_cert_authority_in_text(hostname, port, &authority, path, text)?;
+        let line = lookup.authority(&authority)?;
+        let hostname = &hostname.to_ascii_lowercase();
         let algorithms = &self.ca_signature_algorithms;
         let result = check_certificate(certificate, hostname, &authority, algorithms);
         Some((line, result))
     }
 
-    /// Whether a file of the jump host has the key.
-    fn is_trusted_by(&self, path: &str, key: &OfferedKey<'_>) -> bool {
-        let (hostname, port) = (&self.host.0.to_ascii_lowercase(), self.host.1);
-        read_known_hosts(path).ok().flatten().is_some_and(|text| {
-            stored_key(hostname, port, &key.key, &text) == StoredKey::Same
+    /// Whether the files of the jump host have the key.
+    fn is_trusted_by_own_files(&self, key: &OfferedKey<'_>) -> bool {
+        let host = HostName::new(&self.host.0, Some(self.host.1));
+        self.look_up_in(&self.own_files, &host).is_ok_and(|lookup| {
+            matches!(lookup.check(&key.key), KeyResult::Found { .. })
                 || self
-                    .certification(path, &text, (hostname, port), key)
+                    .certification(&lookup, &self.host.0, key)
                     .is_some_and(|(_, result)| result.is_ok())
         })
     }

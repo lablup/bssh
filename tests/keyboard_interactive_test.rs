@@ -244,7 +244,11 @@ async fn a_key_followed_by_a_code_logs_in() {
         };
         let (success, terminal) = work.run_on_tty(args, &[(PROMPT, "123456\n")]).await;
         assert!(success, "{from_agent}: {terminal}");
-        assert_eq!(events(&log), ["key", "start", "code 123456", "exec"]);
+        let mut expected = vec!["key", "start", "code 123456", "exec"];
+        if from_agent {
+            expected.insert(3, "agent");
+        }
+        assert_eq!(events(&log), expected);
         assert_eq!(asked.load(Ordering::Relaxed), usize::from(from_agent));
     }
 }

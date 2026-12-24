@@ -153,7 +153,7 @@ impl Client {
             .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))?;
 
         let agent_forwarding_lease = if policy.forward_agent {
-            Some(self.request_agent_forwarding(&channel).await?)
+            self.request_agent_forwarding(&channel).await?
         } else {
             None
         };

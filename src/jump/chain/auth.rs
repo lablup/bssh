@@ -80,12 +80,14 @@ pub(super) async fn authenticate_connection(
     auth_method: AuthMethod,
     host_description: &str,
     end: ConnectionEnd,
+    has_changed_key: bool,
 ) -> Result<()> {
     crate::ssh::tokio_client::authentication::authenticate(
         handle,
         &username.to_string(),
         auth_method,
         end,
+        has_changed_key,
     )
     .await
     .with_context(|| format!("Authentication failed for {host_description} (user: {username})"))
