@@ -26,8 +26,13 @@ mod ssh_server;
 mod terminal;
 
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use client::two_hosts;
 use login_server::{Mode, new_key, start_recording_server};
@@ -38,6 +43,9 @@ use terminal::{RUN_CLIENT, Reply, Workspace};
 /// A message from before the first connection, and the source of those about it.
 const START: &str = "bssh::config::loader";
 const CONNECTION: &str = "russh::";
+
+/// What the server of `Mode::Code` asks.
+const QUESTION: &str = "(tester@127.0.0.1) Code: ";
 
 /// What is on the usual screen, and what is drawn on the screen of the TUI.
 fn around_the_tui(output: &str) -> (String, String) {
@@ -189,5 +197,78 @@ async fn runs_without_v_show_no_noise() {
     let (_, output) = work.run_without_tty(command, Stdio::null()).await;
     for expected in ["'/missing' is not accessible", "AddressFamily value 'foo'"] {
         assert_eq!(output.matches(expected).count(), 1, "{expected}: {output}");
+    }
+}
+
+/// The lines of other hosts would hide the question and what is typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_waits_while_a_question_is_open() {
+    let server = start_recording_server(Mode::Code, new_key(), None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let work = Workspace::new();
+    work.config(
+        &[
+            ("a", server.port),
+            ("b", listener.local_addr().unwrap().port()),
+        ],
+        "    IdentityFile none",
+    );
+    // This host goes on when the question is on the screen.
+    let (is_asked, has_logged) = (Arc::new(AtomicBool::new(false)), Arc::default());
+    let is_done: Arc<AtomicBool> = Arc::clone(&has_logged);
+    let asked = Arc::clone(&is_asked);
+    let events = Arc::clone(&server.log);
+    std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        while !asked.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client.write_all(b"SSH-2.0-other\r\n").unwrap();
+        let mut received = Vec::new();
+        // The version of the client and its next message.
+        while !received.windows(2).any(|bytes| bytes[0] == b'\n') {
+            let mut buffer = [0; 1024];
+            let count = client.read(&mut buffer).unwrap();
+            assert_ne!(count, 0);
+            received.extend_from_slice(&buffer[..count]);
+        }
+        has_logged.store(true, Ordering::Relaxed);
+        // A failure of this host is a message, which does not wait.
+        while !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "code 123456")
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let is_ready = move || {
+        is_asked.store(true, Ordering::Relaxed);
+        is_done.load(Ordering::Relaxed)
+    };
+    let replies = vec![(QUESTION, Reply::When(Box::new(is_ready), "123456\n"))];
+    let command = work.command(&["-vv", "-H", "a,b", "--stream", "true"]);
+    let (_, output) = work.run_command_on_tty(command, replies).await;
+    let (before, after) = output.split_once(QUESTION).unwrap();
+    assert!(before.contains("DEBUG"), "{output}");
+    let (answer, log) = after.split_once('\n').unwrap();
+    assert_eq!(answer.trim(), "", "{output}");
+    // The first log line about the other host after its answer.
+    assert!(log.contains("beginning re-key"), "{output}");
+}
+
+/// The command ran in a second session of the connection that stays, and bssh
+/// went on reading the terminal until a key was pressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_persists_gives_the_terminal_back() {
+    let work = hosts().await;
+    let path = format!("ControlPath={}/%r", work.root.display());
+    let master = ["-o", "ControlMaster=auto", "-o", "ControlPersist=5"];
+    // The second run uses the connection of the first.
+    for options in [&master[..], &[]] {
+        let args = [options, &["-o", &path, "a", "true"]].concat();
+        let (succeeded, output) = work.run_on_tty(&args, &[]).await;
+        assert!(succeeded, "{output}");
     }
 }

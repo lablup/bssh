@@ -412,12 +412,8 @@ async fn tokens_name_the_jump_host() {
     for mode in ["exec", "stream", "output-dir", "tui"] {
         let selection = [&["-o", "SetEnv=JUMP=%j"][..], &WEB].concat();
         let outcome = network.run_mode(mode, &selection).await;
-        let log = std::mem::take(&mut *network.target.log.lock().unwrap());
-        assert!(
-            log.iter().any(|event| event == "env JUMP=bastion"),
-            "{mode}: {log:?}: {}",
-            outcome.output
-        );
+        let sent = std::mem::take(&mut *network.target.environment.lock().unwrap());
+        assert_eq!(sent, ["JUMP=bastion"], "{mode}: {}", outcome.output);
     }
 }
 

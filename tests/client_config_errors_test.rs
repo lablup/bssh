@@ -339,6 +339,31 @@ async fn a_file_of_another_program_in_the_current_directory_is_skipped() {
 }
 
 /// Such sections remain when all of their settings are commented out.
+/// As after `sudo -u somebody` in a home directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_current_directory_without_access_has_no_configuration() {
+    let setup = Setup::new().await;
+    write(&setup.path(HOME_FILE), &setup.valid);
+    let directory = setup.path("private");
+    write(&directory.join("config.yaml"), "clusters: [\n");
+    let mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+    // The shell enters the directory before it loses the access.
+    let script = r#"cd private && chmod 000 ../private && exec "$@""#;
+    mode(0o000);
+    // Root has access in spite of the mode.
+    if fs::read(directory.join("config.yaml")).is_err() {
+        for args in [&["--cluster", "web", "true"][..], &["a", "true"], &["list"]] {
+            mode(0o700);
+            let mut command = setup.work.program("/bin/sh");
+            command.args(["-c", script, "sh", env!("CARGO_BIN_EXE_bssh")]);
+            command.args(args);
+            let (code, _, errors) = Client::spawn(command, false).finish().await;
+            assert_eq!((code, &*errors), (Some(0), ""), "{args:?}");
+        }
+    }
+    mode(0o700);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_section_without_a_value_counts_as_missing() {
     let setup = Setup::new().await;
@@ -708,6 +733,10 @@ clusters:
         assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""), "{outcome}");
     }
     assert_eq!(setup.connections(), 1);
+    // It connects to no jump host.
+    let args = ["--cluster", "node_jump", "network-ping", "--count", "1"];
+    let outcome = setup.run_with(&set, &args).await;
+    assert!(!outcome.stderr.contains("NOPE"), "{outcome}");
     // The jump host of the file is not used.
     let args = ["--cluster", "jump", "-J", "b", "true"];
     let outcome = setup.run_with(&set, &args).await;

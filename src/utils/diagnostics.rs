@@ -51,6 +51,9 @@ const MAX_HELD_LOG_BYTES: usize = 4 * 1024 * 1024;
 struct Held {
     /// With whether it belongs to the log.
     lines: VecDeque<(bool, Vec<u8>)>,
+    /// How many [`HeldFromTerminal`] hold everything, and how many only the log.
+    screens: usize,
+    questions: usize,
     max_log_lines: usize,
     log_lines: usize,
     log_bytes: usize,
@@ -261,11 +264,17 @@ fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
     let mut held = io::stderr()
         .is_terminal()
         .then(|| HELD.lock().unwrap_or_else(PoisonError::into_inner));
-    if let Some(held) = held.as_mut().and_then(|held| held.as_mut()) {
+    if let Some(held) = held.as_mut().and_then(|held| held.as_mut())
+        && held.screens > 0
+    {
         held.lines.push_back((false, bytes.to_vec()));
         return Ok(());
     }
-    let bytes = if held.is_some() && terminal_is_raw() {
+    write_to_stderr(bytes, held.is_some() && terminal_is_raw())
+}
+
+fn write_to_stderr(bytes: &[u8], is_raw: bool) -> io::Result<()> {
+    let bytes = if is_raw {
         std::borrow::Cow::Owned(with_carriage_returns(bytes))
     } else {
         std::borrow::Cow::Borrowed(bytes)
@@ -310,28 +319,53 @@ fn with_carriage_returns(bytes: &[u8]) -> Vec<u8> {
 /// writes them when it is dropped. On another screen they would damage the
 /// picture and be lost with it. A log file, or standard error that is not a
 /// terminal, still gets them at once.
-pub(crate) struct HeldFromTerminal(());
+pub(crate) struct HeldFromTerminal {
+    is_screen: bool,
+}
 
 impl HeldFromTerminal {
     pub(crate) fn hold() -> Self {
         // Reads the environment, which may print a warning, before the lock.
         let max_log_lines = crate::ui::tui::log_buffer::configured_max_entries();
-        HELD.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_default()
-            .max_log_lines = max_log_lines;
-        Self(())
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = held.get_or_insert_default();
+        held.screens += 1;
+        held.max_log_lines = max_log_lines;
+        Self { is_screen: true }
+    }
+
+    /// Hold only the log, while the user answers a question. The lines of other
+    /// hosts would hide it. Messages for the user may be urgent, such as the
+    /// request to touch a security key.
+    #[cfg(unix)]
+    pub(crate) fn hold_log() -> Self {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = held.get_or_insert_default();
+        held.questions += 1;
+        if held.screens == 0 {
+            held.max_log_lines = usize::MAX;
+        }
+        Self { is_screen: false }
     }
 }
 
 impl Drop for HeldFromTerminal {
     fn drop(&mut self) {
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        let bytes = held.take().map(Held::into_bytes).unwrap_or_default();
+        let mut lock = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(held) = lock.as_mut() else {
+            return;
+        };
+        if self.is_screen {
+            held.screens -= 1;
+        } else {
+            held.questions -= 1;
+        }
+        if held.screens > 0 || held.questions > 0 {
+            return;
+        }
+        let bytes = lock.take().map(Held::into_bytes).unwrap_or_default();
         if !bytes.is_empty() {
-            let mut stderr = io::stderr().lock();
-            let _ = stderr.write_all(&bytes);
-            let _ = stderr.flush();
+            let _ = write_to_stderr(&bytes, terminal_is_raw());
         }
     }
 }

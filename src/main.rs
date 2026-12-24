@@ -128,7 +128,8 @@ async fn dispatch_and_exit(
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<()> {
     match dispatch_command_with_background(cli, ctx, background_worker).await {
-        Ok(0) => Ok(()),
+        // Returning would wait for the thread that reads standard input, until a
+        // key is pressed.
         Ok(exit_code) => std::process::exit(exit_code),
         Err(e) => Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),
     }
@@ -431,9 +432,6 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         let exit_code = background::supervise(&effective_args)
             .await
             .map_err(|error| map_hard_failure(&cli.command, true, error))?;
-        if exit_code == 0 {
-            return Ok(());
-        }
         std::process::exit(exit_code);
     }
 

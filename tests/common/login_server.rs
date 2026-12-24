@@ -61,6 +61,8 @@ struct TestServer {
     users: Arc<Mutex<Vec<String>>>,
     /// The verified keys, in the same order.
     keys: Arc<Mutex<Vec<PublicKey>>>,
+    /// `NAME=value` of each environment request.
+    environment: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -242,7 +244,8 @@ impl server::Handler for TestServer {
         value: &str,
         _session: &mut Session,
     ) -> anyhow::Result<()> {
-        self.log(format!("env {name}={value}"));
+        let request = format!("{name}={value}");
+        self.environment.lock().unwrap().push(request);
         Ok(())
     }
 
@@ -330,6 +333,8 @@ pub struct RunningServer {
     pub users: Arc<Mutex<Vec<String>>>,
     /// The keys of these logins.
     pub keys: Arc<Mutex<Vec<PublicKey>>>,
+    /// `NAME=value` of each environment request. They are not in `log` either.
+    pub environment: Arc<Mutex<Vec<String>>>,
 }
 
 /// Like [`start_server_with_key`], for tests that look at the user name.
@@ -353,11 +358,13 @@ async fn start_recording_server_with_keys(
     let log = Arc::default();
     let users = Arc::default();
     let keys = Arc::default();
+    let environment = Arc::default();
     let mut server = TestServer {
         mode,
         log: Arc::clone(&log),
         users: Arc::clone(&users),
         keys: Arc::clone(&keys),
+        environment: Arc::clone(&environment),
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
@@ -381,6 +388,7 @@ async fn start_recording_server_with_keys(
         log,
         users,
         keys,
+        environment,
     }
 }
 

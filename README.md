@@ -860,6 +860,7 @@ A file that cannot be read or parsed is an error that names it, and no later fil
 `config.yaml` is a common name, so other rules apply to `./config.yaml`:
 
 - A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
+- If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
 - If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
 
 A key without a value, such as `defaults:` with only comments below it, counts as missing. `parallel: 0` is an error if the value is used.

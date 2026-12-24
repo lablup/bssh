@@ -195,6 +195,14 @@ impl Config {
     /// Load `./config.yaml` if it exists and is one of bssh.
     async fn load_from_current_directory() -> Result<Option<Self>> {
         let path = Path::new(CURRENT_DIRECTORY_FILE);
+        // Without access to the directory, as after `sudo -u somebody` in a home,
+        // nobody knows whether there is such a file.
+        if let Err(error) = fs::symlink_metadata(path).await
+            && error.kind() == ErrorKind::PermissionDenied
+        {
+            tracing::info!("Skipping {CURRENT_DIRECTORY_FILE}: no access to the current directory");
+            return Ok(None);
+        }
         let Some(text) = read(path).await? else {
             return Ok(None);
         };

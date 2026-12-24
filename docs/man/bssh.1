@@ -741,7 +741,8 @@ A key without a value counts as missing. parallel: 0 is an error if the value is
 .PP
 \&./config.yaml belongs to another program if it has none of the keys defaults,
 clusters and interactive, if one of them has a list or a single value, or if the
-file has several documents. It is then skipped, which \-v shows with the reason. If it cannot be read
+file has several documents. It is then skipped, which \-v shows with the reason.
+Without access to the current directory, the file does not count. If it cannot be read
 or parsed, a run that names its hosts prints a warning and uses no configuration
 file, so the settings of defaults and interactive do not apply. For list and
 \-\-cluster it is an error.
