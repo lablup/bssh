@@ -14,7 +14,18 @@
 
 //! Jump host data structure and methods
 
+use std::borrow::Cow;
 use std::fmt;
+
+/// Put an IPv6 address in brackets, so that a port can follow it and its last
+/// group is not read as one. Anything else, also `host:port`, stays as it is.
+pub(crate) fn bracket_ipv6(host: &str) -> Cow<'_, str> {
+    if crate::utils::sanitize::is_ipv6_address(host) {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
 
 /// A single jump host specification
 ///
@@ -72,16 +83,16 @@ impl JumpHost {
 
     /// Convert to a connection string for display purposes
     pub fn to_connection_string(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host).into()
         } else {
-            self.host.clone()
+            bracket_ipv6(&self.host)
         };
         match (&self.user, &self.port) {
             (Some(user), Some(port)) => format!("{user}@{host}:{port}"),
             (Some(user), None) => format!("{user}@{host}"),
             (None, Some(port)) => format!("{host}:{port}"),
-            (None, None) => host,
+            (None, None) => host.into_owned(),
         }
     }
 }
