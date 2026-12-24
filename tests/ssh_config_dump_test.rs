@@ -489,14 +489,14 @@ fn include_requires_an_exact_keyword_and_a_path() {
 
 #[test]
 #[cfg(unix)]
-fn match_exec_uses_trusted_shell_without_leaking_output() {
+fn match_exec_shows_only_the_error_output_of_its_command() {
     let directory = tempdir().unwrap();
     let config = directory.path().join("config");
     fs::write(
         &config,
         concat!(
-            "Match exec=\"dd if=/dev/zero bs=1024 count=128; ",
-            "dd if=/dev/zero bs=1024 count=128 >&2; false || true\"\n",
+            "Match exec=\"dd if=/dev/zero bs=1024 count=128 2>/dev/null; ",
+            "echo message >&2; false || true\"\n",
             "    User shell-selected\n"
         ),
     )
@@ -508,7 +508,7 @@ fn match_exec_uses_trusted_shell_without_leaking_output() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "message\n");
     assert!(!output.stdout.contains(&0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("user shell-selected\n"));
 }

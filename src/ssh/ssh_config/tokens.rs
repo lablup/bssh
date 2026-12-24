@@ -18,7 +18,8 @@ use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
-use sha1::{Digest, Sha1};
+
+use crate::ssh::tokens::connection_hash;
 
 /// The tokens whose values depend on the host.
 const HOST_TOKENS: [char; 7] = ['C', 'h', 'j', 'k', 'n', 'p', 'r'];
@@ -76,14 +77,13 @@ impl HostTokens {
     }
 
     fn connection_hash(&self) -> String {
-        let mut digest = Sha1::new();
-        digest.update(&local_identity().host);
-        digest.update(&self.host);
-        digest.update(self.port.to_string());
-        digest.update(&self.user);
-        digest.update(&self.jump_host);
-        let digest = digest.finalize();
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        connection_hash(
+            &local_identity().host,
+            &self.host,
+            &self.port.to_string(),
+            &self.user,
+            &self.jump_host,
+        )
     }
 }
 

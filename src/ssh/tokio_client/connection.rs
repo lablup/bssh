@@ -49,6 +49,7 @@ use crate::ssh::ssh_config::{
     AddKeysToAgent, DestinationHostKeyOptions, Hop, HostToEvaluate, IpQosPolicy, IpQosValue,
     RekeyLimit, SshHostConfig,
 };
+use crate::ssh::tokens::last_jump_host;
 use crate::ssh::{SessionPurpose, SshConfig};
 
 /// Default keepalive interval in seconds.
@@ -196,6 +197,8 @@ pub struct SshConnectionConfig {
     /// The private key for the jump host in `proxy_mode`, if the configuration
     /// file of bssh gives one.
     pub proxy_jump_key: Option<String>,
+    /// For a jump host, the name of the one before it, for `%j` and `%C`.
+    pub previous_jump_host: Option<String>,
     pub cipher_preferences: Option<Vec<russh::cipher::Name>>,
     pub mac_preferences: Option<Vec<russh::mac::Name>>,
     pub kex_preferences: Option<Vec<russh::kex::Name>>,
@@ -255,6 +258,7 @@ impl Default for SshConnectionConfig {
             update_host_keys: "no".to_string(),
             proxy_mode: None,
             proxy_jump_key: None,
+            previous_jump_host: None,
             cipher_preferences: None,
             mac_preferences: None,
             kex_preferences: None,
@@ -503,8 +507,17 @@ impl SshConnectionConfigResolver {
             .as_ref()
             .map(|config| config.resolve_hop(hop))
             .unzip();
+        // The first one follows its own `ProxyJump`.
+        let previous = hop
+            .previous
+            .as_ref()
+            .map(|hop| hop.host.clone())
+            .or_else(|| {
+                let specification = host_config.as_ref()?.proxy_jump.as_deref()?;
+                last_jump_host(specification).ok()
+            });
         let hop = &hop.jump_host;
-        let settings = match &self.fixed_config {
+        let mut settings = match &self.fixed_config {
             Some(config) => config.clone().into_jump_host_config(&hop.host),
             None => {
                 let has_mode = self.cli_strict_host_key_checking.is_some()
@@ -525,6 +538,7 @@ impl SshConnectionConfigResolver {
                 settings
             }
         };
+        settings.previous_jump_host = previous;
         (settings, endpoint.unwrap_or_else(|| hop.clone()))
     }
 
@@ -1049,6 +1063,18 @@ impl SshConnectionConfig {
         let key = self.proxy_jump_key.clone().filter(|_| is_own);
         parse_jump_hosts_with_key(hosts, key)
             .with_context(|| format!("Failed to parse jump host specification: '{hosts}'"))
+    }
+
+    /// `%j`: the name of the last jump host before this host. An invalid
+    /// specification is an error of the connection.
+    pub(crate) fn last_jump_host(&self) -> String {
+        if let Some(previous) = &self.previous_jump_host {
+            return previous.clone();
+        }
+        match &self.proxy_mode {
+            Some(ProxyMode::Jump(hosts)) => last_jump_host(hosts).unwrap_or_default(),
+            Some(ProxyMode::Direct | ProxyMode::Command(_)) | None => String::new(),
+        }
     }
 
     /// The jump hosts for `%j`, or an empty text if there are none. `None` says
@@ -2353,7 +2379,7 @@ impl Client {
             ssh_config,
             username,
             &policy_host,
-            &policy_host,
+            ssh_config.original_host.as_deref().unwrap_or(&policy_host),
             policy_port,
         );
         let mut config = ssh_config.to_russh_config();
@@ -3067,7 +3093,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     target_host: String,
     target_port: u16,
     original_host: String,
-    proxy_jump: String,
+    /// `%j`
+    jump_host: String,
     rotation_paths: Option<Vec<String>>,
     known_hosts_paths: Vec<String>,
     host_key_algorithms: Vec<ssh_key::Algorithm>,
@@ -3159,7 +3186,7 @@ impl KnownHostRuntimePolicy {
             target_host: target_host.to_string(),
             target_port: port,
             original_host: target_host.to_string(),
-            proxy_jump: String::new(),
+            jump_host: String::new(),
             rotation_paths: None,
             known_hosts_paths: Vec::new(),
             // Without an ssh_config policy russh advertises the defaults, so
@@ -3179,10 +3206,6 @@ impl KnownHostRuntimePolicy {
         original_host: &str,
         port: u16,
     ) -> Self {
-        let proxy_jump = match config.proxy_mode.as_ref() {
-            Some(ProxyMode::Jump(jump)) => jump.clone(),
-            _ => String::new(),
-        };
         let rotation_paths =
             crate::ssh::known_hosts::user_known_hosts_paths(config, target_host, port, username);
         let known_hosts_paths =
@@ -3207,7 +3230,7 @@ impl KnownHostRuntimePolicy {
             target_host: target_host.to_string(),
             target_port: port,
             original_host: original_host.to_string(),
-            proxy_jump,
+            jump_host: config.last_jump_host(),
             jump_host_key_check: JumpHostKeyCheck::new(
                 config,
                 (target_host, port),
@@ -3493,7 +3516,7 @@ impl ClientHandler {
             local_hostname: &local_hostname,
             local_hostname_fqdn: &local_hostname_fqdn,
             home_dir: &home_dir,
-            proxy_jump: &self.policy.proxy_jump,
+            jump_host: &self.policy.jump_host,
             invocation,
             fingerprint: &presented.fingerprint,
             key_base64: &presented.key_base64,
@@ -3588,7 +3611,7 @@ pub(crate) async fn apply_known_hosts_command_order(
             local_hostname: &local_hostname,
             local_hostname_fqdn: &local_hostname_fqdn,
             home_dir: &home_dir,
-            proxy_jump: &policy.proxy_jump,
+            jump_host: &policy.jump_host,
             invocation: "ORDER",
             fingerprint: "NONE",
             key_base64: "NONE",

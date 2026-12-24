@@ -142,8 +142,7 @@ impl BackgroundWorker {
     /// out whether it needs this worker. Another run could give other ones.
     pub fn exec_results(&self) -> Result<BTreeMap<String, bool>> {
         let path = self.socket_path.with_file_name(EXEC_RESULTS_FILE);
-        let read = || -> Result<_> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
-        read().with_context(|| format!("Could not read '{}'", path.display()))
+        take_exec_results(&path).with_context(|| format!("Could not read '{}'", path.display()))
     }
 
     /// Detach the authenticated worker and report readiness to the supervisor.
@@ -195,8 +194,7 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
         files: [socket_path.clone(), exec_results_path.clone()],
         directory: socket_dir,
     };
-    // Only the owner can read the directory.
-    std::fs::write(&exec_results_path, serde_json::to_vec(exec_results)?)
+    write_exec_results(&exec_results_path, exec_results)
         .with_context(|| format!("Could not write '{}'", exec_results_path.display()))?;
 
     let executable = std::env::current_exe().context("Could not locate the bssh executable")?;
@@ -241,6 +239,50 @@ pub async fn supervise(args: &[String], exec_results: &BTreeMap<String, bool>) -
             }
         }
     }
+}
+
+/// Write the results of `Match exec` to a new file for this user only.
+#[cfg(unix)]
+fn write_exec_results(path: &Path, results: &BTreeMap<String, bool>) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&serde_json::to_vec(results)?)?;
+    Ok(())
+}
+
+/// Read the results of `Match exec` and delete the file, so that nothing is left
+/// if a process is killed. They select settings, so only the file that
+/// [`write_exec_results`] made is good enough.
+#[cfg(unix)]
+fn take_exec_results(path: &Path) -> Result<BTreeMap<String, bool>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.is_file() && metadata.uid() == user && metadata.mode() & 0o077 == 0,
+        "It is not a private file of this user"
+    );
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    std::fs::remove_file(path)?;
+    Ok(serde_json::from_slice(&content)?)
+}
+
+#[cfg(not(unix))]
+fn take_exec_results(_path: &std::path::Path) -> Result<BTreeMap<String, bool>> {
+    anyhow::bail!("background-after-authentication currently requires Unix")
 }
 
 #[cfg(unix)]
@@ -411,6 +453,47 @@ impl Drop for SocketDirectoryGuard {
 mod tests {
     use super::*;
     use bssh::ssh::SessionRequest;
+
+    /// Whoever can write the file chooses the settings of this run.
+    #[test]
+    fn results_of_match_exec_come_only_from_a_private_file() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let worker = BackgroundWorker {
+            socket_path: directory.path().join("s"),
+        };
+        let path = directory.path().join(EXEC_RESULTS_FILE);
+        let results = BTreeMap::from([("test 'a b' = c".to_string(), true)]);
+        let content = serde_json::to_vec(&results).unwrap();
+        let write = |path: &Path, mode| {
+            std::fs::write(path, &content).unwrap();
+            set_owner_only(path, mode).unwrap();
+        };
+
+        write(&path, 0o600);
+        assert_eq!(worker.exec_results().unwrap(), results);
+        // Nothing is left if one of the processes is killed.
+        assert!(!path.exists());
+        assert!(worker.exec_results().is_err());
+
+        for mode in [0o620, 0o602, 0o640] {
+            write(&path, mode);
+            assert!(worker.exec_results().is_err(), "{mode:o}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        let other = directory.path().join("other");
+        write(&other, 0o600);
+        symlink(&other, &path).unwrap();
+        assert!(worker.exec_results().is_err());
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(worker.exec_results().is_err());
+        assert_eq!(
+            std::fs::metadata(&other).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn socket_parent_avoids_long_platform_temp_paths() {

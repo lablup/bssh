@@ -38,6 +38,7 @@ The Include directive allows loading configuration from external files, enabling
 **Security Protections:**
 - Maximum include depth: 16 levels, as in OpenSSH
 - Maximum included files: 10,000, also for one pattern
+- Maximum size of a file: 16 MiB, as for the configuration file of bssh
 - Included files: read once per path and run, within 5 seconds, and a FIFO is refused
 - Maximum line length: 1 MiB
 - Cycle detection: Prevents circular Include references
@@ -111,10 +112,12 @@ Match all
 The command comes from a trusted file, so the shell of the user (`$SHELL`, else `/bin/sh`) runs it, with one host as with several:
 - **Checks:** Commands of more than 8,192 bytes and commands with control characters other than a tab are refused. Names and users that come from the command line and replace a token must not contain shell metacharacters
 - **Timeout:** 30 seconds. OpenSSH has none. All processes of the command are ended
-- **Terminal:** The command stays in the process group of bssh, as in OpenSSH, so Ctrl+C ends it and it can ask a question on the terminal. Its output goes to `/dev/null`, also the error messages, which OpenSSH shows
+- **Terminal:** The command stays in the process group of bssh, as in OpenSSH, so Ctrl+C ends it and it can ask a question on the terminal.
+- **Output:** As in OpenSSH, standard input and output are `/dev/null` and error messages are shown. They cannot come between the output of the hosts, because all hosts are evaluated before the first connection. With `-E`, the command gets the log file as its standard error
+- **Descriptors:** bssh closes the other descriptors of its caller for all programs that it starts (`utils/descriptors.rs`), as OpenSSH does. bssh itself can still read them, so `-F <(command)` works. With `-f` or `ControlPersist` it is an error, because the second process cannot read a pipe again
 - **Errors:** A command that is refused, does not start, is killed or does not end in time is an error for its host, not a block that does not apply
-- **Tokens:** The same as in OpenSSH, including `%C`, `%j` and `%k`
-- **Once per run:** `RunResults` keeps the result for each command after its tokens are replaced. All hosts and lookups of a run share it. `-f` and `ControlPersist` start another process, which gets the results in a file that only the user can read
+- **Tokens:** The same as in OpenSSH, including `%C`, `%j` and `%k`. `ssh/tokens.rs` has the values of `%h`, `%j` and `%C` for all keywords: `%h` is in lower case, `%j` is the name of the last jump host only, and `%C` contains it
+- **Once per run:** `RunResults` keeps the result for each command after its tokens are replaced. All hosts and lookups of a run share it. `-f` and `ControlPersist` start another process, which gets the results in a new file with mode 0600 in the directory of its socket (mode 0700). It follows no link, checks the owner and the mode, and deletes the file after it has read it
 
 **Evaluation (`evaluation.rs`):**
 - `evaluate` applies the blocks of the command line, then the user's file, then the system-wide file to one `Target`, a destination or a jump host. The first value counts. If a `final` criterion or `CanonicalizeHostname` requests it, a second pass follows. There, `Host` lines compare with the final host name

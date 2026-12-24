@@ -22,7 +22,6 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic};
 
@@ -42,8 +41,8 @@ use super::{
     validate_command_line_hostname, validate_command_line_remote_user,
     validate_trusted_shell_remote_user,
 };
-use crate::jump::{JumpHost, parse_jump_hosts};
-use crate::ssh::tokio_client::is_direct_proxy_jump;
+use crate::jump::JumpHost;
+use crate::ssh::tokens::{canonical_host, last_jump_host};
 
 /// A configuration source: the user's file, the system-wide file, or a string.
 #[derive(Debug)]
@@ -179,7 +178,7 @@ pub(super) fn evaluate(
     if evaluation.requests_final || canonicalization_requested(&evaluation.config) {
         // OpenSSH fixes the name before it reads the files again, so a block in
         // the final pass cannot set it. `Host` lines are compared with it, too.
-        let host = final_name(effective_hostname(&evaluation.config, &target.host));
+        let host = canonical_host(&effective_hostname(&evaluation.config, &target.host));
         evaluation.config.hostname = Some(host.replace('%', "%%"));
         evaluation.final_host = Some(host);
         evaluation.included_files = 0;
@@ -191,12 +190,6 @@ pub(super) fn evaluate(
         config.proxy_command = None;
     }
     Ok(config)
-}
-
-/// OpenSSH writes names in lower case and addresses in their usual form.
-fn final_name(host: String) -> String {
-    host.parse::<IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string())
 }
 
 struct Evaluation<'a> {
@@ -396,19 +389,10 @@ impl Evaluation<'_> {
             original_host: self.target.host.clone(),
             user: self.user().to_string(),
             port: self.target.port.or(config.port).unwrap_or(22),
-            jump_host: last_jump_host(config.proxy_jump.as_deref())?,
+            jump_host: last_jump_host(config.proxy_jump.as_deref().unwrap_or_default())?,
             hash: OnceCell::new(),
         })
     }
-}
-
-/// `%j`: the host that the connection comes from, without its user and port.
-fn last_jump_host(specification: Option<&str>) -> Result<String> {
-    let Some(specification) = specification.filter(|value| !is_direct_proxy_jump(value)) else {
-        return Ok(String::new());
-    };
-    let last = parse_jump_hosts(specification)?.pop();
-    Ok(last.map(|hop| hop.host).unwrap_or_default())
 }
 
 /// Call `evaluate` for each item, with several threads if `waits`, because the

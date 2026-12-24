@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Manages SSH jump host chains for establishing connections
 ///
@@ -90,26 +90,9 @@ pub struct JumpHostChain {
 
 impl JumpHostChain {
     /// Create a new jump host chain
-    /// Truncates to maximum allowed hosts if limit is exceeded
+    ///
+    /// With more jump hosts than allowed, [`connect`](Self::connect) fails.
     pub fn new(jump_hosts: Vec<JumpHost>) -> Self {
-        let max_jump_hosts = get_max_jump_hosts();
-
-        // Log warning if approaching the limit
-        if jump_hosts.len() > max_jump_hosts {
-            warn!(
-                "Jump host chain has {} hosts, which exceeds the maximum of {} (BSSH_MAX_JUMP_HOSTS). Chain will be truncated.",
-                jump_hosts.len(),
-                max_jump_hosts
-            );
-        }
-
-        // Truncate to maximum allowed hosts
-        let jump_hosts = if jump_hosts.len() > max_jump_hosts {
-            jump_hosts.into_iter().take(max_jump_hosts).collect()
-        } else {
-            jump_hosts
-        };
-
         Self {
             jump_hosts,
             connect_timeout: None,
@@ -165,12 +148,20 @@ impl JumpHostChain {
     }
 
     /// The jump hosts of the connection, with the ones that ssh_config puts before
-    /// the first one.
+    /// the first one. A chain that is too long is an error, because a shorter one
+    /// would be another way.
     fn route(&self) -> Result<Vec<Hop>> {
-        match &self.ssh_connection_config_resolver {
-            Some(resolver) => resolver.route(&self.jump_hosts),
-            None => Ok(Hop::list(&self.jump_hosts)),
-        }
+        let route = match &self.ssh_connection_config_resolver {
+            Some(resolver) => resolver.route(&self.jump_hosts)?,
+            None => Hop::list(&self.jump_hosts),
+        };
+        let maximum = get_max_jump_hosts();
+        anyhow::ensure!(
+            route.len() <= maximum,
+            "The connection has {} jump hosts (maximum allowed: {maximum}). Use fewer of them or set the environment variable BSSH_MAX_JUMP_HOSTS",
+            route.len()
+        );
+        Ok(route)
     }
 
     /// The settings of all jump hosts of the connection.
@@ -580,6 +571,32 @@ mod tests {
     use crate::ssh::SshConfig;
     use crate::ssh::ssh_config::{RekeyDataLimit, RekeyLimit, RekeyTimeLimit};
     use crate::ssh::tokio_client::{AddressFamily, ProxyMode};
+
+    /// A shorter chain would be another route.
+    #[tokio::test]
+    async fn a_chain_with_too_many_jump_hosts_does_not_connect() {
+        let hosts = vec![JumpHost::new("127.0.0.1".to_string(), None, Some(1)); 31];
+        let chain = JumpHostChain::new(hosts);
+        assert_eq!(chain.jump_count(), 31);
+        let result = chain
+            .connect(
+                "127.0.0.1",
+                1,
+                "user",
+                AuthMethod::with_password("unused"),
+                None,
+                None,
+                false,
+                false,
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("connected through a shorter chain");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("31 jump hosts"), "{error}");
+        assert!(error.contains("BSSH_MAX_JUMP_HOSTS"), "{error}");
+    }
 
     #[test]
     fn test_jump_host_chain_creation() {

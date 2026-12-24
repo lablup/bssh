@@ -40,7 +40,8 @@ use bssh::{
             prepare_attached_session, remove_stale_control_socket, send_control_command,
             start_control_master_with_bootstrap_session_and_forwarding_policy,
         },
-        tokio_client::{AddressFamily, ProxyMode, SshConnectionConfigResolver},
+        tokens::last_jump_host,
+        tokio_client::{AddressFamily, SshConnectionConfigResolver},
     },
 };
 use std::io::IsTerminal;
@@ -245,8 +246,8 @@ fn resolve_control_invocation(
             .as_deref()
             .unwrap_or_else(|| node.config_host()),
     );
-    if let Some(ProxyMode::Jump(jump)) = resolved_connection.proxy_mode.as_ref() {
-        path_context = path_context.with_jump_host(jump);
+    if let Some(jump_hosts) = jump_spec.as_deref() {
+        path_context = path_context.with_jump_host(last_jump_host(jump_hosts)?);
     }
     let path = expand_control_path(template, &path_context)?;
     let mut session_policy = SessionPolicy::resolve_with_jump_spec(

@@ -645,3 +645,108 @@ async fn network_ping_of_a_cluster_reports_an_error_in_ssh_config() {
     assert!(output.contains("line 1"), "{output}");
     assert!(!output.contains("Network Ping"), "{output}");
 }
+
+/// As in OpenSSH. All commands end before the first connection, so the output
+/// cannot come between the output of the hosts.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_output_of_a_command_is_shown() {
+    let target = server().await;
+    let setup = Setup::new();
+    setup.config(&format!(
+        "Match exec \"echo output; echo message for %n >&2\"\n HostName 127.0.0.1\n Port {}\n",
+        target.port
+    ));
+    let log = setup.work.root.join("bssh.log");
+    let log = log.to_str().unwrap();
+    for (args, count) in [
+        (&["one", "true"][..], 1),
+        (&["-f", "one", "true"], 1),
+        (&["-H", "one,two", "true"], 2),
+        (&["-J", "one", "-H", "two", "true"], 2),
+    ] {
+        let messages = |text: &str| text.matches("message for ").count();
+        let (success, output) = setup.run(args).await;
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(messages(&output), count, "{args:?}: {output}");
+        assert!(!output.contains("output"), "{args:?}: {output}");
+
+        let _ = fs::remove_file(log);
+        let args = [&["-E", log][..], args].concat();
+        let (success, output) = setup.run(&args).await;
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(messages(&output), 0, "{args:?}: {output}");
+        let logged = fs::read_to_string(log).unwrap();
+        assert_eq!(messages(&logged), count, "{args:?}: {logged}");
+    }
+}
+
+impl Setup {
+    /// Run bssh from a script in which `$0` is the program and `$1` ssh_config.
+    async fn run_script(&self, script: &str) -> (bool, String) {
+        let mut command = self.work.program("/bin/bash");
+        command
+            .args(["-c", script, BSSH])
+            .arg(self.work.root.join(".ssh/config"));
+        self.work.run_without_tty(command, Stdio::null()).await
+    }
+}
+
+/// OpenSSH closes them all. They may be secret, and a process that stays in the
+/// background would keep them open.
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_get_no_descriptors_of_the_caller() {
+    let target = server().await;
+    let setup = Setup::new();
+    let look = "for i in 7 8 9; do test -e /dev/fd/$i && echo $i; done; true";
+    setup.config(&format!(
+        "Match exec \"({look}) >> LOG\"\n HostName 127.0.0.1\n ProxyCommand sh -c '({look}) >> LOG; exec nc 127.0.0.1 {}'\n",
+        target.port
+    ));
+    for options in ["", "-f"] {
+        let script = format!(
+            "exec 7</dev/null 8>/dev/null 9</etc/hosts; exec \"$0\" -F \"$1\" {options} target true"
+        );
+        let (success, output) = setup.run_script(&script).await;
+        assert!(success, "{options}: {output}");
+        assert_eq!(setup.logged(), [""; 0], "{options}: {output}");
+        assert!(setup.log.exists(), "{options}: {output}");
+    }
+}
+
+/// `-f` starts a second process, which cannot read a pipe again. Without the
+/// settings, it would use other ones for the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_from_a_pipe_is_never_taken_for_an_empty_one() {
+    for (options, success) in [("", true), ("-f", false)] {
+        let target = server().await;
+        let setup = Setup::new();
+        setup.config(&format!(
+            "HostName 127.0.0.1\nPort {}\nUser from-file\n",
+            target.port
+        ));
+        let script = format!("exec \"$0\" -F <(cat \"$1\") {options} target.invalid true");
+        let (has_run, output) = setup.run_script(&script).await;
+        assert_eq!(has_run, success, "{options}: {output}");
+        let expected: &[&str] = if success { &["from-file"] } else { &[] };
+        assert_eq!(users(&target), expected, "{options}: {output}");
+        assert_eq!(
+            output.contains("SSH config"),
+            !success,
+            "{options}: {output}"
+        );
+    }
+}
+
+/// The background process gets the results of the commands in a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_with_results_is_left_during_a_run_in_the_background() {
+    let target = server().await;
+    let setup = Setup::new();
+    setup.config(&format!(
+        "Match exec \"true\"\n HostName 127.0.0.1\n ProxyCommand sh -c 'ls -A $(dirname $BSSH_INTERNAL_BACKGROUND_SOCKET) >> LOG; exec nc 127.0.0.1 {}'\n",
+        target.port
+    ));
+    let (success, output) = setup.run(&["-f", "target", "true"]).await;
+    assert!(success, "{output}");
+    assert_eq!(setup.logged(), ["s"], "{output}");
+}

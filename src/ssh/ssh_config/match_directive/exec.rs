@@ -21,6 +21,8 @@ use std::ffi::{OsStr, OsString};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::utils::diagnostics::stderr_of_children;
+
 /// OpenSSH waits as long as the command runs. A run with many hosts must not
 /// hang, but a slow command must not be taken for one that fails either.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,11 +41,12 @@ fn execute_in_shell(command: &str, shell: &OsStr, timeout: Duration) -> Result<b
     tracing::debug!("Executing Match exec command: {command}");
     let mut shell = shell_command(shell, command)?;
     // As in OpenSSH, it stays in the process group of bssh: Ctrl+C ends it, too,
-    // and it can ask a question on the terminal.
+    // and it can ask a question on the terminal. Its messages are shown, because
+    // all hosts are evaluated before the first connection prints something.
     shell
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_of_children().context("Cannot use the log file for Match exec")?);
 
     let mut child = shell
         .spawn()
@@ -127,20 +130,44 @@ fn kill_match_process(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The processes that `process` and its children started. Without `ps`, none.
-#[cfg(unix)]
-fn descendants(process: u32) -> Vec<u32> {
+/// All processes with their parents. Small Linux systems have no `ps`.
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<(u32, u32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let with_parent = |entry: std::fs::DirEntry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read(entry.path().join("stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // `PID (NAME) STATE PARENT ...`, where the name may have any characters.
+        let (_, after_name) = stat.rsplit_once(") ")?;
+        Some((pid, after_name.split(' ').nth(1)?.parse().ok()?))
+    };
+    entries.flatten().filter_map(with_parent).collect()
+}
+
+/// All processes with their parents. Without `ps`, none.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn processes() -> Vec<(u32, u32)> {
     let mut ps = Command::new("ps");
     ps.args(["-A", "-o", "pid=", "-o", "ppid="]);
     let output = ps.stdin(Stdio::null()).stderr(Stdio::null()).output();
     let output = output.map(|output| output.stdout).unwrap_or_default();
-    let output = String::from_utf8_lossy(&output);
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for line in output.lines() {
+    let with_parent = |line: &str| {
         let mut ids = line.split_whitespace().map(str::parse);
-        if let (Some(Ok(pid)), Some(Ok(parent))) = (ids.next(), ids.next()) {
-            children.entry(parent).or_default().push(pid);
-        }
+        Some((ids.next()?.ok()?, ids.next()?.ok()?))
+    };
+    let output = String::from_utf8_lossy(&output);
+    output.lines().filter_map(with_parent).collect()
+}
+
+/// The processes that `process` and its children started.
+#[cfg(unix)]
+fn descendants(process: u32) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, parent) in processes() {
+        children.entry(parent).or_default().push(pid);
     }
     let mut found = children.remove(&process).unwrap_or_default();
     let mut index = 0;

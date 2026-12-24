@@ -421,3 +421,69 @@ fn openssh_comparison() {
     );
     assert!(differences.is_empty(), "{}", differences.join("\n\n"));
 }
+
+/// Runs with the same path share a connection, so it must be the one of OpenSSH.
+#[test]
+#[ignore = "needs an OpenSSH client of version 10"]
+fn openssh_comparison_of_control_paths() {
+    const JUMPS: [&str; 13] = [
+        "",
+        "none",
+        "hop",
+        "HOP.Example",
+        "user@hop",
+        "hop:2222",
+        "user@hop:2222",
+        "ssh://user@hop:2222",
+        "first,hop",
+        "hop,first",
+        "a@first:1,ssh://b@hop:2",
+        "[2001:db8::1]:22",
+        "first,user@[::1]",
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config");
+    let mut differences = Vec::new();
+    for content in [
+        "",
+        "Host alias\n HostName Real.Example\n User conf\n Port 2200\n",
+        "Host alias\n HostName ::1\n HostKeyAlias key\n",
+        "Host alias\n ProxyJump u@last.example:7\n",
+        "Host alias\n ProxyJump none\n ProxyCommand nc %h %p\n",
+        "Host alias\n HostName real\nMatch final host real\n User final\n",
+    ] {
+        write(&path, content);
+        for jump in JUMPS {
+            for host in ["alias", "ALIAS", "192.0.2.1"] {
+                let mut options = vec!["ControlPath=/s/%C/%h/%j/%k/%n/%p/%r".to_string()];
+                if !jump.is_empty() {
+                    options.push(format!("ProxyJump={jump}"));
+                }
+                let mut config = SshConfig::read_file(&path).unwrap();
+                config.apply_cli_options(&options).unwrap();
+                let found = config.find_host_config(host);
+                let bssh = render_resolved_config(host, &found).unwrap();
+                let mut ssh = Command::new("/usr/bin/ssh");
+                ssh.args(["-G", "-F"]).arg(&path);
+                for option in &options {
+                    ssh.args(["-o", option]);
+                }
+                let ssh = ssh.arg(host).output().unwrap();
+                let ssh = String::from_utf8_lossy(&ssh.stdout);
+                let path = |text: &str| {
+                    let mut lines = text.lines();
+                    let line = lines.find(|line| line.starts_with("controlpath "));
+                    line.unwrap_or_default().to_string()
+                };
+                if path(&bssh) != path(&ssh) || path(&ssh).is_empty() {
+                    differences.push(format!(
+                        "{content:?} {jump:?} {host}\n  bssh {}\n  ssh  {}",
+                        path(&bssh),
+                        path(&ssh)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}

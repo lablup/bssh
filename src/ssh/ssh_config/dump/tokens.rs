@@ -1,9 +1,7 @@
-use std::fmt::Write as _;
-
 use anyhow::{Context, Result};
-use sha1::{Digest, Sha1};
 
 use super::super::SshHostConfig;
+use crate::ssh::tokens::{connection_hash, last_jump_host};
 
 pub(super) struct TokenContext {
     pub(super) effective_host: String,
@@ -50,24 +48,22 @@ impl TokenContext {
                 .host_key_alias
                 .clone()
                 .unwrap_or_else(|| original_host.to_string()),
-            jump_host: config.proxy_jump.clone().unwrap_or_default(),
+            jump_host: String::new(),
             connection_hash: String::new(),
         }
     }
 
-    pub(super) fn refresh_hash(&mut self, jump: &str) {
-        self.jump_host.clear();
-        self.jump_host.push_str(jump);
-        let mut digest = Sha1::new();
-        digest.update(self.local_host.as_bytes());
-        digest.update(self.effective_host.as_bytes());
-        digest.update(self.port.as_bytes());
-        digest.update(self.remote_user.as_bytes());
-        digest.update(jump.as_bytes());
-        self.connection_hash.clear();
-        for byte in digest.finalize() {
-            let _ = write!(self.connection_hash, "{byte:02x}");
-        }
+    /// Set `%j` and `%C` for this value of `ProxyJump`.
+    pub(super) fn set_jump_hosts(&mut self, specification: &str) -> Result<()> {
+        self.jump_host = last_jump_host(specification)?;
+        self.connection_hash = connection_hash(
+            &self.local_host,
+            &self.effective_host,
+            &self.port,
+            &self.remote_user,
+            &self.jump_host,
+        );
+        Ok(())
     }
 
     pub(super) fn expand(&self, value: &str) -> Result<String> {

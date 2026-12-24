@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use std::fmt::Write as _;
 
 use super::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit, SshHostConfig};
+use crate::ssh::tokens::canonical_host;
 
 mod tokens;
 use tokens::TokenContext;
@@ -15,11 +16,11 @@ use tokens::TokenContext;
 pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Result<String> {
     let mut output = DumpWriter::default();
     let mut tokens = TokenContext::new(original_host, config);
-    tokens.effective_host =
-        super::resolver::expand_hostname_value(&tokens.effective_host, original_host);
+    let host = super::resolver::expand_hostname_value(&tokens.effective_host, original_host);
+    tokens.effective_host = canonical_host(&host);
     tokens.remote_user = tokens.expand(&tokens.remote_user)?;
     let jump = tokens.expand(config.proxy_jump.as_deref().unwrap_or(""))?;
-    tokens.refresh_hash(&jump);
+    tokens.set_jump_hosts(&jump)?;
 
     output.line("host", original_host)?;
     output.line("user", TokenContext::escape_for_dump(&tokens.remote_user))?;

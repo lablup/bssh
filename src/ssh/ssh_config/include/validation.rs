@@ -21,6 +21,10 @@ use std::path::Path;
 use super::super::diagnostic::{escape_field, escape_path, invalid_line};
 use super::super::value::{split_keyword, takes_command_line, tokenize};
 
+/// The same limit as for the configuration file of bssh. Without one, `/dev/zero`
+/// or a wildcard that matches a large file would fill the memory.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Validate a glob pattern for security
 pub fn validate_glob_pattern(pattern: &str) -> Result<()> {
     // Check for dangerous glob patterns
@@ -108,7 +112,7 @@ fn read_config_file_with_hook<F>(
 where
     F: FnOnce(),
 {
-    let mut file = match open(path, check_permissions) {
+    let file = match open(path, check_permissions) {
         Ok(file) => file,
         Err(error) if missing_ok && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);
@@ -129,8 +133,15 @@ where
         validate_opened_metadata(path, &metadata)?;
     }
     let mut content = Vec::new();
-    file.read_to_end(&mut content)
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut content)
         .with_context(|| format!("Failed to read SSH config file: {}", escape_path(path)))?;
+    anyhow::ensure!(
+        content.len() as u64 <= MAX_BYTES,
+        "SSH config file {} is larger than {} MiB",
+        escape_path(path),
+        MAX_BYTES / (1024 * 1024)
+    );
     decode_config(path, content).map(Some)
 }
 
@@ -253,6 +264,27 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(content, "User safe\n");
+    }
+
+    /// A mistake like `Include /var/log/*` must not fill the memory.
+    #[test]
+    fn a_file_has_a_maximum_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config");
+        std::fs::write(&path, "#").unwrap();
+        for is_checked in [false, true] {
+            for (size, is_ok) in [(16 * 1024 * 1024, true), (16 * 1024 * 1024 + 1, false)] {
+                let file = std::fs::OpenOptions::new().write(true).open(&path);
+                file.unwrap().set_len(size).unwrap();
+                let content = read_config_file(&path, is_checked, false);
+                assert_eq!(content.is_ok(), is_ok, "{size}");
+                if let Err(error) = content {
+                    let error = format!("{error:#}");
+                    assert!(error.contains("16 MiB"), "{error}");
+                    assert!(error.contains("config"), "{error}");
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

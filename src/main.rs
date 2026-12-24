@@ -51,6 +51,7 @@ use app::{
 /// 3. SSH compatibility mode (single host)
 #[tokio::main]
 async fn main() -> ExitCode {
+    bssh::utils::descriptors::keep_from_children();
     bssh::utils::diagnostics::allow_leaving_workers();
     let result = run().await;
     // The end of the runtime waits for a last message without a limit.

@@ -22,6 +22,7 @@ pub mod pool;
 pub mod security_key;
 pub mod session_policy;
 pub mod ssh_config;
+pub mod tokens;
 pub mod tokio_client;
 
 #[cfg(target_os = "macos")]
