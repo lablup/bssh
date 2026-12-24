@@ -407,7 +407,7 @@ Host effective-target
             SessionPurpose::Bulk,
         );
 
-        let bastion = chain.connection_config_for_jump_host("bastion");
+        let bastion = chain.connection_config_for_jump_host("bastion", None);
         assert_eq!(bastion.bind_address.as_deref(), Some("127.0.0.2"));
         assert_eq!(bastion.selected_ip_qos(), IpQosValue::Class(0x20));
         let destination = chain.destination_connection_config();
@@ -450,7 +450,7 @@ Host effective-target
         );
         assert_eq!(
             fixed_chain
-                .connection_config_for_jump_host("fixed-bastion")
+                .connection_config_for_jump_host("fixed-bastion", None)
                 .bind_address
                 .as_deref(),
             Some("127.0.0.4")

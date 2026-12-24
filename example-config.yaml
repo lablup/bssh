@@ -3,7 +3,8 @@
 # USER FIELD BEHAVIOR:
 # - 'user' in defaults/cluster applies to DESTINATION nodes only
 # - For jump hosts, specify username in jump_host string: user@jumphost:port
-# - If no username in jump_host, your current local username ($USER) is used
+# - If no username in jump_host, the User that ssh_config gives the jump host is
+#   used, else your current local username ($USER)
 #
 # Example:
 #   user: admin              # Used for destination nodes
@@ -50,7 +51,8 @@ clusters:
   # Example: Cluster behind a jump host/bastion
   # IMPORTANT: 'user' field applies to DESTINATION nodes only.
   # For jump host authentication, specify username in jump_host string: user@host:port
-  # If no username is specified in jump_host, your current local username is used.
+  # If no username is specified in jump_host, the User that ssh_config gives the jump
+  # host is used, else your current local username.
   internal:
     nodes:
       - host: internal1.private

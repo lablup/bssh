@@ -421,7 +421,7 @@ results/
 
 **pdsh**: Specify remote username
 
-**bssh Native**: `-l <user>` or `--user <user>`
+**bssh Native**: `-l <user>` or `--login <user>`
 
 **pdsh Compat**: `-l <user>`
 
@@ -433,6 +433,8 @@ pdsh -w hosts -l admin "command"
 # Alternative: user@host syntax
 pdsh -w admin@host1,admin@host2 "command"
 ```
+
+The user applies to the hosts given with `-w`, not to jump hosts from `ProxyJump` or `jump_host`.
 
 **Examples**:
 ```bash

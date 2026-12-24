@@ -67,7 +67,7 @@ fn jump_connect_timeout_configured(
         || target_config.connect_timeout.is_some()
         || jump_hosts.iter().any(|hop| {
             chain
-                .connection_config_for_jump_host(&hop.host)
+                .connection_config_for_jump_host(&hop.host, hop.user.as_deref())
                 .connect_timeout
                 .is_some()
         })
@@ -1000,7 +1000,7 @@ Host effective-alpha
             SessionPurpose::Bulk,
         );
 
-        let bastion = chain.connection_config_for_jump_host("bastion");
+        let bastion = chain.connection_config_for_jump_host("bastion", None);
         assert_eq!(bastion.bind_address.as_deref(), Some("127.0.0.2"));
         assert_eq!(bastion.bind_interface.as_deref(), Some("lo"));
         assert_eq!(bastion.session_purpose, SessionPurpose::Bulk);
@@ -1030,7 +1030,7 @@ Host effective-alpha
             None,
             SessionPurpose::Bulk,
         );
-        let manual_bastion = fixed_chain.connection_config_for_jump_host("manual-bastion");
+        let manual_bastion = fixed_chain.connection_config_for_jump_host("manual-bastion", None);
         assert_eq!(manual_bastion.bind_address.as_deref(), Some("127.0.0.4"));
         assert_eq!(manual_bastion.selected_ip_qos(), IpQosValue::Class(0x60));
         let manual_target = fixed_chain.destination_connection_config();
@@ -1279,12 +1279,19 @@ Host effective-alpha
             Duration::from_secs(600)
         );
 
-        let ssh_config = crate::ssh::SshConfig::parse("Host bastion\n    ConnectTimeout 5\n")
-            .expect("valid ssh_config");
+        let ssh_config = crate::ssh::SshConfig::parse(
+            "Host bastion\n    ConnectTimeout 5\nMatch user slow\n    ConnectTimeout 6\n",
+        )
+        .expect("valid ssh_config");
         let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
         let target = resolver.resolve_for_host("target");
         let plain = vec![JumpHost::new("plain".to_string(), None, None)];
         let bastion = vec![JumpHost::new("bastion".to_string(), None, None)];
+        let slow = vec![JumpHost::new(
+            "plain".to_string(),
+            Some("slow".into()),
+            None,
+        )];
         let chain = |hops: &[JumpHost]| {
             build_interactive_jump_chain(
                 hops.to_vec(),
@@ -1310,6 +1317,12 @@ Host effective-alpha
         assert!(jump_connect_timeout_configured(
             &chain(&bastion),
             &bastion,
+            &target,
+            None
+        ));
+        assert!(jump_connect_timeout_configured(
+            &chain(&slow),
+            &slow,
             &target,
             None
         ));

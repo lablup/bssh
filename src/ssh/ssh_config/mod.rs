@@ -17,6 +17,7 @@
 //! This module provides functionality to parse SSH configuration files, resolve host-specific
 //! configurations, and provide a clean API for SSH connection setup.
 
+use crate::jump::JumpHost;
 use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
@@ -200,8 +201,9 @@ impl SshConfig {
     ///
     /// The resolver visits this block before configuration-file blocks, so
     /// accepted command-line options have CLI precedence without bypassing
-    /// the parser's validation or first-obtained merge rules. A `HostKeyAlias`
-    /// among them means the destination, so jump hosts do not use it.
+    /// the parser's validation or first-obtained merge rules. `HostName`, `User`,
+    /// `Port` and `HostKeyAlias` among them mean the destination, so jump hosts
+    /// do not use them.
     pub fn apply_cli_options(&mut self, options: &[String]) -> Result<()> {
         if let Some(overlay) = parser::parse_cli_options(options, &mut self.reported_diagnostics)? {
             self.hosts.insert(0, overlay);
@@ -520,19 +522,46 @@ impl SshConfig {
 
     /// Find configuration for a host that is used as a jump host.
     ///
-    /// `-o HostKeyAlias` means the destination, so only an alias from the
-    /// configuration files counts here.
-    pub(crate) fn find_host_config_for_jump_host(&self, hostname: &str) -> SshHostConfig {
-        let is_alias_of_destination =
-            |block: &SshHostConfig| block.from_command_line && block.host_key_alias.is_some();
-        if !self.hosts.iter().any(is_alias_of_destination) {
-            return self.find_host_config(hostname);
+    /// `HostName`, `User`, `Port` and `HostKeyAlias` on the command line mean the
+    /// destination, so only values from the configuration files count here.
+    /// `user` is the one of the jump specification. As with `ssh -l`, it selects
+    /// `Match user` blocks. It does not replace the `User` of the result.
+    pub(crate) fn find_host_config_for_jump_host(
+        &self,
+        hostname: &str,
+        user: Option<&str>,
+    ) -> SshHostConfig {
+        let names_destination = |block: &SshHostConfig| {
+            block.from_command_line
+                && (block.hostname.is_some()
+                    || block.user.is_some()
+                    || block.port.is_some()
+                    || block.host_key_alias.is_some())
+        };
+        if !self.hosts.iter().any(names_destination) {
+            return self.find_host_config_with_user(hostname, user);
         }
         let mut hosts = self.hosts.clone();
         for block in hosts.iter_mut().filter(|block| block.from_command_line) {
+            block.hostname = None;
+            block.user = None;
+            block.port = None;
             block.host_key_alias = None;
         }
-        resolver::find_host_config(&hosts, hostname)
+        resolver::find_host_config_with_user(&hosts, hostname, user)
+    }
+
+    /// The configuration of a jump host, and the address, user and port to connect
+    /// to. What the specification `hop` names wins over the configuration files.
+    pub(crate) fn resolve_hop(&self, hop: &JumpHost) -> (SshHostConfig, JumpHost) {
+        let config = self.find_host_config_for_jump_host(&hop.host, hop.user.as_deref());
+        let endpoint = JumpHost::with_ssh_key(
+            resolver::effective_hostname(&config, &hop.host),
+            hop.user.clone().or_else(|| config.user.clone()),
+            hop.port.or(config.port),
+            hop.ssh_key.clone(),
+        );
+        (config, endpoint)
     }
 
     /// Find configuration for a destination with an explicit remote user.
@@ -619,7 +648,9 @@ impl SshConfig {
     /// Resolve jump host parameters from an SSH config Host alias.
     ///
     /// This method looks up a Host alias in the SSH config and extracts
-    /// the connection parameters needed for a jump host connection.
+    /// the connection parameters needed for a jump host connection. `HostName`,
+    /// `User` and `Port` from [`Self::apply_cli_options`] mean the destination
+    /// and are not used.
     ///
     /// # Arguments
     /// * `host_alias` - The Host alias to look up (e.g., "bastion" from `Host bastion`)
@@ -645,13 +676,10 @@ impl SshConfig {
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>, Option<u16>, Option<String>)> {
-        let config = self.find_host_config(host_alias);
+        let config = self.find_host_config_for_jump_host(host_alias, None);
 
         // Get the effective hostname (HostName directive or the alias itself)
-        let hostname = config
-            .hostname
-            .clone()
-            .unwrap_or_else(|| host_alias.to_string());
+        let hostname = resolver::effective_hostname(&config, host_alias);
 
         // If no configuration was found (empty config), return None
         // This happens when the alias doesn't match any Host pattern
@@ -662,9 +690,11 @@ impl SshConfig {
         {
             // Check if there's at least a matching host pattern
             // If not, this alias doesn't exist in SSH config
+            // The block of the command line is not part of it
             let has_matching_pattern = self
                 .hosts
                 .iter()
+                .filter(|h| !h.from_command_line)
                 .any(|h| h.host_patterns.iter().any(|p| p == host_alias || p == "*"));
 
             if !has_matching_pattern {
@@ -691,26 +721,17 @@ impl SshConfig {
     ///
     /// # Returns
     /// A tuple of (connection_string, optional_ssh_key_path) where:
-    /// - `connection_string` is in format `[user@]hostname[:port]`
+    /// - `connection_string` is in format `[user@]hostname[:port]`, with an IPv6
+    ///   address in brackets
     /// - `optional_ssh_key_path` is the first IdentityFile if specified
     pub fn resolve_jump_host_connection(
         &self,
         host_alias: &str,
     ) -> Option<(String, Option<String>)> {
         let (hostname, user, port, identity_file) = self.resolve_jump_host(host_alias)?;
+        let connection = JumpHost::new(hostname, user, port).to_connection_string();
 
-        let mut conn_str = String::new();
-        if let Some(u) = user {
-            conn_str.push_str(&u);
-            conn_str.push('@');
-        }
-        conn_str.push_str(&hostname);
-        if let Some(p) = port {
-            conn_str.push(':');
-            conn_str.push_str(&p.to_string());
-        }
-
-        Some((conn_str, identity_file))
+        Some((connection, identity_file))
     }
 }
 
@@ -1327,7 +1348,7 @@ mod tests {
             assert_eq!(marked(true), ["destination"]);
             assert_eq!(marked(false), ["own", "own"], "one for each pass");
             for (host, own) in [("bastion", Some("own")), ("target", None)] {
-                let hop = config.find_host_config_for_jump_host(host);
+                let hop = config.find_host_config_for_jump_host(host, None);
                 assert_eq!(hop.host_key_alias.as_deref(), own, "{host}");
                 assert_eq!(hop.server_alive_interval, Some(5), "{host}");
                 assert!(!hop.from_command_line);
