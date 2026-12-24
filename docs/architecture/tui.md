@@ -150,7 +150,7 @@ When ERROR or WARN level logs occur during TUI mode execution, the log messages 
 
 Messages that bssh writes for the user with `diagnosticln!` do not go through tracing. `HeldFromTerminal` in `src/utils/diagnostics.rs` keeps them off the terminal while the TUI draws, and prints them when it leaves the screen, also for a password prompt. With `-E`, or if standard error is not a terminal, they are written at once. The banner of a server takes the same way with `write_banner`, but goes to standard error also with `-E`, as in OpenSSH.
 
-`init_logging` also writes every log message through `diagnostics.rs`, so the same rule decides where it goes: to standard error, unless the TUI has the screen at that moment. No code predicts whether a run will open the TUI. Messages for the user are all kept until the TUI ends, but of the log only the last `BSSH_TUI_LOG_MAX_ENTRIES` lines (at most 4 MiB), with a note about the number of older ones.
+`init_logging` also writes every log message through `diagnostics.rs`, so the same rule decides where it goes: to standard error, unless the TUI has the screen at that moment. No code predicts whether a run will open the TUI. Messages for the user are all kept until the TUI ends, but of the log only the last `BSSH_TUI_LOG_MAX_ENTRIES` lines (at most 4 MiB), with a note about the number of older ones. A question on the terminal keeps the log back in the same way. The thread `bssh-log` decides this when it writes a line, and not the task that logs it: this thread holds the lock while the terminal takes no output, and a task that waits for the lock could not be ended with Ctrl+C. If the process exits while the question is open, the lines are printed then.
 
 **Architecture:**
 

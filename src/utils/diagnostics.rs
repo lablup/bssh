@@ -35,7 +35,7 @@ use crate::ssh::ssh_config::diagnostic::escape_field;
 
 mod queue;
 
-use queue::Wait;
+use queue::{Kind, Wait};
 pub(crate) use queue::{abandon_rest, hold_writers, release_writers};
 
 static LOG_FILE: Mutex<Option<Arc<File>>> = Mutex::new(None);
@@ -63,6 +63,16 @@ struct Held {
 }
 
 impl Held {
+    /// Keep a line, or return `false` if it may appear now.
+    fn keep(&mut self, kind: Kind, line: &[u8]) -> bool {
+        match kind {
+            Kind::Log => self.push_log(line),
+            Kind::Message if self.screens > 0 => self.lines.push_back((false, line.to_vec())),
+            Kind::Message => return false,
+        }
+        true
+    }
+
     fn push_log(&mut self, line: &[u8]) {
         self.lines.push_back((true, line.to_vec()));
         self.log_lines += 1;
@@ -92,16 +102,6 @@ impl Held {
         }
         bytes
     }
-}
-
-/// Keep a line of the log while something else draws on the terminal that would
-/// get it. Returns whether that is so.
-fn hold_log(line: &[u8]) -> bool {
-    if has_log_file() || !io::stderr().is_terminal() {
-        return false;
-    }
-    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-    held.as_mut().map(|held| held.push_log(line)).is_some()
 }
 
 /// Select whether non-error diagnostics should be suppressed.
@@ -190,29 +190,30 @@ pub fn has_log_file() -> bool {
 /// Nobody may read standard error, and then this never returns. The caller waits,
 /// but with [`allow_leaving_workers`] no other task of the runtime does, and
 /// [`release_writers`] ends the wait.
-fn write(bytes: &[u8], wait: Wait) -> io::Result<()> {
+fn write(kind: Kind, bytes: &[u8], wait: Wait) -> io::Result<()> {
     if MAY_LEAVE_WORKER.load(Ordering::Relaxed) {
         let destination = LOG_FILE
             .lock()
             .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?
             .clone();
-        if let Some(result) = write_on_thread(destination, bytes, wait) {
+        if let Some(result) = write_on_thread(destination, kind, bytes, wait) {
             return result;
         }
     }
-    write_now(bytes)
+    write_now(kind, bytes)
 }
 
 /// `None` if the caller should write the bytes itself.
 fn write_on_thread(
     destination: Option<Arc<File>>,
+    kind: Kind,
     bytes: &[u8],
     wait: Wait,
 ) -> Option<io::Result<()>> {
     if !MAY_LEAVE_WORKER.load(Ordering::Relaxed) || !may_block(destination.as_deref()) {
         return None;
     }
-    let is_written = queue::add(destination, bytes, wait)?;
+    let is_written = queue::add(destination, kind, bytes, wait)?;
     Some(leaving_the_worker(|| is_written.recv().unwrap_or(Ok(()))))
 }
 
@@ -260,15 +261,20 @@ fn is_regular_file(descriptor: std::os::fd::BorrowedFd<'_>) -> bool {
     })
 }
 
-fn write_now(bytes: &[u8]) -> io::Result<()> {
+fn write_now(kind: Kind, bytes: &[u8]) -> io::Result<()> {
     let destination = LOG_FILE
         .lock()
         .map_err(|_| io::Error::other("diagnostic log lock is poisoned"))?;
-    write_to(destination.as_deref(), bytes)
+    write_to(destination.as_deref(), kind, bytes)
 }
 
 /// Write to `file`, or to standard error.
-fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
+///
+/// Only here it is known whether something else draws on the terminal, because
+/// the line may have waited in the queue. Tasks do not look for themselves: the
+/// lock is held as long as the terminal takes no output, and Ctrl+C could not end
+/// their wait for it.
+fn write_to(file: Option<&File>, kind: Kind, bytes: &[u8]) -> io::Result<()> {
     if let Some(mut file) = file {
         file.write_all(bytes)?;
         return file.flush();
@@ -278,9 +284,8 @@ fn write_to(file: Option<&File>, bytes: &[u8]) -> io::Result<()> {
         .is_terminal()
         .then(|| HELD.lock().unwrap_or_else(PoisonError::into_inner));
     if let Some(held) = held.as_mut().and_then(|held| held.as_mut())
-        && held.screens > 0
+        && held.keep(kind, bytes)
     {
-        held.lines.push_back((false, bytes.to_vec()));
         return Ok(());
     }
     write_to_stderr(bytes, held.is_some() && terminal_is_raw())
@@ -383,6 +388,20 @@ impl Drop for HeldFromTerminal {
     }
 }
 
+/// Print the log that an open question kept, when the process exits without
+/// waiting for its answer. The TUI still has its own screen then, if it runs.
+fn print_held_log() {
+    // Whoever has the lock now waits for the terminal.
+    let Ok(mut lock) = HELD.try_lock() else {
+        return;
+    };
+    if let Some(held) = lock.take_if(|held| held.screens == 0) {
+        #[cfg(unix)]
+        restore_ctrl_c();
+        let _ = write_to_stderr(&held.into_bytes(), terminal_is_raw());
+    }
+}
+
 /// `text` of a server or a client for the terminal: only line breaks and tabs
 /// keep their effect, all other control characters are escaped.
 pub fn printable(text: &str) -> String {
@@ -400,8 +419,8 @@ pub fn printable(text: &str) -> String {
 pub(crate) fn write_banner(banner: &str) {
     let banner = printable(banner);
     let bytes = banner.as_bytes();
-    if write_on_thread(None, bytes, Wait::UntilReleased).is_none() {
-        let _ = write_to(None, bytes);
+    if write_on_thread(None, Kind::Message, bytes, Wait::UntilReleased).is_none() {
+        let _ = write_to(None, Kind::Message, bytes);
     }
 }
 
@@ -420,7 +439,7 @@ fn write_line_and_wait(arguments: fmt::Arguments<'_>, wait: Wait) {
     let mut line = String::new();
     if fmt::write(&mut line, arguments).is_ok() {
         line.push('\n');
-        let _ = write(line.as_bytes(), wait);
+        let _ = write(Kind::Message, line.as_bytes(), wait);
     }
 }
 
@@ -465,11 +484,7 @@ impl Write for DiagnosticWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let result = if hold_log(&self.buffer) {
-            Ok(())
-        } else {
-            write(&self.buffer, Wait::UntilReleased)
-        };
+        let result = write(Kind::Log, &self.buffer, Wait::UntilReleased);
         if result.is_ok() {
             self.buffer.clear();
         }
@@ -538,9 +553,11 @@ mod tests {
             max_log_lines: 2,
             ..Default::default()
         };
-        held.lines.push_back((false, b"message\n".to_vec()));
+        assert!(!held.keep(Kind::Message, b"during a question"));
+        held.screens = 1;
+        assert!(held.keep(Kind::Message, b"message\n"));
         for line in ["1\n", "2\n", "3\n"] {
-            held.push_log(line.as_bytes());
+            assert!(held.keep(Kind::Log, line.as_bytes()));
         }
         let expected = "1 older log messages are left out. Use -E FILE to keep all.\n\
                         message\n2\n3\n";
