@@ -28,6 +28,9 @@
 //! - **MainRankWithFailureCheck**: Returns the main rank's exit code if it's
 //!   non-zero, or 1 if the main rank succeeded but other nodes failed. Hybrid
 //!   approach that preserves error diagnostics while ensuring failures are noticed.
+//!
+//! - **LargestExitCode**: Returns the largest exit code of all nodes, as `pdsh -S`
+//!   does.
 
 use crate::executor::result_types::ExecutionResult;
 
@@ -65,6 +68,12 @@ pub enum ExitCodeStrategy {
     /// - When you need detailed error codes but also want to catch failures on any node
     /// - Production deployments where both diagnostics and completeness matter
     MainRankWithFailureCheck,
+
+    /// Return the largest exit code of all nodes (`--any-failure`, `pdsh -S`).
+    ///
+    /// A node without an exit status, for example because it could not be
+    /// reached, counts with [`ExecutionResult::get_exit_code`].
+    LargestExitCode,
 }
 
 impl ExitCodeStrategy {
@@ -122,6 +131,12 @@ impl ExitCodeStrategy {
                     0 // All OK
                 }
             }
+
+            Self::LargestExitCode => results
+                .iter()
+                .map(ExecutionResult::get_exit_code)
+                .max()
+                .unwrap_or(1), // Nothing ran, as for MainRank
         }
     }
 }
@@ -360,6 +375,24 @@ mod tests {
 
         let exit_code = ExitCodeStrategy::MainRankWithFailureCheck.calculate(&results, None);
         assert_eq!(exit_code, 1); // No main rank + failures → 1
+    }
+
+    #[test]
+    fn largest_exit_code_ignores_the_order_and_the_main_rank() {
+        let largest = |results: &[ExecutionResult]| {
+            let codes = [None, Some(0)]
+                .map(|main| ExitCodeStrategy::LargestExitCode.calculate(results, main));
+            assert_eq!(codes[0], codes[1]);
+            codes[0]
+        };
+        let ok = || create_success_result("ok");
+        let failed = |code| create_failure_result("failed", code);
+        assert_eq!(largest(&[ok(), failed(3), failed(2)]), 3);
+        assert_eq!(largest(&[failed(3), ok()]), 3);
+        assert_eq!(largest(&[ok(), ok()]), 0);
+        assert_eq!(largest(&[ok(), create_error_result("unreachable")]), 1);
+        assert_eq!(largest(&[create_error_result("unreachable"), failed(2)]), 2);
+        assert_eq!(largest(&[]), 1);
     }
 
     #[test]

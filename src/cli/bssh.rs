@@ -250,7 +250,8 @@ pub struct Cli {
 
     #[arg(
         long = "any-failure",
-        help = "Return largest exit code from any node (pdsh -S compatible)\nWhen enabled, returns the maximum exit code from all nodes\nUseful for build/test pipelines where any failure should be reported"
+        conflicts_with_all = ["require_all_success", "check_all_nodes"],
+        help = "Return largest exit code from any node (pdsh -S compatible)\nA node that cannot be reached counts as 1\nUseful for build/test pipelines where any failure should be reported"
     )]
     pub any_failure: bool,
 

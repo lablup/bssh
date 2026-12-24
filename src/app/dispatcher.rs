@@ -1447,6 +1447,7 @@ async fn handle_exec_command(
             jump_hosts: cli_jump_hosts.as_deref(),
             require_all_success: cli.require_all_success,
             check_all_nodes: cli.check_all_nodes,
+            any_failure: cli.any_failure,
             sudo_password,
             batch: cli.batch,
             fail_fast: cli.fail_fast,

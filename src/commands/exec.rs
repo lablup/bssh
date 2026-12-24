@@ -53,6 +53,8 @@ pub struct ExecuteCommandParams<'a> {
     pub jump_hosts: Option<&'a str>,
     pub require_all_success: bool,
     pub check_all_nodes: bool,
+    /// Return the largest exit code of all nodes.
+    pub any_failure: bool,
     pub sudo_password: Option<Arc<SudoPassword>>,
     pub batch: bool,
     pub fail_fast: bool,
@@ -221,6 +223,8 @@ async fn execute_in_mode(
         ExitCodeStrategy::RequireAllSuccess
     } else if params.check_all_nodes {
         ExitCodeStrategy::MainRankWithFailureCheck
+    } else if params.any_failure {
+        ExitCodeStrategy::LargestExitCode
     } else {
         ExitCodeStrategy::MainRank // Default in v1.2.0+
     };
