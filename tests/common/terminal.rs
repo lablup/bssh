@@ -370,9 +370,8 @@ fn reply_to(
             }
             Reply::Signal(signal) => {
                 let screen = screen.lock().unwrap();
-                let (_, pid) = screen.rsplit_once("pid=").unwrap();
-                let pid = pid.split('.').next().unwrap().parse().unwrap();
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
+                let client = client_pids(&screen).last().unwrap();
+                nix::sys::signal::kill(client, signal).unwrap();
             }
         }
     }
@@ -382,14 +381,20 @@ fn reply_to(
 /// they belong to the session of the shell for as long as they live.
 fn kill_clients(output: &str, shell: u32) {
     let session = nix::unistd::Pid::from_raw(shell as i32);
-    for line in output.split("pid=").skip(1) {
-        if let Some(Ok(pid)) = line.split('.').next().map(str::parse)
-            && let pid = nix::unistd::Pid::from_raw(pid)
-            && nix::unistd::getsid(Some(pid)) == Ok(session)
-        {
-            let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+    for client in client_pids(output) {
+        if nix::unistd::getsid(Some(client)) == Ok(session) {
+            let _ = nix::sys::signal::kill(client, Signal::SIGKILL);
         }
     }
+}
+
+/// The process IDs that clients printed when they started. The integration of
+/// systemd makes a remote shell print others, which do not end with a period.
+fn client_pids(output: &str) -> impl Iterator<Item = nix::unistd::Pid> {
+    output.split("pid=").skip(1).filter_map(|rest| {
+        let (pid, _) = rest.split_once('.')?;
+        pid.parse().ok().map(nix::unistd::Pid::from_raw)
+    })
 }
 
 /// What happens after a question appeared.
