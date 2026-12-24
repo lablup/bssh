@@ -592,6 +592,9 @@ impl Name {
     }
 }
 
+/// A wildcard with the hosts that it means at least.
+type Wildcard = (&'static str, fn(&Name) -> bool);
+
 /// The query of the pdsh mode, a run of it and a run of bssh use the same hosts for
 /// any lists, on the command line and in files. They are those that the patterns
 /// leave, and a jump host has a connection only for a host behind it.
@@ -644,8 +647,7 @@ async fn the_query_shows_the_hosts_that_are_contacted() {
     }
     setup.ssh_config(&format!("{config}Host *\n  User tester"));
     let find = |text: &str| names.iter().find(|name| name.text == text).unwrap();
-    // Each with the hosts that it means at least.
-    let wildcards: [(&str, fn(&Name) -> bool); 8] = [
+    let wildcards: [Wildcard; 8] = [
         ("node*", |name| name.host.starts_with("node")),
         ("*1", |_| true),
         ("db?", |name| name.host.starts_with("db")),
@@ -798,7 +800,36 @@ async fn a_condition_of_an_excluded_host_that_is_not_known_does_not_count() {
         let run = setup.run(&args).await;
         assert_eq!(run.contacted, ["b1"], "{negation}: {run}");
         assert!(!setup.work.root.join("ran").exists(), "{negation}");
+        let warning = "may not leave out other names of these hosts: a1. ";
+        assert!(run.stderr.contains(warning), "{negation}: {run}");
     }
+
+    // Another host needs the same command, so its result is known.
+    setup.ssh_config(&format!(
+        "Match originalhost a1,alias exec \"echo >> ran\"\n  Port {port}\n\
+         Host b1\n  Port {other_port}\n\
+         Host *\n  Port 1\n  HostName 127.0.0.1\n  User tester"
+    ));
+    let args = ["-H", "a1,alias,b1", "--exclude", "a1", "true"];
+    let run = setup.run(&args).await;
+    assert_eq!(run.contacted, ["b1"], "{run}");
+    assert!(!run.stderr.contains("may not leave out"), "{run}");
+    let count = std::fs::read(setup.work.root.join("ran")).unwrap().len();
+    assert_eq!(count, 1, "{run}");
+
+    // An error in the settings of a host that is left out does not stop the run.
+    setup.ssh_config(&format!(
+        "Host a1\n  ForwardAgent ${{MISSING}}\n\
+         Host a1 alias\n  Port {port}\n\
+         Host b1\n  Port {other_port}\n\
+         Host *\n  HostName 127.0.0.1\n  User tester"
+    ));
+    let run = setup.run(&["-H", "a1,b1", "--exclude", "a1", "true"]).await;
+    assert_eq!(run.contacted, ["b1"], "{run}");
+    assert!(
+        run.stderr.contains("may not leave out other names"),
+        "{run}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -839,6 +870,41 @@ async fn no_mode_contacts_a_host_that_is_left_out() {
             let after = setup.run(&["--version"]).await;
             assert_eq!(after.contacted, ["a1"], "TUI {args:?}");
         }
+    }
+}
+
+/// Names of files are shown without what could control the terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_in_messages_have_no_control_characters() {
+    let setup = Setup::new(&["a1"]).await;
+    setup.write("file", "data");
+    let clusters = r#"clusters: {"w\e[31m": {nodes: ["n\e[31m"]}}"#;
+    setup.write("config.yaml", clusters);
+    let port = setup.ports[0];
+    setup.ssh_config(&format!(
+        "Host user\n  HostName 127.0.0.1\n  Port {port}\n  User u\x1b[31m\n\
+         Host address\n  HostName 127.0.0.1\x1b[31m\n  Port {port}\n\
+         Host *\n  User tester"
+    ));
+    let same_login = format!("user,user:{port}");
+    for args in [
+        &["--config", "config.yaml", "list"][..],
+        &["--config", "config.yaml", "--cluster", "w\x1b[31m", "true"],
+        &["-H", "user,address", "true"],
+        &["-H", "user,address", "--stream", "both"],
+        &["-H", &same_login, "--stream", "both"],
+        &["-H", "user,address", "ping"],
+        &["-H", "user,address", "upload", "file", "/x"],
+        &["-H", "user,address", "download", "/x", "output"],
+        &["-H", "user,address", "download", "-r", "/x", "output"],
+        &["-H", "user,address", "download", "/x*", "output"],
+        &["-H", "user,address", "interactive"],
+        &["-H", "user,address", "--exclude", "user", "true"],
+    ] {
+        let run = setup.run(args).await;
+        let shown = format!("{}{}", run.stdout, run.stderr);
+        assert!(shown.contains(r"\u{1b}[31m"), "{args:?}: {run}");
+        assert!(!shown.contains('\x1b'), "{args:?}: {shown:?}");
     }
 }
 

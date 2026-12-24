@@ -15,6 +15,7 @@
 use crate::ui::Colorize;
 
 use crate::config::{Config, NodeConfig};
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 pub fn list_clusters(config: &Config) {
     if config.clusters.is_empty() {
@@ -27,7 +28,7 @@ pub fn list_clusters(config: &Config) {
         crate::outln!(
             "  {} {} ({} {})",
             "●".blue(),
-            name.bold(),
+            escape_field(name).bold(),
             cluster.nodes.len().to_string().yellow(),
             if cluster.nodes.len() == 1 {
                 "node"
@@ -37,10 +38,10 @@ pub fn list_clusters(config: &Config) {
         );
         for node_config in &cluster.nodes {
             let node_str = match node_config {
-                NodeConfig::Simple(s) => s.clone(),
-                NodeConfig::Detailed { host, .. } => host.clone(),
+                NodeConfig::Simple(s) => s,
+                NodeConfig::Detailed { host, .. } => host,
             };
-            crate::outln!("    {} {}", "•".dimmed(), node_str.dimmed());
+            crate::outln!("    {} {}", "•".dimmed(), escape_field(node_str).dimmed());
         }
     }
     crate::outln!("");

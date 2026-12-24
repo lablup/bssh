@@ -20,6 +20,7 @@
 use crate::jump::JumpHost;
 use crate::node::Node;
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -141,6 +142,15 @@ pub use rekey::{
 };
 pub use types::SshHostConfig;
 pub use unsupported::warn_unsupported_options;
+
+/// What is known about a node that is not used.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub node: Node,
+    pub settings: SshHostConfig,
+    /// Whether nothing depends on a command that has not run.
+    pub is_complete: bool,
+}
 
 /// The settings of the hosts that were evaluated so far.
 type EvaluatedHosts = OnceMap<Target, Result<Arc<SshHostConfig>, SharedError>>;
@@ -503,10 +513,9 @@ impl SshConfig {
         )
     }
 
-    /// The nodes with what ssh_config says about them if no `Match exec` applies,
-    /// and the settings of each. For nodes that are not used: no command runs, and
-    /// an error only means that nothing is known.
-    pub async fn preview_nodes(&self, nodes: Vec<Node>) -> Vec<Option<(Node, SshHostConfig)>> {
+    /// What ssh_config says about nodes that are not used: no command of `Match exec`
+    /// runs, and an error only means that nothing is known.
+    pub async fn preview_nodes(&self, nodes: Vec<Node>) -> Vec<Option<Preview>> {
         let config = self.clone();
         let count = nodes.len();
         let preview = run_blocking(move || {
@@ -519,20 +528,21 @@ impl SshConfig {
         preview.await.unwrap_or_else(|_| vec![None; count])
     }
 
-    fn preview_node(&self, node: Node, options: &[SshHostConfig]) -> Option<(Node, SshHostConfig)> {
+    fn preview_node(&self, node: Node, options: &[SshHostConfig]) -> Option<Preview> {
         let target = Target {
             host: node.config_host().to_string(),
             user: node.config_user().map(str::to_string),
             port: node.config_port(),
             ..Default::default()
         };
+        let is_unknown = Cell::new(false);
         let settings = evaluation::evaluate(
             &target,
             options,
             &self.sources,
             &self.session,
             &self.run,
-            evaluation::Commands::Skip,
+            evaluation::Commands::Skip(&is_unknown),
         )
         .ok()?;
         let destination = (
@@ -540,7 +550,11 @@ impl SshConfig {
             target.user.or_else(|| settings.user.clone()),
             target.port.or(settings.port).unwrap_or(22),
         );
-        Some((node.with_destination(destination), settings))
+        Some(Preview {
+            node: node.with_destination(destination),
+            settings,
+            is_complete: !is_unknown.get(),
+        })
     }
 
     /// The settings of a destination, with the user and port that were given for

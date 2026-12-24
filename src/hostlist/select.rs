@@ -239,6 +239,18 @@ impl HostSelector {
         })
     }
 
+    /// A message about excluded hosts whose settings are not known.
+    pub fn unknown_hosts(&self, hosts: &[Node]) -> Option<String> {
+        let names: Vec<_> = hosts.iter().map(Node::given_name).collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "{} may not leave out other names of these hosts: {}. Their settings in ssh_config have an error, or depend on a 'Match exec' command, which does not run for an excluded host",
+                self.option,
+                list_of(&names)
+            )
+        })
+    }
+
     /// A message for each item that is only a part of the names of `remaining`
     /// hosts. Older versions left these out too.
     pub fn similar_hosts(&self, remaining: &[&Node]) -> Vec<String> {

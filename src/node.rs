@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -235,7 +236,10 @@ impl Node {
     /// [`Self::label`], but `user@address` if the address is enough.
     pub fn label_with_user(&self) -> String {
         let label = self.label.clone();
-        label.unwrap_or_else(|| format!("{}@{}", self.username, self.host))
+        label.unwrap_or_else(|| {
+            let (user, host) = (escape_field(&self.username), escape_field(&self.host));
+            format!("{user}@{host}")
+        })
     }
 
     /// Give nodes with the same address a label with the port, and also with the
@@ -255,9 +259,12 @@ impl Node {
         for node in nodes {
             let address = node.host.to_lowercase();
             node.label = if addresses[&address] == 1 {
-                None
+                match escape_field(&node.host) {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(escaped) => Some(escaped),
+                }
             } else if ports[&(address.clone(), node.port)] == 1 {
-                Some(node.address())
+                Some(escape_field(&node.address()).into_owned())
             } else if logins[&(address, node.port, node.username.clone())] == 1 {
                 Some(node.to_string())
             } else {
@@ -341,12 +348,15 @@ impl Node {
     }
 }
 
+/// For messages. A name comes from a configuration file or an argument, and must not
+/// control the terminal.
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if is_ipv6_address(&self.host) {
-            write!(f, "{}@[{}]:{}", self.username, self.host, self.port)
+        let (user, host) = (escape_field(&self.username), escape_field(&self.host));
+        if is_ipv6_address(&host) {
+            write!(f, "{user}@[{host}]:{}", self.port)
         } else {
-            write!(f, "{}@{}:{}", self.username, self.host, self.port)
+            write!(f, "{user}@{host}:{}", self.port)
         }
     }
 }
@@ -354,6 +364,19 @@ impl fmt::Display for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_cannot_control_the_terminal() {
+        let node = Node::new("h\u{1b}[31m".into(), 22, "u\u{7}".into());
+        let escaped = r"u\u{7}@h\u{1b}[31m";
+        assert_eq!(node.to_string(), format!("{escaped}:22"));
+        assert_eq!(node.label_with_user(), escaped);
+        for count in 1..4 {
+            let mut nodes = vec![node.clone(); count];
+            Node::tell_apart(&mut nodes);
+            assert!(!nodes[0].label().contains(char::is_control), "{count}");
+        }
+    }
 
     #[test]
     fn test_parse_host_only() {

@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -76,8 +76,7 @@ impl Created {
     }
 
     /// Both steps for an open file or directory.
-    fn check_and_add(&mut self, file: &File, remote_path: &str) -> Result<(), Error> {
-        let metadata = file.metadata()?;
+    fn check_and_add(&mut self, metadata: &Metadata, remote_path: &str) -> Result<(), Error> {
         let id = (metadata.dev(), metadata.ino());
         self.check_id(id, remote_path)?;
         self.0.insert(id, remote_path.to_string());
@@ -88,8 +87,16 @@ impl Created {
 /// Open the local file `path` for the content of a remote file with the mode
 /// `source_mode`, if the server tells it.
 pub(super) fn create_file(path: &Path, source_mode: Option<u32>) -> Result<File, Error> {
-    let file = open_file(AT_FDCWD, path.as_os_str(), path, source_mode)?;
-    file.set_len(0).map_err(at_path(path.display()))?;
+    let (file, metadata) = open_file(AT_FDCWD, path.as_os_str(), path, source_mode)?;
+    empty(file, &metadata, path)
+}
+
+/// Remove the content of `file`.
+fn empty(file: File, metadata: &Metadata, shown: &Path) -> Result<File, Error> {
+    // Most files are new.
+    if metadata.len() > 0 {
+        file.set_len(0).map_err(at_path(shown.display()))?;
+    }
     Ok(file)
 }
 
@@ -124,7 +131,7 @@ impl LocalTree {
         }
         let mut created = Created::default();
         let (root, final_mode) = make_directory(AT_FDCWD, path.as_os_str(), &path, source_mode)?;
-        created.check_and_add(&root, remote_path)?;
+        created.check_and_add(&root.metadata()?, remote_path)?;
         let current = root.try_clone()?;
         Ok(Self {
             path,
@@ -167,7 +174,8 @@ impl LocalTree {
         let relative = relative.join(name);
         let shown = self.path.join(&relative);
         let (directory, final_mode) = make_directory(parent.as_fd(), name, &shown, source_mode)?;
-        self.created.check_and_add(&directory, remote_path)?;
+        self.created
+            .check_and_add(&directory.metadata()?, remote_path)?;
         self.final_modes
             .extend(final_mode.map(|mode| (relative.clone(), mode)));
         Ok(relative)
@@ -182,11 +190,10 @@ impl LocalTree {
     ) -> Result<File, Error> {
         let (parent, relative) = &self.current;
         let shown = self.path.join(relative).join(name);
-        let file = open_file(parent.as_fd(), name, &shown, source_mode)?;
+        let (file, metadata) = open_file(parent.as_fd(), name, &shown, source_mode)?;
         // Before the content of another remote file is gone.
-        self.created.check_and_add(&file, remote_path)?;
-        file.set_len(0).map_err(at_path(shown.display()))?;
-        Ok(file)
+        self.created.check_and_add(&metadata, remote_path)?;
+        empty(file, &metadata, &shown)
     }
 
     /// Take away the access that directories had only until all is in them.
@@ -251,7 +258,7 @@ fn open_file(
     name: &OsStr,
     shown: &Path,
     source_mode: Option<u32>,
-) -> Result<File, Error> {
+) -> Result<(File, Metadata), Error> {
     // The owner can write to it, or the next download would fail.
     let mode = source_mode.map_or(0o666, |mode| mode & 0o777) | 0o200;
     // Without waiting for the reader of a pipe.
@@ -261,7 +268,7 @@ fn open_file(
     if !metadata.is_file() {
         return Err(Error::NotRegularFile(shown.display().to_string()));
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 fn open_directory(directory: BorrowedFd<'_>, name: &OsStr, shown: &Path) -> Result<File, Error> {

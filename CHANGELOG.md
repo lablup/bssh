@@ -246,6 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A transfer of a directory whose list has no end stops with an error. It did not end (#417).
 - Files without a size, such as those in `/proc`, are downloaded completely. The local file was empty, and the download was reported as a success (#417).
 - **`--exclude` and `-x` leave out a host under all its names.** With `-w a1,a2 -x a1`, the command ran on `a2` also if ssh_config gives both names the same address and port. A warning lists such hosts. Other forms of an address, such as `127.1`, and names with a dot at the end are recognized (#417).
+- Control characters in the names of hosts, users and clusters are shown in an escaped form (#417).
 - A warning lists hosts that a wildcard such as `'*2'` leaves out only because of their port or user. `--filter Alice@host` does not mean `alice@host` any more (#417).
 - `-q` of the pdsh mode prints exactly the hosts that a run uses. It resolved them on its own, and could leave out hosts that the run did not (#417).
 - A host that is named twice in the same way is used once. `-`, `-host` and `/regex/` in a list are errors instead of names, and so is port 0 (#417).

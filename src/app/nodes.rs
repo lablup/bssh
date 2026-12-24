@@ -357,22 +357,31 @@ async fn select_nodes(
     // What `--exclude` means among the others, too: a pattern for a host that the
     // filter has left out is no mistake, and an excluded host can have another name.
     let mut excluded_hosts = Vec::new();
+    // Excluded hosts whose other names may not be found.
+    let mut unknown_hosts = Vec::new();
     if let Some(exclude) = &mut exclude {
         let unresolved = nodes.iter().filter(|node| !node.is_resolved()).cloned();
         let previews = ssh_config.preview_nodes(unresolved.collect()).await;
         let mut previews = previews.into_iter();
         for (index, node) in nodes.iter().enumerate() {
-            let (node, settings) = if !node.is_resolved() {
+            let (node, settings, is_complete) = if !node.is_resolved() {
                 match previews.next().flatten() {
-                    Some(preview) => preview,
+                    Some(preview) => (preview.node, preview.settings, preview.is_complete),
+                    None if is_excluded[index] => {
+                        unknown_hosts.push(node.clone());
+                        continue;
+                    }
                     None => continue,
                 }
             } else if is_excluded[index] {
-                (node.clone(), ssh_config.find_node_config(node))
+                (node.clone(), ssh_config.find_node_config(node), true)
             } else {
                 continue;
             };
             is_excluded[index] |= exclude.means(&node);
+            if is_excluded[index] && !is_complete {
+                unknown_hosts.push(node.clone());
+            }
             if is_excluded[index] {
                 let is_one_user = exclude.means_one_user(&node);
                 excluded_hosts.push((node, is_one_user, way(index, &settings)));
@@ -417,6 +426,9 @@ async fn select_nodes(
         "All {kept} hosts were excluded"
     );
     if let Some(exclude) = &given.exclude {
+        if let Some(message) = exclude.unknown_hosts(&unknown_hosts) {
+            bssh::warningln!("Warning: {message}");
+        }
         let remaining: Vec<_> = left.iter().map(|(_, node)| node).collect();
         for message in exclude.similar_hosts(&remaining) {
             bssh::warningln!("Warning: {message}");

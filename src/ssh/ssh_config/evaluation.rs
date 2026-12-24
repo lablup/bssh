@@ -20,6 +20,7 @@
 //! tokens. The files are parsed once, a host is evaluated once, and a `Match
 //! exec` command runs once.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic};
@@ -139,11 +140,12 @@ impl Target {
 }
 
 /// Whether a `Match exec` command may run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Commands {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Commands<'a> {
     Run,
-    /// Without a result that is known already, the block does not apply.
-    Skip,
+    /// Without a result that is known already, the block does not apply, and the
+    /// flag is set.
+    Skip(&'a Cell<bool>),
 }
 
 /// Evaluate `sources` for `target`. `options` are the blocks of the command line
@@ -154,7 +156,7 @@ pub(super) fn evaluate(
     sources: &[ConfigSource],
     session: &SessionContext,
     run: &RunResults,
-    commands: Commands,
+    commands: Commands<'_>,
 ) -> Result<SshHostConfig> {
     let mut config = SshHostConfig {
         proxy_jump: target.previous_jump_host.clone(),
@@ -208,7 +210,7 @@ struct Evaluation<'a> {
     given_user: Option<String>,
     session: &'a SessionContext,
     run: &'a RunResults,
-    commands: Commands,
+    commands: Commands<'a>,
     /// The settings obtained so far.
     config: SshHostConfig,
     /// The name of the host in the final pass.
@@ -362,8 +364,11 @@ impl Evaluation<'_> {
         if let Some(result) = self.session.exec_results.get(&expanded) {
             return Ok(Some(*result));
         }
-        if self.commands == Commands::Skip {
-            return Ok(None);
+        if let Commands::Skip(is_unknown) = self.commands {
+            // Another host may have needed it.
+            let result = self.run.commands.known(&expanded).and_then(Result::ok);
+            is_unknown.set(is_unknown.get() || result.is_none());
+            return Ok(result);
         }
         let result = self.run.commands.get_or_compute(expanded.clone(), || {
             execute_match_command(&expanded).map_err(SharedError::from)
