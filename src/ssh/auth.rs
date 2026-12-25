@@ -563,7 +563,7 @@ impl AuthContext {
             .clone()
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
-        let use_keychain = self.use_keychain;
+        let use_keychain = self.use_keychain || self.policy.use_keychain;
         #[cfg(not(target_os = "macos"))]
         let use_keychain = false;
         #[cfg(not(target_os = "windows"))]
@@ -715,7 +715,7 @@ impl AuthContext {
             .clone()
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
-        let use_keychain = self.use_keychain;
+        let use_keychain = self.use_keychain || self.policy.use_keychain;
         #[cfg(not(target_os = "macos"))]
         let use_keychain = false;
         let allow_passphrase_prompt = !self.policy.batch_mode;

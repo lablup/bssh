@@ -172,6 +172,7 @@ fn test_pty_config_clone() {
         enable_mouse: true,
         timeout: Duration::from_secs(1),
         escape_char: Default::default(),
+        first_input: None,
     };
 
     let config2 = config1.clone();

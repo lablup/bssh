@@ -2725,7 +2725,9 @@ Downloads all files matching app*.log from /var/log/ on each node
 Start interactive mode with all nodes:
 .B bssh --cluster production interactive
 .RS
-Opens an interactive shell session with all nodes in multiplex mode
+Opens an interactive shell session with all nodes in multiplex mode.
+The shells use the ssh_config options of each host, such as SendEnv, SetEnv, ForwardAgent and LocalCommand.
+RemoteCommand, SessionType, RequestTTY and StdinNull do not apply to them.
 .RE
 
 .TP

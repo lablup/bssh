@@ -26,6 +26,7 @@ use crate::pty::PtyManager;
 use super::super::interactive_signal::{
     TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
 };
+use super::connection::PtyConnection;
 use super::types::{InteractiveCommand, InteractiveResult};
 
 /// The first error has the type and the reason, all have been shown.
@@ -53,7 +54,7 @@ impl InteractiveCommand {
 
     /// A session with one host, whose bytes go to the remote terminal and back
     /// unchanged.
-    pub(super) async fn execute_with_pty(mut self) -> Result<InteractiveResult> {
+    pub(super) async fn execute_with_pty(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
         let ssh_compatible = self.session_policy.is_some();
 
@@ -65,17 +66,22 @@ impl InteractiveCommand {
         // from the end of a remote shell.
         let node = self.select_nodes_to_connect()?.into_iter().next();
         let node = node.context("No host to connect to")?;
-        let (client, channel, agent_forwarding_lease) =
-            self.connect_to_node_pty(node.clone()).await?;
+        let PtyConnection {
+            client,
+            channel,
+            agent_forwarding_lease,
+            policy,
+        } = self.connect_to_node_pty(node.clone()).await?;
         if !ssh_compatible {
             crate::outln!("✓ Connected to {}", node.to_string().green());
         }
 
         let mut session_config = self.pty_config.clone();
-        if let Some(policy) = self.session_policy.take() {
+        if let Some(policy) = policy {
             session_config.environment = policy.environment;
             session_config.escape_char = policy.escape_char;
         }
+        session_config.first_input = self.work_dir.as_ref().map(|dir| format!("cd {dir}\n"));
 
         // Create raw stream manager and sessions. PtyConfig::disable_pty only
         // controls remote PTY/resize requests, not byte-transparent I/O.

@@ -1740,6 +1740,8 @@ bssh --cluster staging interactive --work-dir /var/www
 bssh --cluster production --server-alive-interval 30 --server-alive-count-max 5 interactive
 ```
 
+The shells use the ssh_config options of each host, such as `SendEnv`, `SetEnv`, `ForwardAgent` and `LocalCommand`, as `bssh host` does. `RemoteCommand`, `SessionType`, `RequestTTY` and `StdinNull` do not apply to them.
+
 #### Interactive Mode Configuration
 
 Interactive mode can be configured in your `config.yaml` file with both global and per-cluster settings. CLI arguments always override configuration file settings.

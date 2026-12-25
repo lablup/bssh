@@ -45,6 +45,8 @@ pub struct SshAuthenticationPolicy {
     pub security_key_provider: Option<String>,
     /// `AddKeysToAgent`: whether keys read from files go to the agent.
     pub add_keys_to_agent: AddKeysToAgent,
+    /// `UseKeychain`: whether the macOS Keychain has the passphrases of keys.
+    pub use_keychain: bool,
     /// `HostKeyAlias`, which keyboard-interactive prompts show as the host.
     pub host_key_alias: Option<String>,
 }
@@ -70,6 +72,7 @@ impl Default for SshAuthenticationPolicy {
             pubkey_accepted_algorithms: Some(super::algorithms::default_pubkey_algorithms()),
             security_key_provider: None,
             add_keys_to_agent: AddKeysToAgent::default(),
+            use_keychain: false,
             host_key_alias: None,
         }
     }

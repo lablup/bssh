@@ -57,6 +57,8 @@ pub struct PtyConfig {
     pub timeout: Duration,
     /// Introduces the commands for bssh itself, such as `~.`
     pub escape_char: crate::ssh::EscapeChar,
+    /// What the shell gets before the input of the user.
+    pub first_input: Option<String>,
 }
 
 impl Default for PtyConfig {
@@ -75,6 +77,7 @@ impl Default for PtyConfig {
             enable_mouse: false,
             timeout: Duration::from_millis(DEFAULT_PTY_TIMEOUT_MS),
             escape_char: crate::ssh::EscapeChar::default(),
+            first_input: None,
         }
     }
 }

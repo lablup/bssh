@@ -133,6 +133,12 @@ impl PtySession {
                         .await
                         .with_context(|| "Failed to request shell on SSH channel")?;
                     self.requested.push(Requested::Program("shell"));
+                    if let Some(input) = &self.config.first_input {
+                        writer
+                            .data(input.as_bytes())
+                            .await
+                            .context("Failed to send input to the shell")?;
+                    }
                 }
             }
         }

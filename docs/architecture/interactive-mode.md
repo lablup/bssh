@@ -46,6 +46,10 @@ Interactive mode provides persistent shell sessions with single-node or multiple
  - Color schemes and timestamps
  - CLI arguments override config values
 
+### Options of ssh_config
+
+`bssh host` passes its resolved `SessionPolicy`. For `bssh interactive`, `connect_to_node` and `connect_to_node_pty` ask `SshConnectionConfigResolver::interactive_policy` for the one of each node, without the options that would start something other than a shell. `LocalCommand` runs after the login, agent forwarding is requested before the shell, and the environment is sent before the shell starts. The initial directory is a `cd` that the shell gets before the first key of the user.
+
 ### Sessions That Read Lines
 
 Several hosts, and one host without a local terminal or with `-T`, get whole lines. `rustyline` blocks until it has one, so `LineReader` runs it in a thread of its own, and the session reads the output of the remote shells, SIGINT and the end of the shells meanwhile.

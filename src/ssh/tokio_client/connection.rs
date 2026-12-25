@@ -58,7 +58,7 @@ use crate::ssh::ssh_config::{
     RekeyLimit, SshHostConfig,
 };
 use crate::ssh::tokens::last_jump_host;
-use crate::ssh::{SessionPurpose, SshConfig};
+use crate::ssh::{CliTtyMode, SessionPolicy, SessionPurpose, SshConfig};
 
 /// `ExitOnForwardFailure` of a jump host if it is not set, as for `ssh -W`, with
 /// which OpenSSH connects one.
@@ -780,6 +780,7 @@ impl SshConnectionConfigResolver {
                     } else {
                         AddKeysToAgent::default()
                     },
+                    use_keychain: config.use_keychain.unwrap_or(false),
                     host_key_alias: None,
                 }
             })
@@ -903,6 +904,33 @@ impl SshConnectionConfigResolver {
             .with_auth_policy(auth_policy)
             .with_forwarding_plan(forwarding_plan)
             .with_rekey_limit(rekey_limit)
+    }
+
+    /// The policy for a shell on `node` that `bssh interactive` asks for. The
+    /// options that would start something else, or no session, do not apply to
+    /// it. `connection` has the settings of the node from this resolver.
+    pub(crate) fn interactive_policy(
+        &self,
+        node: &Node,
+        connection: &SshConnectionConfig,
+    ) -> anyhow::Result<SessionPolicy> {
+        let mut config = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.find_node_config(node))
+            .unwrap_or_default();
+        config.remote_command = None;
+        config.session_type = None;
+        config.stdin_null = None;
+        config.request_tty = None;
+        SessionPolicy::resolve_with_jump_spec(
+            &config,
+            node,
+            None,
+            CliTtyMode::Default,
+            true,
+            connection.jump_hosts_for_tokens(),
+        )
     }
 
     /// Warn about unimplemented ssh_config options in effect for `nodes` and
