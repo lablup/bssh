@@ -35,7 +35,7 @@ use super::once_map::{OnceMap, SharedError};
 use super::parser::{IncludePerHost, Item, ParsedFile, Parser, check_include_limits};
 use super::pattern::{Case, matches_pattern_list};
 use super::resolver::{canonicalization_requested, effective_hostname, merge_host_config};
-use super::tokens::{HostTokens, UnsetVariable, expand_user, expand_with_variables, local_user};
+use super::tokens::{HostTokens, UnsetVariable, default_user, expand_user, expand_with_variables};
 use super::types::{ConfigBlock, SshHostConfig};
 use super::{
     validate_command_line_hostname, validate_command_line_remote_user,
@@ -387,7 +387,7 @@ impl Evaluation<'_> {
 
     fn user(&self) -> &str {
         let given = self.target.user.as_deref().or(self.config.user.as_deref());
-        given.unwrap_or_else(|| local_user())
+        given.unwrap_or_else(|| default_user())
     }
 
     fn session_type(&self, command: &str) -> &str {

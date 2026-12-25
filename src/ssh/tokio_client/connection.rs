@@ -780,6 +780,7 @@ impl SshConnectionConfigResolver {
                     } else {
                         AddKeysToAgent::default()
                     },
+                    #[cfg(target_os = "macos")]
                     use_keychain: config.use_keychain.unwrap_or(false),
                     host_key_alias: None,
                 }
@@ -3771,10 +3772,7 @@ impl ClientHandler {
         };
 
         let lookup_host = super::host_verification::known_hosts_entry_name(hostname, port);
-        let local_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()));
+        let local_user = crate::config::account_name();
         let local_user_id = local_user_id();
         let local_hostname_fqdn = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
         let local_hostname = local_hostname_fqdn
@@ -3963,10 +3961,7 @@ pub(crate) async fn apply_known_hosts_command_order(
     let mut command_output = None;
     if let Some(command) = policy.known_hosts_command.as_deref() {
         let lookup_host = super::host_verification::known_hosts_entry_name(hostname, lookup_port);
-        let local_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()));
+        let local_user = crate::config::account_name();
         let local_user_id = local_user_id();
         let local_hostname_fqdn = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
         let local_hostname = local_hostname_fqdn

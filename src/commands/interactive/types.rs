@@ -156,6 +156,12 @@ impl NodeSession {
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                         self.exit_status = Some(exit_status);
                     }
+                    // Only the request for the shell has an answer.
+                    Some(russh::ChannelMsg::Failure) => {
+                        let refused = crate::ssh::tokio_client::Error::RequestRefused("shell");
+                        crate::diagnosticln!("{}: {refused}", self.node);
+                        return None;
+                    }
                     // The connection may also end without a close.
                     None | Some(russh::ChannelMsg::Close) => return None,
                     // The status may follow the end of the output.

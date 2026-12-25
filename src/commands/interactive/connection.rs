@@ -399,7 +399,7 @@ impl InteractiveCommand {
             if !matches!(policy.request, SessionRequest::Shell) {
                 anyhow::bail!("Interactive mode requires a shell session policy");
             }
-            policy.run_local_command().await?;
+            policy.run_local_command().await;
         }
 
         let channel = client
@@ -491,8 +491,9 @@ impl InteractiveCommand {
                 .await
                 .with_context(|| format!("Failed to send SSH environment variable {name}"))?;
         }
+        // `read_output` gets the answer, so that a slow host stops no other one.
         channel
-            .request_shell(false)
+            .request_shell(true)
             .await
             .context("Failed to request interactive shell")?;
 

@@ -60,6 +60,8 @@ pub struct TestServer {
     pub status: u32,
     /// Lets the command `ask` go on.
     pub answer: Arc<AtomicBool>,
+    /// Refuse every request for a shell.
+    pub refuses_shells: bool,
     /// Sent before the login.
     pub banner: Option<&'static str>,
     /// The type of the host key.
@@ -229,6 +231,7 @@ impl Default for TestServer {
             limit: None,
             status: 0,
             answer: Arc::default(),
+            refuses_shells: false,
             banner: None,
             host_key: Algorithm::Ed25519,
             files: None,
@@ -407,7 +410,11 @@ impl server::Handler for TestServer {
 
     /// A shell that does nothing and ends with its input.
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        session.channel_success(id)?;
+        if self.refuses_shells {
+            session.channel_failure(id)?;
+        } else {
+            session.channel_success(id)?;
+        }
         Ok(())
     }
 

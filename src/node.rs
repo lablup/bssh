@@ -317,12 +317,7 @@ impl Node {
         let spec = parse_node_spec(node_str)?;
 
         let given_user = spec.user.or(default_user);
-        let username = given_user.map(|s| s.to_string()).unwrap_or_else(|| {
-            std::env::var("USER")
-                .or_else(|_| std::env::var("USERNAME"))
-                .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()))
-        });
+        let username = given_user.map_or_else(get_current_username, str::to_string);
 
         Ok(Node {
             host: spec.host.to_string(),
@@ -491,10 +486,7 @@ mod tests {
         // When no user is specified, it should use current user from environment
         let node = Node::parse("example.com", None).unwrap();
         // Should not be "root" unless the current user is actually root
-        let current_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()));
+        let current_user = get_current_username();
         assert_eq!(node.username, current_user);
         // Specifically verify it doesn't default to root when we're not root
         if current_user != "root" {

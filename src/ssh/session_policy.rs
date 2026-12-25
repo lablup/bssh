@@ -16,7 +16,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::process::ExitStatus;
 
 use anyhow::{Context, Result};
 use glob::Pattern;
@@ -264,6 +263,8 @@ impl SessionPolicy {
             .remote_command
             .as_deref()
             .filter(|command| !command.eq_ignore_ascii_case("none"))
+            // As in OpenSSH, it does not count where no session is wanted.
+            .filter(|_| config.session_type.as_deref() != Some("none"))
             .map(|command| {
                 expand_tokens(
                     command,
@@ -337,22 +338,23 @@ impl SessionPolicy {
         self
     }
 
-    /// Run the configured local command once after authentication.
-    pub async fn run_local_command(&self) -> Result<()> {
+    /// Run the configured local command once after authentication. As in OpenSSH,
+    /// the session goes on if it fails, with a warning.
+    pub async fn run_local_command(&self) {
         let Some(command) = self.local_command.as_deref() else {
-            return Ok(());
+            return;
         };
-        let status = local_shell(command)
-            .status()
-            .await
-            .with_context(|| "Failed to execute LocalCommand")?;
-        ensure_local_command_success(status)
+        match local_shell(command).status().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => crate::diagnosticln!("Warning: LocalCommand failed ({status})"),
+            Err(error) => crate::diagnosticln!("Warning: cannot run LocalCommand: {error}"),
+        }
     }
 }
 
 impl TokenContext {
     fn for_node(config: &SshHostConfig, node: &Node, jump_spec: Option<&str>) -> Result<Self> {
-        let local_user = whoami::username().unwrap_or_else(|_| "user".to_string());
+        let local_user = crate::config::account_name();
         let local_home = dirs::home_dir()
             .unwrap_or_default()
             .to_string_lossy()
@@ -613,14 +615,6 @@ fn validate_shell_token_value(name: &str, value: &str) -> Result<()> {
         anyhow::bail!("Unsafe {name} value for SSH command token expansion");
     }
     Ok(())
-}
-
-fn ensure_local_command_success(status: ExitStatus) -> Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("LocalCommand exited with status {status}")
-    }
 }
 
 #[cfg(unix)]

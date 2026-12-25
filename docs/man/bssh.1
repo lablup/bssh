@@ -1362,7 +1362,8 @@ Example:
 .TP
 .B LocalCommand
 Specifies a local command to execute after successfully connecting to the remote host.
-Requires PermitLocalCommand to be enabled. Supports token substitution:
+Requires PermitLocalCommand to be enabled. If the command fails, bssh prints a warning and goes on.
+Supports token substitution:
 .RS
 .IP \[bu] 2
 .B %h

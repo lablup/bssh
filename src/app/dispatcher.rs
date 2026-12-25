@@ -540,7 +540,7 @@ async fn execute_initial_control_session(
     policy: &SessionPolicy,
     limit: Option<&TimeLimit>,
 ) -> Result<Option<u32>> {
-    policy.run_local_command().await?;
+    policy.run_local_command().await;
     if matches!(policy.request, SessionRequest::None) {
         return Ok(Some(0));
     }
@@ -742,7 +742,7 @@ async fn handle_control_master(
         if !initial_request_was_none {
             warn_about_timeout_in_background(cli);
         }
-        control.session_policy.run_local_command().await?;
+        control.session_policy.run_local_command().await;
         background_worker
             .context("-f requires the supervised SSH worker")?
             .detach(&BackgroundEvent::Detached { exit_code: 0 }, kept)
@@ -866,7 +866,7 @@ async fn run_on_own_connection(
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<i32> {
     let operation = async {
-        resolved_session.policy.run_local_command().await?;
+        resolved_session.policy.run_local_command().await;
         let kept = resolved_session
             .fork_after_authentication
             .then(|| KeptOutput::for_fork(&resolved_session.policy, cli.verbose > 0));

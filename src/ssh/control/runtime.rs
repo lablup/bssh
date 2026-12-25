@@ -259,7 +259,7 @@ mod unix {
         let Some(stream) = greet_master(path).await? else {
             return Ok(AttachOutcome::NoMaster);
         };
-        invoking_policy.run_local_command().await?;
+        invoking_policy.run_local_command().await;
         let session = async {
             match AttachedSession::open(stream, session).await? {
                 PreparedSession::NoMaster => Ok(AttachOutcome::NoMaster),
@@ -283,7 +283,7 @@ mod unix {
         let Some(stream) = greet_master(path).await? else {
             return Ok(PreparedSession::NoMaster);
         };
-        invoking_policy.run_local_command().await?;
+        invoking_policy.run_local_command().await;
         AttachedSession::open(stream, session).await
     }
 

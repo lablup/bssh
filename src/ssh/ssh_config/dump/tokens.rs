@@ -20,7 +20,7 @@ pub(super) struct TokenContext {
 
 impl TokenContext {
     pub(super) fn new(original_host: &str, config: &SshHostConfig) -> Self {
-        let local_user = whoami::username().unwrap_or_else(|_| "user".to_string());
+        let local_user = crate::config::account_name();
         let local_home = dirs::home_dir()
             .unwrap_or_default()
             .to_string_lossy()
@@ -37,7 +37,10 @@ impl TokenContext {
                 .clone()
                 .unwrap_or_else(|| original_host.to_string()),
             original_host: original_host.to_string(),
-            remote_user: config.user.clone().unwrap_or_else(|| local_user.clone()),
+            remote_user: config
+                .user
+                .clone()
+                .unwrap_or_else(crate::config::get_current_username),
             local_user,
             local_home,
             local_host,

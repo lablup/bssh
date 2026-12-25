@@ -244,7 +244,7 @@ fn session_purpose_tracks_the_resolved_pty_policy() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_command_runs_once_and_propagates_failure() {
+async fn local_command_runs_once_if_permitted() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
     let denied = SshHostConfig {
         permit_local_command: Some(false),
@@ -254,31 +254,34 @@ async fn local_command_runs_once_and_propagates_failure() {
     let policy =
         SessionPolicy::resolve(&denied, &node(), Some("true"), CliTtyMode::Default, false).unwrap();
     assert_eq!(policy.local_command, None);
-    policy.run_local_command().await.unwrap();
+    policy.run_local_command().await;
 
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("marker");
-    let mut config = SshHostConfig {
+    let config = SshHostConfig {
         permit_local_command: Some(true),
         local_command: Some(format!("printf x >> {}", marker.display())),
         ..Default::default()
     };
     let policy =
         SessionPolicy::resolve(&config, &node(), Some("true"), CliTtyMode::Default, false).unwrap();
-    policy.run_local_command().await.unwrap();
+    policy.run_local_command().await;
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+}
 
-    config.local_command = Some("exit 23".into());
-    let policy =
-        SessionPolicy::resolve(&config, &node(), Some("true"), CliTtyMode::Default, false).unwrap();
-    assert!(
-        policy
-            .run_local_command()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("23")
-    );
+/// `-N` for a host whose block has a `RemoteCommand`, such as one for tmux.
+#[test]
+fn a_configured_command_does_not_count_without_a_session() {
+    let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+    let config = SshHostConfig {
+        remote_command: Some("tmux attach".into()),
+        session_type: Some("none".into()),
+        ..Default::default()
+    };
+    let resolve =
+        |command| SessionPolicy::resolve(&config, &node(), command, CliTtyMode::Default, true);
+    assert_eq!(resolve(None).unwrap().request, SessionRequest::None);
+    assert!(resolve(Some("true")).is_err());
 }
 
 #[test]

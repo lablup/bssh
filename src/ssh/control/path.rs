@@ -50,7 +50,7 @@ impl ControlPathContext {
         Self {
             local_host,
             local_host_short,
-            local_user: whoami::username().unwrap_or_else(|_| "user".to_string()),
+            local_user: crate::config::account_name(),
             local_uid: local_uid(),
             home_dir: home_dir.into(),
             original_remote_host: remote_host.clone(),

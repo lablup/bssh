@@ -19,11 +19,17 @@
 
 use std::path::Path;
 
+#[allow(dead_code)]
+#[path = "common/client.rs"]
+mod client;
 #[path = "common/control_master.rs"]
 mod control_master;
 #[allow(dead_code)]
 #[path = "common/openssh.rs"]
 mod openssh;
+#[allow(dead_code)]
+#[path = "common/ssh_server.rs"]
+mod ssh_server;
 #[allow(dead_code)]
 #[path = "common/terminal.rs"]
 mod terminal;
@@ -33,6 +39,7 @@ mod unused_port;
 
 use control_master::{Setup, run, stderr, stdout};
 use openssh::Agent;
+use ssh_server::TestServer;
 use terminal::{RUN_CLIENT, Reply};
 
 /// What the remote shell has. The quotes keep the typed line apart from its output.
@@ -121,6 +128,56 @@ async fn a_remote_command_is_not_for_interactive_shells() {
     let output = run(client, "echo sh''ell\nexit 3\n").await;
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert!(stdout(&output).contains("\nshell\n"), "{output:?}");
+}
+
+/// The session used to wait for a shell without end, also after the input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_shell_is_an_error() {
+    let server = TestServer {
+        refuses_shells: true,
+        ..Default::default()
+    };
+    let (work, _) = client::two_hosts(server).await;
+    for args in [
+        &["a"][..],
+        &["-H", "a", "interactive"],
+        &["-H", "a,b", "interactive"],
+    ] {
+        let output = run(work.command(args), "true\n").await;
+        assert_eq!(output.status.code(), Some(255), "{args:?}: {output:?}");
+        let refusals = stderr(&output)
+            .matches("shell request failed: the server refused it")
+            .count();
+        let hosts = args.iter().find(|host| host.starts_with('a')).unwrap();
+        assert_eq!(refusals, hosts.split(',').count(), "{args:?}: {output:?}");
+    }
+}
+
+/// As in OpenSSH. A missing desktop notification must stop no work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_command_that_fails_gives_a_warning() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    for hosts in [&["here"][..], &["-H", "here,other"]] {
+        for local in ["exit 3", "kill -9 $$", "/nowhere/program"] {
+            let mut client = setup.work.command(&["-o", "PermitLocalCommand=yes"]);
+            client.args(["-o", &format!("LocalCommand={local}")]);
+            client.args(hosts).arg("echo r''an");
+            let output = run(client, "").await;
+            let count = hosts.last().unwrap().split(',').count();
+            assert_eq!(output.status.code(), Some(0), "{local}: {output:?}");
+            assert_eq!(
+                stdout(&output).matches("ran\n").count(),
+                count,
+                "{output:?}"
+            );
+            let warnings = stderr(&output)
+                .matches("Warning: LocalCommand failed")
+                .count();
+            assert_eq!(warnings, count, "{local}: {output:?}");
+        }
+    }
 }
 
 /// As in OpenSSH, and before the data of the target.

@@ -132,7 +132,7 @@ impl SshClient {
             .context("A session on the terminal needs a policy")?;
         let client = self.connect_authenticated(config).await?;
         let operation = async {
-            policy.run_local_command().await?;
+            policy.run_local_command().await;
             let session = client.run_session_on_terminal(policy, sudo_password);
             let limit = TimeLimit::new(config.timeout_seconds, &self.host, self.port);
             let status = TimeLimit::apply(limit.as_ref(), session).await?;
@@ -186,7 +186,7 @@ impl SshClient {
             });
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             client
                 .forward_stdio(target, address_family)
@@ -263,7 +263,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command: {}", command);
             self.execute_with_timeout(
@@ -421,7 +421,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command with streaming: {}", command);
             self.execute_streaming_with_timeout(
@@ -606,7 +606,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command with sudo support: {}", command);
             self.execute_sudo_with_timeout(

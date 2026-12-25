@@ -227,10 +227,8 @@ pub async fn resolve_nodes(
             cli_user
         } else if let Some(ssh_user) = ssh_config.get_effective_user(host, None) {
             ssh_user
-        } else if let Ok(env_user) = std::env::var("USER") {
-            env_user
         } else {
-            "root".to_string()
+            bssh::config::get_current_username()
         };
         let effective_port =
             ssh_config.get_effective_port(host, port.or_else(|| cli.get_effective_port()));
