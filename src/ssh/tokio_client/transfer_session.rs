@@ -66,8 +66,10 @@ pub(crate) enum NoAnswer {
     ToStep,
 }
 
-/// Logs in to the host.
-pub(crate) type Connect = Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<Client>> + Send + Sync>;
+/// Logs in to the host. With a [`ServerIdentity`], this server and no other one may
+/// answer.
+pub(crate) type Connect =
+    Box<dyn Fn(Option<ServerIdentity>) -> BoxFuture<'static, anyhow::Result<Client>> + Send + Sync>;
 
 struct Connection {
     client: Client,
@@ -150,7 +152,7 @@ impl TransferSession {
     pub(super) fn of(client: &Client) -> Self {
         let client = client.clone();
         let host = client.address.to_string();
-        let connect = move || std::future::ready(Ok(client.clone())).boxed();
+        let connect = move |_| std::future::ready(Ok(client.clone())).boxed();
         Self {
             may_reconnect: false,
             ..Self::new(host, Box::new(connect))
@@ -226,15 +228,9 @@ impl TransferSession {
     }
 
     async fn new_connection(&mut self) -> anyhow::Result<Box<Connection>> {
-        let client = (self.connect)().await?;
-        let server = client.server_identity();
         // A name can stand for several hosts, and each would get a part of the files.
-        if let Some(first) = &self.server
-            && let Some(difference) = first.difference(&server)
-        {
-            anyhow::bail!("the server has {difference}, so it may be another host");
-        }
-        self.server.get_or_insert(server);
+        let client = (self.connect)(self.server.clone()).await?;
+        self.server.get_or_insert_with(|| client.server_identity());
         Connection::open(client).await
     }
 

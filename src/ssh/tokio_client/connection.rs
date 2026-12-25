@@ -241,6 +241,10 @@ pub struct SshConnectionConfig {
     /// that is new to the files of the jump host must not contradict them.
     pub destination_host_key_options: Option<DestinationHostKeyOptions>,
 
+    /// The only server that may answer, for a connection that takes the place of an
+    /// earlier one.
+    pub(crate) same_server: Option<ServerIdentity>,
+
     /// Why the settings are not known. A connection with this fails.
     pub(crate) evaluation_error: Option<String>,
 }
@@ -289,6 +293,7 @@ impl Default for SshConnectionConfig {
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
             destination_host_key_options: None,
+            same_server: None,
             evaluation_error: None,
         }
     }
@@ -848,6 +853,7 @@ impl SshConnectionConfigResolver {
             .and_then(|config| config.rekey_limit)
             .unwrap_or_default();
         let connection_config = SshConnectionConfig {
+            same_server: None,
             evaluation_error,
             ..SshConnectionConfig::new()
         };
@@ -1200,6 +1206,7 @@ impl SshConnectionConfig {
     #[must_use]
     pub(crate) fn into_jump_host_config(mut self, hostname: &str) -> Self {
         self.set_host_key_alias(None);
+        self.same_server = None;
         self.forwarding_plan.exit_on_failure = JUMP_HOST_EXITS_ON_FORWARD_FAILURE;
         if let Some(ProxyMode::Command(proxy)) = self.proxy_mode.as_mut() {
             proxy.original_host = hostname.to_string();
@@ -1517,6 +1524,22 @@ impl SshConnectionConfig {
                     super::algorithms::default_host_key_certificates(),
                 )),
             ..preferred
+        };
+
+        let preferred = match self.same_server.as_ref().and_then(ServerIdentity::key_type) {
+            // The server may have a key of each type, and has to show the same again.
+            Some(key_type) => {
+                let of_type = |algorithms: Cow<'static, [ssh_key::Algorithm]>| {
+                    let same = |it: &&ssh_key::Algorithm| is_same_key_type(it, &key_type);
+                    Cow::Owned(algorithms.iter().filter(same).cloned().collect())
+                };
+                russh::Preferred {
+                    key: of_type(preferred.key),
+                    host_key_certificates: of_type(preferred.host_key_certificates),
+                    ..preferred
+                }
+            }
+            None => preferred,
         };
 
         let mut config = Config::default();
@@ -1931,24 +1954,17 @@ pub struct ConnectionInfo {
     pub compression_server_to_client: Option<String>,
 }
 
-/// See [`Client::server_identity`].
+/// What tells a server from another one with the same name.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ServerIdentity {
-    pub(super) address: Option<IpAddr>,
-    pub(super) host_key: Option<russh::keys::ssh_key::public::KeyData>,
+pub(crate) struct ServerIdentity {
+    /// Only a direct connection has an address of its own.
+    address: Option<SocketAddr>,
+    host_key: Option<russh::keys::ssh_key::public::KeyData>,
 }
 
 impl ServerIdentity {
-    /// In what `other` shows that it is another server. A server has a key of each
-    /// type, and may present another one when the client knows more of them.
-    pub(super) fn difference(&self, other: &Self) -> Option<&'static str> {
-        if let (Some(ours), Some(theirs)) = (&self.host_key, &other.host_key)
-            && ours.algorithm() == theirs.algorithm()
-            && ours != theirs
-        {
-            return Some("another host key");
-        }
-        (self.address != other.address).then_some("another address")
+    fn key_type(&self) -> Option<ssh_key::Algorithm> {
+        self.host_key.as_ref().map(|key| key.algorithm())
     }
 }
 
@@ -2351,6 +2367,8 @@ struct DirectCarrierOptions<'a> {
     /// Effective `ConnectTimeout`; `None` disables the bound.
     connect_timeout: Option<Duration>,
     tcp_keepalive: Option<&'a socket2::TcpKeepalive>,
+    /// Connect to this one, whatever the name stands for.
+    address: Option<SocketAddr>,
     address_family: AddressFamily,
     connection_attempts: usize,
     bind_address: Option<&'a str>,
@@ -2383,14 +2401,12 @@ impl Client {
         self.connection_info.snapshot()
     }
 
-    /// What tells the server from another one with the same name.
     pub(super) fn server_identity(&self) -> ServerIdentity {
         let info = self.connection_info.snapshot();
         let host_key = self.connection_info.host_key.lock();
         let host_key = host_key.unwrap_or_else(std::sync::PoisonError::into_inner);
         ServerIdentity {
-            // Only a direct connection has an address of its own.
-            address: info.local_address.map(|_| info.remote_address.ip()),
+            address: info.local_address.map(|_| info.remote_address),
             host_key: host_key.as_ref().map(|key| key.key_data().clone()),
         }
     }
@@ -2586,6 +2602,10 @@ impl Client {
             DirectCarrierOptions {
                 connect_timeout: ssh_config.effective_connect_timeout(None),
                 tcp_keepalive: tcp_keepalive.as_ref(),
+                address: ssh_config
+                    .same_server
+                    .as_ref()
+                    .and_then(|server| server.address),
                 address_family: ssh_config.address_family,
                 connection_attempts: ssh_config.connection_attempts,
                 bind_address: ssh_config.bind_address.as_deref(),
@@ -2744,6 +2764,7 @@ impl Client {
                     DirectCarrierOptions {
                         connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
                         tcp_keepalive: None,
+                        address: None,
                         address_family: AddressFamily::Any,
                         connection_attempts: 1,
                         bind_address: None,
@@ -2785,6 +2806,7 @@ impl Client {
         let DirectCarrierOptions {
             connect_timeout,
             tcp_keepalive,
+            address,
             address_family,
             connection_attempts,
             bind_address,
@@ -2804,7 +2826,11 @@ impl Client {
             });
 
         'rounds: for round in 0..connection_attempts {
-            match addr.to_socket_addrs() {
+            let resolved = match address {
+                Some(address) => Ok(vec![address]),
+                None => addr.to_socket_addrs(),
+            };
+            match resolved {
                 Ok(resolved) => {
                     let resolved_count = resolved.len();
                     let socket_addrs = address_family.filter(resolved);
@@ -3367,6 +3393,8 @@ pub(crate) struct KnownHostRuntimePolicy {
     jump_host_name: Option<String>,
     /// `RequiredRSASize`
     pub(crate) required_rsa_size: u32,
+    /// The key of the server that an earlier connection has reached.
+    same_host_key: Option<russh::keys::ssh_key::public::KeyData>,
 }
 
 /// `RevokedHostKeys` as applied at runtime.
@@ -3460,6 +3488,7 @@ impl KnownHostRuntimePolicy {
             fails_without_forwarding: false,
             jump_host_name: None,
             required_rsa_size: MIN_RSA_BITS,
+            same_host_key: None,
         }
     }
 
@@ -3517,6 +3546,10 @@ impl KnownHostRuntimePolicy {
             connect_timeout: config.effective_connect_timeout(None),
             fails_without_forwarding: config.forwarding_plan.exit_on_failure,
             required_rsa_size: config.required_rsa_size,
+            same_host_key: config
+                .same_server
+                .as_ref()
+                .and_then(|server| server.host_key.clone()),
             jump_host_name: config
                 .destination_host_key_options
                 .as_ref()
@@ -3975,10 +4008,17 @@ fn host_key_algorithm_permitted(
     allowed: &[ssh_key::Algorithm],
     offered: &ssh_key::Algorithm,
 ) -> bool {
-    allowed.iter().any(|allowed| match (offered, allowed) {
+    allowed
+        .iter()
+        .any(|allowed| is_same_key_type(offered, allowed))
+}
+
+/// Whether both can belong to the same key. An RSA key has several algorithms.
+fn is_same_key_type(first: &ssh_key::Algorithm, second: &ssh_key::Algorithm) -> bool {
+    match (first, second) {
         (ssh_key::Algorithm::Rsa { .. }, ssh_key::Algorithm::Rsa { .. }) => true,
-        (offered, allowed) => offered == allowed,
-    })
+        (first, second) => first == second,
+    }
 }
 
 /// Whether `method` pins one exact host key, which no CA may widen.
@@ -4044,11 +4084,9 @@ fn prefer_known_host_algorithms(
     has_authority: bool,
 ) {
     let matches_known = |candidate: &ssh_key::Algorithm| {
-        known.iter().any(|algorithm| {
-            (matches!(candidate, ssh_key::Algorithm::Rsa { .. })
-                && matches!(algorithm, ssh_key::Algorithm::Rsa { .. }))
-                || candidate == algorithm
-        })
+        known
+            .iter()
+            .any(|algorithm| is_same_key_type(candidate, algorithm))
     };
     let certificates = &config.preferred.host_key_certificates;
     let mut algorithms = certificates.iter().chain(config.preferred.key.iter());
@@ -4612,6 +4650,7 @@ impl ClientHandler {
         trust: &mut super::host_verification::HostKeyTrust,
     ) -> Result<bool, super::Error> {
         self.ensure_large_enough(server_key)?;
+        self.ensure_same_server(server_key)?;
         let result = self.preflight_with_own_settings(server_key, trust).await;
         let Some(check) = &self.policy.jump_host_key_check else {
             return result;
@@ -4646,6 +4685,23 @@ impl ClientHandler {
             Err(_) => {}
         }
         result
+    }
+
+    /// Before the login, or another server would get a password.
+    fn ensure_same_server(
+        &self,
+        server_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<(), super::Error> {
+        let presented = match server_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key.key_data(),
+            russh::keys::PublicKeyOrCertificate::Certificate(cert) => cert.public_key(),
+        };
+        match &self.policy.same_host_key {
+            Some(expected) if expected != presented => Err(super::Error::HostKeyRefused(
+                "the server has another host key, so it may be another host".to_string(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// `RequiredRSASize`. As in OpenSSH, this comes before everything that could

@@ -35,7 +35,7 @@ use crate::ssh::tokio_client::file_transfer::{
 };
 use crate::ssh::tokio_client::local_files::Created;
 use crate::ssh::tokio_client::transfer_session::{NoAnswer, TransferSession};
-use crate::ssh::tokio_client::{Error, RemoteKind, SftpClient};
+use crate::ssh::tokio_client::{Error, RemoteKind, SftpClient, SshConnectionConfig};
 use crate::ui::Colorize;
 use crate::utils::output::local_names;
 use crate::utils::progress::new_multi_progress;
@@ -203,12 +203,16 @@ impl ParallelExecutor {
         let node = node.clone();
         let settings = Arc::new((node, key_path, jump_hosts, ssh_config));
         let settings = (settings, Arc::new((connection_config, resolver)));
-        let connect = move || {
+        let connect = move |same_server| {
             let (settings, password) = (settings.clone(), password.clone());
             async move {
                 let (login, connection) = settings;
                 let (node, key_path, jump_hosts, ssh_config) = &*login;
                 let (connection_config, resolver) = &*connection;
+                let connection_config = &SshConnectionConfig {
+                    same_server,
+                    ..connection_config.clone()
+                };
                 connect_for_transfer(
                     node,
                     key_path.as_deref(),

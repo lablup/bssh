@@ -62,6 +62,8 @@ pub struct TestServer {
     pub answer: Arc<AtomicBool>,
     /// Sent before the login.
     pub banner: Option<&'static str>,
+    /// The type of the host key.
+    pub host_key: Algorithm,
     /// The directory that clients see over SFTP as `/`.
     pub files: Option<PathBuf>,
     /// The names in every directory that clients see over SFTP. Each is a file
@@ -228,6 +230,7 @@ impl Default for TestServer {
             status: 0,
             answer: Arc::default(),
             banner: None,
+            host_key: Algorithm::Ed25519,
             files: None,
             names: &[],
             users: Log::default(),
@@ -249,7 +252,8 @@ impl TestServer {
         let listener = tokio::net::TcpListener::bind((address, 0)).await?;
         let port = listener.local_addr().unwrap().port();
         let mut config = server::Config::default();
-        config.keys = vec![new_key()];
+        let key = PrivateKey::random(&mut rand::rng(), self.host_key.clone());
+        config.keys = vec![key.unwrap()];
         config.auth_rejection_time = Duration::ZERO;
         config.auth_rejection_time_initial = Some(Duration::ZERO);
         let config = Arc::new(config);

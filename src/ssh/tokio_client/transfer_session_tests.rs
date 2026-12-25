@@ -173,7 +173,7 @@ async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
     });
     let logins = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&logins);
-    let connect = move || {
+    let connect = move |_| {
         counted.fetch_add(1, Ordering::Relaxed);
         let check = check.clone();
         async move {
@@ -309,41 +309,4 @@ fn only_errors_of_the_connection_ask_for_a_new_one() {
         String::new()
     ))));
     assert!(may_be_lost(&NoAnswer::ToStep.into()));
-}
-
-#[test]
-fn another_address_or_key_is_another_server() {
-    let key = |algorithm| {
-        let key = russh::keys::PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
-        Some(key.public_key().key_data().clone())
-    };
-    let (ed25519, ecdsa) = (
-        key(russh::keys::Algorithm::Ed25519),
-        key(russh::keys::Algorithm::Ecdsa {
-            curve: russh::keys::EcdsaCurve::NistP256,
-        }),
-    );
-    let server = |address: Option<&str>, host_key: &Option<_>| ServerIdentity {
-        address: address.map(|address| address.parse().unwrap()),
-        host_key: host_key.clone(),
-    };
-    let first = server(Some("192.0.2.1"), &ed25519);
-    let other_key = key(russh::keys::Algorithm::Ed25519);
-    for (second, difference) in [
-        (server(Some("192.0.2.1"), &ed25519), None),
-        // One server has a key of each type.
-        (server(Some("192.0.2.1"), &ecdsa), None),
-        (
-            server(Some("192.0.2.1"), &other_key),
-            Some("another host key"),
-        ),
-        (server(Some("192.0.2.2"), &ed25519), Some("another address")),
-        (server(Some("192.0.2.2"), &ecdsa), Some("another address")),
-    ] {
-        assert_eq!(first.difference(&second), difference, "{second:?}");
-    }
-    // Behind a jump host there is no address.
-    let (first, second) = (server(None, &ed25519), server(None, &other_key));
-    assert_eq!(first.difference(&first), None);
-    assert_eq!(first.difference(&second), Some("another host key"));
 }

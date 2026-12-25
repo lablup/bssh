@@ -62,6 +62,7 @@ pub struct Door {
     is_open: Arc<watch::Sender<bool>>,
     connections: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    traffic: Arc<AtomicUsize>,
     last_traffic: Arc<Mutex<Instant>>,
 }
 
@@ -76,6 +77,7 @@ impl Door {
             is_open: Arc::new(watch::Sender::new(false)),
             connections: Arc::default(),
             closed: Arc::default(),
+            traffic: Arc::default(),
             last_traffic: Arc::new(Mutex::new(Instant::now())),
         };
         let (this, fates) = (door.clone(), fates.to_vec());
@@ -116,6 +118,11 @@ impl Door {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// How many bytes all connections have brought, in both directions together.
+    pub fn traffic(&self) -> usize {
+        self.traffic.load(Ordering::SeqCst)
+    }
+
     /// Whether nothing has been sent for `time`, in either direction, since the
     /// first connection.
     pub fn is_quiet_for(&self, time: Duration) -> bool {
@@ -145,6 +152,7 @@ impl Door {
         // Whether `count` more bytes may pass.
         let passes = async |count| {
             let total = forwarded.fetch_add(count, Ordering::SeqCst) + count;
+            self.traffic.fetch_add(count, Ordering::SeqCst);
             match fate {
                 Fate::HangUpAfterBytes(limit) => total <= limit,
                 Fate::SilentAfterBytes(limit) if total > limit => std::future::pending().await,
