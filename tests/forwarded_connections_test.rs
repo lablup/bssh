@@ -437,6 +437,36 @@ async fn forwardings_carry_much_in_both_directions() {
     result.expect("they stop");
 }
 
+/// The TUI handles the signals while the forwardings of its hosts start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_to_the_tui_leaves_no_socket_of_a_forwarding() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let runs = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP].map(|signal| {
+        let setup = &setup;
+        async move {
+            let socket = setup.path(&format!("tui-{}", signal as i32));
+            let forward = format!("{socket}:127.0.0.1:1");
+            let args = ["-H", "here,other", "-L", &forward, "sleep 60"];
+            let exists = {
+                let socket = socket.clone();
+                move || std::path::Path::new(&socket).exists()
+            };
+            let replies = vec![
+                ("in progress", Reply::When(Box::new(exists), "")),
+                ("", Reply::Signal(signal)),
+            ];
+            let script = "\"${client[@]}\"";
+            let output = setup.work.run_in_shell(script, &args, replies).await;
+            let status = format!("status={}\r\n", 128 + signal as i32);
+            assert!(output.contains(&status), "{output}");
+            assert!(!std::path::Path::new(&socket).exists(), "{signal}");
+        }
+    });
+    futures::future::join_all(runs).await;
+}
+
 /// Nobody listens at the target. The program at the other end is told so, instead of
 /// waiting for good.
 #[tokio::test(flavor = "multi_thread")]

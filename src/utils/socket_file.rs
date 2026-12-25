@@ -171,11 +171,35 @@ pub(crate) extern "C" fn remove_sockets() {
     }
 }
 
+type Handler = extern "C" fn(libc::c_int);
+
+/// The signals of [`clean_up_after`] and of [`clean_up_until_heard`], each with the
+/// bit of its number.
+static CLEANED_UP: AtomicU32 = AtomicU32::new(0);
+static UNTIL_HEARD: AtomicU32 = AtomicU32::new(0);
+
+fn bit(signal: Signal) -> u32 {
+    1 << signal as u32
+}
+
+/// What handles `signal` instead of its default action.
+fn handler_of(signal: Signal) -> Option<Handler> {
+    let is_in = |signals: &AtomicU32| signals.load(Ordering::SeqCst) & bit(signal) != 0;
+    if is_in(&CLEANED_UP) {
+        Some(end_cleanly)
+    } else {
+        is_in(&UNTIL_HEARD).then_some(end_unless_heard as Handler)
+    }
+}
+
 /// Let `signals`, whose default action ends the process, first remove its sockets and
 /// restore the mode of the terminal.
 pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
-    // What a session or a prompt installs comes before this and goes away again.
-    // What was ignored stays ignored.
+    for &signal in signals {
+        CLEANED_UP.fetch_or(bit(signal), Ordering::SeqCst);
+    }
+    // What a session or a prompt installs comes before this and goes away again, see
+    // `put_back`. What was ignored stays ignored.
     handle(signals, end_cleanly, |previous| {
         [libc::SIG_DFL, address(end_unless_heard)].contains(&previous)
     })
@@ -184,6 +208,7 @@ pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
 /// Like [`clean_up_after`], but only until something else handles the signal. For
 /// what a session listens to once it waits.
 pub(crate) fn clean_up_until_heard(signal: Signal) -> io::Result<()> {
+    UNTIL_HEARD.fetch_or(bit(signal), Ordering::SeqCst);
     handle(&[signal], end_unless_heard, |previous| {
         previous == libc::SIG_DFL
     })
@@ -195,7 +220,41 @@ pub(crate) fn end_cleanly_after(signals: &[Signal]) -> io::Result<()> {
     handle(signals, end_cleanly, |previous| previous != libc::SIG_IGN)
 }
 
-fn address(handler: extern "C" fn(libc::c_int)) -> libc::sighandler_t {
+/// Put `previous` back as the action of `signal`. If it is the default action, and a
+/// socket was made meanwhile, the signal removes that first. A present action that does
+/// not `gives_way` stays, and then this returns `false`.
+pub(crate) fn put_back(
+    signal: Signal,
+    previous: &SigAction,
+    gives_way: impl Fn(&SigAction) -> bool,
+) -> io::Result<bool> {
+    let handler = || match previous.handler() {
+        SigHandler::SigDfl => handler_of(signal),
+        _ => None,
+    };
+    let new = handler().map_or(*previous, action);
+    // SAFETY: `previous` was installed before and `current` is. The handlers here are
+    // async-signal-safe.
+    unsafe {
+        let current = sigaction(signal, &new)?;
+        if !gives_way(&current) {
+            sigaction(signal, &current)?;
+            return Ok(false);
+        }
+    }
+    // Another thread that has made a socket in between has left `current` alone.
+    if let Some(handler) = handler() {
+        handle(&[signal], handler, |present| present == libc::SIG_DFL)?;
+    }
+    Ok(true)
+}
+
+fn action(handler: Handler) -> SigAction {
+    let handler = SigHandler::Handler(handler);
+    SigAction::new(handler, SaFlags::empty(), SigSet::empty())
+}
+
+fn address(handler: Handler) -> libc::sighandler_t {
     handler as *const () as libc::sighandler_t
 }
 
@@ -215,14 +274,10 @@ fn action_of(number: libc::c_int) -> io::Result<libc::sighandler_t> {
 /// Let `handler` handle those of `signals` whose present action `gives_way`.
 fn handle(
     signals: &[Signal],
-    handler: extern "C" fn(libc::c_int),
+    handler: Handler,
     gives_way: impl Fn(libc::sighandler_t) -> bool,
 ) -> io::Result<()> {
-    let action = SigAction::new(
-        SigHandler::Handler(handler),
-        SaFlags::empty(),
-        SigSet::empty(),
-    );
+    let action = action(handler);
     for &signal in signals {
         // To replace what stays, only for a moment, could lose a signal.
         if !gives_way(action_of(signal as libc::c_int)?) {
