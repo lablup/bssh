@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 
 use super::ToSocketAddrsWithHostname;
 use super::address_family::AddressFamily;
+use super::channel_output::ChannelOutput;
 use super::connection::Client;
 use super::exchange::{
     Ended, NoInput, OutputQueue, Requested, RequestedSession, exchange, exchange_with_command,
@@ -357,7 +358,8 @@ impl Client {
         let channel = self
             .open_direct_tcpip_channel_with_family(target, None, address_family)
             .await?;
-        let (mut channel_read, channel_write) = channel.split();
+        let (channel_read, channel_write) = channel.split();
+        let mut channel_read = ChannelOutput::new(channel_read);
 
         let upload = async {
             let mut writer = channel_write.make_writer();
@@ -377,11 +379,12 @@ impl Client {
                 };
                 match message {
                     russh::ChannelMsg::Data { data } => {
-                        output
-                            .write_all(&data)
-                            .await
-                            .map_err(super::Error::IoError)?;
-                        output.flush().await.map_err(super::Error::IoError)?;
+                        let write = async {
+                            output.write_all(&data).await?;
+                            output.flush().await
+                        };
+                        let written = channel_read.during(write).await;
+                        written.map_err(super::Error::IoError)?;
                     }
                     // Remote EOF only half-closes remote-to-local traffic.
                     // Keep pumping stdin until local EOF or a full Close.

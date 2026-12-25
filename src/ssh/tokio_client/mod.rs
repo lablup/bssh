@@ -22,6 +22,7 @@ pub mod auth_policy;
 mod auth_session;
 pub mod authentication;
 pub mod channel_manager;
+pub(crate) mod channel_output;
 pub(crate) mod connect_timeout;
 pub mod connection;
 #[cfg(test)]

@@ -23,6 +23,7 @@
 //! read, and would otherwise stop the tunnel for good. The end of one direction
 //! is passed on and leaves the other one open.
 
+use crate::ssh::tokio_client::channel_output::ChannelOutput;
 use crate::utils::buffer_pool::global;
 use anyhow::Result;
 use bytes::Bytes;
@@ -122,7 +123,8 @@ impl Tunnel {
     {
         let stats = TunnelStats::new();
         let (mut local_reader, mut local_writer) = tokio::io::split(tcp_stream);
-        let (mut remote_reader, remote_writer) = ssh_channel.split();
+        let (remote_reader, remote_writer) = ssh_channel.split();
+        let mut remote_reader = ChannelOutput::new(remote_reader);
         // Cancelled when the local side gets no more data.
         let delivered = CancellationToken::new();
 
@@ -173,7 +175,8 @@ impl Tunnel {
                     // dropped, as OpenSSH does.
                     ChannelMsg::Data { .. } if delivered.is_cancelled() => {}
                     ChannelMsg::Data { data } => {
-                        if let Err(error) = local_writer.write_all(&data).await {
+                        let written = remote_reader.during(local_writer.write_all(&data)).await;
+                        if let Err(error) = written {
                             stats.error_count.fetch_add(1, Ordering::Relaxed);
                             if is_closed(&error) {
                                 trace!("Local connection closed: {error}");

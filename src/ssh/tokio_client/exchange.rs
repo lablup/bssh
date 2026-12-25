@@ -22,7 +22,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc::{self, Sender};
 use tokio::time::Instant;
@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use super::Error;
 use super::channel_manager::{CommandOutput, forward_command_output};
+use super::channel_output::ChannelOutput;
 use super::connection::AgentForwardingLease;
 use super::sudo_answers::{Reply, Sudo};
 use crate::pty::{LocalScreen, PtyMessage, SessionInput};
@@ -228,7 +229,8 @@ pub(crate) async fn exchange(
     } = session;
     let is_command = requested.contains(&Requested::Program("exec"));
     let mut requested = requested.into_iter();
-    let (mut reader, writer) = channel.split();
+    let (reader, writer) = channel.split();
+    let mut reader = ChannelOutput::new(reader);
     let writer = Arc::new(writer);
     let mut end = CloseOnDrop {
         channel: Arc::clone(&writer),
@@ -295,12 +297,12 @@ pub(crate) async fn exchange(
                     _ => continue,
                 };
                 let Some(sudo) = &mut sudo else {
-                    output.deliver(data).await?;
+                    reader.during(output.deliver(data)).await?;
                     continue;
                 };
                 let (shown, failure) = sudo.look_at(data);
                 if let Some(shown) = shown {
-                    output.deliver(shown).await?;
+                    reader.during(output.deliver(shown)).await?;
                 }
                 if let Some(failure) = failure {
                     output.deliver(failure).await?;
@@ -350,7 +352,7 @@ pub(crate) async fn exchange(
 
 /// End the command of a session, which the end of its channel does not do unless it
 /// has a terminal. Returns whether the channel is closed.
-async fn end_command(writer: &ChannelWriteHalf<Msg>, reader: &mut ChannelReadHalf) -> bool {
+async fn end_command(writer: &ChannelWriteHalf<Msg>, reader: &mut ChannelOutput) -> bool {
     for signal in [Sig::TERM, Sig::KILL] {
         let end = async {
             // It fails if the connection has ended.
