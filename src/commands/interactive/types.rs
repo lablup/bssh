@@ -201,6 +201,11 @@ impl NodeSession {
         self.exit_status.is_none() && self.client.is_closed()
     }
 
+    /// Whether the shell has told how it ended.
+    pub fn has_status(&self) -> bool {
+        self.exit_status.is_some()
+    }
+
     /// The exit code for a shell that has ended, 255 if it has none.
     pub fn status(&self) -> i32 {
         self.exit_status.map_or(SSH_FAILURE, |status| {

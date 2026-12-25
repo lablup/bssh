@@ -28,9 +28,12 @@ use crate::executor::rank_detector::RankDetector;
 
 impl InteractiveCommand {
     /// Run interactive mode with multiple nodes (multiplex)
+    ///
+    /// `is_complete` says whether all nodes of the run are connected.
     pub(super) async fn run_multiplex_mode(
         &self,
         mut sessions: Vec<NodeSession>,
+        is_complete: bool,
     ) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
         let mut status = None;
@@ -312,6 +315,7 @@ impl InteractiveCommand {
             }
         }
 
+        let failure = status;
         let mut status = status.unwrap_or_else(|| {
             if sessions.iter().any(NodeSession::is_usable) {
                 // The user has left, and has seen how each command ended.
@@ -333,7 +337,9 @@ impl InteractiveCommand {
             tokio::select! {
                 () = interrupted() => status = interrupt_status(),
                 () = self.show_all(&mut sessions, &screen) => {
-                    if sessions.iter().all(NodeSession::has_lost_connection) {
+                    status = failure.unwrap_or_else(|| status_of_main_rank(&sessions));
+                    let has_all = is_complete && sessions.iter().all(NodeSession::has_status);
+                    if status == 0 && !has_all {
                         status = SSH_FAILURE;
                     }
                 }

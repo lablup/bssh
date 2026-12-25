@@ -182,7 +182,8 @@ impl InteractiveCommand {
             self.run_single_node_mode(sessions.into_iter().next().unwrap())
                 .await?
         } else {
-            self.run_multiplex_mode(sessions).await?
+            self.run_multiplex_mode(sessions, first_error.is_none())
+                .await?
         };
 
         Ok(InteractiveResult {

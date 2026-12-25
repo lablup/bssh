@@ -279,7 +279,8 @@ async fn output_waits_while_a_question_is_open() {
             .any(|event| event == "disconnected")
     };
     let replies = vec![(QUESTION, Reply::When(Box::new(is_ready), "123456\n"))];
-    let command = work.command(&["-H", "a,b", "--stream", "ask"]);
+    // The message about a new host key does not wait.
+    let command = work.command(&["-o", "LogLevel=ERROR", "-H", "a,b", "--stream", "ask"]);
     let (_, output) = work.run_command_on_tty(command, replies).await;
     let (_, after) = output.split_once(QUESTION).unwrap();
     let (answer, rest) = after.split_once('\n').unwrap();

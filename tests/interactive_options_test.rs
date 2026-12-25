@@ -149,6 +149,42 @@ async fn a_refused_shell_is_an_error() {
     }
 }
 
+/// Nobody sees how a script ends, whether its input ends before the shells or later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_for_several_shells_ends_with_their_status() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let missing = format!("Port={}", unused_port::unused_port());
+    for (hosts, options, script, expected) in [
+        ("here,other", None, "true\n", 0),
+        ("here,other", None, "sleep 0.5; (exit 4)\n", 4),
+        ("here,other", None, "exit 4\n", 4),
+        ("here,other", None, "(exit 4)\nexit\n", 4),
+        (
+            "here,other",
+            None,
+            "test $SERVER = here || kill -9 $$\n",
+            255,
+        ),
+        // One host cannot be reached. The first value of an option counts.
+        ("here,missing", Some(missing), "true\n", 255),
+    ] {
+        let config = setup.path("ssh_config");
+        if let Some(port) = options {
+            let hosts = std::fs::read_to_string(&config).unwrap();
+            let port = port.replace('=', " ");
+            let missing = format!("Host missing\n    HostName 127.0.0.1\n    {port}\n{hosts}");
+            setup.work.write_private("ssh_config", &missing);
+        }
+        for _ in 0..3 {
+            let client = setup.work.command(&["-H", hosts, "interactive"]);
+            let output = run(client, script).await;
+            assert_eq!(output.status.code(), Some(expected), "{script}: {output:?}");
+        }
+    }
+}
+
 /// As in OpenSSH. A missing desktop notification must stop no work.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_command_that_fails_gives_a_warning() {

@@ -147,8 +147,9 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
     // SAFETY: `signal` may be called after `fork`.
     unsafe {
         client.pre_exec(|| {
-            // Who starts the tests may ignore it.
+            // Who starts the tests may ignore them, as a shell does for `&`.
             nix::libc::signal(nix::libc::SIGINT, nix::libc::SIG_DFL);
+            nix::libc::signal(nix::libc::SIGQUIT, nix::libc::SIG_DFL);
             Ok(())
         });
     }
@@ -162,7 +163,7 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
 fn a_busy_shell_ends_after_its_input() {
     let server = Server::start(json!({}));
     let hosts = both_names(&server);
-    for (hosts, status) in [(&hosts[..1], 7), (&hosts, 0)] {
+    for hosts in [&hosts[..1], &hosts] {
         for leave in ["", "exit\n"] {
             let (client, mut stdin) = with_pipe(&server, hosts);
             let input = format!("sleep 6; echo d''one; test -n '{leave}' || exit 7\n{leave}");
@@ -171,7 +172,7 @@ fn a_busy_shell_ends_after_its_input() {
             let output = client.finish();
             let shown = String::from_utf8_lossy(&output.stdout);
             assert_eq!(shown.matches("done\n").count(), hosts.len(), "{shown}");
-            let status = if leave.is_empty() { status } else { 0 };
+            let status = if leave.is_empty() { 7 } else { 0 };
             assert_eq!(output.status.code(), Some(status), "{shown}");
         }
     }

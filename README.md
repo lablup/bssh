@@ -1796,7 +1796,7 @@ With one host, `bssh interactive` is a session like that of `bssh host`: every k
 
 The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. Ctrl+C at a running command, or SIGINT, ends the session with 130.
 
-With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does.
+With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does. The exit code is then that of the shell of the main rank, or 255 instead of 0 if another host could not be connected or its shell ended without a status.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 
