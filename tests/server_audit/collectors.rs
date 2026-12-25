@@ -30,6 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -49,6 +50,19 @@ async fn listen() -> (TcpListener, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     (listener, port)
+}
+
+/// At a port that something else may still use.
+async fn listen_at(port: u16) -> TcpListener {
+    in_time(async {
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => return listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
 }
 
 async fn in_time<T>(work: impl Future<Output = T>) -> T {
@@ -152,15 +166,7 @@ async fn logstash_can_be_away() {
     let server = Server::start(with_logstash(port, false));
     server.log_with("Audit events have to wait");
     connect(&server, USER).await;
-    let listener = in_time(async {
-        loop {
-            match TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(listener) => return listener,
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    })
-    .await;
+    let listener = listen_at(port).await;
     let is_end = |it: &Value| is(it, "session_end");
     let (stream, _) = in_time(listener.accept()).await.unwrap();
     let mut stream = BufReader::new(stream);
@@ -319,12 +325,15 @@ impl Collector {
     /// Run until the test ends.
     async fn serve(&self, tls: Option<&Certificate>) -> u16 {
         let (listener, port) = listen().await;
-        drop(listener);
-        self.serve_at(port, tls);
+        self.serve_at(listener, tls);
         port
     }
 
-    fn serve_at(&self, port: u16, tls: Option<&Certificate>) -> tokio::task::JoinHandle<()> {
+    fn serve_at(
+        &self,
+        listener: TcpListener,
+        tls: Option<&Certificate>,
+    ) -> tokio::task::JoinHandle<()> {
         let mut server = tonic::transport::Server::builder();
         if let Some(certificate) = tls {
             let identity = Identity::from_pem(&certificate.chain, certificate.key.serialize_pem());
@@ -334,7 +343,8 @@ impl Collector {
         let service = LogsServiceServer::new(self.clone());
         let server = server.add_service(service);
         tokio::spawn(async move {
-            server.serve(([127, 0, 0, 1], port).into()).await.unwrap();
+            let clients = TcpIncoming::from(listener);
+            server.serve_with_incoming(clients).await.unwrap();
         })
     }
 
@@ -429,14 +439,14 @@ async fn opentelemetry_can_be_away() {
     let server = Server::start(with_otel("http", port));
     server.log_with("Audit events have to wait");
     connect(&server, USER).await;
-    let task = collector.serve_at(port, None);
+    let task = collector.serve_at(listen_at(port).await, None);
     let is_end = |it: &Value| it["event.type"] == "session_end";
     collector.wait_for(is_end).await;
     task.abort();
     let _ = task.await;
     collector.records.lock().unwrap().clear();
     connect(&server, USER).await;
-    collector.serve_at(port, None);
+    collector.serve_at(listen_at(port).await, None);
     collector.wait_for(is_end).await;
 }
 
@@ -472,4 +482,32 @@ async fn opentelemetry_with_tls() {
     for collector in [collector, silent] {
         assert!(collector.records.lock().unwrap().is_empty());
     }
+}
+
+/// Something on the way, such as a balancer without a collector, takes the first
+/// connection and says nothing. That one must not be used forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_connection_to_opentelemetry_is_given_up() {
+    let recovers = async |scheme: &str| {
+        let certificate = Certificate::new();
+        let collector = Collector::default();
+        let tls = (scheme == "https").then_some(&certificate);
+        let target = collector.serve(tls).await;
+        let (listener, port) = listen().await;
+        let server = Certificate::start(&certificate.authority, with_otel(scheme, port));
+        let _silent = in_time(listener.accept()).await.unwrap();
+        let relay = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut target = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+                });
+            }
+        });
+        connect(&server, USER).await;
+        let is_end = |it: &Value| it["event.type"] == "session_end";
+        collector.wait_for(is_end).await;
+        relay.abort();
+    };
+    tokio::join!(recovers("https"), recovers("http"));
 }

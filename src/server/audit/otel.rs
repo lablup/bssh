@@ -99,7 +99,11 @@ fn channel(endpoint: &str) -> Result<Endpoint> {
     if url.scheme() == "http" {
         return Ok(channel);
     }
-    let tls = ClientTlsConfig::new().trust_anchors(root_certificates()?.roots);
+    // Without a limit, the channel would wait forever for somebody who takes the
+    // connection and says nothing, also after the limits of its requests.
+    let tls = ClientTlsConfig::new()
+        .trust_anchors(root_certificates()?.roots)
+        .timeout(LIMIT);
     channel.tls_config(tls).context("Cannot use TLS")
 }
 
