@@ -357,6 +357,14 @@ pub enum Error {
         path: std::path::PathBuf,
         reason: &'static str,
     },
+    /// The server hung up during the login, maybe with a `message` without
+    /// control characters. See [`Error::login_failure`].
+    #[error("The server closed the connection during the login{}", said(.message))]
+    ClosedDuringLogin {
+        // Not named `source`: its text says less.
+        failure: Box<Error>,
+        message: String,
+    },
     /// The login ended with `failure`, and `methods` were left out because
     /// nobody can be asked. See [`Error::login_failure`].
     #[error("{failure}\nbssh: Skipped {methods}, because nobody can be asked: {reason}")]
@@ -641,6 +649,7 @@ impl Error {
                 | Self::DisconnectedAfterPrompt { .. }
                 | Self::DisconnectedWhileWaiting { .. }
                 | Self::DisconnectedAfterWait { .. }
+                | Self::ClosedDuringLogin { .. }
                 | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
                 | Self::RsaKeyTooSmall { .. }
@@ -728,11 +737,45 @@ impl Error {
         }
     }
 
-    /// The error itself, or the one that [`Error::MethodsSkipped`] adds to.
+    /// Add what the server said when it closed the connection, to the error of a
+    /// failed login. Without that, only errors get another text that name a part of
+    /// russh.
+    pub(super) fn with_last_words(self, message: Option<&str>) -> Self {
+        match self {
+            Self::MethodsSkipped {
+                failure,
+                methods,
+                reason,
+            } => Self::MethodsSkipped {
+                failure: Box::new(failure.with_last_words(message)),
+                methods,
+                reason,
+            },
+            Self::SshError(russh::Error::SendError | russh::Error::RecvError)
+            | Self::SendError(_) => Self::ClosedDuringLogin {
+                failure: Box::new(self),
+                message: message.unwrap_or_default().to_string(),
+            },
+            Self::SshError(russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_))
+            | Self::DisconnectedAfterPrompt { .. } => match message {
+                Some(message) => Self::ClosedDuringLogin {
+                    failure: Box::new(self),
+                    message: message.to_string(),
+                },
+                None => self,
+            },
+            error => error,
+        }
+    }
+
+    /// The error itself, or the one that [`Error::MethodsSkipped`] or
+    /// [`Error::ClosedDuringLogin`] adds to.
     #[must_use]
     pub fn login_failure(&self) -> &Self {
         match self {
-            Self::MethodsSkipped { failure, .. } => failure,
+            Self::MethodsSkipped { failure, .. } | Self::ClosedDuringLogin { failure, .. } => {
+                failure.login_failure()
+            }
             error => error,
         }
     }

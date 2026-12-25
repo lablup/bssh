@@ -2390,6 +2390,25 @@ impl FatalTransportState {
             .take()
             .map(|cause| super::Error::TransportIntegrity { cause })
     }
+
+    /// The error of a login that ended with `error`, with what is known about
+    /// the end of the connection.
+    pub(crate) async fn explain_login(&self, error: super::Error) -> super::Error {
+        if error.is_connection_failure() {
+            // The handler may still have to hear of it.
+            self.end.wait_for_record().await;
+        }
+        self.take_error()
+            .unwrap_or_else(|| self.reasons.explain_login(error))
+    }
+
+    /// The same for the error of a jump host.
+    pub(crate) async fn explain_chain_login(&self, error: anyhow::Error) -> anyhow::Error {
+        match error.downcast::<super::Error>() {
+            Ok(error) => anyhow::Error::new(self.explain_login(error).await),
+            Err(error) => self.take_error().map_or(error, anyhow::Error::new),
+        }
+    }
 }
 
 struct DirectCarrierOptions<'a> {
@@ -2745,7 +2764,7 @@ impl Client {
         )
         .await
         {
-            return Err(fatal_transport.take_error().unwrap_or(error));
+            return Err(fatal_transport.explain_login(error).await);
         }
         let connection_handle = Arc::new(handle);
         let client = Self {
@@ -2998,7 +3017,7 @@ impl Client {
         )
         .await
         {
-            return Err(fatal_transport.take_error().unwrap_or(error));
+            return Err(fatal_transport.explain_login(error).await);
         }
 
         let connection_handle = Arc::new(handle);

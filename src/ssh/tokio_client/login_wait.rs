@@ -108,12 +108,17 @@ impl ConnectionEnd {
         self.0.end.get().is_some()
     }
 
-    /// The end of a connection that russh has already closed.
-    async fn wait(&self) -> End {
+    /// Wait until the end of a connection that russh has already closed is known.
+    pub(super) async fn wait_for_record(&self) {
         let recorded = self.0.recorded.notified();
         if !self.is_recorded() {
             let _ = tokio::time::timeout(REASON_DELAY, recorded).await;
         }
+    }
+
+    /// The end of a connection that russh has already closed.
+    async fn wait(&self) -> End {
+        self.wait_for_record().await;
         self.0.end.get().copied().unwrap_or(End {
             at: Instant::now(),
             how: How::Silently,

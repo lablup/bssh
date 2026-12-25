@@ -52,6 +52,12 @@ impl SessionEnd {
         }
     }
 
+    /// The error of a login, with the reason of the server if it hung up.
+    pub(super) fn explain_login(&self, error: Error) -> Error {
+        let message = self.lock().message.clone();
+        error.with_last_words(message.as_deref())
+    }
+
     /// What explains `error`, or `error` itself.
     pub(super) fn explain(&self, error: Error) -> Error {
         let mut reasons = self.lock();

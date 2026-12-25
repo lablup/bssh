@@ -253,7 +253,7 @@ async fn open_jump_host(
         jump_host.host,
         jump_host.effective_port()
     );
-    authenticate_connection(
+    let login = authenticate_connection(
         &mut handle,
         &jump_host.effective_user(),
         auth_method,
@@ -262,13 +262,11 @@ async fn open_jump_host(
         connection_info.has_changed_key(),
         ssh_connection_config.required_rsa_size,
     )
-    .await
-    .or_else(|error| {
-        fatal_transport
-            .take_error()
-            .map(anyhow::Error::new)
-            .map_or(Err(error), Err)
-    })
+    .await;
+    match login {
+        Ok(()) => Ok(()),
+        Err(error) => Err(fatal_transport.explain_chain_login(error).await),
+    }
     .with_context(|| {
         format!(
             "Failed to authenticate to {} as user '{}'",
@@ -445,7 +443,7 @@ async fn open_destination(
     // Authenticate to the final destination
     let mut handle = handle;
     let dest_desc = format!("destination '{}:{}'", destination_host, destination_port);
-    authenticate_connection(
+    let login = authenticate_connection(
         &mut handle,
         destination_user,
         dest_auth_method,
@@ -454,13 +452,11 @@ async fn open_destination(
         connection_info.has_changed_key(),
         ssh_connection_config.required_rsa_size,
     )
-    .await
-    .or_else(|error| {
-        fatal_transport
-            .take_error()
-            .map(anyhow::Error::new)
-            .map_or(Err(error), Err)
-    })
+    .await;
+    match login {
+        Ok(()) => Ok(()),
+        Err(error) => Err(fatal_transport.explain_chain_login(error).await),
+    }
     .with_context(|| {
         format!(
             "Failed to authenticate to {} as user '{}'",

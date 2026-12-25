@@ -50,7 +50,9 @@ mod terminal;
 mod unused_port;
 
 use door::{Door, Fate};
-use login_server::{Mode, events, new_key, start_server, start_server_with_key};
+use login_server::{
+    Mode, events, new_key, start_server, start_server_that_leaves, start_server_with_key,
+};
 use terminal::{Reply, Workspace};
 use unused_port::unused_port;
 
@@ -649,6 +651,44 @@ async fn a_server_that_hangs_up_after_a_refusal_is_not_contacted_again() {
     assert_eq!(hosts.door.connections(), 1, "{terminal}");
     assert!(!terminal.contains(PASSWORD), "{terminal}");
     assert!(!terminal.contains(ADVICE), "{terminal}");
+}
+
+/// The message used to be about the event loop of a library, and the reason of the
+/// server was only in the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_hangs_up_during_a_question_is_named_as_the_reason() {
+    for (message, expected) in [
+        ("", "The server closed the connection during the login"),
+        (
+            "Too slow\u{1b}[2J",
+            "The server closed the connection during the login: Too slow\\u{1b}[2J",
+        ),
+    ] {
+        for hop in [false, true] {
+            let (port, goodbye) = start_server_that_leaves(message).await;
+            let work = Workspace::new();
+            write_encrypted_key(&work, &new_key());
+            work.config(
+                &[("a", port), ("b", unused_port())],
+                "    IdentityFile ~/id\n    IdentitiesOnly yes\n    PreferredAuthentications publickey",
+            );
+            let is_ready = move || {
+                goodbye.is_due.store(true, Ordering::SeqCst);
+                goodbye.is_said.load(Ordering::SeqCst)
+            };
+            let answer = Reply::When(Box::new(is_ready), "secret\n");
+            let args = match hop {
+                true => &["-J", "a", "b", "true"][..],
+                false => &["a", "true"],
+            };
+            let replies = vec![("Enter passphrase for key ", answer)];
+            let command = work.command(args);
+            let (success, terminal) = work.run_command_on_tty(command, replies).await;
+            assert!(!success, "{terminal}");
+            assert!(terminal.contains(expected), "{hop}: {terminal}");
+            assert!(!terminal.contains("event loop"), "{hop}: {terminal}");
+        }
+    }
 }
 
 /// Another server answers the second time. Its host key is checked like that of
