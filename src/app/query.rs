@@ -125,10 +125,7 @@ pub fn handle_query(query: &str) {
             );
         }
         "compression" => {
-            // bssh can negotiate eager RFC 4253 zlib compression. Delayed
-            // zlib@openssh.com remains intentionally disabled because the
-            // underlying transport currently corrupts post-auth packets.
-            bssh::outln!("none\nzlib");
+            bssh::outln!("none\nzlib@openssh.com");
         }
         "key-plain" => bssh::outln!("{}", plain_names(KEY_TYPES).join("\n")),
         "key-cert" => bssh::outln!("{}", certificate_names(KEY_TYPES).join("\n")),
@@ -223,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn compression_query_is_supported_without_claiming_delayed_zlib() {
+    fn compression_query_is_supported() {
         assert!(is_supported_query("compression"));
         assert!(is_supported_query("COMPRESSION"));
     }

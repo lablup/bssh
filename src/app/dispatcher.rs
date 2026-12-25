@@ -90,6 +90,7 @@ fn build_ssh_connection_config_resolver(
         .with_yaml_keepalive_max(ctx.config.get_server_alive_count_max(cluster_name))
         .with_cli_address_family(AddressFamily::from_flags(cli.ipv4, cli.ipv6))
         .with_cli_quiet(cli.quiet)
+        .with_cli_compression(cli.compression)
         .with_cli_strict_host_key_checking(cli.strict_host_key_checking)
         .with_cli_proxy_jump(cli.jump_hosts.clone())
         .with_cli_forwarding_order(cli.forwarding_order.clone())
