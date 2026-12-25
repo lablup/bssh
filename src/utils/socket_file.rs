@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Removes the files of sockets when the process ends.
+//! Removes the files of sockets, also when a signal ends the process.
 
 use std::ffi::CString;
 use std::fs::Metadata;
@@ -22,12 +22,13 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
-/// Removes a socket also when `exit` or a signal ends the process, which drops
-/// nothing. Works until this is dropped, which leaves the file alone.
+/// Removes a socket when this is dropped, and also when `exit` or a signal ends the
+/// process, which drops nothing. What else is at its paths by then stays. The socket
+/// has to be open until then, so that no other one gets its number.
 #[derive(Debug)]
 pub(crate) struct RemovalAtExit(&'static SocketFile);
 
@@ -70,6 +71,7 @@ impl RemovalAtExit {
 
 impl Drop for RemovalAtExit {
     fn drop(&mut self) {
+        self.0.remove();
         // Another socket may get the number of this one.
         self.0.exists.store(false, Ordering::SeqCst);
     }
@@ -87,6 +89,28 @@ struct SocketFile {
     next: AtomicPtr<SocketFile>,
 }
 
+impl SocketFile {
+    /// Remove those of the paths that still stand for the socket. Only uses calls
+    /// that a signal handler may use.
+    #[allow(clippy::unnecessary_cast)]
+    fn remove(&self) {
+        for path in &self.paths {
+            let mut status = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: lstat(2) fills `status` if it succeeds, and the paths end with
+            // a null.
+            unsafe {
+                if libc::lstat(path.as_ptr(), status.as_mut_ptr()) != 0 {
+                    continue;
+                }
+                let status = status.assume_init();
+                if status.st_dev as u64 == self.device && status.st_ino as u64 == self.inode {
+                    libc::unlink(path.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 /// The first one of a list that only grows.
 static SOCKETS: AtomicPtr<SocketFile> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -96,6 +120,9 @@ pub(crate) struct SignalsHeldBack(());
 /// How many [`SignalsHeldBack`] there are.
 static HOLDERS: AtomicUsize = AtomicUsize::new(0);
 
+/// The process that they belong to. A new child process has a copy of them.
+static HOLDER: AtomicU32 = AtomicU32::new(0);
+
 /// The number of a signal that waits or ends the process, or 0.
 static HELD_BACK: AtomicI32 = AtomicI32::new(0);
 
@@ -103,6 +130,7 @@ impl SignalsHeldBack {
     /// From here on, those of `signals` whose default action ends the process first
     /// remove its sockets, also after this is dropped.
     pub(crate) fn new(signals: &[Signal]) -> io::Result<Self> {
+        HOLDER.store(std::process::id(), Ordering::SeqCst);
         HOLDERS.fetch_add(1, Ordering::SeqCst);
         let held_back = Self(());
         if HELD_BACK.load(Ordering::SeqCst) != 0 {
@@ -130,26 +158,14 @@ impl Drop for SignalsHeldBack {
 /// Removes what [`RemovalAtExit`] stands for, if this process has sockets. For
 /// code that ends the process with the default action of a signal. Only uses
 /// calls that a signal handler may use.
-#[allow(clippy::unnecessary_cast)]
 pub(crate) extern "C" fn remove_sockets() {
     // SAFETY: the pointers are null or stay valid for the whole process.
-    // lstat(2) fills `status` if it succeeds, and the paths end with a null.
     unsafe {
         let mut next = SOCKETS.load(Ordering::SeqCst);
         while let Some(socket) = next.as_ref() {
             next = socket.next.load(Ordering::SeqCst);
-            if libc::getpid() as u32 != socket.process || !socket.exists.load(Ordering::SeqCst) {
-                continue;
-            }
-            for path in &socket.paths {
-                let mut status = MaybeUninit::<libc::stat>::uninit();
-                if libc::lstat(path.as_ptr(), status.as_mut_ptr()) != 0 {
-                    continue;
-                }
-                let status = status.assume_init();
-                if status.st_dev as u64 == socket.device && status.st_ino as u64 == socket.inode {
-                    libc::unlink(path.as_ptr());
-                }
+            if libc::getpid() as u32 == socket.process && socket.exists.load(Ordering::SeqCst) {
+                socket.remove();
             }
         }
     }
@@ -251,7 +267,9 @@ extern "C" fn end_unless_heard(number: libc::c_int) {
 extern "C" fn end_cleanly(number: libc::c_int) {
     // In this order, because the last holder looks for it after it has left.
     HELD_BACK.store(number, Ordering::SeqCst);
-    if HOLDERS.load(Ordering::SeqCst) == 0 {
+    // SAFETY: the call cannot fail.
+    let process = unsafe { libc::getpid() } as u32;
+    if HOLDERS.load(Ordering::SeqCst) == 0 || HOLDER.load(Ordering::SeqCst) != process {
         end_now(number);
     }
 }
@@ -265,5 +283,26 @@ fn end_now(number: libc::c_int) {
     unsafe {
         libc::signal(number, libc::SIG_DFL);
         libc::raise(number);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Between fork and exec, a new process has the handlers of this one, and nobody
+    /// there would look for a signal that was held back.
+    #[test]
+    fn a_new_child_process_holds_nothing_back() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        // No other test sends or handles it.
+        let signal = Signal::SIGUSR2;
+        let _held_back = SignalsHeldBack::new(&[signal]).unwrap();
+        let mut child = std::process::Command::new("true");
+        // SAFETY: the call is async-signal-safe.
+        unsafe { child.pre_exec(move || Ok(nix::sys::signal::raise(signal)?)) };
+        let status = child.status().unwrap();
+        assert_eq!(status.signal(), Some(signal as i32));
     }
 }
