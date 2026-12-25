@@ -148,6 +148,14 @@ or with
 .B ControlPersist
 ends the login.
 .IP \[bu] 2
+Without
+.BR ControlPersist ,
+a master removes its socket at the end of its own command or shell. It stays until
+the sessions and forwarded connections that others have opened are over, but takes
+no new ones and no
+.B \-O
+commands, unlike the master of OpenSSH. A signal ends it then.
+.IP \[bu] 2
 .B \-N
 makes its own connection and holds it until it is interrupted. With
 .B \-f

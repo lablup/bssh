@@ -238,6 +238,8 @@ What options do when a master is already running:
 
 A signal ends a master and removes its socket. One that arrives during the login of `-f` or with `ControlPersist` ends the login. A master with `ControlMaster ask` also asks before `-O stop` and `-O exit`.
 
+Without `ControlPersist`, a master removes its socket at the end of its own command or shell. It stays until the sessions and forwarded connections that others have opened are over, but takes no new ones and no `-O` commands, unlike the master of OpenSSH. A signal ends it then.
+
 A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection. If nobody reads the output anymore, as with `bssh host command | head -1`, the session ends with 255.
 
 Only `bssh host` and `bssh host command` share a connection. With `-H`, `--cluster` or a subcommand such as `upload`, and in pdsh mode, bssh makes its own connections, whatever `ControlMaster` and `ControlPath` say, and `-M`, `-S` and `-O` give a warning.
