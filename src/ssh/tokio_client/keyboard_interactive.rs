@@ -24,6 +24,7 @@ use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse
 use russh::{MethodKind, MethodSet};
 
 use super::auth_session::{AttemptOutcome, AuthSession};
+use super::login_limit::answer;
 use super::login_prompt::{Question, ask_user, ensure_available};
 use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_field;
@@ -90,7 +91,7 @@ pub(super) async fn authenticate_by_asking<H: Handler>(
     if !session.knows_offered_methods() {
         // A `none` request returns the list of methods. OpenSSH starts every
         // login with it; here only a plan that begins with this method needs it.
-        let result = handle.authenticate_none(username).await?;
+        let result = answer(handle.authenticate_none(username)).await?;
         let outcome = session.record(result, super::Error::KeyboardInteractiveAuthFailed);
         if matches!(outcome, AttemptOutcome::Success) {
             tracing::debug!("The server requires no authentication");
@@ -130,9 +131,8 @@ async fn attempt<H: Handler>(
     limit: &mut RoundLimit,
     session: &mut AuthSession,
 ) -> Result<AuthResult, super::Error> {
-    let mut response = handle
-        .authenticate_keyboard_interactive_start(username, None)
-        .await?;
+    let mut response =
+        answer(handle.authenticate_keyboard_interactive_start(username, None)).await?;
     loop {
         let (name, instructions, prompts) = match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
@@ -173,9 +173,7 @@ async fn attempt<H: Handler>(
         // russh takes plain strings, so the copies made here are freed without
         // being wiped, as are those in its message queue and packet buffer.
         let answers = answers.iter().map(|answer| answer.to_string()).collect();
-        response = handle
-            .authenticate_keyboard_interactive_respond(answers)
-            .await?;
+        response = answer(handle.authenticate_keyboard_interactive_respond(answers)).await?;
     }
 }
 

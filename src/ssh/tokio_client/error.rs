@@ -436,6 +436,11 @@ pub enum Error {
     /// to this host.
     #[error("Timeout, server {0} not responding.")]
     ServerSilent(String),
+    /// The server is there, but the login has taken too much time.
+    #[error(
+        "The login was given up after {minutes} minutes in which bssh waited for answers of the server"
+    )]
+    LoginTooLong { minutes: u64 },
     /// The server refused what the session is for, such as a subsystem that it
     /// does not have, or a terminal that was asked for.
     #[error("{0} request failed: the server refused it")]
@@ -700,6 +705,7 @@ impl Error {
                 | Self::CommandEndedBySignal(_)
                 | Self::ClosedByServer(_)
                 | Self::ServerSilent(_)
+                | Self::LoginTooLong { .. }
                 | Self::RequestRefused(_)
                 | Self::SharedSessionFailed(_)
                 | Self::ServerCheckFailed
@@ -821,6 +827,7 @@ impl Error {
                 | Self::ConnectionTimeout { .. }
                 | Self::ClosedBeforeKeyExchange { .. }
                 | Self::ServerSilent(_)
+                | Self::LoginTooLong { .. }
                 | Self::ProtocolNegotiation { .. }
                 | Self::ProxyCommandSpawn { .. }
                 | Self::ProxyCommandFailed { .. }

@@ -38,6 +38,7 @@ use super::agent_keys::{
 };
 use super::auth_session::{AttemptOutcome, AuthSession};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
+use super::login_limit::{answer, limit_waits, signature};
 use super::login_prompt::{
     AUTH_PROMPT_TIMEOUT, LoginPrompter, Question, UserPrompter, ask_secret, ask_user,
     ensure_available,
@@ -859,13 +860,13 @@ where
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Self::Error>> + Send {
         let action = self.action;
         async move {
-            bounded_agent_signer_operation(action, async {
+            let signing = bounded_agent_signer_operation(action, async {
                 self.signer
                     .auth_sign(key, hash_alg, to_sign)
                     .await
                     .map_err(super::Error::from)
-            })
-            .await
+            });
+            signature(signing).await
         }
     }
 }
@@ -1085,9 +1086,13 @@ async fn authenticate_private_key_with_policy<H: Handler>(
     .await?;
     let mut outcome = Err(super::Error::KeyAuthFailed);
     for hash in hashes {
-        let result = handle
-            .authenticate_publickey_with(username, public_key.clone(), hash, &mut signer)
-            .await?;
+        let result = answer(handle.authenticate_publickey_with(
+            username,
+            public_key.clone(),
+            hash,
+            &mut signer,
+        ))
+        .await?;
         let answer = session.record_key(result, public_key.key_data());
         if !answer.is_rejected() {
             return Ok(answer);
@@ -1317,6 +1322,17 @@ impl russh::Signer for LocalSigner {
         hash_alg: Option<russh::keys::ssh_key::HashAlg>,
         to_sign: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
+        signature(self.sign(key, hash_alg, to_sign)).await
+    }
+}
+
+impl LocalSigner {
+    async fn sign(
+        &mut self,
+        key: &russh::keys::agent::AgentIdentity,
+        hash_alg: Option<russh::keys::ssh_key::HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, super::Error> {
         match self {
             Self::Software {
                 key: private_key,
@@ -1330,7 +1346,9 @@ impl russh::Signer for LocalSigner {
                 let signature = sign_local_private_key(Arc::clone(private_key), hash_alg, &to_sign);
                 complete_local_signature(to_sign, signature)
             }
-            Self::SecurityKey(signer) => signer.auth_sign(key, hash_alg, to_sign).await,
+            Self::SecurityKey(signer) => {
+                russh::Signer::auth_sign(signer, key, hash_alg, to_sign).await
+            }
         }
     }
 }
@@ -1466,9 +1484,13 @@ async fn authenticate_certificate_file<H: Handler>(
     .await?;
     let mut outcome = Err(super::Error::KeyAuthFailed);
     for hash in hashes {
-        let result = handle
-            .authenticate_certificate_with(username, certificate.clone(), hash, &mut signer)
-            .await?;
+        let result = answer(handle.authenticate_certificate_with(
+            username,
+            certificate.clone(),
+            hash,
+            &mut signer,
+        ))
+        .await?;
         let answer = session.record_key(result, certificate.public_key());
         if !answer.is_rejected() {
             return Ok(answer);
@@ -1497,7 +1519,7 @@ async fn send_password<H: Handler>(
 
     // The question may have taken longer than the server allows.
     let was_open = !handle.is_closed();
-    let result = handle.authenticate_password(username, password).await;
+    let result = answer(handle.authenticate_password(username, password)).await;
     // russh also calls the end of the connection a refusal.
     if was_open
         && !matches!(result, Ok(Success))
@@ -1632,10 +1654,10 @@ where
             signer: &mut *signer,
             action: "sign public key",
         };
-        let result = handle
-            .authenticate_publickey_with(username, key.clone(), hash, &mut signer)
-            .await
-            .inspect_err(|error| note_declined(&mut session.agent, key.key_data(), error))?;
+        let result =
+            answer(handle.authenticate_publickey_with(username, key.clone(), hash, &mut signer))
+                .await
+                .inspect_err(|error| note_declined(&mut session.agent, key.key_data(), error))?;
         let answer = session.record_key(result, key.key_data());
         if !answer.is_rejected() {
             return Ok(answer);
@@ -1672,12 +1694,14 @@ where
             signer: &mut *signer,
             action: "sign certificate",
         };
-        let result = handle
-            .authenticate_certificate_with(username, certificate.clone(), hash, &mut signer)
-            .await
-            .inspect_err(|error| {
-                note_declined(&mut session.agent, certificate.public_key(), error)
-            })?;
+        let result = answer(handle.authenticate_certificate_with(
+            username,
+            certificate.clone(),
+            hash,
+            &mut signer,
+        ))
+        .await
+        .inspect_err(|error| note_declined(&mut session.agent, certificate.public_key(), error))?;
         let answer = session.record_key(result, certificate.public_key());
         if !answer.is_rejected() {
             return Ok(answer);
@@ -1876,8 +1900,8 @@ pub(crate) async fn authenticate<H: Handler>(
     super::login_wait::start_authentication(end);
     let prompter = Arc::new(UserPrompter);
     if !has_changed_key {
-        return authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size)
-            .await;
+        let login = authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size);
+        return limit_waits(login).await;
     }
     let (auth, withheld) = without_secrets(auth);
     for method in &withheld {
@@ -1891,7 +1915,8 @@ pub(crate) async fn authenticate<H: Handler>(
             "no other method is left".to_string(),
         ))
     } else {
-        authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size).await
+        let login = authenticate_with_prompter(handle, username, auth, prompter, required_rsa_size);
+        limit_waits(login).await
     };
     result.map_err(|failure| super::Error::SecretsWithheld {
         failure: Box::new(failure),
@@ -2171,7 +2196,7 @@ async fn authenticate_single<H: Handler>(
             ensure_usable(session, &public_key)?;
             let hash = signature_hash(handle, &public_key.algorithm()).await?;
             let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(cprivk), hash);
-            let result = handle.authenticate_publickey(username, key).await?;
+            let result = answer(handle.authenticate_publickey(username, key)).await?;
             Ok(session.record_key(result, &public_key))
         }
         AuthMethod::PrivateKeyFile {
@@ -2183,7 +2208,7 @@ async fn authenticate_single<H: Handler>(
             ensure_usable(session, &public_key)?;
             let hash = signature_hash(handle, &public_key.algorithm()).await?;
             let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(cprivk), hash);
-            let result = handle.authenticate_publickey(username, key).await?;
+            let result = answer(handle.authenticate_publickey(username, key)).await?;
             Ok(session.record_key(result, &public_key))
         }
         AuthMethod::PrivateKeyFileWithPolicy {
@@ -2309,10 +2334,14 @@ async fn authenticate_single<H: Handler>(
                 action: "sign public key",
             };
             let hash = signature_hash(handle, &cpubk.algorithm()).await?;
-            let result = handle
-                .authenticate_publickey_with(username, cpubk.clone(), hash, &mut signer)
-                .await
-                .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
+            let result = answer(handle.authenticate_publickey_with(
+                username,
+                cpubk.clone(),
+                hash,
+                &mut signer,
+            ))
+            .await
+            .inspect_err(|error| note_declined(&mut session.agent, cpubk.key_data(), error))?;
             Ok(session.record_key(result, cpubk.key_data()))
         }
         #[cfg(not(target_os = "windows"))]
@@ -2345,12 +2374,16 @@ async fn authenticate_single<H: Handler>(
                     action: "sign public key",
                 };
                 let hash = signature_hash(handle, &public_key.algorithm()).await?;
-                let result = handle
-                    .authenticate_publickey_with(username, public_key.clone(), hash, &mut signer)
-                    .await
-                    .inspect_err(|error| {
-                        note_declined(&mut session.agent, public_key.key_data(), error)
-                    });
+                let result = answer(handle.authenticate_publickey_with(
+                    username,
+                    public_key.clone(),
+                    hash,
+                    &mut signer,
+                ))
+                .await
+                .inspect_err(|error| {
+                    note_declined(&mut session.agent, public_key.key_data(), error)
+                });
 
                 match result {
                     Ok(result) => match session.record_key(result, public_key.key_data()) {
@@ -2402,9 +2435,9 @@ async fn authenticate_single<H: Handler>(
             .await
         }
         AuthMethod::KeyboardInteractive(mut kbd) => {
-            let mut res = handle
-                .authenticate_keyboard_interactive_start(username, kbd.submethods)
-                .await?;
+            let mut res =
+                answer(handle.authenticate_keyboard_interactive_start(username, kbd.submethods))
+                    .await?;
             let mut limit = RoundLimit::default();
             let result = loop {
                 let prompts = match res {
@@ -2432,9 +2465,7 @@ async fn authenticate_single<H: Handler>(
                     responses.push(pr.response.to_string());
                 }
 
-                res = handle
-                    .authenticate_keyboard_interactive_respond(responses)
-                    .await?;
+                res = answer(handle.authenticate_keyboard_interactive_respond(responses)).await?;
             };
             Ok(session.record(result, super::Error::KeyboardInteractiveAuthFailed))
         }
@@ -2525,7 +2556,7 @@ mod policy_execution_tests {
     }
 
     async fn start_server_with(
-        server: ScriptedAuthServer,
+        server: impl russh::server::Handler + Send + 'static,
         mut config: russh::server::Config,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         config.auth_rejection_time = std::time::Duration::ZERO;
@@ -2564,6 +2595,66 @@ mod policy_execution_tests {
             key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
         );
         key
+    }
+
+    /// Never answers the last message of a login.
+    struct UndecidedServer;
+
+    impl russh::server::Handler for UndecidedServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+            std::future::pending().await
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            std::future::pending().await
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _: &str,
+            _: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            if response.is_some() {
+                std::future::pending().await
+            }
+            Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![].into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_draw_out_a_login_for_ever() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("key");
+        write_key(&path);
+        for method in [
+            AuthMethod::with_password("password"),
+            AuthMethod::with_key_file(&path, None),
+            AuthMethod::with_key_file_policy(&path, None, vec!["ssh-ed25519".into()]),
+            AuthMethod::with_keyboard_interactive(super::super::AuthKeyboardInteractive::new()),
+        ] {
+            let (address, task) = start_server_with(UndecidedServer, Default::default()).await;
+            let mut handle = connect(address).await;
+            let label = method.label();
+            tokio::time::pause();
+            let user = "user".to_string();
+            let login = authenticate(&mut handle, &user, method, Default::default(), false, 0);
+            let result = tokio::time::timeout(LONG, login).await;
+            tokio::time::resume();
+            assert!(result.unwrap_or_else(|_| panic!("{label} waits")).is_err());
+            task.abort();
+        }
     }
 
     #[tokio::test]

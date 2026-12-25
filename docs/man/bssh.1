@@ -886,6 +886,8 @@ of ssh_config and then server_alive_interval of config.yaml count.
 End the connection after this many messages without an answer. The default is 3. Without this option,
 .B ServerAliveCountMax
 of ssh_config and then server_alive_count_max of config.yaml count.
+.IP
+The messages start after the login. During it, a server that sends nothing is given up after the same time, or after 10 minutes with the default values, because it may itself wait for a person. For all answers of one login together it has 30 minutes, whatever the options say.
 
 .TP
 .BR \-\-output\-dir " " \fIOUTPUT_DIR\fR
