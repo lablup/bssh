@@ -20,7 +20,7 @@
 use anyhow::Context as _;
 use russh::client::{Config, DisconnectReason, Handle, Handler};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
@@ -86,8 +86,8 @@ pub(crate) fn unknown_address(port: u16) -> SocketAddr {
 /// often.
 const CHANNEL_MESSAGES: usize = 1 << 20;
 
-/// The most bytes that a server may send with the signals that end programs. They
-/// take no part of the window.
+/// The most bytes that a server may send in one channel with the signals that end
+/// programs. They take no part of the window.
 const MAX_SIGNAL_TEXT: usize = 1024 * 1024;
 
 /// Default keepalive interval in seconds.
@@ -3783,8 +3783,8 @@ pub struct ClientHandler {
     initial_host_key_verified: bool,
     /// For the question about a new key.
     question: QuestionSlot,
-    /// The bytes that came with signals so far.
-    signal_text: usize,
+    /// The bytes that came with signals in each open channel.
+    signal_text: HashMap<russh::ChannelId, usize>,
 }
 
 impl ClientHandler {
@@ -3827,7 +3827,7 @@ impl ClientHandler {
             pending_host_key: None,
             initial_host_key_verified: false,
             question: QuestionSlot::default(),
-            signal_text: 0,
+            signal_text: HashMap::new(),
         }
     }
 
@@ -4366,7 +4366,7 @@ impl Handler for ClientHandler {
 
     async fn exit_signal(
         &mut self,
-        _channel: russh::ChannelId,
+        channel: russh::ChannelId,
         signal_name: russh::Sig,
         _core_dumped: bool,
         error_message: &str,
@@ -4378,11 +4378,21 @@ impl Handler for ClientHandler {
             russh::Sig::Custom(name) => name.len(),
             _ => 0,
         };
-        self.signal_text += name + error_message.len() + lang_tag.len();
-        if self.signal_text > MAX_SIGNAL_TEXT {
+        let signal_text = self.signal_text.entry(channel).or_default();
+        *signal_text += name + error_message.len() + lang_tag.len();
+        if *signal_text > MAX_SIGNAL_TEXT {
             let error = std::io::Error::other("the server sends too much about signals");
             return Err(super::Error::IoError(error));
         }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.signal_text.remove(&channel);
         Ok(())
     }
 

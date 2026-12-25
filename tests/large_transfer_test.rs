@@ -61,7 +61,8 @@ fn content(size: usize) -> Vec<u8> {
 }
 
 /// Knows the commands `echo`, `print`, `ignore` and `open`, a shell that is `echo`, the
-/// SFTP subsystem and connections to other hosts. The host `signals` sends signals.
+/// SFTP subsystem and connections to other hosts. The host `signals` sends as many
+/// signals as the port says.
 #[derive(Clone, Default)]
 struct EchoServer {
     /// The bytes that `print` could send.
@@ -262,12 +263,13 @@ impl server::Handler for EchoServer {
             let (id, handle) = (channel.id(), session.handle());
             reply.accept().await;
             tokio::spawn(async move {
-                for _ in 0..20 {
+                for _ in 0..port {
                     let (name, text) = (russh::Sig::TERM, "x".repeat(100_000));
                     let _ = handle
                         .exit_signal_request(id, name, false, text, String::new())
                         .await;
                 }
+                let _ = handle.data(id, "sent").await;
                 // Until the client leaves.
                 let _ = channel.into_stream().read_to_end(&mut Vec::new()).await;
             });
@@ -402,11 +404,30 @@ async fn answers_that_wait_do_not_stop_the_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_cannot_send_signals_without_end() {
     let (work, _server) = echo_host().await;
-    let mut command = tokio::process::Command::from(work.command(&["-W", "signals:1", "a"]));
+    let mut command = tokio::process::Command::from(work.command(&["-W", "signals:20", "a"]));
     let client = command.stdin(Stdio::piped()).kill_on_drop(true);
     let mut client = client.spawn().unwrap();
     let status = timeout(LIMIT, client.wait()).await.unwrap().unwrap();
     assert!(!status.success());
+}
+
+/// A connection can have many sessions whose programs end by signals.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_channels_can_have_signals() {
+    let (work, _server) = echo_host().await;
+    let socket = work.root.join("forward");
+    let forward = format!("{}:signals:1", socket.display());
+    let mut client = Client::start(&work, &["-N", "-L", &forward, "a"]);
+    wait_until(|| socket.exists()).await;
+    for number in 0..20 {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut received = [0; 4];
+        let read = timeout(LIMIT, stream.read_exact(&mut received))
+            .await
+            .unwrap();
+        assert!(read.is_ok(), "{number}: {read:?}");
+    }
+    assert!(client.child.try_wait().unwrap().is_none());
 }
 
 /// The rest of the output arrives once the reader goes on.
