@@ -42,7 +42,7 @@ use nix::sys::stat::{
 use nix::sys::time::TimeSpec;
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchownat, linkat, symlinkat, unlinkat};
 
-use super::audit::FileReporter;
+use super::audit::{EventType, FileReporter};
 use super::filter::gate::{Names, Refused, Review};
 use super::filter::path::normalize_path;
 use super::filter::{Operation, TransferGate};
@@ -209,6 +209,16 @@ impl Area {
     /// Something has the new name, unless `replaces`. Then it is gone afterwards,
     /// so the filter has to allow that too.
     pub(super) fn rename(&self, old: &Path, new: &Path, replaces: bool) -> Result<(), Problem> {
+        let event = self.audit.begin(EventType::FileRenamed, old, Some(new));
+        let result = self.rename_unreported(old, new, replaces);
+        let has_replaced = matches!(result, Ok(true));
+        let note = has_replaced.then_some("It replaced what had this name");
+        event.end(&result, note);
+        result.map(drop)
+    }
+
+    /// The result is whether this has replaced something, for the audit log.
+    fn rename_unreported(&self, old: &Path, new: &Path, replaces: bool) -> Result<bool, Problem> {
         let mut replaces = replaces;
         let operation = Operation::Rename;
         let old = self.find(operation, old, Last::Keep)?;
@@ -252,11 +262,19 @@ impl Area {
             }
             review.finish();
         }
-        match replaces {
-            true => old.rename_to(&new)?,
-            false => old.rename_to_new(&new)?,
+        if !replaces {
+            old.rename_to_new(&new)?;
+            return Ok(false);
         }
-        Ok(())
+        let id = |place: &Place| {
+            let stat = place.stat(Last::Keep).ok()?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        let replaced = self.audit.is_active().then(|| id(&new)).flatten();
+        // A file can have both names.
+        let has_replaced = replaced.is_some() && replaced != id(&old);
+        old.rename_to(&new)?;
+        Ok(has_replaced)
     }
 }
 

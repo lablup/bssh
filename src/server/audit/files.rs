@@ -18,6 +18,7 @@
 //! [`FileLog`] takes it. Nothing here knows the connection, the handler or the
 //! runtime, so transfers could also be done somewhere else and send their events.
 
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::event::{MAX_NAME, path_text, text};
 use super::{EventResult, EventType};
 use crate::server::filter::FilterResult;
-use crate::server::filter::gate::{Decision, DecisionLog, ServerLog};
+use crate::server::filter::gate::{Decision, DecisionLog, Names, ServerLog};
 use crate::server::place::Problem;
 
 /// One operation on a file, a decision about it, or a part of a transfer.
@@ -74,6 +75,30 @@ impl FileEvent {
     }
 }
 
+/// Something with the path that a client asked for. Without a log, nobody looks
+/// for it.
+pub(in crate::server) trait Asked {
+    fn asked(&self) -> Cow<'_, Path>;
+}
+
+impl Asked for Path {
+    fn asked(&self) -> Cow<'_, Path> {
+        self.into()
+    }
+}
+
+impl Asked for PathBuf {
+    fn asked(&self) -> Cow<'_, Path> {
+        self.into()
+    }
+}
+
+impl Asked for Names {
+    fn asked(&self) -> Cow<'_, Path> {
+        self.asked()
+    }
+}
+
 /// Takes what happens to files. This must not wait for anything.
 pub(in crate::server) trait FileLog: Send + Sync {
     fn report(&self, event: FileEvent);
@@ -106,37 +131,60 @@ impl FileReporter {
         }
     }
 
-    /// Report the result of an operation. The filter has reported its own
-    /// refusal.
+    /// Report the result of an operation.
     pub fn done<T>(
         &self,
         kind: EventType,
-        path: &Path,
+        path: &(impl Asked + ?Sized),
         target: Option<&Path>,
         result: &Result<T, Problem>,
     ) {
-        if !self.is_active() || matches!(result, Err(Problem::Refused)) {
-            return;
-        }
-        let event = FileEvent::new(kind, path).with_target(target);
-        self.report(match result {
-            Ok(_) => event,
-            Err(error) => event.with_result(EventResult::Failure, &error.to_string()),
-        });
+        self.begin(kind, path, target).end(result, None);
     }
 
-    /// Do `work`, which is one operation, and report its result. This is for the
+    /// An operation that has no result yet.
+    pub fn begin(
+        &self,
+        kind: EventType,
+        path: &(impl Asked + ?Sized),
+        target: Option<&Path>,
+    ) -> Begun {
+        let begin = |log: &Arc<_>| {
+            let event = FileEvent::new(kind, &path.asked()).with_target(target);
+            Box::new((Arc::clone(log), event))
+        };
+        Begun(self.0.as_ref().map(begin))
+    }
+}
+
+/// An operation that has no result yet. Without a log, this has nothing.
+pub(in crate::server) struct Begun(Option<Box<(Arc<dyn FileLog>, FileEvent)>>);
+
+impl Begun {
+    /// Report the result. `note` is about a success. The filter has reported its
+    /// own refusal.
+    pub fn end<T>(self, result: &Result<T, Problem>, note: Option<&str>) {
+        let Some((log, event)) = self.0.map(|begun| *begun) else {
+            return;
+        };
+        let event = match (result, note) {
+            (Err(Problem::Refused), _) => return,
+            (Err(error), _) => event.with_result(EventResult::Failure, &error.to_string()),
+            (Ok(_), Some(note)) => event.with_result(EventResult::Success, note),
+            (Ok(_), None) => event,
+        };
+        log.report(event);
+    }
+
+    /// Do `work`, which is this operation, and report its result. This is for the
     /// thread that does it, because the connection can end before that.
     pub fn record<T>(
         self,
-        kind: EventType,
-        path: PathBuf,
-        target: Option<PathBuf>,
         work: impl FnOnce() -> Result<T, Problem>,
     ) -> impl FnOnce() -> Result<T, Problem> {
         move || {
             let result = work();
-            self.done(kind, &path, target.as_deref(), &result);
+            self.end(&result, None);
             result
         }
     }
@@ -165,6 +213,9 @@ struct OpenFile {
     /// For a transfer to the server, also if the client reads as well.
     is_upload: bool,
     read: u64,
+    /// The end of the last part that was read. Parts can come in any order, and
+    /// more than once.
+    end: u64,
     written: u64,
     /// The first error.
     failure: Option<String>,
@@ -180,7 +231,7 @@ impl FileAudit {
     /// Write that a file was opened, or why not.
     pub fn open<T>(
         log: &FileReporter,
-        path: &Path,
+        path: &(impl Asked + ?Sized),
         is_upload: bool,
         result: &Result<T, Problem>,
     ) -> Self {
@@ -195,9 +246,10 @@ impl FileAudit {
         Self(result.is_ok().then(|| {
             Box::new(OpenFile {
                 log: log.clone(),
-                path: path.to_path_buf(),
+                path: path.asked().into_owned(),
                 is_upload,
                 read: 0,
+                end: 0,
                 written: 0,
                 failure: None,
                 is_refused: false,
@@ -205,9 +257,10 @@ impl FileAudit {
         }))
     }
 
-    pub fn read(&mut self, count: u64) {
+    pub fn read(&mut self, offset: u64, count: u64) {
         if let Some(file) = &mut self.0 {
             file.read = file.read.saturating_add(count);
+            file.end = file.end.max(offset.saturating_add(count));
         }
     }
 
@@ -276,7 +329,7 @@ impl OpenFile {
             transfer(EventType::FileUploaded, self.written, None);
         }
         if !self.is_upload || self.read > 0 {
-            let part = size.filter(|size| self.read < *size);
+            let part = size.filter(|size| self.read.min(self.end) < *size);
             let note = part.map(|size| format!("Only a part of the file, which has {size} bytes"));
             transfer(EventType::FileDownloaded, self.read, note);
         }
@@ -287,7 +340,61 @@ impl OpenFile {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<FileEvent>>);
+
+    impl FileLog for Events {
+        fn report(&self, event: FileEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// The event for a file of 10 bytes, of which these parts were read.
+    fn download(parts: &[(u64, u64)]) -> FileEvent {
+        let events = Arc::new(Events::default());
+        let log = FileReporter::new(events.clone());
+        let mut file = FileAudit::open(&log, Path::new("/file"), false, &Ok(()));
+        for (offset, count) in parts {
+            file.read(*offset, *count);
+        }
+        file.close(Some(10));
+        let events = events.0.lock().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
+        let (first, last) = (EventType::FileOpenRead, EventType::FileClose);
+        assert_eq!(kinds, [first, EventType::FileDownloaded, last]);
+        events[1].clone()
+    }
+
+    #[test]
+    fn a_part_of_a_file_is_not_the_whole_file() {
+        for parts in [
+            &[(0, 10)][..],
+            &[(0, 4), (4, 6)],
+            &[(4, 6), (0, 4)],
+            &[(0, 10), (0, 10)],
+        ] {
+            assert_eq!(download(parts).details, None, "{parts:?}");
+        }
+        let part = "Only a part of the file, which has 10 bytes";
+        for (parts, bytes) in [
+            (&[][..], 0),
+            (&[(0, 9)], 9),
+            // The same part again, or only the end
+            (&[(0, 6), (0, 6)], 12),
+            (&[(9, 1)], 1),
+        ] {
+            let event = download(parts);
+            assert_eq!(event.details.as_deref(), Some(part), "{parts:?}");
+            assert_eq!(
+                (event.result, event.bytes),
+                (EventResult::Success, Some(bytes))
+            );
+        }
+    }
 
     /// Whoever sends them somewhere can use a buffer of a known size.
     #[test]

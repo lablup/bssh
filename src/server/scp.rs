@@ -69,7 +69,7 @@ use nix::fcntl::OFlag;
 use nix::sys::stat::{FileStat, SFlag, fstat};
 use nix::sys::time::TimeSpec;
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::attributes::{Changed, Changes};
 use super::audit::{EventType, FileAudit, FileReporter};
@@ -959,21 +959,33 @@ impl ScpHandler {
 
         // Receive file data
         let mut remaining = size;
+        let mut received = Ok(());
         let mut written = Ok(());
-        while remaining > 0 {
-            let data = input.part_of(remaining).await?;
+        while remaining > 0 && written.is_ok() {
+            let data = match input.part_of(remaining).await {
+                Ok(data) => data,
+                Err(error) => {
+                    received = Err(error);
+                    break;
+                }
+            };
             remaining -= data.len() as u64;
-            if let Err(error) = file.write_all(&data).await {
-                written = Err(error);
-                break;
-            }
-            audit.written(data.len() as u64);
+            written = file.write_all(&data).await;
         }
-        // The client sends the rest nevertheless.
-        input.skip(remaining).await?;
         if written.is_ok() {
             written = file.flush().await;
         }
+        match &written {
+            Ok(()) => audit.written(size - remaining),
+            Err(error) => {
+                // A part of the last data can be in the file.
+                audit.written(file.stream_position().await.unwrap_or(0));
+                audit.failed(error);
+            }
+        }
+        received?;
+        // The client sends the rest nevertheless.
+        input.skip(remaining).await?;
 
         let changes = Self::changes(mode, times);
         let file = file.into_std().await;
@@ -984,6 +996,9 @@ impl ScpHandler {
             Ok(nix::unistd::close(file)?)
         });
         let finished = finished.await;
+        if let Err(problem) = &finished {
+            audit.failed(problem);
+        }
 
         // After the data, the client tells whether it could read the whole file,
         // and goes on with the next one.
@@ -991,9 +1006,6 @@ impl ScpHandler {
             tracing::warn!(path = %path.display(), %message, "The client could not read all");
             audit.failed(&"The client could not read the whole file");
             self.has_errors = true;
-        }
-        if let Err(problem) = &finished {
-            audit.failed(problem);
         }
         audit.close(None);
         if let Err(problem) = finished {
@@ -1068,7 +1080,7 @@ impl ScpHandler {
         );
         let times = self.stored_times.take();
         let (area, keeps_mode) = (self.area.clone(), self.preserve_times);
-        let (audit, asked) = (area.audit.clone(), target.path.clone());
+        let event = (area.audit).begin(EventType::DirectoryCreated, &target.path, None);
         let mut is_created = false;
         let enter = move |is_created: &mut bool| {
             // The name may be that of a link.
@@ -1117,7 +1129,7 @@ impl ScpHandler {
         blocking(move || {
             let result = enter(&mut is_created);
             if is_created || result.is_err() {
-                audit.done(EventType::DirectoryCreated, &asked, None, &result);
+                event.end(&result, None);
             }
             result
         })
@@ -1141,7 +1153,7 @@ impl ScpHandler {
             true => Operation::SetStat,
             false => Operation::CreateDir,
         };
-        let (audit, asked) = (area.audit.clone(), path.clone());
+        let event = (area.audit).begin(EventType::AttributesChanged, &path, None);
         let leave = move || {
             let place = area.find(operation, &path, Last::Follow)?;
             // This was reported at the begin of the directory.
@@ -1154,7 +1166,7 @@ impl ScpHandler {
             let result = leave();
             // Without `-p`, the mode is a part of the creation.
             if operation == Operation::SetStat || result.is_err() {
-                audit.done(EventType::AttributesChanged, &asked, None, &result);
+                event.end(&result, None);
             }
             result
         })
@@ -1297,9 +1309,9 @@ impl ScpHandler {
     ) -> Result<()> {
         let gate = self.area.gate.clone();
         let path = place.names.path().to_path_buf();
-        let (audit, asked) = (self.area.audit.clone(), place.names.asked().to_path_buf());
+        let audit = self.area.audit.clone();
         // Before the header, so that the client creates no file in vain.
-        let open = move || {
+        let open = move |place: &Place| {
             // A file that the filter refuses by its name is not opened. For its
             // size, the one of the open file counts.
             let names = &place.names;
@@ -1318,8 +1330,8 @@ impl ScpHandler {
             Ok((file, stat))
         };
         let open = move || {
-            let result = open();
-            let audit = FileAudit::open(&audit, &asked, false, &result);
+            let result = open(&place);
+            let audit = FileAudit::open(&audit, &place.names, false, &result);
             Ok((result?, audit))
         };
         let ((file, stat), mut audit) = match blocking(open).await {
@@ -1358,12 +1370,13 @@ impl ScpHandler {
                     Ok(0) => Some("The file became shorter while it was sent".to_string()),
                     Ok(read) => {
                         count = read;
-                        audit.read(read as u64);
+                        audit.read(size - remaining, read as u64);
                         None
                     }
                     Err(error) => Some(reason(&error.into())),
                 };
-                if failure.is_some() {
+                if let Some(reason) = &failure {
+                    audit.failed(reason);
                     part.fill(0);
                 }
             }
@@ -1372,9 +1385,6 @@ impl ScpHandler {
             remaining -= count as u64;
         }
 
-        if let Some(reason) = &failure {
-            audit.failed(reason);
-        }
         // Tell whether these were the bytes of the file
         match &failure {
             None => self.send_ok(output).await?,
@@ -1416,8 +1426,12 @@ impl ScpHandler {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.report(output, &last.target.shown, &error.into())
-                        .await?;
+                    let result = Err::<(), _>(error.into());
+                    let audit = &self.area.audit;
+                    audit.done(EventType::DirectoryListed, &last.names, None, &result);
+                    if let Err(problem) = result {
+                        self.report(output, &last.target.shown, &problem).await?;
+                    }
                     None
                 }
             };
@@ -1509,7 +1523,8 @@ impl ScpHandler {
         input: &mut Reader,
     ) -> Result<()> {
         let gate = self.area.gate.clone();
-        let (audit, asked) = (self.area.audit.clone(), place.names.asked().to_path_buf());
+        let audit = &self.area.audit;
+        let event = audit.begin(EventType::DirectoryListed, &place.names, None);
         let open = move || {
             gate.check(Operation::ListDir, &place.names, None)?;
             let listing = Listing::new(place.open_directory()?)?;
@@ -1517,8 +1532,7 @@ impl ScpHandler {
             // The place keeps the directory open that this one is in.
             Ok((place.names, listing, stat))
         };
-        let open = audit.record(EventType::DirectoryListed, asked, None, open);
-        let (names, listing, stat) = match blocking(open).await {
+        let (names, listing, stat) = match blocking(event.record(open)).await {
             Ok(opened) => opened,
             Err(problem) => {
                 return self.report(output, &target.shown, &problem).await;

@@ -484,9 +484,14 @@ async fn operations_of_sftp() {
     session.read(&*old, 0, 100).await.unwrap();
     session.read(&*old, 7, 100).await.unwrap_err();
     session.close(&*old).await.unwrap();
-    // Only a part
+    // Only a part, also if it is read again
     let old = sftp.file(&path("old"), OpenFlags::READ).await.unwrap();
     session.read(&*old, 0, 3).await.unwrap();
+    session.close(&*old).await.unwrap();
+    let old = sftp.file(&path("old"), OpenFlags::READ).await.unwrap();
+    for _ in 0..3 {
+        session.read(&*old, 0, 4).await.unwrap();
+    }
     session.close(&*old).await.unwrap();
     assert!(sftp.file(&path("none"), OpenFlags::READ).await.is_none());
     assert!(sftp.file(&path("none/new"), NEW).await.is_none());
@@ -539,6 +544,9 @@ async fn operations_of_sftp() {
         "file_open_read success old",
         "file_downloaded success old 3",
         "file_close success old",
+        "file_open_read success old",
+        "file_downloaded success old 12",
+        "file_close success old",
         "file_open_read failure none",
         "file_open_write failure new",
         "directory_created success d",
@@ -564,9 +572,19 @@ async fn operations_of_sftp() {
         "file_close success open",
     ];
     assert_eq!(operations(&records), expected);
-    let part = records.iter().find(|it| it["bytes"] == 3).unwrap();
-    let details = part["details"].as_str().unwrap();
-    assert!(details.contains("7 bytes"), "{details}");
+    for bytes in [3, 12] {
+        let part = records.iter().find(|it| it["bytes"] == bytes).unwrap();
+        let details = part["details"].as_str().unwrap();
+        assert!(details.contains("7 bytes"), "{details}");
+    }
+    let details = |from: &str| {
+        let is_it = |it: &&Value| {
+            is(it, "file_renamed") && it["result"] == "success" && it["path"] == *path(from)
+        };
+        &records.iter().find(is_it).unwrap()["details"]
+    };
+    assert_eq!(*details("d/moved"), "It replaced what had this name");
+    assert!(details("new").is_null() && details("replaced").is_null());
     let of_files = records.iter().filter(|it| it["path"].is_string());
     for record in of_files {
         assert_eq!(record["protocol"], "sftp");
@@ -634,6 +652,60 @@ fn operations_of_scp() {
     let transfers = records.iter().filter(|it| ends(it));
     for record in transfers {
         assert_eq!(record["protocol"], "scp", "{record}");
+    }
+}
+
+/// As with a full disk: the result is a failure with its first reason, and the
+/// bytes are those that are in the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_that_have_no_room() {
+    const SIZE: u64 = 100_000;
+    let files = Files::new();
+    let change = with_file(&files, json!({}));
+    let server = Server::start_prepared(files, change, |command| {
+        // SAFETY: the pointer is valid.
+        let set = |limit: &_| unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, limit) };
+        limit(command, SIZE, set);
+    });
+    let path = |name: &str| server.files.text(&format!("home/{name}"));
+    let sftp = Sftp::start(&server).await;
+    let file = sftp.file(&path("sftp"), NEW).await.unwrap();
+    let write = async |offset, length| {
+        let data = vec![b'x'; length];
+        sftp.session.write(&*file, offset, data.into()).await
+    };
+    write(0, 60_000).await.unwrap();
+    write(60_000, 60_000).await.unwrap_err();
+    sftp.session.close(&*file).await.unwrap();
+
+    // The client leaves without an answer, or takes it.
+    for name in ["left", "all"] {
+        let channel = sftp.client.channel_open_session().await.unwrap();
+        channel.exec(true, format!("scp -t {name}")).await.unwrap();
+        let header = format!("C0644 300000 {name}\n");
+        channel.data(header.as_bytes()).await.unwrap();
+        let sent = if name == "all" { 300_000 } else { 200_000 };
+        channel.data(&vec![b'x'; sent][..]).await.unwrap();
+        if name == "all" {
+            channel.data(&[0][..]).await.unwrap();
+        }
+        channel.eof().await.unwrap();
+        records_until(&server, |it| {
+            is(it, "file_close") && it["path"] == *path(name)
+        });
+    }
+
+    let records = records_until(&server, |_| true);
+    let reason = std::io::Error::from_raw_os_error(libc::EFBIG).to_string();
+    let reason = reason.split(" (").next().unwrap();
+    for name in ["sftp", "left", "all"] {
+        let is_it = |it: &&Value| is(it, "file_uploaded") && it["path"] == *path(name);
+        let end = records.iter().find(is_it).unwrap();
+        assert_eq!(end["result"], "failure", "{name}: {end}");
+        let details = end["details"].as_str().unwrap();
+        assert!(details.contains(reason), "{name}: {details}");
+        assert_eq!(std::fs::metadata(path(name)).unwrap().len(), SIZE);
+        assert_eq!(end["bytes"], SIZE, "{name}");
     }
 }
 
@@ -755,6 +827,7 @@ async fn attempts_to_leave_the_root() {
     let server = Server::start_with(files, change);
     let sftp = Sftp::start(&server).await;
     assert!(sftp.file("/out/file", NEW).await.is_none());
+    sftp.session.realpath("/out").await.unwrap_err();
     let link = sftp.session.symlink("../../x", "/link").await;
     link.unwrap_err();
     let is_link =
@@ -763,6 +836,7 @@ async fn attempts_to_leave_the_root() {
     let expected = [
         "suspicious_activity denied file",
         "file_open_write failure file",
+        "suspicious_activity denied out",
         "suspicious_activity denied link",
     ];
     assert_eq!(operations(&records), expected);
