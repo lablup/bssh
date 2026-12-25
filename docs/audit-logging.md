@@ -97,7 +97,7 @@ audit:
 | `file_deleted`, `directory_created`, `directory_deleted`, `directory_listed` | One operation | `path`, `details` |
 | `file_renamed` | A file or directory was moved. This may replace another one (`posix-rename@openssh.com`), or fails for that reason (`rename`) | `path`, `dest_path`, `details` |
 | `link_created` | A symbolic link was created. `dest_path` is its target | `path`, `dest_path`, `details` |
-| `attributes_changed` | The size, permissions or times were changed | `path`, `details` |
+| `attributes_changed` | The size, permissions, times or owner were changed, or one of them could not be | `path`, `details` |
 | `transfer_denied` | The filter refused an operation | `path`, `dest_path`, `operation`, `rule` |
 | `transfer_allowed` | A rule with the action `log` allowed an operation. The result is `allowed`, and another event has the outcome | as above |
 | `ip_blocked` | With the result `success`: an address was banned. With `denied`: connections of an address were refused | `client_ip`, `details` |
