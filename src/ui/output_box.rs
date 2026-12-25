@@ -166,8 +166,8 @@ fn end_of_characters(bytes: &[u8]) -> usize {
 fn fitting(text: &str, mut columns: usize, width: usize) -> (usize, usize) {
     for (index, character) in text.char_indices() {
         let added = character.width().unwrap_or(0);
-        // A row takes at least one character, or a line would never end.
-        if columns + added > width && (columns > 0 || index > 0) {
+        // A row takes at least one character with a width, or a line would never end.
+        if columns + added > width && columns > 0 {
             return (index, columns);
         }
         columns += added;

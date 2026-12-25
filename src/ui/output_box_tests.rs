@@ -75,6 +75,12 @@ fn output_is_wrapped_also_on_the_narrowest_terminal() {
     // Three columns, and the only one with more than two.
     let text = rows(&["a\u{17d8}b".as_bytes()], Some(0), false);
     assert_eq!(text, "  a\n  \u{17d8}\n  b\n");
+    // A character without a column before it changes nothing, however they arrive.
+    let expected = "  \u{200b}\u{17d8}\n  b\n";
+    for parts in [&["\u{200b}\u{17d8}b"][..], &["\u{200b}", "\u{17d8}", "b"]] {
+        let parts: Vec<_> = parts.iter().map(|part| part.as_bytes()).collect();
+        assert_eq!(rows(&parts, Some(0), false), expected, "{parts:?}");
+    }
 }
 
 /// The time used to grow with the square of the length, to minutes.
