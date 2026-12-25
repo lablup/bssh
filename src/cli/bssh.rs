@@ -15,12 +15,22 @@
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ui::ColorMode;
 use anyhow::{Context, Result};
+use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use super::ssh_args::StdioForwardTarget;
 
 const MAX_PARALLELISM: usize = 4_096;
+
+/// The path of an option, with `~` replaced. The shell does not do this if the
+/// value is in quotes.
+fn in_home(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => crate::ssh::ssh_config::expand_home(text),
+        None => path,
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -83,6 +93,7 @@ pub struct Cli {
         short = 'i',
         long,
         action = clap::ArgAction::Append,
+        value_parser = clap::builder::PathBufValueParser::new().map(in_home),
         help = "SSH private key file path (repeatable; prompts for passphrase if encrypted)\nAutomatically detects encrypted keys and prompts for passphrase\nFalls back to default keys (~/.ssh/id_ed25519, ~/.ssh/id_rsa, etc.) if not specified"
     )]
     pub identity: Vec<PathBuf>,
@@ -1361,6 +1372,36 @@ mod tests {
         assert_eq!(
             cli.identity,
             [PathBuf::from("first-key"), PathBuf::from("second-key")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_flag_expands_the_home_directory() {
+        let _home = crate::test_helpers::EnvGuard::lock_home();
+        let user = nix::unistd::User::from_uid(nix::unistd::getuid());
+        let user = user.unwrap().unwrap();
+        let of_user = format!("~{}/key", user.name);
+        let cli = Cli::try_parse_from([
+            "bssh",
+            "-i",
+            "~/a",
+            "-i",
+            &of_user,
+            "-i",
+            "~nobody-has-this-name/b",
+            "-i",
+            "./~/c",
+            "target",
+        ]);
+        assert_eq!(
+            cli.unwrap().identity,
+            [
+                dirs::home_dir().unwrap().join("a"),
+                user.dir.join("key"),
+                PathBuf::from("~nobody-has-this-name/b"),
+                PathBuf::from("./~/c"),
+            ]
         );
     }
 
