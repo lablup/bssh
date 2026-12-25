@@ -752,6 +752,80 @@ async fn the_remote_program_gets_pwd_only_for_a_prompt_with_the_directory() {
     }
 }
 
+/// The shell of the user may have a mode of its own while bssh is in the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interactive_session_can_start_in_the_background() {
+    let Some(site) = Site::new() else { return };
+    let script = r#"stty -echo; "${client[@]}" &
+        until [ -n "$(jobs -s)" ]; do sleep 0.1; done; stty echo; fg"#;
+    for (count, hosts) in SESSIONS {
+        let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+        client.args(hosts).arg("interactive");
+        let replies = vec![
+            (PROMPT, Reply::Type("echo in fr''ont\n")),
+            ("in front", Reply::Type("")),
+            (PROMPT, Reply::Type("exit\n")),
+        ];
+        let output = site
+            .work
+            .run_program_in_shell(script, client, replies)
+            .await;
+        assert_eq!(output.matches("in front\r\n").count(), count, "{output}");
+        assert!(output.contains("status=0\r\n"), "{output}");
+        assert!(output.contains("intr = ^C"), "{output}");
+        assert!(echoes(&output), "{output}");
+    }
+}
+
+/// While the session is stopped, the shell gives the terminal its own mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_keeps_its_meaning_after_ctrl_z() {
+    let Some(site) = Site::new() else { return };
+    let [started, first, second] =
+        ["started", "first", "second"].map(|name| site.work.root.join(name));
+    let wait_for = |path: &Path| {
+        format!(
+            "until [ -e {} ]; do echo o''ut; sleep 0.02; done",
+            path.display()
+        )
+    };
+    // The output never pauses, so there is no prompt.
+    let line = format!(
+        "echo $$ >> {}; {}; echo fir''st; {}; echo sec''ond; while echo o''ut; do sleep 0.02; done\n",
+        started.display(),
+        wait_for(&first),
+        wait_for(&second)
+    );
+    let script = r#""${client[@]}"; stty intr ^C; echo "st""opped."; fg"#;
+    let has_started = {
+        let started = started.clone();
+        move || !processes(&started).is_empty()
+    };
+    let create = |path: &Path| {
+        let path = path.to_path_buf();
+        Reply::Do(Box::new(move || fs::write(&path, "").unwrap()))
+    };
+    let replies = vec![
+        (PROMPT, Reply::Type(line.leak())),
+        (ENTERED, Reply::When(Box::new(has_started), "\x1a")),
+        ("stopped.", create(&first)),
+        // Once the client shows the second one, it has gone on after the first one.
+        ("first", create(&second)),
+        ("second", Reply::Type("\x03")),
+        (HINT, Reply::Until(Box::new(|| false), "\x03")),
+    ];
+    let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+    client.args(["-T", "-H", "good", "interactive"]);
+    let output = site
+        .work
+        .run_program_in_shell(script, client, replies)
+        .await;
+    assert!(output.contains(HINT), "{output}");
+    assert!(output.contains("status=255\r\n"), "{output}");
+    assert!(output.contains("intr = ^C"), "{output}");
+    assert!(echoes(&output), "{output}");
+}
+
 /// Before the prompt with `{pwd}`, bssh waits a moment for the shells to tell it.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_counts_while_the_directory_is_unknown() {

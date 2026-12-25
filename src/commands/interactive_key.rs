@@ -91,9 +91,10 @@ mod system {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod system {
-    use nix::sys::termios::{LocalFlags, SpecialCharacterIndices as Characters};
+    use nix::sys::termios::{LocalFlags, SpecialCharacterIndices as Characters, tcgetattr};
 
     use super::{Context, CtrlCKey, Result, SignalKind, Termios, signal};
+    use crate::utils::tty::session::{is_in_foreground, set_mode};
 
     pub fn prepare() {}
 
@@ -106,19 +107,37 @@ mod system {
         /// The caller has to give `mode` to the terminal.
         pub fn listen(mode: &mut Termios) -> Result<Self> {
             let key = signal(SignalKind::info()).context("Cannot listen for Ctrl+C")?;
-            let [interrupt, status] = [Characters::VINTR, Characters::VSTATUS];
-            let characters = &mut mode.control_chars;
-            characters[status as usize] = characters[interrupt as usize];
-            characters[interrupt as usize] = libc::_POSIX_VDISABLE;
-            // Else the system prints a line of its own.
-            mode.local_flags.insert(LocalFlags::NOKERNINFO);
+            let_key_send_siginfo(mode);
             Ok(Self(key))
         }
 
+        /// Must not be called while `rustyline` has its own mode.
         pub async fn pressed(&mut self) {
+            keep_mode();
             if self.0.recv().await.is_none() {
                 std::future::pending().await
             }
+        }
+    }
+
+    fn let_key_send_siginfo(mode: &mut Termios) {
+        let [interrupt, status] = [Characters::VINTR, Characters::VSTATUS];
+        let characters = &mut mode.control_chars;
+        characters[status as usize] = characters[interrupt as usize];
+        characters[interrupt as usize] = libc::_POSIX_VDISABLE;
+        // Else the system prints a line of its own.
+        mode.local_flags.insert(LocalFlags::NOKERNINFO);
+    }
+
+    /// The key would end the session in the mode that a shell sets when this process
+    /// was stopped or in the background.
+    fn keep_mode() {
+        if is_in_foreground()
+            && let Ok(mut mode) = tcgetattr(std::io::stdin())
+            && mode.control_chars[Characters::VINTR as usize] != libc::_POSIX_VDISABLE
+        {
+            let_key_send_siginfo(&mut mode);
+            let _ = set_mode(&mode);
         }
     }
 }

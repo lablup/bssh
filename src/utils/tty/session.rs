@@ -77,7 +77,7 @@ impl Changed {
 }
 
 /// In the background, this stops the process until it is in front.
-fn set_mode(mode: &Termios) -> io::Result<()> {
+pub(crate) fn set_mode(mode: &Termios) -> io::Result<()> {
     loop {
         match termios::tcsetattr(io::stdin(), SetArg::TCSANOW, mode) {
             Err(nix::errno::Errno::EINTR) => {}
@@ -88,13 +88,13 @@ fn set_mode(mode: &Termios) -> io::Result<()> {
 
 /// Whether the terminal is for this process to change. In the background, its
 /// mode is that of another program, and an attempt would stop this process.
-fn is_in_foreground() -> bool {
+pub(crate) fn is_in_foreground() -> bool {
     nix::unistd::tcgetpgrp(io::stdin()).map_or(true, |group| group == nix::unistd::getpgrp())
 }
 
 /// Stop like every program in the background that changes the terminal, until the
 /// user brings this one to the front. Before that, the mode is that of the shell.
-fn wait_until_in_foreground() {
+pub(crate) fn wait_until_in_foreground() {
     /// Nobody continues a program so often in the background. The signal may
     /// also be ignored, or nobody may be there who could continue it.
     const MOST_STOPS: usize = 100;

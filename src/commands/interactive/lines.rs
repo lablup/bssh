@@ -23,9 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use nix::sys::termios::{
-    SetArg, SpecialCharacterIndices as ControlChar, Termios, tcgetattr, tcsetattr,
-};
+use nix::sys::termios::{SpecialCharacterIndices as ControlChar, Termios, tcgetattr};
 use rustyline::DefaultEditor;
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
@@ -40,6 +38,7 @@ use crate::commands::interactive_key::CtrlCKey;
 use crate::executor::CONFIRMATION_WINDOW;
 use crate::utils::stdout::print_bytes;
 use crate::utils::tty::regular_mode::RegularMode;
+use crate::utils::tty::session::{set_mode, wait_until_in_foreground};
 
 /// The output of the remote shells. It waits while a user types a line at the
 /// terminal, which it would garble.
@@ -97,8 +96,7 @@ impl ConditionalEventHandler for ClearsLine {
 fn listen_for_ctrl_c(mode: &Termios) -> Result<CtrlCKey> {
     let mut mode = mode.clone();
     let key = CtrlCKey::listen(&mut mode)?;
-    tcsetattr(std::io::stdin(), SetArg::TCSANOW, &mode)
-        .context("Cannot set the mode of the terminal")?;
+    set_mode(&mode).context("Cannot set the mode of the terminal")?;
     Ok(key)
 }
 
@@ -136,8 +134,14 @@ impl LineReader {
         let _ = editor.load_history(&history);
 
         let input = std::io::stdin();
-        let mode = input.is_terminal().then(|| tcgetattr(input)).transpose();
-        let mode = mode.context("Cannot read the mode of the terminal")?;
+        let mode = input.is_terminal().then(|| {
+            // Until then, the mode is that of the shell.
+            wait_until_in_foreground();
+            tcgetattr(input)
+        });
+        let mode = mode
+            .transpose()
+            .context("Cannot read the mode of the terminal")?;
         let has_cleared_line = ClearsLine::default();
         let mut bind = |key| {
             let handler = EventHandler::Conditional(Box::new(has_cleared_line.clone()));
@@ -222,8 +226,8 @@ impl LineReader {
     /// it as an error instead.
     pub async fn ctrl_c(&mut self) {
         match &mut self.key {
-            Some(key) => key.pressed().await,
-            None => std::future::pending().await,
+            Some(key) if !self.is_reading => key.pressed().await,
+            _ => std::future::pending().await,
         }
     }
 
