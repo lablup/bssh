@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 /// Statistics for a tunnel session
 #[derive(Debug)]
@@ -221,9 +221,9 @@ impl Tunnel {
             () = cancel_token.cancelled() => trace!("Tunnel cancelled"),
         }
 
-        // Close SSH channel gracefully
-        if let Err(e) = remote_writer.close().await {
-            warn!("Failed to close SSH channel: {}", e);
+        // This fails only if the whole connection to the server is gone.
+        if let Err(error) = remote_writer.close().await {
+            debug!("Failed to close SSH channel: {error}");
         }
 
         // Log final statistics

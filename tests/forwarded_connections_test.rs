@@ -159,6 +159,29 @@ async fn ctrl_c_ends_the_wait_for_forwarded_connections() {
     );
 }
 
+/// Each of the forwarded connections used to add a line about its channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_server_ends_the_wait_for_forwarded_connections() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let (spec, port) = forwarding(start_echo());
+    let [server, ended] = ["server", "ended"].map(|name| setup.path(name));
+    let command =
+        format!("echo $PPID > {server}; while [ ! -e {ended} ]; do sleep 0.1; done; exit 3");
+    let client = Client::start(&setup.work, &["-L", &spec, "here", &command]);
+    let mut streams = [connect(port).await, connect(port).await];
+    std::fs::write(&ended, "").unwrap();
+    pause(1500).await;
+    assert!(streams.iter_mut().all(echoes));
+    let server = std::fs::read_to_string(server).unwrap();
+    let server = nix::unistd::Pid::from_raw(server.trim().parse().unwrap());
+    nix::sys::signal::kill(server, nix::sys::signal::Signal::SIGKILL).unwrap();
+    let (code, _, errors) = client.finish().await;
+    assert_eq!(code, Some(3), "{errors}");
+    assert!(!errors.contains("channel"), "{errors}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_master_stays_for_its_forwarded_connections() {
     let Some(setup) = Setup::without_master() else {
