@@ -162,16 +162,8 @@ impl InteractiveCommand {
                     }
 
                     // Check for broadcast command specifically
-                    let broadcast_prefix = self
-                        .interactive_config
-                        .broadcast_prefix
-                        .as_deref()
-                        .unwrap_or("!broadcast ");
-                    let special_prefix = self
-                        .interactive_config
-                        .node_switch_prefix
-                        .as_deref()
-                        .unwrap_or("!");
+                    let broadcast_prefix = self.broadcast_prefix();
+                    let special_prefix = self.special_prefix();
                     // The special command stays next to a prefix of the user, and
                     // never goes to a shell.
                     let special_command = format!("{special_prefix}broadcast ");
@@ -184,7 +176,11 @@ impl InteractiveCommand {
                     // Check for special commands first (non-broadcast)
                     if !is_broadcast
                         && line.trim().starts_with(special_prefix)
-                        && self.handle_special_command(&line, &mut sessions, special_prefix)?
+                        && self.handle_special_command(
+                            line.trim(),
+                            &mut sessions,
+                            special_prefix,
+                        )?
                     {
                         continue; // Command was handled, continue to next iteration
                     }

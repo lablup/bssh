@@ -253,6 +253,65 @@ async fn the_shell_of_one_host_starts_in_the_directory() {
     }
 }
 
+/// The name of a directory, which another command or another word would follow
+/// if a shell read it as it is.
+const ODD_NAME: &str = "a b; touch made $(touch made) it's";
+
+/// The option takes a directory, not a piece of a command. The shell replaces `~`
+/// and variables.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_character_of_the_directory_starts_a_command() {
+    let server = Server::start(json!({}));
+    let home = server.files.path("home");
+    let odd = format!("home/{ODD_NAME}");
+    std::fs::create_dir(home.join(ODD_NAME)).unwrap();
+    std::fs::create_dir(home.join("-")).unwrap();
+    for (directory, expected) in [
+        (server.files.text(&odd), odd.as_str()),
+        (format!("~/{ODD_NAME}"), &odd),
+        (format!("${{HOME}}/{ODD_NAME}"), &odd),
+        // Not the last directory.
+        ("-".to_string(), "home/-"),
+        // Like no directory.
+        (String::new(), "home"),
+    ] {
+        let options = ["--work-dir", directory.as_str()];
+        let client = interactive(&server, 1, json!({}), json!({}), &options);
+        let replies = vec![type_at(
+            "Connected to",
+            "echo \"in $PWD-$((1+1))\"; exit 0\n",
+        )];
+        let output = at_terminal(client, replies).await;
+        // The start differs on macOS, where /var is a link.
+        let line = format!("/{expected}-2\r\n");
+        assert!(output.contains(&line), "{directory:?}: {output}");
+
+        server.files.write("lines", "echo \"in $PWD-$((1+1))\"\n");
+        let of_file = json!({ "work_dir": directory });
+        let mut client = interactive(&server, 2, of_file, json!({}), &[]);
+        client.stdin(std::fs::File::open(server.files.path("lines")).unwrap());
+        let (_, stdout, stderr) = run(client);
+        let line = format!("/{expected}-2\n");
+        let shown = format!("{directory:?}: {stdout}{stderr}");
+        assert_eq!(stdout.matches(&line).count(), 2, "{shown}");
+    }
+    assert!(!home.join("made").exists());
+
+    // A terminal would take these for keys.
+    for directory in ["/usr\ntouch made", "/usr\x15touch made\r", "/usr\x1b[A"] {
+        for count in [1, 2] {
+            let of_file = json!({ "work_dir": directory });
+            let client = interactive(&server, count, of_file, json!({}), &[]);
+            let (code, stdout, stderr) = run(client);
+            let shown = format!("{directory:?} {count}: {stdout}{stderr}");
+            assert_ne!(code, Some(0), "{shown}");
+            assert!(stderr.contains("control character"), "{shown}");
+            assert!(!stdout.contains("onnected"), "{shown}");
+        }
+    }
+    assert!(!home.join("made").exists());
+}
+
 #[test]
 fn the_history_is_in_the_file_of_the_option() {
     let server = Server::start(json!({}));
@@ -319,18 +378,24 @@ fn the_command_for_all_nodes_works_with_every_prefix() {
         (json!({ "broadcast_prefix": "!all " }), "!broadcast"),
         (json!({ "node_switch_prefix": "@" }), "!broadcast"),
         (json!({ "node_switch_prefix": "@" }), "@broadcast"),
+        (
+            json!({ "broadcast_prefix": "", "node_switch_prefix": "" }),
+            "!broadcast",
+        ),
     ] {
         let switch = if command.starts_with('@') || of_file["node_switch_prefix"] == "@" {
             "@node1"
         } else {
             "!node1"
         };
-        let lines = format!("{switch}\n{command} echo to-$((40+2))\n");
+        // The space does not send the name of the node to the shells.
+        let lines = format!(" {switch}\necho one-$((40+2))\n{command} echo to-$((40+2))\n");
         server.files.write("lines", &lines);
         let mut client = interactive(&server, 2, of_file.clone(), json!({}), &[]);
         client.stdin(std::fs::File::open(server.files.path("lines")).unwrap());
         let (_, stdout, stderr) = run(client);
         let shown = format!("{of_file} {command}: {stdout}{stderr}");
         assert_eq!(stdout.matches("] to-42").count(), 2, "{shown}");
+        assert_eq!(stdout.matches("] one-42").count(), 1, "{shown}");
     }
 }

@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::node::Node;
 use crate::ssh::ssh_config::diagnostic::escape_field;
+use crate::ssh::tokio_client::keyboard_interactive::{escape_line, is_deceptive};
 
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession};
 
@@ -61,10 +62,10 @@ struct Place {
 impl Place {
     fn new(node: &Node, directory: &str) -> Self {
         Self {
-            node: node.label_with_user(),
-            user: escape_field(&node.username).into_owned(),
-            host: escape_field(&node.host).into_owned(),
-            directory: escape_field(directory).into_owned(),
+            node: escape_line(&node.label_with_user()),
+            user: escape_line(&node.username),
+            host: escape_line(&node.host),
+            directory: escape_line(directory),
         }
     }
 }
@@ -77,6 +78,39 @@ const VARIABLES: [(&str, Value); 4] = [
     ("{host}", |place| &place.host),
     ("{pwd}", |place| &place.directory),
 ];
+
+/// `format` with its colors and line breaks. Everything else that changes the
+/// terminal is escaped, because the file with the format may come from somebody
+/// else, for example with a copied directory.
+fn shown_format(format: &str) -> String {
+    let mut shown = String::with_capacity(format.len());
+    let mut rest = format;
+    while let Some(start) = rest.find(|text: char| text.is_control() || is_deceptive(text)) {
+        shown += &rest[..start];
+        rest = &rest[start..];
+        let line_break = || rest.starts_with('\n').then_some("\n");
+        let length = if let Some(kept) = color_sequence(rest).or_else(line_break) {
+            shown += kept;
+            kept.len()
+        } else {
+            let length = rest.chars().next().map_or(0, char::len_utf8);
+            shown += &escape_line(&rest[..length]);
+            length
+        };
+        rest = &rest[length..];
+    }
+    shown + rest
+}
+
+/// The sequence at the start of `text` that sets colors, such as `ESC [ 1 ; 31 m`.
+fn color_sequence(text: &str) -> Option<&str> {
+    let numbers = text.strip_prefix("\u{1b}[")?;
+    let (numbers, _) = numbers.split_once('m')?;
+    let is_color = numbers
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b';');
+    is_color.then(|| &text[..numbers.len() + 3])
+}
 
 /// Fill in `format`. Text in the values is not looked at again.
 fn format_prompt(format: &str, places: &[Place]) -> String {
@@ -126,11 +160,12 @@ impl InteractiveCommand {
             "" => DEFAULT_FORMAT,
             format => format,
         };
+        let format = shown_format(format);
         let places: Vec<_> = sessions
             .into_iter()
             .map(|session| Place::new(&session.node, session.directory.name()))
             .collect();
-        format_prompt(format, &places)
+        format_prompt(&format, &places)
     }
 
     /// The code of the color for the name of `node`.
@@ -280,6 +315,32 @@ mod tests {
             format_prompt("{node} {user} {host} {pwd}", &[place]),
             r"{pwd}\r@a\u{1b}[31m {pwd}\r a\u{1b}[31m /tmp/\u{1b}]0;title\u{7}"
         );
+    }
+
+    /// A server names its directories, and must not change the rest of the prompt.
+    #[test]
+    fn values_cannot_hide_or_reorder_the_text_around_them() {
+        let node = Node::new("a\u{200b}".to_string(), 22, "b\u{2066}".to_string());
+        let place = Place::new(&node, "/tmp/\u{202e}gpj");
+        assert_eq!(
+            format_prompt("{node} {user} {host} {pwd}", &[place]),
+            r"b\u{2066}@a\u{200b} b\u{2066} a\u{200b} /tmp/\u{202e}gpj"
+        );
+    }
+
+    #[test]
+    fn a_format_can_only_set_colors() {
+        let kept = "\u{1b}[1;38;5;208m{host}\u{1b}[0m\n데이터 \u{1b}[m> ";
+        assert_eq!(shown_format(kept), kept);
+        for (format, shown) in [
+            ("\u{1b}]52;c;eA==\u{7}> ", r"\u{1b}]52;c;eA==\u{7}> "),
+            ("\u{1b}[6n\u{1b}[31m> ", "\\u{1b}[6n\u{1b}[31m> "),
+            ("\u{1b}[31", r"\u{1b}[31"),
+            ("\u{1b}", r"\u{1b}"),
+            ("a\rb\u{9b}31m\u{202e}", r"a\rb\u{9b}31m\u{202e}"),
+        ] {
+            assert_eq!(shown_format(format), shown, "{format:?}");
+        }
     }
 
     #[test]

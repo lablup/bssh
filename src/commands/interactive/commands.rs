@@ -18,7 +18,23 @@ use anyhow::Result;
 
 use super::types::{InteractiveCommand, NodeSession};
 
+/// An empty prefix would make every line a special command.
+fn prefix_or<'a>(prefix: &'a Option<String>, default: &'a str) -> &'a str {
+    let prefix = prefix.as_deref().filter(|prefix| !prefix.is_empty());
+    prefix.unwrap_or(default)
+}
+
 impl InteractiveCommand {
+    /// What sends a line to all nodes.
+    pub(super) fn broadcast_prefix(&self) -> &str {
+        prefix_or(&self.interactive_config.broadcast_prefix, "!broadcast ")
+    }
+
+    /// What the special commands start with.
+    pub(super) fn special_prefix(&self) -> &str {
+        prefix_or(&self.interactive_config.node_switch_prefix, "!")
+    }
+
     /// Parse and handle special commands (starting with configured prefix)
     pub(super) fn handle_special_command(
         &self,
@@ -75,11 +91,7 @@ impl InteractiveCommand {
                 Ok(true)
             }
             "help" | "?" => {
-                let broadcast_prefix = self
-                    .interactive_config
-                    .broadcast_prefix
-                    .as_deref()
-                    .unwrap_or("!broadcast ");
+                let broadcast_prefix = self.broadcast_prefix();
                 crate::outln!("\nSpecial commands:");
                 crate::outln!("  {prefix}all          - Activate all nodes");
                 crate::outln!(
