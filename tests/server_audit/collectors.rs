@@ -26,7 +26,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::{
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Content;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -65,6 +65,26 @@ async fn receive(
         let mut line = String::new();
         assert_ne!(in_time(stream.read_line(&mut line)).await.unwrap(), 0);
         records.push(serde_json::from_str(&line).unwrap());
+    }
+    records
+}
+
+/// Like [`receive`], also if the server ends a connection for its time limit and
+/// makes another one.
+async fn receive_all(
+    listener: &TcpListener,
+    stream: &mut BufReader<TcpStream>,
+    is_last: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let mut records: Vec<Value> = Vec::new();
+    while !records.last().is_some_and(&is_last) {
+        let mut line = String::new();
+        if in_time(stream.read_line(&mut line)).await.unwrap_or(0) == 0 {
+            *stream = BufReader::new(in_time(listener.accept()).await.unwrap().0);
+            continue;
+        }
+        // The last line of a connection may be cut off.
+        records.extend(serde_json::from_str::<Value>(&line));
     }
     records
 }
@@ -171,23 +191,7 @@ async fn sessions_do_not_wait_for_a_silent_logstash() {
 
     let is_report = |it: &Value| is(it, "events_lost");
     let mut stream = BufReader::new(stream);
-    let mut records = Vec::new();
-    // The server may have ended the first connection, for its time limit.
-    loop {
-        let mut line = String::new();
-        if in_time(stream.read_line(&mut line)).await.unwrap_or(0) == 0 {
-            stream = BufReader::new(in_time(listener.accept()).await.unwrap().0);
-            continue;
-        }
-        // The last line of a connection may be cut off.
-        if let Ok(record) = serde_json::from_str::<Value>(&line) {
-            let is_last = is_report(&record);
-            records.push(record);
-            if is_last {
-                break;
-            }
-        }
-    }
+    let records = receive_all(&listener, &mut stream, is_report).await;
     let details = records.last().unwrap()["details"].as_str().unwrap();
     let lost: usize = details.split(' ').next().unwrap().parse().unwrap();
     let ids: std::collections::HashSet<_> = records.iter().map(|it| it["id"].to_string()).collect();
@@ -196,7 +200,7 @@ async fn sessions_do_not_wait_for_a_silent_logstash() {
     assert!(lost > 0 && ids.len() + lost <= REQUESTS + 3, "{lost}");
     server.log_with(&format!("{lost} audit events for Logstash"));
     connect(&server, USER).await;
-    receive(&mut stream, |it| is(it, "session_end")).await;
+    receive_all(&listener, &mut stream, |it| is(it, "session_end")).await;
 }
 
 /// The end of the server does not wait for it either.
