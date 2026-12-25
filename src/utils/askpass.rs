@@ -141,7 +141,7 @@ pub(super) fn run(
     timeout: Option<Duration>,
     is_cancelled: &impl Fn() -> bool,
 ) -> io::Result<Outcome> {
-    let _turn = prompt_turn();
+    let _turn = prompt_turn(is_cancelled).ok_or(io::ErrorKind::TimedOut)?;
     // Do not let a window flash up for nobody.
     if is_cancelled() {
         return Err(io::ErrorKind::TimedOut.into());

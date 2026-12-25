@@ -282,7 +282,7 @@ mod tests {
     /// Uses SIGHUP and SIGQUIT, which no other unit test sends or handles.
     #[test]
     fn signals_are_held_back_and_their_actions_put_back() {
-        let _turn = super::super::prompt_turn();
+        let _turn = super::super::prompt_turn(&|| false);
         extern "C" fn other(_: libc::c_int) {}
         fn action(handler: SigHandler) -> SigAction {
             SigAction::new(handler, SaFlags::empty(), SigSet::empty())
