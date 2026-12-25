@@ -164,6 +164,76 @@ async fn a_host_leaves_room_for_the_others() {
     assert!((19 * MB..=21 * MB).contains(&length), "{length}");
 }
 
+/// The disk may be smaller than the limit. Without room on it, all of them would fail.
+#[tokio::test]
+async fn a_host_leaves_room_on_the_disk_for_the_others() {
+    const MB: usize = 1024 * 1024;
+    const DISK: u64 = 20 * MB as u64;
+    let directory = tempfile::tempdir().unwrap();
+    let new = |hosts| {
+        let mut file = TempFile::new(directory.path().to_path_buf(), 1000, hosts);
+        // Nobody else writes to it.
+        file.free_space = |file| Some(DISK.saturating_sub(file.metadata().unwrap().len()));
+        HostOutput::new(Some(Arc::new(file)))
+    };
+    let mut endless = new(3);
+    let length = fill(&mut endless, 100 * MB).await;
+    // What is being written does not count yet.
+    assert!((9 * MB..=13 * MB).contains(&length), "{length}");
+    let data = Bytes::from(vec![b'x'; 3 * MAX_HELD]);
+    // This may already tell about the write before.
+    let error = match endless.add(CommandOutput::StdOut(data)).await {
+        Err(error) => error,
+        Ok(()) => endless.finish().await.unwrap_err(),
+    };
+    let error = error.to_string();
+    assert!(error.contains("half of the free space"), "{error}");
+    assert!(error.contains("TMPDIR"), "{error}");
+    let mut other = HostOutput::new(endless.file.clone());
+    assert_eq!(fill(&mut other, 3 * MB).await, 3 * MB);
+    other.finish().await.unwrap();
+
+    // The only one may take everything.
+    assert_eq!(fill(&mut new(1), 30 * MB).await, 30 * MB);
+}
+
+#[test]
+fn the_free_space_of_a_disk_is_known() {
+    let file = tempfile::tempfile().unwrap();
+    let free = free_space(&file).unwrap();
+    assert!(free > 1024 * 1024, "{free}");
+}
+
+/// The connections may have taken all others.
+#[test]
+fn there_is_always_a_descriptor_for_the_file() {
+    const NAME: &str = "executor::host_output::tests::there_is_always_a_descriptor_for_the_file";
+    const VARIABLE: &str = "BSSH_TEST_OWN_PROCESS";
+    if std::env::var_os(VARIABLE).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(VARIABLE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    let (_directory, file) = in_directory(1);
+    let limit = libc::rlimit {
+        rlim_cur: 64,
+        rlim_max: 64,
+    };
+    // SAFETY: the call only reads the structure.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let mut others = Vec::new();
+    while let Ok(other) = File::open("/dev/null") {
+        others.push(other);
+    }
+    assert_eq!(file.append(b"text", 4).unwrap(), 0);
+}
+
 /// The user or a time limit may end it at any time.
 #[tokio::test]
 async fn nothing_is_lost_when_storing_is_given_up() {

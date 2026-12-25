@@ -64,6 +64,13 @@ pub(crate) enum StoreError {
          Use --stream or --output-dir, or raise {LIMIT_VARIABLE}"
     )]
     Limit { limit: u64 },
+    #[error(
+        "The output is too large for the temporary file in {}, because one of several hosts gets \
+         at most half of the free space. Use --stream or --output-dir, or set TMPDIR to another \
+         directory",
+        escape_path(directory)
+    )]
+    Space { directory: PathBuf },
 }
 
 impl StoreError {
@@ -80,12 +87,16 @@ pub(crate) struct TempFile {
     limit: u64,
     /// There are other hosts that may need a part of it.
     is_shared: bool,
+    /// How many bytes the file system of the file still takes, if it tells.
+    free_space: fn(&File) -> Option<u64>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
     file: Option<Arc<File>>,
+    /// Keeps a descriptor for the file, as the connections may take all others.
+    reserve: Option<File>,
     /// The end of the parts that are taken. Everyone writes to a part of their own.
     end: u64,
 }
@@ -102,7 +113,11 @@ impl TempFile {
             directory,
             limit,
             is_shared: hosts > 1,
-            state: Mutex::default(),
+            free_space,
+            state: Mutex::new(State {
+                reserve: reserve(),
+                ..State::default()
+            }),
         }
     }
 
@@ -113,7 +128,8 @@ impl TempFile {
         let (file, start) = {
             let mut state = self.state();
             let start = state.end;
-            let end = start.saturating_add(bytes.len() as u64);
+            let length = bytes.len() as u64;
+            let end = start.saturating_add(length);
             // One of several hosts gets no more than it leaves for the others, so a
             // command that prints without end on one of them takes at most half.
             let has_room = |left| !self.is_shared || stored <= left;
@@ -122,11 +138,25 @@ impl TempFile {
             }
             let file = match &state.file {
                 Some(file) => Arc::clone(file),
-                None => create_without_name(&self.directory)
-                    .map(Arc::new)
-                    .map_err(|source| self.error(source))?,
+                None => {
+                    drop(state.reserve.take());
+                    let file = create_without_name(&self.directory);
+                    if file.is_err() {
+                        state.reserve = reserve();
+                    }
+                    Arc::new(file.map_err(|source| self.error(source))?)
+                }
             };
             state.file = Some(Arc::clone(&file));
+            // The disk may have less than the limit.
+            if self.is_shared
+                && let Some(free) = (self.free_space)(&file)
+                && !has_room(free.saturating_sub(length))
+            {
+                return Err(StoreError::Space {
+                    directory: self.directory.clone(),
+                });
+            }
             state.end = end;
             (file, start)
         };
@@ -164,6 +194,24 @@ fn directory() -> PathBuf {
     } else {
         directory
     }
+}
+
+fn reserve() -> Option<File> {
+    File::open("/dev/null").ok()
+}
+
+/// How many bytes a user may still write to the file system of `file`. Some file
+/// systems do not know.
+#[allow(
+    clippy::useless_conversion,
+    clippy::unnecessary_fallible_conversions,
+    reason = "the types depend on the system"
+)]
+fn free_space(file: &File) -> Option<u64> {
+    let status = nix::sys::statfs::fstatfs(file).ok()?;
+    let block = u64::try_from(status.block_size()).ok()?;
+    let free = u64::try_from(status.blocks_available()).ok()?;
+    (status.blocks() > 0).then(|| free.saturating_mul(block))
 }
 
 /// Create a file that only this process can open.

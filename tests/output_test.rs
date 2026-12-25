@@ -522,8 +522,8 @@ fn with_full_disk(
     // SAFETY: all calls are async-signal-safe.
     unsafe {
         command.pre_exec(move || {
-            // Writes beyond the limit then fail, as on a full disk.
-            signal(Signal::SIGXFSZ, SigHandler::SigIgn)?;
+            // The client has to let writes beyond the limit fail, as on a full disk.
+            signal(Signal::SIGXFSZ, SigHandler::SigDfl)?;
             let limit = libc::rlimit {
                 rlim_cur: size,
                 rlim_max: size,

@@ -31,9 +31,7 @@ mod ssh_server;
 mod terminal;
 
 use client::{Client, LIMIT, kinds, saved_files, two_hosts, wait_until};
-use ssh_server::{
-    BREAK_OFF, GO_ON, Log, TestServer, closed_port, has_received, new_key, workspace,
-};
+use ssh_server::{BREAK_OFF, GO_ON, TestServer, closed_port, has_received, new_key, workspace};
 use terminal::Workspace;
 
 const MB: usize = 1024 * 1024;
@@ -180,6 +178,90 @@ async fn a_host_whose_output_cannot_be_stored_fails() {
     }
 }
 
+/// `command` with a limit for each of its processes.
+fn with_limit(
+    mut command: std::process::Command,
+    is_for_size: bool,
+    limit: libc::rlim_t,
+) -> std::process::Command {
+    use nix::sys::signal::{SigHandler, Signal, signal};
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: all calls are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            signal(Signal::SIGXFSZ, SigHandler::SigDfl)?;
+            let limit = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            let result = match is_for_size {
+                true => libc::setrlimit(libc::RLIMIT_FSIZE, &limit),
+                false => libc::setrlimit(libc::RLIMIT_NOFILE, &limit),
+            };
+            match result {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    command
+}
+
+/// The system would otherwise end the client, without the output of any host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_for_the_size_of_files_is_an_error() {
+    let (work, _logs) = two_hosts(TestServer::default()).await;
+    for (mode, place) in [(&[][..], "stdout"), (&["--output-dir", "output"], "stderr")] {
+        let args = [&["-H", "a,b"], mode, &["lines 500000"]].concat();
+        let command = with_limit(work.command(&args), true, 100_000);
+        let (code, stdout, stderr) = Client::spawn(command, false).finish().await;
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        let text = if place == "stdout" { &stdout } else { &stderr };
+        assert_eq!(
+            text.matches("File too large").count(),
+            2,
+            "{args:?}: {text}"
+        );
+        assert_eq!(stdout.contains("  000000000\n"), mode.is_empty());
+    }
+}
+
+/// The connections need the descriptors first, and the files take turns with the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn few_descriptors_are_enough_for_all_files() {
+    const HOSTS: usize = 60;
+    /// Not enough for a connection and a file of each host.
+    const LIMIT: libc::rlim_t = 100;
+    let (work, server, names) = many_hosts(HOSTS).await;
+    let args = [
+        "-H",
+        &names,
+        "--parallel",
+        "60",
+        "--output-dir",
+        "output",
+        "ask",
+    ];
+    let command = with_limit(work.command(&args), false, LIMIT);
+    let client = Client::spawn(command, false);
+    // All of them run at the same time, and print again at their end.
+    wait_until(has_received(&[server.log], "ask", HOSTS)).await;
+    server
+        .answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (code, _, stderr) = client.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let files = saved_files(&work.root.join("output"));
+    assert_eq!(files.len(), HOSTS + 1);
+    for (kind, text) in &files[..HOSTS] {
+        assert_eq!(kind, "stdout");
+        assert!(text.contains("\n# Exit Status: 0\n"), "{text}");
+        assert!(text.ends_with("\n\nname: \nhello\n"), "{text}");
+    }
+}
+
 /// Not only that of the first host, whose exit status is that of bssh otherwise.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_run_succeeds_whose_output_is_incomplete() {
@@ -322,31 +404,29 @@ async fn saved_files_grow_while_the_host_runs_and_say_that_the_end_is_missing() 
     assert!(!summary.contains("has not ended"), "{summary}");
 }
 
-/// `count` hosts with one server, its log, and their names for `-H`. Only `flood`
-/// does not end.
-async fn many_hosts(count: usize) -> (Workspace, Log, String) {
+/// `count` hosts with one server, and their names for `-H`. Only `flood` does not end.
+async fn many_hosts(count: usize) -> (Workspace, TestServer, String) {
     let server = TestServer {
         busy_with: "flood",
         ..Default::default()
     };
-    let log = server.log.clone();
     let port = server.start().await;
     let work = Workspace::new();
     work.write_key("id", &new_key());
     let names: Vec<_> = (0..count).map(|host| format!("h{host}")).collect();
     let hosts: Vec<_> = names.iter().map(|name| (name.as_str(), port)).collect();
     work.config(&hosts, "    IdentityFile ~/id\n    IdentitiesOnly yes");
-    (work, log, names.join(","))
+    (work, server, names.join(","))
 }
 
 /// Each host used to need about 8 MB. The hosts now have to wait earlier.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosts_wait_for_a_reader_that_does_not_read() {
     const HOSTS: usize = 100;
-    let (work, log, names) = many_hosts(HOSTS).await;
+    let (work, server, names) = many_hosts(HOSTS).await;
     let args = ["-H", &names, "--parallel", "100", "--stream", "flood"];
     let client = Client::start(&work, &args);
-    wait_until(has_received(&[log], "flood", HOSTS)).await;
+    wait_until(has_received(&[server.log], "flood", HOSTS)).await;
     let memory = || {
         let pid = client.child.id().to_string();
         let ps = std::process::Command::new("ps")
@@ -377,7 +457,7 @@ async fn hosts_do_not_start_while_the_output_of_others_waits() {
     const HOSTS: usize = 100;
     /// 1 MB, which used to fit into the queue of a host.
     const COMMAND: &str = "lines 100000";
-    let (work, log, names) = many_hosts(HOSTS).await;
+    let (work, TestServer { log, .. }, names) = many_hosts(HOSTS).await;
     let args = ["-q", "-H", &names, "--parallel", "10", "--stream", COMMAND];
     let client = Client::start(&work, &args);
     wait_until(has_received(&[Arc::clone(&log)], COMMAND, 10)).await;
