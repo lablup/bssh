@@ -28,10 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The default keys, such as `~/.ssh/id_ed25519`, are only used if no key is named**, as with `ssh`. With `-i`, `IdentityFile` in ssh_config or `ssh_key` in `config.yaml`, bssh also offered the default keys. A login that only worked because of that fails now, and says which files were tried and which default keys were not. Add the default key with another `-i` or `IdentityFile`, or remove the setting for a key that the host does not take. A `-i` whose file does not exist gives a warning and does not count. Jump hosts keep their default keys unless a key is named for the jump host itself (#430).
-- **`IdentityAgent` takes effect**, as with `ssh`: `none`, `SSH_AUTH_SOCK`, `$VAR`, `${VAR}` and a path with `~`, `~user` and tokens, for each host and jump host. It was ignored, with a message, and bssh used the agent of `SSH_AUTH_SOCK`. It now also decides about `AddKeysToAgent`, `ForwardAgent yes` and `SSH_AUTH_SOCK` in `LocalCommand`. An agent that cannot be reached counts as no agent, and without one, `ForwardAgent PATH` forwards nothing either. Check old `IdentityAgent` lines in ssh_config (#430).
-- **In a session of Backend.AI, `bssh sub1 hostname` runs `hostname` on the node `sub1`.** It ran the command `sub1 hostname` on all nodes. The first word is a destination if it is exactly the name of a node, or if an option such as `-W`, `-N` or `-s` is only for one destination, so `mpirun`, `rsync`, `scp -S` and `git` can use bssh there. A text with a space, or with `/`, is always a command, also if it has `@`, `:` or a dot in it. Put a command in quotes if its first word is the name of a node (#430).
-- A login without any key and without another method says what is missing, instead of `Permission denied (publickey)`. The exit code is still 255 (#430).
+- **The default keys, such as `~/.ssh/id_ed25519`, are only used if no key is named**, as with `ssh`. With `-i`, `IdentityFile` in ssh_config or `ssh_key` in `config.yaml`, bssh also offered the default keys. A login that only worked because of that fails now, and says which files were tried and which default keys were not. Add the default key with another `-i` or `IdentityFile`, or remove the setting for a key that the host does not take. A `-i` whose file does not exist gives a warning and does not count. Jump hosts keep their default keys unless a key is named for the jump host itself (#432).
+- **`IdentityAgent` takes effect**, as with `ssh`: `none`, `SSH_AUTH_SOCK`, `$VAR`, `${VAR}` and a path with `~`, `~user` and tokens, for each host and jump host. It was ignored, with a message, and bssh used the agent of `SSH_AUTH_SOCK`. It now also decides about `AddKeysToAgent`, `ForwardAgent yes` and `SSH_AUTH_SOCK` in `LocalCommand`. An agent that cannot be reached counts as no agent, and without one, `ForwardAgent PATH` forwards nothing either. Check old `IdentityAgent` lines in ssh_config (#432).
+- **In a session of Backend.AI, `bssh sub1 hostname` runs `hostname` on the node `sub1`.** It ran the command `sub1 hostname` on all nodes. The first word is a destination if it is exactly the name of a node, or if an option such as `-W`, `-N` or `-s` is only for one destination, so `mpirun`, `rsync`, `scp -S` and `git` can use bssh there. A text with a space, or with `/`, is always a command, also if it has `@`, `:` or a dot in it. Put a command in quotes if its first word is the name of a node (#432).
+- A login without any key and without another method says what is missing, instead of `Permission denied (publickey)`. The exit code is still 255 (#432).
 - **`-t` without a local terminal requests no remote one**, as with `ssh`, and says so. `-tt` requests one all the same (#427).
 - **pdsh mode prints as pdsh**: `host: line` as the lines arrive, or only the line with `-N`, without header, summary and TUI. Messages about hosts go to standard error in the form of pdsh, so `dshbak` can read the output (#427).
 - Ctrl+C ends a command on one host at the first press, as with `ssh` (#427).
@@ -122,11 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- bssh does not ask for the passphrase of a key that the agent holds, also without `AddKeysToAgent`. The public key comes from the file or from `KEY.pub` (#430).
-- `~user` is expanded in `UserKnownHostsFile`, `ControlPath` and `IdentityAgent`. A user that does not exist is an error (#430).
-- `ForwardAgent PATH` also forwards this agent behind a jump host and through a `ProxyCommand`. There, bssh forwarded the agent of `SSH_AUTH_SOCK` (#430).
-- With `--sudo-password`, bssh also offers `SUDO_PROMPT` to bssh-server. It only did so with OpenSSH (#430).
-- `bssh-keygen` ends without a panic if nobody reads its output (#430).
+- bssh does not ask for the passphrase of a key that the agent holds, also without `AddKeysToAgent`. The public key comes from the file or from `KEY.pub` (#432).
+- `~user` is expanded in `UserKnownHostsFile`, `ControlPath` and `IdentityAgent`. A user that does not exist is an error (#432).
+- `ForwardAgent PATH` also forwards this agent behind a jump host and through a `ProxyCommand`. There, bssh forwarded the agent of `SSH_AUTH_SOCK` (#432).
+- With `--sudo-password`, bssh also offers `SUDO_PROMPT` to bssh-server. It only did so with OpenSSH (#432).
+- `bssh-keygen` ends without a panic if nobody reads its output (#432).
 - `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).
