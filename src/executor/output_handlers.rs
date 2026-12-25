@@ -23,12 +23,15 @@ use tokio::time::Instant;
 
 use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
+use crate::ssh::TimedOut;
 use crate::ssh::client::CommandResult;
 use crate::ui::tui::{self, TuiExitReason};
 use crate::utils::output::{PartialOutput, save_outputs, write_new};
 
 use super::ctrl_c::{CtrlC, Jobs};
+use super::fail_fast::{Cancelled, FailFast};
 use super::line_buffer::LineBuffer;
+use super::output_mode::{LineStyle, pdsh_name};
 use super::output_writer::{MAX_PIECE, OutputWriter};
 use super::parallel::ParallelExecutor;
 use super::result_types::ExecutionResult;
@@ -80,6 +83,71 @@ fn host_result(
     })
 }
 
+/// Why the result of a host is not a success.
+struct Failure {
+    node: Node,
+    reason: Reason,
+}
+
+enum Reason {
+    ExitStatus(u32),
+    Cancelled(String),
+    TimedOut(String),
+    Error(String),
+}
+
+impl Failure {
+    fn of(stream: &NodeStream, result: &Result<CommandResult>) -> Option<Self> {
+        let reason = match result {
+            Ok(command) if command.is_success() => return None,
+            Ok(command) => Reason::ExitStatus(command.exit_status),
+            Err(error) => {
+                let text = format_connection_error(error);
+                if Cancelled::is_cause_of(error) {
+                    Reason::Cancelled(text)
+                } else if TimedOut::is_cause_of(error) {
+                    Reason::TimedOut(text)
+                } else {
+                    Reason::Error(text)
+                }
+            }
+        };
+        Some(Self {
+            node: stream.node.clone(),
+            reason,
+        })
+    }
+
+    /// The message about it, if the mode has one.
+    fn message(self, style: LineStyle) -> Option<String> {
+        let Self { node, reason } = self;
+        let host = style.name(&node);
+        if let LineStyle::Pdsh { .. } = style {
+            let text = match reason {
+                Reason::ExitStatus(status) => format!("ssh exited with exit code {status}"),
+                Reason::TimedOut(_) => "command timeout".to_string(),
+                Reason::Cancelled(text) | Reason::Error(text) => text,
+            };
+            let start = format!("{}: {host}: ", pdsh_name());
+            let lines: Vec<_> = text.lines().map(|line| format!("{start}{line}")).collect();
+            return Some(lines.join("\n"));
+        }
+        match reason {
+            Reason::ExitStatus(_) => None,
+            // As ssh does for its only host.
+            Reason::Cancelled(text) | Reason::TimedOut(text) | Reason::Error(text)
+                if style == LineStyle::Raw =>
+            {
+                Some(text)
+            }
+            Reason::Cancelled(text) => Some(format!("{host}: {text}")),
+            Reason::TimedOut(text) | Reason::Error(text) => {
+                Some(format!("Command failed for {host}: {text}"))
+            }
+        }
+    }
+}
+
 /// The tasks of the hosts, in the order of the streams, and their results.
 struct Hosts {
     tasks: Vec<HostTask>,
@@ -94,10 +162,7 @@ impl Hosts {
 
     /// Take the results of the hosts that are done and whose output was taken
     /// from the channel. Returns why hosts failed.
-    async fn take_finished(
-        &mut self,
-        manager: &mut MultiNodeStreamManager,
-    ) -> Vec<(String, String)> {
+    async fn take_finished(&mut self, manager: &mut MultiNodeStreamManager) -> Vec<Failure> {
         let mut failures = Vec::new();
         let hosts = self.tasks.iter_mut().zip(&mut self.results);
         for (stream, (task, slot)) in manager.streams_mut().iter_mut().zip(hosts) {
@@ -105,12 +170,7 @@ impl Hosts {
                 continue;
             }
             let result = host_result(stream, task.await);
-            if let Err(error) = &result {
-                failures.push((
-                    stream.node.label().to_string(),
-                    format_connection_error(error),
-                ));
-            }
+            failures.extend(Failure::of(stream, &result));
             *slot = Some(result);
         }
         failures
@@ -157,6 +217,23 @@ async fn wait_for_output(manager: &mut MultiNodeStreamManager, jobs: &Jobs, ctrl
     let _ = ctrl_c.wait_for(pause, jobs).await;
 }
 
+/// Shows only once why the other hosts are cancelled.
+#[derive(Default)]
+struct StopMessage {
+    is_taken: bool,
+}
+
+impl StopMessage {
+    fn take(&mut self, fail_fast: &FailFast, style: LineStyle) -> Option<String> {
+        if self.is_taken {
+            return None;
+        }
+        let message = fail_fast.known_message(style)?;
+        self.is_taken = true;
+        Some(message)
+    }
+}
+
 /// Assembles the lines of one host.
 struct HostLines {
     stdout: LineBuffer,
@@ -164,12 +241,7 @@ struct HostLines {
 }
 
 impl HostLines {
-    fn new(host: &str, no_prefix: bool) -> Self {
-        let prefix = if no_prefix {
-            String::new()
-        } else {
-            format!("[{host}] ")
-        };
+    fn new(prefix: String) -> Self {
         let now = Instant::now();
         Self {
             stdout: LineBuffer::new(prefix.clone(), now),
@@ -198,7 +270,7 @@ async fn write_lines(
     target: Target,
     lines: &mut LineBuffer,
     data: &[u8],
-    stream: &NodeStream,
+    (stream, style): (&NodeStream, LineStyle),
 ) -> Result<()> {
     /// Small, because every line break in it adds a prefix.
     const STEP: usize = 4096;
@@ -213,7 +285,8 @@ async fn write_lines(
     }
     if stream.is_closed() {
         lines.finish(&mut text);
-    } else if !stream.has_more() {
+    } else if !stream.has_more() && !matches!(style, LineStyle::Pdsh { .. }) {
+        // pdsh waits for whole lines, on which programs such as dshbak rely.
         // The rest of the line may be among what the last look left.
         lines.print_due(now, &mut text);
     }
@@ -227,8 +300,8 @@ impl ParallelExecutor {
         &self,
         manager: &mut MultiNodeStreamManager,
         tasks: Vec<HostTask>,
-        no_prefix: bool,
-        raw_stream: bool,
+        style: LineStyle,
+        fail_fast: &FailFast,
         output: &OutputWriter,
         ctrl_c: &mut CtrlC,
     ) -> Result<Vec<ExecutionResult>> {
@@ -237,8 +310,10 @@ impl ParallelExecutor {
         let mut lines: Vec<_> = manager
             .streams()
             .iter()
-            .map(|stream| HostLines::new(stream.node.label(), no_prefix))
+            .map(|stream| HostLines::new(style.prefix(&stream.node)))
             .collect();
+        let raw_stream = style == LineStyle::Raw;
+        let mut stop_message = StopMessage::default();
 
         loop {
             // The output of a host is queued before the next is looked at. A
@@ -256,20 +331,31 @@ impl ParallelExecutor {
                             stdout: stdout_lines,
                             stderr: stderr_lines,
                         } = lines;
-                        write_lines(output, Target::Stdout, stdout_lines, &stdout, stream).await?;
-                        write_lines(output, Target::Stderr, stderr_lines, &stderr, stream).await
+                        write_lines(
+                            output,
+                            Target::Stdout,
+                            stdout_lines,
+                            &stdout,
+                            (stream, style),
+                        )
+                        .await?;
+                        write_lines(
+                            output,
+                            Target::Stderr,
+                            stderr_lines,
+                            &stderr,
+                            (stream, style),
+                        )
+                        .await
                     }
                 };
                 ctrl_c.wait_for(work, &jobs).await?;
             }
 
-            for (host, error) in hosts.take_finished(manager).await {
-                // As ssh does for its only host.
-                let message = if raw_stream {
-                    error
-                } else {
-                    format!("Command failed for {host}: {error}")
-                };
+            let mut messages = Vec::from_iter(stop_message.take(fail_fast, style));
+            let failures = hosts.take_finished(manager).await;
+            messages.extend(failures.into_iter().filter_map(|host| host.message(style)));
+            for message in messages {
                 ctrl_c.wait_for(output.diagnostic(message), &jobs).await?;
             }
             output.check()?;
@@ -288,6 +374,7 @@ impl ParallelExecutor {
         manager: &mut MultiNodeStreamManager,
         tasks: Vec<HostTask>,
         command: &str,
+        fail_fast: &FailFast,
         output: &OutputWriter,
         ctrl_c: &mut Option<CtrlC>,
     ) -> Result<Vec<ExecutionResult>> {
@@ -301,16 +388,18 @@ impl ParallelExecutor {
         // Returns when the user quits, also after all hosts are done.
         let exit = tui::run_tui(manager, cluster_name, command, self.batch).await;
         let listen = || CtrlC::listen(self.batch);
-        self.finish_tui_mode(exit, manager, tasks, output, ctrl_c, listen)
+        self.finish_tui_mode(exit, manager, tasks, fail_fast, output, ctrl_c, listen)
             .await
     }
 
     /// Collect the results after the terminal UI ended with `exit`.
+    #[allow(clippy::too_many_arguments)]
     async fn finish_tui_mode(
         &self,
         exit: Result<TuiExitReason>,
         manager: &mut MultiNodeStreamManager,
         tasks: Vec<HostTask>,
+        fail_fast: &FailFast,
         output: &OutputWriter,
         ctrl_c: &mut Option<CtrlC>,
         listen: impl FnOnce() -> Result<CtrlC>,
@@ -323,10 +412,20 @@ impl ParallelExecutor {
             let jobs = Jobs::new("jobs", &tasks);
             ctrl_c.wait_for(output.diagnostic(message), &jobs).await?;
             return self
-                .handle_stream_mode(manager, tasks, false, false, output, ctrl_c)
+                .handle_stream_mode(
+                    manager,
+                    tasks,
+                    LineStyle::Prefixed,
+                    fail_fast,
+                    output,
+                    ctrl_c,
+                )
                 .await;
         }
 
+        if let Some(message) = fail_fast.known_message(LineStyle::Prefixed) {
+            output.diagnostic(message).await?;
+        }
         let mut results = Vec::with_capacity(tasks.len());
         for (stream, task) in manager.streams_mut().iter_mut().zip(tasks) {
             // Also without a request to quit, a task whose output has ended is
@@ -349,26 +448,30 @@ impl ParallelExecutor {
 
     /// Save the output of each host to files in `output_dir`, which
     /// [`prepare_output_dir`] has checked.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_file_mode(
         &self,
         manager: &mut MultiNodeStreamManager,
         tasks: Vec<HostTask>,
         output_dir: &Path,
         command: &str,
+        fail_fast: &FailFast,
         output: &OutputWriter,
         ctrl_c: &mut CtrlC,
     ) -> Result<Vec<ExecutionResult>> {
         let jobs = Jobs::new("jobs", &tasks);
         let mut hosts = Hosts::new(tasks);
+        let mut stop_message = StopMessage::default();
         loop {
             let mut messages = Vec::new();
             for stream in manager.streams_mut() {
                 stream.poll_silently();
                 messages.append(&mut stream.take_warnings());
             }
-            for (host, error) in hosts.take_finished(manager).await {
-                messages.push(format!("Command failed for {host}: {error}"));
-            }
+            let style = LineStyle::Prefixed;
+            messages.extend(stop_message.take(fail_fast, style));
+            let failures = hosts.take_finished(manager).await;
+            messages.extend(failures.into_iter().filter_map(|host| host.message(style)));
             for message in messages {
                 ctrl_c.wait_for(output.diagnostic(message), &jobs).await?;
             }

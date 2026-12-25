@@ -32,7 +32,8 @@ use bssh::{
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
     ssh::{
-        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient, TimeLimit,
+        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient,
+        TIMED_OUT_STATUS, TimeLimit, TimedOut,
         client::ConnectionConfig,
         control::{
             AttachOutcome, ControlCommand, ControlPathContext, ControlPathState, ControlPolicy,
@@ -51,8 +52,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::error::Elapsed;
-
 use super::background::{BackgroundEvent, BackgroundWorker, KeptOutput};
 #[cfg(target_os = "macos")]
 use super::initialization::determine_use_keychain;
@@ -66,9 +65,6 @@ const EXIT_SUCCESS: i32 = 0;
 /// What OpenSSH ends with after an error of its own, and if the user left the
 /// session or lost the connection.
 const SSH_CLIENT_FAILURE: i32 = 255;
-
-/// For a command that has reached its time limit.
-const EXIT_FAILURE: i32 = 1;
 
 /// Build an SSH connection config resolver with keepalive, compression, and
 /// address family settings.
@@ -534,7 +530,7 @@ async fn prepare_existing_master(
 }
 
 /// Returns the exit status, or `None` if the user left the session. The error is
-/// [`Elapsed`] if it took longer than `limit`.
+/// [`TimedOut`] if it took longer than `limit`.
 async fn execute_initial_control_session(
     client: &bssh::ssh::tokio_client::Client,
     policy: &SessionPolicy,
@@ -781,12 +777,12 @@ async fn handle_control_master(
             return Ok(SSH_CLIENT_FAILURE);
         }
         // Others that share the connection go on, as after any other end.
-        Err(error) if error.is::<Elapsed>() => {
+        Err(error) if TimedOut::is_cause_of(&error) => {
             eprintln!("Error: {error:#}");
             master
                 .finish_after_initial(control.policy.persist, false)
                 .await?;
-            return Ok(EXIT_FAILURE);
+            return Ok(TIMED_OUT_STATUS.into());
         }
         Err(error) => {
             if let Err(shutdown_error) = master.shutdown_immediately().await {
@@ -1741,6 +1737,7 @@ async fn handle_exec_command(
             output_dir: cli.output_dir.as_deref(),
             stream: cli.stream,
             no_prefix: cli.no_prefix,
+            pdsh: cli.pdsh_compat,
             byte_transparent: cli.is_ssh_mode(),
             timeout,
             connect_timeout: cli.connect_timeout,

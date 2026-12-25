@@ -18,7 +18,8 @@ use anyhow::Result;
 use futures::future::join_all;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::pin;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
 use crate::commands::error_format::format_connection_error;
@@ -36,13 +37,24 @@ use crate::utils::progress::new_multi_progress;
 use super::connection_manager::ExecutionConfig;
 use super::ctrl_c::{self, CtrlC, Jobs};
 use super::execution_strategy::{
-    create_progress_style, execute_command_task, setup_progress_bar, short_error, upload_file_task,
+    create_progress_style, execute_command_task, setup_progress_bar, upload_file_task,
 };
+use super::fail_fast::FailFast;
 use super::output_handlers::{AbortOnDrop, prepare_output_dir};
 use super::output_mode::OutputMode;
 use super::output_writer::{OutputWriter, WhenClosed};
 use super::rank_detector::RankDetector;
 use super::result_types::{ExecutionResult, UploadResult};
+use super::stream_manager::ExecutionStatus;
+
+/// The end of a run on all hosts.
+#[derive(Default)]
+pub(crate) struct Execution {
+    /// In the order of the hosts.
+    pub(crate) results: Vec<ExecutionResult>,
+    /// The place of the host whose failure ended the others (`--fail-fast`).
+    pub(crate) first_failure: Option<usize>,
+}
 
 /// Parallel executor for running commands across multiple nodes.
 pub struct ParallelExecutor {
@@ -318,12 +330,9 @@ impl ParallelExecutor {
 
     /// Execute a command on all nodes in parallel.
     pub async fn execute(&self, command: &str) -> Result<Vec<ExecutionResult>> {
-        // Use fail-fast execution if enabled. It leaves Ctrl+C alone.
-        if self.fail_fast {
-            return self.execute_with_fail_fast(command).await;
-        }
-        self.execute_until_interrupted(command, &mut CtrlC::listen(self.batch)?)
-            .await
+        let mut ctrl_c = CtrlC::listen(self.batch)?;
+        let execution = self.execute_until_interrupted(command, &mut ctrl_c).await?;
+        Ok(execution.results)
     }
 
     /// [`Self::execute`] as one of several steps that share a listener.
@@ -331,7 +340,8 @@ impl ParallelExecutor {
         &self,
         command: &str,
         ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<ExecutionResult>> {
+    ) -> Result<Execution> {
+        let fail_fast = self.new_fail_fast();
         let tty_mode = self.tty_mode;
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
@@ -340,7 +350,9 @@ impl ParallelExecutor {
         let tasks: Vec<_> = self
             .nodes
             .iter()
-            .map(|node| {
+            .enumerate()
+            .map(|(index, node)| {
+                let turn = (index, fail_fast.clone());
                 let node = node.clone();
                 let command = command.to_string();
                 let key_path = self.key_path.clone();
@@ -380,14 +392,26 @@ impl ParallelExecutor {
                         ssh_connection_config_resolver: Some(&ssh_connection_config_resolver),
                     };
 
-                    execute_command_task(node, command, config, semaphore, pb).await
+                    execute_command_task(node, command, config, semaphore, turn, pb).await
                 })
             })
             .collect();
 
         let jobs = Jobs::new("jobs", &tasks);
-        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
-        self.collect_results(results)
+        let results = async {
+            let mut tasks = pin!(join_all(tasks));
+            tokio::select! {
+                biased;
+                results = &mut tasks => return results,
+                message = fail_fast.message() => eprintln!("\n{message}"),
+            }
+            tasks.await
+        };
+        let results = ctrl_c.wait_for(results, &jobs).await;
+        Ok(Execution {
+            results: self.collect_results(results)?,
+            first_failure: fail_fast.first_failure(),
+        })
     }
 
     /// The session policy of `node`, which needs an ssh_config.
@@ -441,199 +465,6 @@ impl ParallelExecutor {
     /// not race multiple readers over the process input.
     fn owns_stdin(&self, output_mode: &OutputMode) -> bool {
         output_mode.is_raw_stream() && self.nodes.len() == 1
-    }
-
-    /// Execute a command with fail-fast mode enabled.
-    ///
-    /// Stops execution immediately when any node fails (connection error or non-zero exit code).
-    /// Cancels pending commands and terminates running commands gracefully.
-    async fn execute_with_fail_fast(&self, command: &str) -> Result<Vec<ExecutionResult>> {
-        let tty_mode = self.tty_mode;
-        use tokio::sync::watch;
-
-        let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = new_multi_progress();
-        let style = create_progress_style()?;
-
-        // Cancellation token: false = continue, true = cancelled
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-
-        // Track all spawned task handles
-        let mut handles: Vec<tokio::task::JoinHandle<ExecutionResult>> =
-            Vec::with_capacity(self.nodes.len());
-
-        let ssh_config_for_tasks = self.ssh_config.clone();
-        let ssh_connection_config_resolver_for_tasks = self.ssh_connection_config_resolver.clone();
-
-        // Spawn tasks for each node
-        for node in &self.nodes {
-            let node = node.clone();
-            let command = command.to_string();
-            let key_path = self.key_path.clone();
-            let strict_mode = self.strict_mode;
-            let use_agent = self.use_agent;
-            let use_password = self.use_password;
-            #[cfg(target_os = "macos")]
-            let use_keychain = self.use_keychain;
-            let timeout = self.timeout;
-            let connect_timeout = self.connect_timeout;
-            let jump_hosts = self.jump_hosts.clone();
-            let sudo_password = self.sudo_password.clone();
-            let ssh_password = self.ssh_password.clone();
-            let semaphore = Arc::clone(&semaphore);
-            let pb = setup_progress_bar(&multi_progress, &node, style.clone(), "Connecting...");
-            let mut cancel_rx = cancel_rx.clone();
-            let ssh_config_ref = ssh_config_for_tasks.clone();
-            let ssh_connection_config_resolver_ref =
-                ssh_connection_config_resolver_for_tasks.clone();
-            let ssh_connection_config = self.connection_config_for_node(&node);
-
-            let handle = tokio::spawn(async move {
-                // Check if already cancelled before acquiring semaphore
-                if *cancel_rx.borrow() {
-                    pb.finish_with_message("○ Cancelled".to_string());
-                    return ExecutionResult {
-                        node,
-                        result: Err(anyhow::anyhow!("Execution cancelled due to fail-fast")),
-                        is_main_rank: false,
-                    };
-                }
-
-                // Race between semaphore acquisition and cancellation
-                let permit = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => {
-                        pb.finish_with_message("○ Cancelled".to_string());
-                        return ExecutionResult {
-                            node,
-                            result: Err(anyhow::anyhow!("Execution cancelled due to fail-fast")),
-                            is_main_rank: false,
-                        };
-                    }
-                    permit = semaphore.acquire() => {
-                        match permit {
-                            Ok(p) => p,
-                            Err(e) => {
-                                pb.finish_with_message("● Semaphore closed".to_string());
-                                return ExecutionResult {
-                                    node,
-                                    result: Err(anyhow::anyhow!("Semaphore acquisition failed: {e}")),
-                                    is_main_rank: false,
-                                };
-                            }
-                        }
-                    }
-                };
-
-                // Check cancellation again after acquiring semaphore
-                if *cancel_rx.borrow() {
-                    drop(permit);
-                    pb.finish_with_message("○ Cancelled".to_string());
-                    return ExecutionResult {
-                        node,
-                        result: Err(anyhow::anyhow!("Execution cancelled due to fail-fast")),
-                        is_main_rank: false,
-                    };
-                }
-
-                pb.set_message("Executing...".to_string());
-
-                let config = ExecutionConfig {
-                    key_path: key_path.as_deref(),
-                    strict_mode,
-                    use_agent,
-                    use_password,
-                    #[cfg(target_os = "macos")]
-                    use_keychain,
-                    timeout,
-                    connect_timeout,
-                    jump_hosts: jump_hosts.as_deref(),
-                    sudo_password: sudo_password.clone(),
-                    ssh_password: ssh_password.clone(),
-                    ssh_config: ssh_config_ref.as_ref(),
-                    tty_mode,
-                    ssh_connection_config: Some(&ssh_connection_config),
-                    ssh_connection_config_resolver: Some(&ssh_connection_config_resolver_ref),
-                };
-
-                // Execute the command (keeping the permit alive)
-                let result = super::connection_manager::execute_on_node_with_jump_hosts(
-                    node.clone(),
-                    &command,
-                    &config,
-                )
-                .await;
-
-                // Release the permit explicitly
-                drop(permit);
-
-                // Format result
-                match &result {
-                    Ok(cmd_result) => {
-                        if cmd_result.is_success() {
-                            pb.finish_with_message("● Success".to_string());
-                        } else {
-                            pb.finish_with_message(format!(
-                                "● Exit code: {}",
-                                cmd_result.exit_status
-                            ));
-                        }
-                    }
-                    Err(e) => pb.finish_with_message(format!("● {}", short_error(e))),
-                }
-
-                ExecutionResult {
-                    node,
-                    result,
-                    is_main_rank: false,
-                }
-            });
-
-            handles.push(handle);
-        }
-
-        self.collect_until_failure(handles, &cancel_tx).await
-    }
-
-    /// Collect the results of fail-fast tasks, which are in the order of the
-    /// nodes. The first failure is reported and cancels the hosts that wait.
-    async fn collect_until_failure(
-        &self,
-        tasks: Vec<tokio::task::JoinHandle<ExecutionResult>>,
-        cancel: &tokio::sync::watch::Sender<bool>,
-    ) -> Result<Vec<ExecutionResult>> {
-        use futures::stream::{FuturesUnordered, StreamExt as _};
-
-        let mut results: Vec<Option<ExecutionResult>> = tasks.iter().map(|_| None).collect();
-        let mut has_failed = false;
-        // Hosts finish in any order, so each task keeps the index of its node.
-        let mut running: FuturesUnordered<_> = tasks
-            .into_iter()
-            .enumerate()
-            .map(|(index, task)| async move { (index, task.await) })
-            .collect();
-        while let Some((index, result)) = running.next().await {
-            let result = result.unwrap_or_else(|error| ExecutionResult {
-                node: self.nodes[index].clone(),
-                result: Err(anyhow::anyhow!("Task execution failed: {error}")),
-                is_main_rank: false,
-            });
-            if !has_failed && !result.is_success() {
-                has_failed = true;
-                let _ = cancel.send(true);
-                let reason = match &result.result {
-                    Ok(command) => format!("exit code {}", command.exit_status),
-                    Err(error) => format_connection_error(error),
-                };
-                eprintln!(
-                    "\n[fail-fast] Execution stopped: {} failed ({reason})",
-                    result.node
-                );
-            }
-            results[index] = Some(result);
-        }
-
-        self.collect_results(results.into_iter().flatten().map(Ok).collect())
     }
 
     /// Upload a file to all nodes in parallel.
@@ -789,7 +620,7 @@ impl ParallelExecutor {
     ) -> Result<Vec<ExecutionResult>> {
         let output = OutputWriter::new(WhenClosed::of(&output_mode))?;
         let mut ctrl_c = None;
-        let results = self
+        let Execution { results, .. } = self
             .execute_with_output(command, &output_mode, &output, &mut ctrl_c)
             .await?;
         let jobs = Jobs::in_sequence("jobs", 0, results.len());
@@ -806,18 +637,15 @@ impl ParallelExecutor {
         output_mode: &OutputMode,
         output: &OutputWriter,
         ctrl_c: &mut Option<CtrlC>,
-    ) -> Result<Vec<ExecutionResult>> {
+    ) -> Result<Execution> {
         let _silent = self.silence_terminal(command, output_mode)?;
         if output_mode.is_normal() {
-            if self.fail_fast {
-                return self.execute_with_fail_fast(command).await;
-            }
             let ctrl_c = ctrl_c.insert(CtrlC::listen(self.batch)?);
             return self.execute_until_interrupted(command, ctrl_c).await;
         }
         // Without a stream, the modes below would wait for the end of one forever.
         if self.nodes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Execution::default());
         }
         if let Some(output_dir) = output_mode.output_dir() {
             prepare_output_dir(output_dir).await?;
@@ -828,8 +656,8 @@ impl ParallelExecutor {
         use crate::ssh::client::ConnectionConfig;
         use tokio::sync::mpsc;
 
+        let fail_fast = self.new_fail_fast();
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let raw_stream = output_mode.is_raw_stream();
         let owns_stdin = self.owns_stdin(output_mode);
         let forward_stdin = owns_stdin && !std::io::stdin().is_terminal();
         let mut manager = MultiNodeStreamManager::new();
@@ -842,9 +670,11 @@ impl ParallelExecutor {
 
         // Spawn tasks for each node with streaming
         let capacity = if is_tui { TUI_CHANNEL } else { CHANNEL };
-        for node in &self.nodes {
+        for (index, node) in self.nodes.iter().enumerate() {
             let (tx, rx) = mpsc::channel(capacity);
-            manager.add_stream(node.clone(), rx);
+            let end = Arc::new(OnceLock::new());
+            manager.add_stream_with_end(node.clone(), rx, Arc::clone(&end));
+            let fail_fast = fail_fast.clone();
 
             let node_clone = node.clone();
             let command = command.to_string();
@@ -865,156 +695,128 @@ impl ParallelExecutor {
             let session_policy = self.session_policy_for(node, &command, &ssh_connection_config);
 
             let handle = tokio::spawn(async move {
-                // Use defer pattern to ensure cleanup even on panic
-                struct CleanupGuard<T> {
-                    _permit: Option<T>,
+                let result = async {
+                    let _permit = fail_fast.acquire(&semaphore).await?;
+                    let session_policy = session_policy.as_ref().map(Option::as_ref);
+                    let work = async {
+                        // The error of a configuration belongs to its host.
+                        let session_policy = session_policy.map_err(|error| {
+                            anyhow::anyhow!("{}", format_connection_error(error))
+                        })?;
+                        let mut client = SshClient::new(
+                            node_clone.host.clone(),
+                            node_clone.port,
+                            node_clone.username.clone(),
+                        );
+                        let config = ConnectionConfig {
+                            key_path: key_path.as_deref().map(Path::new),
+                            strict_mode,
+                            use_agent,
+                            use_password,
+                            #[cfg(target_os = "macos")]
+                            use_keychain,
+                            timeout_seconds: timeout,
+                            connect_timeout_seconds: connect_timeout,
+                            jump_hosts_spec: jump_hosts.as_deref(),
+                            ssh_connection_config: Some(&ssh_connection_config),
+                            ssh_connection_config_resolver: Some(&ssh_connection_config_resolver),
+                            session_policy,
+                            ssh_password,
+                        };
+                        let output = tx.clone();
+                        let sudo_password = sudo_password.as_deref();
+                        if owns_stdin
+                            && session_policy.is_some_and(SessionPolicy::uses_local_terminal)
+                        {
+                            client
+                                .connect_and_run_on_terminal(&config, sudo_password)
+                                .await
+                        } else if let Some(sudo_password) = sudo_password {
+                            client
+                                .connect_and_execute_with_sudo(
+                                    &command,
+                                    &config,
+                                    output,
+                                    sudo_password,
+                                )
+                                .await
+                        } else if forward_stdin {
+                            client
+                                .connect_and_execute_with_output_streaming_and_stdin(
+                                    &command, &config, output,
+                                )
+                                .await
+                        } else {
+                            client
+                                .connect_and_execute_with_output_streaming(
+                                    &command, &config, output,
+                                )
+                                .await
+                        }
+                    };
+                    fail_fast
+                        .run(index, &node_clone, work, |exit_status| *exit_status)
+                        .await
                 }
+                .await;
 
-                impl<T> Drop for CleanupGuard<T> {
-                    fn drop(&mut self) {
-                        tracing::trace!("Releasing semaphore permit in cleanup guard");
-                    }
-                }
-
-                // Acquire semaphore with guard
-                let permit = match semaphore.acquire().await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::error!("Failed to acquire semaphore: {}", e);
-                        return (
-                            node_clone,
-                            Err(anyhow::anyhow!("Semaphore acquisition failed")),
+                match &result {
+                    Ok(exit_status) => {
+                        tracing::debug!(
+                            "Command completed for {}: exit code {exit_status}",
+                            node_clone.label(),
                         );
                     }
-                };
-
-                let _guard = CleanupGuard {
-                    _permit: Some(permit),
-                };
-
-                let mut client = SshClient::new(
-                    node_clone.host.clone(),
-                    node_clone.port,
-                    node_clone.username.clone(),
-                );
-
-                let session_policy = match session_policy {
-                    Ok(policy) => policy,
-                    Err(error) => return (node_clone, Err(error)),
-                };
-
-                let config = ConnectionConfig {
-                    key_path: key_path.as_deref().map(Path::new),
-                    strict_mode,
-                    use_agent,
-                    use_password,
-                    #[cfg(target_os = "macos")]
-                    use_keychain,
-                    timeout_seconds: timeout,
-                    connect_timeout_seconds: connect_timeout,
-                    jump_hosts_spec: jump_hosts.as_deref(),
-                    ssh_connection_config: Some(&ssh_connection_config),
-                    ssh_connection_config_resolver: Some(&ssh_connection_config_resolver),
-                    session_policy: session_policy.as_ref(),
-                    ssh_password: ssh_password.clone(),
-                };
-
-                // Execute with or without sudo password support
-                let result = if owns_stdin
-                    && session_policy
-                        .as_ref()
-                        .is_some_and(SessionPolicy::uses_local_terminal)
-                {
-                    let status = client
-                        .connect_and_run_on_terminal(&config, sudo_password.as_deref())
-                        .await;
-                    (node_clone, status)
-                } else if let Some(ref sudo_pwd) = sudo_password {
-                    match client
-                        .connect_and_execute_with_sudo(&command, &config, tx.clone(), sudo_pwd)
-                        .await
-                    {
-                        Ok(exit_status) => {
-                            tracing::debug!(
-                                "Sudo command completed for {}: exit code {}",
-                                node_clone.label(),
-                                exit_status
-                            );
-                            (node_clone, Ok(exit_status))
+                    Err(error) => {
+                        // The TUI shows its log. The other modes report the
+                        // error themselves, since a task that writes it could
+                        // block a thread of the runtime.
+                        if is_tui {
+                            tracing::error!("Command failed for {}: {error}", node_clone.label());
                         }
-                        Err(e) => {
-                            if is_tui {
-                                tracing::error!(
-                                    "Sudo command failed for {}: {}",
-                                    node_clone.label(),
-                                    e
-                                );
-                            }
-                            (node_clone, Err(e))
-                        }
+                        let _ = end.set(ExecutionStatus::of_error(error));
                     }
-                } else {
-                    let execution = if forward_stdin {
-                        client
-                            .connect_and_execute_with_output_streaming_and_stdin(
-                                &command,
-                                &config,
-                                tx.clone(),
-                            )
-                            .await
-                    } else {
-                        client
-                            .connect_and_execute_with_output_streaming(
-                                &command,
-                                &config,
-                                tx.clone(),
-                            )
-                            .await
-                    };
-                    match execution {
-                        Ok(exit_status) => {
-                            tracing::debug!(
-                                "Command completed for {}: exit code {}",
-                                node_clone.label(),
-                                exit_status
-                            );
-                            (node_clone, Ok(exit_status))
-                        }
-                        Err(e) => {
-                            // The TUI shows its log. The other modes report the
-                            // error themselves, since a task that writes it could
-                            // block a thread of the runtime.
-                            if is_tui {
-                                tracing::error!("Command failed for {}: {}", node_clone.label(), e);
-                            }
-                            (node_clone, Err(e))
-                        }
-                    }
-                };
-
-                report_stream_exit_status(&tx, &result.1).await;
+                }
+                report_stream_exit_status(&tx, &result).await;
                 // Explicitly drop the channel to signal completion
                 drop(tx);
-                result
+                (node_clone, result)
             });
 
             handles.push(handle);
         }
 
         let _abort = AbortOnDrop::new(&handles);
-        let Some(ctrl_c) = ctrl_c.as_mut() else {
-            return self
-                .handle_tui_mode(&mut manager, handles, command, output, ctrl_c)
-                .await;
-        };
-        if let Some(output_dir) = output_mode.output_dir() {
-            self.handle_file_mode(&mut manager, handles, output_dir, command, output, ctrl_c)
-                .await
+        let results = if let Some(ctrl_c) = ctrl_c.as_mut() {
+            if let Some(output_dir) = output_mode.output_dir() {
+                self.handle_file_mode(
+                    &mut manager,
+                    handles,
+                    output_dir,
+                    command,
+                    &fail_fast,
+                    output,
+                    ctrl_c,
+                )
+                .await?
+            } else {
+                let style = output_mode.line_style();
+                self.handle_stream_mode(&mut manager, handles, style, &fail_fast, output, ctrl_c)
+                    .await?
+            }
         } else {
-            let no_prefix = output_mode.is_no_prefix();
-            self.handle_stream_mode(&mut manager, handles, no_prefix, raw_stream, output, ctrl_c)
-                .await
-        }
+            self.handle_tui_mode(&mut manager, handles, command, &fail_fast, output, ctrl_c)
+                .await?
+        };
+        Ok(Execution {
+            results,
+            first_failure: fail_fast.first_failure(),
+        })
+    }
+
+    /// For one run. Without other hosts, there is nothing to end.
+    fn new_fail_fast(&self) -> FailFast {
+        FailFast::new(self.fail_fast && self.nodes.len() > 1)
     }
 }
 
@@ -1055,54 +857,6 @@ mod tests {
     /// Panics without the hook, which would write to the terminal.
     fn panics<T>() -> T {
         std::panic::resume_unwind(Box::new("a defect"))
-    }
-
-    /// Nodes that finish earlier must not shift the others, and a node that is
-    /// listed twice has two results.
-    #[tokio::test]
-    async fn fail_fast_assigns_every_result_to_its_node() {
-        let mut nodes = two_nodes();
-        nodes.push(Node::new("third".to_string(), 22, "user".to_string()));
-        nodes.push(nodes[0].clone());
-        let tasks = nodes.iter().enumerate().map(|(index, node)| {
-            let node = node.clone();
-            tokio::spawn(async move {
-                // The last but one ends last.
-                let delay = [0, 50, 100, 0][index];
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                if index == 2 {
-                    panics()
-                }
-                ExecutionResult {
-                    result: Ok(crate::ssh::client::CommandResult {
-                        host: node.host.clone(),
-                        output: index.to_string().into_bytes(),
-                        stderr: Vec::new(),
-                        exit_status: 0,
-                    }),
-                    node,
-                    is_main_rank: false,
-                }
-            })
-        });
-        let tasks = tasks.collect();
-        let (cancel, is_cancelled) = tokio::sync::watch::channel(false);
-        let results = ParallelExecutor::new(nodes.clone(), 4, None)
-            .collect_until_failure(tasks, &cancel)
-            .await
-            .unwrap();
-        assert!(*is_cancelled.borrow());
-        assert_eq!(results.len(), nodes.len());
-        for (index, (result, node)) in results.iter().zip(&nodes).enumerate() {
-            assert_eq!(&result.node, node);
-            match &result.result {
-                Ok(command) => assert_eq!(command.output, index.to_string().into_bytes()),
-                Err(error) => {
-                    assert_eq!(index, 2);
-                    assert!(error.to_string().starts_with("Task execution failed"));
-                }
-            }
-        }
     }
 
     #[tokio::test]

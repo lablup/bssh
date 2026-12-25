@@ -312,6 +312,9 @@ impl Files<'_> {
                         result.node, command.exit_status,
                     ));
                 }
+                Err(error) if result.is_cancelled() => {
+                    summary.push_str(&format!("  {} - {error}\n", result.node));
+                }
                 Err(error) => {
                     // Parts of the reason may come from the server, and must
                     // not look like the result of another host.
@@ -322,10 +325,15 @@ impl Files<'_> {
         }
 
         let success_count = results.iter().filter(|r| r.is_success()).count();
-        let failed_count = results.len() - success_count;
+        let cancelled_count = results.iter().filter(|r| r.is_cancelled()).count();
+        let failed_count = results.len() - success_count - cancelled_count;
+        let cancelled = match cancelled_count {
+            0 => String::new(),
+            count => format!(", {count} cancelled"),
+        };
 
         summary.push_str(&format!(
-            "\nSummary: {success_count} successful, {failed_count} failed\n"
+            "\nSummary: {success_count} successful, {failed_count} failed{cancelled}\n"
         ));
 
         let (path, number) = self.write("summary", "txt", summary.into()).await?;

@@ -718,6 +718,7 @@ Note: -p is now used for port (SSH compatibility)
 .TP
 .BR \-\-timeout " " \fISECONDS\fR
 Command execution timeout in seconds. Set to 0 for unlimited execution time.
+A command that takes longer is ended on the host with SIGTERM, and one second later with SIGKILL. Its exit status is 124.
 Default is 300 seconds (5 minutes), and unlimited for a command on the local terminal or on a shared connection. A shell has no limit.
 .br
 Example: --timeout 60 (1 minute timeout)
@@ -2282,6 +2283,18 @@ _
 -S	--any-failure	Return largest exit code
 .TE
 
+.SS pdsh Mode Output
+Each line of output is printed as it arrives, with the name of its host as in
+.IR "host: line" ,
+so that programs such as
+.B dshbak
+can read it.
+.B \-N
+leaves the name out. The name is that given with
+.BR \-w ,
+without the user and the port, unless these are needed to tell two hosts apart. There is no TUI, header or summary. Messages about hosts are printed to standard error in the form of pdsh, such as
+.IR "pdsh@localhost: host: ssh exited with exit code 1" .
+
 .SS pdsh Mode Examples
 
 .TP
@@ -2670,7 +2683,7 @@ Useful for monitoring long-running commands or when piping output.
 Stop on first failure during critical deployment:
 .B bssh --fail-fast --cluster production "deploy.sh"
 .RS
-Execution stops immediately if any node fails the deployment script
+If a node fails the script or cannot be reached, no other node starts, the running scripts are ended with SIGTERM (and one second later with SIGKILL), and their nodes are shown as cancelled. The exit status is that of the node that failed
 .RE
 
 .TP
@@ -2847,7 +2860,7 @@ Common exit codes:
 \- Misuse of shell command
 .IP \(bu 2
 .B 124
-\- Command timeout
+\- Command timeout, also for a command that \-\-timeout ended
 .IP \(bu 2
 .B 126
 \- Command cannot execute

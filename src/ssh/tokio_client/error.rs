@@ -413,6 +413,8 @@ pub enum Error {
     CommandDidntExit,
     #[error("The command was ended by signal {0}")]
     CommandEndedBySignal(String),
+    #[error("The command was ended before it was done")]
+    CommandStopped,
     /// The text of the server, without control characters.
     #[error("The server closed the connection: {0}")]
     ClosedByServer(String),
@@ -671,6 +673,7 @@ impl Error {
                 | Self::NoAddressForFamily { .. }
                 | Self::CommandDidntExit
                 | Self::CommandEndedBySignal(_)
+                | Self::CommandStopped
                 | Self::ClosedByServer(_)
                 | Self::RequestRefused(_)
                 | Self::SharedSessionFailed(_)

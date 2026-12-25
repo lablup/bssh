@@ -1,0 +1,144 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The end of all hosts after the first one that fails (`--fail-fast`).
+
+use std::sync::{Arc, OnceLock};
+
+use anyhow::Result;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
+
+use crate::commands::error_format::format_connection_error;
+use crate::node::Node;
+use crate::ssh::command_stop::run_until;
+
+use super::output_mode::{LineStyle, pdsh_name};
+
+/// The host was not started or its command was ended, because another host has
+/// failed.
+#[derive(Debug, thiserror::Error)]
+#[error("Cancelled because another host failed")]
+pub(crate) struct Cancelled;
+
+impl Cancelled {
+    pub(crate) fn is_cause_of(error: &anyhow::Error) -> bool {
+        error.is::<Self>()
+    }
+}
+
+/// The first host that failed.
+struct Failure {
+    /// The place of the host in the list.
+    index: usize,
+    node: Node,
+    reason: String,
+}
+
+/// What the tasks of the hosts share. Without `--fail-fast` it does nothing.
+#[derive(Clone)]
+pub(super) struct FailFast {
+    is_enabled: bool,
+    cancelled: CancellationToken,
+    failure: Arc<OnceLock<Failure>>,
+}
+
+impl FailFast {
+    pub(super) fn new(is_enabled: bool) -> Self {
+        Self {
+            is_enabled,
+            cancelled: CancellationToken::new(),
+            failure: Arc::default(),
+        }
+    }
+
+    /// Wait for the turn of a host.
+    pub(super) async fn acquire<'a>(
+        &self,
+        semaphore: &'a Semaphore,
+    ) -> Result<SemaphorePermit<'a>> {
+        let permit = tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => return Err(Cancelled.into()),
+            permit = semaphore.acquire() => permit
+                .map_err(|error| anyhow::anyhow!("Semaphore acquisition failed: {error}"))?,
+        };
+        // The host before this one may have failed at the same time.
+        if self.cancelled.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        Ok(permit)
+    }
+
+    /// Run the command of a host, for which `status` finds the exit status. The
+    /// caller still has the permit, so that a failure is known before the next
+    /// host has its turn.
+    ///
+    /// The result of a command that has ended before it was cancelled counts.
+    pub(super) async fn run<T>(
+        &self,
+        index: usize,
+        node: &Node,
+        work: impl Future<Output = Result<T>>,
+        status: impl FnOnce(&T) -> u32,
+    ) -> Result<T> {
+        if !self.is_enabled {
+            return work.await;
+        }
+        let result = match run_until(work, self.cancelled.cancelled()).await {
+            Ok(result) => result,
+            Err(Some(Ok(output))) => Ok(output),
+            Err(_) => return Err(Cancelled.into()),
+        };
+        let reason = match &result {
+            Ok(output) => match status(output) {
+                0 => return result,
+                status => format!("exit code {status}"),
+            },
+            Err(error) => format_connection_error(error),
+        };
+        let node = node.clone();
+        // Only the first one counts.
+        let _ = self.failure.set(Failure {
+            index,
+            node,
+            reason,
+        });
+        self.cancelled.cancel();
+        result
+    }
+
+    /// The message about the first failure, once there is one.
+    pub(super) async fn message(&self) -> String {
+        self.cancelled.cancelled().await;
+        self.known_message(LineStyle::Prefixed).unwrap_or_default()
+    }
+
+    pub(super) fn known_message(&self, style: LineStyle) -> Option<String> {
+        let Failure { node, reason, .. } = self.failure.get()?;
+        Some(match style {
+            LineStyle::Pdsh { .. } => format!(
+                "{}: execution stopped: {} failed ({reason})",
+                pdsh_name(),
+                style.name(node)
+            ),
+            _ => format!("[fail-fast] Execution stopped: {node} failed ({reason})"),
+        })
+    }
+
+    /// The place of the first host that failed.
+    pub(super) fn first_failure(&self) -> Option<usize> {
+        self.failure.get().map(|failure| failure.index)
+    }
+}

@@ -296,7 +296,7 @@ async fn a_time_limit_ends_only_its_own_session() {
         &["-O", "proxy", "--timeout", "2"],
     ] {
         let (output, logins) = setup.share(&[options, &["here", slow]].concat(), "").await;
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(124), "{output:?}");
         assert!(
             stderr(&output).contains("did not end within 2 seconds"),
             "{output:?}"
@@ -349,7 +349,7 @@ async fn a_time_limit_ends_the_first_session_of_a_master() {
         let second = run(second, "").await;
         assert_eq!(stdout(&second), "shared\n", "{second:?}");
         let first = first.wait_with_output().unwrap();
-        assert_eq!(first.status.code(), Some(1), "{first:?}");
+        assert_eq!(first.status.code(), Some(124), "{first:?}");
         assert!(
             stderr(&first).contains("did not end within 4 seconds"),
             "{first:?}"

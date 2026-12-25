@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::executor::{
-    ExecutionResult, ExitCodeStrategy, Jobs, OutputMode, OutputWriter, ParallelExecutor,
+    Execution, ExecutionResult, ExitCodeStrategy, Jobs, OutputMode, OutputWriter, ParallelExecutor,
     RankDetector, StdoutClosed, WhenClosed, wait_for,
 };
 use crate::node::Node;
@@ -44,6 +44,8 @@ pub struct ExecuteCommandParams<'a> {
     pub output_dir: Option<&'a Path>,
     pub stream: bool,
     pub no_prefix: bool,
+    /// Print as pdsh does.
+    pub pdsh: bool,
     pub byte_transparent: bool,
     pub timeout: Option<u64>,
     pub connect_timeout: Option<u64>,
@@ -93,6 +95,23 @@ fn calculate_execution_exit_code(
     strategy.calculate(results, main_idx)
 }
 
+/// Hosts that were cancelled because of the failure at `index` say nothing about
+/// the command, so the main rank does not count.
+fn fail_fast_exit_code(
+    results: &[ExecutionResult],
+    index: usize,
+    strategy: ExitCodeStrategy,
+) -> i32 {
+    match strategy {
+        // Failures at the same time count, as without `--fail-fast`.
+        ExitCodeStrategy::LargestExitCode => strategy.calculate(results, None),
+        ExitCodeStrategy::RequireAllSuccess => 1,
+        ExitCodeStrategy::MainRank | ExitCodeStrategy::MainRankWithFailureCheck => {
+            strategy.calculate(results, Some(index))
+        }
+    }
+}
+
 /// Execute a command on all nodes and print or save the output.
 ///
 /// Ends the process unless the exit code is 0, also when nobody reads standard
@@ -100,6 +119,10 @@ fn calculate_execution_exit_code(
 pub async fn execute_command(params: ExecuteCommandParams<'_>) -> Result<()> {
     let output_mode = if params.byte_transparent && params.output_dir.is_none() {
         OutputMode::raw_stream()
+    } else if params.pdsh {
+        OutputMode::Pdsh {
+            no_prefix: params.no_prefix,
+        }
     } else {
         OutputMode::from_args_with_no_prefix(
             params.stream,
@@ -150,7 +173,8 @@ async fn execute_in_mode(
     output_mode: &OutputMode,
 ) -> Result<i32> {
     let output = OutputWriter::new(WhenClosed::of(output_mode))?;
-    if !params.byte_transparent {
+    let has_summary = !params.byte_transparent && !output_mode.is_pdsh();
+    if has_summary {
         let header = OutputFormatter::format_command_header(params.command, params.nodes.len());
         output.stdout(format!("{header}\n")).await?;
         // Ctrl+C still has its default action here.
@@ -189,7 +213,10 @@ async fn execute_in_mode(
     let executor = executor.with_keychain(params.use_keychain);
 
     let mut ctrl_c = None;
-    let results = executor
+    let Execution {
+        results,
+        first_failure,
+    } = executor
         .execute_with_output(params.command, output_mode, &output, &mut ctrl_c)
         .await?;
 
@@ -202,11 +229,16 @@ async fn execute_in_mode(
                 output.stdout(text).await?;
             }
         }
-        if !params.byte_transparent {
+        if has_summary {
             let success_count = results.iter().filter(|r| r.is_success()).count();
-            let failed_count = results.len() - success_count;
-            let summary =
-                OutputFormatter::format_summary(results.len(), success_count, failed_count);
+            let cancelled_count = results.iter().filter(|r| r.is_cancelled()).count();
+            let failed_count = results.len() - success_count - cancelled_count;
+            let summary = OutputFormatter::format_run_summary(
+                results.len(),
+                success_count,
+                failed_count,
+                cancelled_count,
+            );
             output.stdout(format!("{summary}\n")).await?;
         }
         output.finish().await
@@ -227,6 +259,10 @@ async fn execute_in_mode(
     } else {
         ExitCodeStrategy::MainRank // Default in v1.2.0+
     };
+
+    if let Some(index) = first_failure {
+        return Ok(fail_fast_exit_code(&results, index, strategy));
+    }
 
     // Identify main rank
     let main_idx = RankDetector::identify_main_rank(&nodes_for_rank_detection);

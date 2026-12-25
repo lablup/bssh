@@ -21,6 +21,7 @@ use bssh::cli::{
     unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
+use bssh::ssh::{TIMED_OUT_STATUS, TimedOut};
 use bssh::utils::diagnostics::printable;
 use bssh::utils::interruption;
 use bssh::utils::logging::init_logging_console_only;
@@ -168,6 +169,11 @@ fn map_hard_failure(
     if matches!(command, Some(Commands::Ping | Commands::NetworkPing { .. })) {
         report(&error);
         std::process::exit(interruption::exit_code(PING_SSH_LEVEL_FAILURE));
+    }
+
+    if TimedOut::is_cause_of(&error) {
+        report(&error);
+        std::process::exit(interruption::exit_code(TIMED_OUT_STATUS.into()));
     }
 
     let is_session = ssh_mode || matches!(command, Some(Commands::Interactive { .. }));

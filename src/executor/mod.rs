@@ -17,6 +17,7 @@
 mod connection_manager;
 mod ctrl_c;
 mod execution_strategy;
+mod fail_fast;
 mod line_buffer;
 mod output_handlers;
 mod output_mode;
@@ -38,6 +39,7 @@ pub use output_mode::{OutputMode, is_tty, should_use_colors};
 pub(crate) use output_writer::Descriptor;
 pub use output_writer::StdoutClosed;
 pub(crate) use output_writer::{OutputWriter, WhenClosed};
+pub(crate) use parallel::Execution;
 pub use parallel::ParallelExecutor;
 pub use rank_detector::RankDetector;
 pub use result_types::{DownloadResult, ExecutionResult, UploadResult};

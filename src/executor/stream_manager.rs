@@ -18,11 +18,15 @@
 //! in a multi-node execution context. Each node maintains its own output buffers
 //! and execution state, allowing for non-blocking polling and flexible output modes.
 
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
+use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::ssh::tokio_client::CommandOutput;
 use tokio::sync::mpsc;
+
+use super::fail_fast::Cancelled;
 
 /// Maximum buffer size per stream (10MB)
 /// This prevents memory exhaustion when nodes produce large amounts of output
@@ -113,6 +117,19 @@ pub enum ExecutionStatus {
     Completed,
     /// Command failed with error message
     Failed(String),
+    /// Not started, or ended early, because another host failed
+    Cancelled,
+}
+
+impl ExecutionStatus {
+    pub(crate) fn of_error(error: &anyhow::Error) -> Self {
+        if Cancelled::is_cause_of(error) {
+            Self::Cancelled
+        } else {
+            let text = format_connection_error(error);
+            Self::Failed(text.lines().next().unwrap_or_default().to_string())
+        }
+    }
 }
 
 /// Independent output stream for a single node
@@ -139,6 +156,8 @@ pub struct NodeStream {
     status: ExecutionStatus,
     /// Exit code (if completed)
     exit_code: Option<u32>,
+    /// The status of a host without an exit code, set before the channel closes
+    end: Arc<OnceLock<ExecutionStatus>>,
     /// Whether this stream has been closed
     closed: bool,
     /// Whether the last poll ended at its limit
@@ -158,6 +177,7 @@ impl NodeStream {
             stderr_buffer: RollingBuffer::new(),
             status: ExecutionStatus::Pending,
             exit_code: None,
+            end: Arc::default(),
             closed: false,
             has_more: false,
             warnings: Vec::new(),
@@ -249,7 +269,8 @@ impl NodeStream {
                                 self.status = ExecutionStatus::Completed;
                             }
                         } else {
-                            self.status = ExecutionStatus::Completed;
+                            let end = self.end.get().cloned();
+                            self.status = end.unwrap_or(ExecutionStatus::Completed);
                         }
                     }
                     break;
@@ -332,7 +353,7 @@ impl NodeStream {
     pub fn is_complete(&self) -> bool {
         matches!(
             self.status,
-            ExecutionStatus::Completed | ExecutionStatus::Failed(_)
+            ExecutionStatus::Completed | ExecutionStatus::Failed(_) | ExecutionStatus::Cancelled
         ) && self.closed
     }
 }
@@ -356,6 +377,18 @@ impl MultiNodeStreamManager {
     /// Add a new node stream
     pub fn add_stream(&mut self, node: Node, receiver: mpsc::Receiver<CommandOutput>) {
         self.streams.push(NodeStream::new(node, receiver));
+    }
+
+    /// The same for a host whose task sets `end` if there is no exit code.
+    pub(crate) fn add_stream_with_end(
+        &mut self,
+        node: Node,
+        receiver: mpsc::Receiver<CommandOutput>,
+        end: Arc<OnceLock<ExecutionStatus>>,
+    ) {
+        let mut stream = NodeStream::new(node, receiver);
+        stream.end = end;
+        self.streams.push(stream);
     }
 
     /// Poll all streams for new output (non-blocking)
@@ -417,6 +450,14 @@ impl MultiNodeStreamManager {
         self.streams
             .iter()
             .filter(|s| matches!(s.status(), ExecutionStatus::Failed(_)))
+            .count()
+    }
+
+    /// Get count of streams that were cancelled because another host failed
+    pub fn cancelled_count(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| matches!(s.status(), ExecutionStatus::Cancelled))
             .count()
     }
 

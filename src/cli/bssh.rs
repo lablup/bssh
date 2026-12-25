@@ -244,7 +244,7 @@ pub struct Cli {
 
     #[arg(
         long = "fail-fast",
-        help = "Stop execution immediately on first failure (pdsh -k compatible)\nCancels pending commands when any node fails (connection error or non-zero exit)\nUseful for critical operations where partial execution is unacceptable"
+        help = "Stop execution immediately on first failure (pdsh -k compatible)\nEnds running commands and starts no others when any node fails (connection error or non-zero exit)\nUseful for critical operations where partial execution is unacceptable"
     )]
     pub fail_fast: bool,
 

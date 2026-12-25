@@ -105,6 +105,7 @@ fn render_pane(f: &mut Frame, area: Rect, stream: &crate::executor::NodeStream, 
         ExecutionStatus::Running => ("⟳", Color::Blue),
         ExecutionStatus::Completed => ("✓", Color::Green),
         ExecutionStatus::Failed(_) => ("✗", Color::Red),
+        ExecutionStatus::Cancelled => ("○", Color::Yellow),
     };
 
     // Create title with node info

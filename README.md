@@ -397,6 +397,8 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
+After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled. The exit status is that of the host that failed.
+
 #### Lists of hosts
 
 Items of a list are separated by commas, and an option can be repeated. A host that is in the list twice, written in the same way, is used once. `-`, `/regex/` and `-host` of pdsh are errors.
@@ -650,7 +652,12 @@ pdsh -w servers -f 20 -l admin -t 30 -N "systemctl status nginx"
 
 # Fail fast mode
 pdsh -w nodes -k "critical-operation.sh"
+
+# Collect equal output of several hosts
+pdsh -w nodes "uname -r" | dshbak -c
 ```
+
+The output is that of pdsh: each line as it arrives with the name of its host, as in `node1: line`, or without it with `-N`. There is no TUI, header or summary, and messages about hosts go to standard error, as in `pdsh@localhost: node1: ssh exited with exit code 1`.
 
 #### Query Mode with Glob Patterns
 
@@ -752,7 +759,7 @@ bssh -H "node[1-8]" "mpirun ./simulation"
 bssh --require-all-success -H "node[1-8]" "health-check"
 ```
 
-The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1.
+The strategies give the same result in every output mode. A command that `--timeout` ended has the status 124. Another host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1. With `--fail-fast`, the host that failed first counts in place of the main rank, and cancelled hosts do not count.
 
 These exit codes do not depend on the strategy:
 

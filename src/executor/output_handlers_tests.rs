@@ -63,7 +63,14 @@ impl Fixture {
     ) -> Result<Vec<ExecutionResult>> {
         let _abort = AbortOnDrop::new(&self.tasks);
         self.executor
-            .handle_stream_mode(&mut self.manager, self.tasks, false, false, output, ctrl_c)
+            .handle_stream_mode(
+                &mut self.manager,
+                self.tasks,
+                LineStyle::Prefixed,
+                &FailFast::new(false),
+                output,
+                ctrl_c,
+            )
             .await
     }
 }
@@ -127,6 +134,7 @@ async fn ctrl_c_is_heard_in_stream_and_file_mode_at_any_time() {
                         tasks,
                         &output_dir,
                         "true",
+                        &FailFast::new(false),
                         &output,
                         &mut ctrl_c,
                     )
@@ -332,6 +340,7 @@ async fn file_mode_keeps_the_output_of_a_host_that_failed() {
             hosts.tasks,
             directory.path(),
             "true",
+            &FailFast::new(false),
             &output,
             &mut ctrl_c,
         )
@@ -401,6 +410,7 @@ async fn all_modes_have_the_same_exit_codes() {
                     hosts.tasks,
                     directory.path(),
                     "true",
+                    &FailFast::new(false),
                     &output,
                     &mut ctrl_c,
                 )
@@ -446,10 +456,12 @@ async fn finish_tui(
     let (ctrl_c, _key) = injected(false);
     let listen = || Ok(ctrl_c);
     let mut no_listener = None;
+    let fail_fast = FailFast::new(false);
     let work = hosts.executor.finish_tui_mode(
         exit,
         &mut hosts.manager,
         hosts.tasks,
+        &fail_fast,
         output,
         &mut no_listener,
         listen,

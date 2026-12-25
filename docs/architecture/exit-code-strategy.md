@@ -216,6 +216,8 @@ ExitCodeStrategy::LargestExitCode => {
 
 **Bold** values show where strategies differ.
 
+A command that `--timeout` ended has the status 124, and a host that could not be reached has 1. If `--fail-fast` ended the run, the host that failed first takes the place of the main rank, and cancelled hosts do not count.
+
 ## The ping Contract
 
 `bssh ping` does not use `ExitCodeStrategy` directly, because it runs no user command whose status could be forwarded. `MainRank` is therefore meaningless for it. Instead it reuses the `RequireAllSuccess` semantics for the 0/1 boundary (a health check is green only when every host is green) and adds one value it generates itself as a bssh-level signal: 255. The exec path can still report 255, but only when the default `MainRank` strategy forwards that exact status from a remote command.
