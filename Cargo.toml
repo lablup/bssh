@@ -99,11 +99,11 @@ rand = "0.10"
 # resolves a single ssh-key version. 0.7.1 also pulls p521 0.14.1, which
 # fixes RUSTSEC-2026-0662.
 ssh-key = { version = "0.7.1", features = ["std", "mldsa44-ed25519", "mldsa87-p384"] }
-async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 serde_json = "1.0.157"
-opentelemetry = "0.33"
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "logs"] }
-opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "logs"] }
+# The audit log of bssh-server sends OTLP requests with these. The exporters of
+# opentelemetry-otlp do not tell which records a collector has refused.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-aws-lc"] }
 url = "2.5"
 tokio-rustls = "0.26"
 rustls-native-certs = "0.8"
@@ -136,6 +136,9 @@ serial_test = "4.0.1"
 insta = "1.49"
 criterion = { version = "0.8", features = ["html_reports"] }
 mockall = "0.15.0"
+# A collector for the audit log in the tests, with certificates of its own.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tonic = { version = "0.14", default-features = false, features = ["server", "router", "tls-aws-lc"] }
 
 [[bench]]
 name = "large_output_benchmark"

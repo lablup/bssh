@@ -286,8 +286,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub filter: FilterConfig,
 
-    /// The audit log. This version has none, so the server does not start if
-    /// it is enabled.
+    /// The audit log: logins, sessions, commands and file operations. The server
+    /// does not start if it is enabled and cannot be written.
     #[serde(default)]
     pub audit: AuditConfig,
 }

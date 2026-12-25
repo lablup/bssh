@@ -14,56 +14,66 @@
 
 //! Audit logging infrastructure for the SSH server.
 //!
-//! This module provides comprehensive audit logging capabilities for tracking
-//! security-relevant events, file transfers, and user activities.
+//! This module writes logins, sessions, commands, file operations and refusals to
+//! files and collectors.
 //!
 //! # Overview
 //!
 //! The audit system consists of:
 //!
-//! - [`AuditEvent`]: Event types representing various auditable actions
+//! - [`AuditEvent`]: One record. It escapes what clients give.
+//! - [`AuditManager`]: Takes the events of all connections, and gives them to the
+//!   exporters. This never waits.
 //! - [`AuditExporter`]: Trait for implementing audit event destinations
-//! - [`AuditManager`]: Central manager for collecting and distributing events
-//! - [`NullExporter`]: No-op exporter for testing and disabled audit logging
+//! - `ConnectionAudit`, `Audit` and `ProgramAudit`: write the events of one
+//!   connection
+//! - `FileReporter` and `FileAudit`: what the SFTP and SCP handlers report
 //!
 //! # Example
 //!
 //! ```no_run
-//! use bssh::server::audit::{AuditManager, AuditConfig, event::{AuditEvent, EventType}};
+//! use std::time::Duration;
+//! use bssh::server::audit::{AuditConfig, AuditExporterConfig, AuditManager};
+//! use bssh::server::audit::event::{AuditEvent, EventType};
 //!
 //! # async fn example() -> anyhow::Result<()> {
-//! let config = AuditConfig::default();
+//! let file = AuditExporterConfig::File { path: "/var/log/bssh/audit.log".into() };
+//! let config = AuditConfig::new().with_enabled(true).with_exporters(vec![file]);
 //! let manager = AuditManager::new(&config)?;
 //!
-//! let event = AuditEvent::new(
-//!     EventType::AuthSuccess,
-//!     "alice".to_string(),
-//!     "session-123".to_string(),
-//! );
-//!
-//! manager.log(event).await;
+//! manager.log(AuditEvent::new(EventType::AuthSuccess, "alice", "session-123"));
+//! manager.shutdown(Duration::from_secs(5)).await;
 //! # Ok(())
 //! # }
 //! ```
 
+mod connection;
 pub mod event;
 pub mod exporter;
 pub mod file;
+mod files;
 pub mod logstash;
 pub mod otel;
+mod queue;
+mod refusals;
 mod timestamp;
 
-use anyhow::Result;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::mpsc;
+
+use anyhow::{Context as _, Result};
 use tokio::task::JoinHandle;
 
+pub(super) use connection::{Audit, ConnectionAudit, KeyOffers, ProgramAudit};
 pub use event::{AuditEvent, EventResult, EventType};
-pub use exporter::{AuditExporter, NullExporter};
-pub use file::{FileExporter, RotateConfig};
+pub use exporter::{AuditExporter, NullExporter, Unsent};
+pub use file::FileExporter;
+pub(super) use files::{FileAudit, FileReporter};
 pub use logstash::LogstashExporter;
 pub use otel::OtelExporter;
+use queue::{Queue, Worker};
+pub(super) use refusals::Refusals;
 
 /// Configuration for the audit system.
 #[derive(Debug, Clone)]
@@ -71,14 +81,14 @@ pub struct AuditConfig {
     /// Whether audit logging is enabled
     pub enabled: bool,
 
-    /// Buffer size for the event channel
+    /// How many events can wait for each exporter. More are lost.
     pub buffer_size: usize,
 
-    /// Maximum events to buffer before flushing
-    pub batch_size: usize,
+    /// How many bytes of memory these events can use
+    pub buffer_bytes: usize,
 
-    /// Interval for automatic flush of buffered events
-    pub flush_interval_secs: u64,
+    /// Maximum events that an exporter gets at once
+    pub batch_size: usize,
 
     /// Exporters to use
     pub exporters: Vec<AuditExporterConfig>,
@@ -92,7 +102,7 @@ pub enum AuditExporterConfig {
     /// File exporter
     File {
         /// Path to the audit log file
-        path: String,
+        path: PathBuf,
     },
     /// OpenTelemetry exporter
     Otel {
@@ -105,17 +115,72 @@ pub enum AuditExporterConfig {
         host: String,
         /// Logstash port
         port: u16,
+        /// Encrypt the connection
+        tls: bool,
     },
+}
+
+/// The name of the destination, for the log of the server.
+impl std::fmt::Display for AuditExporterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => write!(f, "nothing"),
+            Self::File { path } => write!(f, "the file {}", path.display()),
+            Self::Otel { endpoint } => write!(f, "the collector {endpoint}"),
+            Self::Logstash { host, port, .. } => write!(f, "Logstash at {host}, port {port}"),
+        }
+    }
+}
+
+impl AuditExporterConfig {
+    /// Create the exporter, and its name.
+    fn build(&self) -> Result<(String, Box<dyn AuditExporter>)> {
+        let exporter: Box<dyn AuditExporter> = match self {
+            Self::Null => Box::new(NullExporter::new()),
+            Self::File { path } => Box::new(FileExporter::new(path)?),
+            Self::Otel { endpoint } => Box::new(OtelExporter::new(endpoint)?),
+            Self::Logstash { host, port, tls } => {
+                let exporter = LogstashExporter::new(host, *port)?;
+                Box::new(match tls {
+                    true => exporter.with_tls()?,
+                    false => exporter,
+                })
+            }
+        };
+        Ok((self.to_string(), exporter))
+    }
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            buffer_size: 1000,
+            buffer_size: 10_000,
+            buffer_bytes: 16 * 1024 * 1024,
             batch_size: 100,
-            flush_interval_secs: 5,
-            exporters: vec![AuditExporterConfig::Null],
+            exporters: Vec::new(),
+        }
+    }
+}
+
+impl From<&super::config::AuditConfig> for AuditConfig {
+    fn from(config: &super::config::AuditConfig) -> Self {
+        use super::config::AuditExporterConfig as File;
+        let exporters = config
+            .exporters
+            .iter()
+            .cloned()
+            .map(|exporter| match exporter {
+                File::File { path } => AuditExporterConfig::File { path },
+                File::Otel { endpoint } => AuditExporterConfig::Otel { endpoint },
+                File::Logstash { host, port, tls } => {
+                    AuditExporterConfig::Logstash { host, port, tls }
+                }
+            });
+        Self {
+            enabled: config.enabled,
+            exporters: exporters.collect(),
+            ..Self::default()
         }
     }
 }
@@ -132,36 +197,15 @@ impl AuditConfig {
         self
     }
 
-    /// Set the buffer size.
-    ///
-    /// # Panics
-    ///
-    /// Panics if size is 0.
+    /// Set how many events can wait for each exporter. One always can.
     pub fn with_buffer_size(mut self, size: usize) -> Self {
-        assert!(size >= 1, "buffer_size must be at least 1");
         self.buffer_size = size;
         self
     }
 
-    /// Set the batch size.
-    ///
-    /// # Panics
-    ///
-    /// Panics if size is 0.
+    /// Set how many events an exporter gets at once, which is at least one.
     pub fn with_batch_size(mut self, size: usize) -> Self {
-        assert!(size >= 1, "batch_size must be at least 1");
         self.batch_size = size;
-        self
-    }
-
-    /// Set the flush interval.
-    ///
-    /// # Panics
-    ///
-    /// Panics if secs is 0.
-    pub fn with_flush_interval(mut self, secs: u64) -> Self {
-        assert!(secs >= 1, "flush_interval_secs must be at least 1");
-        self.flush_interval_secs = secs;
         self
     }
 
@@ -174,206 +218,98 @@ impl AuditConfig {
 
 /// Manages audit logging with multiple exporters.
 ///
-/// The audit manager collects events from the application and distributes
-/// them to configured exporters. It uses a background worker for async
-/// processing and buffering to improve performance.
+/// Each exporter has a queue and a task of its own, so one that is slow or does
+/// not work keeps neither the others nor the sessions waiting.
 pub struct AuditManager {
-    /// Configured exporters
-    exporters: Vec<Arc<dyn AuditExporter>>,
-
-    /// Channel sender for audit events
-    sender: mpsc::Sender<AuditEvent>,
-
-    /// Whether audit logging is enabled
-    enabled: bool,
-
-    /// Handle to the background worker task
-    worker_handle: Option<JoinHandle<()>>,
+    queues: Vec<Arc<Queue>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl AuditManager {
-    /// Create a new audit manager with the given configuration.
-    ///
-    /// This starts a background worker task that processes events
-    /// asynchronously.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Audit configuration
+    /// Create a new audit manager with the given configuration, and start its
+    /// tasks. This needs a runtime of tokio.
     ///
     /// # Errors
     ///
-    /// Returns an error if any exporter fails to initialize.
+    /// Returns an error if any exporter cannot be created. A collector that cannot
+    /// be reached is no error, because that can change.
     pub fn new(config: &AuditConfig) -> Result<Self> {
-        let (sender, receiver) = mpsc::channel(config.buffer_size);
-
-        let mut exporters: Vec<Arc<dyn AuditExporter>> = Vec::new();
-
-        for exporter_config in &config.exporters {
-            let exporter: Arc<dyn AuditExporter> = match exporter_config {
-                AuditExporterConfig::Null => Arc::new(NullExporter::new()),
-                AuditExporterConfig::File { path } => {
-                    let file_exporter = FileExporter::new(std::path::Path::new(path))?;
-                    Arc::new(file_exporter)
-                }
-                AuditExporterConfig::Otel { endpoint } => {
-                    let otel_exporter = OtelExporter::new(endpoint)?;
-                    Arc::new(otel_exporter)
-                }
-                AuditExporterConfig::Logstash { host, port } => {
-                    let logstash_exporter = LogstashExporter::new(host, *port)?;
-                    Arc::new(logstash_exporter)
-                }
-            };
-            exporters.push(exporter);
+        let exporters = match config.enabled {
+            true => &*config.exporters,
+            false => &[],
+        };
+        // First all of them, because each task starts at once.
+        let exporters = exporters
+            .iter()
+            .map(AuditExporterConfig::build)
+            .collect::<Result<Vec<_>>>()
+            .context("audit.exporters")?;
+        let mut queues = Vec::new();
+        let mut workers = Vec::new();
+        for (name, exporter) in exporters {
+            tracing::info!("Audit events go to {name}");
+            let queue = Queue::new(name, config.buffer_size, config.buffer_bytes);
+            let queue = Arc::new(queue);
+            let worker = Worker::new(Arc::clone(&queue), exporter, config.batch_size);
+            workers.push(tokio::spawn(worker.run()));
+            queues.push(queue);
         }
-
-        // Start background worker
-        let worker_handle = if config.enabled {
-            let batch_size = config.batch_size;
-            let flush_interval = Duration::from_secs(config.flush_interval_secs);
-            Some(tokio::spawn(Self::worker(
-                receiver,
-                exporters.clone(),
-                batch_size,
-                flush_interval,
-            )))
-        } else {
-            None
-        };
-
-        let manager = Self {
-            exporters,
-            sender,
-            enabled: config.enabled,
-            worker_handle,
-        };
-
-        Ok(manager)
+        Ok(Self {
+            queues,
+            workers: Mutex::new(workers),
+        })
     }
 
-    /// Log an audit event.
-    ///
-    /// If auditing is disabled, this is a no-op. Events are sent to the
-    /// background worker for processing.
-    ///
-    /// # Arguments
-    ///
-    /// * `event` - The audit event to log
-    pub async fn log(&self, event: AuditEvent) {
-        if !self.enabled {
+    /// Log an audit event. This never waits: when an exporter has no room, the
+    /// event is lost for it, and counted.
+    pub fn log(&self, event: AuditEvent) {
+        let Some((last, others)) = self.queues.split_last() else {
             return;
+        };
+        for queue in others {
+            queue.push(event.clone());
         }
-
-        if let Err(e) = self.sender.send(event).await {
-            tracing::warn!("Failed to send audit event: {}", e);
-        }
-    }
-
-    /// Background worker for async event processing.
-    ///
-    /// This task receives events from the channel, buffers them, and
-    /// periodically flushes them to all configured exporters.
-    async fn worker(
-        mut receiver: mpsc::Receiver<AuditEvent>,
-        exporters: Vec<Arc<dyn AuditExporter>>,
-        batch_size: usize,
-        flush_interval: Duration,
-    ) {
-        let mut buffer = Vec::with_capacity(batch_size);
-        let mut flush_timer = tokio::time::interval(flush_interval);
-        flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                biased;
-
-                event_opt = receiver.recv() => {
-                    match event_opt {
-                        Some(event) => {
-                            buffer.push(event);
-
-                            // Flush if buffer is full
-                            if buffer.len() >= batch_size {
-                                Self::flush_buffer(&exporters, &mut buffer).await;
-                            }
-                        }
-                        None => {
-                            // Channel closed, flush remaining events and exit
-                            if !buffer.is_empty() {
-                                Self::flush_buffer(&exporters, &mut buffer).await;
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ = flush_timer.tick() => {
-                    if !buffer.is_empty() {
-                        Self::flush_buffer(&exporters, &mut buffer).await;
-                    }
-                }
-            }
-        }
-
-        // Close all exporters
-        for exporter in &exporters {
-            if let Err(e) = exporter.close().await {
-                tracing::error!("Failed to close exporter: {}", e);
-            }
-        }
-    }
-
-    /// Flush the event buffer to all exporters.
-    async fn flush_buffer(exporters: &[Arc<dyn AuditExporter>], buffer: &mut Vec<AuditEvent>) {
-        for exporter in exporters {
-            if let Err(e) = exporter.export_batch(buffer).await {
-                tracing::error!("Audit export failed: {}", e);
-            }
-        }
-        buffer.clear();
-    }
-
-    /// Flush all pending events immediately.
-    ///
-    /// This waits for all exporters to complete their flush operations.
-    pub async fn flush(&self) {
-        for exporter in &self.exporters {
-            if let Err(e) = exporter.flush().await {
-                tracing::error!("Audit flush failed: {}", e);
-            }
-        }
+        last.push(event);
     }
 
     /// Check if audit logging is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        !self.queues.is_empty()
     }
 
-    /// Gracefully shut down the audit manager.
-    ///
-    /// This method:
-    /// 1. Drops the sender to signal the worker to stop accepting new events
-    /// 2. Waits for the worker to finish processing buffered events
-    /// 3. Ensures all exporters are properly closed
-    ///
-    /// After calling this method, the AuditManager should not be used.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the worker task panicked or if there was an issue
-    /// waiting for the worker to complete.
-    pub async fn shutdown(mut self) -> Result<()> {
-        // Drop the sender to signal the worker to exit
-        drop(self.sender);
-
-        // Wait for the worker to finish
-        if let Some(handle) = self.worker_handle.take() {
-            handle
-                .await
-                .map_err(|e| anyhow::anyhow!("Worker task panicked: {}", e))?;
+    /// Write the events that are waiting, for at most `limit`, and accept no more.
+    /// The log of the server tells how many are lost.
+    pub async fn shutdown(&self, limit: Duration) {
+        for queue in &self.queues {
+            queue.close();
         }
+        let workers = {
+            let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *workers)
+        };
+        let end = tokio::time::Instant::now() + limit;
+        for (queue, mut worker) in self.queues.iter().zip(workers) {
+            if tokio::time::timeout_at(end, &mut worker).await.is_err() {
+                worker.abort();
+            }
+            let unwritten = queue.unwritten();
+            if unwritten > 0 {
+                let name = queue.name();
+                tracing::error!(
+                    "{unwritten} audit events for {name} are lost: they were not written \
+                     before the end of the server"
+                );
+            }
+        }
+    }
+}
 
-        Ok(())
+impl Drop for AuditManager {
+    /// Otherwise the tasks would wait for events forever.
+    fn drop(&mut self) {
+        for queue in &self.queues {
+            queue.close();
+        }
     }
 }
 
@@ -381,186 +317,115 @@ impl AuditManager {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_audit_manager_creation() {
-        let config = AuditConfig::default();
-        let manager = AuditManager::new(&config);
-        assert!(manager.is_ok());
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    fn event(user: &str) -> AuditEvent {
+        AuditEvent::new(EventType::SessionStart, user, "session")
     }
 
     #[tokio::test]
-    async fn test_audit_manager_disabled() {
-        let config = AuditConfig::new().with_enabled(false);
+    async fn a_disabled_log_has_no_exporters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.log");
+        let file = AuditExporterConfig::File { path: path.clone() };
+        let config = AuditConfig::new().with_exporters(vec![file]);
         let manager = AuditManager::new(&config).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::AuthSuccess,
-            "test".to_string(),
-            "session-1".to_string(),
-        );
-
-        // Should not panic when disabled
-        manager.log(event).await;
         assert!(!manager.is_enabled());
+        manager.log(event("alice"));
+        manager.shutdown(LIMIT).await;
+        assert!(!path.exists());
     }
 
+    /// Nobody listens at the second one.
     #[tokio::test]
-    async fn test_audit_manager_enabled() {
-        let config = AuditConfig::new()
-            .with_enabled(true)
-            .with_buffer_size(10)
-            .with_batch_size(5);
-
+    async fn an_exporter_does_not_need_the_others() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = AuditConfig::new().with_enabled(true).with_exporters(vec![
+            AuditExporterConfig::Logstash {
+                host: "127.0.0.1".into(),
+                port,
+                tls: false,
+            },
+            AuditExporterConfig::File { path: path.clone() },
+        ]);
         let manager = AuditManager::new(&config).unwrap();
         assert!(manager.is_enabled());
-
-        let event = AuditEvent::new(
-            EventType::SessionStart,
-            "alice".to_string(),
-            "session-123".to_string(),
-        );
-
-        manager.log(event).await;
-        // Give the worker time to process
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        (0..500).for_each(|number| manager.log(event(&number.to_string())));
+        let wait = async {
+            while std::fs::read_to_string(&path).unwrap().lines().count() < 500 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, wait).await.unwrap();
+        manager.shutdown(Duration::from_millis(100)).await;
+        assert_eq!(manager.queues[0].unwritten(), 500);
+        assert_eq!(manager.queues[1].unwritten(), 0);
     }
 
     #[tokio::test]
-    async fn test_audit_manager_batch() {
+    async fn null_exporter_takes_everything() {
         let config = AuditConfig::new()
             .with_enabled(true)
-            .with_batch_size(3)
-            .with_buffer_size(100);
-
-        let manager = AuditManager::new(&config).unwrap();
-
-        // Send multiple events
-        for i in 0..5 {
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                format!("user{}", i),
-                format!("session-{}", i),
-            );
-            manager.log(event).await;
-        }
-
-        // Give the worker time to process
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        manager.flush().await;
-    }
-
-    #[tokio::test]
-    async fn test_audit_config_builder() {
-        let config = AuditConfig::new()
-            .with_enabled(true)
-            .with_buffer_size(500)
-            .with_batch_size(50)
-            .with_flush_interval(10);
-
-        assert!(config.enabled);
-        assert_eq!(config.buffer_size, 500);
-        assert_eq!(config.batch_size, 50);
-        assert_eq!(config.flush_interval_secs, 10);
-    }
-
-    #[tokio::test]
-    async fn test_audit_manager_with_null_exporter() {
-        let config = AuditConfig::new()
-            .with_enabled(true)
+            .with_buffer_size(0)
+            .with_batch_size(0)
             .with_exporters(vec![AuditExporterConfig::Null]);
-
         let manager = AuditManager::new(&config).unwrap();
-
-        let event = AuditEvent::new(
-            EventType::CommandExecuted,
-            "bob".to_string(),
-            "session-456".to_string(),
-        );
-
-        manager.log(event).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        manager.flush().await;
+        assert!(manager.is_enabled());
+        for _ in 0..3 {
+            manager.log(event("alice"));
+            let wait = async {
+                while manager.queues[0].unwritten() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, wait).await.unwrap();
+        }
+        manager.shutdown(LIMIT).await;
     }
 
+    /// As after an error at the start of the server.
     #[tokio::test]
-    async fn test_audit_manager_flush_on_interval() {
+    async fn tasks_end_with_their_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = AuditConfig::new().with_enabled(true).with_exporters(vec![
+            AuditExporterConfig::Logstash {
+                host: "127.0.0.1".into(),
+                port,
+                tls: false,
+            },
+            AuditExporterConfig::File {
+                path: directory.path().join("audit.log"),
+            },
+        ]);
+        let manager = AuditManager::new(&config).unwrap();
+        manager.log(event("alice"));
+        let workers = std::mem::take(&mut *manager.workers.lock().unwrap());
+        drop(manager);
+        for worker in workers {
+            tokio::time::timeout(LIMIT / 4, worker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn exporters_with_an_error_do_not_start() {
+        let link = AuditExporterConfig::File { path: "".into() };
         let config = AuditConfig::new()
             .with_enabled(true)
-            .with_batch_size(100) // Large batch to avoid early flush
-            .with_flush_interval(1); // 1 second interval
-
-        let manager = AuditManager::new(&config).unwrap();
-
-        // Send a few events
-        for i in 0..3 {
-            let event = AuditEvent::new(
-                EventType::DirectoryListed,
-                format!("user{}", i),
-                format!("session-{}", i),
-            );
-            manager.log(event).await;
-        }
-
-        // Wait for flush interval
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_audit_manager_shutdown() {
-        let config = AuditConfig::new()
-            .with_enabled(true)
-            .with_buffer_size(10)
-            .with_batch_size(5)
-            .with_flush_interval(1);
-
-        let manager = AuditManager::new(&config).unwrap();
-
-        // Send some events
-        for i in 0..3 {
-            let event = AuditEvent::new(
-                EventType::FileUploaded,
-                format!("user{}", i),
-                format!("session-{}", i),
-            );
-            manager.log(event).await;
-        }
-
-        // Give a small amount of time for events to be queued
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Shutdown should wait for all events to be processed
-        let result = tokio::time::timeout(Duration::from_secs(10), manager.shutdown()).await;
-        assert!(result.is_ok(), "Shutdown timed out");
-        assert!(result.unwrap().is_ok(), "Shutdown failed");
-    }
-
-    #[test]
-    #[should_panic(expected = "buffer_size must be at least 1")]
-    fn test_audit_config_invalid_buffer_size() {
-        let _config = AuditConfig::new().with_buffer_size(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "batch_size must be at least 1")]
-    fn test_audit_config_invalid_batch_size() {
-        let _config = AuditConfig::new().with_batch_size(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "flush_interval_secs must be at least 1")]
-    fn test_audit_config_invalid_flush_interval() {
-        let _config = AuditConfig::new().with_flush_interval(0);
-    }
-
-    #[test]
-    fn test_audit_config_valid_minimum_values() {
-        let config = AuditConfig::new()
-            .with_buffer_size(1)
-            .with_batch_size(1)
-            .with_flush_interval(1);
-
-        assert_eq!(config.buffer_size, 1);
-        assert_eq!(config.batch_size, 1);
-        assert_eq!(config.flush_interval_secs, 1);
+            .with_exporters(vec![link]);
+        let error = AuditManager::new(&config).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("audit.exporters"),
+            "{error:#}"
+        );
     }
 }

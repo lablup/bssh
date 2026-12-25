@@ -42,6 +42,7 @@ use nix::sys::stat::{
 use nix::sys::time::TimeSpec;
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchownat, linkat, symlinkat, unlinkat};
 
+use super::audit::{EventType, FileReporter};
 use super::filter::gate::{Names, Refused, Review};
 use super::filter::path::normalize_path;
 use super::filter::{Operation, TransferGate};
@@ -122,6 +123,7 @@ pub(super) async fn blocking<T: Send + 'static>(
 pub(super) struct Area {
     pub root: Option<PathBuf>,
     pub gate: TransferGate,
+    pub audit: FileReporter,
 }
 
 impl Area {
@@ -159,6 +161,7 @@ impl Area {
                     "Security: symlink escape attempt blocked"
                 );
                 let message = "Access denied: path outside root";
+                self.audit.suspicious(path, message);
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, message).into());
             }
             // Everybody who has this root would lose it. The system refuses the
@@ -206,6 +209,16 @@ impl Area {
     /// Something has the new name, unless `replaces`. Then it is gone afterwards,
     /// so the filter has to allow that too.
     pub(super) fn rename(&self, old: &Path, new: &Path, replaces: bool) -> Result<(), Problem> {
+        let event = self.audit.begin(EventType::FileRenamed, old, Some(new));
+        let result = self.rename_unreported(old, new, replaces);
+        let has_replaced = matches!(result, Ok(true));
+        let note = has_replaced.then_some("It replaced what had this name");
+        event.end(&result, note);
+        result.map(drop)
+    }
+
+    /// The result is whether this has replaced something, for the audit log.
+    fn rename_unreported(&self, old: &Path, new: &Path, replaces: bool) -> Result<bool, Problem> {
         let mut replaces = replaces;
         let operation = Operation::Rename;
         let old = self.find(operation, old, Last::Keep)?;
@@ -249,11 +262,19 @@ impl Area {
             }
             review.finish();
         }
-        match replaces {
-            true => old.rename_to(&new)?,
-            false => old.rename_to_new(&new)?,
+        if !replaces {
+            old.rename_to_new(&new)?;
+            return Ok(false);
         }
-        Ok(())
+        let id = |place: &Place| {
+            let stat = place.stat(Last::Keep).ok()?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        let replaced = self.audit.is_active().then(|| id(&new)).flatten();
+        // A file can have both names.
+        let has_replaced = replaced.is_some() && replaced != id(&old);
+        old.rename_to(&new)?;
+        Ok(has_replaced)
     }
 }
 
@@ -1002,6 +1023,7 @@ mod tests {
             let area = Area {
                 root: has_root.then(|| base.join("root")),
                 gate,
+                audit: FileReporter::default(),
             };
             let is_over = AtomicBool::new(false);
             let (reached, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1091,6 +1113,7 @@ mod tests {
         let area = Area {
             root: Some(root.clone()),
             gate: TransferGate::default(),
+            audit: FileReporter::default(),
         };
         let find = |path: PathBuf| area.find(Operation::Stat, &path, Last::Follow);
         for path in [root.clone(), root.join("file"), base.join("data")] {
@@ -1364,6 +1387,7 @@ mod tests {
             let area = Area {
                 root: Some(root.clone()),
                 gate: TransferGate::default(),
+                audit: FileReporter::default(),
             };
             for _ in 0..200 {
                 let top = [&base, &root][random.random_range(0..2)];

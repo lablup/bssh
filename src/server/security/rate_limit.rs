@@ -318,19 +318,26 @@ impl AuthRateLimiter {
     /// It removes:
     /// - Expired bans
     /// - Failure records outside the time window
-    pub async fn cleanup(&self) {
+    ///
+    /// Returns the addresses whose ban is over.
+    pub async fn cleanup(&self) -> Vec<IpAddr> {
         let now = Instant::now();
+        let mut unbanned = Vec::new();
 
         // Clean expired bans
         {
             let mut bans = self.bans.write().await;
-            let before = bans.len();
-            bans.retain(|_, expiry| now < *expiry);
-            let after = bans.len();
-            if before > after {
+            bans.retain(|address, expiry| {
+                let is_banned = now < *expiry;
+                if !is_banned {
+                    unbanned.push(*address);
+                }
+                is_banned
+            });
+            if !unbanned.is_empty() {
                 tracing::debug!(
-                    removed = before - after,
-                    remaining = after,
+                    removed = unbanned.len(),
+                    remaining = bans.len(),
                     "Cleaned up expired bans"
                 );
             }
@@ -351,6 +358,7 @@ impl AuthRateLimiter {
                 );
             }
         }
+        unbanned
     }
 
     /// Get the current list of banned IPs with remaining ban duration.

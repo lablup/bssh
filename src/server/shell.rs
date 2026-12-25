@@ -235,8 +235,8 @@ impl ShellSession {
 ///
 /// # Returns
 ///
-/// Returns how the shell has ended, or `None` if it ran for longer than `limit`.
-/// Its session is ended then.
+/// Returns how the shell has ended, or `None` if it ran for longer than `limit`,
+/// or the connection had no time left. Its session is ended then.
 pub async fn run_shell_io(
     mut input: ClientInput,
     pty: Arc<PtyMaster>,
@@ -334,7 +334,8 @@ pub async fn run_shell_io(
             let foreground = pty.foreground_group();
             drop(pty);
             end_program(&mut child, foreground).await;
-            child.wait().await
+            let _ = child.wait().await;
+            return None;
         }
         None => {
             tracing::debug!(channel = ?channel_id, "The client has left its shell");
@@ -350,7 +351,6 @@ pub async fn run_shell_io(
         }
     };
     match status {
-        _ if is_late => None,
         Ok(status) => Some(status.into()),
         Err(error) => {
             tracing::warn!(channel = ?channel_id, %error, "Cannot wait for the shell");

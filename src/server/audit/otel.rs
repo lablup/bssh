@@ -14,273 +14,264 @@
 
 //! OpenTelemetry audit event exporter.
 //!
-//! This module provides an exporter that sends audit events to an OpenTelemetry
-//! Collector using the OTLP protocol over gRPC. This enables integration with
-//! observability platforms like Jaeger, Grafana Tempo, and cloud monitoring services.
+//! This module provides an exporter that sends audit events as log records to an
+//! OpenTelemetry Collector using the OTLP protocol over gRPC.
 
-use super::event::{AuditEvent, EventResult, EventType};
-use super::exporter::AuditExporter;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use opentelemetry::{
-    KeyValue,
-    logs::{AnyValue, LogRecord as _, Logger, LoggerProvider as _, Severity},
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use opentelemetry_proto::tonic::common::v1::{
+    AnyValue, InstrumentationScope, KeyValue, any_value::Value,
 };
-use opentelemetry_otlp::{LogExporter, WithExportConfig};
-use opentelemetry_sdk::{Resource, logs::SdkLoggerProvider};
-use std::sync::Arc;
-use tokio::sync::RwLock;
-use tokio::sync::RwLockReadGuard;
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use tonic::Code;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
-/// Convert severity to a static string.
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Trace | Severity::Trace2 | Severity::Trace3 | Severity::Trace4 => "TRACE",
-        Severity::Debug | Severity::Debug2 | Severity::Debug3 | Severity::Debug4 => "DEBUG",
-        Severity::Info | Severity::Info2 | Severity::Info3 | Severity::Info4 => "INFO",
-        Severity::Warn | Severity::Warn2 | Severity::Warn3 | Severity::Warn4 => "WARN",
-        Severity::Error | Severity::Error2 | Severity::Error3 | Severity::Error4 => "ERROR",
-        Severity::Fatal | Severity::Fatal2 | Severity::Fatal3 | Severity::Fatal4 => "FATAL",
+use super::event::{AuditEvent, EventResult, EventType};
+use super::exporter::{AuditExporter, Unsent, root_certificates};
+
+/// How long the connection and each request may take.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// What is wrong with the address of a collector.
+///
+/// # Errors
+///
+/// The reason, without the address, which can have a password.
+pub fn check_endpoint(endpoint: &str) -> Result<url::Url, &'static str> {
+    let url = url::Url::parse(endpoint).map_err(|_| "is not a URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("must begin with http:// or https://");
     }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("has no host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not have a user name or a password, because they are not used");
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "must have only a host and a port, because events are sent with \
+             OTLP over gRPC, for which collectors use port 4317",
+        );
+    }
+    Ok(url)
 }
 
 /// OpenTelemetry audit exporter.
 ///
 /// Exports audit events as OpenTelemetry log records to an OTLP collector
-/// using gRPC protocol.
+/// using gRPC protocol. With an `https` endpoint, the certificate of the
+/// collector is checked with the root certificates of the system.
 ///
 /// # Example
 ///
 /// ```no_run
 /// use bssh::server::audit::otel::OtelExporter;
-/// use bssh::server::audit::exporter::AuditExporter;
-/// use bssh::server::audit::event::{AuditEvent, EventType};
 ///
 /// # async fn example() -> anyhow::Result<()> {
-/// let exporter = OtelExporter::new("http://localhost:4317")?;
-///
-/// let event = AuditEvent::new(
-///     EventType::AuthSuccess,
-///     "alice".to_string(),
-///     "session-123".to_string(),
-/// );
-///
-/// exporter.export(event).await?;
-/// exporter.close().await?;
+/// let exporter = OtelExporter::new("https://otel-collector.example.com:4317")?;
 /// # Ok(())
 /// # }
 /// ```
 pub struct OtelExporter {
-    logger_provider: Arc<RwLock<SdkLoggerProvider>>,
-    endpoint: String,
+    client: LogsServiceClient<Channel>,
+}
+
+/// How to connect to a collector. This needs no runtime.
+///
+/// # Errors
+///
+/// The endpoint is not valid, or the system has no root certificates for it.
+fn channel(endpoint: &str) -> Result<Endpoint> {
+    let url =
+        check_endpoint(endpoint).map_err(|problem| anyhow::anyhow!("The endpoint {problem}"))?;
+    let channel = Endpoint::from_shared(url.to_string())
+        .context("Invalid endpoint")?
+        .connect_timeout(LIMIT)
+        .timeout(LIMIT)
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(LIMIT);
+    if url.scheme() == "http" {
+        return Ok(channel);
+    }
+    // Without a limit, the channel would wait forever for somebody who takes the
+    // connection and says nothing, also after the limits of its requests.
+    let tls = ClientTlsConfig::new()
+        .trust_anchors(root_certificates()?.roots)
+        .timeout(LIMIT);
+    channel.tls_config(tls).context("Cannot use TLS")
+}
+
+/// What keeps an exporter for `endpoint`, which [`check_endpoint`] accepts, from
+/// its start.
+///
+/// # Errors
+///
+/// See [`OtelExporter::new`].
+pub(in crate::server) fn check_channel(endpoint: &str) -> Result<()> {
+    channel(endpoint).map(drop)
 }
 
 impl OtelExporter {
-    /// Create a new OpenTelemetry exporter.
-    ///
-    /// # Arguments
-    ///
-    /// * `endpoint` - OTLP endpoint URL (e.g., "http://localhost:4317" for local development,
-    ///   "https://otel-collector.example.com:4317" for production)
-    ///
-    /// # TLS Requirements
-    ///
-    /// For production deployments, it is strongly recommended to use HTTPS endpoints to ensure
-    /// audit data is transmitted securely. HTTP endpoints should only be used for local testing
-    /// or when the OTLP collector is on the same trusted network.
+    /// Create a new OpenTelemetry exporter. It connects for the first event, and
+    /// again after an error.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The endpoint URL is invalid
-    /// - The exporter cannot be initialized
+    /// The endpoint is invalid, or the system has no root certificates for it.
     pub fn new(endpoint: &str) -> Result<Self> {
-        // Validate endpoint URL
-        url::Url::parse(endpoint).context("invalid endpoint URL")?;
-
-        // Warn if not using HTTPS
-        if !endpoint.starts_with("https://") {
-            tracing::warn!(
-                endpoint = %endpoint,
-                "OpenTelemetry audit exporter is not using HTTPS. \
-                 Audit data will be transmitted unencrypted. \
-                 Use HTTPS for production deployments."
-            );
-        }
-
-        let exporter = LogExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint)
-            .build()
-            .context("failed to build OTLP log exporter")?;
-
-        let resource = Resource::builder()
-            .with_service_name("bssh-server")
-            .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
-            .build();
-
-        let logger_provider = SdkLoggerProvider::builder()
-            .with_resource(resource)
-            .with_simple_exporter(exporter)
-            .build();
-
-        Ok(Self {
-            logger_provider: Arc::new(RwLock::new(logger_provider)),
-            endpoint: endpoint.to_string(),
-        })
+        let client = LogsServiceClient::new(channel(endpoint)?.connect_lazy());
+        Ok(Self { client })
     }
 
-    /// Emit an audit event as an OpenTelemetry log record.
-    fn emit_event(&self, provider: &SdkLoggerProvider, event: &AuditEvent) {
-        let logger = provider.logger("bssh-audit");
-        let mut record = logger.create_log_record();
-
-        let severity = self.event_to_severity(&event.event_type, &event.result);
-        let body = format!(
-            "{:?} - {} - {:?}",
-            event.event_type, event.user, event.result
-        );
-
-        record.set_timestamp(
-            std::time::SystemTime::try_from(event.timestamp)
-                .unwrap_or_else(|_| std::time::SystemTime::now()),
-        );
-        record.set_observed_timestamp(std::time::SystemTime::now());
-        record.set_severity_number(severity);
-        record.set_severity_text(severity_to_str(severity));
-        record.set_body(AnyValue::String(body.into()));
-
-        // Add core attributes
-        record.add_attribute("event.id", AnyValue::String(event.id.clone().into()));
-        record.add_attribute(
-            "event.type",
-            AnyValue::String(format!("{:?}", event.event_type).into()),
-        );
-        record.add_attribute(
-            "session.id",
-            AnyValue::String(event.session_id.clone().into()),
-        );
-        record.add_attribute("user.name", AnyValue::String(event.user.clone().into()));
-        record.add_attribute(
-            "result",
-            AnyValue::String(format!("{:?}", event.result).into()),
-        );
-
-        // Add optional attributes
-        if let Some(ref ip) = event.client_ip {
-            record.add_attribute("client.ip", AnyValue::String(ip.to_string().into()));
-        }
-        if let Some(ref path) = event.path {
-            record.add_attribute(
-                "file.path",
-                AnyValue::String(path.display().to_string().into()),
-            );
-        }
-        if let Some(ref dest_path) = event.dest_path {
-            record.add_attribute(
-                "file.dest_path",
-                AnyValue::String(dest_path.display().to_string().into()),
-            );
-        }
-        if let Some(bytes) = event.bytes {
-            record.add_attribute("file.bytes", AnyValue::Int(bytes as i64));
-        }
-        if let Some(ref protocol) = event.protocol {
-            record.add_attribute("protocol", AnyValue::String(protocol.clone().into()));
-        }
-        if let Some(ref details) = event.details {
-            record.add_attribute("details", AnyValue::String(details.clone().into()));
-        }
-
-        logger.emit(record);
+    /// Returns how many records the collector refuses.
+    async fn send(&self, events: &[AuditEvent]) -> Result<usize, tonic::Status> {
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![
+                        attribute("service.name", "bssh-server"),
+                        attribute("service.version", env!("CARGO_PKG_VERSION")),
+                    ],
+                    ..Resource::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "bssh-audit".into(),
+                        ..InstrumentationScope::default()
+                    }),
+                    log_records: events.iter().map(record).collect(),
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        };
+        // The limit of the channel is only for the answer.
+        let mut client = self.client.clone();
+        let export = tokio::time::timeout(LIMIT, client.export(request));
+        let response = export
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("no answer in time"))??;
+        let refused = response.into_inner().partial_success;
+        let refused = refused.map_or(0, |partial| partial.rejected_log_records);
+        Ok(usize::try_from(refused).unwrap_or(0).min(events.len()))
     }
+}
 
-    /// Map event type and result to OpenTelemetry severity level.
-    fn event_to_severity(&self, event_type: &EventType, result: &EventResult) -> Severity {
-        // High severity for failures and denied operations
-        if matches!(result, EventResult::Failure | EventResult::Denied) {
-            return match event_type {
-                EventType::AuthFailure | EventType::AuthRateLimited => Severity::Warn,
-                EventType::TransferDenied | EventType::CommandBlocked => Severity::Warn,
-                _ => Severity::Error,
-            };
+fn attribute(key: &str, value: impl Into<String>) -> KeyValue {
+    number_or_text(key, Value::StringValue(value.into()))
+}
+
+fn number_or_text(key: &str, value: Value) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: Some(AnyValue { value: Some(value) }),
+        ..KeyValue::default()
+    }
+}
+
+/// An event as a log record. The names of events and results are those of the
+/// records in a file.
+fn record(event: &AuditEvent) -> LogRecord {
+    let (kind, result) = (event.event_type.name(), event.result.name());
+    let time = u64::try_from(event.timestamp.as_nanosecond()).unwrap_or(0);
+    let severity = severity(event.event_type, event.result);
+    let texts = [
+        ("event.id", Some(&event.id)),
+        ("event.type", Some(&kind)),
+        ("session.id", Some(&event.session_id)),
+        ("user.name", Some(&event.user)),
+        ("result", Some(&result)),
+        (
+            "client.ip",
+            event.client_ip.map(|ip| ip.to_string()).as_ref(),
+        ),
+        ("file.path", event.path.as_ref()),
+        ("file.dest_path", event.dest_path.as_ref()),
+        ("protocol", event.protocol.as_ref()),
+        ("details", event.details.as_ref()),
+        ("method", event.method.as_ref()),
+        ("key", event.key.as_ref()),
+        ("command", event.command.as_ref()),
+        ("operation", event.operation.as_ref()),
+        ("rule", event.rule.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some(attribute(key, value?)))
+    .collect::<Vec<_>>();
+    let count = |value: Option<u64>| value.map(|value| i64::try_from(value).unwrap_or(i64::MAX));
+    let numbers = [
+        ("file.bytes", count(event.bytes)),
+        ("exit_status", event.exit_status.map(i64::from)),
+        ("signal", event.signal.map(i64::from)),
+        ("duration_ms", count(event.duration_ms)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some(number_or_text(key, Value::IntValue(value?))));
+    LogRecord {
+        time_unix_nano: time,
+        observed_time_unix_nano: time,
+        severity_number: severity.into(),
+        severity_text: severity
+            .as_str_name()
+            .trim_start_matches("SEVERITY_NUMBER_")
+            .into(),
+        body: Some(AnyValue {
+            value: Some(Value::StringValue(format!(
+                "{kind} - {} - {result}",
+                event.user
+            ))),
+        }),
+        attributes: texts.into_iter().chain(numbers).collect(),
+        ..LogRecord::default()
+    }
+}
+
+/// Map event type and result to OpenTelemetry severity level.
+fn severity(event_type: EventType, result: EventResult) -> SeverityNumber {
+    match event_type {
+        EventType::SuspiciousActivity | EventType::IpBlocked | EventType::EventsLost => {
+            SeverityNumber::Error
         }
-
-        // Map event types to severity
-        match event_type {
-            // Security events
-            EventType::SuspiciousActivity | EventType::IpBlocked => Severity::Error,
-            EventType::AuthFailure | EventType::AuthRateLimited => Severity::Warn,
-            EventType::TransferDenied | EventType::CommandBlocked => Severity::Warn,
-            EventType::IpUnblocked => Severity::Info,
-
-            // Authentication and session events
-            EventType::AuthSuccess | EventType::SessionStart | EventType::SessionEnd => {
-                Severity::Info
-            }
-
-            // File and directory operations
-            EventType::FileOpenRead
-            | EventType::FileOpenWrite
-            | EventType::FileRead
-            | EventType::FileWrite
-            | EventType::FileClose
-            | EventType::FileUploaded
-            | EventType::FileDownloaded
-            | EventType::FileDeleted
-            | EventType::FileRenamed
-            | EventType::DirectoryCreated
-            | EventType::DirectoryDeleted
-            | EventType::DirectoryListed => Severity::Info,
-
-            // Command execution
-            EventType::CommandExecuted => Severity::Info,
-
-            // Transfer allowed
-            EventType::TransferAllowed => Severity::Debug,
+        // Many commands and shells end with another status than 0.
+        EventType::CommandExecuted | EventType::ShellEnded if result == EventResult::Failure => {
+            SeverityNumber::Info
         }
+        _ => match result {
+            EventResult::Success | EventResult::Allowed => SeverityNumber::Info,
+            EventResult::Failure | EventResult::Denied => SeverityNumber::Warn,
+            EventResult::Error => SeverityNumber::Error,
+        },
     }
 }
 
 #[async_trait]
 impl AuditExporter for OtelExporter {
-    async fn export(&self, event: AuditEvent) -> Result<()> {
-        let provider = self.logger_provider.read().await;
-        self.emit_event(&provider, &event);
+    async fn connect(&self) -> Result<()> {
+        self.send(&[]).await.context("Cannot reach the collector")?;
         Ok(())
     }
 
-    async fn export_batch(&self, events: &[AuditEvent]) -> Result<()> {
-        let provider = self.logger_provider.read().await;
-        for event in events {
-            self.emit_event(&provider, event);
+    async fn export_batch(&self, events: &[AuditEvent]) -> Result<usize, Unsent> {
+        match self.send(events).await {
+            Ok(refused) => Ok(refused),
+            // It would refuse them again. After all other errors, the collector or
+            // its configuration may change.
+            Err(status) if status.code() == Code::InvalidArgument => {
+                tracing::debug!("The collector refuses events: {status}");
+                Ok(events.len())
+            }
+            Err(status) => Err(anyhow::Error::from(status).into()),
         }
-        Ok(())
-    }
-
-    async fn flush(&self) -> Result<()> {
-        let provider: RwLockReadGuard<'_, SdkLoggerProvider> = self.logger_provider.read().await;
-        provider
-            .force_flush()
-            .context("failed to flush OTLP log exporter")?;
-        Ok(())
     }
 
     async fn close(&self) -> Result<()> {
-        let provider: tokio::sync::RwLockWriteGuard<'_, SdkLoggerProvider> =
-            self.logger_provider.write().await;
-        provider
-            .shutdown()
-            .context("failed to shutdown OTLP log exporter")?;
         Ok(())
-    }
-}
-
-impl std::fmt::Debug for OtelExporter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OtelExporter")
-            .field("endpoint", &self.endpoint)
-            .finish()
     }
 }
 
@@ -288,101 +279,92 @@ impl std::fmt::Debug for OtelExporter {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_event_to_severity_security_events() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-
-        assert_eq!(
-            exporter.event_to_severity(&EventType::SuspiciousActivity, &EventResult::Success),
-            Severity::Error
-        );
-        assert_eq!(
-            exporter.event_to_severity(&EventType::IpBlocked, &EventResult::Success),
-            Severity::Error
-        );
-        assert_eq!(
-            exporter.event_to_severity(&EventType::AuthFailure, &EventResult::Failure),
-            Severity::Warn
-        );
-        assert_eq!(
-            exporter.event_to_severity(&EventType::AuthRateLimited, &EventResult::Denied),
-            Severity::Warn
-        );
+    #[test]
+    fn endpoints_have_a_host_and_a_port() {
+        for endpoint in [
+            "http://localhost:4317",
+            "https://otel-collector.example.com:4317/",
+            "http://[::1]:4317",
+        ] {
+            assert!(check_endpoint(endpoint).is_ok(), "{endpoint}");
+        }
+        for (endpoint, expected) in [
+            ("", "not a URL"),
+            ("collector", "not a URL"),
+            ("collector:4317", "must begin"),
+            ("grpc://collector:4317", "must begin"),
+            ("http://user:secret@collector:4317", "password"),
+            ("http://collector:4318/v1/logs", "gRPC"),
+            ("http://collector:4317?a=b", "gRPC"),
+        ] {
+            let problem = check_endpoint(endpoint).unwrap_err();
+            assert!(problem.contains(expected), "{endpoint}: {problem}");
+        }
     }
 
-    #[tokio::test]
-    async fn test_event_to_severity_normal_operations() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-
-        assert_eq!(
-            exporter.event_to_severity(&EventType::AuthSuccess, &EventResult::Success),
-            Severity::Info
-        );
-        assert_eq!(
-            exporter.event_to_severity(&EventType::FileUploaded, &EventResult::Success),
-            Severity::Info
-        );
-        assert_eq!(
-            exporter.event_to_severity(&EventType::CommandExecuted, &EventResult::Success),
-            Severity::Info
-        );
+    #[test]
+    fn records_have_all_fields_of_an_event() {
+        let event = AuditEvent::new(EventType::FileUploaded, "alice", "session")
+            .with_client_ip("192.0.2.1".parse().unwrap())
+            .with_path("/a\nb")
+            .with_bytes(7)
+            .with_result(EventResult::Failure)
+            .with_duration(Duration::from_secs(2));
+        let record = record(&event);
+        assert_eq!(record.severity_text, "WARN");
+        let time = i128::from(record.time_unix_nano);
+        assert_eq!(time, event.timestamp.as_nanosecond());
+        let value = |key: &str| {
+            let attribute = record.attributes.iter().find(|found| found.key == key);
+            attribute.and_then(|found| found.value.clone()?.value)
+        };
+        let text = |text: &str| Some(Value::StringValue(text.into()));
+        assert_eq!(value("event.type"), text("file_uploaded"));
+        assert_eq!(value("event.id"), text(&event.id));
+        assert_eq!(value("result"), text("failure"));
+        assert_eq!(value("user.name"), text("alice"));
+        assert_eq!(value("client.ip"), text("192.0.2.1"));
+        assert_eq!(value("file.path"), text(r"/a\nb"));
+        assert_eq!(value("file.bytes"), Some(Value::IntValue(7)));
+        assert_eq!(value("duration_ms"), Some(Value::IntValue(2000)));
+        assert_eq!(value("command"), None);
     }
 
-    #[tokio::test]
-    #[ignore = "Requires running OTLP collector; SimpleLogProcessor blocks on gRPC send"]
-    async fn test_export_single_event() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-        let event = AuditEvent::new(
-            EventType::SessionStart,
-            "charlie".to_string(),
-            "session-789".to_string(),
-        );
-
-        // Should not fail even if no collector is running
-        let result = exporter.export(event).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore = "Requires running OTLP collector; SimpleLogProcessor blocks on gRPC send"]
-    async fn test_export_batch() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-        let events = vec![
-            AuditEvent::new(
+    #[test]
+    fn severity_depends_on_type_and_result() {
+        for (kind, result, expected) in [
+            (
                 EventType::AuthSuccess,
-                "user1".to_string(),
-                "session-1".to_string(),
+                EventResult::Success,
+                SeverityNumber::Info,
             ),
-            AuditEvent::new(
-                EventType::FileUploaded,
-                "user2".to_string(),
-                "session-2".to_string(),
+            (
+                EventType::AuthFailure,
+                EventResult::Failure,
+                SeverityNumber::Warn,
             ),
-        ];
-
-        let result = exporter.export_batch(&events).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_flush() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-        let result = exporter.flush().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_close() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-        let result = exporter.close().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_debug_impl() {
-        let exporter = OtelExporter::new("http://localhost:4317").unwrap();
-        let debug_str = format!("{:?}", exporter);
-        assert!(debug_str.contains("OtelExporter"));
-        assert!(debug_str.contains("endpoint"));
+            (
+                EventType::TransferDenied,
+                EventResult::Denied,
+                SeverityNumber::Warn,
+            ),
+            (
+                EventType::CommandExecuted,
+                EventResult::Failure,
+                SeverityNumber::Info,
+            ),
+            (
+                EventType::CommandExecuted,
+                EventResult::Error,
+                SeverityNumber::Error,
+            ),
+            (
+                EventType::IpBlocked,
+                EventResult::Denied,
+                SeverityNumber::Error,
+            ),
+        ] {
+            assert_eq!(severity(kind, result), expected, "{kind:?} {result:?}");
+        }
     }
 }
