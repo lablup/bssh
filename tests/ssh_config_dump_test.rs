@@ -1029,9 +1029,12 @@ fn the_default_keys_are_shown_as_they_are_tried() {
 /// The limit of the program, and one warning about it.
 #[test]
 fn a_rekey_limit_that_is_too_large_is_shown_as_it_works() {
-    let output = run(&["-F", "/dev/null", "-o", "RekeyLimit=4G 1h", "-G", "target"]);
+    let limit = ["-F", "/dev/null", "-o", "RekeyLimit=4G 1h"];
+    let output = run(&[&limit[..], &["-G", "target"]].concat());
     let shown = String::from_utf8(output.stdout).unwrap();
     assert!(shown.contains("\nrekeylimit 1073741824 3600\n"), "{shown}");
+    // Nothing listens there.
+    let output = run(&[&limit[..], &["-p", "1", "127.0.0.1", "true"]].concat());
     let warnings = String::from_utf8(output.stderr).unwrap();
     assert_eq!(warnings.matches("RekeyLimit").count(), 1, "{warnings}");
 }

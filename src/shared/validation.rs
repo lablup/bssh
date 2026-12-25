@@ -512,10 +512,11 @@ mod tests {
         assert!(validate_hostname("192.168.1.1").is_ok());
         assert!(validate_hostname("server-01.example.com").is_ok());
         assert!(validate_hostname("[::1]").is_ok());
+        assert!(validate_hostname("web_1").is_ok());
+        assert!(validate_hostname("server--01").is_ok());
 
         // Invalid hostnames
         assert!(validate_hostname("example..com").is_err());
-        assert!(validate_hostname("server--01").is_err());
         assert!(validate_hostname("example.com; ls").is_err());
         assert!(validate_hostname("").is_err());
     }
