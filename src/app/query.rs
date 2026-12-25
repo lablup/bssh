@@ -139,9 +139,14 @@ pub fn handle_query(query: &str) {
             bssh::outln!("  cipher            - Supported ciphers");
             bssh::outln!("  cipher-auth       - Authenticated encryption ciphers");
             bssh::outln!("  mac               - Supported MAC algorithms");
-            bssh::outln!("  kex               - Supported key exchange algorithms");
+            bssh::outln!(
+                "  kex               - Supported key exchange algorithms (also: kexalgorithms)"
+            );
             bssh::outln!("  compression       - Supported compression algorithms");
             bssh::outln!("  key               - Supported key types");
+            bssh::outln!("  key-plain         - Key types without certificates");
+            bssh::outln!("  key-cert          - Certificate types only");
+            bssh::outln!("  key-sig           - Supported signature algorithms");
             bssh::outln!("  protocol-version  - SSH protocol version");
         }
         _ => {

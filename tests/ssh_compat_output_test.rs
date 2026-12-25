@@ -701,3 +701,62 @@ fn enabled_and_command_line_options_are_reported() {
         []
     );
 }
+
+/// It stays for scripts, but says that there is nothing to see.
+#[test]
+fn the_command_for_the_empty_cache_is_not_advertised() {
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bssh"))
+            .env_remove("BSSH_CACHE_ENABLED")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for help in ["-h", "--help"] {
+        let shown = run(&[help]);
+        assert!(shown.contains("network-ping"), "{shown}");
+        assert!(!shown.contains("cache-stats"), "{shown}");
+    }
+    for arguments in [
+        &["cache-stats"][..],
+        &["cache-stats", "--detailed", "--clear"],
+    ] {
+        let shown = run(arguments);
+        assert!(shown.contains("Current Entries: 0/100"), "{shown}");
+        assert!(shown.contains("always shows an empty one"), "{shown}");
+    }
+}
+
+#[test]
+fn the_list_of_queries_is_complete() {
+    let query = |name: &str| {
+        let output = bssh().args(["-Q", name]).output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let help = query("help");
+    let listed = help
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().next());
+    let mut listed: Vec<_> = listed.flatten().collect();
+    for name in &listed {
+        assert!(!query(name).trim().is_empty(), "{name}");
+    }
+    listed.sort_unstable();
+    let expected = [
+        "cipher",
+        "cipher-auth",
+        "compression",
+        "kex",
+        "key",
+        "key-cert",
+        "key-plain",
+        "key-sig",
+        "mac",
+        "protocol-version",
+    ];
+    assert_eq!(listed, expected);
+}

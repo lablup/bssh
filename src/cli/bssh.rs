@@ -620,9 +620,11 @@ pub enum Commands {
     },
 
     #[command(
-        about = "Display SSH config cache statistics",
-        long_about = "Shows detailed statistics and debug information about the SSH configuration cache.\nIncludes hit rates, cache size, eviction counts, and entry details.\nUseful for performance monitoring and cache tuning.\n\nCache can be configured via environment variables:\n  BSSH_CACHE_ENABLED=yes/no      - Enable/disable caching\n  BSSH_CACHE_SIZE=100            - Maximum cache entries\n  BSSH_CACHE_TTL=300             - TTL in seconds",
-        after_help = "Examples:\n  bssh cache-stats                  # Show basic statistics\n  bssh cache-stats --detailed       # Show per-entry information\n  bssh cache-stats --clear           # Clear cache and show stats"
+        // The cache belongs to one process, so there is nothing to see. The
+        // command is kept for scripts that call it.
+        hide = true,
+        about = "Display SSH config cache statistics (always empty)",
+        long_about = "Shows the statistics of the SSH configuration cache. Each run of bssh has a cache of its own, so this command always shows an empty one. It is kept for scripts that call it."
     )]
     CacheStats {
         #[arg(long, help = "Show detailed per-entry information")]
