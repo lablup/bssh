@@ -240,6 +240,10 @@ A signal ends a master and removes its socket. One that arrives during the login
 
 A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection. If nobody reads the output anymore, as with `bssh host command | head -1`, the session ends with 255.
 
+Only `bssh host` and `bssh host command` share a connection. With `-H`, `--cluster` or a subcommand such as `upload`, and in pdsh mode, bssh makes its own connections, whatever `ControlMaster` and `ControlPath` say, and `-M`, `-S` and `-O` give a warning.
+
+If something else than the socket of a master is at the control path, such as a file, it stays there and bssh makes its own connection.
+
 Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
 ### Jump Host Support (ProxyJump)
@@ -780,6 +784,8 @@ bssh supports multiple authentication methods:
 
 ### SSH Key Authentication
 - **Default keys**: Automatically tries `~/.ssh/id_ed25519`, `~/.ssh/id_ed25519_sk`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`, `~/.ssh/id_ecdsa_sk`, `~/.ssh/id_dsa`, `~/.ssh/id_mldsa44_ed25519` (the `*_sk` FIDO keys sign with an attached authenticator through the built-in `SecurityKeyProvider internal`, or an sk-api library if configured; on Linux the user needs access to the `/dev/hidraw*` device, usually through the FIDO udev rules of the `libfido2` packages; CTAP 2.1 biometric UV tokens are supported, and Windows needs an sk-api library)
+- **Permissions of keys**: A private key of yours that other users can read or change is not used, as in OpenSSH. `chmod 600 FILE` corrects it.
+- **`IdentitiesOnly yes`** without an `IdentityFile` or `-i` uses the default keys, but no other key of an agent.
 - **Key generation**: `bssh-keygen` with no options writes an ECDSA P-384 key to `~/.ssh/id_ecdsa`, following OpenSSH's default. Use `-t ecdsa -b 256` or `-b 521` for the other NIST curves, `-t ed25519` for `~/.ssh/id_ed25519`, or `-t rsa` (4096 bits by default) for legacy systems.
 - **Key exchange**: bssh offers hybrid post-quantum methods first, then Curve25519, the Diffie-Hellman group exchange and the Diffie-Hellman groups 16, 18 and 14, in OpenSSH's order. `bssh -Q kex` lists all methods that `KexAlgorithms` can add, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. bssh-server also offers `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521`, but not the groups 15 to 18.
 - **Post-quantum keys**: `bssh-keygen -t mldsa44-ed25519` writes an ML-DSA-44/Ed25519 composite key (`ssh-mldsa44-ed25519`, draft-ietf-sshm-composite-sigs) to `~/.ssh/id_mldsa44_ed25519`; it interoperates with OpenSSH 10.6 and later, which also offer it as a host key. `-t mldsa87-p384` (ML-DSA-87/ECDSA P-384) is available for peers that implement it, such as bssh-server; OpenSSH does not yet. Key exchange is post-quantum hybrid by default (`mlkem768x25519-sha256`, then `sntrup761x25519-sha512`), as in OpenSSH 10.
@@ -795,7 +801,7 @@ bssh supports multiple authentication methods:
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
 - Password is prompted securely without echo on the terminal, or by an [askpass program](#askpass-programs). As in OpenSSH, the question has no time limit
-- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set. `-o HostKeyAlias` means the destination only: the question of a jump host shows the alias of its own `Host` block, or its real name. Parallel hosts ask one at a time
+- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set, and the address with the port if several hosts of the run have the same address. `-o HostKeyAlias` means the destination only: the question of a jump host shows the alias of its own `Host` block, or its real name. Parallel hosts ask one at a time
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
 
 ### Keyboard-Interactive Authentication
@@ -1181,7 +1187,10 @@ Each destination and each jump host has its own evaluation of the files, with on
 - `Match` knows `all`, `canonical`, `final`, `host`, `originalhost`, `user`, `localuser`, `tagged`, `command`, `sessiontype`, `version`, `localnetwork` and `exec`. `Tag` in ssh_config or `-P` (`--tag`) sets the tag of the destination.
 - `Match exec` runs its command in your shell (`$SHELL`), at most once per run for each different command after its tokens are replaced. Pipes and other shell syntax work. bssh refuses commands of more than 8,192 bytes and commands with control characters other than a tab, and it ends a command after 30 seconds. As in OpenSSH, its error messages are shown, or are in the file of `-E`, and its other output is not. A question on the terminal works, but with several hosts, up to 16 different commands run at the same time. With `-f` or `ControlPersist`, the process in the background uses the results that are already there.
 - `%j` is the name of the last jump host, without its user and port and without the jump hosts before it, and `%C` contains this name. This is the same in all options, such as `ControlPath`, `UserKnownHostsFile` and `LocalCommand`. As in OpenSSH, `-J a,inner` and `-J user@inner:2222` have the same `ControlPath` with `%C`, so a run can use the connection that the other one opened. **If `inner` is a different machine behind another jump host**, give it another name in ssh_config or use another `ControlPath`.
-- `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, for example `IdentityFile ~/.ssh/%n`. Each host has its own values. `User` cannot contain `%r` or `%C`. As in OpenSSH, an unknown token is an error before any connection.
+- `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, for example `IdentityFile ~/.ssh/%n`. Each host has its own values. `User` cannot contain `%r` or `%C`. As in OpenSSH, an unknown token is an error before any connection. `${NAME}` in `IdentityFile` and `CertificateFile` is the environment variable `NAME`. If it is not set, this is an error for the hosts that use the line.
+- As in OpenSSH, only the first `SetEnv` line that applies counts. It can have several variables, as in `SetEnv A=1 B=2`. A variable that `SendEnv` selects but that has more than 32 KiB is not sent, with a warning.
+- `RefuseConnection "text"` ends bssh with this text before any connection if it applies to a host or jump host of the run.
+- A directory that a pattern in `Include` matches is skipped, for example with `Include conf.d/*`.
 - `Match version` compares with `OpenSSH_10.3p1`. For `Match sessiontype` and `Match command`, `upload` and `download` are a `subsystem` with the command `sftp`, `ping` is an `exec` of `true`, and `interactive` is a `shell`. `network-ping` and `-W` have the type `none`.
 - A line that cannot be evaluated ends bssh before the first connection, with the name of the host. Examples are an included file with an error, or a `Match exec` command that is refused, killed or too slow. Any other exit status than 0 means that the block does not apply. A file of more than 16 MiB is an error, too.
 - Hosts that `--filter` or `--exclude` leaves out by the name that you gave, or that `config.yaml` has, are not evaluated, so their errors and commands do not matter. See [Lists of hosts](#lists-of-hosts).
@@ -1194,7 +1203,7 @@ These options enable enterprise-grade PKI authentication using SSH certificates:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **CertificateFile** | SSH certificate file for PKI authentication (max 100 files) | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
+| **CertificateFile** | SSH certificate file for PKI authentication (max 100 files). One that is missing or damaged gives a warning, and the login goes on with the keys | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
 | **CASignatureAlgorithms** | CA signature algorithms for certificate validation (max 256) | `CASignatureAlgorithms ssh-ed25519,rsa-sha2-512` |
 | **HostbasedAuthentication** | Enable host-based authentication (yes/no) | `HostbasedAuthentication yes` |
 | **HostbasedAcceptedAlgorithms** | Algorithms for host-based auth (max 256) | `HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |

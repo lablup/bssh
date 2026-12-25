@@ -47,6 +47,8 @@ pub enum Mode {
     HangUpOnCode,
     /// Closes the connection when it receives a key. Offers no codes.
     HangUpOnKey,
+    /// Closes the connection when it receives a password, the only method.
+    HangUpOnPassword,
     /// Accepts any password and then requires a public key.
     PasswordThenKey,
     /// Never answers when a key is offered.
@@ -101,6 +103,9 @@ impl server::Handler for TestServer {
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
         self.log(format!("password {password}"));
+        if self.mode == Mode::HangUpOnPassword {
+            anyhow::bail!("hang up");
+        }
         Ok(if self.mode == Mode::PasswordThenKey {
             Auth::Reject {
                 proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
@@ -379,6 +384,7 @@ async fn start_recording_server_with_keys(
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
+        Mode::HangUpOnPassword => &[MethodKind::Password],
         _ => &[
             MethodKind::PublicKey,
             MethodKind::KeyboardInteractive,

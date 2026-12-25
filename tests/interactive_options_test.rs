@@ -190,6 +190,8 @@ async fn stdio_forwarding_runs_the_local_command() {
     for permit in ["yes", "no"] {
         let permitted = format!("PermitLocalCommand={permit}");
         let mut client = setup.work.command(&["-o", &permitted]);
+        // This option cannot apply here, but ssh_config may have it for all hosts.
+        client.args(["-o", "ForkAfterAuthentication=yes"]);
         client.args(["-o", "LocalCommand=echo local:%n", "-W", &target, "here"]);
         let output = run(client, "").await;
         let shown = stdout(&output);

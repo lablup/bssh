@@ -48,8 +48,11 @@ pub struct SshAuthenticationPolicy {
     /// `UseKeychain`: whether the macOS Keychain has the passphrases of keys.
     #[cfg(target_os = "macos")]
     pub use_keychain: bool,
-    /// `HostKeyAlias`, which keyboard-interactive prompts show as the host.
+    /// `HostKeyAlias`, which questions show as the host.
     pub host_key_alias: Option<String>,
+    /// What questions show as the host without `HostKeyAlias`, if the address is
+    /// not enough.
+    pub shown_host: Option<String>,
 }
 
 impl Default for SshAuthenticationPolicy {
@@ -76,6 +79,7 @@ impl Default for SshAuthenticationPolicy {
             #[cfg(target_os = "macos")]
             use_keychain: false,
             host_key_alias: None,
+            shown_host: None,
         }
     }
 }

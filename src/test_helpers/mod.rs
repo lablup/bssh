@@ -22,3 +22,15 @@
 
 mod env_guard;
 pub use env_guard::EnvGuard;
+
+/// Write a file that only its owner can read, as a private key must be.
+pub(crate) fn write_private(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).unwrap();
+    file.write_all(content.as_ref()).unwrap();
+}

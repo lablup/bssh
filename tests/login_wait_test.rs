@@ -56,7 +56,8 @@ use login_server::{
 use terminal::{Reply, Workspace};
 use unused_port::unused_port;
 
-const CODE: &str = "(tester@127.0.0.1) Code: ";
+/// Hosts with the same address have the port in front of it.
+const CODE: &str = ") Code: ";
 const PASSWORD: &str = "tester@bee's password: ";
 /// Part of the advice in every message about the wait.
 const ADVICE: &str = "lower --parallel";

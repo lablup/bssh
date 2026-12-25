@@ -101,6 +101,8 @@ pub struct SshHostConfig {
     pub(crate) resolved_kex_algorithms: Option<Vec<russh::kex::Name>>,
     pub(crate) resolved_ciphers: Option<Vec<russh::cipher::Name>>,
     pub(crate) resolved_macs: Option<Vec<russh::mac::Name>>,
+    /// The place and the text of `RefuseConnection`.
+    pub(crate) refused_by: Option<String>,
     pub send_env: Vec<String>,
     pub set_env: HashMap<String, String>,
     pub local_forward: Vec<String>,

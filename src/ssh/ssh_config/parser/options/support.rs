@@ -65,6 +65,12 @@ pub(super) const ACCEPTED_KEYWORDS: &[(&str, &str, KeywordSupport, ValueCount)] 
     ("user", "user", Runtime(NodeResolution), One),
     ("port", "port", Runtime(NodeResolution), One),
     ("tag", "tag", Runtime(ConfigParsing), One),
+    (
+        "refuseconnection",
+        "refuseconnection",
+        Runtime(NodeResolution),
+        Several,
+    ),
     ("identityfile", "identityfile", Runtime(Authentication), One),
     (
         "identitiesonly",
@@ -511,8 +517,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ACCEPTED_SPELLING_COUNT: usize = 121;
-    const RUNTIME_SPELLING_COUNT: usize = 72;
+    const ACCEPTED_SPELLING_COUNT: usize = 122;
+    const RUNTIME_SPELLING_COUNT: usize = 73;
     const UNIMPLEMENTED_SPELLING_COUNT: usize = 49;
 
     #[test]
@@ -561,6 +567,7 @@ mod tests {
             ("user", NodeResolution),
             ("port", NodeResolution),
             ("tag", ConfigParsing),
+            ("refuseconnection", NodeResolution),
             ("identityfile", Authentication),
             ("identitiesonly", Authentication),
             ("addkeystoagent", Authentication),

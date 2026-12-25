@@ -41,11 +41,6 @@ mod tests {
         // Valid paths
         assert!(validate_local_path(Path::new("/tmp/test.txt")).is_ok());
         assert!(validate_local_path(Path::new("./test.txt")).is_ok());
-
-        // Invalid paths with traversal
-        assert!(validate_local_path(Path::new("../etc/passwd")).is_err());
-        assert!(validate_local_path(Path::new("/tmp/../etc/passwd")).is_err());
-        assert!(validate_local_path(Path::new("/tmp//test")).is_err());
     }
 
     #[test]

@@ -233,6 +233,16 @@ impl Node {
         self.label.as_deref().unwrap_or(&self.host)
     }
 
+    /// The address with the port, if [`Self::tell_apart`] has found another node
+    /// with the same address.
+    pub(crate) fn shared_address(&self) -> Option<String> {
+        let is_shared = self
+            .label
+            .as_ref()
+            .is_some_and(|label| *label != escape_field(&self.host));
+        is_shared.then(|| self.address())
+    }
+
     /// [`Self::label`], but `user@address` if the address is enough.
     pub fn label_with_user(&self) -> String {
         let label = self.label.clone();

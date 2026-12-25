@@ -28,7 +28,6 @@ mod terminal;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -46,7 +45,8 @@ const START: &str = "bssh::config::loader";
 const CONNECTION: &str = "russh::";
 
 /// What the server of `Mode::Code` asks.
-const QUESTION: &str = "(tester@127.0.0.1) Code: ";
+/// Hosts with the same address have the port in front of it.
+const QUESTION: &str = ") Code: ";
 
 /// What is on the usual screen, and what is drawn on the screen of the TUI.
 fn around_the_tui(output: &str) -> (String, String) {
@@ -169,10 +169,9 @@ async fn a_failure_before_the_tui_shows_the_log() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quiet_runs_show_no_warnings_of_the_log() {
     let work = hosts().await;
-    let mode = fs::Permissions::from_mode(0o644);
-    fs::set_permissions(work.root.join("id"), mode).unwrap();
     for (args, expected) in [(&["a", "true"][..], true), (&["-q", "a", "true"], false)] {
-        let (succeeded, output) = work.run_on_tty(args, &[]).await;
+        let args = [&["-i", "/missing"], args].concat();
+        let (succeeded, output) = work.run_on_tty(&args, &[]).await;
         assert!(succeeded, "{output}");
         assert_eq!(output.contains("WARN"), expected, "{args:?}: {output}");
     }

@@ -116,6 +116,7 @@ const DESTINATION_ONLY: &[(&str, &str)] = &[
     ("proxyusefdpass", "yes"),
     ("pubkeyacceptedalgorithms", "ssh-ed25519"),
     ("pubkeyauthentication", "no"),
+    ("refuseconnection", "given"),
     ("remotecommand", "given"),
     ("remoteforward", "8080 localhost:80"),
     ("requesttty", "force"),

@@ -63,6 +63,8 @@ enum Problem {
     Key(KeyError),
     /// No passphrase helps.
     Unsupported(String),
+    /// Other users may read the file, which has this mode.
+    TooOpen(u32),
 }
 
 impl<E: Into<KeyError>> From<E> for Problem {
@@ -85,10 +87,31 @@ impl Problem {
     /// `key` is the name of the key in messages.
     fn into_error(self, key: impl FnOnce() -> String) -> Error {
         match self {
+            Self::TooOpen(mode) => Error::KeyFileTooOpen { key: key(), mode },
             Self::Key(error) => Error::KeyInvalid(error),
             Self::Unsupported(reason) => Error::KeyEncryptionUnsupported { key: key(), reason },
         }
     }
+}
+
+/// As in OpenSSH, the user's own file must be closed to all others. A file of
+/// somebody else, such as of root, has the permissions that its owner chose.
+#[cfg(unix)]
+fn check_permissions(file: &std::fs::File) -> Result<(), Problem> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = file.metadata()?;
+    // SAFETY: getuid has no arguments, dereferences no pointers, and cannot fail.
+    let is_own = metadata.uid() == unsafe { libc::getuid() };
+    if is_own && metadata.is_file() && metadata.mode() & 0o077 != 0 {
+        return Err(Problem::TooOpen(metadata.mode() & 0o777));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_permissions(_file: &std::fs::File) -> Result<(), Problem> {
+    Ok(())
 }
 
 /// Read the private key in the file `path`. An encrypted key without a
@@ -102,7 +125,9 @@ pub(crate) async fn load(
     let passphrase = passphrase.cloned();
     // The passphrase of a file may be made slow to check.
     tokio::task::spawn_blocking(move || {
-        let text = Zeroizing::new(std::fs::read_to_string(file)?);
+        let file = std::fs::File::open(file)?;
+        check_permissions(&file)?;
+        let text = Zeroizing::new(std::io::read_to_string(file)?);
         read(
             &text,
             passphrase.as_ref().map(|passphrase| passphrase.as_str()),

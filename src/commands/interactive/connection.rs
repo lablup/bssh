@@ -632,6 +632,8 @@ pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
         SshError::KeyAuthFailed
         | SshError::RsaKeyTooSmall { .. }
         | SshError::KeyEncryptionUnsupported { .. }
+        | SshError::KeyFileTooOpen { .. }
+        | SshError::CertificateUnusable(_)
         | SshError::AgentAuthenticationFailed
         | SshError::AgentNoIdentities
         | SshError::AgentConnectionFailed

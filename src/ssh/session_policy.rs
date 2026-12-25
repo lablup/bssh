@@ -22,8 +22,10 @@ use glob::Pattern;
 use tokio::process::Command;
 
 use crate::node::Node;
+use crate::utils::diagnostics::log_warning_once;
 
 use super::ssh_config::SshHostConfig;
+use super::ssh_config::diagnostic::escape_field;
 use super::tokens::{canonical_host, connection_hash, last_jump_host};
 
 pub const MAX_ENVIRONMENT_NAME_BYTES: usize = 256;
@@ -414,7 +416,14 @@ fn resolve_environment(
     let mut environment = BTreeMap::new();
     for (name, value) in local_environment {
         if send_env_selected(name, &send_env_patterns) {
-            validate_environment(name, value)?;
+            // The user did not choose the value of each variable that is there.
+            if let Err(error) = validate_environment(name, value) {
+                log_warning_once!(
+                    "The environment variable {} is not sent: {error}",
+                    escape_field(name)
+                );
+                continue;
+            }
             environment.insert(name.clone(), value.clone());
             validate_environment_count(environment.len())?;
         }

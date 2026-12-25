@@ -46,6 +46,7 @@ use super::login_wait::{ConnectionEnd, note_possible_question, take_turn};
 use crate::ssh::private_key;
 use crate::ssh::ssh_config::AddKeysToAgent;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
+use crate::utils::diagnostics::log_warning_once;
 
 /// An authentification token.
 ///
@@ -425,7 +426,9 @@ impl AuthMethod {
             _ => return None,
         };
         let problem = match error {
-            super::Error::KeyEncryptionUnsupported { .. } => return Some(error.to_string()),
+            super::Error::KeyEncryptionUnsupported { .. }
+            | super::Error::KeyFileTooOpen { .. }
+            | super::Error::CertificateUnusable(_) => return Some(error.to_string()),
             super::Error::KeyInvalid(KeyError::SshKey(ssh_key::Error::Crypto)) => {
                 "incorrect passphrase supplied to decrypt private key".to_string()
             }
@@ -1417,20 +1420,20 @@ async fn authenticate_certificate_file<H: Handler>(
     )
     .await?;
     let certificate = certificate.map_err(|error| {
-        super::Error::AuthenticationPolicy(format!(
-            "unable to load certificate '{}': {error}",
+        super::Error::CertificateUnusable(format!(
+            "'{}' cannot be read: {error}",
             escape_path(&certificate_file_path)
         ))
     })?;
     if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
-        return Err(super::Error::AuthenticationPolicy(format!(
-            "certificate '{}' is not a user certificate",
+        return Err(super::Error::CertificateUnusable(format!(
+            "'{}' is not one of a user",
             escape_path(&certificate_file_path)
         )));
     }
     if certificate.public_key() != key.public_key().key_data() {
-        return Err(super::Error::AuthenticationPolicy(format!(
-            "certificate '{}' does not match private key '{}'",
+        return Err(super::Error::CertificateUnusable(format!(
+            "'{}' does not match the private key '{}'",
             escape_path(&certificate_file_path),
             escape_path(&key_file_path)
         )));
@@ -1483,6 +1486,24 @@ pub(crate) fn password_question(username: &str, host: &str) -> String {
     )
 }
 
+async fn send_password<H: Handler>(
+    handle: &mut Handle<H>,
+    username: &str,
+    password: &str,
+) -> Result<russh::client::AuthResult, super::Error> {
+    use russh::client::AuthResult::Success;
+
+    let result = handle.authenticate_password(username, password).await;
+    // russh also calls the end of the connection a refusal.
+    if !matches!(result, Ok(Success)) && handle.is_closed() {
+        // A server may ask for a new password instead, which russh ignores.
+        log_warning_once!(
+            "The connection has ended before the server answered the password. If the password has expired, change it with ssh first"
+        );
+    }
+    Ok(result?)
+}
+
 async fn authenticate_password_prompt<H: Handler>(
     handle: &mut Handle<H>,
     username: &str,
@@ -1519,7 +1540,7 @@ async fn authenticate_password_prompt<H: Handler>(
         )
         .await?;
         let password = answers.into_iter().next().unwrap_or_default();
-        let result = handle.authenticate_password(username, &*password).await?;
+        let result = send_password(handle, username, &password).await?;
         let answer = session.record(result, super::Error::PasswordWrong);
         if !answer.is_rejected() {
             return Ok(answer);
@@ -1788,14 +1809,14 @@ async fn authenticate_agent_certificate_file<H: Handler>(
 ) -> Result<AttemptOutcome, super::Error> {
     let certificate =
         russh::keys::load_openssh_certificate(&certificate_file_path).map_err(|error| {
-            super::Error::AuthenticationPolicy(format!(
-                "unable to load certificate '{}': {error}",
+            super::Error::CertificateUnusable(format!(
+                "'{}' cannot be read: {error}",
                 escape_path(&certificate_file_path)
             ))
         })?;
     if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
-        return Err(super::Error::AuthenticationPolicy(format!(
-            "certificate '{}' is not a user certificate",
+        return Err(super::Error::CertificateUnusable(format!(
+            "'{}' is not one of a user",
             escape_path(&certificate_file_path)
         )));
     }
@@ -2100,6 +2121,8 @@ pub(super) fn is_retryable_rejection(error: &super::Error) -> bool {
             | super::Error::KeyAuthFailed
             | super::Error::RsaKeyTooSmall { .. }
             | super::Error::KeyEncryptionUnsupported { .. }
+            | super::Error::KeyFileTooOpen { .. }
+            | super::Error::CertificateUnusable(_)
             | super::Error::KeyInvalid(_)
             | super::Error::KeyPassphrasePromptDisabled { .. }
             | super::Error::KeyPassphraseUnavailable { .. }
@@ -2131,7 +2154,7 @@ async fn authenticate_single<H: Handler>(
 
     match auth {
         AuthMethod::Password(password) => {
-            let result = handle.authenticate_password(username, &**password).await?;
+            let result = send_password(handle, username, &password).await?;
             Ok(session.record(result, super::Error::PasswordWrong))
         }
         AuthMethod::PrivateKey { key_data, key_pass } => {
@@ -2527,7 +2550,10 @@ mod policy_execution_tests {
 
     fn write_key(path: &std::path::Path) -> russh::keys::PrivateKey {
         let key = russh::keys::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        std::fs::write(path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        crate::test_helpers::write_private(
+            path,
+            key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+        );
         key
     }
 
@@ -2599,11 +2625,10 @@ mod policy_execution_tests {
             .cert_type(russh::keys::ssh_key::certificate::CertType::User)
             .unwrap();
         builder.valid_principal("user").unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &certificate_path,
             builder.sign(&ca).unwrap().to_openssh().unwrap(),
-        )
-        .unwrap();
+        );
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let (address, task) = start_server(ScriptedAuthServer {
@@ -2855,11 +2880,10 @@ mod policy_execution_tests {
             .unwrap();
         let directory = tempfile::TempDir::new().unwrap();
         let path = directory.path().join("id_ed25519_sk");
-        std::fs::write(
+        crate::test_helpers::write_private(
             &path,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
 
         let (address, task) = start_server(ScriptedAuthServer {
             attempts: Arc::new(Mutex::new(Vec::new())),
@@ -2970,7 +2994,7 @@ mod policy_execution_tests {
         let pair = RsaKeypair::random(&mut rand::rng(), 1024).unwrap();
         let key = russh::keys::PrivateKey::new(KeypairData::Rsa(pair), "").unwrap();
         let private = key.to_openssh(LineEnding::LF).unwrap();
-        std::fs::write(&path, private.as_bytes()).unwrap();
+        crate::test_helpers::write_private(&path, private.as_bytes());
         std::fs::write(&public_path, key.public_key().to_openssh().unwrap()).unwrap();
         let agent = start_slow_agent(&socket, key.public_key());
         let _socket = crate::test_helpers::EnvGuard::set("SSH_AUTH_SOCK", &socket);
@@ -3055,7 +3079,7 @@ mod policy_execution_tests {
         let missing_path = directory.path().join("missing-key");
         let malformed_path = directory.path().join("malformed-key");
         let valid_path = directory.path().join("valid-key");
-        std::fs::write(&malformed_path, "not an SSH private key").unwrap();
+        crate::test_helpers::write_private(&malformed_path, "not an SSH private key");
         let valid = write_key(&valid_path);
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let (address, task) = start_server(ScriptedAuthServer {
@@ -3120,13 +3144,12 @@ mod policy_execution_tests {
             .unwrap()
             .encrypt(&mut rand::rng(), "secret")
             .unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &encrypted_path,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
 
-        std::fs::write(&malformed_path, "not an SSH private key").unwrap();
+        crate::test_helpers::write_private(&malformed_path, "not an SSH private key");
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let (address, task) = start_server(ScriptedAuthServer {
@@ -3199,11 +3222,10 @@ mod policy_execution_tests {
             .clone()
             .encrypt(&mut rand::rng(), "correct")
             .unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &key_path,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
 
         // cached, entered, storage failure, success, prompts, stores
         for (cached, entered, storage_fails, succeeds, prompts, stores) in [
@@ -3280,11 +3302,10 @@ mod policy_execution_tests {
             .clone()
             .encrypt(&mut rand::rng(), "keychain-test-passphrase")
             .unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &key_path,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
 
         if let Err(error) =
             crate::ssh::keychain_macos::store_passphrase(&key_path, "keychain-test-passphrase")

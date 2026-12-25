@@ -303,7 +303,7 @@ async fn login(
 fn write_key(directory: &Path, name: &str) -> (AuthMethod, PublicKey) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let path = directory.join(name);
-    std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    crate::test_helpers::write_private(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes());
     let method = AuthMethod::with_key_file_policy(path, None, vec!["ssh-ed25519".into()]);
     (method, key.public_key().clone())
 }

@@ -40,6 +40,7 @@ pub(super) fn parse_environment_option(
             if args.is_empty() {
                 anyhow::bail!("SetEnv requires at least one name=value pair at line {line_number}");
             }
+            let is_first = host.set_env.is_empty();
             for pair in args {
                 if let Some(eq_pos) = pair.find('=') {
                     let name = pair[..eq_pos].to_string();
@@ -53,7 +54,9 @@ pub(super) fn parse_environment_option(
                         MAX_ENVIRONMENT_VALUE_BYTES,
                     )?;
                     validate_dollar_expansions(&value, line_number)?;
-                    host.set_env.entry(name).or_insert(value);
+                    if is_first {
+                        host.set_env.entry(name).or_insert(value);
+                    }
                 } else {
                     anyhow::bail!(
                         "Invalid SetEnv format '{pair}' at line {line_number} (expected name=value)"
@@ -103,14 +106,15 @@ mod tests {
             Some("%%:%C:%d:%h:%i:%j:%k:%L:%l:%n:%p:%r:%u:${HOME}")
         );
 
-        parse_environment_option(&mut config, "setenv", &["EMPTY=".into()], 8).unwrap();
-        assert_eq!(config.set_env.get("EMPTY").map(String::as_str), Some(""));
-
-        parse_environment_option(&mut config, "setenv", &["SPACED=a b#c".into()], 9).unwrap();
-        assert_eq!(
-            config.set_env.get("SPACED").map(String::as_str),
-            Some("a b#c")
-        );
+        let mut config = SshHostConfig::default();
+        let pairs = ["EMPTY=".to_string(), "SPACED=a b#c".to_string()];
+        parse_environment_option(&mut config, "setenv", &pairs, 8).unwrap();
+        // Only the first line counts, but the others are checked too.
+        parse_environment_option(&mut config, "setenv", &["LATER=1".into()], 9).unwrap();
+        assert!(parse_environment_option(&mut config, "setenv", &["LATER".into()], 9).is_err());
+        let variables = [("EMPTY", ""), ("SPACED", "a b#c")];
+        let expected = variables.map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(config.set_env, expected.into());
     }
 
     #[test]

@@ -236,6 +236,7 @@ mod unix {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ControlPathState {
         Free,
+        /// Something listens there, or there is no socket but something else.
         InUse,
         /// Nothing listens there anymore, as after a master that was killed. The
         /// numbers tell this socket from a later one at the same path.
@@ -256,6 +257,11 @@ mod unix {
                 tokio::time::sleep(BUSY_PAUSE).await;
             }
             let found = match fs::symlink_metadata(path) {
+                Ok(metadata)
+                    if !metadata.file_type().is_socket() && !metadata.file_type().is_symlink() =>
+                {
+                    return Ok(ControlPathState::InUse);
+                }
                 Ok(metadata) => ControlPathState::Stale {
                     device: metadata.dev(),
                     inode: metadata.ino(),
@@ -268,7 +274,14 @@ mod unix {
             match connect_control_socket(path).await {
                 Ok(_) => return Ok(ControlPathState::InUse),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(ControlPathState::Free);
+                    return Ok(match fs::symlink_metadata(path) {
+                        // A link whose target is missing.
+                        Ok(_) => ControlPathState::InUse,
+                        Err(_) => ControlPathState::Free,
+                    });
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ENOTSOCK) => {
+                    return Ok(ControlPathState::InUse);
                 }
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {

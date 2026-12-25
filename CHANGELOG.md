@@ -146,6 +146,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarded connections (`-L`, `-R`, `-D`) stay open after the end of the command or shell, after `-O stop`, `-O cancel` and the time of `ControlPersist`, as with OpenSSH. bssh cut them, so that `bssh -f -L ... host "sleep 10"` was of no use (#NNN).
 - A forwarding serves up to 4096 connections at the same time. The limit was 100 (#NNN).
 - `-O forward -R 0:...` prints the port that the server has chosen, and so does a session on a control master with such a `-R` (#NNN).
+- A private key file that other users can read or change is not used, as with OpenSSH, and the message names the command that corrects it. bssh used it with a warning, or without one for the default keys (#NNN).
+- `${NAME}` in `IdentityFile` and `CertificateFile` can be any environment variable. bssh knew only some, and used the text as the name of the file for the others. A variable that is not set is an error for the hosts that use the line (#NNN).
+- `IdentityFile /dev/null` and keys below directories such as `dev` and `bin` do not end every run any more, and neither do a missing or damaged `CertificateFile`, a directory that a pattern of `Include` matches, `WarnWeakCrypto no-pq-kex` and a variable of `SendEnv` that is too long (#NNN).
+- `RefuseConnection` in ssh_config is supported (#NNN).
+- Only the first `SetEnv` line that applies counts, as with OpenSSH. bssh added up all lines (#NNN).
+- `IdentitiesOnly yes` without an `IdentityFile` uses the default keys. bssh offered no key (#NNN).
+- Something else than a socket at the path of `ControlPath` does not end the run any more, and `-M`, `-S` and `-O` give a warning where they have no effect (#NNN).
+- Questions name the port if several hosts of the run have the same address, so that no password goes to the wrong one (#NNN).
+- If a server closes the connection instead of answering a password, bssh says that it may have expired (#NNN).
+- `upload` and `download` accept local paths with `..` or `//`, and remote paths with letters of any language (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).

@@ -346,7 +346,10 @@ mod tests {
         use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
 
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        std::fs::write(path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        crate::test_helpers::write_private(
+            path,
+            key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+        );
     }
 
     /// The jump hosts that a connection uses, or `None` for a direct one.

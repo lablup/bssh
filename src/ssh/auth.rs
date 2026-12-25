@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 
 use super::tokio_client::{AuthMethod, Error as SshError, SshAuthenticationPolicy};
 use crate::security::Password;
+use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::utils::diagnostics::log_warning_once;
 
 /// Maximum username length to prevent DoS attacks
@@ -371,7 +372,10 @@ impl AuthContext {
 
     /// The host that questions name, as in OpenSSH.
     fn shown_host(&self) -> &str {
-        self.policy.host_key_alias.as_deref().unwrap_or(&self.host)
+        let alias = self.policy.host_key_alias.as_deref();
+        alias
+            .or(self.policy.shown_host.as_deref())
+            .unwrap_or(&self.host)
     }
 
     async fn password_method(&self) -> Result<Option<AuthMethod>> {
@@ -542,7 +546,12 @@ impl AuthContext {
         }
 
         let mut defaults = Vec::new();
-        if !self.policy.identities_only && !self.policy.identity_file_none {
+        // As in OpenSSH, the usual files are also the ones of `IdentitiesOnly` if
+        // nothing names another one.
+        let names_files = self.key_path.is_some()
+            || !self.policy.cli_identity_files.is_empty()
+            || !self.policy.identity_files.is_empty();
+        if !(self.policy.identities_only && names_files) && !self.policy.identity_file_none {
             for path in self.default_key_paths() {
                 if let Some(identity) = self.prepare_identity(&path, false).await?
                     && !configured
@@ -572,23 +581,29 @@ impl AuthContext {
         let agent_available = false;
         let mut explicit_certificates = Vec::new();
         for certificate_path in &self.policy.certificate_files {
-            let certificate =
-                russh::keys::load_openssh_certificate(certificate_path).map_err(|error| {
-                    anyhow::Error::new(crate::ssh::tokio_client::Error::AuthenticationPolicy(
-                        format!(
-                            "unable to load certificate '{}': {error}",
-                            certificate_path.display()
-                        ),
-                    ))
-                })?;
-            if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
-                return Err(anyhow::Error::new(
-                    crate::ssh::tokio_client::Error::AuthenticationPolicy(format!(
-                        "certificate '{}' is not a user certificate",
-                        certificate_path.display()
-                    )),
-                ));
-            }
+            // As in OpenSSH, the login goes on without it.
+            let certificate = match russh::keys::load_openssh_certificate(certificate_path) {
+                Ok(certificate)
+                    if certificate.cert_type()
+                        == russh::keys::ssh_key::certificate::CertType::User =>
+                {
+                    certificate
+                }
+                Ok(_) => {
+                    log_warning_once!(
+                        "Certificate '{}' is not used, because it is not one of a user",
+                        escape_path(certificate_path)
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    log_warning_once!(
+                        "Certificate '{}' is not used, because it cannot be read: {error}",
+                        escape_path(certificate_path)
+                    );
+                    continue;
+                }
+            };
             let index = all_identities
                 .iter()
                 .position(|identity| identity.public_key.as_ref() == Some(certificate.public_key()))
@@ -819,7 +834,10 @@ mod tests {
             russh::keys::ssh_key::Algorithm::Ed25519,
         )
         .unwrap();
-        std::fs::write(path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        crate::test_helpers::write_private(
+            path,
+            key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+        );
         key
     }
 
@@ -1235,11 +1253,10 @@ mod tests {
         )
         .unwrap();
         let encrypted = key.encrypt(&mut rand::rng(), "secret").unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &encrypted_key,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
         let key_policy = SshAuthenticationPolicy {
             identities_only: true,
             preferred_authentications: vec!["publickey".into()],
@@ -1279,12 +1296,11 @@ mod tests {
         .unwrap()
         .encrypt(&mut rand::rng(), "secret")
         .unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &encrypted_key,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
-        std::fs::write(&malformed_key, "not an SSH private key").unwrap();
+        );
+        crate::test_helpers::write_private(&malformed_key, "not an SSH private key");
 
         let policy = SshAuthenticationPolicy {
             cli_identity_files: vec![first_key.clone(), encrypted_key, malformed_key],
@@ -1611,7 +1627,7 @@ mod tests {
         let missing = home.path().join("missing-key");
         let malformed = home.path().join("malformed-key");
         let valid = home.path().join("valid-key");
-        std::fs::write(&malformed, "not an SSH private key").unwrap();
+        crate::test_helpers::write_private(&malformed, "not an SSH private key");
         write_test_key(&valid);
         let policy = SshAuthenticationPolicy {
             cli_identity_files: vec![missing, malformed, valid],
@@ -1680,11 +1696,10 @@ mod tests {
         crate::keygen::generate_rsa(&rsa_path, 2048, None).unwrap();
         let rsa = russh::keys::load_secret_key(&rsa_path, None).unwrap();
         let encrypted = rsa.encrypt(&mut rand::rng(), "secret").unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &rsa_path,
             encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
         let ed25519_path = home.path().join("valid-ed25519");
         write_test_key(&ed25519_path);
         let policy = SshAuthenticationPolicy {
@@ -1809,11 +1824,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let key_path = directory.path().join("id");
         let key = russh::keys::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        std::fs::write(
+        crate::test_helpers::write_private(
             &key_path,
             key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
+        );
         let policy = SshAuthenticationPolicy {
             identities_only: true,
             ..SshAuthenticationPolicy::default()

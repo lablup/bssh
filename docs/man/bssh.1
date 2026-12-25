@@ -132,6 +132,16 @@ A session without an exit status, for example because the master has lost its co
 .IP \[bu] 2
 If nobody reads the output anymore, as with "bssh host command | head \-1", the session ends with 255.
 .IP \[bu] 2
+Only "bssh host" and "bssh host command" share a connection. With
+.BR \-H ,
+.B \-\-cluster
+or a subcommand, and in pdsh mode, bssh makes its own connections, and
+.BR \-M ,
+.B \-S
+and
+.B \-O
+give a warning. It also makes its own connection if something else than the socket of a master is at the path.
+.IP \[bu] 2
 A signal ends a master and removes its socket. One that arrives during the login of
 .B \-f
 or with
@@ -169,7 +179,8 @@ SSH configuration directive.
 
 .TP
 .BR \-i " " \fIidentity_file\fR
-SSH private key file path (same as ssh -i)
+SSH private key file path (same as ssh -i). As in OpenSSH, a file of yours that other
+users can read or change is not used.
 
 .TP
 .BR \-l " " \fIlogin_name\fR
@@ -1188,7 +1199,17 @@ and the socket paths in
 .BR RemoteForward ,
 \-L and \-R can contain tokens, for example IdentityFile ~/.ssh/%n. Each host has its
 own values. User cannot contain %r or %C. An unknown token is an error before any
-connection.
+connection. ${NAME} in IdentityFile and CertificateFile is the environment variable
+NAME. If it is not set, this is an error for the hosts that use the line.
+
+Only the first
+.B SetEnv
+line that applies counts. It can have several variables. A variable that
+.B SendEnv
+selects but that has more than 32 KiB is not sent, with a warning.
+.B RefuseConnection
+"text" ends bssh with this text before any connection if it applies to a host or
+jump host of the run. A directory that a pattern in Include matches is skipped.
 
 A line that cannot be evaluated, also one in a file that only one host includes,
 ends bssh before the first connection. The message names the host. A file of more
@@ -1841,6 +1862,7 @@ These options provide essential authentication management, security enforcement,
 .B IdentitiesOnly
 Specifies that SSH should only use identity files explicitly configured in the SSH config.
 When enabled, SSH agent keys are ignored, preventing authentication conflicts in multi-account setups.
+Without an IdentityFile, the default files are used.
 Default is no.
 .br
 Example:

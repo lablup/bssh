@@ -333,7 +333,7 @@ mod unix {
                         // The master ended in between.
                         | io::ErrorKind::ConnectionReset
                         | io::ErrorKind::NotConnected
-                ) =>
+                ) || error.raw_os_error() == Some(libc::ENOTSOCK) =>
             {
                 return Ok(None);
             }

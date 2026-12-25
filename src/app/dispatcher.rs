@@ -240,7 +240,7 @@ fn resolve_direct_session(
         std::io::stdin().is_terminal(),
         jump_spec.as_deref(),
     )?;
-    let fork_after_authentication = effective.fork_after_authentication.unwrap_or(false);
+    let fork_after_authentication = forks_after_authentication(cli, &effective);
     if fork_after_authentication {
         anyhow::ensure!(
             !matches!(policy.request, SessionRequest::Shell),
@@ -335,7 +335,7 @@ fn resolve_control_invocation(
         std::io::stdin().is_terminal(),
         jump_spec.as_deref(),
     )?;
-    let fork_after_authentication = effective.fork_after_authentication.unwrap_or(false);
+    let fork_after_authentication = forks_after_authentication(cli, &effective);
     if fork_after_authentication {
         anyhow::ensure!(
             !matches!(session_policy.request, SessionRequest::Shell),
@@ -652,11 +652,7 @@ async fn can_become_master(path: &Path) -> Result<bool> {
         return Ok(true);
     }
     match probe().await? {
-        ControlPathState::Stale { .. } => anyhow::bail!(
-            "Refusing to remove stale ControlPath '{}': it is not an owned Unix socket",
-            path.display()
-        ),
-        // Another run was faster.
+        // Another run was faster, or this is no socket of the user.
         state => Ok(state == ControlPathState::Free),
     }
 }
@@ -1101,6 +1097,21 @@ pub async fn dispatch_command_with_background(
         );
     }
 
+    if cli.fork_after_authentication && cli.stdio_forward.is_some() {
+        eprintln!("Warning: -f has no effect with -W and will be ignored");
+    }
+    let names_master = cli.control_master > 0
+        || cli.control_command.is_some()
+        || cli
+            .control_path
+            .as_ref()
+            .is_some_and(|path| !path.as_os_str().eq_ignore_ascii_case("none"));
+    if names_master && !cli.is_ssh_mode() {
+        eprintln!(
+            "Warning: -M, -S and -O have no effect with -H, --cluster and subcommands, because these make their own connections"
+        );
+    }
+
     // A passenger must attach before any key selection, password prompt, or
     // network authentication. This is the invariant that guarantees repeated
     // invocations reuse the master's one authenticated transport.
@@ -1525,6 +1536,11 @@ fn shell_exit_code(status: Option<u32>) -> i32 {
 /// The type of the user's terminal, for the remote one.
 fn terminal_name() -> String {
     std::env::var("TERM").unwrap_or_else(|_| PtyConfig::default().term_type)
+}
+
+/// `-W` serves the program that started it, so it stays in the foreground.
+fn forks_after_authentication(cli: &Cli, effective: &bssh::ssh::ssh_config::SshHostConfig) -> bool {
+    cli.stdio_forward.is_none() && effective.fork_after_authentication.unwrap_or(false)
 }
 
 fn cli_tty_mode(cli: &Cli) -> CliTtyMode {

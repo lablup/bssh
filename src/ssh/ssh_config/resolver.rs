@@ -203,10 +203,12 @@ pub(super) fn merge_host_config(
     if !overlay.send_env.is_empty() {
         extend_for_pass(&mut base.send_env, &overlay.send_env, final_pass);
     }
-    for (name, value) in &overlay.set_env {
-        base.set_env
-            .entry(name.clone())
-            .or_insert_with(|| value.clone());
+    // As for any option with one value, only the first line counts.
+    if base.set_env.is_empty() {
+        base.set_env.clone_from(&overlay.set_env);
+    }
+    if base.refused_by.is_none() {
+        base.refused_by.clone_from(&overlay.refused_by);
     }
     if !overlay.local_forward.is_empty() {
         extend_forwardings_for_pass(

@@ -495,6 +495,7 @@ impl SshConnectionConfigResolver {
             config.proxy_mode = Some(proxy_jump_mode(&jump_host.hosts));
             config.proxy_jump_key.clone_from(&jump_host.ssh_key);
         }
+        config.auth_policy.shown_host = node.shared_address();
         config
     }
 
@@ -785,6 +786,7 @@ impl SshConnectionConfigResolver {
                     #[cfg(target_os = "macos")]
                     use_keychain: config.use_keychain.unwrap_or(false),
                     host_key_alias: None,
+                    shown_host: None,
                 }
             })
             .unwrap_or_default();

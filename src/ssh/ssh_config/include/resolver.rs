@@ -22,6 +22,7 @@ use super::super::path::expand_path_internal;
 use super::super::value::{split_keyword, tokenize};
 use super::validation::validate_glob_pattern;
 use crate::ssh::ssh_config::include::IncludeSource;
+use crate::utils::diagnostics::log_warning_once;
 
 /// Parse an Include directive line
 pub fn parse_include_line(line: &str) -> Result<Option<Vec<String>>> {
@@ -86,6 +87,15 @@ pub fn resolve_include_pattern(pattern: &str, context: &IncludeSource) -> Result
         }
 
         match entry {
+            // OpenSSH reads it as an empty file.
+            Ok(path) if path.is_dir() => {
+                if path == search_path {
+                    log_warning_once!(
+                        "Include '{}' is a directory. Name its files, as in '{0}/*'",
+                        escape_field(pattern)
+                    );
+                }
+            }
             Ok(path) => files.push(path),
             Err(error) => {
                 return Err(error).with_context(|| {

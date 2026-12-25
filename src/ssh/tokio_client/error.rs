@@ -223,6 +223,14 @@ pub enum Error {
     /// file.
     #[error("The key {key} is not used: {reason}. This converts it: ssh-keygen -p -f FILE")]
     KeyEncryptionUnsupported { key: String, reason: String },
+    /// Other users may read or change the file of a private key.
+    #[error(
+        "The key {key} is not used: its permissions {mode:04o} are too open, because only its owner may have access. This corrects them: chmod 600 FILE"
+    )]
+    KeyFileTooOpen { key: String, mode: u32 },
+    /// A certificate cannot be used with any key. The login goes on without it.
+    #[error("The certificate {0}")]
+    CertificateUnusable(String),
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
     #[error("SSH authentication policy rejected the configured credential: {0}")]
@@ -658,6 +666,8 @@ impl Error {
                 | Self::KeyAuthFailed
                 | Self::RsaKeyTooSmall { .. }
                 | Self::KeyEncryptionUnsupported { .. }
+                | Self::KeyFileTooOpen { .. }
+                | Self::CertificateUnusable(_)
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
