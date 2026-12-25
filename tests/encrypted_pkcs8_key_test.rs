@@ -128,23 +128,27 @@ async fn the_passphrase_is_asked_for_on_the_terminal_and_from_a_program() {
     }
 }
 
-/// As in OpenSSH, a key that cannot be loaded is named. The next one is tried.
+/// As in OpenSSH, a key that cannot be loaded is named, after three questions for the
+/// passphrase. The next one is tried.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_that_cannot_be_read_is_named() {
     let wrong_passphrase = "incorrect passphrase supplied to decrypt private key";
-    for (content, problem) in [
-        (ED25519, wrong_passphrase),
-        ("-----BEGIN PRIVATE KEY-----\n", ""),
+    for (content, questions, problem) in [
+        (ED25519, 3, wrong_passphrase),
+        ("-----BEGIN PRIVATE KEY-----\n", 0, ""),
     ] {
         let work = Workspace::new();
         let server = server().await;
         let path = work.write_private("first", content);
         work.config(&[("one", server.port)], &identity_file(&path));
-        let replies = || vec![("passphrase", Reply::Type("wrong\n"))];
+        let reply = |_| ("Enter passphrase", Reply::Type("wrong\n"));
+        let replies = || (0..questions).map(reply).collect();
+        let asked = |output: &str| output.matches("Enter passphrase").count();
         let command = work.command(&["one", "true"]);
         let (success, output) = work.run_command_on_tty(command, replies()).await;
         assert!(!success, "{output}");
         assert!(output.contains("bad format or passphrase"), "{output}");
+        assert_eq!(asked(&output), questions, "{output}");
         assert_eq!(keys(&server), []);
 
         let next = new_key();
@@ -160,6 +164,7 @@ async fn a_key_that_cannot_be_read_is_named() {
         assert_eq!(keys(&server), [next.public_key().clone()], "{output}");
         let message = format!("Load key \"{}\": {problem}", path.display());
         assert_eq!(output.matches(&message).count(), 1, "{output}");
+        assert_eq!(asked(&output), questions, "{output}");
     }
 }
 
