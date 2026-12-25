@@ -51,8 +51,8 @@ use super::result_types::{ExecutionResult, UploadResult};
 use super::stream_manager::ExecutionStatus;
 use super::transfer::no_result;
 
-/// What a server may send for a command before it is read, which is also the most
-/// that waits in memory while the reader of the output is slow. The largest one is
+/// What a server may send for a command with `--stream` before it is read, which is
+/// also the most that waits in memory while the reader of the output is slow. The largest one is
 /// that of OpenSSH, and the others together are still enough for a fast network.
 const ALL_WINDOWS: usize = 64 * 1024 * 1024;
 const MIN_WINDOW: usize = 256 * 1024;
@@ -427,7 +427,8 @@ impl ParallelExecutor {
 
                 let ssh_config_ref = self.ssh_config.clone();
                 let ssh_connection_config_resolver = self.ssh_connection_config_resolver.clone();
-                let ssh_connection_config = self.command_connection_config_for_node(&node);
+                let ssh_connection_config =
+                    self.command_connection_config_for_node(&node, &OutputMode::Normal);
 
                 tokio::spawn(async move {
                     let config = ExecutionConfig {
@@ -477,10 +478,20 @@ impl ParallelExecutor {
         self.nodes.len().min(self.max_parallel).max(1)
     }
 
-    /// [`Self::connection_config_for_node`] for a command. The more hosts there are
-    /// at a time, the less each may send before its output is read.
-    fn command_connection_config_for_node(&self, node: &Node) -> SshConnectionConfig {
-        let window = (ALL_WINDOWS / self.hosts_at_a_time()).clamp(MIN_WINDOW, MAX_WINDOW);
+    /// [`Self::connection_config_for_node`] for a command. If its output is printed at
+    /// once, the reader may be slow: the more hosts there are at a time then, the less
+    /// each may send before its output is read. All other modes take it at once, and a
+    /// smaller window would make a host slow whose answers take long.
+    fn command_connection_config_for_node(
+        &self,
+        node: &Node,
+        output_mode: &OutputMode,
+    ) -> SshConnectionConfig {
+        let window = if output_mode.is_stream() {
+            (ALL_WINDOWS / self.hosts_at_a_time()).clamp(MIN_WINDOW, MAX_WINDOW)
+        } else {
+            MAX_WINDOW
+        };
         SshConnectionConfig {
             receive_window: window as u32,
             ..self.connection_config_for_node(node)
@@ -781,7 +792,7 @@ impl ParallelExecutor {
             let ssh_password = self.ssh_password.clone();
             let semaphore = Arc::clone(&semaphore);
             let ssh_connection_config_resolver = self.ssh_connection_config_resolver.clone();
-            let ssh_connection_config = self.command_connection_config_for_node(node);
+            let ssh_connection_config = self.command_connection_config_for_node(node, output_mode);
             let session_policy = self.session_policy_for(node, &command, &ssh_connection_config);
 
             let handle = tokio::spawn(async move {
@@ -1005,6 +1016,35 @@ mod tests {
     #[tokio::test]
     async fn nonzero_stream_exit_follows_stdout_and_stderr() {
         assert_stream_exit_follows_output(23).await;
+    }
+
+    /// Only what is printed at once can wait for a slow reader. A smaller window makes
+    /// a single host slow on a connection with a long way.
+    #[test]
+    fn only_the_hosts_of_a_stream_share_their_windows() {
+        let nodes = vec![Node::new("host".to_string(), 22, "user".to_string()); 200];
+        let window = |parallel, mode: &OutputMode| {
+            let executor = ParallelExecutor::new(nodes.clone(), parallel, None);
+            let config = executor.command_connection_config_for_node(&nodes[0], mode);
+            config.receive_window / 1024
+        };
+        let no_prefix = false;
+        let path = "output".into();
+        for (parallel, expected) in [(1, 2048), (10, 2048), (100, 655), (1000, 327)] {
+            for mode in [
+                OutputMode::Stream { no_prefix },
+                OutputMode::Pdsh { no_prefix },
+            ] {
+                assert_eq!(window(parallel, &mode), expected, "{mode:?}");
+            }
+        }
+        for mode in [
+            OutputMode::Normal,
+            OutputMode::File { path, no_prefix },
+            OutputMode::Tui,
+        ] {
+            assert_eq!(window(1000, &mode), 2048, "{mode:?}");
+        }
     }
 
     #[test]
