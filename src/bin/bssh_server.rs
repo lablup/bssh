@@ -18,6 +18,7 @@
 
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
+use bssh::server::audit::AuditConfig;
 use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
 use bssh::server::filter::FilterResult;
 use bssh::ssh::tokio_client::MIN_RSA_BITS;
@@ -26,7 +27,8 @@ use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Broadcast SSH Server - A lightweight SSH server for containers
 #[derive(Parser, Debug)]
@@ -130,6 +132,21 @@ impl From<&Cli> for CliArgs {
 /// How long the end of the program waits for operations on files.
 const FILE_GRACE: Duration = Duration::from_secs(3);
 
+/// When the program has to be gone after a signal. `docker stop` kills it after 10
+/// seconds.
+const END_TIME: Duration = Duration::from_secs(9);
+
+/// When a signal has told the server to end.
+static SIGNAL_TIME: OnceLock<Instant> = OnceLock::new();
+
+/// The time for operations on files, if the signal was `since` ago. The end of the
+/// connections, which wait for their operations, has used some of it.
+fn file_grace(since: Option<Duration>) -> Duration {
+    since.map_or(FILE_GRACE, |since| {
+        END_TIME.saturating_sub(since).min(FILE_GRACE)
+    })
+}
+
 fn main() -> Result<()> {
     run_to_end(execute())
 }
@@ -140,7 +157,7 @@ fn main() -> Result<()> {
 fn run_to_end<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     let runtime = tokio::runtime::Runtime::new().context("Cannot start the runtime")?;
     let result = runtime.block_on(work);
-    runtime.shutdown_timeout(FILE_GRACE);
+    runtime.shutdown_timeout(file_grace(SIGNAL_TIME.get().map(Instant::elapsed)));
     result
 }
 
@@ -193,6 +210,11 @@ async fn run_server(cli: &Cli) -> Result<()> {
 
     // Kept until the end, because it shows that this server runs
     let pid_file = cli.pid_file.as_deref().map(write_pid_file).transpose()?;
+
+    let shutdown_signal = async {
+        shutdown_signal.await;
+        let _ = SIGNAL_TIME.set(Instant::now());
+    };
 
     // Run server with graceful shutdown
     let server = BsshServer::new(config);
@@ -394,6 +416,12 @@ fn describe(config: &ServerFileConfig) -> String {
             FilterResult::from(&action.clone().unwrap_or_default())
         ),
     };
+    let audit = AuditConfig::from(&config.audit);
+    let exporters: Vec<_> = audit.exporters.iter().map(ToString::to_string).collect();
+    let audit = match audit.enabled {
+        false => state(false).to_string(),
+        true => list(&exporters),
+    };
 
     let sections = [
         (
@@ -438,7 +466,7 @@ fn describe(config: &ServerFileConfig) -> String {
                 ("SCP", state(config.scp.enabled).to_string()),
                 ("SCP root", path(&scp_root)),
                 ("Filter", filter),
-                ("Audit log", state(config.audit.enabled).to_string()),
+                ("Audit log", audit),
             ],
         ),
         (
@@ -1133,6 +1161,15 @@ mod tests {
         let args = Cli::try_parse_from(["bssh-server"]).unwrap();
         assert!(args.command.is_none());
         // In main(), None is treated the same as Some(Commands::Run)
+    }
+
+    #[test]
+    fn the_end_of_the_program_has_one_limit() {
+        for (since, expected) in [(0, 3000), (6000, 3000), (8500, 500), (12_000, 0)] {
+            let grace = file_grace(Some(Duration::from_millis(since)));
+            assert_eq!(grace, Duration::from_millis(expected), "{since}");
+        }
+        assert_eq!(file_grace(None), FILE_GRACE);
     }
 
     #[test]

@@ -21,7 +21,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use super::{FilterAction, ServerConfig, ServerFileConfig};
+use super::{AuditExporterConfig, FilterAction, ServerConfig, ServerFileConfig};
+use crate::server::audit::otel::{check_channel, check_endpoint};
+use crate::server::audit::{LogstashExporter, file};
 use crate::server::auth::password::{is_supported_hash_format, load_users};
 use crate::server::environment;
 use crate::server::filter::{FilterPolicy, FilterResult};
@@ -77,6 +79,21 @@ impl ConfigReport {
         }
         #[cfg(not(unix))]
         let _ = (name, path);
+    }
+
+    /// Warn if events go through a network where others can read them.
+    fn unencrypted(&mut self, name: &str, host: &str, remedy: &str) {
+        let host = host.trim_matches(['[', ']']);
+        let is_local = match host.parse::<IpAddr>() {
+            Ok(address) => address.is_loopback(),
+            Err(_) => host.eq_ignore_ascii_case("localhost"),
+        };
+        if !is_local {
+            self.warn(format!(
+                "{name}: events are sent to {host} without encryption; use {remedy} \
+                 if the network is not trusted"
+            ));
+        }
     }
 
     /// A root that is not there would let every transfer fail.
@@ -145,7 +162,7 @@ impl ServerConfig {
         self.check_users(&mut report);
         self.check_programs(&mut report);
         self.check_filter(&mut report);
-        self.check_later_versions(&mut report);
+        self.check_audit(&mut report);
         report
     }
 
@@ -344,16 +361,61 @@ impl ServerConfig {
         report.warn(format!("filter.enabled: {}", crate::server::filter::LIMITS));
     }
 
-    /// Settings that this version reads and does not implement.
-    fn check_later_versions(&self, report: &mut ConfigReport) {
+    fn check_audit(&self, report: &mut ConfigReport) {
         let audit = &self.audit;
-        if audit.enabled {
-            report.error(
-                "audit.enabled: the audit log has no effect in this version; \
-                 set it to false or remove it to start without an audit log",
-            );
-        } else if !audit.exporters.is_empty() {
-            report.warn("audit.exporters has no effect, because audit.enabled is false");
+        if !audit.enabled {
+            if !audit.exporters.is_empty() {
+                report.warn("audit.exporters has no effect, because audit.enabled is false");
+            }
+            return;
+        }
+        if audit.exporters.is_empty() {
+            report
+                .error("audit.enabled: the audit log needs at least one entry in audit.exporters");
+        }
+        let mut files = Vec::new();
+        for (index, exporter) in audit.exporters.iter().enumerate() {
+            let name = format!("audit.exporters[{index}]");
+            match exporter {
+                AuditExporterConfig::File { path } => {
+                    if let Some(problem) = file::problem(path) {
+                        report.error(format!("{name}: path {path:?} {problem}"));
+                    } else if files.contains(&file::location(path)) {
+                        report.error(format!("{name}: path {path:?} is there twice"));
+                    }
+                    files.push(file::location(path));
+                    report.secret_file(&name, path);
+                    if let Some(problem) = file::exposure(path) {
+                        report.warn(format!("{name}: {problem}"));
+                    }
+                }
+                AuditExporterConfig::Otel { endpoint } => match check_endpoint(endpoint) {
+                    // It is not shown, because it can have a password.
+                    Err(problem) => report.error(format!("{name}: endpoint {problem}")),
+                    Ok(url) => {
+                        if let Err(error) = check_channel(endpoint) {
+                            report.error(format!("{name}: {error:#}"));
+                        } else if url.scheme() == "http" {
+                            report.unencrypted(&name, url.host_str().unwrap_or_default(), "https");
+                        }
+                    }
+                },
+                AuditExporterConfig::Logstash { host, port, tls } => {
+                    let exporter = LogstashExporter::new(host, *port);
+                    let exporter = match tls {
+                        true => exporter.and_then(LogstashExporter::with_tls),
+                        false => exporter,
+                    };
+                    if let Err(error) = exporter {
+                        report.error(format!("{name}: {error:#}"));
+                    } else if !tls {
+                        report.unencrypted(&name, host, "tls: true");
+                    }
+                    if *port == 0 {
+                        report.error(format!("{name}: port cannot be 0"));
+                    }
+                }
+            }
         }
     }
 }

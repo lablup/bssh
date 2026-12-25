@@ -552,8 +552,7 @@ pub enum FilterAction {
 pub struct AuditConfig {
     /// Enable audit logging.
     ///
-    /// This version writes no audit log, so the server does not start when
-    /// this is set.
+    /// The log needs at least one exporter.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
@@ -580,7 +579,8 @@ pub enum AuditExporterConfig {
     /// Export audit logs to OpenTelemetry.
     #[serde(rename = "otel")]
     Otel {
-        /// OpenTelemetry collector endpoint.
+        /// OpenTelemetry collector endpoint, for OTLP over gRPC. With `https`,
+        /// the certificate is checked with the root certificates of the system.
         endpoint: String,
     },
 
@@ -592,6 +592,12 @@ pub enum AuditExporterConfig {
         /// Logstash port.
         #[serde(deserialize_with = "crate::utils::yaml_scalar::lenient")]
         port: u16,
+        /// Encrypt the connection, and check the certificate with the root
+        /// certificates of the system.
+        ///
+        /// Default: false
+        #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
+        tls: bool,
     },
 }
 
@@ -882,6 +888,7 @@ audit:
     - type: logstash
       host: logs.example.com
       port: "5044"
+      tls: "true"
 security:
   max_auth_attempts: "3"
   auth_window: "120"
@@ -905,7 +912,11 @@ security:
         assert!(config.audit.enabled);
         assert!(matches!(
             config.audit.exporters[0],
-            AuditExporterConfig::Logstash { port: 5044, .. }
+            AuditExporterConfig::Logstash {
+                port: 5044,
+                tls: true,
+                ..
+            }
         ));
         assert_eq!(config.security.max_auth_attempts, 3);
         assert_eq!(config.security.auth_window, 120);

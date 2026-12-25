@@ -127,6 +127,11 @@ impl Names {
         }
     }
 
+    /// The path as the client asked for it, on the host.
+    pub(crate) fn asked(&self) -> Cow<'_, Path> {
+        self.all().next().unwrap_or(Cow::Borrowed(&self.path))
+    }
+
     /// The path without links.
     pub(crate) fn path(&self) -> &Path {
         &self.path

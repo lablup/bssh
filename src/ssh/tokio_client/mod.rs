@@ -34,7 +34,7 @@ pub(crate) mod host_key_question;
 mod host_key_type;
 mod hostkey_rotation;
 mod jump_host_key;
-mod keyboard_interactive;
+pub(crate) mod keyboard_interactive;
 mod known_hosts_command;
 mod known_hosts_file;
 pub(crate) mod local_files;

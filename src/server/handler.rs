@@ -31,11 +31,12 @@ use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, 
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use super::audit::{Audit, EventResult, EventType, FileReporter, KeyOffers, ProgramAudit};
 use super::auth::AuthProvider;
 use super::config::ServerConfig;
 use super::connections::PendingLogin;
 use super::exec::{CommandExecutor, loggable};
-use super::filter::{FilterPolicy, FilterResult, ServerLog, TransferGate};
+use super::filter::{FilterPolicy, FilterResult, TransferGate};
 use super::input::Backlog;
 use super::limits::{Activity, ConnectionState, as_work};
 use super::program::shell_problem;
@@ -100,6 +101,15 @@ pub struct SshHandler {
 
     /// Shared with the programs, and with the time limits.
     state: ConnectionState,
+
+    /// Writes events of this connection to the audit log, if there is one.
+    audit: Audit,
+
+    /// Keys without a signature, for the audit log.
+    key_offers: KeyOffers,
+
+    /// The audit log has that the server has too many connections.
+    has_refused_login: bool,
 }
 
 impl SshHandler {
@@ -148,6 +158,9 @@ impl SshHandler {
             has_refused_session: false,
             auth_attempts: 0,
             state: ConnectionState::default(),
+            audit: Audit::default(),
+            key_offers: KeyOffers::default(),
+            has_refused_login: false,
         }
     }
 
@@ -171,6 +184,12 @@ impl SshHandler {
     /// Share the activity of this connection, and the end of its programs.
     pub(super) fn with_state(mut self, state: ConnectionState) -> Self {
         self.state = state;
+        self
+    }
+
+    /// Write events to the audit log.
+    pub(super) fn with_audit(mut self, audit: Audit) -> Self {
+        self.audit = audit;
         self
     }
 
@@ -208,21 +227,24 @@ impl SshHandler {
         methods
     }
 
-    /// Count an attempt to log in, and tell whether it may be made. Every login
-    /// method asks this first, so that a ban also ends the attempts of
-    /// connections that were there before it.
-    async fn may_attempt(&mut self, user: &str) -> bool {
+    /// Count an attempt to log in. Every login method asks this first, so that a
+    /// ban also ends the attempts of connections that were there before it.
+    ///
+    /// # Errors
+    ///
+    /// Why it may not be made.
+    async fn may_attempt(&mut self, user: &str) -> Result<(), &'static str> {
         self.auth_attempts += 1;
         let peer = self.peer_addr;
         if let (Some(limiter), Some(peer)) = (&self.auth_rate_limiter, peer)
             && limiter.is_banned(&peer.ip()).await
         {
             tracing::warn!(%user, %peer, "Rejected authentication from banned IP");
-            return false;
+            return Err("The address is banned");
         }
         if self.auth_attempts > self.config.max_auth_attempts {
             tracing::warn!(%user, ?peer, "Max authentication attempts exceeded");
-            return false;
+            return Err("Too many attempts of this connection");
         }
         if self
             .rate_limiter
@@ -231,9 +253,9 @@ impl SshHandler {
             .is_err()
         {
             tracing::warn!(%user, ?peer, "Rate limited authentication attempt");
-            return false;
+            return Err("Too many attempts of this address");
         }
-        true
+        Ok(())
     }
 
     /// Whose attempts to log in are counted together.
@@ -252,6 +274,28 @@ impl SshHandler {
         })
     }
 
+    /// Tell the audit log about a login that is refused whatever its credentials.
+    fn refuse_login(
+        &self,
+        user: &str,
+        method: &MethodKind,
+        key: Option<&ssh_key::public::KeyData>,
+        reason: &str,
+    ) {
+        if !self.audit.is_active() {
+            return;
+        }
+        let key = key.map(|key| key.fingerprint(ssh_key::HashAlg::Sha256).to_string());
+        self.audit.login_refused(
+            EventType::AuthFailure,
+            user,
+            method,
+            key.as_deref(),
+            EventResult::Denied,
+            reason,
+        );
+    }
+
     /// Log `user` in with `credential`, or refuse that.
     async fn log_in(&mut self, user: &str, credential: Credential<'_>) -> Auth {
         let reject = |methods| Auth::Reject {
@@ -260,11 +304,22 @@ impl SshHandler {
         };
         let peer = self.peer_addr;
         let method = credential.method();
+        let audit = self.audit.clone();
+        let key = match &credential {
+            Credential::PublicKey(key) if audit.is_active() => {
+                Some(key.fingerprint(ssh_key::HashAlg::Sha256).to_string())
+            }
+            _ => None,
+        };
+        let refused = |kind, result, reason: &str| {
+            audit.login_refused(kind, user, &method, key.as_deref(), result, reason);
+        };
         // The log gets only the start of a longer name.
         let length = user.len();
         let user = &user[..user.floor_char_boundary(MAX_USER_NAME)];
         tracing::debug!(%user, ?peer, ?method, "Authentication attempt");
-        if !self.may_attempt(user).await {
+        if let Err(reason) = self.may_attempt(user).await {
+            refused(EventType::AuthRateLimited, EventResult::Denied, reason);
             return reject(MethodSet::empty());
         }
         // Also the method of this attempt: the client may have another key, or
@@ -272,6 +327,7 @@ impl SshHandler {
         let methods = self.allowed_methods();
         if !methods.contains(&method) {
             tracing::debug!(%user, ?method, "This authentication method is disabled");
+            refused(EventType::AuthFailure, EventResult::Denied, DISABLED);
             return reject(methods);
         }
 
@@ -294,6 +350,8 @@ impl SshHandler {
                 // The rate is for guesses, not for many connections at once.
                 self.rate_limiter.give_back(&self.rate_key()).await;
                 if !has_usable_account(&*self.auth_provider, user).await {
+                    let reason = "The account of this user cannot be used";
+                    refused(EventType::AuthFailure, EventResult::Denied, reason);
                     return reject(MethodSet::empty());
                 }
                 let activity = self.state.activity.clone();
@@ -302,30 +360,41 @@ impl SshHandler {
                     Err(reason) => {
                         // A refused login has no text. The connection ends with
                         // the reason instead, and has no user until then.
+                        refused(EventType::AuthFailure, EventResult::Denied, &reason);
                         self.refusal = Some(reason);
                         return Auth::Accept;
                     }
                 };
                 tracing::info!(%user, ?peer, ?method, "Authentication successful");
+                self.key_offers.report();
+                audit.logged_in(user, &method, key.as_deref());
                 self.session_info = Some(info);
                 if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, &ip) {
                     limiter.record_success(ip, user).await;
                 }
                 return Auth::Accept;
             }
-            Ok(_) => tracing::info!(%user, ?peer, ?method, "Authentication rejected"),
+            Ok(_) => {
+                tracing::info!(%user, ?peer, ?method, "Authentication rejected");
+                let reason = "The user or the credentials are not accepted";
+                refused(EventType::AuthFailure, EventResult::Failure, reason);
+            }
             Err(error) => {
                 let is_shortage = is_from_shortage(&error);
                 let error = format!("{error:#}");
                 tracing::error!(%user, ?peer, ?method, %error, "Error during authentication");
+                let reason = "The credentials cannot be checked, see the log of the server";
+                refused(EventType::AuthFailure, EventResult::Error, reason);
                 // The client may have the right key, so this counts for no ban.
                 if is_shortage {
                     return reject(methods);
                 }
             }
         }
-        if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, ip) {
-            limiter.record_failure(ip, user).await;
+        if let (Some(limiter), Some(ip)) = (&self.auth_rate_limiter, ip)
+            && limiter.record_failure(ip, user).await
+        {
+            audit.banned();
         }
         reject(methods)
     }
@@ -365,8 +434,17 @@ const MAX_SESSIONS: usize = 10;
 /// The most bytes in the name of a user. No system has longer ones.
 const MAX_USER_NAME: usize = 255;
 
+/// Why a login is refused, for the audit log.
+const DISABLED: &str = "This method is disabled";
+
 /// What a client is told, which cannot log in at all then.
 const TOO_MANY_CONNECTIONS: &str = "The server has too many connections";
+
+/// For the audit log, if a client asks for another one.
+const HAS_PROGRAM: &str = "The channel already has a program";
+
+/// The same if the system has none left.
+const NO_TERMINAL: &str = "The server cannot open a terminal";
 
 /// What a client is told. The reason may contain paths of the server.
 const CANNOT_START: &str = "The server cannot start the shell of this user";
@@ -489,8 +567,14 @@ impl SshHandler {
         self
     }
 
-    /// What the SFTP and SCP handlers of `user` ask before each operation.
-    fn transfer_gate(&self, user: &str) -> TransferGate {
+    /// What the SFTP and SCP handlers of `user` ask before each operation, and
+    /// tell their results.
+    fn transfer_gate(&self, user: &str, protocol: &'static str) -> (TransferGate, FileReporter) {
+        let files = self.audit.files(protocol);
+        (self.gate(user, files.clone()), files)
+    }
+
+    fn gate(&self, user: &str, files: FileReporter) -> TransferGate {
         let config = &self.config.filter;
         if !config.enabled {
             return TransferGate::default();
@@ -502,7 +586,7 @@ impl SshHandler {
             });
             Arc::new(policy)
         });
-        TransferGate::new(policy, user, Arc::new(ServerLog))
+        TransferGate::new(policy, user, Arc::new(files))
     }
 
     /// The transfer that `command` asks for, or `None` if it is another command.
@@ -755,37 +839,34 @@ impl russh::server::Handler for SshHandler {
     /// Handle 'none' authentication.
     ///
     /// Always rejects and advertises available authentication methods.
-    fn auth_none(
-        &mut self,
-        user: &str,
-    ) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
         tracing::debug!(
             user = %user,
             peer = ?self.peer_addr,
             "Auth none attempt"
         );
 
-        let sessions = Arc::clone(&self.sessions);
-        let methods = self.allowed_methods();
-        async move {
-            // Ask nobody for a password in vain.
-            if sessions.read().await.is_at_capacity() {
-                tracing::warn!("Session limit reached, rejecting connection");
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
+        // Ask nobody for a password in vain.
+        if self.sessions.read().await.is_at_capacity() {
+            tracing::warn!("Session limit reached, rejecting connection");
+            if !std::mem::replace(&mut self.has_refused_login, true) {
+                self.refuse_login(user, &MethodKind::None, None, TOO_MANY_CONNECTIONS);
             }
-
-            tracing::debug!(
-                methods = ?methods,
-                "Rejecting auth_none, advertising methods"
-            );
-            Ok(Auth::Reject {
-                proceed_with_methods: Some(methods),
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
                 partial_success: false,
-            })
+            });
         }
+
+        let methods = self.allowed_methods();
+        tracing::debug!(
+            methods = ?methods,
+            "Rejecting auth_none, advertising methods"
+        );
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(methods),
+            partial_success: false,
+        })
     }
 
     /// The connection has a login, and no longer counts as one without.
@@ -808,7 +889,10 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<Auth, Self::Error> {
         match self.size_problem(offer.public_key) {
             Some(_) => self.authenticate_publickey(user, offer.public_key).await,
-            None => Ok(Auth::Accept),
+            None => {
+                self.key_offers.offered(&self.audit, user, offer.public_key);
+                Ok(Auth::Accept)
+            }
         }
     }
 
@@ -822,7 +906,32 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.key_offers.proven();
         self.authenticate_publickey(user, key.public_key).await
+    }
+
+    /// The server knows no authorities that sign keys of users.
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &ssh_key::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        self.key_offers.proven();
+        let reason = "Certificates are not accepted";
+        let key = certificate.public_key();
+        self.refuse_login(user, &MethodKind::PublicKey, Some(key), reason);
+        Ok(Auth::reject())
+    }
+
+    /// The server never offers this method.
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        _response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        self.refuse_login(user, &MethodKind::KeyboardInteractive, None, DISABLED);
+        Ok(Auth::reject())
     }
 
     /// Handle password authentication.
@@ -901,14 +1010,21 @@ impl russh::server::Handler for SshHandler {
         let scp_command = match self.scp_command(data) {
             Ok(scp_command) => scp_command,
             Err(message) => {
+                self.audit.of("scp").blocked(data, &message);
                 self.fail_scp(channel_id, message, session);
                 return Ok(());
             }
         };
+        let audit = match scp_command {
+            Some(_) => self.audit.of("scp"),
+            None => self.audit.clone(),
+        };
+        let audit = ProgramAudit::new(&audit, Some(data));
         let program = self
             .start_program_with_input(channel_id, session.handle())
             .await;
         let Some((state, input, output, username)) = program else {
+            audit.failed(HAS_PROGRAM);
             self.refuse(channel_id, session);
             return Ok(());
         };
@@ -918,6 +1034,7 @@ impl russh::server::Handler for SshHandler {
         let terminal = match open_terminal(channel_id, config) {
             Ok(terminal) => terminal,
             Err(()) => {
+                audit.failed(NO_TERMINAL);
                 self.refuse(channel_id, session);
                 return Ok(());
             }
@@ -934,7 +1051,7 @@ impl russh::server::Handler for SshHandler {
         // Honor the configured chroot. When None, no chroot is applied,
         // matching OpenSSH semantics.
         let scp_root = self.config.effective_scp_root().cloned();
-        let gate = self.transfer_gate(&username);
+        let (gate, transfers) = self.transfer_gate(&username, "scp");
         let peer_addr = self.peer_addr;
 
         // Signal channel success before executing
@@ -958,9 +1075,15 @@ impl russh::server::Handler for SshHandler {
                     );
                     let home = user_info.home_dir.clone();
                     let scp = ScpHandler::from_command(&scp_command, user_info, scp_root, home)
-                        .with_filter(gate);
+                        .with_filter(gate)
+                        .with_audit(transfers);
+                    audit.started();
                     return tokio::select! {
-                        status = scp.run(input, &output) => Some(ProgramEnd::Status(status)),
+                        status = scp.run(input, &output) => {
+                            let end = ProgramEnd::Status(status);
+                            audit.ended(end, output.is_closed());
+                            Some(end)
+                        }
                         () = output.stopped() => None,
                     };
                 }
@@ -970,7 +1093,7 @@ impl russh::server::Handler for SshHandler {
                     command = %logged,
                     "Executing command"
                 );
-                let executor = CommandExecutor::new(exec_config);
+                let executor = CommandExecutor::new(exec_config).with_audit(audit);
                 let run = executor.execute(&command, &user_info, terminal, input, &output);
                 match run.await {
                     Ok(end) => Some(end),
@@ -1013,16 +1136,19 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         tracing::debug!(channel = ?channel_id, "Shell request");
 
+        let audit = ProgramAudit::new(&self.audit, None);
         let program = self
             .start_program_with_input(channel_id, session.handle())
             .await;
         let Some((state, input, output, username)) = program else {
+            audit.failed(HAS_PROGRAM);
             self.refuse(channel_id, session);
             return Ok(());
         };
         let mut terminal = match open_terminal(channel_id, state.pty.as_ref()) {
             Ok(terminal) => terminal,
             Err(()) => {
+                audit.failed(NO_TERMINAL);
                 self.refuse(channel_id, session);
                 return Ok(());
             }
@@ -1069,12 +1195,17 @@ impl russh::server::Handler for SshHandler {
                         return None;
                     }
                 };
+                audit.started();
                 // This holds the terminal, which has to end with the client.
                 let Some(pty) = terminal.take().map(|terminal| Arc::clone(terminal.pty())) else {
                     let status = run_with_pipes(&mut child, Some(input), &output, None).await;
-                    return status.ok().flatten().map(ProgramEnd::from);
+                    let end = ProgramEnd::from(status.ok().flatten()?);
+                    audit.ended(end, output.is_closed());
+                    return Some(end);
                 };
-                run_shell_io(input, pty, child, &output, None).await
+                let end = run_shell_io(input, pty, child, &output, None).await?;
+                audit.ended(end, output.is_closed());
+                Some(end)
             };
             let end = run.await.unwrap_or(ProgramEnd::Status(1));
             tracing::info!(channel = ?channel_id, ?end, "Shell session completed");
@@ -1115,6 +1246,8 @@ impl russh::server::Handler for SshHandler {
         // Handle SFTP subsystem
         if name == "sftp" && !self.config.sftp_enabled {
             tracing::info!(peer = ?self.peer_addr, "Refusing SFTP, which is disabled");
+            let audit = self.audit.of("sftp");
+            audit.blocked(name.as_bytes(), "SFTP is disabled on this server");
         } else if name == "sftp" {
             let program = self
                 .start_program(channel_id)
@@ -1128,6 +1261,7 @@ impl russh::server::Handler for SshHandler {
                     ))
                 });
             let Some((channel, closed, username, closing_mark)) = program else {
+                self.audit.of("sftp").blocked(name.as_bytes(), HAS_PROGRAM);
                 self.refuse(channel_id, session);
                 return async { Ok(()) }.boxed();
             };
@@ -1136,7 +1270,7 @@ impl russh::server::Handler for SshHandler {
             // Honor the configured chroot. When `sftp_root` is None, run
             // without chroot, matching OpenSSH `sftp-server` defaults.
             let sftp_root = self.config.sftp_root.clone();
-            let gate = self.transfer_gate(&username);
+            let (gate, audit) = self.transfer_gate(&username, "sftp");
             let peer_addr = self.peer_addr;
             let handle = session.handle();
             let connection = self.state.clone();
@@ -1158,8 +1292,9 @@ impl russh::server::Handler for SshHandler {
                     "Starting SFTP session"
                 );
                 let home = user_info.home_dir.clone();
-                let mut sftp_handler =
-                    SftpHandler::new(user_info, sftp_root, home).with_filter(gate);
+                let mut sftp_handler = SftpHandler::new(user_info, sftp_root, home)
+                    .with_filter(gate)
+                    .with_audit(audit);
                 let config = super::sftp_loop::Config::default();
                 // The stream closes the channel when it is dropped, so the
                 // status is sent before. Clients such as `scp` report a
@@ -1191,6 +1326,10 @@ impl russh::server::Handler for SshHandler {
         }
 
         // Unknown or disabled subsystem - reject
+        if name != "sftp" {
+            let reason = "The server does not have this subsystem";
+            self.audit.blocked(name.as_bytes(), reason);
+        }
         tracing::debug!(
             subsystem = %loggable(name),
             "Rejecting the subsystem"
@@ -1437,7 +1576,7 @@ pub(super) mod tests {
         let config = Arc::new(ServerConfig::builder().max_auth_attempts(3).build());
         let mut handler = SshHandler::new(Some(test_addr()), config, test_sessions()).unwrap();
         for expected in [true, true, true, false] {
-            assert_eq!(handler.may_attempt("user").await, expected);
+            assert_eq!(handler.may_attempt("user").await.is_ok(), expected);
         }
 
         let limiter = AuthRateLimiter::new(AuthRateLimitConfig::new(3, 300, 300));
@@ -1452,7 +1591,7 @@ pub(super) mod tests {
             .with_rate_limiters(RateLimiter::new(), limiter.clone())
         };
         let mut before = connect();
-        assert!(before.may_attempt("user").await);
+        assert!(before.may_attempt("user").await.is_ok());
         limiter.ban(test_addr().ip()).await;
         for mut handler in [before, connect()] {
             let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();

@@ -59,6 +59,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
 
+use super::audit::ProgramAudit;
 use super::program;
 use super::program_io::{
     ChannelOutput, ClientInput, OUTPUT_GRACE, OutputStream, ProgramEnd, run_with_pipes,
@@ -209,12 +210,23 @@ impl ExecConfig {
 /// including environment setup, process management, and output streaming.
 pub struct CommandExecutor {
     config: ExecConfig,
+    /// Is told about the command, if there is an audit log.
+    audit: ProgramAudit,
 }
 
 impl CommandExecutor {
     /// Create a new command executor with the given configuration.
     pub fn new(config: ExecConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            audit: ProgramAudit::default(),
+        }
+    }
+
+    /// Write the start and the end of the command to the audit log.
+    pub(super) fn with_audit(mut self, audit: ProgramAudit) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Execute a command with the input and output of the SSH channel.
@@ -254,6 +266,7 @@ impl CommandExecutor {
                 "Command validation failed: {}",
                 loggable(&e.to_string())
             );
+            self.audit.blocked(&e);
             // Send error message to stderr
             let error_msg = format!("Command rejected: {e}\n");
             let _ = output.send(OutputStream::Stderr, error_msg).await;
@@ -282,6 +295,8 @@ impl CommandExecutor {
             if output.is_stopped() {
                 return Ok(EXIT_CODE_TIMEOUT.into());
             }
+            self.audit
+                .failed("It took longer than shell.command_timeout");
             tracing::warn!(
                 user = %user_info.username,
                 command = %logged,
@@ -297,6 +312,7 @@ impl CommandExecutor {
             return Ok(EXIT_CODE_TIMEOUT.into());
         };
 
+        self.audit.ended(end, output.is_closed());
         tracing::debug!(user = %user_info.username, command = %logged, ?end, "Command completed");
         Ok(end)
     }
@@ -319,7 +335,9 @@ impl CommandExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        program::spawn(command).context("Failed to spawn command")
+        let child = program::spawn(command).context("Failed to spawn command")?;
+        self.audit.started();
+        Ok(child)
     }
 
     /// `None` if the time is over.
@@ -336,6 +354,7 @@ impl CommandExecutor {
         terminal
             .spawn_command(user_info, &self.config.env, directory, command)
             .await?;
+        self.audit.started();
         let child = terminal
             .take_child()
             .context("The command has no process")?;

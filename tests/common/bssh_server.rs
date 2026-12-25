@@ -27,6 +27,7 @@ use bssh::server::auth::hash_password;
 use russh::client;
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 
 use crate::unused_port::{is_taken, unused_port};
 
@@ -423,9 +424,15 @@ pub type Client = client::Handle<AnyKey>;
 
 /// Log in with the key of the test.
 pub async fn connect(server: &Server, user: &str) -> Client {
+    let stream = TcpStream::connect(server.address).await.unwrap();
+    connect_over(stream, server, user).await
+}
+
+/// The same with a connection that is open already.
+pub async fn connect_over(stream: TcpStream, server: &Server, user: &str) -> Client {
     let key = PrivateKey::read_openssh_file(server.files.path("id")).unwrap();
     let config = Arc::new(client::Config::default());
-    let mut client = client::connect(config, server.address, AnyKey)
+    let mut client = client::connect_stream(config, stream, AnyKey)
         .await
         .unwrap();
     let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);

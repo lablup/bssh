@@ -564,7 +564,31 @@ fn settings_without_an_effect_end_the_start() {
         ),
         (
             json!({ "audit": { "enabled": true } }),
-            &["audit.enabled", "no effect in this version"],
+            &["audit.enabled", "at least one entry in audit.exporters"],
+        ),
+        (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "file", "path": files.text("audit.log") },
+                { "type": "file", "path": files.text("audit.log") },
+                { "type": "otel", "endpoint": "http://user:hidden@localhost:4317" },
+                { "type": "otel", "endpoint": "http://localhost:4318/v1/logs" },
+                { "type": "otel", "endpoint": "localhost:4317" },
+                { "type": "logstash", "host": "a host", "port": 5044 },
+                { "type": "logstash", "host": "localhost", "port": 0 },
+                { "type": "file", "path": files.text("home/../audit.log") },
+                { "type": "file", "path": "audit.log" },
+            ] } }),
+            &[
+                "audit.exporters[1]: path",
+                "is there twice",
+                "audit.exporters[2]: endpoint must not have a user name",
+                "audit.exporters[3]: endpoint must have only a host and a port",
+                "audit.exporters[4]: endpoint must begin with http",
+                "audit.exporters[5]",
+                "audit.exporters[6]: port cannot be 0",
+                "audit.exporters[7]: path",
+                "audit.exporters[8]: path",
+            ],
         ),
         // All of them at once.
         (
@@ -717,6 +741,8 @@ fn settings_that_are_not_used_are_reported() {
         user
     };
     let files = Files::new();
+    std::fs::create_dir(files.path("shared")).unwrap();
+    files.set_mode("shared", 0o777);
     let directory = files.text("home");
     let nowhere = files.text("nowhere");
     let [homeless, shellless] = ["home", "shell"].map(|key| {
@@ -748,6 +774,18 @@ fn settings_that_are_not_used_are_reported() {
         (
             json!({ "audit": { "exporters": [{ "type": "file", "path": "/a" }] } }),
             "audit.exporters",
+        ),
+        (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "otel", "endpoint": "http://192.0.2.1:4317" },
+            ] } }),
+            "audit.exporters[0]: events are sent to 192.0.2.1 without encryption",
+        ),
+        (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "file", "path": files.text("shared/audit.log") },
+            ] } }),
+            "audit.exporters[0]: other users can replace the file",
         ),
         (
             json!({ "auth": { "methods": ["publickey"] } }),
@@ -809,6 +847,64 @@ fn settings_that_are_not_used_are_reported() {
     assert_eq!((status, &*errors), (Some(0), ""));
 }
 
+/// The check finds everything that keeps a server from its start.
+#[test]
+fn certificates_need_an_authority() {
+    let files = Files::new();
+    files.write("empty", "");
+    std::fs::create_dir(files.path("none")).unwrap();
+    for exporter in [
+        json!({ "type": "otel", "endpoint": "https://127.0.0.1:4317" }),
+        json!({ "type": "logstash", "host": "127.0.0.1", "port": 5044, "tls": true }),
+    ] {
+        files.configure(json!({ "audit": { "enabled": true, "exporters": [exporter] } }));
+        let port = unused_port::unused_port().to_string();
+        for arguments in [
+            &["check-config", "-c", "config"][..],
+            &["-c", "config", "-p", &port],
+        ] {
+            let mut program = files.program(arguments);
+            program.env("SSL_CERT_FILE", files.path("empty"));
+            program.env("SSL_CERT_DIR", files.path("none"));
+            let (status, _, errors) = run(program);
+            assert_eq!(status, Some(1), "{exporter}: {errors}");
+            let expected = "audit.exporters[0]: The system has no root certificates";
+            assert!(errors.contains(expected), "{exporter}: {errors}");
+        }
+    }
+}
+
+/// Where the events go
+#[test]
+fn the_audit_log_is_shown() {
+    let files = Files::new();
+    let path = files.text("audit.log");
+    files.configure(json!({ "audit": { "enabled": true, "exporters": [
+        { "type": "file", "path": path },
+        { "type": "otel", "endpoint": "http://127.0.0.1:4317" },
+        { "type": "logstash", "host": "127.0.0.1", "port": 5044 },
+    ] } }));
+    let (status, output, errors) = run(files.program(&["check-config", "-c", "config"]));
+    assert_eq!(status, Some(0), "{errors}");
+    let line = output.lines().find(|line| line.contains("Audit log"));
+    let line = line.unwrap();
+    let names = [
+        &*format!("the file {path}"),
+        "the collector http://127.0.0.1:4317",
+        "Logstash at 127.0.0.1, port 5044",
+    ];
+    for name in names {
+        assert!(line.contains(name), "{line}");
+    }
+    let port = unused_port::unused_port().to_string();
+    let mut server = Running::start(files.program(&["-v", "-c", "config", "-p", &port]));
+    server.wait_for("the exporters", |server| {
+        let log = server.stderr.text();
+        let is_there = |name| log.contains(&format!("Audit events go to {name}"));
+        names.into_iter().all(is_there)
+    });
+}
+
 /// The options and the environment are part of the configuration that is
 /// checked, with a file that lacks them and without any file.
 #[test]
@@ -852,13 +948,19 @@ fn options_and_environment_complete_the_configuration() {
         assert!(output.contains(text), "no {text} in {output}");
     }
 
-    let port = unused_port::unused_port().to_string();
-    let mut server = files.program(&["-v", "-p", &port, "-k", &key]);
-    server.envs(variables);
-    let mut server = Running::start(server);
-    server.wait_for("the start", |server| {
-        server.stderr.text().contains("SSH server listening")
-    });
+    let start = || {
+        let port = unused_port::unused_port().to_string();
+        let mut server = files.program(&["-v", "-p", &port, "-k", &key]);
+        server.envs(variables);
+        let mut server = Running::start(server);
+        let is_taken = |server: &Running| unused_port::is_taken(&server.stderr.text());
+        server.wait_for("the start", |server| {
+            server.stderr.text().contains("SSH server listening") || is_taken(server)
+        });
+        (!is_taken(&server)).then_some((server, port))
+    };
+    // Another process can be faster to take the port.
+    let (_server, port) = (0..10).find_map(|_| start()).expect("a server");
     if !has_openssh() {
         return;
     }
@@ -895,8 +997,6 @@ fn the_examples_of_the_documentation_are_valid() {
         "audit:",
         "security:",
     ];
-    /// The documentation says that this has to wait for another version.
-    const NOT_YET: &[&str] = &["audit.enabled"];
     /// What is at these places belongs to the machine that runs the test.
     const NO_FILE: &[&str] = &[
         "No such file",
@@ -936,9 +1036,8 @@ fn the_examples_of_the_documentation_are_valid() {
             }
             let (_, _, errors) = run(files.program(&arguments));
             for line in errors.lines().filter(|line| !line.starts_with("Warning: ")) {
-                let is_expected = NOT_YET.iter().chain(NO_FILE);
                 let is_expected = line == "Error: Invalid configuration:"
-                    || is_expected.into_iter().any(|text| line.contains(text));
+                    || NO_FILE.iter().any(|text| line.contains(text));
                 assert!(is_expected, "{document}: {errors}\n{example}");
             }
         }

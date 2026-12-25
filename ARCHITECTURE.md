@@ -344,147 +344,40 @@ filter:
 
 ### Audit Logging Module
 
-Comprehensive audit logging infrastructure for the SSH server (`src/server/audit/`). The server does not use it yet, so it does not start with `audit.enabled: true`:
+The audit log of the SSH server (`src/server/audit/`). [docs/audit-logging.md](docs/audit-logging.md) describes its events, its settings, and what happens when events cannot be written.
 
 **Structure**:
-- `mod.rs` - `AuditManager` for collecting and distributing audit events
-- `event.rs` - `AuditEvent` type definitions and builder pattern
-- `exporter.rs` - `AuditExporter` trait and `NullExporter` implementation
-- `file.rs` - `FileExporter` for JSON Lines output with rotation support
+- `mod.rs` - `AuditConfig`, and `AuditManager`, which has a queue and a task for each exporter
+- `event.rs` - `AuditEvent`, `EventType` and `EventResult`. The methods that take a text escape it and limit its length
+- `connection.rs` - What the handlers use: `ConnectionAudit` writes the end of a session, `Audit` the events of a connection and the decisions of the filter (it is a `DecisionLog`), `FileAudit` counts the bytes of an open file, and `ProgramAudit` has the start and the end of a command or shell. The last two write a failure if they are dropped before the end is known
+- `refusals.rs` - Events about addresses, at most one per minute for each
+- `queue.rs` - The queue of an exporter, retries, and the count of lost events
+- `exporter.rs` - The trait `AuditExporter` and `NullExporter`
+- `file.rs` - `FileExporter`: lines of JSON, written by a thread of its own
+- `logstash.rs` - `LogstashExporter`: lines of JSON over TCP or TLS
+- `otel.rs` - `OtelExporter`: OTLP over gRPC
 
-**Key Components**:
+**Data flow**: a handler makes an event, and `AuditManager::log` puts it into the queue of each exporter without waiting. The task of the exporter takes up to 100 events at a time and calls `export_batch`. After an error it tries again with those that were not written. A full queue counts further events as lost. Without an audit log, the handlers make no events.
 
-- **AuditEvent**: Represents discrete auditable actions with fields for:
-  - Unique event ID (UUID v4)
-  - Timestamp (UTC)
-  - Event type, session ID, username, client IP
-  - File paths, bytes transferred, operation result
-  - Protocol and additional details
-
-- **EventType**: Categorizes security and operational events:
-  - Authentication: `AuthSuccess`, `AuthFailure`, `AuthRateLimited`
-  - Sessions: `SessionStart`, `SessionEnd`
-  - Commands: `CommandExecuted`, `CommandBlocked`
-  - File operations: `FileOpenRead`, `FileOpenWrite`, `FileRead`, `FileWrite`, `FileClose`, `FileUploaded`, `FileDownloaded`, `FileDeleted`, `FileRenamed`
-  - Directory operations: `DirectoryCreated`, `DirectoryDeleted`, `DirectoryListed`
-  - Filters: `TransferDenied`, `TransferAllowed`
-  - Security: `IpBlocked`, `IpUnblocked`, `SuspiciousActivity`
-
-- **EventResult**: Operation outcomes (`Success`, `Failure`, `Denied`, `Error`)
-
-- **AuditExporter Trait**: Interface for audit event destinations
-  - `export()` - Export single event
-  - `export_batch()` - Export multiple events (optimizable)
-  - `flush()` - Ensure pending events are written
-  - `close()` - Clean up resources
-
-- **NullExporter**: No-op exporter for testing and disabled audit logging
-
-- **FileExporter**: File-based exporter writing events in JSON Lines format
-  - Append mode to preserve existing data
-  - Optional log rotation based on file size (`RotateConfig`)
-  - Optional gzip compression for rotated files
-  - Thread-safe using async Mutex
-  - Async I/O using tokio
-  - Automatic parent directory creation
-  - Restrictive file permissions (0o600 on Unix)
-
-- **AuditManager**: Central manager with async processing
-  - Background worker for non-blocking event processing
-  - Configurable buffering (buffer size, batch size)
-  - Periodic flush intervals
-  - Multiple exporter support
-  - Graceful shutdown with event flush
-
-**Configuration**:
+**Usage in a program of your own**:
 ```rust
+use std::time::Duration;
+use bssh::server::audit::{AuditConfig, AuditExporterConfig, AuditManager};
+use bssh::server::audit::event::{AuditEvent, EventType};
+
 let config = AuditConfig::new()
     .with_enabled(true)
-    .with_buffer_size(1000)
-    .with_batch_size(100)
-    .with_flush_interval(5);
-```
-
-**File Exporter Usage**:
-```rust
-use bssh::server::audit::file::{FileExporter, RotateConfig};
-use std::path::Path;
-
-// Simple file exporter
-let exporter = FileExporter::new(Path::new("/var/log/audit.log"))?;
-
-// With rotation (50 MB, 10 backups, gzip compression)
-let rotate_config = RotateConfig::new()
-    .with_max_size(50 * 1024 * 1024)
-    .with_max_backups(10)
-    .with_compress(true);
-
-let exporter = FileExporter::new(Path::new("/var/log/audit.log"))?
-    .with_rotation(rotate_config);
-```
-
-**Output Format** (JSON Lines - one JSON object per line):
-```json
-{"id":"uuid","timestamp":"2024-01-15T10:30:00Z","event_type":"file_uploaded","session_id":"sess-001","user":"admin","client_ip":"192.168.1.100","path":"/data/report.pdf","bytes":1048576,"result":"success","protocol":"sftp"}
-```
-
-- **OtelExporter**: OpenTelemetry exporter for distributed tracing and observability
-  - OTLP/gRPC protocol support using tonic
-  - Event to LogRecord mapping with proper attribute conversion
-  - Severity level mapping based on event types and results
-  - Resource attributes including service.name and service.version
-  - Graceful shutdown and flush methods
-  - TLS support for secure audit data transmission
-
-- **LogstashExporter**: Logstash exporter for ELK stack integration
-  - TCP connection with JSON Lines protocol (newline-delimited JSON)
-  - Optional TLS encryption for secure transmission
-  - Automatic reconnection on connection failure
-  - Batch support for efficient event transmission
-  - Connection timeout handling (default: 10 seconds)
-  - Configurable host and port
-
-**OtelExporter Usage**:
-```rust
-use bssh::server::audit::otel::OtelExporter;
-use bssh::server::audit::exporter::AuditExporter;
-use bssh::server::audit::event::{AuditEvent, EventType};
-
-// Create exporter with OTLP endpoint
-let exporter = OtelExporter::new("http://localhost:4317")?;
-
-// Export an audit event
-let event = AuditEvent::new(
-    EventType::AuthSuccess,
-    "alice".to_string(),
-    "session-123".to_string(),
-);
-exporter.export(event).await?;
-
-// Graceful shutdown
-exporter.close().await?;
-```
-
-**LogstashExporter Usage**:
-```rust
-use bssh::server::audit::logstash::LogstashExporter;
-use bssh::server::audit::exporter::AuditExporter;
-use bssh::server::audit::event::{AuditEvent, EventType};
-
-// Create exporter (unencrypted by default)
-let exporter = LogstashExporter::new("logstash.example.com", 5044)?
-    .with_tls(true);  // Enable TLS for production
-
-// Export an audit event
-let event = AuditEvent::new(
-    EventType::AuthSuccess,
-    "alice".to_string(),
-    "session-123".to_string(),
-);
-exporter.export(event).await?;
-
-// Graceful shutdown
-exporter.close().await?;
+    .with_exporters(vec![
+        AuditExporterConfig::File { path: "/var/log/bssh/audit.log".into() },
+        AuditExporterConfig::Logstash {
+            host: "logstash.example.com".into(),
+            port: 5044,
+            tls: true,
+        },
+    ]);
+let manager = AuditManager::new(&config)?;
+manager.log(AuditEvent::new(EventType::AuthSuccess, "alice", "session-123"));
+manager.shutdown(Duration::from_secs(5)).await;
 ```
 
 ### Server CLI Binary
