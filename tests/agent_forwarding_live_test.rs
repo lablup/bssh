@@ -196,6 +196,7 @@ fn policy(forward_agent: bool) -> SessionPolicy {
     SessionPolicy {
         environment: Vec::new(),
         local_command: None,
+        identity_agent: Default::default(),
         forward_agent,
         request_pty: false,
         pty_required: false,

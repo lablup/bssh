@@ -41,8 +41,9 @@ use anyhow::{Context, Result};
 use bssh::keygen;
 use bssh::security::prompt_secret;
 use bssh::utils::logging;
+use bssh::{out, outln};
 use clap::{ArgAction, Parser};
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -168,7 +169,7 @@ fn main() -> Result<()> {
     // and confirm before replacing an existing key pair.
     let Some(overwrite) = confirm_output(&output, cli.yes)? else {
         if !cli.quiet {
-            println!("Aborted.");
+            outln!("Aborted.");
         }
         return Ok(());
     };
@@ -186,15 +187,15 @@ fn main() -> Result<()> {
 
     // Display output
     if !cli.quiet {
-        println!("Your identification has been saved in {}", output.display());
-        println!("Your public key has been saved in {}.pub", output.display());
-        println!("The key fingerprint is:");
-        println!("{}", result.fingerprint);
+        outln!("Your identification has been saved in {}", output.display());
+        outln!("Your public key has been saved in {}.pub", output.display());
+        outln!("The key fingerprint is:");
+        outln!("{}", result.fingerprint);
 
         // Display public key for convenience
-        println!("\nThe key's randomart image is not displayed (not implemented).");
-        println!("\nPublic key:");
-        println!("{}", result.public_key_openssh);
+        outln!("\nThe key's randomart image is not displayed (not implemented).");
+        outln!("\nPublic key:");
+        outln!("{}", result.public_key_openssh);
     }
 
     Ok(())
@@ -265,12 +266,11 @@ fn confirm_output(path: &std::path::Path, yes: bool) -> Result<Option<bool>> {
     if !path.exists() && !public.exists() {
         return Ok(Some(false));
     }
-    print!(
+    out!(
         "{} or {} already exists. Overwrite? (y/n) ",
         path.display(),
         public.display()
     );
-    io::stdout().flush()?;
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;
     Ok(response.trim().eq_ignore_ascii_case("y").then_some(true))
@@ -305,12 +305,12 @@ fn run_security_key(cli: &Cli) -> Result<()> {
         let provider = open_provider(&resolve_provider_from_env(cli.provider.as_deref()))?;
         let pin = prompt_pin()?;
         if !cli.quiet {
-            println!("You may need to touch your authenticator to authorize key download.");
+            outln!("You may need to touch your authenticator to authorize key download.");
         }
         let keys = provider.load_resident_keys(Some(pin.as_str()), options.device.as_deref())?;
         drop(pin);
         if keys.is_empty() && !cli.quiet {
-            println!("No keys to download");
+            outln!("No keys to download");
         }
         let directory = std::env::current_dir()?;
         let names = sk::resident_filenames(&keys);
@@ -321,7 +321,7 @@ fn run_security_key(cli: &Cli) -> Result<()> {
             };
             let saved = sk::save_resident_at(key, &path, overwrite)?;
             if !cli.quiet {
-                println!(
+                outln!(
                     "Saved security key to {}\n{}",
                     saved.path.display(),
                     saved.fingerprint
@@ -356,7 +356,7 @@ fn run_security_key(cli: &Cli) -> Result<()> {
     request.validate()?;
     let provider = open_provider(&resolve_provider_from_env(cli.provider.as_deref()))?;
     if !cli.quiet {
-        println!("You may need to touch your authenticator to authorize key generation.");
+        outln!("You may need to touch your authenticator to authorize key generation.");
     }
     let result = sk::generate(
         provider.as_ref(),
@@ -386,17 +386,18 @@ fn run_security_key(cli: &Cli) -> Result<()> {
         result => result?,
     };
     if !cli.quiet {
-        println!(
+        outln!(
             "Your identification has been saved in {}",
             saved.path.display()
         );
-        println!(
+        outln!(
             "Your public key has been saved in {}",
             sk::public_path(&saved.path).display()
         );
-        println!(
+        outln!(
             "The key fingerprint is:\n{}\n\nPublic key:\n{}",
-            saved.fingerprint, saved.public_key_openssh
+            saved.fingerprint,
+            saved.public_key_openssh
         );
     }
     Ok(())

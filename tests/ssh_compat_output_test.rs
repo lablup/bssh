@@ -460,13 +460,15 @@ fn keyless_authentication_exhaustion_is_actionable_and_exits_255() {
     );
     assert!(output.stdout.is_empty());
     assert_eq!(
-        stderr.matches("Permission denied (publickey).").count(),
+        stderr.matches("Cannot log in, because").count(),
         1,
         "authentication diagnostic must be emitted once: {stderr:?}"
     );
-    assert!(stderr.starts_with("Permission denied (publickey).\n"));
-    assert!(stderr.contains("bssh: SSH agent: not available"));
-    assert!(stderr.contains("bssh: Default SSH keys: not found or not authorized"));
+    assert!(stderr.starts_with("Cannot log in, because there is no key to offer"));
+    // Nothing was denied, because nothing was tried.
+    assert!(!stderr.contains("Permission denied"));
+    assert!(stderr.contains("bssh: Files of keys: no key is named, and ~/.ssh has none of id_"));
+    assert!(stderr.contains("bssh: SSH agent: not available (SSH_AUTH_SOCK is not set)"));
     assert!(stderr.contains("bssh: Password authentication: not available"));
     assert!(!stderr.contains(" WARN "));
 }
@@ -504,13 +506,11 @@ fn keyless_authentication_exhaustion_uses_log_file_exactly_once() {
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
     assert_eq!(
-        diagnostics
-            .matches("Permission denied (publickey).")
-            .count(),
+        diagnostics.matches("Cannot log in, because").count(),
         1,
         "authentication diagnostic must be logged once: {diagnostics:?}"
     );
-    assert!(diagnostics.starts_with("Permission denied (publickey).\n"));
+    assert!(diagnostics.starts_with("Cannot log in, because there is no key to offer"));
     assert!(!diagnostics.contains(" WARN "));
 }
 

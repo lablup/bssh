@@ -1,0 +1,640 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Which keys and which agent a login uses, with agents and servers of its own.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use russh::keys::{Algorithm, PrivateKey};
+use serde_json::json;
+
+#[allow(dead_code)]
+#[path = "common/bssh_server.rs"]
+mod bssh_server;
+#[path = "common/login_server.rs"]
+mod login_server;
+#[path = "common/openssh.rs"]
+mod openssh;
+#[path = "common/unused_port.rs"]
+mod unused_port;
+
+use bssh_server::{Files, Server, USER, run};
+use login_server::{Mode, RunningServer, new_key, start_recording_server};
+use openssh::Agent;
+
+const DENIED: &str = "Permission denied (publickey)";
+
+/// The home of a user with the default key `default`, and with other keys.
+struct Client {
+    files: Files,
+}
+
+impl Client {
+    fn new() -> Self {
+        let files = Files::new();
+        fs::create_dir(files.path("home/.ssh")).unwrap();
+        files.set_mode("home/.ssh", 0o700);
+        for name in ["home/.ssh/id_ed25519", "named", "other"] {
+            let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+            files.write(name, &key.to_openssh(Default::default()).unwrap());
+            let public = key.public_key().to_openssh().unwrap();
+            files.write(&format!("{name}.pub"), &public);
+        }
+        // Whoever runs this must not be asked.
+        files.script("askpass", "echo asked >> \"$HOME/asked\"\nexit 1");
+        Self { files }
+    }
+
+    /// A server in this process that takes only the key in the file `key`.
+    async fn own_server(&self, key: &Path) -> RunningServer {
+        let public = russh::keys::load_public_key(key.with_extension("pub")).unwrap();
+        let server = start_recording_server(Mode::AcceptKey, new_key(), None).await;
+        *server.only_key.lock().unwrap() = Some(public);
+        server
+    }
+
+    fn default_key(&self) -> PathBuf {
+        self.files.path("home/.ssh/id_ed25519")
+    }
+
+    /// A server that takes only the key in the file `key`.
+    fn server(&self, key: &Path) -> Server {
+        let files = Files::new();
+        let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+        files.write("keys/tester/authorized_keys", &public);
+        // Many logins fail here, and all of them come from one address.
+        Server::start_with(files, json!({ "security": { "max_auth_attempts": 10000 } }))
+    }
+
+    /// An agent with the socket `NAME/agent.sock`.
+    fn agent(&self, name: &str, keys: &[&str]) -> Agent {
+        let directory = self.files.path(name);
+        fs::create_dir(&directory).unwrap();
+        let keys: Vec<_> = keys.iter().map(|key| self.files.path(key)).collect();
+        let keys: Vec<_> = keys.iter().map(PathBuf::as_path).collect();
+        Agent::start(&directory, &keys)
+    }
+
+    /// `ssh_config` with the hosts `here`, `there` and so on.
+    fn configure(&self, servers: &[(&str, &Server)], settings: &str) {
+        let ports = servers
+            .iter()
+            .map(|(name, server)| (*name, server.address.port()))
+            .collect::<Vec<_>>();
+        self.configure_ports(&ports, settings);
+    }
+
+    fn configure_ports(&self, ports: &[(&str, u16)], settings: &str) {
+        let mut config = settings.to_string();
+        for (name, port) in ports {
+            config += &format!("\nHost {name}\n  HostName 127.0.0.1\n  Port {port}\n");
+        }
+        config += &format!(
+            "\nHost *\n  User {USER}\n  StrictHostKeyChecking no\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  PreferredAuthentications publickey\n",
+            self.files.text("known_hosts")
+        );
+        self.files.write("ssh_config", &config);
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut bssh = Command::new(env!("CARGO_BIN_EXE_bssh"));
+        self.files.isolate(&mut bssh);
+        bssh.env("SSH_ASKPASS", self.files.path("askpass"))
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .args(["-F", "ssh_config"])
+            .args(arguments);
+        bssh
+    }
+
+    /// The status and the messages of a run.
+    fn run(&self, arguments: &[&str]) -> (Option<i32>, String) {
+        self.run_with(arguments, &[])
+    }
+
+    fn run_with(&self, arguments: &[&str], environment: &[(&str, &Path)]) -> (Option<i32>, String) {
+        let mut command = self.command(arguments);
+        command.envs(environment.iter().copied());
+        let (code, stdout, stderr) = run(command);
+        (code, format!("{arguments:?}: {code:?}\n{stdout}{stderr}"))
+    }
+
+    fn was_asked(&self) -> bool {
+        self.files.path("home/asked").exists()
+    }
+}
+
+/// As with ssh, the default keys are only there for users who name none.
+#[test]
+fn default_keys_are_only_used_if_no_other_key_is_named() {
+    let client = Client::new();
+    let server = client.server(&client.default_key());
+    client.configure(&[("here", &server)], "");
+
+    for options in [
+        &[][..],
+        &["-i", "home/.ssh/id_ed25519"],
+        &["-i", "named", "-i", "home/.ssh/id_ed25519"],
+        &["-o", "IdentitiesOnly=yes"],
+        // A certificate is no key.
+        &["-o", "CertificateFile=missing-cert.pub"],
+    ] {
+        let (code, shown) = client.run(&[options, &["here", "echo reached"]].concat());
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(shown.contains("reached"), "{shown}");
+    }
+
+    // An option without its file is as good as none, and a setting is not.
+    let (code, shown) = client.run(&["-i", "missing", "here", "echo reached"]);
+    assert_eq!(code, Some(0), "{shown}");
+    let warning = "Warning: Identity file missing not accessible: No such file or directory.";
+    assert_eq!(shown.matches(warning).count(), 1, "{shown}");
+
+    client.files.write("upload", "content");
+    for options in [
+        &["-i", "named"][..],
+        &["-i", "missing", "-i", "named"],
+        &["-o", "IdentityFile=named"],
+        &["-o", "IdentityFile=none", "-o", "IdentityFile=named"],
+        &["-o", "IdentityFile=missing"],
+        &["-o", "ControlMaster=auto", "-S", "control", "-i", "named"],
+    ] {
+        let (code, shown) = client.run(&[options, &["here", "echo reached"]].concat());
+        assert_eq!(code, Some(255), "{shown}");
+        let named = if options.contains(&"IdentityFile=missing") {
+            "missing (not accessible)"
+        } else {
+            "named"
+        };
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with("bssh: Files of keys that were tried: "))
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(line.contains(named), "{shown}");
+        assert!(line.contains(".ssh/id_ed25519"), "{shown}");
+    }
+    // All other ways to connect.
+    for arguments in [
+        &["-i", "named", "-H", "here", "echo reached"][..],
+        &["-i", "named", "-H", "here", "upload", "upload", "/tmp/"],
+        &["-i", "named", "-H", "here", "ping"],
+        &["-i", "named", "-W", "127.0.0.1:1", "here"],
+        &["-i", "named", "-s", "here", "sftp"],
+    ] {
+        let (code, shown) = client.run(arguments);
+        assert_ne!(code, Some(0), "{shown}");
+        assert!(shown.contains("that were tried: "), "{shown}");
+    }
+
+    // The same in the two files of settings.
+    client.configure(&[("here", &server)], "Host here\n  IdentityFile named\n");
+    let (code, shown) = client.run(&["here", "true"]);
+    assert_eq!(code, Some(255), "{shown}");
+    assert!(shown.contains(DENIED), "{shown}");
+    client.configure(&[("here", &server)], "");
+    for (key, expected) in [("named", false), ("home/.ssh/id_ed25519", true)] {
+        client.files.write(
+            "config.yaml",
+            &format!(
+                "clusters:\n  one:\n    nodes: [here]\n    ssh_key: {}\n",
+                client.files.text(key)
+            ),
+        );
+        let arguments = ["--config", "config.yaml", "--cluster", "one", "true"];
+        let (code, shown) = client.run(&arguments);
+        assert_eq!(code == Some(0), expected, "{shown}");
+        assert_eq!(shown.contains("that were tried: "), !expected, "{shown}");
+    }
+}
+
+/// A key for the destination does not say with which one to log in to a jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_keeps_the_default_keys_until_a_key_is_named_for_it() {
+    let client = Client::new();
+    let jump = client.own_server(&client.default_key()).await;
+    let server = client.server(&client.files.path("named"));
+    let ports = [("jump", jump.port), ("here", server.address.port())];
+    for (settings, expected) in [
+        ("", true),
+        ("Host here\n  IdentityFile named\n", true),
+        ("Host jump\n  IdentityFile other\n", false),
+        ("Host jump\n  IdentityFile none\n", false),
+        ("Host jump\n  IdentityFile home/.ssh/id_ed25519\n", true),
+    ] {
+        client.configure_ports(&ports, settings);
+        for key in [&["-i", "named"][..], &["-o", "IdentityFile=named"]] {
+            let (code, shown) = client.run(&[key, &["-J", "jump", "here", "true"]].concat());
+            assert_eq!(code == Some(0), expected, "{settings}{shown}");
+        }
+    }
+}
+
+/// Every form of `IdentityAgent`, for a destination and for a jump host.
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_agent_selects_the_agent() {
+    let client = Client::new();
+    let server = client.own_server(&client.files.path("named")).await;
+    let usual = client.agent("usual", &["other"]);
+    let own = client.agent("own", &["named"]);
+    let directory = client.files.path("own");
+    let home = client.files.path("home");
+    std::os::unix::fs::symlink(&own.socket, home.join("agent-here")).unwrap();
+    let environment = [
+        ("SSH_AUTH_SOCK", usual.socket.as_path()),
+        ("OWN", &own.socket),
+        ("OWN_DIRECTORY", &directory),
+    ];
+    let path = own.socket.to_str().unwrap();
+    client.configure_ports(&[("here", server.port)], "");
+    for (agent, expected) in [
+        (path, true),
+        ("$OWN", true),
+        ("${OWN_DIRECTORY}/agent.sock", true),
+        ("~/agent-%n", true),
+        ("SSH_AUTH_SOCK", false),
+        ("$SSH_AUTH_SOCK", false),
+        ("none", false),
+        ("$NEVER_SET", false),
+        ("/nonexistent/agent", false),
+    ] {
+        let option = format!("IdentityAgent={agent}");
+        let (code, shown) = client.run_with(&["-o", &option, "here", "true"], &environment);
+        assert_eq!(code, Some(if expected { 0 } else { 255 }), "{shown}");
+        assert!(!shown.contains("nsupported"), "{shown}");
+        client.configure_ports(
+            &[("here", server.port)],
+            &format!("Host here\n  {option}\n"),
+        );
+        let (code, shown) = client.run_with(&["-H", "here", "true"], &environment);
+        assert_eq!(code == Some(0), expected, "{agent}: {shown}");
+        client.configure_ports(&[("here", server.port)], "");
+    }
+
+    // Another agent never takes the place of one that cannot be reached.
+    let environment = [("SSH_AUTH_SOCK", own.socket.as_path())];
+    for agent in ["none", "/nonexistent/agent", "$NEVER_SET"] {
+        let option = format!("IdentityAgent={agent}");
+        let options = ["-v", "-o", &option, "-i", "other", "here", "true"];
+        let (code, shown) = client.run_with(&options, &environment);
+        assert_eq!(code, Some(255), "{shown}");
+        let message = "ssh_get_authentication_socket: No such file or directory";
+        let is_told = agent.starts_with('/');
+        assert_eq!(
+            shown.matches(message).count(),
+            usize::from(is_told),
+            "{shown}"
+        );
+        // As with ssh, only `-v` tells that.
+        let (_, shown) = client.run_with(&options[1..], &environment);
+        assert!(!shown.contains(message), "{shown}");
+    }
+
+    let jump = client.own_server(&client.files.path("named")).await;
+    let ports = [("jump", jump.port), ("here", server.port)];
+    let environment = [("SSH_AUTH_SOCK", usual.socket.as_path())];
+    for (of_jump, of_host, expected) in [
+        (path, path, true),
+        (path, "none", false),
+        ("none", path, false),
+    ] {
+        client.configure_ports(
+            &ports,
+            &format!(
+                "Host jump\n  IdentityAgent {of_jump}\nHost here\n  IdentityAgent {of_host}\n"
+            ),
+        );
+        let (code, shown) = client.run_with(&["-J", "jump", "here", "true"], &environment);
+        assert_eq!(code == Some(0), expected, "{of_jump} {of_host}: {shown}");
+    }
+}
+
+/// The key that a login adds goes to the agent that the login uses.
+#[test]
+fn keys_are_added_to_the_agent_of_identity_agent() {
+    let client = Client::new();
+    let server = client.server(&client.default_key());
+    let usual = client.agent("usual", &[]);
+    let own = client.agent("own", &[]);
+    client.configure(&[("here", &server)], "AddKeysToAgent yes\n");
+    let option = format!("IdentityAgent={}", own.socket.display());
+    let environment = [("SSH_AUTH_SOCK", usual.socket.as_path())];
+    let (code, shown) = client.run_with(&["-o", &option, "here", "true"], &environment);
+    assert_eq!(code, Some(0), "{shown}");
+    for (agent, expected) in [(&own, true), (&usual, false)] {
+        let output = Command::new("/usr/bin/ssh-add")
+            .env_clear()
+            .env("SSH_AUTH_SOCK", &agent.socket)
+            .arg("-L")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), expected, "{output:?}");
+    }
+}
+
+/// A local command gets the agent of the login, and a proxy command does not.
+#[test]
+fn a_local_command_gets_the_agent_of_the_login() {
+    let client = Client::new();
+    let server = client.server(&client.default_key());
+    client.configure(
+        &[("here", &server)],
+        "PermitLocalCommand yes\nLocalCommand echo \"agent $SSH_AUTH_SOCK.\"\n",
+    );
+    let environment = [("SSH_AUTH_SOCK", Path::new("/usual"))];
+    for (option, expected) in [
+        ("IdentityAgent=/own", "agent /own."),
+        ("IdentityAgent=none", "agent ."),
+        ("IdentityAgent=SSH_AUTH_SOCK", "agent /usual."),
+    ] {
+        let (code, shown) = client.run_with(&["-o", option, "here", "true"], &environment);
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+/// `ForwardAgent yes` forwards the agent of `IdentityAgent`, and nothing without it.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_agent_of_identity_agent_is_forwarded() {
+    let client = Client::new();
+    let usual = client.agent("usual", &["other"]);
+    let own = client.agent("own", &["named"]);
+    let directory = client.files.path("sshd");
+    fs::create_dir(&directory).unwrap();
+    let host_key = client.files.path("host");
+    let keys = client.files.path("home/.ssh/id_ed25519.pub");
+    let Some(sshd) = openssh::Sshd::start(&directory, &[&host_key], &keys, "") else {
+        return;
+    };
+    client.files.write(
+        "ssh_config",
+        &format!(
+            "Host jump here\n  HostName 127.0.0.1\n  Port {}\n  User {}\n  StrictHostKeyChecking no\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n",
+            sshd.port,
+            openssh::Sshd::user(),
+            client.files.text("known_hosts")
+        ),
+    );
+    let public = |name: &str| {
+        let text = fs::read_to_string(client.files.path(&format!("{name}.pub"))).unwrap();
+        text.split(' ').nth(1).unwrap().trim().to_string()
+    };
+    let (of_usual, of_own) = (public("other"), public("named"));
+    let usual_path = usual.socket.to_str().unwrap();
+    let own_path = own.socket.to_str().unwrap();
+    let environment = [("SSH_AUTH_SOCK", usual.socket.as_path())];
+    for (forward, agent, expected) in [
+        ("yes", own_path, Some(&of_own)),
+        ("yes", "SSH_AUTH_SOCK", Some(&of_usual)),
+        ("yes", "none", None),
+        ("yes", "/nonexistent/agent", None),
+        (usual_path, own_path, Some(&of_usual)),
+        (usual_path, "none", None),
+        ("$SSH_AUTH_SOCK", own_path, Some(&of_own)),
+    ] {
+        for way in [&[][..], &["-J", "jump"]] {
+            let forward = format!("ForwardAgent={forward}");
+            let agent = format!("IdentityAgent={agent}");
+            let command = "echo socket=$SSH_AUTH_SOCK.; ssh-add -L";
+            let options = ["-o", &forward, "-o", &agent];
+            let arguments = [&options[..], way, &["here", command]].concat();
+            let (_, shown) = client.run_with(&arguments, &environment);
+            assert_eq!(shown.contains("socket=."), expected.is_none(), "{shown}");
+            for key in [&of_usual, &of_own] {
+                assert_eq!(shown.contains(key), expected == Some(key), "{shown}");
+            }
+        }
+    }
+}
+
+/// The agent has the key without its passphrase, so nobody is asked for that.
+#[test]
+fn a_key_that_the_agent_holds_needs_no_passphrase() {
+    let client = Client::new();
+    let server = client.server(&client.files.path("named"));
+    client.configure(&[("here", &server)], "");
+    // The agent gets the keys before they have a passphrase.
+    let agent = client.agent("own", &["named"]);
+    openssh::encrypt(&client.files.path("other"), "secret");
+    let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+    let login = |options: &[&str]| {
+        for more in [&[][..], &["-o", "IdentitiesOnly=yes"]] {
+            let arguments = [options, more, &["here", "true"]].concat();
+            let (code, shown) = client.run_with(&arguments, &environment);
+            assert_eq!(code, Some(0), "{shown}");
+            assert!(!client.was_asked(), "{shown}");
+        }
+    };
+    openssh::encrypt(&client.files.path("named"), "secret");
+    login(&["-i", "named"]);
+    // A key that the agent does not hold is not needed.
+    login(&["-i", "other", "-i", "named"]);
+    // The file itself shows its public key.
+    fs::rename(client.files.path("named.pub"), client.files.path("away")).unwrap();
+    login(&["-i", "named"]);
+    fs::rename(client.files.path("away"), client.files.path("named.pub")).unwrap();
+    // The same for a default key.
+    for name in ["", ".pub"] {
+        let from = client.files.path(&format!("named{name}"));
+        fs::copy(
+            from,
+            client.files.path(&format!("home/.ssh/id_ed25519{name}")),
+        )
+        .unwrap();
+    }
+    login(&[]);
+
+    // Without the agent, there is a question.
+    let (code, shown) = client.run(&["-i", "named", "here", "true"]);
+    assert_eq!(code, Some(255), "{shown}");
+    assert!(client.was_asked(), "{shown}");
+}
+
+/// The home directory of any user, as the shell expands it.
+#[test]
+fn the_home_directory_of_another_user_is_known() {
+    let client = Client::new();
+    client.files.write("ssh_config", "");
+    let user = nix::unistd::User::from_name("root").unwrap().unwrap();
+    let home = user.dir.display();
+    for option in ["UserKnownHostsFile", "ControlPath", "IdentityAgent"] {
+        let setting = format!("{option}=~root/file");
+        let (code, shown) = client.run(&["-G", "-o", &setting, "here"]);
+        assert_eq!(code, Some(0), "{shown}");
+        let line = format!("{} {home}/file\n", option.to_lowercase());
+        assert!(shown.contains(&line), "{line}: {shown}");
+        let setting = format!("{option}=~no-such-user/file");
+        for arguments in [
+            &["-G", "-o", &setting, "here"][..],
+            &["-o", &setting, "-M", "127.0.0.1:1", "true"],
+        ] {
+            let (code, shown) = client.run(arguments);
+            assert_ne!(code, Some(0), "{shown}");
+            assert!(shown.contains("No such user 'no-such-user'"), "{shown}");
+        }
+    }
+}
+
+/// Nothing was denied if there was nothing to try.
+#[test]
+fn a_login_without_any_key_says_what_is_missing() {
+    let client = Client::new();
+    let server = client.server(&client.default_key());
+    client.configure(&[("here", &server)], "");
+    let empty = client.agent("empty", &[]);
+    openssh::encrypt(&client.default_key(), "secret");
+    let away = client.files.path("away");
+    fs::rename(client.files.path("home/.ssh"), &away).unwrap();
+
+    let environment = [("SSH_AUTH_SOCK", empty.socket.as_path())];
+    let empty_path = empty.socket.to_str().unwrap();
+    for (options, environment, expected) in [
+        (
+            &[][..],
+            &[][..],
+            &["~/.ssh has none of", "SSH_AUTH_SOCK is not set"][..],
+        ),
+        (&[], &environment, &[empty_path, "has no keys"]),
+        (
+            &["-o", "IdentityFile=missing"],
+            &[],
+            &["missing (not accessible)", "SSH_AUTH_SOCK is not set"],
+        ),
+        (
+            &["-o", "IdentityAgent=/nonexistent/agent"],
+            &environment,
+            &["nothing answers at '/nonexistent/agent'"],
+        ),
+        (
+            &["-o", "IdentityFile=none", "-o", "IdentityAgent=none"],
+            &environment,
+            &[
+                "because of IdentityFile none",
+                "because of IdentityAgent none",
+            ],
+        ),
+    ] {
+        let arguments = [options, &["here", "true"]].concat();
+        let (code, shown) = client.run_with(&arguments, environment);
+        assert_eq!(code, Some(255), "{shown}");
+        assert!(!shown.contains("Permission denied"), "{shown}");
+        assert!(shown.contains("no key to offer"), "{shown}");
+        for expected in expected {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+    }
+    // A key that the server does not take was denied.
+    let (code, shown) = client.run(&["-i", "other", "here", "true"]);
+    assert_eq!(code, Some(255), "{shown}");
+    assert!(shown.contains(DENIED), "{shown}");
+}
+
+/// In a session of Backend.AI, launchers name one node, and users all of them.
+#[test]
+fn a_node_of_a_backendai_session_is_a_destination() {
+    let client = Client::new();
+    let main = client.server(&client.default_key());
+    let sub = client.server(&client.default_key());
+    client.configure(&[("main1", &main), ("sub1", &sub)], "");
+    let environment = [
+        ("BACKENDAI_CLUSTER_HOSTS", Path::new("main1,sub1")),
+        ("BACKENDAI_CLUSTER_HOST", Path::new("main1")),
+    ];
+    let logins = |server: &Server| server.log().matches("authentication successful").count();
+    let has = |shown: &str, text: &str| shown.lines().any(|line| line == text);
+
+    for arguments in [
+        &["sub1", "echo", "reached"][..],
+        &["-x", "sub1", "echo reached"],
+        &["-l", USER, "sub1", "echo reached"],
+        &["tester@sub1", "echo reached"],
+    ] {
+        let before = logins(&main);
+        let (code, shown) = client.run_with(arguments, &environment);
+        assert_eq!(code, Some(0), "{shown}");
+        // Without the name of a node, as the output of ssh.
+        assert!(has(&shown, "reached"), "{shown}");
+        assert_eq!(logins(&main), before, "{shown}");
+    }
+    // Everything else is a command for all nodes.
+    for command in [
+        &["echo reached"][..],
+        &["echo", "sub1"],
+        &["echo tester@sub1"],
+        &["/bin/echo", "sub1"],
+        &["sub12", "echo"],
+    ] {
+        // They always use the port of a session, where nothing listens here.
+        let (_, shown) = client.run_with(command, &environment);
+        let start = format!("Executing on 2 nodes:\n  {}\n", command.join(" "));
+        assert!(shown.contains(&start), "{shown}");
+    }
+    // `-s` with a destination, as from scp and sftp.
+    let options = ["-x", "-oClearAllForwardings=yes", "-s", "--"];
+    let (code, shown) = client.run_with(&[&options[..], &["sub1", "sftp"]].concat(), &environment);
+    assert_eq!(code, Some(0), "{shown}");
+
+    // The port of a session, if nothing else says one.
+    client
+        .files
+        .write("ssh_config", "ProxyCommand echo port=%p >&2\n");
+    for (options, port) in [
+        (&[][..], 2200),
+        (&["-p", "77"], 77),
+        (&["-o", "Port=78"], 78),
+    ] {
+        let (_, shown) = client.run_with(&[options, &["sub1", "true"]].concat(), &environment);
+        assert!(shown.contains(&format!("port={port}")), "{shown}");
+    }
+}
+
+/// Servers with the version line of bssh-server get the variable, and need not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_of_bssh_is_offered_the_question_of_sudo() {
+    let client = Client::new();
+    let server = client.own_server(&client.default_key()).await;
+    client.configure_ports(&[("here", server.port)], "");
+    client.files.script("askpass", "echo secret");
+    let (code, shown) = client.run(&["-tt", "--sudo-password", "here", "sudo true"]);
+    assert_eq!(code, Some(0), "{shown}");
+    let environment = server.environment.lock().unwrap().join("\n");
+    assert!(
+        environment.contains("SUDO_PROMPT=[sudo "),
+        "{environment:?}"
+    );
+}
+
+/// A reader that is gone is no reason for a panic.
+#[test]
+fn bssh_keygen_ends_quietly_if_nobody_reads_its_output() {
+    let client = Client::new();
+    let mut keygen = Command::new(env!("CARGO_BIN_EXE_bssh-keygen"));
+    client.files.isolate(&mut keygen);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    keygen.args(["-t", "ed25519", "-f", "new"]).stdout(writer);
+    let (_, _, stderr) = run(keygen);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("failed printing"), "{stderr}");
+    let mode = fs::metadata(client.files.path("new"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

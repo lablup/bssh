@@ -17,8 +17,8 @@
 //! This module provides secure path expansion capabilities with environment variable
 //! substitution while preventing injection attacks and path traversal vulnerabilities.
 
-use anyhow::Result;
-use std::path::PathBuf;
+use anyhow::{Context as _, Result};
+use std::path::{Path, PathBuf};
 
 use super::diagnostic::{escape_field, escape_path};
 use super::env_cache::GLOBAL_ENV_CACHE;
@@ -39,6 +39,44 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
         Some(home.join(rest.trim_start_matches('/')))
     };
     expand().unwrap_or_else(|| PathBuf::from(path))
+}
+
+/// A path names the home directory of a user who does not exist.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("No such user '{0}'")]
+pub struct NoSuchUser(String);
+
+/// The directory that `~` or `~user` at the start of a path means, with a `/` at its
+/// end, and the rest of the path. Without a `~`, the directory is empty.
+///
+/// OpenSSH also ends if the user does not exist. `None` means that `~` has no value,
+/// because there is no `home`.
+pub(crate) fn split_home<'a>(
+    path: &'a str,
+    home: Option<&Path>,
+) -> Result<Option<(String, &'a str)>, NoSuchUser> {
+    let Some(after) = path.strip_prefix('~') else {
+        return Ok(Some((String::new(), path)));
+    };
+    let (user, rest) = after.split_once('/').unwrap_or((after, ""));
+    let directory = if user.is_empty() {
+        home.map(Path::to_path_buf)
+    } else {
+        Some(home_of(user).ok_or_else(|| NoSuchUser(escape_field(user).into_owned()))?)
+    };
+    Ok(directory.map(|directory| {
+        let mut directory = directory.to_string_lossy().into_owned();
+        if !directory.ends_with('/') {
+            directory.push('/');
+        }
+        (directory, rest.trim_start_matches('/'))
+    }))
+}
+
+/// [`split_home`] for the user who runs bssh.
+pub(super) fn split_own_home(path: &str) -> Result<(String, &str)> {
+    let home = dirs::home_dir();
+    split_home(path, home.as_deref())?.context("There is no home directory for '~'")
 }
 
 #[cfg(unix)]

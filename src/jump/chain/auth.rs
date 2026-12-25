@@ -15,7 +15,7 @@
 use crate::jump::parser::JumpHost;
 use crate::security::Password;
 use crate::ssh::tokio_client::login_wait::ConnectionEnd;
-use crate::ssh::tokio_client::{AuthMethod, ClientHandler};
+use crate::ssh::tokio_client::{AuthMethod, ClientHandler, SshConnectionConfig};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 /// 1. Jump host's own `ssh_key` field (from structured config)
 /// 2. Cluster/defaults `key_path` (fallback, passed as parameter)
 /// 3. SSH agent (if use_agent=true and agent has keys)
-/// 4. Default key files (~/.ssh/id_*)
+/// 4. Default key files (~/.ssh/id_*), unless a key is named for the jump host itself
 ///
 /// When `use_password` is `true`, the `pre_collected_password` argument MUST
 /// carry the password the dispatcher collected once up-front via
@@ -39,7 +39,7 @@ pub(super) async fn determine_auth_method(
     use_agent: bool,
     use_password: bool,
     pre_collected_password: Option<Arc<Password>>,
-    ssh_connection_config: &crate::ssh::tokio_client::SshConnectionConfig,
+    ssh_connection_config: &SshConnectionConfig,
 ) -> Result<AuthMethod> {
     let effective_key_path = if let Some(ref jump_key) = jump_host.ssh_key {
         use crate::config::{expand_env_vars, expand_tilde};
@@ -59,7 +59,8 @@ pub(super) async fn determine_auth_method(
             .with_agent(use_agent)
             .with_password(use_password)
             .with_pre_collected_password(pre_collected_password)
-            .with_policy(ssh_connection_config.auth_policy.clone());
+            .with_policy(ssh_connection_config.auth_policy.clone())
+            .for_jump_host(jump_host.ssh_key.is_some());
     if let Some(path) = effective_key_path {
         context = context.with_key_path(Some(path))?;
     }
@@ -75,7 +76,7 @@ pub(super) async fn determine_auth_method(
 /// * `host_description` - A description of the host (e.g., "jump host 'bastion.example.com:22'")
 /// * `end` - Where the handler of the connection records its end
 /// * `has_changed_key` - Whether the host key is not the stored one
-/// * `required_rsa_size` - `RequiredRSASize` of this host
+/// * `settings` - The settings of this host
 pub(super) async fn authenticate_connection(
     handle: &mut russh::client::Handle<ClientHandler>,
     username: &str,
@@ -83,7 +84,7 @@ pub(super) async fn authenticate_connection(
     host_description: &str,
     end: ConnectionEnd,
     has_changed_key: bool,
-    required_rsa_size: u32,
+    settings: &SshConnectionConfig,
 ) -> Result<()> {
     crate::ssh::tokio_client::authentication::authenticate(
         handle,
@@ -91,7 +92,8 @@ pub(super) async fn authenticate_connection(
         auth_method,
         end,
         has_changed_key,
-        required_rsa_size,
+        settings.required_rsa_size,
+        &settings.auth_policy.identity_agent,
     )
     .await
     .with_context(|| format!("Authentication failed for {host_description} (user: {username})"))
@@ -253,7 +255,7 @@ mod tests {
         .await;
 
         let error = result.expect_err("isolated HOME and invalid agent must have no method");
-        assert!(error.to_string().contains("Permission denied"));
+        assert!(error.to_string().contains("no key to offer"), "{error}");
     }
 
     /// Test: Jump host's own ssh_key takes priority over cluster key_path
@@ -267,7 +269,7 @@ mod tests {
 
         let _home = EnvGuard::set("HOME", temp_dir.path());
         std::fs::create_dir_all(temp_dir.path().join(".ssh")).unwrap();
-        let default_key_path = create_test_ssh_key(&temp_dir, ".ssh/id_ed25519");
+        create_test_ssh_key(&temp_dir, ".ssh/id_ed25519");
 
         // Create jump host's own key
         let jump_key_path = create_test_ssh_key(&temp_dir, "jump_host_key");
@@ -298,25 +300,11 @@ mod tests {
         assert!(result.is_ok(), "Should succeed with jump host's key");
         let auth_method = split_skipped(result.unwrap()).0;
 
-        // Default keys remain fallback candidates; the jump key must be first
-        // and the overridden cluster key must not be included at all.
-        let AuthMethod::Methods(methods) = auth_method else {
-            panic!("Expected explicit and default identity plan, got {auth_method:?}");
+        // A key of its own replaces the key of the cluster and the default keys.
+        let AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } = auth_method else {
+            panic!("Expected one identity, got {auth_method:?}");
         };
-        let paths: Vec<_> = methods
-            .iter()
-            .map(|method| match method {
-                AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => key_file_path,
-                other => panic!("Unexpected authentication candidate: {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            paths,
-            vec![
-                &jump_key_path.canonicalize().unwrap(),
-                &default_key_path.canonicalize().unwrap()
-            ]
-        );
+        assert_eq!(key_file_path, jump_key_path.canonicalize().unwrap());
     }
 
     /// Test: Falls back to cluster key when jump host has no ssh_key
@@ -352,6 +340,7 @@ mod tests {
         assert!(result.is_ok(), "Should succeed with cluster key");
         let auth_method = split_skipped(result.unwrap()).0;
 
+        // The key of the cluster is not meant for the jump host only.
         let AuthMethod::Methods(methods) = auth_method else {
             panic!("Expected cluster and default identity plan, got {auth_method:?}");
         };

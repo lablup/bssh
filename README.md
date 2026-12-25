@@ -301,7 +301,7 @@ OpenSSH gives no `-o` option to a jump host. bssh gives it only these, which dif
 | `StrictHostKeyChecking` | only `yes`, and `ask` unless ssh_config has `yes` for the jump host. The flag `--strict-host-key-checking` applies to all hosts with every value |
 | `RequiredRSASize` | only if it is larger than the value that ssh_config gives the jump host, or than 1024 without one |
 | `RevokedHostKeys` | in addition to the files that ssh_config gives the jump host. `none` is for the destination only |
-| `-i`, `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | yes |
+| `-i`, `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | yes. The [default keys](#ssh-key-authentication) are only left out if a key is named for the jump host itself |
 | `Ciphers` (`-c`), `MACs` (`-m`), `KexAlgorithms`, `Compression` (`-C`), `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress` (`-b`), `RekeyLimit`, `LogLevel` | yes |
 
 All others are for the destination only, for example `UserKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlgorithms`, `PasswordAuthentication` and `AddKeysToAgent`. To set one for a jump host, use ssh_config:
@@ -325,7 +325,7 @@ Although the files of `-o UserKnownHostsFile` and `-o GlobalKnownHostsFile` are 
 
 If the jump host has keys of several types and its own files have none, bssh asks for a type that the file has.
 
-**Credentials:** `-o PasswordAuthentication=no` does not keep the password of `--password` from a jump host, and `-o PubkeyAuthentication=no` does not keep your keys from it, also not those in the agent. The same is true for `-o PreferredAuthentications` and `-o PubkeyAcceptedAlgorithms`. Set these options in ssh_config to restrict what a jump host gets. `-o IdentitiesOnly=yes` limits the keys for all hosts, and `no` lifts the limit for all of them, also if ssh_config sets it for the jump host.
+**Credentials:** `-o PasswordAuthentication=no` does not keep the password of `--password` from a jump host, and `-o PubkeyAuthentication=no` does not keep your keys from it, also not those in the agent. The same is true for `-o PreferredAuthentications` and `-o PubkeyAcceptedAlgorithms`. `-o IdentityAgent=none` does not keep the keys of the agent from it either, as with OpenSSH. Set these options in ssh_config to restrict what a jump host gets. `-o IdentitiesOnly=yes` limits the keys for all hosts, and `no` lifts the limit for all of them, also if ssh_config sets it for the jump host.
 
 ### Multi-Server Mode (Cluster Operations)
 ```bash
@@ -796,6 +796,7 @@ bssh supports multiple authentication methods:
 ### SSH Key Authentication
 - **Default keys**: Automatically tries `~/.ssh/id_ed25519`, `~/.ssh/id_ed25519_sk`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`, `~/.ssh/id_ecdsa_sk`, `~/.ssh/id_dsa`, `~/.ssh/id_mldsa44_ed25519` (the `*_sk` FIDO keys sign with an attached authenticator through the built-in `SecurityKeyProvider internal`, or an sk-api library if configured; on Linux the user needs access to the `/dev/hidraw*` device, usually through the FIDO udev rules of the `libfido2` packages; CTAP 2.1 biometric UV tokens are supported, and Windows needs an sk-api library)
 - **Permissions of keys**: The file of a private key of yours that other users can read or change is not used, as in OpenSSH. `chmod 600 FILE` corrects it. If the agent has the key, it is used from there.
+- **Default keys and named keys**: As with OpenSSH, the default keys are only used if no key is named with `-i`, `IdentityFile` or `ssh_key` in `config.yaml`. `IdentityFile none` alone uses no file at all. A `-i` whose file does not exist gives a warning and does not count, but an `IdentityFile` or `ssh_key` whose file does not exist does. To use a default key together with another one, name both. A login that fails says which files were tried. `CertificateFile` names no key
 - **`IdentitiesOnly yes`** without an `IdentityFile` or `-i` uses the default keys, but no other key of an agent.
 - **Key generation**: `bssh-keygen` with no options writes an ECDSA P-384 key to `~/.ssh/id_ecdsa`, following OpenSSH's default. Use `-t ecdsa -b 256` or `-b 521` for the other NIST curves, `-t ed25519` for `~/.ssh/id_ed25519`, or `-t rsa` (4096 bits by default) for legacy systems.
 - **Key exchange**: bssh offers hybrid post-quantum methods first, then Curve25519, the Diffie-Hellman group exchange and the Diffie-Hellman groups 16, 18 and 14, in OpenSSH's order. `bssh -Q kex` lists all methods that `KexAlgorithms` can add, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. bssh-server also offers `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521`, but not the groups 15 to 18.
@@ -806,6 +807,8 @@ bssh supports multiple authentication methods:
 
 ### SSH Agent
 - **Auto-detection**: Automatically uses SSH agent if `SSH_AUTH_SOCK` is set
+- **Another agent**: `IdentityAgent` in ssh_config or `-o IdentityAgent=...` selects the agent of a host: the path of a socket with `~`, `~user`, `${VAR}` and the tokens of ssh_config, a variable that has the path as in `$VAR`, `SSH_AUTH_SOCK`, or `none`. It holds for the login, `AddKeysToAgent`, `ForwardAgent yes` and `SSH_AUTH_SOCK` in a `LocalCommand`. A jump host uses the one that ssh_config gives it. If the agent cannot be reached, there is none, and no other one takes its place. `-v` says so
+- **Encrypted keys**: The agent is asked first for the named keys and the default keys. bssh does not ask for the passphrase of a key that the agent holds. For a key in a PEM file, it needs `KEY.pub` to know that
 - **Explicit**: Use `--use-agent` to force SSH agent authentication
 
 ### Password Authentication
@@ -966,7 +969,7 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 
 ### SSH Authentication Variables
 
-- **`SSH_AUTH_SOCK`**: SSH agent socket path (Unix-like systems)
+- **`SSH_AUTH_SOCK`**: SSH agent socket path (Unix-like systems), unless `IdentityAgent` names another one
 - **`SSH_ASKPASS`**, **`SSH_ASKPASS_REQUIRE`**: Program that answers questions, and when it is used. See [Askpass Programs](#askpass-programs)
 
 ### Output and Log Variables
@@ -1048,7 +1051,7 @@ Backend.AI environment variables used:
 - `BACKENDAI_CLUSTER_HOST`: Current node's hostname  
 - `BACKENDAI_CLUSTER_ROLE`: Current node's role (main or sub)
 
-Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured.
+Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured. A connection to one node takes the port of the command line or of ssh_config first.
 
 **Automatic Detection:**
 When these environment variables are set, bssh automatically creates the cluster `bai_auto` and uses it by default when no `--cluster` or `-H` options are specified. It has all nodes, whether the current one is the main node or not.
@@ -1064,9 +1067,29 @@ bssh "nvidia-smi" # Check GPU status on all nodes
 # Interactive mode also works automatically:
 bssh interactive  # Opens interactive session with all Backend.AI nodes
 
+# The name of a node connects to this node only, as ssh does:
+bssh sub1 hostname
+
 # You can still override with explicit options if needed:
 bssh --cluster other-cluster "command"  # Use a different cluster
 bssh -H specific-host "command"   # Use specific host
+```
+
+**One node or all nodes:** The first word is the only destination if
+
+- it is exactly the name of a node in `BACKENDAI_CLUSTER_HOSTS`,
+- it has the form of a host: `user@host`, `host:port`, `ssh://host`, `localhost`, an IP address or a name with a dot, or
+- an option is given that only makes sense for one destination: `-W`, `-N`, `-O`, `-M`, `-S PATH`, or `-s` with a destination and a subsystem.
+
+Everything else is a command for all nodes. Put it in quotes if its first word is the name of a node: `bssh "sub1 --option"`. Use `-H` for another host, such as a `Host` entry of ssh_config.
+
+bssh can therefore be the program that other tools start for a connection:
+
+```bash
+mpirun --mca plm_rsh_agent bssh --host main1,sub1 ./program
+rsync -a -e bssh data/ sub1:data/
+scp -S bssh file sub1:
+GIT_SSH_COMMAND=bssh git clone sub1:project.git
 ```
 
 ### Manual Configuration File
@@ -1428,7 +1451,6 @@ bssh knows these keywords of OpenSSH, of its older versions and of the packages 
 
 - **X11**: `ForwardX11`, `ForwardX11Timeout`, `ForwardX11Trusted`, `XAuthLocation`
 - **Host-based and GSSAPI authentication**: `HostbasedAuthentication`, `HostbasedAcceptedAlgorithms` (also `HostbasedKeyTypes`), `EnableSSHKeysign`, `GSSAPIAuthentication`, `GSSAPIDelegateCredentials`, `GSSAPIKeyExchange`, `GSSAPIKexAlgorithms`, `GSSAPIClientIdentity`, `GSSAPIServerIdentity`, `GSSAPIRenewalForcesRekey`, `GSSAPITrustDns`
-- **Agent**: `IdentityAgent`. Set `SSH_AUTH_SOCK` for another agent
 - **Host keys and names**: `NoHostAuthenticationForLocalhost`, `VisualHostKey`, `FingerprintHash` (fingerprints are SHA256), `WarnWeakCrypto`, `GlobalKnownHostsFile2`, `UserKnownHostsFile2`, `UseBlacklistedKeys`, `CanonicalizeHostname`, `CanonicalDomains`, `CanonicalizeFallbackLocal`, `CanonicalizeMaxDots`, `CanonicalizePermittedCNAMEs`
 - **Forwarding and tunnels**: `GatewayPorts` (name the address in the forwarding instead, as in `-L 0.0.0.0:8080:web:80`), `StreamLocalBindMask`, `StreamLocalBindUnlink`, `Tunnel`, `TunnelDevice`
 - **Session and log**: `ChannelTimeout`, `EnableEscapeCommandline`, `ObscureKeystrokeTiming`, `LogVerbose`, `SyslogFacility`, `AppleMultiPath`
@@ -1441,6 +1463,7 @@ These options provide essential authentication management, security enforcement,
 | Option | Description | Example |
 |--------|-------------|---------|
 | **IdentitiesOnly** | Only use identity files specified in config, ignore SSH agent (yes/no) | `IdentitiesOnly yes` |
+| **IdentityAgent** | The agent to use: the path of its socket, `$VAR`, `SSH_AUTH_SOCK` or `none`. See [SSH Agent](#ssh-agent) | `IdentityAgent ~/.agents/work.sock` |
 | **AddKeysToAgent** | Add a key read from a file to the SSH agent once the server accepts it (yes/no/ask/confirm, a lifetime such as `1h`, or `confirm 1h`; default: no) | `AddKeysToAgent yes` |
 | **UseKeychain** | **[macOS only]** Use macOS Keychain for SSH key passphrases (yes/no) | `UseKeychain yes` |
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
@@ -1449,7 +1472,7 @@ These options provide essential authentication management, security enforcement,
 
 **Key Benefits:**
 - **IdentitiesOnly**: Solves multi-account authentication conflicts
-- **AddKeysToAgent**: Eliminates manual ssh-add commands. A key the agent already holds is used from the agent, so an encrypted key asks for its passphrase once. If the agent refuses to sign, for example because you declined a `confirm` question, or does not answer within 30 seconds, bssh does not use the key file instead. It has no effect when `IdentityAgent` is `none` or a socket other than `SSH_AUTH_SOCK`; `sk-*` keys are not added, and added keys have an empty comment
+- **AddKeysToAgent**: Eliminates manual ssh-add commands. A key the agent already holds is used from the agent, so an encrypted key asks for its passphrase once. If the agent refuses to sign, for example because you declined a `confirm` question, or does not answer within 30 seconds, bssh does not use the key file instead. The key goes to the agent of `IdentityAgent`; `sk-*` keys are not added, and added keys have an empty comment
 - **UseKeychain**: Seamlessly integrates with macOS Keychain for passphrase management (Apple-specific OpenSSH extension)
 - **PubkeyAcceptedAlgorithms**: Enforces security policies
 

@@ -18,11 +18,12 @@ use super::background::BackgroundWorker;
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands, PdshCli},
-    config::{BACKENDAI_CLUSTER, Config, ConfigUse},
+    config::{BACKENDAI_CLUSTER, BACKENDAI_KEY, Config, ConfigUse},
     jump::parse_jump_hosts,
     node::Node,
     ssh::{
         SshConfig,
+        auth::is_accessible_identity,
         ssh_config::{HostToEvaluate, SessionContext},
     },
     utils::{env_vars::warn_about_wrong_values, init_logging},
@@ -80,8 +81,10 @@ pub fn is_ipv4_address(s: &str) -> bool {
 /// - `user@host` format (contains `@`)
 /// - `host:port` format (contains `:`)
 /// - SSH URI format (starts with `ssh://`)
-/// - FQDN format (multiple `.` and no spaces)
+/// - FQDN format (at least one `.`)
 /// - IPv6 format (starts with `[`)
+///
+/// A text with a space or a path is a command.
 ///
 /// # Examples
 /// ```
@@ -98,10 +101,10 @@ pub fn is_ipv4_address(s: &str) -> bool {
 /// assert!(looks_like_host_specification("[::1]:22"));
 /// assert!(!looks_like_host_specification("whoami"));
 /// assert!(!looks_like_host_specification("echo hello"));
+/// assert!(!looks_like_host_specification("echo user@host"));
+/// assert!(!looks_like_host_specification("/opt/run.sh"));
 /// ```
 pub fn looks_like_host_specification(s: &str) -> bool {
-    const MIN_FQDN_PARTS: usize = 2;
-
     // Special hostnames (checked early for performance)
     if s == "localhost" || s == "localhost.localdomain" {
         return true;
@@ -112,28 +115,48 @@ pub fn looks_like_host_specification(s: &str) -> bool {
         return true;
     }
 
-    // Early returns for most common patterns (performance optimization)
-    if s.contains('@') {
-        return true; // user@host format
-    }
-    if s.starts_with('[') {
-        return true; // IPv6 format like [::1]:22
+    if s.contains(char::is_whitespace) {
+        return false; // a command line
     }
     if s.starts_with("ssh://") {
         return true; // SSH URI format
+    }
+    if s.contains('/') {
+        return false; // the path of a program
+    }
+    if let Some((user, host)) = s.rsplit_once('@') {
+        return !user.is_empty() && !host.is_empty(); // user@host format
+    }
+    if s.starts_with('[') {
+        // IPv6 format like [::1]:22, and not the command `[`
+        return s.contains(']');
     }
     if s.contains(':') {
         return true; // host:port format
     }
 
-    // FQDN format: multiple dots and no spaces (e.g., server.example.com)
-    // Also ensure it's not just dots or starts/ends with dot
-    s.contains('.')
-        && s.split('.').count() >= MIN_FQDN_PARTS
-        && !s.contains(' ')
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && s.split('.').any(|part| !part.is_empty())
+    // FQDN format (e.g., server.example.com)
+    s.contains('.') && !s.starts_with('.') && !s.ends_with('.')
+}
+
+/// Whether the first word of the command line is the only destination, and not the
+/// command for all nodes of the detected cluster.
+fn names_one_destination(cli: &Cli) -> bool {
+    let Some(word) = cli.destination.as_deref() else {
+        return false;
+    };
+    // Options that bssh only has for one destination, as the ones of scp, sftp and
+    // tools that forward ports. After `-s`, ssh wants the destination and a name.
+    let has_option_for_one = cli.stdio_forward.is_some()
+        || cli.no_remote_command
+        || (cli.subsystem && !cli.command_args.is_empty())
+        || cli.control_command.is_some()
+        || cli.control_master > 0
+        || cli
+            .control_path
+            .as_ref()
+            .is_some_and(|path| !path.as_os_str().eq_ignore_ascii_case("none"));
+    has_option_for_one || Config::is_backendai_node(word) || looks_like_host_specification(word)
 }
 
 /// Initialize the application, load configs, and resolve nodes
@@ -148,16 +171,10 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
 
     // Early Backend.AI environment detection
     // Auto-set cluster if Backend.AI environment is detected and no explicit cluster/hosts specified
-    // Skip auto-detection if destination looks like a host specification (user@host, host:port, FQDN, etc.)
-    let destination_looks_like_host = cli
-        .destination
-        .as_ref()
-        .is_some_and(|dest| looks_like_host_specification(dest));
-
     if Config::from_backendai_env().is_some()
         && cli.cluster.is_none()
         && cli.hosts.is_none()
-        && !destination_looks_like_host
+        && !names_one_destination(cli)
     {
         cli.cluster = Some(BACKENDAI_CLUSTER.to_string());
         tracing::debug!(
@@ -320,18 +337,27 @@ pub fn determine_ssh_key_path(
     cli: &Cli,
     config: &Config,
     _ssh_config: &SshConfig,
-    _hostname: Option<&str>,
+    hostname: Option<&str>,
     cluster_name: Option<&str>,
 ) -> Option<PathBuf> {
     // CLI identity files take highest precedence. The remaining CLI keys and
     // all ssh_config IdentityFile entries stay in the ordered runtime policy.
-    if let Some(identity) = cli.identity.first() {
+    let mut identities = cli.identity.iter();
+    if let Some(identity) = identities.find(|path| is_accessible_identity(path)) {
         return Some(identity.clone());
     }
 
     // Cluster configuration SSH key
+    let is_backendai_node = || hostname.is_some_and(Config::is_backendai_node);
+    let cluster_name = cluster_name.or_else(|| is_backendai_node().then_some(BACKENDAI_CLUSTER));
     config
         .get_ssh_key(cluster_name)
+        // The user has not named this one, so it need not exist.
+        .filter(|ssh_key| {
+            cluster_name != Some(BACKENDAI_CLUSTER)
+                || ssh_key != BACKENDAI_KEY
+                || std::path::Path::new(BACKENDAI_KEY).exists()
+        })
         .map(|ssh_key| bssh::config::expand_tilde(std::path::Path::new(&ssh_key)))
 }
 

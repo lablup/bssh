@@ -632,7 +632,7 @@ pub struct AuthContext {
 impl AuthContext {
  pub fn determine_method(&self) -> Result<AuthMethod> {
  // In the order of PreferredAuthentications, by default:
- // 1. Public keys (certificates, key files, agent, default key locations)
+ // 1. Public keys (certificates, key files, agent, default keys if no key is named)
  // 2. Keyboard-interactive prompts, after the password if --password is given
  // 3. Password
  }
@@ -651,6 +651,12 @@ let auth_ctx = AuthContext::new(username, host)
 let auth_method = auth_ctx.determine_method?;
 ```
 
+**Keys and agent:**
+- As in `load_public_identity_files` of OpenSSH, the default keys are only used if no key is named. A `-i` without its file is dropped with a warning, and does not count as named. An `IdentityFile` or `ssh_key` counts also without its file. For a jump host (`AuthContext::for_jump_host`), only its own keys count, because the ones of the destination are offered to it in addition
+- `AuthMethod::KeyFiles` is a note in the plan that is never tried. A failed login takes from it which files were tried and which default keys were left out (`Error::DefaultKeysUnused`), or why there was nothing to offer (`Error::NothingToOffer`). The second one replaces "Permission denied" if the server had nothing to check
+- `ssh_config/identity_agent.rs` has the forms of `IdentityAgent`. OpenSSH sets `SSH_AUTH_SOCK` in its own process, which bssh cannot do, because each host may have another agent. `IdentityAgent` is therefore part of `SshAuthenticationPolicy`, of the policy of the connection handler, which forwards the agent, and of `SessionPolicy` for `LocalCommand`. An agent that cannot be reached is not asked again in the same login
+- Before the first attempt, `held_keys_first` lists the keys of the agent and moves the named keys that it holds before the other ones of the same group. A key that the agent holds is signed there, and the file is not read. A plain key that the server has refused is not offered again from its file
+
 **Security Features:**
 - Uses `zeroize` crate to clear passwords and passphrases from memory
 - Secrets are typed without echo on `/dev/tty` (`utils/tty.rs`), which restores the terminal mode also on signals, or come from the `SSH_ASKPASS` program (`utils/askpass.rs`). Login prompts have a 30 second limit; the `--password` and sudo prompts, asked before any connection, have none, as in OpenSSH
@@ -667,7 +673,7 @@ Comprehensive test coverage including:
 - Key file authentication
 - SSH agent authentication (Unix only)
 - Password authentication (manual test only)
-- Default key location fallback
+- Default keys, which are only used if no key is named
 - Error conditions and edge cases
 
 **Usage in Codebase:**
@@ -721,8 +727,8 @@ The sudo password module provides secure handling of sudo authentication for com
 
 2. **Which questions are those of sudo (`tokio_client/sudo_answers.rs`)**
  - A question is the last line of a stream, without an end, that looks like one, and after which nothing arrives for 100 ms. Each question gets one answer
- - bssh offers a value for `SUDO_PROMPT` with a random mark, `[sudo MARK] password for %p: `, in an `env` request with a reply. If the server takes it (`AcceptEnv SUDO_PROMPT`), only a question with the mark gets the password. The mark is removed from the output that the user sees
- - The request only goes to servers that call themselves OpenSSH, because others, such as bssh-server, may not reply to it at all. It is not sent if the user sets the variable with `SetEnv` or `SendEnv`
+ - bssh offers a value for `SUDO_PROMPT` with a random mark, `[sudo MARK] password for %p: `, in an `env` request. If the server takes it (`AcceptEnv SUDO_PROMPT`), only a question with the mark gets the password. The mark is removed from the output that the user sees
+ - The request goes to servers that call themselves OpenSSH, with a reply, and to those with the version line of bssh-server (`SSH-2.0-russh_` and `SSH-2.0-bssh`), without one: other servers with russh and older versions of bssh-server do not reply to it at all, and the next reply would then be taken for this one. There, the first question with the mark, or any other output with it, shows that the server took the variable. Other servers get no request. It is not sent if the user sets the variable with `SetEnv` or `SendEnv`
  - Otherwise, the text decides. `[sudo]` or `[sudo: ` is that of sudo and sudo-rs in any language. `Password:` alone is the default of sudo without a changed build, but also the text of `su` or `docker login`: it gets an answer as often as the command contains the word `sudo`, and none after a question in brackets
  - A question that matches `SUDO_PROMPT_PATTERNS` in another way gets no answer, but one message to the user for each host
  - The next line with text after an answer tells whether sudo refused it (`SUDO_FAILURE_PATTERNS`)

@@ -113,12 +113,6 @@ fn check_permissions(_metadata: &std::fs::Metadata) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Whether [`load`] refuses the file `path` because of its permissions. The agent
-/// may still have the key, as in OpenSSH.
-pub(crate) fn is_too_open(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| check_permissions(&metadata).is_err())
-}
-
 /// Read the private key in the file `path`. An encrypted key without a
 /// `passphrase` is the error [`KeyError::KeyIsEncrypted`], unless bssh could not
 /// decrypt it anyway.

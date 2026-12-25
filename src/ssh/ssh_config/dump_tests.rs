@@ -19,7 +19,7 @@ Host target
     RekeyLimit 16M 2h
     SetEnv ZETA=%h ALPHA=value JUMP=%j ENV_HOME=${HOME} LITERAL=$${NOT_EXPANDED}
     ForwardAgent /tmp/%h-agent
-    IdentityAgent /tmp/$${LITERAL}-agent
+    IdentityAgent /tmp/%h-$LITERAL-agent
     BindAddress %h
     BindInterface %h
     ProxyJump %h
@@ -44,7 +44,7 @@ Host target
     assert!(first.contains("rekeylimit 16777216 7200\n"));
     assert!(first.contains("tunneldevice 1:2\n"));
     assert!(first.contains("setenv LITERAL=$${NOT_EXPANDED}\n"));
-    assert!(first.contains("identityagent /tmp/$${LITERAL}-agent\n"));
+    assert!(first.contains("identityagent /tmp/final.example-$LITERAL-agent\n"));
     assert!(first.contains("bindaddress %h\n"));
     assert!(first.contains("bindinterface %h\n"));
     assert!(first.contains("proxyjump %h\n"));

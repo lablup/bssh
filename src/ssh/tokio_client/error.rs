@@ -258,13 +258,32 @@ pub enum Error {
     #[error("The server does not offer password authentication")]
     PasswordNotOffered,
     #[error(
-        "Permission denied ({methods}).\nbssh: SSH identities: {identity_status}\nbssh: SSH agent: {agent_status}\nbssh: Default SSH keys: not found or not authorized\nbssh: Password authentication: {password_status}\nbssh: use -i/--identity, --password, or ssh-add to configure an authentication method"
+        "Permission denied ({methods}).\nbssh: SSH identities: {identity_status}\nbssh: SSH agent: {agent_status}\nbssh: Default SSH keys: {default_keys_status}\nbssh: Password authentication: {password_status}\nbssh: use -i/--identity, --password, or ssh-add to configure an authentication method"
     )]
     AuthenticationExhausted {
         methods: String,
         identity_status: String,
         agent_status: String,
+        default_keys_status: &'static str,
         password_status: &'static str,
+    },
+    /// There was no key or other secret for the server to check.
+    #[error(
+        "Cannot log in, because there is no key to offer and no other method.\nbssh: Files of keys: {key_status}\nbssh: SSH agent: {agent_status}\nbssh: Password authentication: {password_status}\nbssh: name a key with -i or IdentityFile, create one with bssh-keygen, add one with ssh-add, or use --password"
+    )]
+    NothingToOffer {
+        key_status: String,
+        agent_status: String,
+        password_status: &'static str,
+    },
+    /// The failure of a login that did not use the default keys.
+    #[error(
+        "{failure}\nbssh: Files of keys that were tried: {named}. Not tried, because -i or IdentityFile names a key: {defaults}. Name one of them as well to use it"
+    )]
+    DefaultKeysUnused {
+        failure: Box<Error>,
+        named: String,
+        defaults: String,
     },
     #[error("Invalid address was provided: {0}")]
     AddressInvalid(io::Error),
@@ -595,6 +614,9 @@ bssh: Password and keyboard-interactive authentication are not used, because the
     /// be waiting for `Msg::Signed` and must not be reused.
     #[error("SSH agent signing operation '{action}' timed out after {seconds} seconds")]
     AgentSignerTimeout { action: &'static str, seconds: u64 },
+    /// Only the public half of a key is there, and the agent has not the other one.
+    #[error("the agent does not hold the key of '{0}'")]
+    AgentLacksKey(String),
     #[error("SSH agent has no identities")]
     AgentNoIdentities,
     #[error("Permission denied (publickey). SSH agent identities were rejected")]
@@ -685,6 +707,7 @@ impl Error {
                 | Self::PasswordWrong
                 | Self::PasswordNotOffered
                 | Self::AuthenticationExhausted { .. }
+                | Self::NothingToOffer { .. }
                 | Self::AddressInvalid(_)
                 | Self::DnsResolution { .. }
                 | Self::TcpConnect { .. }
@@ -736,6 +759,7 @@ impl Error {
                 | Self::AgentOperationTimeout { .. }
                 | Self::AgentSignerTimeout { .. }
                 | Self::AgentNoIdentities
+                | Self::AgentLacksKey(_)
                 | Self::AgentAuthenticationFailed
                 | Self::LocalSignerFailed { .. }
                 | Self::SftpError(_)
@@ -761,6 +785,43 @@ impl Error {
         }
     }
 
+    /// Add to the error of a failed login that it did not use the default keys.
+    pub(crate) fn with_unused_defaults(
+        self,
+        unused: super::authentication::UnusedDefaults,
+    ) -> Self {
+        Self::DefaultKeysUnused {
+            failure: Box::new(self),
+            named: unused.named,
+            defaults: unused.defaults,
+        }
+    }
+
+    pub(super) fn agent_lacks(path: &std::path::Path) -> Self {
+        Self::AgentLacksKey(escape_path(path).into_owned())
+    }
+
+    /// Whether a key was given up before the server heard of it.
+    pub(super) fn is_before_offer(&self) -> bool {
+        matches!(
+            self,
+            Self::KeyInvalid(_)
+                | Self::KeyEncryptionUnsupported { .. }
+                | Self::KeyFileTooOpen { .. }
+                | Self::KeyPassphrasePromptDisabled { .. }
+                | Self::KeyPassphraseUnavailable { .. }
+                | Self::SecurityKeyUnavailable { .. }
+                | Self::CertificateUnusable(_)
+                | Self::IdentityAlgorithmExcluded(_)
+                | Self::RsaKeyTooSmall { .. }
+                | Self::AgentConnectionFailed
+                | Self::AgentRequestIdentitiesFailed
+                | Self::AgentOperationTimeout { .. }
+                | Self::AgentNoIdentities
+                | Self::AgentLacksKey(_)
+        )
+    }
+
     /// Add what the server said when it closed the connection, to the error of a
     /// failed login. Without that, only errors get another text that name a part of
     /// russh.
@@ -774,6 +835,15 @@ impl Error {
                 failure: Box::new(failure.with_last_words(message)),
                 methods,
                 reason,
+            },
+            Self::DefaultKeysUnused {
+                failure,
+                named,
+                defaults,
+            } => Self::DefaultKeysUnused {
+                failure: Box::new(failure.with_last_words(message)),
+                named,
+                defaults,
             },
             Self::SshError(russh::Error::SendError | russh::Error::RecvError)
             | Self::SendError(_)
@@ -794,14 +864,14 @@ impl Error {
         }
     }
 
-    /// The error itself, or the one that [`Error::MethodsSkipped`] or
-    /// [`Error::ClosedDuringLogin`] adds to.
+    /// The error itself, or the one that [`Error::MethodsSkipped`],
+    /// [`Error::DefaultKeysUnused`] or [`Error::ClosedDuringLogin`] adds to.
     #[must_use]
     pub fn login_failure(&self) -> &Self {
         match self {
-            Self::MethodsSkipped { failure, .. } | Self::ClosedDuringLogin { failure, .. } => {
-                failure.login_failure()
-            }
+            Self::MethodsSkipped { failure, .. }
+            | Self::DefaultKeysUnused { failure, .. }
+            | Self::ClosedDuringLogin { failure, .. } => failure.login_failure(),
             error => error,
         }
     }
@@ -959,6 +1029,7 @@ mod tests {
             methods: "publickey".to_string(),
             identity_status: "attempted /tmp/missing-key".to_string(),
             agent_status: "not available".to_string(),
+            default_keys_status: "not found or not authorized",
             password_status: "not available in non-interactive mode",
         };
 

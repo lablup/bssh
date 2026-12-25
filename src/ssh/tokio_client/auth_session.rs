@@ -25,6 +25,7 @@ use russh::{MethodKind, MethodSet};
 use super::authentication::{AgentHistory, AuthMethod};
 use super::login_prompt::LoginPrompter;
 use super::rsa_size::{RsaSizeProblem, check_certificate, check_key};
+use crate::ssh::ssh_config::IdentityAgent;
 
 /// The server's answer to one authentication attempt.
 ///
@@ -60,6 +61,8 @@ pub(super) struct AuthSession {
     /// Key pairs already accepted with partial success. A server that requires
     /// two keys does not take the same one twice.
     accepted_keys: HashSet<KeyData>,
+    /// Plain keys that the server has refused since the last partial success.
+    refused_keys: HashSet<KeyData>,
     /// Methods listed in the server's latest answer; `None` before the first.
     offered: Option<MethodSet>,
     /// The user was asked for a password or a keyboard-interactive answer.
@@ -72,14 +75,25 @@ pub(super) struct AuthSession {
     required_rsa_size: u32,
     /// Why keys were left out, for the error of a login that fails.
     unused_keys: Vec<String>,
+    /// Why keys could not even be offered.
+    pub(super) unusable_keys: Vec<String>,
+    /// The server had something to check in a plan of several methods.
+    pub(super) has_offered: bool,
+    /// There are default keys, but another one is named.
+    pub(super) leaves_out_defaults: bool,
 }
 
 impl AuthSession {
-    pub(super) fn new(prompter: Arc<dyn LoginPrompter>, required_rsa_size: u32) -> Self {
+    pub(super) fn new(
+        prompter: Arc<dyn LoginPrompter>,
+        required_rsa_size: u32,
+        agent: IdentityAgent,
+    ) -> Self {
         Self {
-            agent: AgentHistory::default(),
+            agent: AgentHistory::new(agent),
             prompter,
             accepted_keys: HashSet::new(),
+            refused_keys: HashSet::new(),
             offered: None,
             prompted: false,
             password_attempts: 0,
@@ -87,6 +101,35 @@ impl AuthSession {
             accepted_methods: 0,
             required_rsa_size,
             unused_keys: Vec::new(),
+            unusable_keys: Vec::new(),
+            has_offered: false,
+            leaves_out_defaults: false,
+        }
+    }
+
+    /// Whether a login failed with `error` without anything for the server to check.
+    /// Errors that say enough on their own are left out.
+    pub(super) fn has_offered_nothing(&self, error: &super::Error) -> bool {
+        let is_incomplete = matches!(
+            error,
+            super::Error::AuthenticationExhausted { .. }
+                | super::Error::AgentConnectionFailed
+                | super::Error::AgentNoIdentities
+                | super::Error::AgentLacksKey(_)
+        );
+        is_incomplete && !self.has_offered && !self.knows_offered_methods()
+    }
+
+    /// Remember why a key could not be offered. The state of the agent is told apart
+    /// from that.
+    pub(super) fn note_unusable_key(&mut self, error: &super::Error) {
+        let is_known = matches!(
+            error,
+            super::Error::AgentConnectionFailed | super::Error::AgentNoIdentities
+        );
+        let reason = error.to_string();
+        if !is_known && !self.unusable_keys.contains(&reason) {
+            self.unusable_keys.push(reason);
         }
     }
 
@@ -116,14 +159,28 @@ impl AuthSession {
         }
         if partial_success {
             self.accepted_methods += 1;
+            self.refused_keys.clear();
             AttemptOutcome::Partial { remaining }
         } else {
             AttemptOutcome::Rejected { remaining, reason }
         }
     }
 
-    /// [`Self::record`] for an attempt with `key` or a certificate for it.
+    /// [`Self::record`] for an attempt with the plain `key`.
     pub(super) fn record_key(&mut self, result: AuthResult, key: &KeyData) -> AttemptOutcome {
+        let outcome = self.record_certificate(result, key);
+        if outcome.is_rejected() && !self.is_disconnected() {
+            self.refused_keys.insert(key.clone());
+        }
+        outcome
+    }
+
+    /// [`Self::record`] for an attempt with a certificate for `key`.
+    pub(super) fn record_certificate(
+        &mut self,
+        result: AuthResult,
+        key: &KeyData,
+    ) -> AttemptOutcome {
         let outcome = self.record(result, super::Error::KeyAuthFailed);
         if matches!(outcome, AttemptOutcome::Partial { .. }) {
             self.accepted_keys.insert(key.clone());
@@ -159,6 +216,10 @@ impl AuthSession {
 
     pub(super) fn is_accepted(&self, key: &KeyData) -> bool {
         self.accepted_keys.contains(key)
+    }
+
+    pub(super) fn is_refused(&self, key: &KeyData) -> bool {
+        self.refused_keys.contains(key)
     }
 
     /// Whether the server has answered any attempt yet.

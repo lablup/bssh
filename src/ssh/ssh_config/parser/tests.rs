@@ -1571,21 +1571,10 @@ Host secure-server
 
 // Security tests for authentication and security management options
 #[test]
-fn test_parse_identity_agent_path_traversal_attack() {
-    // Test that path traversal attempts are rejected
-    let content = r#"
-Host example.com
-    IdentityAgent ../../../etc/passwd
-"#;
-    let result = parse(content);
-    assert!(result.is_err());
-    let error = result.unwrap_err();
-    // Check both the main error and any causes in the error chain
-    let full_error = format!("{error:#}");
-    assert!(
-        full_error.contains("Security violation") || full_error.contains("directory traversal"),
-        "Expected security error, got: {full_error}"
-    );
+fn an_identity_agent_can_be_in_a_parent_directory() {
+    // As with OpenSSH. The user can name every socket with an absolute path as well.
+    let hosts = parse("Host example.com\n    IdentityAgent ../agent.sock\n").unwrap();
+    assert_eq!(hosts[0].identity_agent.as_deref(), Some("../agent.sock"));
 }
 
 #[test]

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands},
-    config::{BACKENDAI_CLUSTER, CommandLineLogin, Config},
+    config::{BACKENDAI_CLUSTER, BACKENDAI_PORT, CommandLineLogin, Config},
     hostlist::{HostLists, HostSelector, Selection, parse_host},
     node::Node,
     ssh::{
@@ -230,14 +230,21 @@ pub async fn resolve_nodes(
         } else {
             bssh::config::get_current_username()
         };
-        let effective_port =
-            ssh_config.get_effective_port(host, port.or_else(|| cli.get_effective_port()));
+        let given_port = port.or_else(|| cli.get_effective_port());
+        let has_port = given_port.is_some() || ssh_config.find_host_config(host).port.is_some();
+        // The settings of the detected cluster come last.
+        let is_backendai_port = !has_port && Config::is_backendai_node(host);
+        let effective_port = if is_backendai_port {
+            BACKENDAI_PORT
+        } else {
+            ssh_config.get_effective_port(host, given_port)
+        };
 
         let node = Node::new(effective_hostname, effective_port, effective_user)
             .with_original_host(host.to_string())
             // The user and port of the command line are part of `ssh_config` here.
             .with_default_user(true)
-            .with_default_port(true);
+            .with_default_port(!is_backendai_port);
         nodes.push(node);
     } else if let Some(hosts) = &given.hosts {
         nodes = hosts

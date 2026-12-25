@@ -102,6 +102,7 @@ mod tests {
             session_policy: Some(crate::ssh::SessionPolicy {
                 environment: vec![("POLICY".into(), "value".into())],
                 local_command: None,
+                identity_agent: Default::default(),
                 forward_agent: false,
                 request_pty: false,
                 pty_required: false,

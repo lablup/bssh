@@ -409,12 +409,12 @@ OpenSSH starts a jump host as another `ssh` without the `-o` options, so they me
 | `BatchMode`, `StrictHostKeyChecking` | only `yes`, and `StrictHostKeyChecking=ask` unless the hop has `yes`, so the command line can make a hop stricter but not weaker |
 | `RequiredRSASize` | the larger value of the two, so the command line can make a hop stricter but not weaker |
 | `RevokedHostKeys` | the files of both places apply, and `none` on the command line has no effect on a hop |
-| `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | as for the destination |
+| `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `SecurityKeyProvider` | as for the destination, but a key of the command line does not replace the default keys of the hop (`passed_on_identity_files`) |
 | `Ciphers`, `MACs`, `KexAlgorithms`, `Compression`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `AddressFamily`, `BindAddress`, `RekeyLimit`, `LogLevel` | as for the destination |
 
 The test `every_keyword_has_a_decision` compares its lists with the table of accepted keywords. It fails if a keyword is added without a decision.
 
-**Credentials:** `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PubkeyAuthentication`, `PubkeyAcceptedAlgorithms` and `PreferredAuthentications` on the command line do not reach a hop, so they do not keep the password of `--password`, the agent keys or the default keys from it. `IdentitiesOnly` reaches a hop with both values.
+**Credentials:** `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PubkeyAuthentication`, `PubkeyAcceptedAlgorithms` and `PreferredAuthentications` on the command line do not reach a hop, so they do not keep the password of `--password`, the agent keys or the default keys from it. `IdentitiesOnly` reaches a hop with both values. `IdentityAgent` does not reach a hop, as in OpenSSH.
 
 To set another option for a hop, use a `Host` or `Match` block that matches it, such as `Host bastion` with `UserKnownHostsFile` or `HostKeyAlgorithms`.
 
@@ -533,7 +533,7 @@ When authenticating to jump hosts, the following priority is used:
 1. **Jump host's own `ssh_key`** (from structured config)
 2. **Cluster/defaults `ssh_key`** (fallback)
 3. **SSH agent** (if use_agent=true and agent has keys)
-4. **Default key files** (~/.ssh/id_*)
+4. **Default key files** (~/.ssh/id_*), unless the jump host has an `ssh_key` or an `IdentityFile` in ssh_config. A key of the cluster, the defaults or the command line does not replace them
 
 **Implementation Details:**
 

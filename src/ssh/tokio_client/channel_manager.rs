@@ -542,6 +542,7 @@ impl Client {
                     .map(|policy| policy.environment.clone())
                     .unwrap_or_default(),
                 local_command: None,
+                identity_agent: Default::default(),
                 forward_agent: session_policy.is_some_and(|policy| policy.forward_agent),
                 request_pty: session_policy.is_none_or(|policy| policy.request_pty),
                 pty_required: session_policy.is_some_and(|policy| policy.pty_required),

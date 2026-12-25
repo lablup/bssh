@@ -69,6 +69,8 @@ struct TestServer {
     keys: Arc<Mutex<Vec<PublicKey>>>,
     /// `NAME=value` of each environment request.
     environment: Arc<Mutex<Vec<String>>>,
+    /// See [`RunningServer::only_key`].
+    only_key: Arc<Mutex<Option<PublicKey>>>,
 }
 
 impl TestServer {
@@ -129,8 +131,12 @@ impl server::Handler for TestServer {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        _offer: server::PublicKeyOffer<'_>,
+        offer: server::PublicKeyOffer<'_>,
     ) -> anyhow::Result<Auth> {
+        let only_key = self.only_key.lock().unwrap().clone();
+        if only_key.is_some_and(|key| key.key_data() != offer.public_key.key_data()) {
+            return Ok(Auth::reject());
+        }
         if self.mode == Mode::Silent {
             self.log("offer");
             std::future::pending::<()>().await;
@@ -354,6 +360,8 @@ pub struct RunningServer {
     pub keys: Arc<Mutex<Vec<PublicKey>>>,
     /// `NAME=value` of each environment request. They are not in `log` either.
     pub environment: Arc<Mutex<Vec<String>>>,
+    /// The server takes no other key than this one, if it is set.
+    pub only_key: Arc<Mutex<Option<PublicKey>>>,
 }
 
 /// Like [`start_server_with_key`], for tests that look at the user name.
@@ -378,12 +386,14 @@ async fn start_recording_server_with_keys(
     let users = Arc::default();
     let keys = Arc::default();
     let environment = Arc::default();
+    let only_key = Arc::default();
     let mut server = TestServer {
         mode,
         log: Arc::clone(&log),
         users: Arc::clone(&users),
         keys: Arc::clone(&keys),
         environment: Arc::clone(&environment),
+        only_key: Arc::clone(&only_key),
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
@@ -411,6 +421,7 @@ async fn start_recording_server_with_keys(
         users,
         keys,
         environment,
+        only_key,
     }
 }
 
@@ -435,6 +446,7 @@ pub async fn start_server_that_leaves(message: &'static str) -> (u16, Goodbye) {
         users: Arc::default(),
         keys: Arc::default(),
         environment: Arc::default(),
+        only_key: Arc::default(),
     };
     tokio::spawn(async move {
         let mut config = server::Config::default();

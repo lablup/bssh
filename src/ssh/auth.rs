@@ -30,10 +30,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+use super::tokio_client::authentication::{KeyFiles, UnusedDefaults};
 use super::tokio_client::{AuthMethod, Error as SshError, SshAuthenticationPolicy};
 use crate::security::Password;
 use crate::ssh::ssh_config::diagnostic::escape_path;
-use crate::utils::diagnostics::log_warning_once;
+use crate::ssh::ssh_config::{IdentityAgent, system_message};
+use crate::utils::diagnostics::{log_warning_once, write_warning_line_once};
 
 /// Maximum username length to prevent DoS attacks
 const MAX_USERNAME_LENGTH: usize = 256;
@@ -97,6 +99,10 @@ pub struct AuthContext {
     pub password: Option<Arc<Password>>,
     /// Resolved ssh_config authentication policy for this destination.
     pub policy: SshAuthenticationPolicy,
+    /// The keys of the command line and of `key_path` are the ones of the destination.
+    is_jump_host: bool,
+    /// `key_path` is the key of this jump host, though.
+    has_own_key: bool,
     /// Test seam for whether the user can be asked; production leaves this unset.
     prompt_available: Option<bool>,
 }
@@ -140,6 +146,8 @@ impl AuthContext {
             host,
             password: None,
             policy: SshAuthenticationPolicy::default(),
+            is_jump_host: false,
+            has_own_key: false,
             prompt_available: None,
         })
     }
@@ -152,6 +160,14 @@ impl AuthContext {
     pub fn with_key_path(mut self, key_path: Option<PathBuf>) -> Result<Self> {
         self.key_path = key_path;
         Ok(self)
+    }
+
+    /// This is for a jump host, which also gets the keys of the destination. If
+    /// `has_own_key`, the key path is not one of them.
+    pub fn for_jump_host(mut self, has_own_key: bool) -> Self {
+        self.is_jump_host = true;
+        self.has_own_key = has_own_key;
+        self
     }
 
     /// Enable SSH agent authentication.
@@ -213,7 +229,8 @@ impl AuthContext {
     ///
     /// The plan follows `PreferredAuthentications`, by default:
     /// 1. Public keys: certificates, the specified and configured key files, the
-    ///    SSH agent, then default key locations (~/.ssh/id_ed25519, etc.)
+    ///    SSH agent, then the default key files (~/.ssh/id_ed25519, etc.) if no
+    ///    other one is named
     /// 2. Keyboard-interactive prompts
     /// 3. Password
     ///
@@ -250,32 +267,56 @@ impl AuthContext {
         result
     }
 
-    fn authentication_exhausted_error(&self, password_status: &'static str) -> SshError {
-        let agent_status = if cfg!(target_os = "windows") {
-            "not supported on Windows".to_string()
+    /// Why the password cannot be used, for the error of a login that has nothing to
+    /// try.
+    fn password_status(&self) -> &'static str {
+        if self.policy.batch_mode {
+            "disabled by BatchMode"
+        } else if !self.policy.password_authentication {
+            "disabled by PasswordAuthentication"
         } else {
-            match std::env::var_os("SSH_AUTH_SOCK") {
-                Some(socket) if std::path::Path::new(&socket).exists() => {
-                    "available but no usable identities were found".to_string()
-                }
-                Some(_) => "configured socket path does not exist".to_string(),
-                None => "not available (SSH_AUTH_SOCK is not set)".to_string(),
-            }
-        };
-
-        SshError::AuthenticationExhausted {
-            methods: "publickey".to_string(),
-            identity_status: "none selected by the resolved policy".to_string(),
-            agent_status,
-            password_status,
+            "not available, because nobody can be asked"
         }
     }
 
+    fn nothing_to_offer(&self, key_files: KeyFiles) -> SshError {
+        let agent_status = if !self.policy.method_enabled("publickey") {
+            "not used either".to_string()
+        } else if let Some(problem) = self.policy.identity_agent.problem() {
+            problem
+        } else {
+            "may only be used for the named keys, because of IdentitiesOnly".to_string()
+        };
+        let error = SshError::NothingToOffer {
+            key_status: key_files.problem.unwrap_or_default(),
+            agent_status,
+            password_status: key_files.password_status,
+        };
+        match key_files.unused_defaults {
+            Some(unused) => error.with_unused_defaults(unused),
+            None => error,
+        }
+    }
+
+    /// Whether there may be an agent.
+    fn has_agent(&self) -> bool {
+        let agent = &self.policy.identity_agent;
+        !cfg!(target_os = "windows")
+            && (agent.socket().is_some()
+                || (self.use_agent && *agent == IdentityAgent::Environment))
+    }
+
     async fn determine_method_internal(&self) -> Result<AuthMethod> {
-        let publickey_methods = if self.policy.method_enabled("publickey") {
+        let (publickey_methods, key_files) = if self.policy.method_enabled("publickey") {
             self.publickey_methods().await?
         } else {
-            Vec::new()
+            let problem = "not used, because PubkeyAuthentication or PreferredAuthentications excludes publickey";
+            let files = KeyFiles {
+                problem: Some(problem.to_string()),
+                unused_defaults: None,
+                password_status: self.password_status(),
+            };
+            (Vec::new(), files)
         };
         let password_method = if self.policy.method_enabled("password") {
             self.password_method().await?
@@ -323,14 +364,7 @@ impl AuthContext {
         }
 
         if methods.is_empty() {
-            let password_status = if self.policy.batch_mode {
-                "disabled by BatchMode"
-            } else if !self.policy.password_authentication {
-                "disabled by PasswordAuthentication"
-            } else {
-                "not available, because nobody can be asked"
-            };
-            let error = self.authentication_exhausted_error(password_status);
+            let error = self.nothing_to_offer(key_files);
             return Err(anyhow::Error::new(match skipped {
                 Some((methods, reason)) => SshError::with_skipped(error, &methods, reason),
                 None => error,
@@ -341,6 +375,11 @@ impl AuthContext {
                 methods: names,
                 reason,
             });
+        }
+        if !publickey_methods.is_empty()
+            && (key_files.problem.is_some() || key_files.unused_defaults.is_some())
+        {
+            methods.push(AuthMethod::KeyFiles(key_files));
         }
 
         Ok(AuthMethod::with_methods(methods))
@@ -417,11 +456,9 @@ impl AuthContext {
         )))
     }
 
-    async fn prepare_identity(
-        &self,
-        path: &Path,
-        required: bool,
-    ) -> Result<Option<PreparedIdentity>> {
+    /// Read what is known about a key without its passphrase. `None` if there is
+    /// neither the file nor `FILE.pub`.
+    async fn prepare_identity(&self, path: &Path) -> Option<PreparedIdentity> {
         let unresolved = |path: PathBuf| PreparedIdentity {
             path,
             agent_public_path: None,
@@ -439,144 +476,155 @@ impl AuthContext {
                 // particular, IdentitiesOnly=yes must still allow that one
                 // listed public identity instead of suppressing the agent
                 // altogether.
-                let mut companion = path.as_os_str().to_os_string();
-                companion.push(".pub");
-                let companion = PathBuf::from(companion);
-                let Ok(canonical_companion) = companion.canonicalize() else {
-                    if required {
-                        log_warning_once!(
-                            "Identity file '{}' is not accessible; later authentication methods will still be tried",
-                            path.display()
-                        );
-                        return Ok(Some(unresolved(path.to_path_buf())));
-                    }
-                    return Ok(None);
-                };
-                if !canonical_companion.is_file() {
-                    if required {
-                        log_warning_once!(
-                            "Identity file '{}' is not accessible; later authentication methods will still be tried",
-                            path.display()
-                        );
-                        return Ok(Some(unresolved(path.to_path_buf())));
-                    }
-                    return Ok(None);
-                }
-                let Ok(public_key) = russh::keys::load_public_key(&canonical_companion) else {
-                    if required {
-                        log_warning_once!(
-                            "Identity file '{}' is not accessible and its public companion is invalid; later authentication methods will still be tried",
-                            path.display()
-                        );
-                        return Ok(Some(unresolved(path.to_path_buf())));
-                    }
-                    return Ok(None);
-                };
-                return Ok(Some(PreparedIdentity {
+                let companion = with_suffix(path, ".pub").canonicalize().ok()?;
+                let public_key = russh::keys::load_public_key(&companion).ok()?;
+                return Some(PreparedIdentity {
                     path: path.to_path_buf(),
-                    agent_public_path: Some(canonical_companion),
+                    agent_public_path: Some(companion),
                     algorithm: Some(public_key.algorithm()),
                     public_key: Some(public_key.key_data().clone()),
-                }));
+                });
             }
         };
 
         if let Ok(public_key) = russh::keys::load_public_key(&canonical_path) {
-            return Ok(Some(PreparedIdentity {
+            return Some(PreparedIdentity {
                 agent_public_path: Some(canonical_path.clone()),
                 path: canonical_path,
                 algorithm: Some(public_key.algorithm()),
                 public_key: Some(public_key.key_data().clone()),
-            }));
+            });
         }
 
-        let key_contents = match tokio::fs::read_to_string(&canonical_path).await {
-            Ok(contents) => Zeroizing::new(contents),
-            Err(error) if required => {
-                log_warning_once!(
-                    "Identity file '{}' could not be read ({error}); later authentication methods will still be tried",
-                    canonical_path.display()
-                );
-                return Ok(Some(unresolved(canonical_path)));
+        let companion_key = || {
+            let public_key = russh::keys::load_public_key(with_suffix(&canonical_path, ".pub"));
+            match public_key {
+                Ok(key) => (Some(key.algorithm()), Some(key.key_data().clone())),
+                Err(_) => (None, None),
             }
-            Err(_) => return Ok(None),
         };
-        // Only the OpenSSH format shows the public half of an encrypted key.
-        let key = match russh::keys::PrivateKey::from_openssh(key_contents.as_bytes()) {
-            Ok(key) => Ok(key),
-            Err(_) => super::private_key::decode(key_contents, None).await,
-        };
-        let (algorithm, public_key) = match key {
-            Ok(key) => (
-                Some(key.algorithm()),
-                Some(key.public_key().key_data().clone()),
-            ),
-            Err(_) => {
-                let mut companion = canonical_path.as_os_str().to_os_string();
-                companion.push(".pub");
-                match russh::keys::load_public_key(PathBuf::from(companion)) {
-                    Ok(public_key) => (
-                        Some(public_key.algorithm()),
-                        Some(public_key.key_data().clone()),
+        let (algorithm, public_key) = match tokio::fs::read_to_string(&canonical_path).await {
+            Ok(contents) => {
+                let contents = Zeroizing::new(contents);
+                // Only the OpenSSH format shows the public half of an encrypted key.
+                let key = match russh::keys::PrivateKey::from_openssh(contents.as_bytes()) {
+                    Ok(key) => Ok(key),
+                    Err(_) => super::private_key::decode(contents, None).await,
+                };
+                match key {
+                    Ok(key) => (
+                        Some(key.algorithm()),
+                        Some(key.public_key().key_data().clone()),
                     ),
-                    Err(_) => (None, None),
+                    Err(_) => companion_key(),
                 }
             }
+            // The login says why the file cannot be read, if it needs it.
+            Err(_) => companion_key(),
         };
-
-        Ok(Some(PreparedIdentity {
-            path: canonical_path,
-            agent_public_path: None,
+        Some(PreparedIdentity {
             algorithm,
             public_key,
-        }))
+            ..unresolved(canonical_path)
+        })
     }
 
-    async fn publickey_methods(&self) -> Result<Vec<AuthMethod>> {
-        let mut configured = Vec::new();
-        if let Some(path) = self.key_path.as_deref()
-            && let Some(identity) = self.prepare_identity(path, true).await?
-        {
-            configured.push(identity);
-        }
+    /// The key that the configuration file of bssh, or the caller, names.
+    fn configured_key_path(&self) -> Option<&Path> {
+        let path = self.key_path.as_deref()?;
+        let is_option = |file: &PathBuf| file == path;
+        (!self.policy.cli_identity_files.iter().any(is_option)).then_some(path)
+    }
+
+    /// The methods with keys, and what a failed login says about the files.
+    async fn publickey_methods(&self) -> Result<(Vec<AuthMethod>, KeyFiles)> {
+        let mut configured: Vec<PreparedIdentity> = Vec::new();
+        // The files as a failed login names them.
+        let mut named = Vec::new();
+        // As in OpenSSH, the usual files count only if no other one is named. A
+        // jump host also gets the keys of the destination. In OpenSSH it does not,
+        // so these do not keep it from its usual ones.
+        let mut replaces_defaults = false;
+        let mut names_file = false;
+
         for path in &self.policy.cli_identity_files {
-            if let Some(identity) = self.prepare_identity(path, true).await?
-                && !configured
-                    .iter()
-                    .any(|candidate: &PreparedIdentity| candidate.path == identity.path)
-            {
-                configured.push(identity);
+            let Some(identity) = self.prepare_identity(path).await else {
+                // As in OpenSSH, this one does not count as named.
+                let reason = path.metadata().err().map_or_else(
+                    || "Not a regular file".to_string(),
+                    |error| system_message(&error),
+                );
+                write_warning_line_once(&format!(
+                    "Warning: Identity file {} not accessible: {reason}.",
+                    escape_path(path)
+                ));
+                continue;
+            };
+            names_file = true;
+            replaces_defaults |= !self.is_jump_host;
+            add_identity(&mut configured, &mut named, path, identity);
+        }
+        if let Some(path) = self.configured_key_path() {
+            names_file = true;
+            replaces_defaults |= !self.is_jump_host || self.has_own_key;
+            match self.prepare_identity(path).await {
+                Some(identity) => add_identity(&mut configured, &mut named, path, identity),
+                None => {
+                    log_warning_once!("Identity file '{}' is not accessible", escape_path(path));
+                    named.push(missing_file(path));
+                }
             }
         }
         let explicit_identity_count = configured.len();
-        for path in &self.policy.identity_files {
-            if let Some(identity) = self.prepare_identity(path, false).await?
-                && !configured
-                    .iter()
-                    .any(|candidate: &PreparedIdentity| candidate.path == identity.path)
-            {
-                configured.push(identity);
+        for (index, path) in self.policy.identity_files.iter().enumerate() {
+            names_file = true;
+            replaces_defaults |= index >= self.policy.passed_on_identity_files;
+            match self.prepare_identity(path).await {
+                Some(identity) => add_identity(&mut configured, &mut named, path, identity),
+                None => named.push(missing_file(path)),
             }
         }
+        replaces_defaults |= self.policy.identities_only && names_file;
 
         let mut defaults = Vec::new();
-        // As in OpenSSH, the usual files are also the ones of `IdentitiesOnly` if
-        // nothing names another one.
-        let names_files = self.key_path.is_some()
-            || !self.policy.cli_identity_files.is_empty()
-            || !self.policy.identity_files.is_empty();
-        if !(self.policy.identities_only && names_files) && !self.policy.identity_file_none {
-            for path in self.default_key_paths() {
-                if let Some(identity) = self.prepare_identity(&path, false).await?
-                    && !configured
-                        .iter()
-                        .chain(defaults.iter())
-                        .any(|candidate: &PreparedIdentity| candidate.path == identity.path)
-                {
-                    defaults.push(identity);
+        let mut unused_defaults = Vec::new();
+        for path in self.default_key_paths() {
+            let is_known = |identities: &[PreparedIdentity], path: &Path| {
+                identities.iter().any(|known| known.path == path)
+            };
+            if replaces_defaults {
+                let real_path = path.canonicalize();
+                if real_path.is_ok_and(|real| real.is_file() && !is_known(&configured, &real)) {
+                    unused_defaults.push(escape_path(&path).into_owned());
                 }
+            } else if !self.policy.identity_file_none
+                && let Some(identity) = self.prepare_identity(&path).await
+                && !is_known(&configured, &identity.path)
+                && !is_known(&defaults, &identity.path)
+            {
+                defaults.push(identity);
             }
         }
+        let problem = if !configured.is_empty() || !defaults.is_empty() {
+            None
+        } else if !named.is_empty() {
+            Some(format!("none can be used: {}", named.join(", ")))
+        } else if self.policy.identity_file_none {
+            Some("not used, because of IdentityFile none".to_string())
+        } else {
+            Some(format!(
+                "no key is named, and ~/.ssh has none of {}",
+                DEFAULT_KEY_FILES.join(", ")
+            ))
+        };
+        let key_files = KeyFiles {
+            problem,
+            unused_defaults: (!unused_defaults.is_empty()).then(|| UnusedDefaults {
+                named: named.join(", "),
+                defaults: unused_defaults.join(", "),
+            }),
+            password_status: self.password_status(),
+        };
 
         let all_identities = configured.iter().chain(defaults.iter()).collect::<Vec<_>>();
         let mut certificates_by_identity = vec![Vec::<PathBuf>::new(); all_identities.len()];
@@ -589,10 +637,6 @@ impl AuthContext {
         let use_keychain = self.use_keychain || self.policy.use_keychain;
         #[cfg(not(target_os = "macos"))]
         let use_keychain = false;
-        #[cfg(not(target_os = "windows"))]
-        let agent_available = self.use_agent || std::env::var_os("SSH_AUTH_SOCK").is_some();
-        #[cfg(target_os = "windows")]
-        let agent_available = false;
         let mut explicit_certificates = Vec::new();
         for certificate_path in &self.policy.certificate_files {
             // As in OpenSSH, the login goes on without it.
@@ -711,7 +755,7 @@ impl AuthContext {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if agent_available && !self.policy.identities_only {
+            if self.has_agent() && !self.policy.identities_only {
                 methods.push(AuthMethod::with_agent_policy(accepted.clone()));
             }
         }
@@ -721,15 +765,11 @@ impl AuthContext {
             &defaults,
             &certificates_by_identity[configured.len()..],
         );
-        Ok(methods)
+        Ok((methods, key_files))
     }
 
     fn automatic_certificate_paths(identity_path: &Path) -> [PathBuf; 2] {
-        let mut certificate = identity_path.as_os_str().to_os_string();
-        certificate.push("-cert.pub");
-        let mut public = identity_path.as_os_str().to_os_string();
-        public.push(".pub");
-        [PathBuf::from(certificate), PathBuf::from(public)]
+        ["-cert.pub", ".pub"].map(|suffix| with_suffix(identity_path, suffix))
     }
 
     fn append_identity_methods(
@@ -752,7 +792,7 @@ impl AuthContext {
         for (identity, certificate_paths) in identities.iter().zip(certificates) {
             #[cfg(not(target_os = "windows"))]
             if let Some(public_path) = &identity.agent_public_path {
-                if self.use_agent || std::env::var_os("SSH_AUTH_SOCK").is_some() {
+                if self.has_agent() {
                     for certificate_path in certificate_paths {
                         methods.push(AuthMethod::with_agent_certificate_file(
                             certificate_path,
@@ -818,6 +858,35 @@ impl AuthContext {
         let ssh_dir = home_dir.join(".ssh");
         DEFAULT_KEY_FILES.map(|name| ssh_dir.join(name)).to_vec()
     }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    path.into()
+}
+
+/// Whether `path`, which `-i` gives, names a key. OpenSSH goes on as if the option
+/// were not there if the file is missing.
+pub fn is_accessible_identity(path: &Path) -> bool {
+    path.exists() || with_suffix(path, ".pub").exists()
+}
+
+fn missing_file(path: &Path) -> String {
+    format!("{} (not accessible)", escape_path(path))
+}
+
+fn add_identity(
+    identities: &mut Vec<PreparedIdentity>,
+    named: &mut Vec<String>,
+    path: &Path,
+    identity: PreparedIdentity,
+) {
+    if identities.iter().any(|known| known.path == identity.path) {
+        return;
+    }
+    named.push(escape_path(path).into_owned());
+    identities.push(identity);
 }
 
 #[cfg(test)]
@@ -1222,7 +1291,7 @@ mod tests {
             .determine_method()
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Permission denied"));
+        assert!(error.to_string().contains("no key to offer"), "{error}");
     }
 
     #[tokio::test]
@@ -1644,10 +1713,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            method_names(auth),
-            ["key:missing-key", "key:malformed-key", "key:valid-key"]
-        );
+        assert_eq!(method_names(auth), ["key:malformed-key", "key:valid-key"]);
     }
 
     #[cfg(not(target_os = "windows"))]

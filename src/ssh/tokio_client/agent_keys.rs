@@ -42,47 +42,51 @@ use super::authentication::{
 use super::login_prompt::{AUTH_PROMPT_TIMEOUT, confirm};
 use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_path;
-use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent};
+use crate::ssh::ssh_config::{AddKeysMode, AddKeysToAgent, IdentityAgent};
+
+/// Keys, each with the socket of an agent. The hosts of a run may have different ones.
+type KeysOfAgents = LazyLock<Mutex<HashSet<(Option<PathBuf>, KeyData)>>>;
 
 /// Public keys this process has already tried to add. The first attempt
 /// decides the constraints, also when it failed or was declined.
-static ATTEMPTED: LazyLock<Mutex<HashSet<KeyData>>> = LazyLock::new(Mutex::default);
+static ATTEMPTED: KeysOfAgents = LazyLock::new(Mutex::default);
 
 /// Claim the single add attempt for `key`. The lock covers only the insertion,
 /// so parallel connections never wait for each other's agent or prompt.
-fn claim_attempt(key: &KeyData) -> bool {
+fn claim_attempt(agent: &IdentityAgent, key: &KeyData) -> bool {
     ATTEMPTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.clone())
+        .insert((agent.socket(), key.clone()))
 }
 
 /// Keys the agent has listed to this process. All listed keys count, not only
 /// the one looked up: a question about one key also blocks the lookup of the
 /// next one.
-static HELD: LazyLock<Mutex<HashSet<KeyData>>> = LazyLock::new(Mutex::default);
+static HELD: KeysOfAgents = LazyLock::new(Mutex::default);
 
 /// Remember the plain keys of one agent listing.
-pub(super) fn remember_listed(identities: &[AgentIdentity]) {
+pub(super) fn remember_listed(agent: &IdentityAgent, identities: &[AgentIdentity]) {
+    let socket = agent.socket();
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     held.extend(identities.iter().filter_map(|identity| match identity {
-        AgentIdentity::PublicKey { key, .. } => Some(key.key_data().clone()),
+        AgentIdentity::PublicKey { key, .. } => Some((socket.clone(), key.key_data().clone())),
         AgentIdentity::Certificate { .. } => None,
     }));
 }
 
 /// Forget a key that the latest listing did not contain, for example because its
 /// lifetime ended, so that a silent agent does not withhold its file.
-fn forget_listed(key: &KeyData) {
+fn forget_listed(agent: &IdentityAgent, key: &KeyData) {
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(key);
+        .remove(&(agent.socket(), key.clone()));
 }
 
-fn was_listed(key: &KeyData) -> bool {
+fn was_listed(agent: &IdentityAgent, key: &KeyData) -> bool {
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(key)
+        .contains(&(agent.socket(), key.clone()))
 }
 
 /// A pending request to add one private key to the agent.
@@ -95,6 +99,7 @@ pub(super) struct AddToAgent {
     /// Proof of the SSH session. Without it the agent takes the connection for
     /// a local `ssh-add` and lets it replace a destination-constrained copy.
     pub(super) binding: Option<AgentSessionBinding>,
+    pub(super) agent: IdentityAgent,
 }
 
 impl AddToAgent {
@@ -109,12 +114,12 @@ impl AddToAgent {
             tracing::debug!("Not adding key '{path}' to the agent: BatchMode disables the prompt");
             return;
         }
-        if !claim_attempt(key.public_key().key_data()) {
+        if !claim_attempt(&self.agent, key.public_key().key_data()) {
             tracing::debug!("Key '{path}' was already offered to the agent by this process");
             return;
         }
         // Connecting first avoids a question whose answer cannot matter.
-        let mut agent = match connect_agent().await {
+        let mut agent = match connect_agent(&self.agent).await {
             Ok(agent) => agent,
             Err(error) => {
                 tracing::debug!("Not adding key '{path}' to the agent: {error}");
@@ -220,6 +225,30 @@ where
     }
 }
 
+/// The plain keys that the agent holds. `None` if it does not answer.
+pub(super) async fn held_keys<H: Handler>(
+    handle: &Handle<H>,
+    history: &mut AgentHistory,
+) -> Option<HashSet<KeyData>> {
+    match list_identities(handle, history).await {
+        Ok((_, identities)) => Some(
+            identities
+                .into_iter()
+                .filter_map(|identity| match identity {
+                    AgentIdentity::PublicKey { key, .. } => Some(key.key_data().clone()),
+                    AgentIdentity::Certificate { .. } => None,
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            // Not noted: a question for another host may keep it busy, and
+            // `find_agent_copy` waits for that.
+            tracing::debug!("The keys of the agent are not known: {error}");
+            None
+        }
+    }
+}
+
 /// Result of looking for a configured identity in the agent.
 pub(super) enum AgentCopy {
     /// The agent holds the private key; the connection is ready to sign.
@@ -245,12 +274,12 @@ pub(super) async fn find_agent_copy<H: Handler>(
     public_key: &KeyData,
     history: &mut AgentHistory,
 ) -> AgentCopy {
-    if history.unresponsive && !was_listed(public_key) {
+    if history.unresponsive && !was_listed(&history.agent, public_key) {
         return AgentCopy::Unavailable;
     }
     let started = Instant::now();
     loop {
-        let error = match list_identities(handle).await {
+        let error = match list_identities(handle, history).await {
             Ok((agent, identities)) => {
                 history.unresponsive = false;
                 let identity = identities.into_iter().find(|identity| {
@@ -259,14 +288,14 @@ pub(super) async fn find_agent_copy<H: Handler>(
                 return if let Some(identity) = identity {
                     AgentCopy::Held(agent, Box::new(identity))
                 } else {
-                    forget_listed(public_key);
+                    forget_listed(&history.agent, public_key);
                     AgentCopy::NotHeld
                 };
             }
             Err(error) => error,
         };
         let timed_out = matches!(error, super::Error::AgentOperationTimeout { .. });
-        if !timed_out || !was_listed(public_key) {
+        if !timed_out || !was_listed(&history.agent, public_key) {
             tracing::debug!("Agent not usable for a configured identity: {error}");
             history.unresponsive |= timed_out;
             return AgentCopy::Unavailable;
@@ -281,8 +310,9 @@ pub(super) async fn find_agent_copy<H: Handler>(
 
 async fn list_identities<H: Handler>(
     handle: &Handle<H>,
+    history: &mut AgentHistory,
 ) -> Result<(AgentClient<UnixStream>, Vec<AgentIdentity>), super::Error> {
-    let mut agent = connect_bound_agent(handle).await?;
+    let mut agent = connect_bound_agent(handle, history).await?;
     let identities = bounded_agent_setup_operation("request identities", async {
         agent
             .request_identities()
@@ -290,7 +320,8 @@ async fn list_identities<H: Handler>(
             .map_err(|_| super::Error::AgentRequestIdentitiesFailed)
     })
     .await?;
-    remember_listed(&identities);
+    remember_listed(&history.agent, &identities);
+    history.is_empty = identities.is_empty();
     Ok((agent, identities))
 }
 
@@ -311,9 +342,10 @@ mod tests {
     #[test]
     fn a_public_key_is_claimed_once_under_contention() {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let agent = IdentityAgent::Socket("/one".into());
         let claims = std::thread::scope(|scope| {
             let threads = (0..16)
-                .map(|_| scope.spawn(|| claim_attempt(key.public_key().key_data())))
+                .map(|_| scope.spawn(|| claim_attempt(&agent, key.public_key().key_data())))
                 .collect::<Vec<_>>();
             threads
                 .into_iter()
@@ -322,6 +354,8 @@ mod tests {
                 .count()
         });
         assert_eq!(claims, 1);
+        let other = IdentityAgent::Socket("/other".into());
+        assert!(claim_attempt(&other, key.public_key().key_data()));
     }
 
     #[test]
@@ -332,11 +366,12 @@ mod tests {
             key,
             comment: String::new(),
         });
-        remember_listed(&listing);
-        assert!(keys.iter().all(|key| was_listed(key.key_data())));
-        forget_listed(keys[0].key_data());
-        assert!(!was_listed(keys[0].key_data()));
-        assert!(was_listed(keys[1].key_data()));
+        let agent = IdentityAgent::Socket("/one".into());
+        remember_listed(&agent, &listing);
+        assert!(keys.iter().all(|key| was_listed(&agent, key.key_data())));
+        forget_listed(&agent, keys[0].key_data());
+        assert!(!was_listed(&agent, keys[0].key_data()));
+        assert!(was_listed(&agent, keys[1].key_data()));
     }
 
     /// The request must stay byte-identical to russh's for every key type.
