@@ -1778,9 +1778,9 @@ clusters:
 
 A cluster only overrides the settings that its `interactive` block has.
 
-The prompt format is for the lines that bssh reads. `{node}` is the user and the host, and `{pwd}` is the directory of the remote shell, also after `cd`. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. Control characters in the values are escaped. With one host at a terminal, the remote shell shows its own prompt.
+The prompt format is for the lines that bssh reads. `{node}` is the user and the host, and `{pwd}` is the directory of the remote shell, also after `cd`. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. Control characters and invisible characters in the values are escaped. The format can have colors, such as `"\e[32m{host}\e[0m> "` in `config.yaml`, and line breaks, and its other control characters are escaped. With one host at a terminal, the remote shell shows its own prompt.
 
-For `work_dir` and `--work-dir`, bssh sends a `cd` with this text to each shell as its first line, so names with spaces need quotes for the remote shell.
+For `work_dir` and `--work-dir`, bssh sends a `cd` to each shell as its first line. The shell replaces `~` at the start and variables such as `$USER`, and every other character is a part of the name, also spaces and quotes. A name with control characters is an error. A program that runs instead of a shell, or a login script that reads input, gets the line as if it was typed.
 
 With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 

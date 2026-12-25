@@ -1079,11 +1079,11 @@ Connect to a single node instead of multiplexing to all nodes
 .IP "\-\-multiplex"
 Multiplex input across all nodes. This is the default, and wins over default_mode of the configuration file
 .IP "\-\-prompt\-format FORMAT"
-Prompt for the lines that bssh reads, with the variables {node} (user and host), {user}, {host} and {pwd}. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. {pwd} is the directory of the remote shell, also after cd. Control characters in the values are escaped. With one host at a terminal, the remote shell shows its own prompt, and the option gives a warning
+Prompt for the lines that bssh reads, with the variables {node} (user and host), {user}, {host} and {pwd}. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. {pwd} is the directory of the remote shell, also after cd. Control characters and invisible characters in the values are escaped. The format can have colors and line breaks, and its other control characters are escaped. With one host at a terminal, the remote shell shows its own prompt, and the option gives a warning
 .IP "\-\-history\-file PATH"
 History file path for command history (default: ~/.bssh_history). It is for the lines that bssh reads, as the prompt is
 .IP "\-\-work\-dir DIR"
-Initial working directory on remote hosts. bssh sends a cd with this text to each shell as its first line, so names with spaces need quotes for the remote shell
+Initial working directory on remote hosts. bssh sends a cd to each shell as its first line. The shell replaces ~ at the start and variables such as $USER, and every other character is a part of the name, also spaces and quotes. A name with control characters is an error. A program that runs instead of a shell, or a login script that reads input, gets the line as if it was typed
 .PP
 Interactive mode settings can be configured globally or per-cluster in the configuration file.
 CLI arguments override configuration file settings, and a cluster only overrides the global settings that it has itself.

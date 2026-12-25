@@ -37,6 +37,7 @@ use crate::ssh::{
 };
 
 use super::types::{InteractiveCommand, NodeSession};
+use super::work_dir;
 
 /// Total bound for an interactive jump connection when neither
 /// `--connect-timeout` nor any involved ssh_config `ConnectTimeout` is set:
@@ -475,8 +476,7 @@ impl InteractiveCommand {
 
         // Set initial working directory if specified
         if let Some(ref dir) = self.work_dir {
-            // Send cd command to set initial directory
-            let cmd = format!("cd {dir} && pwd\n");
+            let cmd = format!("{} && pwd\n", work_dir::cd_command(dir));
             channel.data(cmd.as_bytes()).await?;
         } else {
             // Get current directory

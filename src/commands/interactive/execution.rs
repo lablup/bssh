@@ -27,6 +27,7 @@ use super::super::interactive_signal::{
     TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
 };
 use super::types::{InteractiveCommand, InteractiveResult};
+use super::work_dir;
 
 /// The first error has the type and the reason, all have been shown.
 fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
@@ -37,6 +38,7 @@ fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
 impl InteractiveCommand {
     /// Main entry point for interactive session execution
     pub async fn execute(mut self) -> Result<InteractiveResult> {
+        self.work_dir = work_dir::check(self.work_dir)?;
         // SSH-compatible shells always use the raw byte-stream runner. Regular
         // bssh interactive sessions retain their traditional line UI fallback.
         // The keys can go to one remote shell only, so several hosts always get
@@ -73,7 +75,8 @@ impl InteractiveCommand {
 
         let mut session_config = self.pty_config.clone();
         // As if the user typed it, with the Enter key of a terminal.
-        session_config.first_input = self.work_dir.as_ref().map(|dir| format!("cd {dir}\r"));
+        let cd = self.work_dir.as_deref().map(work_dir::cd_command);
+        session_config.first_input = cd.map(|command| command + "\r");
         if let Some(policy) = self.session_policy.take() {
             session_config.environment = policy.environment;
             session_config.escape_char = policy.escape_char;
