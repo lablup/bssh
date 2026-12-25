@@ -642,20 +642,21 @@ async fn a_command_can_have_a_terminal() {
     let files = Files::new();
     files.script(
         "home/show",
-        "test -t 0 && test -t 1 && test -t 2 && echo $TERM && stty size\nexec sleep 300",
+        "test -t 0 && test -t 1 && test -t 2 && echo $TERM && stty size\necho ready\nexec sleep 300",
     );
     let server = Server::start_with(files, json!({}));
     let client = connect(&server, USER).await;
     let mut channel = start(&client, true, "./show").await;
     let mut shown = String::new();
-    while !shown.contains("24 80") {
+    // A shell ignores Ctrl+C while it waits for a program that then ends well.
+    while !shown.contains("ready") {
         match within("the output", channel.wait()).await {
             Some(ChannelMsg::Data { data }) => shown += &String::from_utf8_lossy(&data),
             Some(_) => {}
             None => panic!("{shown}"),
         }
     }
-    assert!(shown.starts_with("xterm\r\n"), "{shown}");
+    assert!(shown.starts_with("xterm\r\n24 80\r\n"), "{shown}");
     // Ctrl+C
     channel.data_bytes(&b"\x03"[..]).await.unwrap();
     let (_, _, ends) = end_of(channel).await;
