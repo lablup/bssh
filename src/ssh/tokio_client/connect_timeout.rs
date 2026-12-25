@@ -53,8 +53,8 @@ use russh::client::{Config, Handle, Handler};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::Error;
-use super::read_ahead::ReadAhead;
 use super::server_alive::ServerAlive;
+use crate::shared::read_ahead::ReadAhead;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Stage reported when a carrier TCP connect exceeds its budget.
@@ -63,6 +63,11 @@ pub(crate) const STAGE_TCP_CONNECT: &str = "tcp connect";
 pub(crate) const STAGE_BANNER_EXCHANGE: &str = "banner exchange";
 /// Stage reported when the key exchange did not finish in time.
 pub(crate) const STAGE_KEY_EXCHANGE: &str = "key exchange";
+
+/// The most to read ahead while a write waits. The channel windows allow a server
+/// 2 MiB per channel, so that only a server that ignores them, or fills very many,
+/// gets this far. It then waits until the write is done.
+const MAX_AHEAD: usize = 64 * 1024 * 1024;
 
 /// Budget left for the banner exchange and key exchange after a carrier
 /// connect that took `connect_elapsed` out of a total budget `total`.
@@ -167,7 +172,8 @@ where
     }
     let progress = Arc::new(HandshakeProgress::default());
     let stream = HandshakeStream::new(stream, Arc::clone(&progress));
-    let stream = ReadAhead::new(ServerAlive::new(stream, &config, Arc::clone(&progress)));
+    let stream = ServerAlive::new(stream, &config, Arc::clone(&progress));
+    let stream = ReadAhead::new(stream, || MAX_AHEAD);
     let handshake = russh::client::connect_stream(config, stream, handler);
     let result = match limit {
         None => handshake.await,

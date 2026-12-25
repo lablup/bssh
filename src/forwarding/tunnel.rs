@@ -23,10 +23,11 @@
 //! read, and would otherwise stop the tunnel for good. The end of one direction
 //! is passed on and leaves the other one open.
 
+use crate::ssh::tokio_client::channel_output::ChannelOutput;
 use crate::utils::buffer_pool::global;
 use anyhow::Result;
 use bytes::Bytes;
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf};
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -120,9 +121,28 @@ impl Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let (reader, writer) = ssh_channel.split();
+        let reader = ChannelOutput::new(reader);
+        let result = Self::relay(tcp_stream, reader, &writer, cancel_token).await;
+        // This fails only if the whole connection to the server is gone.
+        if let Err(error) = writer.close().await {
+            debug!("Failed to close SSH channel: {error}");
+        }
+        result
+    }
+
+    /// Like [`Self::run`], but the caller has to close the channel.
+    pub(crate) async fn relay<S>(
+        tcp_stream: S,
+        mut remote_reader: ChannelOutput,
+        remote_writer: &ChannelWriteHalf<russh::client::Msg>,
+        cancel_token: CancellationToken,
+    ) -> Result<TunnelStats>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let stats = TunnelStats::new();
         let (mut local_reader, mut local_writer) = tokio::io::split(tcp_stream);
-        let (mut remote_reader, remote_writer) = ssh_channel.split();
         // Cancelled when the local side gets no more data.
         let delivered = CancellationToken::new();
 
@@ -173,7 +193,8 @@ impl Tunnel {
                     // dropped, as OpenSSH does.
                     ChannelMsg::Data { .. } if delivered.is_cancelled() => {}
                     ChannelMsg::Data { data } => {
-                        if let Err(error) = local_writer.write_all(&data).await {
+                        let written = remote_reader.during(local_writer.write_all(&data)).await;
+                        if let Err(error) = written {
                             stats.error_count.fetch_add(1, Ordering::Relaxed);
                             if is_closed(&error) {
                                 trace!("Local connection closed: {error}");
@@ -219,11 +240,6 @@ impl Tunnel {
         tokio::select! {
             result = relay => result?,
             () = cancel_token.cancelled() => trace!("Tunnel cancelled"),
-        }
-
-        // This fails only if the whole connection to the server is gone.
-        if let Err(error) = remote_writer.close().await {
-            debug!("Failed to close SSH channel: {error}");
         }
 
         // Log final statistics

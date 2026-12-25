@@ -27,6 +27,7 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, si
 use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, OutputFlags, SetArg, Termios};
 
 use crate::utils::interruption::Interruption;
+use crate::utils::socket_file::{self, put_back};
 
 // -------------------------------------------------------------- terminal mode
 
@@ -220,10 +221,7 @@ impl SignalWatch {
             {
                 // Does not wait for the output, unlike leaving the screen.
                 let _ = crossterm::terminal::disable_raw_mode();
-                let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
-                // SAFETY: the default action runs no code of this process.
-                let _ = unsafe { sigaction(*signal, &action) };
-                let _ = raise(*signal);
+                socket_file::end_by(*signal);
             }
             std::thread::sleep(PAUSE);
         }
@@ -279,17 +277,8 @@ impl SignalWatch {
     fn restore(&mut self) -> [bool; WATCHED.len()] {
         let mut restored = [false; WATCHED.len()];
         for (index, previous) in self.previous.iter_mut().enumerate() {
-            let Some(previous) = previous.take() else {
-                continue;
-            };
-            // SAFETY: `previous` was installed before, and `current` is.
-            unsafe {
-                match sigaction(WATCHED[index], &previous) {
-                    Ok(current) if !is_noted(&current) => {
-                        let _ = sigaction(WATCHED[index], &current);
-                    }
-                    result => restored[index] = result.is_ok(),
-                }
+            if let Some(previous) = previous.take() {
+                restored[index] = put_back(WATCHED[index], &previous, is_noted).unwrap_or(false);
             }
         }
         restored
@@ -345,5 +334,13 @@ mod tests {
         set(Signal::SIGHUP, &handler);
         assert_eq!(watch.release(), hangup_caught(false));
         assert!(is_other(set(Signal::SIGHUP, &hangup)));
+
+        // The signal still removes a socket that was made during the prompt.
+        set(Signal::SIGQUIT, &action(SigHandler::SigDfl));
+        let watch = SignalWatch::install(&WATCHED);
+        socket_file::clean_up_after(&[Signal::SIGQUIT]).unwrap();
+        drop(watch);
+        let after = set(Signal::SIGQUIT, &quit);
+        assert!(matches!(after.handler(), SigHandler::Handler(_)) && !is_noted(&after));
     }
 }

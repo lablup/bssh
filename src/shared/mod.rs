@@ -60,6 +60,7 @@
 pub mod auth_types;
 pub mod error;
 pub mod rate_limit;
+pub(crate) mod read_ahead;
 pub mod validation;
 
 // Re-export commonly used items at the module level for convenience

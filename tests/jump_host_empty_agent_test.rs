@@ -20,28 +20,78 @@
 //!
 //! Related: https://github.com/lablup/backend.ai/issues/116
 
-use std::path::PathBuf;
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-/// Test that bssh correctly reports SSH agent status in verbose mode.
-/// This verifies the debug logging is working for the agent identity check.
-#[test]
-fn test_bssh_verbose_shows_agent_status() {
-    // This test verifies that verbose output includes agent-related information
-    // when attempting connections. The actual agent behavior is tested manually
-    // since it requires an SSH agent with no identities.
+#[cfg(unix)]
+#[path = "common/ssh_server.rs"]
+mod ssh_server;
+#[cfg(unix)]
+#[path = "common/terminal.rs"]
+mod terminal;
 
-    let output = Command::new("cargo")
-        .args(["build", "--release"])
-        .output()
-        .expect("Failed to build bssh");
+/// An agent without keys, which counts the requests for them.
+#[cfg(unix)]
+fn start_empty_agent(socket: &std::path::Path) -> Arc<AtomicUsize> {
+    use std::io::{Read as _, Write as _};
 
-    assert!(
-        output.status.success(),
-        "Build should succeed: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    const REQUEST_IDENTITIES: u8 = 11;
+    const NO_IDENTITIES: [u8; 9] = [0, 0, 0, 5, 12, 0, 0, 0, 0];
+    const FAILURE: [u8; 5] = [0, 0, 0, 1, 5];
+
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, count) = (stream.unwrap(), Arc::clone(&count));
+            std::thread::spawn(move || {
+                let mut length = [0; 4];
+                while stream.read_exact(&mut length).is_ok() {
+                    let mut request = vec![0; u32::from_be_bytes(length) as usize];
+                    stream.read_exact(&mut request).unwrap();
+                    let answer = if request[0] == REQUEST_IDENTITIES {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        &NO_IDENTITIES[..]
+                    } else {
+                        &FAILURE
+                    };
+                    stream.write_all(answer).unwrap();
+                }
+            });
+        }
+    });
+    requests
+}
+
+/// With `-v`, bssh tells that the agent has no keys. It then logs in at the jump host
+/// and the destination with the key file.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_bssh_verbose_shows_agent_status() {
+    let (jump_port, _) = ssh_server::start_server("no command", None).await;
+    let (port, log) = ssh_server::start_server("no command", None).await;
+    let mut work = ssh_server::workspace(jump_port, port);
+    // Without `IdentitiesOnly`, so the agent is asked.
+    std::fs::create_dir_all(work.root.join(".ssh")).unwrap();
+    std::fs::rename(work.root.join("id"), work.root.join(".ssh/id_ed25519")).unwrap();
+    work.config(&[("a", jump_port), ("b", port)], "");
+    let socket = work.root.join("agent");
+    let requests = start_empty_agent(&socket);
+    work.agent = Some(socket);
+
+    let (success, output) = work.run(&["-v", "-A", "-J", "a", "b", "both"]).await;
+    assert!(success, "{output}");
+    let requests = requests.load(Ordering::SeqCst);
+    assert!(requests > 0, "{output}");
+    let shown = output.matches("agent contains no identities").count();
+    assert_eq!(shown, requests, "{output}");
+    let log = log.lock().unwrap().clone();
+    assert!(log.contains(&"both".to_string()), "{log:?}");
 }
 
 /// Test that when SSH_AUTH_SOCK is not set, bssh falls back to key files.
@@ -91,30 +141,8 @@ fn test_agent_socket_scenarios() {
 /// When --use-agent is specified but agent has no identities, should fall back.
 #[test]
 fn test_use_agent_flag_with_empty_agent_fallback() {
-    // Build the test binary
-    let build_output = Command::new("cargo")
-        .args(["build"])
-        .output()
-        .expect("Failed to build");
-
-    if !build_output.status.success() {
-        eprintln!(
-            "Build failed: {}",
-            String::from_utf8_lossy(&build_output.stderr)
-        );
-        return;
-    }
-
-    // Get the binary path
-    let binary_path = PathBuf::from("target/debug/bssh");
-    assert!(
-        binary_path.exists(),
-        "Binary should exist at {:?}",
-        binary_path
-    );
-
     // Test that help works (basic sanity check)
-    let help_output = Command::new(&binary_path)
+    let help_output = Command::new(env!("CARGO_BIN_EXE_bssh"))
         .args(["--help"])
         .output()
         .expect("Failed to run help");

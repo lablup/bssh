@@ -73,29 +73,15 @@ mod tests {
         // Clear cache
         GLOBAL_ENV_CACHE.clear();
 
-        // Path with multiple environment variables
-        let test_path = "${HOME}/.ssh/${USER}_config";
+        let expanded = expand_path_internal("${HOME}/.ssh/${USER}_config").unwrap();
 
-        let result = expand_path_internal(test_path);
-        assert!(result.is_ok());
-
-        let expanded = result.unwrap();
-        let path_str = expanded.to_string_lossy();
-
-        // Should not contain unexpanded variables
-        assert!(!path_str.contains("${HOME}"));
-        assert!(!path_str.contains("${USER}"));
-
-        // Should contain actual paths
-        if let Ok(Some(home)) = GLOBAL_ENV_CACHE.get_env_var("HOME") {
-            assert!(path_str.contains(&home));
-        }
-
-        let stats = GLOBAL_ENV_CACHE.stats();
-        println!(
-            "Multi-variable expansion cache stats: hits={}, misses={}",
-            stats.hits, stats.misses
-        );
+        // The cache still has the values. Without a value, `${VAR}` stays as it is.
+        let value = |name: &str| match GLOBAL_ENV_CACHE.get_env_var(name).unwrap() {
+            Some(value) => value,
+            None => format!("${{{name}}}"),
+        };
+        let expected = format!("{}/.ssh/{}_config", value("HOME"), value("USER"));
+        assert_eq!(expanded.to_string_lossy(), expected);
     }
 
     #[test]
