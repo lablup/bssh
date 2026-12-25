@@ -377,6 +377,7 @@ impl PdshCli {
     pub fn to_bssh_cli(&self) -> super::Cli {
         super::Cli {
             forwarding_order: Vec::new(),
+            identity_positions: Vec::new(),
             // Map -w hosts to -H hosts
             hosts: self.hosts.clone().map(|hosts| vec![hosts]),
             // Map -x exclude to --exclude

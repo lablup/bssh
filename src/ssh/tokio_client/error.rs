@@ -233,6 +233,9 @@ pub enum Error {
     CertificateUnusable(String),
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
+    /// Only an encrypted key in a PEM file can turn out so late to be another one.
+    #[error("the private key '{0}' does not belong to the public key '{0}.pub'", escape_path(.path))]
+    KeyMismatch { path: std::path::PathBuf },
     #[error("SSH authentication policy rejected the configured credential: {0}")]
     AuthenticationPolicy(String),
     #[error("SSH identity algorithm is excluded by PubkeyAcceptedAlgorithms: {0}")]
@@ -698,6 +701,7 @@ impl Error {
                 | Self::KeyFileTooOpen { .. }
                 | Self::CertificateUnusable(_)
                 | Self::KeyInvalid(_)
+                | Self::KeyMismatch { .. }
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
                 | Self::KeyPassphraseUnavailable { .. }

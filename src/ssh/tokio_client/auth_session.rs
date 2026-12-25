@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use russh::client::AuthResult;
+use russh::client::{AuthResult, Handle, Handler};
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::ssh_key::{Certificate, HashAlg};
 use russh::{MethodKind, MethodSet};
@@ -63,6 +63,11 @@ pub(super) struct AuthSession {
     accepted_keys: HashSet<KeyData>,
     /// Plain keys that the server has refused since the last partial success.
     refused_keys: HashSet<KeyData>,
+    /// The same for certificates.
+    refused_certificates: Vec<Certificate>,
+    /// The best hash for RSA keys that the server has announced, once it was asked for.
+    /// The inner `None` is a server that announced nothing.
+    best_rsa_hash: Option<Option<Option<HashAlg>>>,
     /// Methods listed in the server's latest answer; `None` before the first.
     offered: Option<MethodSet>,
     /// The user was asked for a password or a keyboard-interactive answer.
@@ -73,6 +78,8 @@ pub(super) struct AuthSession {
     accepted_methods: usize,
     /// `RequiredRSASize` of this host.
     required_rsa_size: u32,
+    /// `NumberOfPasswordPrompts`, which also counts for the passphrase of a key.
+    pub(super) passphrase_attempts: u32,
     /// Why keys were left out, for the error of a login that fails.
     unused_keys: Vec<String>,
     /// Why keys could not even be offered.
@@ -81,6 +88,16 @@ pub(super) struct AuthSession {
     pub(super) has_offered: bool,
     /// There are default keys, but another one is named.
     pub(super) leaves_out_defaults: bool,
+}
+
+/// Without the comment, which an agent keeps apart from the certificate.
+pub(super) fn is_same_certificate(left: &Certificate, right: &Certificate) -> bool {
+    let [left, right] = [left, right].map(|certificate| {
+        let mut certificate = certificate.clone();
+        certificate.set_comment("");
+        certificate
+    });
+    left == right
 }
 
 impl AuthSession {
@@ -94,12 +111,15 @@ impl AuthSession {
             prompter,
             accepted_keys: HashSet::new(),
             refused_keys: HashSet::new(),
+            refused_certificates: Vec::new(),
+            best_rsa_hash: None,
             offered: None,
             prompted: false,
             password_attempts: 0,
             keyboard_interactive_attempts: 0,
             accepted_methods: 0,
             required_rsa_size,
+            passphrase_attempts: 1,
             unused_keys: Vec::new(),
             unusable_keys: Vec::new(),
             has_offered: false,
@@ -160,6 +180,7 @@ impl AuthSession {
         if partial_success {
             self.accepted_methods += 1;
             self.refused_keys.clear();
+            self.refused_certificates.clear();
             AttemptOutcome::Partial { remaining }
         } else {
             AttemptOutcome::Rejected { remaining, reason }
@@ -168,24 +189,46 @@ impl AuthSession {
 
     /// [`Self::record`] for an attempt with the plain `key`.
     pub(super) fn record_key(&mut self, result: AuthResult, key: &KeyData) -> AttemptOutcome {
-        let outcome = self.record_certificate(result, key);
+        let outcome = self.record_signer(result, key);
         if outcome.is_rejected() && !self.is_disconnected() {
             self.refused_keys.insert(key.clone());
         }
         outcome
     }
 
-    /// [`Self::record`] for an attempt with a certificate for `key`.
+    /// [`Self::record`] for an attempt with a certificate.
     pub(super) fn record_certificate(
         &mut self,
         result: AuthResult,
-        key: &KeyData,
+        certificate: &Certificate,
     ) -> AttemptOutcome {
+        let outcome = self.record_signer(result, certificate.public_key());
+        if outcome.is_rejected() && !self.is_disconnected() {
+            self.refused_certificates.push(certificate.clone());
+        }
+        outcome
+    }
+
+    fn record_signer(&mut self, result: AuthResult, key: &KeyData) -> AttemptOutcome {
         let outcome = self.record(result, super::Error::KeyAuthFailed);
         if matches!(outcome, AttemptOutcome::Partial { .. }) {
             self.accepted_keys.insert(key.clone());
         }
         outcome
+    }
+
+    /// The best hash for RSA keys that the server has announced. `None` if it did not
+    /// announce anything, which takes a second to find out, once for each connection.
+    pub(super) async fn best_rsa_hash<H: Handler>(
+        &mut self,
+        handle: &Handle<H>,
+    ) -> Result<Option<Option<HashAlg>>, super::Error> {
+        if let Some(known) = self.best_rsa_hash {
+            return Ok(known);
+        }
+        let best = handle.best_supported_rsa_hash().await?;
+        self.best_rsa_hash = Some(best);
+        Ok(best)
     }
 
     /// Refuse an RSA key that is smaller than this host may use.
@@ -220,6 +263,11 @@ impl AuthSession {
 
     pub(super) fn is_refused(&self, key: &KeyData) -> bool {
         self.refused_keys.contains(key)
+    }
+
+    pub(super) fn is_refused_certificate(&self, certificate: &Certificate) -> bool {
+        let mut refused = self.refused_certificates.iter();
+        refused.any(|refused| is_same_certificate(refused, certificate))
     }
 
     /// Whether the server has answered any attempt yet.

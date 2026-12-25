@@ -43,18 +43,19 @@ const MAX_USERNAME_LENGTH: usize = 256;
 /// Maximum hostname length per RFC 1035
 const MAX_HOSTNAME_LENGTH: usize = 253;
 
-/// The keys in `~/.ssh` that are tried without a setting, in this order.
+/// The keys in `~/.ssh` that are tried without a setting, in this order, which is that
+/// of OpenSSH. It has no `id_dsa` any more.
 ///
 /// OpenSSH also tries the FIDO `*_sk` defaults; they are skipped before any prompt
 /// when no SecurityKeyProvider is usable.
 pub(crate) const DEFAULT_KEY_FILES: [&str; 7] = [
-    "id_ed25519",
-    "id_ed25519_sk",
     "id_rsa",
     "id_ecdsa",
     "id_ecdsa_sk",
-    "id_dsa",
+    "id_ed25519",
+    "id_ed25519_sk",
     "id_mldsa44_ed25519",
+    "id_dsa",
 ];
 
 struct PreparedIdentity {
@@ -63,6 +64,17 @@ struct PreparedIdentity {
     algorithm: Option<russh::keys::ssh_key::Algorithm>,
     public_key: Option<russh::keys::ssh_key::public::KeyData>,
 }
+
+/// Where the name of a key file is from.
+enum NamedFile<'a> {
+    /// `-i`
+    Option(&'a PathBuf),
+    /// The configuration file of bssh, or the caller.
+    KeyPath(&'a Path),
+    /// `IdentityFile`, with its place in the policy.
+    Config((usize, &'a PathBuf)),
+}
+
 /// Context for determining SSH authentication method.
 ///
 /// This structure encapsulates all parameters needed to determine the appropriate
@@ -228,9 +240,10 @@ impl AuthContext {
     /// Determine the appropriate authentication method based on the context.
     ///
     /// The plan follows `PreferredAuthentications`, by default:
-    /// 1. Public keys: certificates, the specified and configured key files, the
-    ///    SSH agent, then the default key files (~/.ssh/id_ed25519, etc.) if no
-    ///    other one is named
+    /// 1. Public keys: each `CertificateFile`, the SSH agent, the specified and
+    ///    configured key files, or the default key files (~/.ssh/id_rsa, etc.) if none
+    ///    is named. During the login, the files whose key the agent holds move before
+    ///    its other keys
     /// 2. Keyboard-interactive prompts
     /// 3. Password
     ///
@@ -313,8 +326,8 @@ impl AuthContext {
             let problem = "not used, because PubkeyAuthentication or PreferredAuthentications excludes publickey";
             let files = KeyFiles {
                 problem: Some(problem.to_string()),
-                unused_defaults: None,
                 password_status: self.password_status(),
+                ..Default::default()
             };
             (Vec::new(), files)
         };
@@ -376,9 +389,7 @@ impl AuthContext {
                 reason,
             });
         }
-        if !publickey_methods.is_empty()
-            && (key_files.problem.is_some() || key_files.unused_defaults.is_some())
-        {
+        if !publickey_methods.is_empty() {
             methods.push(AuthMethod::KeyFiles(key_files));
         }
 
@@ -547,8 +558,31 @@ impl AuthContext {
         let mut replaces_defaults = false;
         let mut names_file = false;
 
-        for path in &self.policy.cli_identity_files {
-            let Some(identity) = self.prepare_identity(path).await else {
+        let mut files = self.policy.identity_files.iter().enumerate();
+        let options = self.policy.cli_identity_files.iter().enumerate();
+        let key_path = self.configured_key_path().map(NamedFile::KeyPath);
+        let mut sources = Vec::new();
+        for (index, path) in options {
+            let positions = &self.policy.cli_identity_positions;
+            let position = positions.get(index).copied().unwrap_or_default();
+            let before = position.saturating_sub(self.policy.identity_files.len() - files.len());
+            sources.extend(files.by_ref().take(before).map(NamedFile::Config));
+            sources.push(NamedFile::Option(path));
+        }
+        sources.extend(key_path);
+        sources.extend(files.map(NamedFile::Config));
+
+        for source in sources {
+            let (path, replaces) = match source {
+                NamedFile::Option(path) => (path.as_path(), !self.is_jump_host),
+                NamedFile::KeyPath(path) => (path, !self.is_jump_host || self.has_own_key),
+                NamedFile::Config((index, path)) => (
+                    path.as_path(),
+                    index >= self.policy.passed_on_identity_files,
+                ),
+            };
+            let identity = self.prepare_identity(path).await;
+            if identity.is_none() && matches!(source, NamedFile::Option(_)) {
                 // As in OpenSSH, this one does not count as named.
                 let reason = path.metadata().err().map_or_else(
                     || "Not a regular file".to_string(),
@@ -559,29 +593,20 @@ impl AuthContext {
                     escape_path(path)
                 ));
                 continue;
-            };
+            }
             names_file = true;
-            replaces_defaults |= !self.is_jump_host;
-            add_identity(&mut configured, &mut named, path, identity);
-        }
-        if let Some(path) = self.configured_key_path() {
-            names_file = true;
-            replaces_defaults |= !self.is_jump_host || self.has_own_key;
-            match self.prepare_identity(path).await {
+            replaces_defaults |= replaces;
+            match identity {
                 Some(identity) => add_identity(&mut configured, &mut named, path, identity),
                 None => {
-                    log_warning_once!("Identity file '{}' is not accessible", escape_path(path));
+                    if matches!(source, NamedFile::KeyPath(_)) {
+                        log_warning_once!(
+                            "Identity file '{}' is not accessible",
+                            escape_path(path)
+                        );
+                    }
                     named.push(missing_file(path));
                 }
-            }
-        }
-        let explicit_identity_count = configured.len();
-        for (index, path) in self.policy.identity_files.iter().enumerate() {
-            names_file = true;
-            replaces_defaults |= index >= self.policy.passed_on_identity_files;
-            match self.prepare_identity(path).await {
-                Some(identity) => add_identity(&mut configured, &mut named, path, identity),
-                None => named.push(missing_file(path)),
             }
         }
         replaces_defaults |= self.policy.identities_only && names_file;
@@ -617,7 +642,9 @@ impl AuthContext {
                 DEFAULT_KEY_FILES.join(", ")
             ))
         };
-        let key_files = KeyFiles {
+        let mut key_files = KeyFiles {
+            certificates: 0,
+            passphrase_attempts: self.policy.number_of_password_prompts,
             problem,
             unused_defaults: (!unused_defaults.is_empty()).then(|| UnusedDefaults {
                 named: named.join(", "),
@@ -715,12 +742,14 @@ impl AuthContext {
 
         // OpenSSH automatically considers a certificate stored next to an
         // identity as either `<identity>-cert.pub` or a certificate-valued
-        // `<identity>.pub`. Plain public-key companions are ignored here.
+        // `<identity>.pub`, unless one is named. Plain public-key companions are
+        // ignored here.
         for (index, identity) in all_identities.iter().enumerate() {
+            if !self.policy.certificate_files.is_empty() {
+                break;
+            }
             for certificate_path in Self::automatic_certificate_paths(&identity.path) {
-                if self.policy.certificate_files.contains(&certificate_path)
-                    || certificates_by_identity[index].contains(&certificate_path)
-                {
+                if certificates_by_identity[index].contains(&certificate_path) {
                     continue;
                 }
                 let Ok(certificate) = russh::keys::load_openssh_certificate(&certificate_path)
@@ -739,32 +768,17 @@ impl AuthContext {
             }
         }
 
-        // OpenSSH places every explicitly configured CertificateFile before
-        // IdentityFile and ambient-agent candidates, preserving declaration order.
+        // The order of OpenSSH for keys that the agent does not hold. The login moves
+        // the ones that it holds between the certificates and its other keys.
+        key_files.certificates = explicit_certificates.len();
         let mut methods = explicit_certificates;
-        self.append_identity_methods(
-            &mut methods,
-            &configured[..explicit_identity_count],
-            &certificates_by_identity[..explicit_identity_count],
-        );
-        self.append_identity_methods(
-            &mut methods,
-            &configured[explicit_identity_count..],
-            &certificates_by_identity[explicit_identity_count..configured.len()],
-        );
-
         #[cfg(not(target_os = "windows"))]
         {
             if self.has_agent() && !self.policy.identities_only {
-                methods.push(AuthMethod::with_agent_policy(accepted.clone()));
+                methods.push(AuthMethod::with_agent_policy(accepted));
             }
         }
-
-        self.append_identity_methods(
-            &mut methods,
-            &defaults,
-            &certificates_by_identity[configured.len()..],
-        );
+        self.append_identity_methods(&mut methods, &all_identities, &certificates_by_identity);
         Ok((methods, key_files))
     }
 
@@ -775,7 +789,7 @@ impl AuthContext {
     fn append_identity_methods(
         &self,
         methods: &mut Vec<AuthMethod>,
-        identities: &[PreparedIdentity],
+        identities: &[&PreparedIdentity],
         certificates: &[Vec<PathBuf>],
     ) {
         let accepted = self
@@ -790,36 +804,48 @@ impl AuthContext {
         let allow_passphrase_prompt = !self.policy.batch_mode;
 
         for (identity, certificate_paths) in identities.iter().zip(certificates) {
+            // For OpenSSH, a certificate in `<identity>.pub` is the identity.
+            let is_identity = |path: &PathBuf| *path == with_suffix(&identity.path, ".pub");
             #[cfg(not(target_os = "windows"))]
             if let Some(public_path) = &identity.agent_public_path {
                 if self.has_agent() {
-                    for certificate_path in certificate_paths {
-                        methods.push(AuthMethod::with_agent_certificate_file(
-                            certificate_path,
-                            accepted.clone(),
-                        ));
-                    }
+                    let certificate = |path: &PathBuf| {
+                        AuthMethod::with_agent_certificate_file(path, accepted.clone())
+                    };
+                    let paths = certificate_paths.iter();
+                    methods.extend(
+                        paths
+                            .clone()
+                            .filter(|path| is_identity(path))
+                            .map(certificate),
+                    );
                     methods.push(AuthMethod::with_agent_public_key_file(
                         public_path,
                         accepted.clone(),
                     ));
+                    methods.extend(paths.filter(|path| !is_identity(path)).map(certificate));
                 }
                 continue;
             }
 
-            for certificate_path in certificate_paths {
-                methods.push(
-                    AuthMethod::with_configured_certificate_file(
-                        &identity.path,
-                        certificate_path,
-                        accepted.clone(),
-                        allow_passphrase_prompt,
-                        use_keychain,
-                        self.policy.security_key_provider.clone(),
-                    )
-                    .with_add_keys_to_agent(self.policy.add_keys_to_agent, None),
-                );
-            }
+            let certificate = |path: &PathBuf| {
+                AuthMethod::with_configured_certificate_file(
+                    &identity.path,
+                    path,
+                    accepted.clone(),
+                    allow_passphrase_prompt,
+                    use_keychain,
+                    self.policy.security_key_provider.clone(),
+                )
+                .with_add_keys_to_agent(self.policy.add_keys_to_agent, None)
+            };
+            let paths = certificate_paths.iter();
+            methods.extend(
+                paths
+                    .clone()
+                    .filter(|path| is_identity(path))
+                    .map(certificate),
+            );
             if let Some(name) = identity
                 .algorithm
                 .as_ref()
@@ -848,6 +874,7 @@ impl AuthContext {
                     ),
                 );
             }
+            methods.extend(paths.filter(|path| !is_identity(path)).map(certificate));
         }
     }
 
@@ -1069,7 +1096,7 @@ mod tests {
 
         let auth = ctx.determine_method().await.unwrap();
 
-        match auth {
+        match split_skipped(auth).0 {
             AuthMethod::PrivateKeyFileWithPolicy { key_file_path, .. } => {
                 // Path should be canonicalized
                 assert!(key_file_path.is_absolute());
@@ -1219,10 +1246,10 @@ mod tests {
             method_names(auth),
             [
                 "password",
+                "agent",
                 "key:cli-key",
                 "key:cli-second",
                 "key:config-key",
-                "agent",
             ]
         );
     }
@@ -1343,7 +1370,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            auth,
+            split_skipped(auth).0,
             AuthMethod::PrivateKeyFileWithPolicy {
                 allow_passphrase_prompt: false,
                 ..
@@ -1614,7 +1641,7 @@ mod tests {
 
         assert_eq!(
             method_names(auth),
-            ["agent-cert:cli-key-cert.pub", "agent-key:cli-key.pub"]
+            ["agent-key:cli-key.pub", "agent-cert:cli-key-cert.pub"]
         );
     }
 

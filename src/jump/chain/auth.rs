@@ -163,14 +163,14 @@ mod tests {
             AuthMethod::Methods(methods) => {
                 assert!(matches!(
                     methods.first(),
-                    Some(AuthMethod::PrivateKeyFileWithPolicy { .. })
+                    Some(AuthMethod::AgentWithPolicy { .. })
                 ));
                 assert!(matches!(
                     methods.get(1),
-                    Some(AuthMethod::AgentWithPolicy { .. })
+                    Some(AuthMethod::PrivateKeyFileWithPolicy { .. })
                 ));
             }
-            other => panic!("Expected ordered key and agent plan, got {other:?}"),
+            other => panic!("Expected ordered agent and key plan, got {other:?}"),
         }
     }
 

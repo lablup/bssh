@@ -25,6 +25,9 @@ pub const DEFAULT_PASSWORD_PROMPTS: u32 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshAuthenticationPolicy {
     pub cli_identity_files: Vec<PathBuf>,
+    /// For each of `cli_identity_files`, how many of the first `identity_files` come
+    /// before it. None do if this is shorter.
+    pub cli_identity_positions: Vec<usize>,
     pub identity_files: Vec<PathBuf>,
     pub certificate_files: Vec<PathBuf>,
     /// `IdentityFile none` suppresses implicit default identity files.
@@ -64,6 +67,7 @@ impl Default for SshAuthenticationPolicy {
     fn default() -> Self {
         Self {
             cli_identity_files: Vec::new(),
+            cli_identity_positions: Vec::new(),
             identity_file_none: false,
             identity_files: Vec::new(),
             certificate_files: Vec::new(),

@@ -50,15 +50,35 @@ impl Client {
         let files = Files::new();
         fs::create_dir(files.path("home/.ssh")).unwrap();
         files.set_mode("home/.ssh", 0o700);
-        for name in ["home/.ssh/id_ed25519", "named", "other"] {
-            let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-            files.write(name, &key.to_openssh(Default::default()).unwrap());
-            let public = key.public_key().to_openssh().unwrap();
-            files.write(&format!("{name}.pub"), &public);
-        }
         // Whoever runs this must not be asked.
         files.script("askpass", "echo asked >> \"$HOME/asked\"\nexit 1");
-        Self { files }
+        let client = Self { files };
+        for name in ["home/.ssh/id_ed25519", "named", "other"] {
+            client.new_key(name, new_key());
+        }
+        client
+    }
+
+    /// The files `name` and `name.pub`.
+    fn new_key(&self, name: &str, key: PrivateKey) {
+        self.files
+            .write(name, &key.to_openssh(Default::default()).unwrap());
+        let public = key.public_key().to_openssh().unwrap();
+        self.files.write(&format!("{name}.pub"), &public);
+    }
+
+    /// Answer every question with `answer`.
+    fn answer(&self, answer: &str) {
+        let script = format!("echo asked >> \"$HOME/asked\"\necho {answer}");
+        self.files.script("askpass", &script);
+    }
+
+    /// How many questions there were since the last call.
+    fn questions(&self) -> usize {
+        let path = self.files.path("home/asked");
+        let asked = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(path);
+        asked.lines().count()
     }
 
     /// A server in this process that takes only the key in the file `key`.
@@ -347,14 +367,19 @@ fn keys_are_added_to_the_agent_of_identity_agent() {
     }
 }
 
-/// A local command gets the agent of the login, and a proxy command does not.
+/// The commands of a login get its agent, and a proxy command does not.
 #[test]
-fn a_local_command_gets_the_agent_of_the_login() {
+fn a_command_of_the_login_gets_its_agent() {
     let client = Client::new();
     let server = client.server(&client.default_key());
+    let script = "echo \"for host keys $SSH_AUTH_SOCK.\" >> \"$HOME/log\"";
+    client.files.script("host-keys", script);
     client.configure(
         &[("here", &server)],
-        "PermitLocalCommand yes\nLocalCommand echo \"agent $SSH_AUTH_SOCK.\"\n",
+        &format!(
+            "PermitLocalCommand yes\nLocalCommand echo \"agent $SSH_AUTH_SOCK.\"\nKnownHostsCommand {}\n",
+            client.files.text("host-keys")
+        ),
     );
     let environment = [("SSH_AUTH_SOCK", Path::new("/usual"))];
     for (option, expected) in [
@@ -365,6 +390,11 @@ fn a_local_command_gets_the_agent_of_the_login() {
         let (code, shown) = client.run_with(&["-o", option, "here", "true"], &environment);
         assert_eq!(code, Some(0), "{shown}");
         assert!(shown.contains(expected), "{shown}");
+        let log = client.files.path("home/log");
+        let shown = fs::read_to_string(&log).unwrap();
+        fs::remove_file(log).unwrap();
+        let expected = expected.replace("agent", "for host keys");
+        assert!(shown.lines().all(|line| line == expected), "{shown}");
     }
 }
 
@@ -466,6 +496,254 @@ fn a_key_that_the_agent_holds_needs_no_passphrase() {
     assert!(client.was_asked(), "{shown}");
 }
 
+/// Servers count the keys that they refuse, so a key has to come at the same place as
+/// with ssh. The orders here are those of OpenSSH 10.3.
+#[test]
+fn keys_are_offered_in_the_order_of_openssh() {
+    let client = Client::new();
+    let last = client.default_key();
+    for name in ["first", "second", "third", "agent1", "agent2"] {
+        client.new_key(name, new_key());
+    }
+    client.new_key("home/.ssh/id_rsa", openssh::rsa_key(2048));
+    let curve = russh::keys::EcdsaCurve::NistP256;
+    let ecdsa = PrivateKey::random(&mut rand::rng(), Algorithm::Ecdsa { curve }).unwrap();
+    client.new_key("home/.ssh/id_ecdsa", ecdsa);
+    let first_agent = client.agent("one", &["agent1", "second"]);
+    let only_key = client.agent("two", &["agent1", "third"]);
+    openssh::certify(&client.files.path("third"), &client.files.path("other"));
+    let with_certificate = client.agent("three", &["third", "agent1"]);
+    let turned = client.agent("four", &["agent2", "second", "first"]);
+    let other_default = client.agent("five", &["agent1", "home/.ssh/id_ecdsa"]);
+
+    let directory = client.files.path("sshd");
+    fs::create_dir(&directory).unwrap();
+    let Some(sshd) = openssh::Sshd::start(
+        &directory,
+        &[&client.files.path("host")],
+        &last.with_extension("pub"),
+        "MaxAuthTries 100",
+    ) else {
+        return;
+    };
+    let names = [
+        "first",
+        "second",
+        "third",
+        "agent1",
+        "agent2",
+        "home/.ssh/id_rsa",
+        "home/.ssh/id_ecdsa",
+        "home/.ssh/id_ed25519",
+    ];
+    let names = names.map(|name| {
+        let public = client.files.path(&format!("{name}.pub"));
+        let key = russh::keys::load_public_key(public).unwrap();
+        let name = match name.rsplit('/').next().unwrap() {
+            "id_ed25519" => "last",
+            name => name.trim_start_matches("id_"),
+        };
+        (key.fingerprint(Default::default()).to_string(), name)
+    });
+    let offered = |log: &str| {
+        let offers = log.lines().filter_map(|line| {
+            let line = line.split_once("ed publickey for ")?.1;
+            let (_, key) = line.split_once(" ssh2: ")?;
+            let (_, name) = names.iter().find(|(print, _)| key.contains(print))?;
+            let is_certificate = key.contains("-CERT ");
+            Some(format!(
+                "{name}{}",
+                if is_certificate { "-cert" } else { "" }
+            ))
+        });
+        offers.collect::<Vec<_>>().join(" ")
+    };
+    let last = last.to_str().unwrap();
+    let one = Some(&first_agent);
+    for (options, settings, agent, expected) in [
+        // The usual files, and with an agent.
+        (&[][..], "", None, "rsa ecdsa last"),
+        (&[], "", one, "agent1 second rsa ecdsa last"),
+        (&[], "", Some(&other_default), "ecdsa agent1 rsa last"),
+        // Named files that the agent holds, all other keys of the agent, and the rest.
+        (
+            &["-i", "first", "-i", last],
+            "",
+            one,
+            "agent1 second first last",
+        ),
+        (
+            &["-i", "first", "-i", "second", "-i", last],
+            "",
+            one,
+            "second agent1 first last",
+        ),
+        // Those that the agent holds come in its order.
+        (
+            &["-i", "first", "-i", "second", "-i", last],
+            "",
+            Some(&turned),
+            "second first agent2 last",
+        ),
+        (
+            &["-i", "first", "-i", "third", "-i", "second", "-i", last],
+            "IdentitiesOnly yes\n",
+            Some(&turned),
+            "second first third third-cert last",
+        ),
+        // The command line comes before the file, in its own order.
+        (
+            &["-i", "first"],
+            "IdentityFile second\nIdentityFile home/.ssh/id_ed25519\n",
+            None,
+            "first second last",
+        ),
+        (
+            &[
+                "-o",
+                "IdentityFile=first",
+                "-i",
+                "second",
+                "-oIdentityFile=third",
+            ],
+            "IdentityFile home/.ssh/id_ed25519\n",
+            None,
+            "first second third third-cert last",
+        ),
+        // A certificate that belongs to a file comes after its key.
+        (
+            &["-i", "third", "-i", last],
+            "",
+            None,
+            "third third-cert last",
+        ),
+        (
+            &["-i", "third", "-i", last],
+            "",
+            Some(&only_key),
+            "third agent1 third-cert last",
+        ),
+        (
+            &["-i", "third", "-i", last],
+            "",
+            Some(&with_certificate),
+            "third third-cert agent1 last",
+        ),
+        // One that is named comes first.
+        (
+            &["-i", "first", "-i", "third", "-i", last],
+            "CertificateFile third-cert.pub\n",
+            Some(&only_key),
+            "third-cert third agent1 first last",
+        ),
+    ] {
+        client.configure_ports(&[("here", sshd.port)], settings);
+        let user = openssh::Sshd::user();
+        for mode in [&["here"][..], &["-H", "here"]] {
+            let before = sshd.log().len();
+            let login = ["-l", &user][..].to_vec();
+            let arguments = [options, &login, mode, &["true"]].concat();
+            let environment = agent.map(|agent| ("SSH_AUTH_SOCK", agent.socket.as_path()));
+            let (_, shown) = client.run_with(&arguments, environment.as_slice());
+            assert_eq!(offered(&sshd.log()[before..]), expected, "{shown}");
+        }
+    }
+}
+
+/// As with ssh, an RSA key is one attempt, with the first algorithm that both sides
+/// know, from a file and from the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_rsa_key_is_offered_once() {
+    let client = Client::new();
+    client.new_key("rsa", openssh::rsa_key(2048));
+    let agent = client.agent("own", &["rsa"]);
+    let server = client.own_server(&client.files.path("named")).await;
+    client.configure_ports(&[("here", server.port)], "");
+    let public = russh::keys::load_public_key(client.files.path("rsa.pub")).unwrap();
+    for (options, expected) in [
+        (&[][..], "rsa-sha2-512"),
+        (
+            &["-o", "PubkeyAcceptedAlgorithms=rsa-sha2-256,ssh-ed25519"],
+            "rsa-sha2-256",
+        ),
+    ] {
+        for environment in [&[][..], &[("SSH_AUTH_SOCK", agent.socket.as_path())]] {
+            server.offers.lock().unwrap().clear();
+            let arguments = [options, &["-i", "rsa", "-i", "named", "here", "true"]].concat();
+            let (code, shown) = client.run_with(&arguments, environment);
+            assert_eq!(code, Some(0), "{shown}");
+            let offers = server.offers.lock().unwrap();
+            let offers = offers.iter().filter(|(key, _)| key == &public);
+            let algorithms: Vec<_> = offers.map(|(_, algorithm)| algorithm.as_str()).collect();
+            assert_eq!(algorithms, [expected], "{shown}");
+        }
+    }
+}
+
+/// As with ssh, nobody is asked for the passphrase of a key that the server does not
+/// take.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_passphrase_is_asked_for_after_the_server_takes_the_key() {
+    let client = Client::new();
+    client.answer("secret");
+    openssh::certify(&client.files.path("named"), &client.files.path("other"));
+    openssh::encrypt(&client.files.path("named"), "secret");
+    client.new_key("pem", openssh::rsa_key(2048));
+    openssh::write_as_pkcs8(&client.files.path("pem"), "secret");
+    let other = client.own_server(&client.files.path("other")).await;
+    let named = client.own_server(&client.files.path("named")).await;
+    let pem = client.own_server(&client.files.path("pem")).await;
+    let ports = [
+        ("other", other.port),
+        ("named", named.port),
+        ("pem", pem.port),
+    ];
+    client.configure_ports(&ports, "");
+    let keys = ["-i", "named", "-i", "pem", "-i", "other"];
+    for (host, questions) in [("other", 0), ("named", 1), ("pem", 1)] {
+        for mode in [&[host][..], &["-H", host]] {
+            let (code, shown) = client.run(&[&keys, mode, &["true"]].concat());
+            assert_eq!(code, Some(0), "{shown}");
+            assert_eq!(client.questions(), questions, "{host}: {shown}");
+        }
+    }
+    // Nobody can be asked, so these keys are no use, and take no attempt.
+    let offers = std::mem::take(&mut *other.offers.lock().unwrap());
+    assert!(offers.len() > 6, "{offers:?}");
+    let arguments = [&keys[..], &["-o", "BatchMode=yes", "other", "true"]].concat();
+    let (code, shown) = client.run(&arguments);
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(client.questions(), 0, "{shown}");
+    let public = russh::keys::load_public_key(client.files.path("other.pub")).unwrap();
+    let offers = other.offers.lock().unwrap().clone();
+    assert!(offers.iter().all(|(key, _)| key == &public), "{offers:?}");
+
+    // The public key of another file: the server takes it, and nobody can sign.
+    fs::copy(client.files.path("other.pub"), client.files.path("pem.pub")).unwrap();
+    let (code, shown) = client.run(&["-i", "pem", "-i", "named", "other", "true"]);
+    assert_eq!(code, Some(255), "{shown}");
+    assert_eq!(client.questions(), 1, "{shown}");
+    assert!(shown.contains("does not belong to"), "{shown}");
+    assert!(shown.contains(DENIED), "{shown}");
+}
+
+/// The first host adds the key to the agent, and the others wait for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_hosts_ask_once_for_a_key_that_is_added_to_the_agent() {
+    let client = Client::new();
+    client.answer("secret");
+    openssh::encrypt(&client.files.path("named"), "secret");
+    let server = client.own_server(&client.files.path("named")).await;
+    let ports = ["one", "two", "three", "four"].map(|name| (name, server.port));
+    let agent = client.agent("own", &[]);
+    let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+    client.configure_ports(&ports, "AddKeysToAgent yes\nIdentityFile named\n");
+    let (code, shown) = client.run_with(&["-H", "one,two,three,four", "true"], &environment);
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(client.questions(), 1, "{shown}");
+    assert_eq!(server.users.lock().unwrap().len(), 4, "{shown}");
+}
+
 /// The home directory of any user, as the shell expands it.
 #[test]
 fn the_home_directory_of_another_user_is_known() {
@@ -551,7 +829,9 @@ fn a_node_of_a_backendai_session_is_a_destination() {
     let client = Client::new();
     let main = client.server(&client.default_key());
     let sub = client.server(&client.default_key());
-    client.configure(&[("main1", &main), ("sub1", &sub)], "");
+    // These tests may run in such a session, which has a key of its own.
+    let identity = format!("IdentityFile {}\n", client.default_key().display());
+    client.configure(&[("main1", &main), ("sub1", &sub)], &identity);
     let environment = [
         ("BACKENDAI_CLUSTER_HOSTS", Path::new("main1,sub1")),
         ("BACKENDAI_CLUSTER_HOST", Path::new("main1")),

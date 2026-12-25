@@ -337,6 +337,7 @@ pub struct SshConnectionConfigResolver {
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
     cli_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
+    cli_identity_positions: Vec<usize>,
     cli_local_forwards: Vec<String>,
     cli_remote_forwards: Vec<String>,
     cli_dynamic_forwards: Vec<String>,
@@ -379,6 +380,13 @@ impl SshConnectionConfigResolver {
     #[must_use]
     pub fn with_cli_identity_files(mut self, identity_files: Vec<PathBuf>) -> Self {
         self.cli_identity_files = identity_files;
+        self
+    }
+
+    /// For each file, how many `IdentityFile` options of the command line are before it.
+    #[must_use]
+    pub fn with_cli_identity_positions(mut self, positions: Vec<usize>) -> Self {
+        self.cli_identity_positions = positions;
         self
     }
 
@@ -786,6 +794,7 @@ impl SshConnectionConfigResolver {
                     .collect();
                 SshAuthenticationPolicy {
                     cli_identity_files: Vec::new(),
+                    cli_identity_positions: Vec::new(),
                     identity_files,
                     identity_file_none,
                     certificate_files: config.certificate_files.clone(),
@@ -821,6 +830,9 @@ impl SshConnectionConfigResolver {
         auth_policy
             .cli_identity_files
             .clone_from(&self.cli_identity_files);
+        auth_policy
+            .cli_identity_positions
+            .clone_from(&self.cli_identity_positions);
         let mut local_forwards = Vec::new();
         let mut remote_forwards = Vec::new();
         for directive in self.cli_forwardings() {

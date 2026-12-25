@@ -165,6 +165,7 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
     init_logging(cli.verbose, cli.quiet);
     warn_about_wrong_values();
     cli.record_forwarding_order(args);
+    cli.record_identity_order(args);
     if let Some(path) = &cli.log_file {
         tracing::debug!(path = %path.display(), "Appending bssh diagnostics to log file");
     }
