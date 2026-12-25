@@ -24,7 +24,7 @@ use russh_sftp::protocol::{
     Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode, Version,
 };
 
-use super::super::file_transfer::download_file_with;
+use super::super::file_transfer::{Attempts, download_file_with, upload_file_with};
 use super::super::{AuthMethod, ServerCheckMethod};
 use super::*;
 
@@ -77,6 +77,17 @@ impl russh_sftp::server::Handler for Files {
             }),
             _ => Err(StatusCode::Eof),
         }
+    }
+
+    /// The disk of the server hangs.
+    async fn write(
+        &mut self,
+        _id: u32,
+        _handle: SftpHandle,
+        _offset: u64,
+        _data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        std::future::pending().await
     }
 
     async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, StatusCode> {
@@ -135,6 +146,9 @@ async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
     let mut config = server::Config::default();
     let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519);
     config.keys = vec![key.unwrap()];
+    // As bssh-server has them.
+    config.maximum_packet_size = 65535;
+    config.window_size = 8 << 20;
     let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0));
     let listener = listener.await.unwrap();
@@ -197,6 +211,26 @@ async fn a_file_without_an_answer_ends_alone() {
     let result = download(&mut session, "/first", &directory.path().join("first")).await;
     let error = format!("{:#}", result.unwrap_err());
     assert_eq!(error, "the host did not answer 3 times in a row");
+    assert_eq!(logins.load(Ordering::Relaxed), 1);
+}
+
+/// More data waits than the server takes, and it still tells that it is there.
+#[tokio::test]
+async fn a_disk_that_hangs_is_no_lost_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let file = std::fs::File::create(&source).unwrap();
+    file.set_len(64 << 20).unwrap();
+    let (mut session, logins) = start(true).await;
+    let attempts = Arc::new(Attempts::default());
+    let step = |sftp: Arc<SftpClient>| {
+        let (source, attempts) = (source.clone(), Arc::clone(&attempts));
+        async move { Ok(upload_file_with(&sftp, &source, "/copy", &attempts).await?) }
+    };
+    let error = session.run(step).await.unwrap_err();
+    assert_eq!(no_answer(&error), Some(&NoAnswer::ToStep), "{error:#}");
+    let path = directory.path().join("file");
+    download(&mut session, "/first", &path).await.unwrap();
     assert_eq!(logins.load(Ordering::Relaxed), 1);
 }
 
