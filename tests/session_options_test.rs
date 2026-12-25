@@ -18,6 +18,7 @@
 
 #![cfg(unix)]
 
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -255,6 +256,99 @@ fn signals_leave_no_socket_of_a_forwarding() {
             assert!(!Path::new(&control).exists(), "{number} {args:?}: {shown}");
         }
     }
+}
+
+/// A session of its own hears Ctrl+C only once it waits, which can be long after the
+/// socket exists.
+#[test]
+fn ctrl_c_before_the_session_leaves_no_socket_of_a_forwarding() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let socket = setup.path("forward");
+    let forward = format!("{socket}:127.0.0.1:1");
+    let started = setup.path("started");
+    // It must not keep the output of the client open.
+    let command = format!(
+        "LocalCommand=exec >/dev/null 2>&1; echo > {started}; \
+         while test -e {started}; do sleep 0.1; done"
+    );
+    let options = ["-o", "PermitLocalCommand=yes", "-o", &command];
+    for args in [
+        &["-N", "-L", &forward, "here"][..],
+        &["-L", &forward, "here", "true"],
+    ] {
+        let client = start(setup.work.command(&[&options, args].concat()));
+        wait_until(|| Path::new(&started).exists());
+        assert!(Path::new(&socket).exists(), "{args:?}");
+        kill(Pid::from_raw(client.id() as i32), Signal::SIGINT).unwrap();
+        let (status, shown) = end(client);
+        std::fs::remove_file(&started).unwrap();
+        assert!(!status.success(), "{args:?}: {shown}");
+        assert!(!Path::new(&socket).exists(), "{status} {args:?}: {shown}");
+    }
+}
+
+#[test]
+fn no_way_to_end_leaves_a_socket_of_a_forwarding() {
+    let Some(mut setup) = Setup::without_master() else {
+        return;
+    };
+    let socket = setup.path("forward");
+    let forward = format!("{socket}:127.0.0.1:1");
+    let control = setup.path("control");
+    let output_dir = setup.path("output");
+    for args in [
+        &["-L", &forward, "here", "true"][..],
+        &["-L", &forward, "here", "exit 3"],
+        &["-tt", "-L", &forward, "here", "true"],
+        &["-M", "-S", &control, "-L", &forward, "here", "true"],
+        &["-L", &forward, "-H", "here", "true"],
+        &[
+            "-L",
+            &forward,
+            "-H",
+            "here",
+            "--output-dir",
+            &output_dir,
+            "true",
+        ],
+        &["-L", &forward, "-H", "here", "ping"],
+        // Another forwarding fails.
+        &[
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            &forward,
+            "-L",
+            &forward,
+            "here",
+            "true",
+        ],
+    ] {
+        let (status, shown) = end(start(setup.work.command(args)));
+        assert!(!Path::new(&socket).exists(), "{status} {args:?}: {shown}");
+    }
+    // The connection ends.
+    let port = setup.start_server("third");
+    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let relay_port = relay.local_addr().unwrap().port().to_string();
+    let client = start(
+        setup
+            .work
+            .command(&["-N", "-L", &forward, "-p", &relay_port, "here"]),
+    );
+    let near = relay.accept().unwrap().0;
+    let far = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    for (from, to) in [(&near, &far), (&far, &near)] {
+        let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+    }
+    wait_until(|| Path::new(&socket).exists());
+    near.shutdown(Shutdown::Both).unwrap();
+    let (status, shown) = end(client);
+    assert_eq!(status.code(), Some(255), "{shown}");
+    assert!(!Path::new(&socket).exists(), "{shown}");
 }
 
 /// There is nothing to report on, and no other host to go on with.

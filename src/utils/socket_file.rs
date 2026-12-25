@@ -22,7 +22,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
@@ -32,9 +32,9 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 pub(crate) struct RemovalAtExit(&'static SocketFile);
 
 impl RemovalAtExit {
-    /// `paths` are all names of the socket. `signals` are those whose default action
-    /// would leave it behind.
-    pub(crate) fn new(paths: &[&Path], socket: &Metadata, signals: &[Signal]) -> io::Result<Self> {
+    /// `paths` are all names of the socket. The signals that would leave it behind
+    /// have to be in the hands of [`SignalsHeldBack`].
+    pub(crate) fn new(paths: &[&Path], socket: &Metadata) -> io::Result<Self> {
         static REGISTER: Once = Once::new();
 
         let paths = paths.iter().map(|path| {
@@ -59,14 +59,12 @@ impl RemovalAtExit {
                 Err(other) => first = other,
             }
         }
-        let removal = Self(file);
         // SAFETY: the callback is a plain function that does not unwind.
         // Without it a failed registration only leaves the socket behind.
         REGISTER.call_once(|| unsafe {
             libc::atexit(remove_sockets);
         });
-        clean_up_after(signals)?;
-        Ok(removal)
+        Ok(Self(file))
     }
 }
 
@@ -91,6 +89,43 @@ struct SocketFile {
 
 /// The first one of a list that only grows.
 static SOCKETS: AtomicPtr<SocketFile> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Lets signals wait while a socket exists that [`RemovalAtExit`] does not know yet.
+pub(crate) struct SignalsHeldBack(());
+
+/// How many [`SignalsHeldBack`] there are.
+static HOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of a signal that waits or ends the process, or 0.
+static HELD_BACK: AtomicI32 = AtomicI32::new(0);
+
+impl SignalsHeldBack {
+    /// From here on, those of `signals` whose default action ends the process first
+    /// remove its sockets, also after this is dropped.
+    pub(crate) fn new(signals: &[Signal]) -> io::Result<Self> {
+        HOLDERS.fetch_add(1, Ordering::SeqCst);
+        let held_back = Self(());
+        if HELD_BACK.load(Ordering::SeqCst) != 0 {
+            // A signal is about to end the process in another thread. It has looked for
+            // sockets already, so there must be no more.
+            drop(held_back);
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        clean_up_after(signals)?;
+        Ok(held_back)
+    }
+}
+
+impl Drop for SignalsHeldBack {
+    fn drop(&mut self) {
+        if HOLDERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let number = HELD_BACK.swap(0, Ordering::SeqCst);
+            if number != 0 {
+                end_now(number);
+            }
+        }
+    }
+}
 
 /// Removes what [`RemovalAtExit`] stands for, if this process has sockets. For
 /// code that ends the process with the default action of a signal. Only uses
@@ -125,19 +160,40 @@ pub(crate) extern "C" fn remove_sockets() {
 pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
     // What a session or a prompt installs comes before this and goes away again.
     // What was ignored stays ignored.
-    handle(signals, |previous| matches!(previous, SigHandler::SigDfl))
+    handle(signals, end_cleanly, |previous| match previous {
+        SigHandler::Handler(handler) => is_the_same(handler, end_unless_heard),
+        previous => matches!(previous, SigHandler::SigDfl),
+    })
+}
+
+/// Like [`clean_up_after`], but only until something else handles the signal. For
+/// what a session listens to once it waits.
+pub(crate) fn clean_up_until_heard(signal: Signal) -> io::Result<()> {
+    handle(&[signal], end_unless_heard, |previous| {
+        matches!(previous, SigHandler::SigDfl)
+    })
 }
 
 /// Let `signals` end the process in this way also if something else handles them by
 /// now, which nobody listens to anymore.
 pub(crate) fn end_cleanly_after(signals: &[Signal]) -> io::Result<()> {
-    handle(signals, |previous| !matches!(previous, SigHandler::SigIgn))
+    handle(signals, end_cleanly, |previous| {
+        !matches!(previous, SigHandler::SigIgn)
+    })
 }
 
-/// Handle those of `signals` whose present action `gives_way`.
-fn handle(signals: &[Signal], gives_way: impl Fn(SigHandler) -> bool) -> io::Result<()> {
+fn is_the_same(left: extern "C" fn(libc::c_int), right: extern "C" fn(libc::c_int)) -> bool {
+    std::ptr::fn_addr_eq(left, right)
+}
+
+/// Let `handler` handle those of `signals` whose present action `gives_way`.
+fn handle(
+    signals: &[Signal],
+    handler: extern "C" fn(libc::c_int),
+    gives_way: impl Fn(SigHandler) -> bool,
+) -> io::Result<()> {
     let action = SigAction::new(
-        SigHandler::Handler(end_cleanly),
+        SigHandler::Handler(handler),
         SaFlags::empty(),
         SigSet::empty(),
     );
@@ -155,14 +211,36 @@ fn handle(signals: &[Signal], gives_way: impl Fn(SigHandler) -> bool) -> io::Res
 
 /// End the process as `signal` does without a handler, but cleanly.
 pub(crate) fn end_by(signal: Signal) {
-    end_cleanly(signal as libc::c_int);
+    end_now(signal as libc::c_int);
+}
+
+/// The handlers of tokio call the one that was there before.
+extern "C" fn end_unless_heard(number: libc::c_int) {
+    let mut present = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: this call may be used here, and fills `present` if it succeeds.
+    let is_heard = unsafe {
+        libc::sigaction(number, std::ptr::null(), present.as_mut_ptr()) == 0
+            && present.assume_init().sa_sigaction != end_unless_heard as *const () as usize
+    };
+    if !is_heard {
+        end_cleanly(number);
+    }
 }
 
 extern "C" fn end_cleanly(number: libc::c_int) {
+    // In this order, because the last holder looks for it after it has left.
+    HELD_BACK.store(number, Ordering::SeqCst);
+    if HOLDERS.load(Ordering::SeqCst) == 0 {
+        end_now(number);
+    }
+}
+
+/// Only uses calls that a signal handler may use.
+fn end_now(number: libc::c_int) {
     remove_sockets();
     super::tty::regular_mode::restore();
-    // SAFETY: both calls may be used here. The signal takes effect when this
-    // handler returns.
+    // SAFETY: both calls may be used here. In a handler, the signal takes effect when
+    // that returns.
     unsafe {
         libc::signal(number, libc::SIG_DFL);
         libc::raise(number);

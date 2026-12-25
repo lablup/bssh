@@ -17,7 +17,7 @@ mod unix {
     use tokio::net::{UnixListener, UnixStream};
 
     use super::super::validate_control_socket_path;
-    use crate::utils::socket_file::RemovalAtExit;
+    use crate::utils::socket_file::{RemovalAtExit, SignalsHeldBack};
     use crate::utils::tty::ENDING;
 
     #[derive(Debug)]
@@ -225,6 +225,8 @@ mod unix {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        // A signal may come at any time.
+        let _held_back = SignalsHeldBack::new(&ENDING)?;
         let mut last_collision = None;
         for attempt in 0..32_u32 {
             let temporary = parent.join(format!(".bssh-mux-{}-{attempt}", std::process::id()));
@@ -249,9 +251,8 @@ mod unix {
             let mut cleanup_temporary = TemporarySocketGuard::new(temporary.clone());
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                 .context("Could not restrict control socket permissions")?;
-            // Before anybody can see it, because a signal may come at any time.
             let removal = fs::symlink_metadata(&temporary)
-                .and_then(|metadata| RemovalAtExit::new(&[path, &temporary], &metadata, &ENDING))
+                .and_then(|metadata| RemovalAtExit::new(&[path, &temporary], &metadata))
                 .context("Could not prepare the removal of the control socket")?;
             fs::hard_link(&temporary, path).with_context(|| {
                 format!(
