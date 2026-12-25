@@ -112,3 +112,32 @@ async fn test_no_backendai_env() {
     // Verify no backendai cluster was created
     assert!(!config.clusters.contains_key("backendai"));
 }
+
+/// Every container of a session reaches all of them, whatever its role is.
+#[test]
+fn the_program_lists_all_nodes_for_each_role() {
+    let home = tempfile::tempdir().unwrap();
+    for (host, role) in [
+        ("main1", Some("main")),
+        ("sub1", Some("sub")),
+        ("sub2", None),
+    ] {
+        let mut bssh = std::process::Command::new(env!("CARGO_BIN_EXE_bssh"));
+        bssh.current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("USER", "work")
+            .env("BACKENDAI_CLUSTER_HOSTS", "main1,sub1,sub2")
+            .env("BACKENDAI_CLUSTER_HOST", host)
+            .arg("list");
+        if let Some(role) = role {
+            bssh.env("BACKENDAI_CLUSTER_ROLE", role);
+        }
+        let output = bssh.output().unwrap();
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains("bai_auto (3 nodes)"), "{role:?}: {shown}");
+        for node in ["main1", "sub1", "sub2"] {
+            assert!(shown.contains(&format!("work@{node}:2200")), "{shown}");
+        }
+    }
+}

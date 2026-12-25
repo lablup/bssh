@@ -18,9 +18,11 @@
 //! is the primary node that coordinates execution. This module provides functionality
 //! to identify the main rank node using hierarchical detection:
 //!
-//! 1. Backend.AI environment variables (BACKENDAI_CLUSTER_ROLE=main)
-//! 2. Backend.AI hostname matching (BACKENDAI_CLUSTER_HOST)
-//! 3. Fallback to first node in the list
+//! 1. With BACKENDAI_CLUSTER_ROLE=main, the node that BACKENDAI_CLUSTER_HOST names
+//! 2. Fallback to first node in the list
+//!
+//! Both variables describe the container that bssh runs in. In one with another
+//! role, the host is therefore not the main rank. Backend.AI lists that first.
 //!
 //! This enables bssh to align with standard MPI tools (mpirun, srun, mpiexec) by
 //! returning the main rank's exit code by default.
@@ -35,9 +37,9 @@ impl RankDetector {
     /// Identify the main rank index in the nodes array.
     ///
     /// Uses hierarchical detection strategy:
-    /// 1. Check if BACKENDAI_CLUSTER_ROLE=main (Backend.AI native)
-    /// 2. Try to match BACKENDAI_CLUSTER_HOST with node list
-    /// 3. Fallback to first node (index 0) if nodes exist
+    /// 1. With BACKENDAI_CLUSTER_ROLE=main, match BACKENDAI_CLUSTER_HOST with the
+    ///    node list
+    /// 2. Fallback to first node (index 0) if nodes exist
     ///
     /// # Arguments
     /// * `nodes` - Array of nodes to search
@@ -186,6 +188,17 @@ mod tests {
         let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "nonexistent");
 
         // Should fallback to first node
+        assert_eq!(RankDetector::identify_main_rank(&nodes), Some(0));
+    }
+
+    /// In a container with another role, the host is not the main rank.
+    #[test]
+    #[serial]
+    fn the_host_of_another_role_is_not_the_main_rank() {
+        let nodes = ["main1", "sub1", "sub2"]
+            .map(|host| Node::new(host.to_string(), 22, "user".to_string()));
+        let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "sub");
+        let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "sub1");
         assert_eq!(RankDetector::identify_main_rank(&nodes), Some(0));
     }
 

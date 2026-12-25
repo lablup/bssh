@@ -278,7 +278,6 @@ fn test_backendai_env_parsing() {
 
     let cluster = Config::from_backendai_env().unwrap();
 
-    // Should have 2 nodes when role is "main"
     assert_eq!(cluster.nodes.len(), 2);
 
     // Check first node (should include port 2200)
@@ -289,15 +288,15 @@ fn test_backendai_env_parsing() {
         _ => panic!("Expected Simple node config"),
     }
 
-    // Test with sub role - should skip the first (main) node.
+    // The role of this node does not change the list.
     // The new guard shadows the outer `_role` binding; when it drops at the end
     // of this test it'll restore to "main" (the value saved by `_role`), and
     // then the outer `_role` drops and restores to the pre-test value.
     let _role_sub = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "sub");
     let cluster = Config::from_backendai_env().unwrap();
-    assert_eq!(cluster.nodes.len(), 1);
+    assert_eq!(cluster.nodes.len(), 2);
 
-    match &cluster.nodes[0] {
+    match &cluster.nodes[1] {
         NodeConfig::Simple(host) => {
             assert_eq!(host, "testuser@main1:2200");
         }
