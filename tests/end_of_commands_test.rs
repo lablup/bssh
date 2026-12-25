@@ -679,7 +679,9 @@ async fn a_closed_output_does_not_take_ctrl_c_from_the_shell() {
     // Without a pause there is no prompt.
     let line = "while echo o''ut; do sleep 0.02; done\n";
     let replies = vec![("quit.", Reply::Type(line))];
-    let script = r#"(trap : INT; "${client[@]}" | head -n 40)"#;
+    // Not `head`, because that of some systems shows nothing before it ends.
+    let script = r#"(trap : INT; "${client[@]}" |
+        for _ in {1..40}; do IFS= read -r line && echo "$line"; done)"#;
     let output = site
         .work
         .run_program_in_shell(script, client, replies)
