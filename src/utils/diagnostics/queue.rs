@@ -46,6 +46,8 @@ pub(super) type Destination = Option<Arc<File>>;
 pub(super) enum Kind {
     /// For the user, and maybe urgent.
     Message,
+    /// What a server or another program says to the user, in any amount.
+    Foreign,
     Log,
 }
 

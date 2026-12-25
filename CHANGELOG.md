@@ -144,7 +144,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A connection that ends during the check of a key is reported as such, and not as a key that the server has refused (#429).
 - A control master and a session whose server takes no more data end within a few seconds when they are asked to (#429).
 - bssh raises the limit of open files for itself, so that `--parallel` can be high. The programs that it starts get the limit that it was started with (#429).
-- Large values of `ServerAliveInterval` and `ServerAliveCountMax` do not make every connection fail anymore (#429).
+- Large values of `ServerAliveInterval` and `ServerAliveCountMax` do not make every connection fail anymore, also from the configuration file and the options (#429).
+- Banners and messages of a `ProxyCommand` that come without end do not use up the memory while the TUI runs. It prints the last 256 KB of them when it ends. They also wait while a question of another host is open (#429).
 - A server that opens a channel of a type that bssh does not know gets one refusal. It got two, and ended the connection (#429).
 - Forwarded connections (`-L`, `-R`, `-D`) stay open after the end of the command or shell, after `-O stop`, `-O cancel` and the time of `ControlPersist`, as with OpenSSH. bssh cut them, so that `bssh -f -L ... host "sleep 10"` was of no use (#429).
 - A forwarding serves up to 4096 connections at the same time. The limit was 100 (#429).

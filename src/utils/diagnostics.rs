@@ -48,57 +48,75 @@ static HELD: Mutex<Option<Held>> = Mutex::new(None);
 /// How much of the log to keep for the terminal, whatever the number of lines.
 const MAX_HELD_LOG_BYTES: usize = 4 * 1024 * 1024;
 
-/// Messages for the user, which are all kept, and the end of the log.
+/// How much of the text of servers and other programs to keep for the terminal.
+/// They can send it without end.
+const MAX_HELD_FOREIGN_BYTES: usize = 256 * 1024;
+
+/// What bssh itself tells the user, which is all kept, and the end of the rest.
 #[derive(Default)]
 struct Held {
-    /// With whether it belongs to the log.
-    lines: VecDeque<(bool, Vec<u8>)>,
-    /// How many [`HeldFromTerminal`] hold everything, and how many only the log.
+    lines: VecDeque<(Kind, Vec<u8>)>,
+    /// How many [`HeldFromTerminal`] hold everything, and how many are for a
+    /// question.
     screens: usize,
     questions: usize,
     max_log_lines: usize,
-    log_lines: usize,
-    log_bytes: usize,
+    log: Amount,
+    foreign: Amount,
+}
+
+/// How much of one kind is held.
+#[derive(Default)]
+struct Amount {
+    lines: usize,
+    bytes: usize,
     dropped: usize,
 }
 
 impl Held {
     /// Keep a line, or return `false` if it may appear now.
     fn keep(&mut self, kind: Kind, line: &[u8]) -> bool {
-        match kind {
-            Kind::Log => self.push_log(line),
-            Kind::Message if self.screens > 0 => {
-                show_in_log_panel(line);
-                self.lines.push_back((false, line.to_vec()));
-            }
-            Kind::Message => return false,
+        if self.screens == 0 && kind == Kind::Message {
+            return false;
+        }
+        if self.screens > 0 && kind != Kind::Log {
+            show_in_log_panel(line);
+        }
+        self.lines.push_back((kind, line.to_vec()));
+        let (amount, max_lines, max_bytes) = match kind {
+            Kind::Message => return true,
+            Kind::Foreign => (&mut self.foreign, usize::MAX, MAX_HELD_FOREIGN_BYTES),
+            Kind::Log => (&mut self.log, self.max_log_lines, MAX_HELD_LOG_BYTES),
+        };
+        amount.lines += 1;
+        amount.bytes += line.len();
+        while amount.lines > max_lines || amount.bytes > max_bytes {
+            let oldest = self.lines.iter().position(|(of, _)| *of == kind);
+            let Some((_, line)) = oldest.and_then(|index| self.lines.remove(index)) else {
+                break;
+            };
+            amount.lines -= 1;
+            amount.bytes -= line.len();
+            amount.dropped += 1;
         }
         true
     }
 
-    fn push_log(&mut self, line: &[u8]) {
-        self.lines.push_back((true, line.to_vec()));
-        self.log_lines += 1;
-        self.log_bytes += line.len();
-        while self.log_lines > self.max_log_lines || self.log_bytes > MAX_HELD_LOG_BYTES {
-            let oldest = self.lines.iter().position(|(is_log, _)| *is_log);
-            let Some((_, line)) = oldest.and_then(|index| self.lines.remove(index)) else {
-                break;
-            };
-            self.log_lines -= 1;
-            self.log_bytes -= line.len();
-            self.dropped += 1;
-        }
-    }
-
     fn into_bytes(self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        if self.dropped > 0 {
-            let note = format!(
-                "{} older log messages are left out. Use -E FILE to keep all.\n",
-                self.dropped
-            );
-            bytes.extend_from_slice(note.as_bytes());
+        for (dropped, what) in [
+            (
+                self.log.dropped,
+                "older log messages are left out. Use -E FILE to keep all.",
+            ),
+            (
+                self.foreign.dropped,
+                "older messages of servers or of ProxyCommand are left out.",
+            ),
+        ] {
+            if dropped > 0 {
+                bytes.extend_from_slice(format!("{dropped} {what}\n").as_bytes());
+            }
         }
         for (_, line) in self.lines {
             bytes.extend_from_slice(&line);
@@ -396,9 +414,9 @@ impl HeldFromTerminal {
         Self { is_screen: true }
     }
 
-    /// Hold only the log, while the user answers a question. The lines of other
-    /// hosts would hide it. Messages for the user may be urgent, such as the
-    /// request to touch a security key.
+    /// Hold the log and what others say, while the user answers a question. The
+    /// lines of other hosts would hide it. Messages of bssh may be urgent, such as
+    /// the request to touch a security key.
     #[cfg(unix)]
     pub(crate) fn hold_log() -> Self {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -482,14 +500,14 @@ pub fn write_answer(text: &str) {
 pub(crate) fn write_banner(banner: &str) {
     let banner = printable(banner);
     let bytes = banner.as_bytes();
-    if write_on_thread(None, Kind::Message, bytes, Wait::UntilReleased).is_none() {
-        let _ = write_to(None, Kind::Message, bytes);
+    if write_on_thread(None, Kind::Foreign, bytes, Wait::UntilReleased).is_none() {
+        let _ = write_to(None, Kind::Foreign, bytes);
     }
 }
 
 /// Write what a program that bssh runs prints to standard error, unchanged.
 pub(crate) fn write_of_program(bytes: &[u8]) {
-    let _ = write(Kind::Message, bytes, Wait::UntilReleased);
+    let _ = write(Kind::Foreign, bytes, Wait::UntilReleased);
 }
 
 /// Write one human-facing diagnostic line to the configured destination.
@@ -644,6 +662,33 @@ mod tests {
         let expected = "1 older log messages are left out. Use -E FILE to keep all.\n\
                         message\n2\n3\n";
         assert_eq!(String::from_utf8(held.into_bytes()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_server_cannot_fill_the_memory_or_hide_a_question() {
+        let mut held = Held {
+            questions: 1,
+            ..Default::default()
+        };
+        assert!(held.keep(Kind::Foreign, b"banner of another host\n"));
+        held.screens = 1;
+        assert!(held.keep(Kind::Message, b"message\n"));
+        let banner = [b'x'; 1000];
+        for _ in 0..1000 {
+            assert!(held.keep(Kind::Foreign, &banner));
+        }
+        let text = String::from_utf8(held.into_bytes()).unwrap();
+        assert!(text.contains("message\n"));
+        assert!(
+            text.contains("older messages of servers"),
+            "{}",
+            &text[..100]
+        );
+        assert!(
+            text.ends_with('x') && text.len() < 300_000,
+            "{}",
+            text.len()
+        );
     }
 
     #[test]
