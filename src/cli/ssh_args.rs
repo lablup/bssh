@@ -247,6 +247,23 @@ impl SshDumpInvocation {
                         "no-x11" => {
                             set_priority(&mut priority_overrides, "forwardx11", "ForwardX11=no")
                         }
+                        "control-master" => set_priority(
+                            &mut priority_overrides,
+                            "controlmaster",
+                            "ControlMaster=yes",
+                        ),
+                        "stdin-null" => {
+                            set_priority(&mut priority_overrides, "stdinnull", "StdinNull=yes")
+                        }
+                        "subsystem" => set_priority(
+                            &mut priority_overrides,
+                            "sessiontype",
+                            "SessionType=subsystem",
+                        ),
+                        "quiet" => {
+                            set_priority(&mut priority_overrides, "loglevel", "LogLevel=QUIET")
+                        }
+                        "verbose" => {}
                         _ => anyhow::bail!("Unknown option '--{name}'"),
                     }
                 }
@@ -382,7 +399,8 @@ impl SshDumpInvocation {
                             version = true;
                             break 'arguments;
                         }
-                        '2' | 'q' | 'v' | 'y' => {}
+                        'q' => set_priority(&mut priority_overrides, "loglevel", "LogLevel=QUIET"),
+                        '2' | 'v' | 'y' => {}
                         _ => anyhow::bail!("Unknown option '-{short}'"),
                     }
                 }

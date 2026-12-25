@@ -1005,6 +1005,56 @@ fn the_values_in_effect_are_shown() {
     }
 }
 
+/// The files and the order of a login without a setting.
+#[test]
+fn the_default_keys_are_shown_as_they_are_tried() {
+    let output = run(&["-G", "-F", "/dev/null", "target"]);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    let keys: Vec<_> = shown
+        .lines()
+        .filter_map(|line| line.strip_prefix("identityfile ~/.ssh/"))
+        .collect();
+    let expected = [
+        "id_ed25519",
+        "id_ed25519_sk",
+        "id_rsa",
+        "id_ecdsa",
+        "id_ecdsa_sk",
+        "id_dsa",
+        "id_mldsa44_ed25519",
+    ];
+    assert_eq!(keys, expected);
+}
+
+/// The limit of the program, and one warning about it.
+#[test]
+fn a_rekey_limit_that_is_too_large_is_shown_as_it_works() {
+    let output = run(&["-F", "/dev/null", "-o", "RekeyLimit=4G 1h", "-G", "target"]);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains("\nrekeylimit 1073741824 3600\n"), "{shown}");
+    let warnings = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(warnings.matches("RekeyLimit").count(), 1, "{warnings}");
+}
+
+#[test]
+fn long_names_mean_the_same_as_short_ones() {
+    let shown = |option: &str| {
+        let output = run(&["-F", "/dev/null", option, "-G", "target"]);
+        assert!(output.status.success(), "{option}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (short, long) in [
+        ("-M", "--control-master"),
+        ("-n", "--stdin-null"),
+        ("-q", "--quiet"),
+        ("-s", "--subsystem"),
+        ("-v", "--verbose"),
+    ] {
+        assert_eq!(shown(short), shown(long), "{long}");
+    }
+    assert!(shown("-q").contains("loglevel QUIET\n"));
+}
+
 /// Files of Linux distributions and of users have these to be explicit.
 #[test]
 fn values_that_change_nothing_are_not_reported() {

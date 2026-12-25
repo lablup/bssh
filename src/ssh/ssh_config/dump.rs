@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
 
+use super::rekey::RUSSH_REKEY_BYTE_CEILING;
 use super::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit, SshHostConfig};
 use crate::forwarding::spec::expand_socket_paths;
 use crate::ssh::tokens::canonical_host;
@@ -679,38 +680,21 @@ fn pubkey_names(config: &SshHostConfig) -> String {
 }
 
 fn identity_files(config: &SshHostConfig) -> Vec<String> {
-    let default_names = [
-        "id_rsa",
-        "id_ecdsa",
-        "id_ecdsa_sk",
-        "id_ed25519",
-        "id_ed25519_sk",
-        "id_mldsa44_ed25519",
-    ];
-    let is_expanded_default = dirs::home_dir().is_some_and(|home| {
-        config.identity_files.len() == default_names.len()
-            && config
-                .identity_files
-                .iter()
-                .zip(default_names)
-                .all(|(path, name)| path == &home.join(".ssh").join(name))
-    });
     if !config.identity_file_args.is_empty()
         && config.identity_file_args.len() == config.identity_files.len()
     {
         return config.identity_file_args.clone();
     }
-    if !config.identity_files.is_empty() && !is_expanded_default {
+    if !config.identity_files.is_empty() {
         return config
             .identity_files
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
     }
-    default_names
-        .into_iter()
+    crate::ssh::auth::DEFAULT_KEY_FILES
         .map(|name| format!("~/.ssh/{name}"))
-        .collect()
+        .to_vec()
 }
 
 fn certificate_files(config: &SshHostConfig) -> Vec<String> {
@@ -763,7 +747,7 @@ fn qos_value(value: IpQosValue) -> String {
 fn format_rekey(limit: RekeyLimit) -> Vec<String> {
     let data = match limit.data {
         RekeyDataLimit::Default => 0,
-        RekeyDataLimit::Bytes(value) => value,
+        RekeyDataLimit::Bytes(value) => value.min(RUSSH_REKEY_BYTE_CEILING),
     };
     let time = match limit.time {
         RekeyTimeLimit::Default | RekeyTimeLimit::None => 0,
