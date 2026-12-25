@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands},
-    config::{CommandLineLogin, Config},
+    config::{BACKENDAI_CLUSTER, CommandLineLogin, Config},
     hostlist::{HostLists, HostSelector, Selection, parse_host},
     node::Node,
     ssh::{
@@ -250,8 +250,8 @@ pub async fn resolve_nodes(
         // Without a cluster on the command line, that of Backend.AI is used
         config
             .clusters
-            .contains_key("bai_auto")
-            .then_some("bai_auto")
+            .contains_key(BACKENDAI_CLUSTER)
+            .then_some(BACKENDAI_CLUSTER)
     }) {
         let login = CommandLineLogin::new(&cli.ssh_config_overrides()?)?;
         nodes = config.resolve_nodes(name, login)?;

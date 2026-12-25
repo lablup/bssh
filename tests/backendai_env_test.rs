@@ -14,7 +14,7 @@
 
 mod common;
 
-use bssh::config::Config;
+use bssh::config::{Config, ConfigUse};
 use common::EnvGuard;
 use serial_test::serial;
 
@@ -27,7 +27,7 @@ async fn test_backendai_env_auto_detection() {
     let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "main");
 
     // Load config with priority (should detect Backend.AI env)
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load with Backend.AI env");
 
@@ -77,7 +77,7 @@ async fn test_backendai_env_with_single_host() {
     let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
 
     // Load config
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load");
 
@@ -105,7 +105,7 @@ async fn test_no_backendai_env() {
     let _xdg = EnvGuard::remove("XDG_CONFIG_HOME");
 
     // Load config without Backend.AI env
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load");
 

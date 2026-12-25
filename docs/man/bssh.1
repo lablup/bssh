@@ -962,10 +962,11 @@ uses the first of these sources:
 .IP 1. 4
 The file of \-\-config, which has to exist, and then no other
 .IP 2. 4
-Backend.AI environment variables (automatic detection)
+Backend.AI environment variables (automatic detection), unless \-\-cluster names
+another cluster
 .IP 3. 4
-Current directory (./config.yaml), unless the file belongs to another program, or to
-another user
+Current directory (./config.yaml), only for a cluster of this file that \-\-cluster
+names
 .IP 4. 4
 XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
 ~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)
@@ -975,18 +976,30 @@ instead. A file can have at most 16 MiB. Unknown keys give one warning, except t
 .PP
 A key without a value counts as missing. parallel: 0 is an error if the value is used.
 .PP
+Nobody asks for ./config.yaml, so it counts only if \-\-cluster names one of its
+clusters. The run then uses the whole file, with its defaults and interactive, and no
+other. All other runs, such as
+.B bssh host
+or
+.BR "bssh \-H hosts" ,
+take nothing from it.
+.B \-\-config ./config.yaml
+uses it for every run. If the file of the user has a cluster of the same name, a
+warning says which one is used.
+.B bssh list
+shows the clusters of both files.
+.PP
 \&./config.yaml belongs to another program if it has none of the keys defaults,
 clusters and interactive, if one of them has a list or a single value, or if the
 file has several documents. It is then skipped, which \-v shows with the reason.
 Without access to the current directory, the file does not count. If it cannot be read
-or parsed, a run that names its hosts prints a warning and uses no configuration
-file, so the settings of defaults and interactive do not apply. For list and
-\-\-cluster it is an error.
+or parsed, it is an error for list, and for \-\-cluster unless it is clear that the
+file does not have this cluster.
 .PP
-bssh uses ./config.yaml without being asked, so the file has to belong to you or to
+The file ./config.yaml has to belong to you or to
 root, and must not be writable for everybody. For a symbolic link, the owner of the
-link and the owner and mode of its target count. Any other file is skipped with a
-warning that names the reason, and the next source is used.
+link and the owner and mode of its target count. Any other file with the cluster is
+skipped with a warning that names the reason, and the next source is used.
 .B \-\-config ./config.yaml
 uses it regardless. This is needed with sudo in the directory of a user, and where
 files have other owners or modes, as in some containers and on network or Windows

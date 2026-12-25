@@ -25,6 +25,7 @@ mod types;
 mod utils;
 
 // Re-export public types
+pub use loader::{BACKENDAI_CLUSTER, ConfigUse};
 pub use resolver::CommandLineLogin;
 pub use types::{
     Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, InteractiveMode, JumpHostConfig,

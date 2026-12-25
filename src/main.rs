@@ -21,6 +21,7 @@ use bssh::cli::{
     unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
+use bssh::config::{Config, ConfigUse};
 use bssh::utils::diagnostics::printable;
 use bssh::utils::interruption;
 use bssh::utils::logging::init_logging_console_only;
@@ -296,7 +297,8 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         if cli.verbose > 0 {
             init_logging_console_only(cli.verbose);
         }
-        let config = bssh::config::Config::load_with_priority(cli.config.as_deref()).await?;
+        let config = Config::load_with_priority(cli.config.as_deref(), ConfigUse::AllClusters);
+        let config = config.await?;
         bssh::commands::list::list_clusters(&config);
         return Ok(());
     }

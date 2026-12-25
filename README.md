@@ -969,19 +969,21 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 bssh uses the first of these sources:
 
 1. **CLI specified path** (via `--config` flag). The file has to exist, and no other is used
-2. **Backend.AI Environment Variables** (automatic detection)
-3. **Current directory** (`./config.yaml`), unless the file belongs to another program, or to another user
+2. **Backend.AI Environment Variables** (automatic detection), unless `--cluster` names another cluster
+3. **Current directory** (`./config.yaml`), only for a cluster of this file that `--cluster` names
 4. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if the variable is not set)
 
 A file that cannot be read or parsed is an error that names it, and no later file is used instead. A file can have at most 16 MiB. No file at all and an empty file are valid.
 
-`config.yaml` is a common name, so other rules apply to `./config.yaml`:
+Nobody asks for `./config.yaml`: it comes with the directory, which can be the copy of a foreign repository, and other programs use this name, too. So these rules apply to it:
 
+- It counts only if `--cluster` names one of its clusters. The run then uses the whole file, with its `defaults` and `interactive`, and no other. All other runs, such as `bssh host`, `bssh -H hosts`, or `--cluster` with a cluster of your own file, take nothing from it. `--config ./config.yaml` uses it for every run.
+- If your own file has a cluster of the same name, a warning says which one is used.
+- `bssh list` shows the clusters of both files.
 - A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
-- If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
-
-bssh uses `./config.yaml` without being asked, so it checks which file that is. The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file is skipped with a warning that names the reason, and the next source is used. If the cluster of `--cluster` is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
+- If the file cannot be read or parsed, it is an error for `list`, and for `--cluster` unless it is clear that the file does not have this cluster.
+- The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file with the cluster is skipped with a warning that names the reason, and the next source is used. If the cluster is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
 
 The file in the home or XDG directory is always used. If another user owns it, or everybody can write to it, a warning says so. A file that its group can write to is fine in both places.
 
@@ -1033,8 +1035,8 @@ bssh -H specific-host "command"   # Use specific host
 ### Manual Configuration File
 
 Create a configuration file at any of these locations:
-- `./config.yaml` (current directory), if the file is yours or that of root, and not writable for everybody
-- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`)
+- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`), for all runs
+- `./config.yaml` (current directory), only for its own clusters, as in `bssh --cluster production "uptime"`. The file has to be yours or that of root, and not writable for everybody
 
 Or select a file elsewhere with `--config`.
 

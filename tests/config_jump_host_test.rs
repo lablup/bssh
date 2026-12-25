@@ -118,7 +118,8 @@ impl Network {
         ] {
             config = config.replace(name, &port.to_string());
         }
-        self.work.write_private("config.yaml", &config);
+        self.work
+            .write_private(".config/bssh/config.yaml", &config);
     }
 
     async fn run(&self, args: &[&str]) -> Outcome {
