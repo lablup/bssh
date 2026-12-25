@@ -81,7 +81,7 @@ impl SshClient {
         use crate::ssh::tokio_client::Error;
         let has_started = matches!(
             error,
-            Error::CommandEndedBySignal(_) | Error::ClosedByServer(_)
+            Error::CommandEndedBySignal(_) | Error::ClosedByServer(_) | Error::ServerSilent(_)
         );
         let error = anyhow::Error::new(error);
         if has_started {

@@ -366,6 +366,11 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         std::process::exit(exit_code);
     }
 
+    // Each connection and each forwarded one needs some.
+    if let Err(error) = bssh::utils::descriptors::raise_limit() {
+        tracing::debug!("Cannot raise the limit of open files: {error}");
+    }
+
     // Dispatch to the appropriate command handler
     dispatch_and_exit(&cli, &ctx, background_worker.as_ref()).await
 }

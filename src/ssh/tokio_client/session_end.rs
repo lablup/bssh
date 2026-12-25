@@ -32,6 +32,8 @@ pub(crate) struct SessionEnd(Arc<Mutex<Reasons>>);
 struct Reasons {
     signal: Option<String>,
     message: Option<String>,
+    /// The server that did not respond anymore.
+    silent: Option<String>,
 }
 
 impl SessionEnd {
@@ -52,10 +54,18 @@ impl SessionEnd {
         }
     }
 
+    /// bssh has given up the connection to `host`.
+    pub(super) fn record_silence(&self, host: &str) {
+        self.lock().silent = Some(escape_field(host).into_owned());
+    }
+
     /// The error of a login, with the reason of the server if it hung up.
     pub(super) fn explain_login(&self, error: Error) -> Error {
-        let message = self.lock().message.clone();
-        error.with_last_words(message.as_deref())
+        let reasons = self.lock();
+        match &reasons.silent {
+            Some(host) if error.is_connection_failure() => Error::ServerSilent(host.clone()),
+            _ => error.with_last_words(reasons.message.as_deref()),
+        }
     }
 
     /// What explains `error`, or `error` itself.
@@ -67,9 +77,10 @@ impl SessionEnd {
         {
             return Error::CommandEndedBySignal(name);
         }
-        match &reasons.message {
-            Some(message) => Error::ClosedByServer(message.clone()),
-            None => error,
+        match (&reasons.silent, &reasons.message) {
+            (Some(host), _) => Error::ServerSilent(host.clone()),
+            (None, Some(message)) => Error::ClosedByServer(message.clone()),
+            (None, None) => error,
         }
     }
 

@@ -424,6 +424,10 @@ pub enum Error {
     /// The text of the server, without control characters.
     #[error("The server closed the connection: {0}")]
     ClosedByServer(String),
+    /// `ServerAliveInterval` and `ServerAliveCountMax` have ended the connection
+    /// to this host.
+    #[error("Timeout, server {0} not responding.")]
+    ServerSilent(String),
     /// The server refused what the session is for, such as a subsystem that it
     /// does not have, or a terminal that was asked for.
     #[error("{0} request failed: the server refused it")]
@@ -685,6 +689,7 @@ impl Error {
                 | Self::CommandDidntExit
                 | Self::CommandEndedBySignal(_)
                 | Self::ClosedByServer(_)
+                | Self::ServerSilent(_)
                 | Self::RequestRefused(_)
                 | Self::SharedSessionFailed(_)
                 | Self::ServerCheckFailed
@@ -803,11 +808,23 @@ impl Error {
                 | Self::ConnectionAttemptsExhausted { .. }
                 | Self::ConnectionTimeout { .. }
                 | Self::ClosedBeforeKeyExchange { .. }
+                | Self::ServerSilent(_)
                 | Self::ProtocolNegotiation { .. }
                 | Self::ProxyCommandSpawn { .. }
                 | Self::ProxyCommandFailed { .. }
                 | Self::ChannelOpen { .. }
         )
+    }
+
+    /// Whether a connection has ended because the server did not respond.
+    pub(super) fn is_silence(&self) -> bool {
+        match self {
+            Self::SshError(russh::Error::KeepaliveTimeout) => true,
+            Self::SshError(russh::Error::IO(error)) | Self::IoError(error) => {
+                error.kind() == io::ErrorKind::TimedOut
+            }
+            _ => false,
+        }
     }
 
     /// Whether the text already says that a lower `--parallel` helps against a

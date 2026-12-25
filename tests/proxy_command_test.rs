@@ -86,6 +86,34 @@ async fn a_proxy_can_ask_the_user_of_the_tui() {
     assert_eq!(after.matches(VISIT).count(), 2, "{output}");
 }
 
+/// The usual limit of open files is low, for old programs. bssh needs more for
+/// many hosts, and the programs that it starts still get the usual one.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_hosts_do_not_run_out_of_files() {
+    const HOSTS: usize = 40;
+    let server = TestServer::default();
+    let port = server.start().await;
+    let work = Workspace::new();
+    work.write_key("id", &ssh_server::new_key());
+    let hosts: Vec<_> = (0..HOSTS).map(|host| format!("n{host}")).collect();
+    let ports: Vec<_> = hosts.iter().map(|host| (host.as_str(), port)).collect();
+    work.config(&ports, "    IdentityFile ~/id\n    IdentitiesOnly yes");
+    let config = std::fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    let proxy = "ProxyCommand sh -c 'ulimit -Sn >> limits; exec nc %h %p'\n";
+    std::fs::write(work.root.join("ssh_config"), format!("{proxy}{config}")).unwrap();
+
+    let hosts = hosts.join(",");
+    let client = work.command(&["-H", &hosts, "--parallel", "40", "both"]);
+    let mut shell = work.program("/bin/sh");
+    shell.args(["-c", "ulimit -Sn 80; exec \"$@\"", "sh"]);
+    shell.arg(client.get_program()).args(client.get_args());
+    let (code, output, errors) = Client::spawn(shell, false).finish().await;
+    let output = String::from_utf8_lossy(&output);
+    assert_eq!(code, Some(0), "{errors}{output}");
+    let limits = std::fs::read_to_string(work.root.join("limits")).unwrap();
+    assert_eq!(limits, "80\n".repeat(HOSTS));
+}
+
 /// The error has the messages of a proxy that fails, so nothing repeats them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reason_of_a_proxy_that_ends_appears_once() {

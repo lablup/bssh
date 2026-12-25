@@ -45,6 +45,7 @@ mod proxy_command;
 mod read_ahead;
 pub(crate) mod rsa_size;
 mod security_key_signer;
+mod server_alive;
 mod session;
 mod session_end;
 pub mod sftp_client;

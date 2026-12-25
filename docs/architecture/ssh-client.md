@@ -42,9 +42,12 @@
 - Full SFTP support for file transfers
 - SFTP uploads/downloads use bounded pipelined streaming with up to 64 concurrent SFTP READ/WRITE requests, capped at the default russh-sftp packet size to avoid whole-file buffering and oversized server-advertised limits; the pipelining is bssh's own (`src/ssh/tokio_client/sftp_client.rs`, on russh-sftp's public `RawSftpSession`), and uploads request `fsync@openssh.com` before closing when the server offers it
 - SSH keepalive support via `SshConnectionConfig`:
-  - `keepalive_interval`: Interval between keepalive packets (default: 60s, 0 to disable)
+  - `keepalive_interval`: Interval between keepalive packets (default: 30s, 0 to disable)
   - `keepalive_max`: Maximum unanswered keepalive packets before disconnect (default: 3)
   - Equivalent to OpenSSH `ServerAliveInterval` and `ServerAliveCountMax`
+  - russh sends these packets only after the login, and not while it waits for a write. `ServerAlive` in `tokio_client/server_alive.rs`, around the stream of each connection, covers the rest: it fails a write that does not go on, and a read after something was sent that the server does not react to, after the same time. It starts after the key exchange, for which `ConnectTimeout` counts, and does not count while the user is asked something
+  - Both end with `Error::ServerSilent`
+- `raise_limit` in `utils/descriptors.rs` lets bssh open as many files as the system allows. The programs that it starts get the limit that it was started with
 
 **Security Implementation:**
 - Host key verification with four modes:

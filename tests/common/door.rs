@@ -19,7 +19,7 @@
 #![allow(dead_code)]
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,7 @@ pub struct Door {
     /// The port behind the door.
     pub target: u16,
     is_open: Arc<watch::Sender<bool>>,
+    is_silent: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     traffic: Arc<AtomicUsize>,
@@ -75,6 +76,7 @@ impl Door {
             port: listener.local_addr().unwrap().port(),
             target,
             is_open: Arc::new(watch::Sender::new(false)),
+            is_silent: Arc::default(),
             connections: Arc::default(),
             closed: Arc::default(),
             traffic: Arc::default(),
@@ -107,6 +109,11 @@ impl Door {
             }
             !std::mem::replace(open, true)
         });
+    }
+
+    /// Forward nothing anymore, and keep the connections.
+    pub fn fall_silent(&self) {
+        self.is_silent.store(true, Ordering::SeqCst);
     }
 
     pub fn connections(&self) -> usize {
@@ -153,6 +160,9 @@ impl Door {
         let passes = async |count| {
             let total = forwarded.fetch_add(count, Ordering::SeqCst) + count;
             self.traffic.fetch_add(count, Ordering::SeqCst);
+            if self.is_silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             match fate {
                 Fate::HangUpAfterBytes(limit) => total <= limit,
                 Fate::SilentAfterBytes(limit) if total > limit => std::future::pending().await,

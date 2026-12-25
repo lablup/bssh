@@ -917,10 +917,9 @@ async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client)
                 return Ok(bssh::utils::interruption::INTERRUPTED as u32);
             }
             () = tokio::time::sleep(Duration::from_secs(1)) => {
-                anyhow::ensure!(
-                    !client.is_closed(),
-                    "SSH transport closed while no remote session was requested"
-                );
+                if client.is_closed() {
+                    return Err(client.reason_of_end().await.into());
+                }
             }
         }
     }

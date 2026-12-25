@@ -2011,10 +2011,12 @@ async fn run_plan<H: Handler>(
                     still_required = Some(remaining.join(","));
                     continue 'plan;
                 }
+                Ok(AttemptOutcome::Rejected { .. }) if session.is_disconnected() => {
+                    // The server has not said what it thinks.
+                    return Err(russh::Error::Disconnect.into());
+                }
                 Ok(AttemptOutcome::Rejected { reason, .. }) => {
-                    // A server that hung up instead has not said what it thinks.
-                    if plan[index].refusal_of_known_secret().is_some() && !session.is_disconnected()
-                    {
+                    if plan[index].refusal_of_known_secret().is_some() {
                         session.note_refused(&plan[index]);
                     }
                     reason

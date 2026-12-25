@@ -972,6 +972,13 @@ async fn tcp_keep_alive_sets_and_verifies_the_os_socket_option() {
             .to_tcp_keepalive()
             .is_none()
     );
+    // The system takes no such numbers, which used to end every connection.
+    let keepalive = SshConnectionConfig::new()
+        .with_keepalive_interval(Some(u64::MAX))
+        .with_keepalive_max(usize::MAX)
+        .to_tcp_keepalive()
+        .unwrap();
+    configure_tcp_keepalive(&client, socket_addr, &keepalive).unwrap();
 }
 
 #[test]

@@ -137,6 +137,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bssh interactive` with several hosts shows its prompt while a program prints without a pause, so `exit` and Ctrl+D work (#NNN).
 - A `LocalCommand` that takes longer than three seconds keeps the shared connection of a control master. The session failed or got a connection of its own (#NNN).
 - A line of a megabyte in the output of a host takes no minute anymore to be wrapped for the terminal (#NNN).
+- A server that stops answering during the login, or while bssh sends data to it, is given up after the time of `ServerAliveInterval` and `ServerAliveCountMax`. bssh waited for ever, also with other hosts that had finished. The error names this reason, and `-N` ends with 255 then, as OpenSSH does (#NNN).
+- A connection that ends during the check of a key is reported as such, and not as a key that the server has refused (#NNN).
+- A control master and a session whose server takes no more data end within a few seconds when they are asked to (#NNN).
+- bssh raises the limit of open files for itself, so that `--parallel` can be high. The programs that it starts get the limit that it was started with (#NNN).
+- Large values of `ServerAliveInterval` and `ServerAliveCountMax` do not make every connection fail anymore (#NNN).
+- A server that opens a channel of a type that bssh does not know gets one refusal. It got two, and ended the connection (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).

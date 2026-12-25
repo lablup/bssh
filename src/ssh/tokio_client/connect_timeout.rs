@@ -28,7 +28,8 @@
 //!   `ssh_packet_set_timeout` before `ssh_kex2`, bounding the initial KEX.
 //!
 //! Authentication is never bounded by `ConnectTimeout`; after KEX the
-//! `ServerAlive*` settings take over. `ConnectTimeout 0` disables every bound.
+//! `ServerAlive*` settings take over, see `server_alive`. `ConnectTimeout 0`
+//! disables every bound of the first three.
 //!
 //! russh performs the banner exchange and the initial KEX inside one
 //! `connect_stream` call without per-packet hooks, so bssh bounds the two as a
@@ -53,6 +54,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::Error;
 use super::read_ahead::ReadAhead;
+use super::server_alive::ServerAlive;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Stage reported when a carrier TCP connect exceeds its budget.
@@ -164,7 +166,8 @@ where
         ));
     }
     let progress = Arc::new(HandshakeProgress::default());
-    let stream = ReadAhead::new(HandshakeStream::new(stream, Arc::clone(&progress)));
+    let stream = HandshakeStream::new(stream, Arc::clone(&progress));
+    let stream = ReadAhead::new(ServerAlive::new(stream, &config, Arc::clone(&progress)));
     let handshake = russh::client::connect_stream(config, stream, handler);
     let result = match limit {
         None => handshake.await,
@@ -198,7 +201,7 @@ where
 }
 
 #[derive(Debug)]
-struct HandshakeProgress {
+pub(crate) struct HandshakeProgress {
     armed: AtomicBool,
     aborted: AtomicBool,
     banner_received: AtomicBool,
@@ -252,8 +255,12 @@ impl HandshakeProgress {
         Some(escape_field(&words.join(" ")).into_owned())
     }
 
-    fn disarm(&self) {
+    pub(super) fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        !self.armed.load(Ordering::Acquire)
     }
 
     fn abort(&self) {
@@ -315,7 +322,7 @@ impl<S> HandshakeStream<S> {
     }
 
     fn armed(&self) -> bool {
-        self.progress.armed.load(Ordering::Acquire)
+        !self.progress.is_over()
     }
 
     /// Register the writer's waker before checking for an abort, so an abort

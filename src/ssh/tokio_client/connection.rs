@@ -1593,8 +1593,12 @@ impl SshConnectionConfig {
         let interval = self
             .keepalive_interval
             .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL);
+        // Linux takes no larger ones.
+        const MAX_SECONDS: u64 = 32_767;
+        const MAX_RETRIES: usize = 127;
         // Start probing after `interval` seconds of idleness, probe every
         // half-interval, up to keepalive_max retries.
+        let interval = interval.min(MAX_SECONDS);
         let probe_interval = (interval / 2).max(1);
         let ka = socket2::TcpKeepalive::new()
             .with_time(Duration::from_secs(interval))
@@ -1608,7 +1612,7 @@ impl SshConnectionConfig {
             target_os = "watchos",
             target_os = "ios",
         ))]
-        let ka = ka.with_retries(self.keepalive_max.max(1) as u32);
+        let ka = ka.with_retries(self.keepalive_max.clamp(1, MAX_RETRIES) as u32);
         Some(ka)
     }
 }
@@ -3053,6 +3057,13 @@ impl Client {
             .unwrap_or_else(|| self.fatal_transport.reasons.explain(fallback))
     }
 
+    /// Why the connection has ended, once [`Self::is_closed`] says so.
+    pub async fn reason_of_end(&self) -> super::Error {
+        // The handler may still have to hear of it.
+        self.fatal_transport.end.wait_for_record().await;
+        self.session_error_or(super::Error::SshError(russh::Error::Disconnect))
+    }
+
     /// Never forward the agent on this connection, whatever a session asks for.
     /// For a control master without `ForwardAgent`.
     pub fn deny_agent_forwarding(&self) {
@@ -3254,7 +3265,22 @@ impl Client {
     }
 
     /// Disconnect from the remote host.
+    ///
+    /// The result does not matter to a session that is over, so this gives up soon
+    /// if the server takes no more data.
     pub async fn disconnect(&self) -> Result<(), super::Error> {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let result = tokio::time::timeout(LIMIT, self.say_goodbye()).await;
+        if let Some(process) = &self.proxy_process {
+            process.terminate();
+        }
+        result.unwrap_or_else(|_| {
+            tracing::debug!("The server does not take the end of the connection");
+            Ok(())
+        })
+    }
+
+    async fn say_goodbye(&self) -> Result<(), super::Error> {
         let forwarding_result = self
             .forwarding_runtime
             .shutdown()
@@ -3266,9 +3292,6 @@ impl Client {
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await
             .map_err(super::Error::SshError);
-        if let Some(process) = &self.proxy_process {
-            process.terminate();
-        }
         match (forwarding_result, disconnect_result) {
             (Err(forwarding_error), Err(disconnect_error)) => {
                 tracing::warn!(
@@ -4304,10 +4327,36 @@ impl Handler for ClientHandler {
             }
             DisconnectReason::Error(error) => {
                 self.fatal_transport.record(&error);
+                if error.is_silence() {
+                    self.fatal_transport.reasons.record_silence(&self.hostname);
+                }
                 self.fatal_transport.end.record_error(&error);
                 Err(error)
             }
         }
+    }
+
+    /// A type that bssh does not know is refused in
+    /// [`Self::server_channel_open_unknown`], because russh refuses it twice if
+    /// this returns false, and servers end the connection then.
+    async fn should_accept_unknown_server_channel(
+        &mut self,
+        _id: russh::ChannelId,
+        _channel_type: &str,
+    ) -> bool {
+        true
+    }
+
+    async fn server_channel_open_unknown(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(russh::ChannelOpenFailure::UnknownChannelType)
+            .await;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

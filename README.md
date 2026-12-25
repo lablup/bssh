@@ -397,6 +397,8 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
+A server that does not answer anymore is given up after three intervals of 30 seconds, as `--server-alive-interval` and `--server-alive-count-max` say. This also counts during the login and while bssh sends data to it, but not while bssh asks you something.
+
 #### Lists of hosts
 
 Items of a list are separated by commas, and an option can be repeated. A host that is in the list twice, written in the same way, is used once. `-`, `/regex/` and `-host` of pdsh are errors.
