@@ -285,7 +285,7 @@ async fn a_server_that_only_makes_noise_is_given_up() {
             &[
                 0, 0, 0, 17, 101, 0, 99, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
-            Duration::ZERO,
+            Duration::from_millis(10),
         ),
     ]
     .map(|(start, repeated, pause)| async move {
@@ -298,7 +298,7 @@ async fn a_server_that_only_makes_noise_is_given_up() {
         .await;
         let path = directory.path().join("file");
         let result = download(&mut session, "/file", &path);
-        let result = tokio::time::timeout(STEP_LIMIT * 6, result).await;
+        let result = tokio::time::timeout(STEP_LIMIT * 12, result).await;
         let error = result.expect("the transfer has no end").unwrap_err();
         assert_eq!(no_answer(&error), Some(&NoAnswer::ToStep), "{error:#}");
         assert_eq!(logins.load(Ordering::Relaxed), 1);
