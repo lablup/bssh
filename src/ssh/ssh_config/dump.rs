@@ -11,10 +11,15 @@ use super::{IpQosPolicy, IpQosValue, RekeyDataLimit, RekeyLimit, RekeyTimeLimit,
 use crate::forwarding::spec::expand_socket_paths;
 use crate::ssh::tokens::canonical_host;
 use crate::ssh::tokio_client::MIN_RSA_BITS;
+use crate::ssh::tokio_client::connection::{
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
+};
 
 mod tokens;
 use tokens::TokenContext;
 
+/// The configuration in effect for a host. What the configuration does not set has
+/// the value that bssh uses, also where OpenSSH has another default.
 pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Result<String> {
     let mut output = DumpWriter::default();
     let mut tokens = TokenContext::new(original_host, config);
@@ -117,7 +122,10 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     )?;
     output.line(
         "stricthostkeychecking",
-        config.strict_host_key_checking.as_deref().unwrap_or("ask"),
+        config
+            .strict_host_key_checking
+            .as_deref()
+            .unwrap_or("accept-new"),
     )?;
     output.bool("tcpkeepalive", config.tcp_keep_alive.unwrap_or(true))?;
     output.bool("visualhostkey", config.visual_host_key.unwrap_or(false))?;
@@ -127,7 +135,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     )?;
     output.line(
         "updatehostkeys",
-        config.update_host_keys.as_deref().unwrap_or("yes"),
+        config.update_host_keys.as_deref().unwrap_or("no"),
     )?;
     output.line(
         "canonicalizefallbacklocal",
@@ -161,19 +169,20 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         "warnweakcrypto",
         raw_option(config, "warnweakcrypto")
             .as_deref()
-            .unwrap_or("yes"),
+            .unwrap_or("no"),
     )?;
 
     output.line(
         "connectionattempts",
         config.connection_attempts.unwrap_or(1),
     )?;
-    // Unset prints `none`, as OpenSSH does; `0` is a set value that disables
-    // the bound.
-    match config.connect_timeout {
-        Some(seconds) => output.line("connecttimeout", seconds)?,
-        None => output.line("connecttimeout", "none")?,
-    }
+    // `0` is a set value that disables the bound, and `none` is like unset.
+    output.line(
+        "connecttimeout",
+        config
+            .connect_timeout
+            .map_or(DEFAULT_CONNECT_TIMEOUT_SECS, u64::from),
+    )?;
     output.line(
         "forwardx11timeout",
         config.forward_x11_timeout.as_deref().unwrap_or("1200"),
@@ -184,11 +193,15 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     )?;
     output.line(
         "serveralivecountmax",
-        config.server_alive_count_max.unwrap_or(3),
+        config
+            .server_alive_count_max
+            .map_or(DEFAULT_KEEPALIVE_MAX as u64, u64::from),
     )?;
     output.line(
         "serveraliveinterval",
-        config.server_alive_interval.unwrap_or(0),
+        config
+            .server_alive_interval
+            .map_or(DEFAULT_KEEPALIVE_INTERVAL, u64::from),
     )?;
     output.line(
         "requiredrsasize",
@@ -204,7 +217,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         "obscurekeystroketiming",
         raw_option(config, "obscurekeystroketiming")
             .as_deref()
-            .unwrap_or("yes"),
+            .unwrap_or("no"),
     )?;
 
     output.optional("bindaddress", config.bind_address.as_deref())?;
@@ -269,7 +282,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
         "preferredauthentications",
         list_or(
             &config.preferred_authentications,
-            "gssapi-with-mic,hostbased,publickey,keyboard-interactive,password",
+            "publickey,keyboard-interactive,password",
         ),
     )?;
     output.line("pubkeyacceptedalgorithms", pubkey_names(config))?;

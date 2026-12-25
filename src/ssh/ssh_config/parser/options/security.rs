@@ -258,16 +258,6 @@ pub(super) fn parse_security_option(
                 );
             }
 
-            // Warn about MD5 usage (deprecated in OpenSSH 6.8+, default is sha256)
-            if value == "md5" {
-                tracing::warn!(
-                    "FingerprintHash md5 at line {} is deprecated. \
-                     OpenSSH 6.8+ (2015) uses sha256 by default. \
-                     MD5 should only be used for compatibility with legacy systems",
-                    line_number
-                );
-            }
-
             host.fingerprint_hash = Some(value);
         }
         _ => unreachable!("Unexpected keyword in parse_security_option: {}", keyword),

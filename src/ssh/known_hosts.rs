@@ -416,6 +416,16 @@ impl StrictHostKeyChecking {
         matches!(self, Self::Yes | Self::Ask)
     }
 
+    /// The value of the ssh_config keyword `StrictHostKeyChecking`.
+    pub(crate) fn config_value(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::AcceptNew => "accept-new",
+            Self::Ask => "ask",
+        }
+    }
+
     /// Parse a value of the ssh_config keyword `StrictHostKeyChecking`.
     pub fn from_config_value(value: &str) -> Result<Self, UnknownStrictHostKeyChecking> {
         match value.to_ascii_lowercase().as_str() {

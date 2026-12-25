@@ -72,7 +72,7 @@ fn algorithm_queries_match_the_selectable_transport_surface() {
             .any(|value| matches!(value, "clear" | "none"))
     );
     assert!(!macs.lines().any(|value| value == "none"));
-    assert_eq!(compression, "none\nzlib\n");
+    assert_eq!(compression, "none\nzlib@openssh.com\n");
 }
 
 #[test]
