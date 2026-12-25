@@ -19,6 +19,7 @@
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
@@ -30,7 +31,8 @@ use crate::ssh::tokio_client::keyboard_interactive::is_deceptive;
 /// The most bytes of a name or a reason in a record.
 pub(super) const MAX_NAME: usize = 1024;
 
-/// The same for a path, which no system has longer.
+/// The same for a path. A longer one is possible below a root, where the server
+/// goes from one directory to the next.
 const MAX_PATH: usize = 4096;
 
 /// The same for a command.
@@ -49,36 +51,87 @@ const MAX_COMMAND: usize = 8192;
 pub(super) fn text(input: &[u8], limit: usize) -> String {
     let mut text = String::with_capacity(input.len().min(limit));
     let mut used = 0;
-    for chunk in input.utf8_chunks() {
-        for character in chunk.valid().chars() {
-            if text.len() >= limit {
-                return cut(text, input.len() - used);
-            }
-            used += character.len_utf8();
-            // Writing to a string has no errors.
-            let _ = match character {
-                '\\' => text.write_str("\\\\"),
-                '\n' => text.write_str("\\n"),
-                '\r' => text.write_str("\\r"),
-                '\t' => text.write_str("\\t"),
-                character if character.is_ascii_control() => {
-                    write!(text, "\\x{:02x}", u32::from(character))
-                }
-                character if character.is_control() || is_unclear(character) => {
-                    write!(text, "{}", character.escape_unicode())
-                }
-                character => text.write_char(character),
-            };
+    for (size, character) in escaped(input) {
+        if text.len() >= limit {
+            add_mark(&mut text, input.len() - used);
+            break;
         }
-        for byte in chunk.invalid() {
-            if text.len() >= limit {
-                return cut(text, input.len() - used);
-            }
-            used += 1;
-            let _ = write!(text, "\\x{byte:02x}");
-        }
+        used += size;
+        text.push_str(&character);
     }
     text
+}
+
+/// Like [`text`], but a longer one has its mark in the middle. A client could hide
+/// at the end what a command does, or the name of a file.
+fn text_with_end(input: &[u8], limit: usize) -> String {
+    // No escape is shorter than its character.
+    if input.len() <= limit {
+        let whole = text(input, usize::MAX);
+        if whole.len() <= limit {
+            return whole;
+        }
+    }
+    let half = limit / 2;
+    let mut begin = String::with_capacity(limit);
+    let mut used = 0;
+    for (size, character) in escaped(input) {
+        if begin.len() + character.len() > half {
+            break;
+        }
+        used += size;
+        begin.push_str(&character);
+    }
+    let rest = &input[used..];
+    let mut end = &rest[rest.len().saturating_sub(half)..];
+    // Not in the middle of a character, which has at most three more bytes.
+    let is_inside = |byte: &&u8| **byte & 0xc0 == 0x80;
+    if end.len() < rest.len() {
+        end = &end[end.iter().take(3).take_while(is_inside).count()..];
+    }
+    let characters: Vec<_> = escaped(end).collect();
+    let mut length = 0;
+    let is_too_much = |(_, character): &(usize, Cow<'_, str>)| {
+        length += character.len();
+        length > half
+    };
+    let first = characters.iter().rposition(is_too_much);
+    let (left, shown) = characters.split_at(first.map_or(0, |last| last + 1));
+    let left = left.iter().map(|(size, _)| size).sum::<usize>();
+    add_mark(&mut begin, rest.len() - end.len() + left);
+    begin.extend(shown.iter().map(|(_, character)| &**character));
+    begin
+}
+
+/// Each character of `input` as it is written, and how many bytes it has there.
+fn escaped(input: &[u8]) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
+    input.utf8_chunks().flat_map(|chunk| {
+        let valid = chunk.valid();
+        let characters = valid.char_indices().map(|(start, character)| {
+            let size = character.len_utf8();
+            let text = match character {
+                '\\' => "\\\\".into(),
+                '\n' => "\\n".into(),
+                '\r' => "\\r".into(),
+                '\t' => "\\t".into(),
+                _ if character.is_ascii_control() => {
+                    format!("\\x{:02x}", u32::from(character)).into()
+                }
+                _ if character.is_control() || is_unclear(character) => {
+                    character.escape_unicode().to_string().into()
+                }
+                _ => valid[start..start + size].into(),
+            };
+            (size, text)
+        });
+        let invalid = chunk.invalid().iter();
+        characters.chain(invalid.map(|byte| (1, format!("\\x{byte:02x}").into())))
+    })
+}
+
+fn add_mark(text: &mut String, left: usize) {
+    // Writing to a string has no errors.
+    let _ = write!(text, "\\[{left} more bytes]");
 }
 
 /// Whether nobody can see what this is. Names in some languages and emoji need
@@ -98,13 +151,11 @@ fn is_unclear(character: char) -> bool {
                 | '\u{3164}'
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0080}'..='\u{e0fff}'
         )
-}
-
-fn cut(mut text: String, left: usize) -> String {
-    let _ = write!(text, "\\[{left} more bytes]");
-    text
 }
 
 /// Audit event for logging security and operational events.
@@ -140,7 +191,8 @@ pub struct AuditEvent {
     /// File path for file operations, on the host
     pub path: Option<String>,
 
-    /// Destination path for rename/copy operations, or the target of a link
+    /// Destination path for rename/copy operations, or the target of a link. For
+    /// a file that was opened, the file itself if `path` has links.
     pub dest_path: Option<String>,
 
     /// Number of bytes transferred
@@ -406,7 +458,7 @@ impl AuditEvent {
 
     /// Set the command, as the client gave it.
     pub fn with_command(mut self, command: &[u8]) -> Self {
-        self.command = Some(text(command, MAX_COMMAND));
+        self.command = Some(text_with_end(command, MAX_COMMAND));
         self
     }
 
@@ -449,12 +501,12 @@ impl AuditEvent {
 #[cfg(unix)]
 pub(super) fn path_text(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
-    text(path.as_os_str().as_bytes(), MAX_PATH)
+    text_with_end(path.as_os_str().as_bytes(), MAX_PATH)
 }
 
 #[cfg(not(unix))]
 pub(super) fn path_text(path: &Path) -> String {
-    text(path.to_string_lossy().as_bytes(), MAX_PATH)
+    text_with_end(path.to_string_lossy().as_bytes(), MAX_PATH)
 }
 
 // Note: Default implementation removed as it creates sentinel values with empty
@@ -608,6 +660,10 @@ mod tests {
                 r"root\u{200d}\u{fe0f}\u{3164}\u{34f}\u{e0101}",
             ),
             ("a\u{a0}b\u{3000}".as_bytes(), r"a\u{a0}b\u{3000}"),
+            (
+                "\u{fff0}\u{1bca0}\u{1d173}".as_bytes(),
+                r"\u{fff0}\u{1bca0}\u{1d173}",
+            ),
         ] {
             assert_eq!(text(input, 100), expected);
         }
@@ -625,6 +681,31 @@ mod tests {
             .with_details(&"d".repeat(100_000))
             .with_command(&[0; 100_000]);
         assert!(long.size() < 20_000, "{}", long.size());
+    }
+
+    /// A client could hide there what matters, or the name of a file.
+    #[test]
+    fn the_end_of_long_commands_and_paths_is_there() {
+        let event = AuditEvent::new(EventType::CommandStarted, "u", "s");
+        let filler = "x".repeat(100_000);
+        for (end, shown) in [
+            ("; rm -r data", "; rm -r data".to_string()),
+            ("\n\u{202e}rm\\", r"\n\u{202e}rm\\".to_string()),
+            // Nothing is cut in the middle of a character.
+            (&*"\u{d55c}".repeat(3000), "\u{d55c}".repeat(1365)),
+            (&*"\u{7f}".repeat(9000), r"\x7f".repeat(1024)),
+        ] {
+            let command = format!(": {filler}{end}");
+            let event = event.clone().with_command(command.as_bytes());
+            let text = event.command.unwrap();
+            assert!(text.starts_with(": xx"), "{text}");
+            assert!(text.ends_with(&shown), "{text}");
+            assert!(text.len() < 8192 + 50, "{}", text.len());
+            assert_eq!(text.matches(r"\[").count(), 1, "{text}");
+        }
+        let path = format!("/{}/name", "directory/".repeat(1000));
+        let path = event.with_path(path).path.unwrap();
+        assert!(path.ends_with("/name") && path.len() < 4096 + 50, "{path}");
     }
 
     #[test]
