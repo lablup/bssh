@@ -370,7 +370,11 @@ impl Client {
             Ok::<(), super::Error>(())
         };
         let download = async {
-            while let Some(message) = channel_read.wait().await {
+            loop {
+                let Some(message) = channel_read.wait().await else {
+                    // Without a `Close`, the connection has ended and not the channel.
+                    return Err(self.reason_of_end().await);
+                };
                 match message {
                     russh::ChannelMsg::Data { data } => {
                         output
