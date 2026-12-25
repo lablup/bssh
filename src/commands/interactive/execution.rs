@@ -24,7 +24,7 @@ use crate::node::Node;
 use crate::pty::PtyManager;
 
 use super::super::interactive_signal::{
-    TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
+    EndingLimit, TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
 };
 use super::connection::PtyConnection;
 use super::types::{InteractiveCommand, InteractiveResult};
@@ -181,6 +181,7 @@ impl InteractiveCommand {
         let shutdown = setup_signal_handlers()?;
         setup_async_signal_handlers(Arc::clone(&shutdown)).await;
         reset_interrupt();
+        let _ending_limit = EndingLimit::new();
 
         // Enter interactive mode
         let (commands_executed, status) = if self.single_node {

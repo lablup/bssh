@@ -130,7 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Output that cannot be written, for example to a full disk, is an error also with a control master, whose clients ended with 0. For `bssh host`, the code is 1 as everywhere else, not 255 (#429).
 - `bssh -N` ends with 130 after Ctrl+C, not with 0 (#429).
 - The TUI ends when its terminal closes. It went on with all of a processor, and SIGTERM had no effect. If it cannot end in three seconds after a signal, for example because nobody reads its terminal, the signal ends it at once (#429).
-- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts (#427).
+- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts (#427). SIGINT and SIGTERM end it also if nobody reads its output, after three seconds at most (#429).
 - `bssh interactive` and lost connections do not move the cursor to the top of the screen anymore. bssh leaves the alternate screen only if a remote program has switched to it (#429).
 - Without `--stream`, `--output-dir` or the TUI, bssh shows all output of the hosts: standard error of a command that succeeded, which needed `-v`, and what a host printed before its connection broke, its time was over or `--fail-fast` ended its command, which was lost. Long lines are wrapped only at a terminal, not in a file or a pipe (#429).
 - Library: `OutputFormatter::format_node_output` and `ExecutionResult::print_output` have no `verbose` anymore, nor has `ExecuteCommandParams`. An error after which output had arrived has it as the context `ArrivedOutput` (#429).

@@ -153,6 +153,11 @@ fn handle(signals: &[Signal], gives_way: impl Fn(SigHandler) -> bool) -> io::Res
     Ok(())
 }
 
+/// End the process as `signal` does without a handler, but cleanly.
+pub(crate) fn end_by(signal: Signal) {
+    end_cleanly(signal as libc::c_int);
+}
+
 extern "C" fn end_cleanly(number: libc::c_int) {
     remove_sockets();
     super::tty::regular_mode::restore();

@@ -151,6 +151,7 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
             // Who starts the tests may ignore them, as a shell does for `&`.
             nix::libc::signal(nix::libc::SIGINT, nix::libc::SIG_DFL);
             nix::libc::signal(nix::libc::SIGQUIT, nix::libc::SIG_DFL);
+            nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL);
             Ok(())
         });
     }
@@ -268,7 +269,12 @@ fn a_signal_ends_a_session_whose_output_nobody_reads() {
     let server = Server::start(json!({}));
     let hosts = both_names(&server);
     for hosts in [&hosts[..1], &hosts] {
-        for signal in [Signal::SIGHUP, Signal::SIGQUIT] {
+        for signal in [
+            Signal::SIGINT,
+            Signal::SIGTERM,
+            Signal::SIGHUP,
+            Signal::SIGQUIT,
+        ] {
             let mut client = interactive(&server.files, hosts);
             let (reader, writer) = std::io::pipe().unwrap();
             client
