@@ -127,9 +127,10 @@ async fn ctrl_c_ends_a_run_that_cannot_write_to_its_log() {
     let mut client = Client::spawn(command, false);
     wait_until(has_received(&logs, "connected", 1)).await;
     pause(500).await;
+    // Ctrl+C lets the task go on until it is aborted, so this is the time to look.
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
     client.interrupt();
     assert_eq!(client.exit_code().await, Some(130));
-    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
 /// A named pipe on macOS counts as ready although a write to it then waits.
@@ -253,9 +254,10 @@ async fn ctrl_c_ends_a_run_that_cannot_write_to_a_full_stderr() {
     let mut client = Client::spawn(command, false);
     wait_until(has_received(&logs, "connected", 1)).await;
     pause(500).await;
+    // Ctrl+C lets the task go on until it is aborted, so this is the time to look.
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
     client.interrupt();
     assert_eq!(client.exit_code().await, Some(130));
-    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
 #[tokio::test(flavor = "multi_thread")]
