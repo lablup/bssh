@@ -21,21 +21,30 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::task::AtomicWaker;
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 #[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
+use bssh_server::{
+    Client, Files, LIMIT, Running, Server, USER, connect, connect_over, has_openssh, run,
+};
 
 const LARGE: usize = 32 * 1024 * 1024;
 
@@ -1438,6 +1447,153 @@ async fn input_that_waits_does_not_stop_the_output() {
             (zeros, &*words),
             (PRINTED, &["go", &*count.to_string()][..])
         );
+    }
+}
+
+/// The connection of a client that can leave what the server sends.
+struct Gated {
+    stream: TcpStream,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    is_closed: AtomicBool,
+    reader: AtomicWaker,
+    written: AtomicUsize,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.is_closed.store(true, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.is_closed.store(false, Ordering::SeqCst);
+        self.reader.wake();
+    }
+}
+
+impl AsyncRead for Gated {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.gate.reader.register(context.waker());
+        if self.gate.is_closed.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for Gated {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(context, data);
+        if let Poll::Ready(Ok(count)) = &result {
+            self.gate.written.fetch_add(*count, Ordering::SeqCst);
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
+/// Wait until `count` is not 0 and stays the same for a moment.
+async fn settled(count: impl Fn() -> usize) {
+    let mut last = 0;
+    within("the end of the changes", async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let next = count();
+            if next > 0 && next == last {
+                return;
+            }
+            last = next;
+        }
+    })
+    .await;
+}
+
+/// Clients such as the one of russh do not read while they write. The server
+/// does not wait for such a client to read its output first.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_can_send_much_at_once() {
+    // Less than the window of the server, and in all more than the buffers of a
+    // connection hold.
+    const SENT: usize = 8_000_000;
+    // Twice the window of the client.
+    const PRINTED: usize = 4_000_000;
+    let files = Files::new();
+    let print = format!("echo ready\nread line\nhead -c {PRINTED} /dev/zero");
+    files.script("home/print", &print);
+    let server = Server::start_with(files, json!({}));
+    let stream = TcpStream::connect(server.address).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    let stream = Gated {
+        stream,
+        gate: Arc::clone(&gate),
+    };
+    let client = connect_over(stream, &server, USER).await;
+    let (mut printers, mut counters) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        let mut printer = start(&client, false, "./print").await.split();
+        assert_eq!(output_of(&mut printer.0).await.unwrap(), "ready\n");
+        printers.push(printer);
+    }
+    for _ in 0..2 {
+        let mut counter = start(&client, false, "echo ready; wc -c").await.split();
+        assert_eq!(output_of(&mut counter.0).await.unwrap(), "ready\n");
+        counters.push(counter);
+    }
+
+    // The output fills the connection.
+    gate.close();
+    for (_, writer) in &printers {
+        writer.data_bytes(&b"\n"[..]).await.unwrap();
+    }
+    // Nothing tells when, and too early makes only the test weaker.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The same with the input. The client is in the middle of a write then.
+    let before = gate.written.load(Ordering::SeqCst);
+    let mut readers = Vec::new();
+    for (reader, writer) in counters {
+        readers.push(reader);
+        tokio::spawn(async move {
+            writer.data_bytes(vec![b'x'; SENT]).await.unwrap();
+            writer.eof().await.unwrap();
+        });
+    }
+    settled(|| gate.written.load(Ordering::SeqCst) - before).await;
+    gate.open();
+
+    for mut reader in readers {
+        let count = output_of(&mut reader).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&count).trim(), SENT.to_string());
+    }
+    for (mut reader, _) in printers {
+        let mut count = 0;
+        while let Some(data) = output_of(&mut reader).await {
+            count += data.len();
+        }
+        assert_eq!(count, PRINTED);
     }
 }
 
