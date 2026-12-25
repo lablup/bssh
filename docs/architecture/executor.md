@@ -108,7 +108,7 @@ The executor supports two modes for handling Ctrl+C (SIGINT) signals during para
 - `Jobs` holds the abort handles of the tasks. They count finished hosts for the status line (a failed host counts as completed) and abort the rest.
 - The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers the search for a pattern, the time between two files, and recursive directory downloads.
 - Streaming and file mode take a limited amount of output per look (`NodeStream::poll`), so a host that never stops printing cannot keep them from `wait_for`. The limit is below the size of the buffers, so streaming mode, which empties them after each look, loses nothing. If output is left, the next look follows without the usual pause.
-- The messages are written by a thread of their own, because standard error may be the same blocked pipe. The end of the process waits at most 200 ms for the last one.
+- The messages are written by a thread of their own, because standard error may be the same blocked pipe. The end of the process waits at most two seconds for the last one, which may be behind the output of the hosts.
 - TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag. Fail-fast execution without streaming installs no listener, so Ctrl+C ends the process directly.
 
 The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `FileTransferParams.batch` and `ping_nodes_with_batch_mode`.

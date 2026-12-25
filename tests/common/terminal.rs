@@ -277,7 +277,7 @@ echo "status=$?"; stty -a"#
         let mut screen = fs::File::from(pty.master);
         let keyboard = screen.try_clone().unwrap();
         // Reads all the time, because a full terminal would stop the program.
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut buffer = [0; 1024];
             while let Ok(count @ 1..) = screen.read(&mut buffer) {
                 let text = String::from_utf8_lossy(&buffer[..count]);
@@ -309,10 +309,29 @@ echo "status=$?"; stty -a"#
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
         ended.store(true, Ordering::Relaxed);
+        wait_for_last_output(&transcript, &reader).await;
         let output = transcript.lock().unwrap().clone();
         (status.success(), output)
+    }
+}
+
+/// Wait until `reader` has seen everything that the program has written. This can take
+/// long after the end of the program: a busy machine, or much output.
+///
+/// There is no end if a process in the background still has the terminal. Such a one
+/// has nothing more to say.
+async fn wait_for_last_output(screen: &Mutex<String>, reader: &std::thread::JoinHandle<()>) {
+    const QUIET: Duration = Duration::from_secs(3);
+
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    let (mut seen, mut since) = (0, Instant::now());
+    while !reader.is_finished() && since.elapsed() < QUIET && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let length = screen.lock().unwrap().len();
+        if length != seen {
+            (seen, since) = (length, Instant::now());
+        }
     }
 }
 

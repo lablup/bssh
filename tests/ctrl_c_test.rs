@@ -19,11 +19,14 @@
 
 use std::time::Duration;
 
+#[path = "common/client.rs"]
+mod client;
 #[path = "common/ssh_server.rs"]
 mod ssh_server;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use client::{Client, pause, wait_until};
 use ssh_server::{OPEN_DIRECTORY, OPEN_FILE, TestServer, has_received, start_server, workspace};
 use terminal::{RUN_CLIENT, Reply, echoes};
 
@@ -181,6 +184,25 @@ async fn one_press_ends_every_operation_in_batch_mode() {
             && !output.contains("Press Ctrl+C again")
     })
     .await;
+}
+
+/// The output of the hosts goes the same way, and its reader may be slow or busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_message_waits_for_a_slow_reader() {
+    let (port, log) = start_server("flood", None).await;
+    let work = workspace(port, port);
+    let args = ["-H", "a", "--batch", "--stream", "flood"];
+    let mut client = Client::spawn(work.command(&args), true);
+    wait_until(has_received(&[log], "flood", 1)).await;
+    // By now nothing more fits into the pipe.
+    pause(1000).await;
+    client.interrupt();
+    pause(700).await;
+    let output = Client::read_to_end(client.stdout.take().unwrap());
+    assert_eq!(client.exit_code().await, Some(130));
+    let output = String::from_utf8(output.await.unwrap()).unwrap();
+    let shown = output.trim_matches('x');
+    assert!(output.contains("Terminating all "), "{shown:.1000}");
 }
 
 /// The host that is done must not be asked for its result again.
