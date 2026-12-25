@@ -45,7 +45,7 @@ pub(super) const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 /// How long a program may take the rest of the input of a client that has left. It
 /// is in the memory of the server, also if the program goes on without reading.
-const INPUT_GRACE: Duration = Duration::from_secs(5);
+pub(super) const INPUT_GRACE: Duration = Duration::from_secs(5);
 
 /// The channel or the connection is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

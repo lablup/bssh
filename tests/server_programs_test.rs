@@ -502,6 +502,41 @@ async fn the_input_of_a_client_that_has_left_does_not_stay() {
     assert!((1..PART * PARTS).contains(&slow), "{slow}");
 }
 
+/// The memory of a client that has sent much goes back to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_does_not_keep_the_memory_of_a_connection() {
+    const WINDOW: usize = 8 << 20;
+    let mut server = Server::start(json!({}));
+    let pid = server.program.process.id();
+    // In kilobytes.
+    let memory = || -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+        let number = line.unwrap().split_whitespace().nth(1).unwrap();
+        number.parse().unwrap()
+    };
+    let client = connect(&server, USER).await;
+    for _ in 0..10 {
+        let channel = client.channel_open_session().await.unwrap();
+        channel.exec(false, "exec sleep 200").await.unwrap();
+        // The program takes some, so the window has room for all.
+        channel.data_bytes(vec![1; WINDOW]).await.unwrap();
+        channel.close().await.unwrap();
+    }
+    let used = memory();
+    let end = client.disconnect(russh::Disconnect::ByApplication, "", "");
+    end.await.unwrap();
+    let start = Instant::now();
+    while memory() > 40_000 {
+        assert!(start.elapsed() < LIMIT, "{used} kB, then {} kB", memory());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its programs end with it.
+    kill(Pid::from_raw(pid as i32), Signal::SIGTERM).unwrap();
+    server.program.process.wait().unwrap();
+}
+
 /// The end of the server is the end of all programs, and a new server can take
 /// over at once.
 #[test]
