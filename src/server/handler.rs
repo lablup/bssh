@@ -429,7 +429,7 @@ impl Credential<'_> {
 
 /// Shells, commands and subsystems that one connection can have at a time, as
 /// with `MaxSessions` of OpenSSH.
-const MAX_SESSIONS: usize = 10;
+pub(super) const MAX_SESSIONS: usize = 10;
 
 /// The most bytes in the name of a user. No system has longer ones.
 const MAX_USER_NAME: usize = 255;

@@ -43,7 +43,6 @@ pub(crate) mod login_prompt;
 pub(crate) mod login_wait;
 pub(crate) mod process_stdin;
 mod proxy_command;
-mod read_ahead;
 pub(crate) mod rsa_size;
 mod security_key_signer;
 mod session;

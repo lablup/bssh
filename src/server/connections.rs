@@ -40,11 +40,13 @@ use tokio_util::sync::CancellationToken;
 use super::audit::{AuditManager, ConnectionAudit, Refusals};
 use super::auth::AuthProvider;
 use super::filter::FilterPolicy;
+use super::handler::MAX_SESSIONS;
 use super::limits::{self, Activity, ConnectionState, Watched};
 use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
 };
 use crate::shared::rate_limit::RateLimiter;
+use crate::shared::read_ahead::ReadAhead;
 
 /// How long a client may take to receive why the server ends its connection.
 const LAST_MESSAGE_TIME: Duration = Duration::from_secs(5);
@@ -63,6 +65,10 @@ struct Counts {
     /// The log has told that connections are refused.
     is_reported: bool,
 }
+
+/// The most to read ahead while a write to a client without a login waits. Its
+/// requests are small, and there can be many such clients.
+const MAX_AHEAD_BEFORE_LOGIN: usize = 256 * 1024;
 
 /// The connections without a login.
 #[derive(Clone)]
@@ -296,6 +302,14 @@ impl Connections {
             .with_state(state.clone())
             .with_audit(handler_audit);
             let stream = Watched::new(stream, traffic.clone());
+            let (has_login, max_ahead) = (has_login.clone(), self.max_ahead());
+            let stream = ReadAhead::new(stream, move || {
+                if has_login.is_cancelled() {
+                    max_ahead
+                } else {
+                    MAX_AHEAD_BEFORE_LOGIN
+                }
+            });
             let (handle, session) =
                 russh::server::start_stream(Arc::clone(&self.russh_config), stream, handler)
                     .await?;
@@ -349,6 +363,16 @@ impl Connections {
         if end.is_of_programs() {
             state.stop.cancel();
         }
+    }
+
+    /// The most to read ahead while a write to a client with a login waits. A
+    /// client can have so much on its way, if it fills the windows of all its
+    /// channels. With less, the connection could stop.
+    fn max_ahead(&self) -> usize {
+        let window = self.config.effective_window_size() as usize;
+        window
+            .saturating_mul(MAX_SESSIONS)
+            .saturating_add(MAX_AHEAD_BEFORE_LOGIN)
     }
 
     /// Wait until a time limit of the connection is over.

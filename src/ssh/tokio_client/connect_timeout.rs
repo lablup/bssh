@@ -52,7 +52,7 @@ use russh::client::{Config, Handle, Handler};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::Error;
-use super::read_ahead::ReadAhead;
+use crate::shared::read_ahead::ReadAhead;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Stage reported when a carrier TCP connect exceeds its budget.
@@ -61,6 +61,19 @@ pub(crate) const STAGE_TCP_CONNECT: &str = "tcp connect";
 pub(crate) const STAGE_BANNER_EXCHANGE: &str = "banner exchange";
 /// Stage reported when the key exchange did not finish in time.
 pub(crate) const STAGE_KEY_EXCHANGE: &str = "key exchange";
+
+/// The most to read ahead while a write waits. The channel windows allow a server
+/// 2 MiB per channel, so that only a server that ignores them, or fills very many,
+/// gets this far. It then waits until the write is done.
+const MAX_AHEAD: usize = 64 * 1024 * 1024;
+
+/// How long a server may be silent with `ServerAliveInterval` and
+/// `ServerAliveCountMax`. russh asks no server while it writes.
+fn silence_limit(config: &Config) -> Option<Duration> {
+    let interval = config.keepalive_interval?;
+    let count = u32::try_from(config.keepalive_max).unwrap_or(u32::MAX);
+    (count > 0).then(|| interval.saturating_mul(count.saturating_add(1)))
+}
 
 /// Budget left for the banner exchange and key exchange after a carrier
 /// connect that took `connect_elapsed` out of a total budget `total`.
@@ -164,7 +177,8 @@ where
         ));
     }
     let progress = Arc::new(HandshakeProgress::default());
-    let stream = ReadAhead::new(HandshakeStream::new(stream, Arc::clone(&progress)));
+    let stream = HandshakeStream::new(stream, Arc::clone(&progress));
+    let stream = ReadAhead::new(stream, || MAX_AHEAD).with_patience(silence_limit(&config));
     let handshake = russh::client::connect_stream(config, stream, handler);
     let result = match limit {
         None => handshake.await,
@@ -649,6 +663,34 @@ mod tests {
             "the transport is still held by a writer stalled after the timeout"
         );
         drop(server);
+    }
+
+    /// russh asks no server whether it is still there while it writes.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_ends_a_write_as_with_keepalive() {
+        use tokio::io::AsyncWriteExt;
+
+        for (count, expected) in [(2, Some(30)), (0, None)] {
+            // Room for the version of the client but not for its next packet.
+            let (client, mut server) = tokio::io::duplex(64);
+            server.write_all(b"SSH-2.0-Server\r\n").await.unwrap();
+            let handler = super::super::ClientHandler::new(
+                "host".to_string(),
+                "127.0.0.1:22".parse().unwrap(),
+                super::super::ServerCheckMethod::NoCheck,
+            );
+            let mut config = Config::default();
+            config.keepalive_interval = Some(Duration::from_secs(10));
+            config.keepalive_max = count;
+            let start = tokio::time::Instant::now();
+            let handshake = bounded_handshake(Arc::new(config), client, handler, None, "host", 22);
+            let result = tokio::time::timeout(Duration::from_secs(1000), handshake).await;
+            assert_eq!(result.is_ok(), expected.is_some());
+            if let (Ok(result), Some(expected)) = (result, expected) {
+                assert!(matches!(result, Ok(Err(_))));
+                assert_eq!(start.elapsed().as_secs(), expected);
+            }
+        }
     }
 
     /// Only a connection that ends before the version of the server is one that
