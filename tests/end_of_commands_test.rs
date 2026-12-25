@@ -40,14 +40,19 @@ use terminal::{Reply, Workspace, echoes};
 const JOB: &str = r#"cd "$(dirname "$0")"
 echo "out $WHO"
 echo "err $WHO" >&2
+echo $PPID > "$WHO.server"
 echo $$ > "$WHO.pid"
 case $WHO in
 good*) ;;
 bad*)
-    # The others run, and the good one has ended.
+    # The others run, and the client has closed the connection of the good one.
     until [ -s slow.child ] || [ -e alone ]; do sleep 0.1; done
-    until [ -s good.pid ] && ! kill -0 "$(cat good.pid)" 2>/dev/null || [ -e alone ]; do sleep 0.1; done
-    sleep 1
+    until [ -s good.pid ] && ! kill -0 "$(cat good.server)" 2>/dev/null || [ -e alone ]; do sleep 0.1; done
+    if [ -e with-left ]; then
+        # Nothing here shows when the client knows its status.
+        until [ -s left.child ] && ! kill -0 "$(cat left.pid)" 2>/dev/null; do sleep 0.1; done
+        sleep 2
+    fi
     exit 3 ;;
 slow*)
     sleep 300 &
@@ -113,7 +118,8 @@ impl Site {
         work.write_private(".ssh/config", &config);
         let job = work.write_private("job", JOB);
         Some(Self {
-            job: format!("sh {}", job.display()),
+            // So the parent of the job is the process of the connection.
+            job: format!("exec sh {}", job.display()),
             work,
             _server: server,
             _silent: silent,
@@ -139,6 +145,22 @@ impl Site {
         self.work.root.join(name).exists()
     }
 
+    /// Like [`Self::run`], with a short time limit after `option`. On a busy machine it
+    /// may pass before the job of `slow` has started, which then gets more time.
+    async fn run_with_limit(&self, option: &str, place: usize, args: &[&str]) -> (i32, String) {
+        for seconds in [2, 6] {
+            self.reset();
+            let limit = format!("{option}{seconds}");
+            let mut args = args.to_vec();
+            args.insert(place, &limit);
+            let result = self.run(&args).await;
+            if self.exists("slow.child") {
+                return result;
+            }
+        }
+        panic!("the job did not start: {args:?}");
+    }
+
     /// Whether the job of `name` has started, and forget it.
     async fn assert_ended(&self, name: &str) {
         let path = self.work.root.join(name);
@@ -160,7 +182,7 @@ impl Site {
             let path = entry.unwrap().path();
             if path
                 .extension()
-                .is_some_and(|kind| kind == "pid" || kind == "child")
+                .is_some_and(|kind| kind == "pid" || kind == "child" || kind == "server")
             {
                 fs::remove_file(path).unwrap();
             }
@@ -240,6 +262,7 @@ async fn a_command_that_ignores_the_request_to_end_is_killed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_has_ended_stays_a_success() {
     let Some(site) = Site::new() else { return };
+    fs::write(site.work.root.join("with-left"), "").unwrap();
     for args in [
         &["--fail-fast", "-H", "good,left,slow,bad"][..],
         &["--fail-fast", "--stream", "-H", "good,left,slow,bad"],
@@ -390,22 +413,14 @@ async fn the_time_limit_has_status_124_in_every_mode() {
         "ControlPath=~/mux",
         "slow",
     ]);
-    for mut args in ways {
-        site.reset();
-        let limit = if args[0] == PDSH {
-            "-u2"
+    for args in ways {
+        let (option, place, expected) = if args[0] == PDSH {
+            ("-u", 1, "slow: command timeout")
         } else {
-            "--timeout=2"
+            ("--timeout=", 0, " within ")
         };
-        let place = usize::from(args[0] == PDSH);
-        args.insert(place, limit);
-        let (status, output) = site.run(&args).await;
+        let (status, output) = site.run_with_limit(option, place, &args).await;
         assert_eq!(status, 124, "{args:?}: {output}");
-        let expected = if args[0] == PDSH {
-            "slow: command timeout"
-        } else {
-            "within 2 seconds"
-        };
         assert!(output.contains(expected), "{args:?}: {output}");
         site.assert_ended("slow.pid").await;
         site.assert_ended("slow.child").await;
@@ -421,9 +436,7 @@ async fn the_time_limit_counts_by_the_strategies() {
         (&["--require-all-success", "-H", "slow,good"], 1),
         (&["--fail-fast", "-H", "good,slow"], 124),
     ] {
-        site.reset();
-        let args = [&["--timeout=3"], args].concat();
-        let (status, output) = site.run(&args).await;
+        let (status, output) = site.run_with_limit("--timeout=", 0, args).await;
         assert_eq!(status, expected, "{args:?}: {output}");
         site.assert_ended("slow.child").await;
     }
@@ -433,14 +446,20 @@ async fn the_time_limit_counts_by_the_strategies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_time_limit_of_a_command_on_the_terminal() {
     let Some(site) = Site::new() else { return };
-    let command = site.command(&["--timeout=2", "-t", "slow"]);
-    let script = r#""${client[@]}""#;
-    let output = site
-        .work
-        .run_program_in_shell(script, command, Vec::new())
-        .await;
-    assert!(output.contains("status=124"), "{output}");
-    assert!(echoes(&output), "{output}");
+    // As in `run_with_limit`.
+    for limit in ["--timeout=2", "--timeout=6"] {
+        let command = site.command(&[limit, "-t", "slow"]);
+        let script = r#""${client[@]}""#;
+        let output = site
+            .work
+            .run_program_in_shell(script, command, Vec::new())
+            .await;
+        assert!(output.contains("status=124"), "{output}");
+        assert!(echoes(&output), "{output}");
+        if site.exists("slow.child") {
+            break;
+        }
+    }
     site.assert_ended("slow.child").await;
 }
 
@@ -454,7 +473,8 @@ async fn a_line_in_pdsh_mode_appears_before_the_command_ends() {
     let mut client = command.spawn().unwrap();
     let start = Instant::now();
     let mut lines: Vec<String> = Vec::new();
-    while lines.len() < 2 && start.elapsed() < Duration::from_secs(30) {
+    let has_child = || !processes(&site.work.root.join("slow.child")).is_empty();
+    while (lines.len() < 2 || !has_child()) && start.elapsed() < Duration::from_secs(30) {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let shown = fs::read_to_string(&path).unwrap();
         lines = shown.lines().map(str::to_string).collect();
