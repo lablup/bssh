@@ -310,7 +310,7 @@ async fn a_closed_pipe_ends_the_hosts_without_a_message() {
     for (mode, hosts, expected) in [(STREAM, 2, 141), (SSH, 1, 255)] {
         let (work, logs) = two_hosts(TestServer::default()).await;
         let mut client = Client::start(&work, &[mode, &["flood"]].concat());
-        client.read_until("x").await;
+        client.read_until("xx").await;
         // The other host may still be connecting.
         wait_until(has_received(&logs, "flood", hosts)).await;
         drop(client.stdout.take());
@@ -326,6 +326,14 @@ async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
     for (mode, expected) in [(STREAM, 141), (SSH, 255)] {
         let (work, _) = two_hosts(TestServer::default()).await;
         let mut client = Client::start(&work, &[&["-vvv"], mode, &["flood"]].concat());
+        // Output waits for the reader before the messages do, also where Linux gives
+        // this user only small pipes because it has many.
+        #[cfg(target_os = "linux")]
+        nix::fcntl::fcntl(
+            client.stdout.as_ref().unwrap(),
+            nix::fcntl::FcntlArg::F_SETPIPE_SZ(4096),
+        )
+        .unwrap();
         let mut messages = client.stderr.take().unwrap();
         let has_output = Arc::new(AtomicBool::new(false));
         let is_enough = has_output.clone();
@@ -333,7 +341,7 @@ async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
             while !is_enough.load(Ordering::Relaxed) && messages.read(&mut [0; 512]).unwrap() > 0 {}
             messages
         });
-        client.read_until("x").await;
+        client.read_until("xx").await;
         has_output.store(true, Ordering::Relaxed);
         let _unread = reader.await.unwrap();
         pause(500).await;
