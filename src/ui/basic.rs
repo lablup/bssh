@@ -222,9 +222,7 @@ impl OutputFormatter {
             }
         }
         output.extend(Self::format_node_end(result).into_bytes());
-        // Every part is text already.
-        String::from_utf8(output)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        crate::ssh::tokio_client::channel_manager::into_text(output)
     }
 
     /// What stands before the output of a host.
