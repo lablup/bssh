@@ -878,13 +878,19 @@ fn options_and_environment_complete_the_configuration() {
         assert!(output.contains(text), "no {text} in {output}");
     }
 
-    let port = unused_port::unused_port().to_string();
-    let mut server = files.program(&["-v", "-p", &port, "-k", &key]);
-    server.envs(variables);
-    let mut server = Running::start(server);
-    server.wait_for("the start", |server| {
-        server.stderr.text().contains("SSH server listening")
-    });
+    let start = || {
+        let port = unused_port::unused_port().to_string();
+        let mut server = files.program(&["-v", "-p", &port, "-k", &key]);
+        server.envs(variables);
+        let mut server = Running::start(server);
+        let is_taken = |server: &Running| unused_port::is_taken(&server.stderr.text());
+        server.wait_for("the start", |server| {
+            server.stderr.text().contains("SSH server listening") || is_taken(server)
+        });
+        (!is_taken(&server)).then_some((server, port))
+    };
+    // Another process can be faster to take the port.
+    let (_server, port) = (0..10).find_map(|_| start()).expect("a server");
     if !has_openssh() {
         return;
     }

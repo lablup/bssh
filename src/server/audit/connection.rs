@@ -245,9 +245,7 @@ impl ProgramAudit {
         let Some(program) = &self.0 else { return };
         if program.finish() {
             let command = program.command.as_deref().unwrap_or_default();
-            program
-                .audit
-                .blocked(command, &reason.to_string());
+            program.audit.blocked(command, &reason.to_string());
         }
     }
 
