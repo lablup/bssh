@@ -125,10 +125,7 @@ pub fn handle_query(query: &str) {
             );
         }
         "compression" => {
-            // bssh can negotiate eager RFC 4253 zlib compression. Delayed
-            // zlib@openssh.com remains intentionally disabled because the
-            // underlying transport currently corrupts post-auth packets.
-            bssh::outln!("none\nzlib");
+            bssh::outln!("none\nzlib@openssh.com");
         }
         "key-plain" => bssh::outln!("{}", plain_names(KEY_TYPES).join("\n")),
         "key-cert" => bssh::outln!("{}", certificate_names(KEY_TYPES).join("\n")),
@@ -142,9 +139,14 @@ pub fn handle_query(query: &str) {
             bssh::outln!("  cipher            - Supported ciphers");
             bssh::outln!("  cipher-auth       - Authenticated encryption ciphers");
             bssh::outln!("  mac               - Supported MAC algorithms");
-            bssh::outln!("  kex               - Supported key exchange algorithms");
+            bssh::outln!(
+                "  kex               - Supported key exchange algorithms (also: kexalgorithms)"
+            );
             bssh::outln!("  compression       - Supported compression algorithms");
             bssh::outln!("  key               - Supported key types");
+            bssh::outln!("  key-plain         - Key types without certificates");
+            bssh::outln!("  key-cert          - Certificate types only");
+            bssh::outln!("  key-sig           - Supported signature algorithms");
             bssh::outln!("  protocol-version  - SSH protocol version");
         }
         _ => {
@@ -223,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn compression_query_is_supported_without_claiming_delayed_zlib() {
+    fn compression_query_is_supported() {
         assert!(is_supported_query("compression"));
         assert!(is_supported_query("COMPRESSION"));
     }

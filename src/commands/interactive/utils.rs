@@ -17,7 +17,6 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-use crate::node::Node;
 use crate::pty::should_allocate_pty;
 
 use super::types::InteractiveCommand;
@@ -27,6 +26,13 @@ impl InteractiveCommand {
     /// when their resolved policy suppresses the remote PTY request.
     pub(super) fn should_use_raw_session(&self) -> Result<bool> {
         Ok(self.session_policy.is_some() || self.should_use_pty()?)
+    }
+
+    /// Whether the keys go to the shell of the only host, which shows its own
+    /// prompt. The lines of the other sessions are read here.
+    pub fn has_remote_prompt(&self) -> Result<bool> {
+        let has_one_host = self.single_node || self.nodes.len() == 1;
+        Ok(has_one_host && self.should_use_raw_session()?)
     }
 
     /// Determine whether to use PTY mode based on configuration
@@ -42,15 +48,6 @@ impl InteractiveCommand {
                 should_allocate_pty(&pty_config)
             }
         }
-    }
-
-    /// Format the prompt string with node and directory information
-    pub(super) fn format_prompt(&self, node: &Node, working_dir: &str) -> String {
-        self.prompt_format
-            .replace("{node}", &format!("{}@{}", node.username, node.host))
-            .replace("{user}", &node.username)
-            .replace("{host}", &node.host)
-            .replace("{pwd}", working_dir)
     }
 
     /// Expand ~ in path to home directory
@@ -157,42 +154,5 @@ mod tests {
             assert!(expanded.starts_with(&home));
             assert!(expanded.to_str().unwrap().ends_with("test/file.txt"));
         }
-    }
-
-    #[test]
-    fn test_format_prompt() {
-        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        let cmd = InteractiveCommand {
-            single_node: false,
-            multiplex: true,
-            prompt_format: String::from("[{node}:{user}@{host}:{pwd}]$ "),
-            history_file: PathBuf::from("~/.bssh_history"),
-            work_dir: None,
-            nodes: vec![],
-            config: Config::default(),
-            interactive_config: InteractiveConfig::default(),
-            cluster_name: None,
-            key_path: None,
-            use_agent: false,
-            use_password: false,
-            ssh_password: None,
-            #[cfg(target_os = "macos")]
-            use_keychain: false,
-            jump_hosts: None,
-            pty_config: PtyConfig::default(),
-            use_pty: None,
-            session_policy: None,
-            ssh_connection_config: SshConnectionConfig::default(),
-            ssh_connection_config_resolver: Default::default(),
-            connect_timeout: None,
-        };
-
-        let node = Node::new(String::from("example.com"), 22, String::from("alice"));
-
-        let prompt = cmd.format_prompt(&node, "/home/alice");
-        assert_eq!(
-            prompt,
-            "[alice@example.com:alice@example.com:/home/alice]$ "
-        );
     }
 }

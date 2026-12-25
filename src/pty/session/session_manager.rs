@@ -137,7 +137,7 @@ impl PtySession {
                         writer
                             .data(input.as_bytes())
                             .await
-                            .context("Failed to send input to the shell")?;
+                            .context("Failed to send the first line to the shell")?;
                     }
                 }
             }

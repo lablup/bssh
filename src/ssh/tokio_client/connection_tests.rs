@@ -65,35 +65,15 @@ fn test_compression_no_advertises_none_only() {
 }
 
 #[test]
-fn test_compression_yes_advertises_zlib_then_none() {
+fn test_compression_yes_advertises_delayed_zlib_then_none() {
     let config = SshConnectionConfig::new().with_compression(true);
     assert!(config.compression);
 
     let russh_config = config.to_russh_config();
     assert_eq!(
         russh_config.preferred.compression.as_ref(),
-        [russh::compression::ZLIB, russh::compression::NONE],
-        "Compression yes must advertise zlib ahead of none"
-    );
-}
-
-#[test]
-fn test_compression_yes_never_advertises_delayed_zlib() {
-    // Regression guard tied to #215: russh's delayed-zlib (`zlib@openssh.com`)
-    // transport desyncs the flate2 stream a few packets after compression
-    // activates post-auth. That bug lives in russh's codec, so it applies to
-    // bssh acting as a client just as much as it did to bssh acting as a
-    // server. `Compression yes` must never cause the client to advertise
-    // `zlib@openssh.com`, even though eager `zlib` is offered.
-    let config = SshConnectionConfig::new().with_compression(true);
-    let russh_config = config.to_russh_config();
-
-    assert!(
-        !russh_config
-            .preferred
-            .compression
-            .contains(&russh::compression::ZLIB_LEGACY),
-        "Compression yes must never advertise zlib@openssh.com (see #215)"
+        [russh::compression::ZLIB_LEGACY, russh::compression::NONE],
+        "Compression yes must advertise only the compression that begins after the login"
     );
 }
 
@@ -111,7 +91,7 @@ fn test_with_compression_is_chainable_with_keepalive_settings() {
     let russh_config = config.to_russh_config();
     assert_eq!(
         russh_config.preferred.compression.as_ref(),
-        [russh::compression::ZLIB, russh::compression::NONE]
+        [russh::compression::ZLIB_LEGACY, russh::compression::NONE]
     );
 }
 
@@ -428,13 +408,23 @@ fn debug_log_level_enables_kex_diagnostics_without_changing_info() {
             .unwrap();
     let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
 
-    assert!(resolver.resolve_for_host("debug").emit_kex_diagnostics);
-    assert!(!resolver.resolve_for_host("normal").emit_kex_diagnostics);
+    assert!(
+        resolver
+            .resolve_for_host("debug")
+            .emit_kex_diagnostics
+            .lines
+    );
+    assert!(
+        !resolver
+            .resolve_for_host("normal")
+            .emit_kex_diagnostics
+            .lines
+    );
 
     let quiet_cli = resolver.with_cli_quiet(true);
     let quiet_debug = quiet_cli.resolve_for_host("debug");
     assert!(quiet_debug.suppress_auth_banner);
-    assert!(!quiet_debug.emit_kex_diagnostics);
+    assert!(!quiet_debug.emit_kex_diagnostics.lines);
 }
 
 #[test]

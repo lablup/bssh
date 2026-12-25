@@ -51,14 +51,14 @@ pub struct PtyConfig {
     pub disable_pty: bool,
     /// Policy environment requests sent before PTY and shell requests.
     pub environment: Vec<(String, String)>,
+    /// What the shell reads first, before the keys of the user.
+    pub first_input: Option<String>,
     /// Enable mouse event support
     pub enable_mouse: bool,
     /// Terminal input/output timeout
     pub timeout: Duration,
     /// Introduces the commands for bssh itself, such as `~.`
     pub escape_char: crate::ssh::EscapeChar,
-    /// What the shell gets before the input of the user.
-    pub first_input: Option<String>,
 }
 
 impl Default for PtyConfig {
@@ -74,10 +74,10 @@ impl Default for PtyConfig {
             force_pty: false,
             disable_pty: false,
             environment: Vec::new(),
+            first_input: None,
             enable_mouse: false,
             timeout: Duration::from_millis(DEFAULT_PTY_TIMEOUT_MS),
             escape_char: crate::ssh::EscapeChar::default(),
-            first_input: None,
         }
     }
 }

@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result};
 
+use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::utils::sanitize::is_ipv6_address;
 
 /// Destination of an OpenSSH-compatible `-W host:port` stdio forwarding
@@ -246,6 +247,23 @@ impl SshDumpInvocation {
                         "no-x11" => {
                             set_priority(&mut priority_overrides, "forwardx11", "ForwardX11=no")
                         }
+                        "control-master" => set_priority(
+                            &mut priority_overrides,
+                            "controlmaster",
+                            "ControlMaster=yes",
+                        ),
+                        "stdin-null" => {
+                            set_priority(&mut priority_overrides, "stdinnull", "StdinNull=yes")
+                        }
+                        "subsystem" => set_priority(
+                            &mut priority_overrides,
+                            "sessiontype",
+                            "SessionType=subsystem",
+                        ),
+                        "quiet" => {
+                            set_priority(&mut priority_overrides, "loglevel", "LogLevel=QUIET")
+                        }
+                        "verbose" => {}
                         _ => anyhow::bail!("Unknown option '--{name}'"),
                     }
                 }
@@ -381,7 +399,8 @@ impl SshDumpInvocation {
                             version = true;
                             break 'arguments;
                         }
-                        '2' | 'q' | 'v' | 'y' => {}
+                        'q' => set_priority(&mut priority_overrides, "loglevel", "LogLevel=QUIET"),
+                        '2' | 'v' | 'y' => {}
                         _ => anyhow::bail!("Unknown option '-{short}'"),
                     }
                 }
@@ -527,6 +546,27 @@ fn apply_value(
         "escape-char" => config_option("EscapeChar", value)?,
         "control-path" => config_option("ControlPath", value)?,
         "tunnel-device" => config_option("TunnelDevice", value)?,
+        // These win over `-o`, wherever they are.
+        "strict-host-key-checking" => {
+            let mode = value.parse::<StrictHostKeyChecking>()?;
+            let value = config_option("StrictHostKeyChecking", mode.config_value())?;
+            set_priority(priority_overrides, "stricthostkeychecking", value);
+            return Ok(());
+        }
+        "connect-timeout" | "server-alive-interval" | "server-alive-count-max" => {
+            let seconds = value
+                .parse::<u32>()
+                .ok()
+                .filter(|number| *number > 0 || name != "connect-timeout")
+                .with_context(|| format!("Invalid value '{value}' for '--{name}'"))?;
+            let (key, option) = match name {
+                "connect-timeout" => ("connecttimeout", "ConnectTimeout"),
+                "server-alive-interval" => ("serveraliveinterval", "ServerAliveInterval"),
+                _ => ("serveralivecountmax", "ServerAliveCountMax"),
+            };
+            set_priority(priority_overrides, key, format!("{option}={seconds}"));
+            return Ok(());
+        }
         // See `has_empty_tag`.
         "tag" if value.is_empty() => return Ok(()),
         "tag" => config_option("Tag", value)?,
@@ -772,6 +812,10 @@ fn long_value_name(name: &str) -> Option<&str> {
             | "tag"
             | "control-path"
             | "tunnel-device"
+            | "strict-host-key-checking"
+            | "connect-timeout"
+            | "server-alive-interval"
+            | "server-alive-count-max"
     )
     .then_some(name)
 }

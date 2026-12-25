@@ -131,23 +131,23 @@ pub struct Defaults {
     pub server_alive_count_max: Option<usize>,
 }
 
-/// Interactive mode configuration.
+/// Settings of `bssh interactive`. What is not set comes from the next place: the
+/// `interactive` block of the file for that of a cluster, and then the built-in
+/// value.
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct InteractiveConfig {
-    #[serde(default = "default_interactive_mode")]
-    pub default_mode: InteractiveMode,
+    #[serde(default)]
+    pub default_mode: Option<InteractiveMode>,
 
-    #[serde(default = "default_prompt_format")]
-    pub prompt_format: String,
+    #[serde(default)]
+    pub prompt_format: Option<String>,
 
     #[serde(default)]
     pub history_file: Option<String>,
 
+    /// The color of a node by its name.
     #[serde(default, deserialize_with = "null_as_default")]
     pub colors: HashMap<String, String>,
-
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub keybindings: KeyBindings,
 
     #[serde(default)]
     pub broadcast_prefix: Option<String>,
@@ -155,37 +155,22 @@ pub struct InteractiveConfig {
     #[serde(default)]
     pub node_switch_prefix: Option<String>,
 
-    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
-    pub show_timestamps: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::yaml_scalar::lenient_option"
+    )]
+    pub show_timestamps: Option<bool>,
 
     #[serde(default)]
     pub work_dir: Option<String>,
 }
 
 /// Interactive mode type.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum InteractiveMode {
-    #[default]
     SingleNode,
     Multiplex,
-}
-
-/// Keyboard bindings configuration.
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct KeyBindings {
-    #[serde(default = "default_switch_node")]
-    pub switch_node: String,
-
-    #[serde(default = "default_broadcast_toggle")]
-    pub broadcast_toggle: String,
-
-    #[serde(default = "default_quit")]
-    pub quit: String,
-
-    #[serde(default)]
-    pub clear_screen: Option<String>,
 }
 
 /// Cluster configuration.
@@ -271,27 +256,6 @@ where
     T: Deserialize<'de> + Default,
 {
     Option::deserialize(deserializer).map(Option::unwrap_or_default)
-}
-
-// Default value functions for serde
-pub(super) fn default_interactive_mode() -> InteractiveMode {
-    InteractiveMode::SingleNode
-}
-
-pub(super) fn default_prompt_format() -> String {
-    "[{node}:{user}@{host}:{pwd}]$ ".to_string()
-}
-
-pub(super) fn default_switch_node() -> String {
-    "Ctrl+N".to_string()
-}
-
-pub(super) fn default_broadcast_toggle() -> String {
-    "Ctrl+B".to_string()
-}
-
-pub(super) fn default_quit() -> String {
-    "Ctrl+Q".to_string()
 }
 
 impl JumpHostConfig {

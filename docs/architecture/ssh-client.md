@@ -597,7 +597,6 @@ lazy_static = "1.5" # Regex compilation optimization
 ```
 
 **Future Enhancements:**
-- Configuration file for custom keybindings
 - Output filtering/search within TUI
 - Mouse support for clickable UI
 - Session recording and replay
@@ -856,7 +855,6 @@ pub struct ConnectionPool {
 **Recommendation:**
 Focus on more impactful optimizations like:
 - Connection timeout tuning
-- SSH compression for large outputs
 - Buffered I/O optimizations
 - Early termination on critical failures
 - Parallel DNS resolution

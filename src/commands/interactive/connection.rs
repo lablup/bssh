@@ -37,6 +37,7 @@ use crate::ssh::{
 };
 
 use super::types::{InteractiveCommand, NodeSession};
+use super::work_dir;
 
 /// Total bound for an interactive jump connection when neither
 /// `--connect-timeout` nor any involved ssh_config `ConnectTimeout` is set:
@@ -501,23 +502,19 @@ impl InteractiveCommand {
         // which russh doesn't support directly. This is a limitation of the current implementation.
 
         // Set initial working directory if specified
-        let working_dir = if let Some(ref dir) = self.work_dir {
-            // Send cd command to set initial directory
-            let cmd = format!("cd {dir} && pwd\n");
+        if let Some(ref dir) = self.work_dir {
+            let cmd = format!("{} && pwd\n", work_dir::cd_command(dir));
             channel.data(cmd.as_bytes()).await?;
-            dir.clone()
         } else {
             // Get current directory
             let pwd_cmd = b"pwd\n";
             channel.data(&pwd_cmd[..]).await?;
-            String::from("~")
-        };
+        }
 
         Ok(NodeSession::new(
             node,
             client,
             channel,
-            working_dir,
             agent_forwarding_lease,
         ))
     }

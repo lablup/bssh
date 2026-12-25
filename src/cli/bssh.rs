@@ -15,12 +15,22 @@
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ui::ColorMode;
 use anyhow::{Context, Result};
+use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use super::ssh_args::StdioForwardTarget;
 
 const MAX_PARALLELISM: usize = 4_096;
+
+/// The path of an option, with `~` replaced. The shell does not do this if the
+/// value is in quotes.
+fn in_home(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => crate::ssh::ssh_config::expand_home(text),
+        None => path,
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -83,6 +93,7 @@ pub struct Cli {
         short = 'i',
         long,
         action = clap::ArgAction::Append,
+        value_parser = clap::builder::PathBufValueParser::new().map(in_home),
         help = "SSH private key file path (repeatable; prompts for passphrase if encrypted)\nAutomatically detects encrypted keys and prompts for passphrase\nFalls back to default keys (~/.ssh/id_ed25519, ~/.ssh/id_rsa, etc.) if not specified"
     )]
     pub identity: Vec<PathBuf>,
@@ -150,7 +161,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Stream output in real-time with [node] prefixes\nEach line of output is prefixed with the node hostname and displayed as it arrives.\nUseful for monitoring long-running commands across multiple nodes.\nAutomatically disabled when output is piped or in CI environments."
+        help = "Stream output in real-time with [node] prefixes\nEach line of output is prefixed with the node hostname and displayed as it arrives.\nUseful for monitoring long-running commands across multiple nodes.\nAlso works if the output goes to a pipe."
     )]
     pub stream: bool,
 
@@ -203,7 +214,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Command timeout in seconds (0 for unlimited, default: 300, or none with a local terminal or a shared connection)"
+        help = "Command timeout in seconds (0 for unlimited, default: 300, or none with -t at a local terminal or a shared connection)"
     )]
     pub timeout: Option<u64>,
 
@@ -585,24 +596,21 @@ pub enum Commands {
 
         #[arg(
             long,
-            default_value = "true",
             help = "Multiplex input across all nodes (default behavior, overrides config)"
         )]
         multiplex: bool,
 
         #[arg(
             long,
-            default_value = "[{node}:{user}@{host}:{pwd}]$ ",
-            help = "Custom prompt format with variables: {node}, {user}, {host}, {pwd} (overrides config)"
+            help = "Custom prompt format with variables: {node}, {user}, {host}, {pwd} (overrides config)\nWith one host at a terminal, the remote shell shows its own prompt"
         )]
-        prompt_format: String,
+        prompt_format: Option<String>,
 
         #[arg(
             long,
-            default_value = "~/.bssh_history",
-            help = "History file path for command history (overrides config)"
+            help = "History file path for command history (overrides config) [default: ~/.bssh_history]"
         )]
-        history_file: PathBuf,
+        history_file: Option<PathBuf>,
 
         #[arg(
             long,
@@ -612,9 +620,11 @@ pub enum Commands {
     },
 
     #[command(
-        about = "Display SSH config cache statistics",
-        long_about = "Shows detailed statistics and debug information about the SSH configuration cache.\nIncludes hit rates, cache size, eviction counts, and entry details.\nUseful for performance monitoring and cache tuning.\n\nCache can be configured via environment variables:\n  BSSH_CACHE_ENABLED=yes/no      - Enable/disable caching\n  BSSH_CACHE_SIZE=100            - Maximum cache entries\n  BSSH_CACHE_TTL=300             - TTL in seconds",
-        after_help = "Examples:\n  bssh cache-stats                  # Show basic statistics\n  bssh cache-stats --detailed       # Show per-entry information\n  bssh cache-stats --clear           # Clear cache and show stats"
+        // The cache belongs to one process, so there is nothing to see. The
+        // command is kept for scripts that call it.
+        hide = true,
+        about = "Display SSH config cache statistics (always empty)",
+        long_about = "Shows the statistics of the SSH configuration cache. Each run of bssh has a cache of its own, so this command always shows an empty one. It is kept for scripts that call it."
     )]
     CacheStats {
         #[arg(long, help = "Show detailed per-entry information")]
@@ -1367,6 +1377,36 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn identity_flag_expands_the_home_directory() {
+        let _home = crate::test_helpers::EnvGuard::lock_home();
+        let user = nix::unistd::User::from_uid(nix::unistd::getuid());
+        let user = user.unwrap().unwrap();
+        let of_user = format!("~{}/key", user.name);
+        let cli = Cli::try_parse_from([
+            "bssh",
+            "-i",
+            "~/a",
+            "-i",
+            &of_user,
+            "-i",
+            "~nobody-has-this-name/b",
+            "-i",
+            "./~/c",
+            "target",
+        ]);
+        assert_eq!(
+            cli.unwrap().identity,
+            [
+                dirs::home_dir().unwrap().join("a"),
+                user.dir.join("key"),
+                PathBuf::from("~nobody-has-this-name/b"),
+                PathBuf::from("./~/c"),
+            ]
+        );
+    }
+
     #[test]
     fn port_flag_accepts_only_nonzero_u16_values() {
         for port in ["1", "22", "65535"] {
@@ -1879,6 +1919,68 @@ mod tests {
                         || message.contains("requires a value")),
                 "unexpected -m error: {message}"
             );
+        }
+    }
+
+    /// Every visible option is an entry of the man page with all of its names, and
+    /// every entry is an option.
+    #[test]
+    fn the_man_page_has_all_options() {
+        use crate::test_helpers::{man_entries, man_section};
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        let names = |option: &clap::Arg| {
+            let short = option.get_short().map(|name| format!("-{name}"));
+            let long = option.get_long().map(|name| format!("--{name}"));
+            [short, long].into_iter().flatten().collect::<Vec<_>>()
+        };
+        let mut command = Cli::command();
+        command.build();
+        let mut expected: BTreeSet<_> = command
+            .get_arguments()
+            .filter(|option| !option.is_positional() && !option.is_hide_set())
+            .map(|option| names(option).join(" "))
+            .collect();
+        // This one has a parser of its own.
+        expected.insert("-G".to_string());
+
+        let options = man_section("OPTIONS");
+        let mut found: BTreeSet<_> = man_entries(&options)
+            .map(|line| {
+                let words = line.split([' ', ',', '"']);
+                let names: Vec<_> = words.filter(|word| word.starts_with('-')).collect();
+                names.join(" ")
+            })
+            .collect();
+        found.remove("");
+        let missing: Vec<_> = expected.difference(&found).collect();
+        let unknown: Vec<_> = found.difference(&expected).collect();
+        assert!(
+            missing.is_empty() && unknown.is_empty(),
+            "missing: {missing:?}, unknown: {unknown:?}"
+        );
+
+        // The options of a subcommand are in its part of the text.
+        let commands = man_section("COMMANDS");
+        for subcommand in command.get_subcommands() {
+            let name = subcommand.get_name();
+            if name == "help" || subcommand.is_hide_set() {
+                continue;
+            }
+            let start = commands
+                .find(&format!("\n.TP\n.B {name}"))
+                .unwrap_or_else(|| panic!("the man page has no command {name}"));
+            let text = &commands[start + 5..];
+            let text = &text[..text.find("\n.TP\n").unwrap_or(text.len())];
+            for option in subcommand.get_arguments() {
+                if option.is_positional() || option.get_id() == "help" || option.is_global_set() {
+                    continue;
+                }
+                for option in names(option) {
+                    assert!(text.contains(&option), "{name} {option}");
+                }
+            }
         }
     }
 }

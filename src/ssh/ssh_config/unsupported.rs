@@ -70,19 +70,19 @@ fn new_warnings(resolved: &SshHostConfig, reported: &mut HashSet<String>) -> Vec
 /// never retained as unimplemented, so a later block's `yes` would otherwise
 /// look like the effective value.
 fn matches_builtin_behavior(resolved: &SshHostConfig, keyword: &str) -> bool {
-    let is_retained_no = || {
-        resolved
-            .unimplemented_options
-            .get(keyword)
-            .and_then(|args| args.first())
-            .is_some_and(|value| value.eq_ignore_ascii_case("no"))
-    };
+    if let Some(args) = resolved.unimplemented_options.get(keyword) {
+        let value = args.join(" ").to_ascii_lowercase();
+        if builtin_values(keyword).contains(&value.as_str()) {
+            return true;
+        }
+    }
     match keyword {
         "gssapiauthentication" => resolved.gssapi_authentication == Some(false),
         "gssapidelegatecredentials" => resolved.gssapi_delegate_credentials == Some(false),
-        "applemultipath" | "gssapikeyexchange" => is_retained_no(),
-        // The systems that have it ignore it, too.
-        "useblacklistedkeys" => true,
+        "canonicaldomains"
+        | "canonicalizefallbacklocal"
+        | "canonicalizemaxdots"
+        | "canonicalizepermittedcnames" => !super::resolver::canonicalization_requested(resolved),
         // These belong to `GSSAPIAuthentication` or `GSSAPIKeyExchange`.
         "gssapiclientidentity"
         | "gssapikexalgorithms"
@@ -92,8 +92,46 @@ fn matches_builtin_behavior(resolved: &SshHostConfig, keyword: &str) -> bool {
         "hostbasedauthentication" => resolved.hostbased_authentication == Some(false),
         "hostbasedacceptedalgorithms" => resolved.hostbased_authentication != Some(true),
         "forwardx11" => resolved.forward_x11 == Some(false),
-        "forwardx11timeout" | "forwardx11trusted" => resolved.forward_x11 != Some(true),
+        "forwardx11timeout" | "forwardx11trusted" | "xauthlocation" => {
+            resolved.forward_x11 != Some(true)
+        }
         _ => false,
+    }
+}
+
+/// The values that describe what bssh does without the option, in lowercase.
+///
+/// Those that `bssh -G` prints without a setting are among them.
+fn builtin_values(keyword: &str) -> &'static [&'static str] {
+    match keyword {
+        "applemultipath"
+        | "enableescapecommandline"
+        | "enablesshkeysign"
+        | "fallbacktorsh"
+        | "gatewayports"
+        | "gssapikeyexchange"
+        | "nohostauthenticationforlocalhost"
+        | "obscurekeystroketiming"
+        | "rhostsauthentication"
+        | "streamlocalbindunlink"
+        | "useblacklistedkeys"
+        | "useprivilegedport"
+        | "useroaming"
+        | "usersh"
+        | "visualhostkey"
+        | "warnweakcrypto" => &["no", "false"],
+        "canonicalizehostname" => &["no", "false", "none"],
+        "tunnel" => &["no", "false"],
+        "canonicaldomains" | "canonicalizepermittedcnames" | "channeltimeout" | "logverbose" => {
+            &["none"]
+        }
+        "fingerprinthash" => &["sha256"],
+        "identityagent" => &["ssh_auth_sock", "$ssh_auth_sock"],
+        "protocol" => &["2", "2,1", "1,2"],
+        "streamlocalbindmask" => &["0177", "177"],
+        "syslogfacility" => &["user"],
+        "tunneldevice" => &["any:any", "any"],
+        _ => &[],
     }
 }
 
@@ -106,7 +144,7 @@ mod tests {
     ForwardX11 yes
     VisualHostKey yes
 Match host other.example
-    FingerprintHash sha256
+    FingerprintHash md5
 ";
 
     fn warnings(config: &SshConfig, host: &str, reported: &mut HashSet<String>) -> Vec<String> {
@@ -142,7 +180,7 @@ Match host other.example
     #[test]
     fn location_is_the_line_supplying_the_effective_value() {
         let config = SshConfig::parse(
-            "Host b\n    VisualHostKey yes\nHost a b\n    VisualHostKey no\nHost *\n    VisualHostKey yes\n    Cipher\n    Cipher 3des\n",
+            "Host b\n    VisualHostKey yes\nHost a b\n    VisualHostKey true\nHost *\n    VisualHostKey yes\n    Cipher\n    Cipher 3des\n",
         )
         .unwrap();
         for (host, line) in [("a", 4), ("b", 2), ("c", 6)] {
@@ -202,7 +240,9 @@ Match host other.example
     ForwardX11Trusted yes
     HostbasedAcceptedAlgorithms ssh-ed25519
     AppleMultiPath no
-    UseBlacklistedKeys yes
+    UseBlacklistedKeys no
+    XAuthLocation /opt/xauth
+    CanonicalDomains example.com
 ";
         let of = |first: &str| {
             let config = SshConfig::parse(&format!("Host *\n{first}{modifiers}")).unwrap();
@@ -219,7 +259,8 @@ Match host other.example
                 "'gssapiauthentication' at line 5",
                 "'gssapikeyexchange' at line 4",
                 "'hostbasedacceptedalgorithms' at line 10",
-                "'hostbasedauthentication' at line 3"
+                "'hostbasedauthentication' at line 3",
+                "'xauthlocation' at line 13"
             ]
         );
     }
@@ -235,6 +276,59 @@ Match host other.example
         assert_eq!(
             warnings(&config, "a", &mut HashSet::new()),
             ["'visualhostkey' at -o option #1"]
+        );
+    }
+
+    #[test]
+    fn only_values_that_change_something_are_reported() {
+        let of = |line: &str| {
+            let config = SshConfig::parse(&format!("Host *\n    {line}\n")).unwrap();
+            warnings(&config, "a", &mut HashSet::new()).len()
+        };
+        for line in [
+            "Tunnel no",
+            "GatewayPorts no",
+            "VisualHostKey no",
+            "CanonicalizeHostname no",
+            "CanonicalizeMaxDots 2",
+            "Protocol 2",
+            "Protocol 2,1",
+            "FingerprintHash SHA256",
+            "SyslogFacility USER",
+            "UseRoaming no",
+            "UseBlacklistedKeys no",
+            "IdentityAgent SSH_AUTH_SOCK",
+            "EnableSSHKeysign no",
+            "ObscureKeystrokeTiming no",
+        ] {
+            assert_eq!(of(line), 0, "{line}");
+        }
+        for line in [
+            "Tunnel yes",
+            "TunnelDevice 1:2",
+            "GatewayPorts clientspecified",
+            "VisualHostKey yes",
+            "CanonicalizeHostname yes",
+            "Protocol 1",
+            "FingerprintHash md5",
+            "SyslogFacility AUTH",
+            "UseBlacklistedKeys yes",
+            "IdentityAgent none",
+            "ObscureKeystrokeTiming yes",
+        ] {
+            assert_eq!(of(line), 1, "{line}");
+        }
+    }
+
+    /// `-G` prints what bssh does, so none of its lines asks for more.
+    #[test]
+    fn the_dump_without_settings_gives_no_warnings() {
+        let resolved = SshConfig::new().find_host_config("a");
+        let dump = crate::ssh::ssh_config::render_resolved_config("a", &resolved).unwrap();
+        let config = SshConfig::parse(&dump).unwrap();
+        assert_eq!(
+            warnings(&config, "a", &mut HashSet::new()),
+            Vec::<String>::new()
         );
     }
 }

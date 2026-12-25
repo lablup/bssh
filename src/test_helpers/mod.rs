@@ -34,3 +34,21 @@ pub(crate) fn write_private(path: impl AsRef<std::path::Path>, content: impl AsR
     let mut file = options.open(path).unwrap();
     file.write_all(content.as_ref()).unwrap();
 }
+
+/// The part of the man page of bssh below a heading of `.SH`, without the
+/// backslashes before hyphens.
+pub fn man_section(title: &str) -> String {
+    let page = include_str!("../../docs/man/bssh.1").replace("\\-", "-");
+    let (_, section) = page
+        .split_once(&format!("\n.SH {title}\n"))
+        .unwrap_or_else(|| panic!("the man page has no section {title}"));
+    let end = section.find("\n.SH ").unwrap_or(section.len());
+    section[..end].to_string()
+}
+
+/// The first lines of the entries in a part of the man page.
+pub fn man_entries(part: &str) -> impl Iterator<Item = &str> {
+    part.split("\n.TP\n")
+        .skip(1)
+        .filter_map(|entry| entry.lines().next())
+}

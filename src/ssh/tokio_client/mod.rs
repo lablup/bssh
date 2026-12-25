@@ -34,6 +34,7 @@ pub(crate) mod host_key_question;
 mod host_key_type;
 mod hostkey_rotation;
 mod jump_host_key;
+mod kex_diagnostics;
 pub(crate) mod keyboard_interactive;
 mod known_hosts_command;
 mod known_hosts_file;
@@ -70,6 +71,7 @@ pub use connection::{
     SshConnectionConfigResolver,
 };
 pub use error::{Error, JumpHostKeyRefusal, KnownHostsPlace, TransportIntegrityCause};
+pub use kex_diagnostics::{AskedCompression, KexDiagnostics};
 pub(crate) use proxy_command::is_direct_proxy_jump;
 pub use proxy_command::{ProxyCommandConfig, ProxyMode};
 pub use rsa_size::{MIN_RSA_BITS, RsaSizeProblem};

@@ -59,9 +59,11 @@ pub mod connection;
 mod execution;
 mod lines;
 mod multiplex;
+mod prompt;
 mod single_node;
 mod types;
 mod utils;
+mod work_dir;
 
 // Re-export public API
 pub use types::{InteractiveCommand, InteractiveResult};

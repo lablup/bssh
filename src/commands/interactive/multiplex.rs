@@ -23,6 +23,7 @@ use crate::diagnosticln as eprintln;
 
 use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
 use super::lines::{LineReader, Screen};
+use super::prompt::WAIT_FOR_DIRECTORY;
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE};
 use crate::executor::rank_detector::RankDetector;
 
@@ -48,6 +49,13 @@ impl InteractiveCommand {
         crate::outln!("Type 'exit' or press Ctrl+D to quit. Type '!help' for special commands.");
         crate::outln!("");
 
+        let has_custom_prompt = !self.prompt_format.is_empty();
+        let shows_directory =
+            lines.is_at_terminal() && has_custom_prompt && self.prompt_format.contains("{pwd}");
+        if shows_directory {
+            self.await_directories(&mut sessions, &screen).await;
+        }
+
         // Main interactive loop
         loop {
             // Check for interrupt signal
@@ -67,7 +75,10 @@ impl InteractiveCommand {
             // Use compact display for many nodes (threshold: 10)
             const MAX_INDIVIDUAL_DISPLAY: usize = 10;
 
-            let prompt = if total_nodes > MAX_INDIVIDUAL_DISPLAY {
+            let prompt = if has_custom_prompt {
+                let is_active = |session: &&NodeSession| session.is_active && session.is_connected;
+                self.prompt_of(sessions.iter().filter(is_active))
+            } else if total_nodes > MAX_INDIVIDUAL_DISPLAY {
                 // Compact display for many nodes
                 if active_count == total_connected {
                     // All active
@@ -154,31 +165,25 @@ impl InteractiveCommand {
                     }
 
                     // Check for broadcast command specifically
-                    let broadcast_prefix = self
-                        .interactive_config
-                        .broadcast_prefix
-                        .as_deref()
-                        .unwrap_or("!broadcast ");
-                    let is_broadcast = line.trim().starts_with(broadcast_prefix);
-                    let command_to_execute = if is_broadcast {
-                        // Extract the actual command from the broadcast prefix
-                        line.trim()
-                            .strip_prefix(broadcast_prefix)
-                            .unwrap_or("")
-                            .to_string()
-                    } else {
-                        line.clone()
-                    };
+                    let broadcast_prefix = self.broadcast_prefix();
+                    let special_prefix = self.special_prefix();
+                    // The special command stays next to a prefix of the user, and
+                    // never goes to a shell.
+                    let special_command = format!("{special_prefix}broadcast ");
+                    let broadcast = [broadcast_prefix, &special_command]
+                        .iter()
+                        .find_map(|prefix| line.trim().strip_prefix(prefix));
+                    let is_broadcast = broadcast.is_some();
+                    let command_to_execute = broadcast.unwrap_or(&line).to_string();
 
                     // Check for special commands first (non-broadcast)
-                    let special_prefix = self
-                        .interactive_config
-                        .node_switch_prefix
-                        .as_deref()
-                        .unwrap_or("!");
                     if !is_broadcast
                         && line.trim().starts_with(special_prefix)
-                        && self.handle_special_command(&line, &mut sessions, special_prefix)?
+                        && self.handle_special_command(
+                            line.trim(),
+                            &mut sessions,
+                            special_prefix,
+                        )?
                     {
                         continue; // Command was handled, continue to next iteration
                     }
@@ -214,7 +219,12 @@ impl InteractiveCommand {
                     for session in &mut sessions {
                         if session.is_connected && session.is_active {
                             has_active_node = true;
-                            let mut sending = std::pin::pin!(session.send(&command_to_execute));
+                            let command = if shows_directory {
+                                session.directory.follow(&command_to_execute)
+                            } else {
+                                command_to_execute.clone()
+                            };
+                            let mut sending = std::pin::pin!(session.send(&command));
                             let mut sent = Ok(());
                             while session.is_connected {
                                 tokio::select! {
@@ -263,6 +273,9 @@ impl InteractiveCommand {
 
                     if !lines.is_at_terminal() {
                         continue;
+                    }
+                    if shows_directory {
+                        self.await_directories(&mut sessions, &screen).await;
                     }
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
@@ -348,6 +361,24 @@ impl InteractiveCommand {
         Ok((commands_executed, status))
     }
 
+    /// Show what the shells print, until each has told its directory. One that is
+    /// busy keeps the last known one.
+    async fn await_directories(&self, sessions: &mut [NodeSession], screen: &Screen) {
+        let shells = sessions.iter_mut().map(|session| async move {
+            while session.is_connected && session.directory.is_awaited() {
+                if let Ok(Some(output)) = session.read_output().await {
+                    self.show(session, &output, screen);
+                }
+                // The time limit must be noticed while a shell prints without a pause.
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::select! {
+            () = interrupted() => {}
+            _ = tokio::time::timeout(WAIT_FOR_DIRECTORY, futures::future::join_all(shells)) => {}
+        }
+    }
+
     /// Show what the shells print, until all of them have ended.
     async fn show_all(&self, sessions: &mut [NodeSession], screen: &Screen) {
         let shells = sessions.iter_mut().map(|session| async move {
@@ -385,8 +416,9 @@ impl InteractiveCommand {
 
     /// Print whole lines with the name of the node, and optionally with the time.
     fn print_lines(&self, session: &NodeSession, lines: &[u8], screen: &Screen) {
-        let label = session.node.label_with_user().cyan();
-        let prefix = if self.interactive_config.show_timestamps {
+        let label = session.node.label_with_user();
+        let label = label.styled(self.color_of(&session.node));
+        let prefix = if self.interactive_config.show_timestamps == Some(true) {
             let timestamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
             format!("[{} {label}]", timestamp.to_string().dimmed())
         } else {

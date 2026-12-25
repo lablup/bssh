@@ -23,6 +23,34 @@ use std::path::PathBuf;
 use super::diagnostic::{escape_field, escape_path};
 use super::env_cache::GLOBAL_ENV_CACHE;
 
+/// Replace `~` or `~user` at the start of a path, as OpenSSH and the shell do. A
+/// path of a user who does not exist stays as it is.
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    let expand = || {
+        let (user, rest) = path
+            .strip_prefix('~')
+            .map(|path| path.split_once('/').unwrap_or((path, "")))?;
+        let home = if user.is_empty() {
+            dirs::home_dir()?
+        } else {
+            home_of(user)?
+        };
+        // Only a relative path is joined to the directory.
+        Some(home.join(rest.trim_start_matches('/')))
+    };
+    expand().unwrap_or_else(|| PathBuf::from(path))
+}
+
+#[cfg(unix)]
+fn home_of(user: &str) -> Option<PathBuf> {
+    Some(nix::unistd::User::from_name(user).ok()??.dir)
+}
+
+#[cfg(not(unix))]
+fn home_of(_user: &str) -> Option<PathBuf> {
+    None
+}
+
 /// Expand tilde and environment variables in a path (secure implementation)
 ///
 /// # Security Features
@@ -36,15 +64,7 @@ use super::env_cache::GLOBAL_ENV_CACHE;
 /// * `Ok(PathBuf)` - Successfully expanded path
 /// * `Err(anyhow::Error)` - Expansion failed due to security violations
 pub(super) fn expand_path_internal(path: &str) -> Result<PathBuf> {
-    let path = if let Some(stripped) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            home.join(stripped)
-        } else {
-            PathBuf::from(path)
-        }
-    } else {
-        PathBuf::from(path)
-    };
+    let path = expand_home(path);
 
     // Secure environment variable expansion
     let path_str = path.to_string_lossy();

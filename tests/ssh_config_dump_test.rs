@@ -864,14 +864,14 @@ fn connect_timeout_is_runtime_supported_in_dump() {
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     assert!(stdout.contains("connecttimeout 15\n"), "{stdout}");
 
-    // As in OpenSSH, unset (or `none`) prints `none` and `0` stays `0`.
+    // Unset (or `none`) prints the limit of bssh, and `0` stays `0`.
     fs::write(
         &config,
         "Host unset\n  ConnectTimeout none\nHost zero\n  ConnectTimeout 0\n",
     )
     .expect("config should be written");
     for (host, expected) in [
-        ("unset", "connecttimeout none\n"),
+        ("unset", "connecttimeout 30\n"),
         ("zero", "connecttimeout 0\n"),
     ] {
         let output = run(&["-G", "-F", path(&config), host]);
@@ -952,5 +952,139 @@ fn errors_escape_the_control_characters_of_a_line() {
                 assert!(!output.stdout.contains(&0x1b), "{line:?}");
             }
         }
+    }
+}
+
+/// What bssh does without a setting, also where OpenSSH does something else.
+#[test]
+fn the_values_in_effect_are_shown() {
+    let shown = |arguments: &[&str]| -> String {
+        let mut all = vec!["-G", "-F", "/dev/null"];
+        all.extend(arguments);
+        all.push("target");
+        let output = run(&all);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (arguments, expected) in [
+        (&[][..], "stricthostkeychecking accept-new"),
+        (&[], "updatehostkeys no"),
+        (&[], "connecttimeout 30"),
+        (&[], "serveraliveinterval 30"),
+        (&[], "serveralivecountmax 3"),
+        (
+            &[],
+            "preferredauthentications publickey,keyboard-interactive,password",
+        ),
+        (&[], "obscurekeystroketiming no"),
+        (&[], "warnweakcrypto no"),
+        (&["-o", "UpdateHostKeys=yes"], "updatehostkeys yes"),
+        (&["-o", "ServerAliveInterval=0"], "serveraliveinterval 0"),
+        // The options of bssh win over `-o`, as for a connection.
+        (
+            &[
+                "-o",
+                "ServerAliveInterval=7",
+                "--server-alive-interval",
+                "9",
+            ],
+            "serveraliveinterval 9",
+        ),
+        (&["--server-alive-count-max=5"], "serveralivecountmax 5"),
+        (&["--connect-timeout", "4"], "connecttimeout 4"),
+        (
+            &[
+                "--strict-host-key-checking",
+                "tofu",
+                "-o",
+                "StrictHostKeyChecking=no",
+            ],
+            "stricthostkeychecking accept-new",
+        ),
+    ] {
+        let output = shown(arguments);
+        assert!(
+            output.lines().any(|line| line == expected),
+            "{arguments:?}: {expected}: {output}"
+        );
+    }
+}
+
+/// The files and the order of a login without a setting.
+#[test]
+fn the_default_keys_are_shown_as_they_are_tried() {
+    let output = run(&["-G", "-F", "/dev/null", "target"]);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    let keys: Vec<_> = shown
+        .lines()
+        .filter_map(|line| line.strip_prefix("identityfile ~/.ssh/"))
+        .collect();
+    let expected = [
+        "id_ed25519",
+        "id_ed25519_sk",
+        "id_rsa",
+        "id_ecdsa",
+        "id_ecdsa_sk",
+        "id_dsa",
+        "id_mldsa44_ed25519",
+    ];
+    assert_eq!(keys, expected);
+}
+
+/// The limit of the program, and one warning about it.
+#[test]
+fn a_rekey_limit_that_is_too_large_is_shown_as_it_works() {
+    let limit = ["-F", "/dev/null", "-o", "RekeyLimit=4G 1h"];
+    let output = run(&[&limit[..], &["-G", "target"]].concat());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains("\nrekeylimit 1073741824 3600\n"), "{shown}");
+    // Nothing listens there.
+    let output = run(&[&limit[..], &["-p", "1", "127.0.0.1", "true"]].concat());
+    let warnings = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(warnings.matches("RekeyLimit").count(), 1, "{warnings}");
+}
+
+#[test]
+fn long_names_mean_the_same_as_short_ones() {
+    let shown = |option: &str| {
+        let output = run(&["-F", "/dev/null", option, "-G", "target"]);
+        assert!(output.status.success(), "{option}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (short, long) in [
+        ("-M", "--control-master"),
+        ("-n", "--stdin-null"),
+        ("-q", "--quiet"),
+        ("-s", "--subsystem"),
+        ("-v", "--verbose"),
+    ] {
+        assert_eq!(shown(short), shown(long), "{long}");
+    }
+    assert!(shown("-q").contains("loglevel QUIET\n"));
+}
+
+/// Files of Linux distributions and of users have these to be explicit.
+#[test]
+fn values_that_change_nothing_are_not_reported() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("config");
+    let of = |content: &str| {
+        fs::write(&config, content).unwrap();
+        let output = run(&["-G", "-F", path(&config), "target"]);
+        assert!(output.status.success(), "{content}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let silent = "Host *\n Tunnel no\n GatewayPorts no\n VisualHostKey no\n CanonicalizeHostname no\n Protocol 2\n FingerprintHash sha256\nHost other\n FingerprintHash md5\n";
+    assert_eq!(of(silent), "");
+    for option in ["fingerprinthash md5", "useblacklistedkeys yes"] {
+        let shown = of(&format!("Host target\n {option}\n"));
+        let (keyword, _) = option.split_once(' ').unwrap();
+        let warning = format!(
+            "Unsupported SSH config option '{keyword}' at {}:2;",
+            path(&config)
+        );
+        assert!(shown.starts_with(&warning), "{shown}");
+        assert_eq!(shown.lines().count(), 1, "{shown}");
     }
 }

@@ -41,6 +41,20 @@ const MAX_USERNAME_LENGTH: usize = 256;
 /// Maximum hostname length per RFC 1035
 const MAX_HOSTNAME_LENGTH: usize = 253;
 
+/// The keys in `~/.ssh` that are tried without a setting, in this order.
+///
+/// OpenSSH also tries the FIDO `*_sk` defaults; they are skipped before any prompt
+/// when no SecurityKeyProvider is usable.
+pub(crate) const DEFAULT_KEY_FILES: [&str; 7] = [
+    "id_ed25519",
+    "id_ed25519_sk",
+    "id_rsa",
+    "id_ecdsa",
+    "id_ecdsa_sk",
+    "id_dsa",
+    "id_mldsa44_ed25519",
+];
+
 struct PreparedIdentity {
     path: PathBuf,
     agent_public_path: Option<PathBuf>,
@@ -802,20 +816,7 @@ impl AuthContext {
             return Vec::new();
         };
         let ssh_dir = home_dir.join(".ssh");
-        // OpenSSH also tries the FIDO `*_sk` defaults; they are skipped before
-        // any prompt when no SecurityKeyProvider is usable.
-        [
-            "id_ed25519",
-            "id_ed25519_sk",
-            "id_rsa",
-            "id_ecdsa",
-            "id_ecdsa_sk",
-            "id_dsa",
-            "id_mldsa44_ed25519",
-        ]
-        .into_iter()
-        .map(|name| ssh_dir.join(name))
-        .collect()
+        DEFAULT_KEY_FILES.map(|name| ssh_dir.join(name)).to_vec()
     }
 }
 

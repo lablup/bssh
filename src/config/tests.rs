@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::types::{Config, InteractiveMode, NodeConfig};
+use super::types::{Config, InteractiveConfig, InteractiveMode, NodeConfig};
 use super::utils::{expand_env_vars, expand_set_env_vars, expand_tilde};
 use crate::node::Node;
 use crate::ssh::ssh_config::SshConfig;
@@ -121,9 +121,6 @@ interactive:
   colors:
     node1: red
     node2: blue
-  keybindings:
-    switch_node: "Ctrl+T"
-    broadcast_toggle: "Ctrl+A"
 
 clusters:
   production:
@@ -150,21 +147,23 @@ clusters:
     assert_eq!(config.clusters.len(), 2);
 
     // Test global interactive config
-    assert!(matches!(
+    assert_eq!(
         config.interactive.default_mode,
-        InteractiveMode::Multiplex
-    ));
-    assert_eq!(config.interactive.prompt_format, "[{node}] $ ");
+        Some(InteractiveMode::Multiplex)
+    );
+    assert_eq!(
+        config.interactive.prompt_format.as_deref(),
+        Some("[{node}] $ ")
+    );
     assert_eq!(
         config.interactive.history_file,
         Some("~/.bssh_history".to_string())
     );
-    assert!(config.interactive.show_timestamps);
+    assert_eq!(config.interactive.show_timestamps, Some(true));
     assert_eq!(
         config.interactive.colors.get("node1"),
         Some(&"red".to_string())
     );
-    assert_eq!(config.interactive.keybindings.switch_node, "Ctrl+T");
 
     let prod_cluster = config.get_cluster("production").unwrap();
     assert_eq!(prod_cluster.nodes.len(), 3);
@@ -175,11 +174,11 @@ clusters:
 
     // Test cluster-specific interactive config
     let prod_interactive = prod_cluster.interactive.as_ref().unwrap();
-    assert!(matches!(
+    assert_eq!(
         prod_interactive.default_mode,
-        InteractiveMode::SingleNode
-    ));
-    assert_eq!(prod_interactive.prompt_format, "prod> ");
+        Some(InteractiveMode::SingleNode)
+    );
+    assert_eq!(prod_interactive.prompt_format.as_deref(), Some("prod> "));
 }
 
 #[test]
@@ -207,26 +206,65 @@ clusters:
 
     // Test cluster with override - merged config
     let with_override = config.get_interactive_config(Some("with_override"));
-    assert_eq!(with_override.prompt_format, "override> ");
-    assert!(matches!(
-        with_override.default_mode,
-        InteractiveMode::Multiplex
-    ));
-    // Note: show_timestamps uses cluster value (default false) since we can't tell if it was explicitly set
+    assert_eq!(with_override.prompt_format.as_deref(), Some("override> "));
+    assert_eq!(with_override.default_mode, Some(InteractiveMode::Multiplex));
+    // What the cluster does not set comes from the block of the file.
+    assert_eq!(with_override.show_timestamps, Some(true));
 
     // Test cluster without override (falls back to global)
     let without_override = config.get_interactive_config(Some("without_override"));
-    assert_eq!(without_override.prompt_format, "global> ");
-    assert!(matches!(
+    assert_eq!(without_override.prompt_format.as_deref(), Some("global> "));
+    assert_eq!(
         without_override.default_mode,
-        InteractiveMode::Multiplex
-    ));
-    assert!(without_override.show_timestamps);
+        Some(InteractiveMode::Multiplex)
+    );
+    assert_eq!(without_override.show_timestamps, Some(true));
 
     // Test global config when no cluster specified
     let global = config.get_interactive_config(None);
-    assert_eq!(global.prompt_format, "global> ");
-    assert!(matches!(global.default_mode, InteractiveMode::Multiplex));
+    assert_eq!(global.prompt_format.as_deref(), Some("global> "));
+    assert_eq!(global.default_mode, Some(InteractiveMode::Multiplex));
+}
+
+/// Whichever key a cluster sets, it keeps the others of the file.
+#[test]
+fn a_cluster_changes_only_the_interactive_settings_that_it_has() {
+    let of_file = [
+        ("default_mode", "single_node"),
+        ("prompt_format", "global"),
+        ("history_file", "global"),
+        ("broadcast_prefix", "global"),
+        ("node_switch_prefix", "global"),
+        ("show_timestamps", "true"),
+        ("work_dir", "global"),
+    ];
+    let block = |indent: &str, keys: &[(&str, &str)]| -> String {
+        keys.iter()
+            .map(|(key, value)| format!("{indent}{key}: {value}\n"))
+            .collect()
+    };
+    let as_json = |value: InteractiveConfig| serde_json::to_value(value).unwrap();
+    for (key, _) in of_file {
+        let value = match key {
+            "default_mode" => "multiplex",
+            "show_timestamps" => "false",
+            _ => "cluster",
+        };
+        let yaml = format!(
+            "interactive:\n{}clusters:\n  web:\n    nodes: [a]\n    interactive:\n{}",
+            block("  ", &of_file),
+            block("      ", &[(key, value)]),
+        );
+        let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+        let mut expected = as_json(config.interactive.clone());
+        assert_eq!(as_json(config.get_interactive_config(None)), expected);
+        expected[key] = match value {
+            "false" => false.into(),
+            value => value.into(),
+        };
+        let merged = as_json(config.get_interactive_config(Some("web")));
+        assert_eq!(merged, expected, "{key}");
+    }
 }
 
 #[test]
@@ -242,7 +280,6 @@ fn test_backendai_env_parsing() {
 
     let cluster = Config::from_backendai_env().unwrap();
 
-    // Should have 2 nodes when role is "main"
     assert_eq!(cluster.nodes.len(), 2);
 
     // Check first node (should include port 2200)
@@ -253,15 +290,15 @@ fn test_backendai_env_parsing() {
         _ => panic!("Expected Simple node config"),
     }
 
-    // Test with sub role - should skip the first (main) node.
+    // The role of this node does not change the list.
     // The new guard shadows the outer `_role` binding; when it drops at the end
     // of this test it'll restore to "main" (the value saved by `_role`), and
     // then the outer `_role` drops and restores to the pre-test value.
     let _role_sub = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "sub");
     let cluster = Config::from_backendai_env().unwrap();
-    assert_eq!(cluster.nodes.len(), 1);
+    assert_eq!(cluster.nodes.len(), 2);
 
-    match &cluster.nodes[0] {
+    match &cluster.nodes[1] {
         NodeConfig::Simple(host) => {
             assert_eq!(host, &format!("{user}@main1:2200"));
         }
@@ -760,7 +797,7 @@ clusters:
             ..
         })
     ));
-    assert!(config.interactive.show_timestamps);
+    assert_eq!(config.interactive.show_timestamps, Some(true));
 
     let prod = config.get_cluster("prod").unwrap();
     assert_eq!(prod.defaults.port, Some(2022));

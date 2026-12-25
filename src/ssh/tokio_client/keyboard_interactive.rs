@@ -210,7 +210,7 @@ pub(super) fn escape_lines(text: &str) -> String {
         if index > 0 {
             escaped.push('\n');
         }
-        escaped.push_str(&escape_field(line.strip_suffix('\r').unwrap_or(line)));
+        escaped += &escape_field(line.strip_suffix('\r').unwrap_or(line));
     }
     if shown.len() < text.len() {
         let _ = write!(escaped, "[{} more bytes]", text.len() - shown.len());

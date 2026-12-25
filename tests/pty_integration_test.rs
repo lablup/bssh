@@ -40,10 +40,10 @@ fn create_test_pty_config() -> PtyConfig {
         force_pty: true,
         disable_pty: false,
         environment: Vec::new(),
+        first_input: None,
         enable_mouse: false,
         timeout: Duration::from_millis(10),
         escape_char: Default::default(),
-        first_input: None,
     }
 }
 
@@ -82,10 +82,10 @@ fn test_pty_config_cloning() {
         force_pty: true,
         disable_pty: false,
         environment: Vec::new(),
+        first_input: None,
         enable_mouse: true,
         timeout: Duration::from_secs(1),
         escape_char: Default::default(),
-        first_input: None,
     };
 
     let config2 = config1.clone();
