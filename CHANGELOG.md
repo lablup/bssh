@@ -146,7 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarded connections (`-L`, `-R`, `-D`) stay open after the end of the command or shell, after `-O stop`, `-O cancel` and the time of `ControlPersist`, as with OpenSSH. bssh cut them, so that `bssh -f -L ... host "sleep 10"` was of no use (#429).
 - A forwarding serves up to 4096 connections at the same time. The limit was 100 (#429).
 - `-O forward -R 0:...` prints the port that the server has chosen, and so does a session on a control master with such a `-R` (#429).
-- A private key file that other users can read or change is not used, as with OpenSSH, and the message names the command that corrects it. bssh used it with a warning, or without one for the default keys (#429).
+- A private key file that other users can read or change is not used, as with OpenSSH, and the message names the command that corrects it. bssh used it with a warning, or without one for the default keys. If the agent has the key, it is used from there (#429).
 - `${NAME}` in `IdentityFile` and `CertificateFile` can be any environment variable. bssh knew only some, and used the text as the name of the file for the others. A variable that is not set is an error for the hosts that use the line (#429).
 - `IdentityFile /dev/null` and keys below directories such as `dev` and `bin` do not end every run any more, and neither do a missing or damaged `CertificateFile`, a directory that a pattern of `Include` matches, `WarnWeakCrypto no-pq-kex` and a variable of `SendEnv` that is too long (#429).
 - `RefuseConnection` in ssh_config is supported (#429).

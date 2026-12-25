@@ -97,10 +97,9 @@ impl Problem {
 /// As in OpenSSH, the user's own file must be closed to all others. A file of
 /// somebody else, such as of root, has the permissions that its owner chose.
 #[cfg(unix)]
-fn check_permissions(file: &std::fs::File) -> Result<(), Problem> {
+fn check_permissions(metadata: &std::fs::Metadata) -> Result<(), Problem> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let metadata = file.metadata()?;
     // SAFETY: getuid has no arguments, dereferences no pointers, and cannot fail.
     let is_own = metadata.uid() == unsafe { libc::getuid() };
     if is_own && metadata.is_file() && metadata.mode() & 0o077 != 0 {
@@ -110,8 +109,14 @@ fn check_permissions(file: &std::fs::File) -> Result<(), Problem> {
 }
 
 #[cfg(not(unix))]
-fn check_permissions(_file: &std::fs::File) -> Result<(), Problem> {
+fn check_permissions(_metadata: &std::fs::Metadata) -> Result<(), Problem> {
     Ok(())
+}
+
+/// Whether [`load`] refuses the file `path` because of its permissions. The agent
+/// may still have the key, as in OpenSSH.
+pub(crate) fn is_too_open(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| check_permissions(&metadata).is_err())
 }
 
 /// Read the private key in the file `path`. An encrypted key without a
@@ -126,7 +131,7 @@ pub(crate) async fn load(
     // The passphrase of a file may be made slow to check.
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(file)?;
-        check_permissions(&file)?;
+        check_permissions(&file.metadata()?)?;
         let text = Zeroizing::new(std::io::read_to_string(file)?);
         read(
             &text,

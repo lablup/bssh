@@ -1884,6 +1884,7 @@ The key is added after the server accepts it and before it signs, at most once p
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
+This is also done, whatever the value is, if the file is not used because other users can read or change it.
 The key file is used when the agent is unreachable, does not list the key, or closes the connection before it answers, and a problem with adding a key never fails the connection.
 When the agent holds the key but refuses to sign, for example because its
 .B confirm

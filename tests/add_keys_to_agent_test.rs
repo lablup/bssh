@@ -865,6 +865,46 @@ async fn encrypted_key_held_by_the_agent_is_used_without_a_prompt() {
     assert!(!work.run(Some(&agent), &args).await.status.success());
 }
 
+/// Only the file is refused then, not the key. As in OpenSSH, the agent may still
+/// have it, also without `AddKeysToAgent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_whose_file_others_can_read_is_used_from_the_agent() {
+    let key = new_key();
+    let encrypted = key.encrypt(&mut rand::rng(), "secret").unwrap();
+    let certificate = user_certificate(&key).to_openssh().unwrap();
+    for (stored, has_certificate) in [(&key, false), (&encrypted, false), (&key, true)] {
+        let work = Workspace::new();
+        let (port, log) = start_server(&[&key]).await;
+        let path = work.write_key("id", stored);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut extra = format!("    IdentityFile {}", path.display());
+        if has_certificate {
+            let path = work.write_private("explicit-cert.pub", &certificate);
+            extra += &format!("\n    CertificateFile {}", path.display());
+        }
+        work.config(&[("a", port)], &extra);
+
+        let agent = Agent::start(work.path(), Behavior::Normal, &[&key]);
+        let output = work.run(Some(&agent), &["a", "true"]).await;
+        assert_success(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("too open"), "{stderr}");
+        assert_eq!(*agent.signatures.lock().unwrap(), 1);
+        let certificates = usize::from(has_certificate);
+        assert_eq!(*log.certificates.lock().unwrap(), certificates);
+        assert_eq!(agent.adds(), 0);
+
+        fs::remove_file(&agent.socket).unwrap();
+        let agent = Agent::start(work.path(), Behavior::Normal, &[]);
+        for agent in [Some(&agent), None] {
+            let output = work.run(agent, &["a", "true"]).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(stderr.contains("permissions 0644 are too open"), "{stderr}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn encrypted_key_is_added_after_its_passphrase_is_entered() {
     let work = Workspace::new();

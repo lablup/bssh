@@ -1153,12 +1153,16 @@ fn note_declined(history: &mut AgentHistory, key: &KeyData, error: &super::Error
     }
 }
 
+/// Whether to look for a configured identity in the agent before its file is read.
+fn prefers_agent(setting: &AddKeysToAgent, key_file_path: &std::path::Path) -> bool {
+    setting.is_enabled() || private_key::is_too_open(key_file_path)
+}
+
 /// Authenticate with the agent's copy of a configured identity, if it has one.
 ///
-/// Returns `None` when the identity's file has to be used: the setting is off,
-/// the agent does not hold the key, or the agent is unreachable. There is no
-/// point in adding the key to an unreachable agent, so `setting` is then
-/// switched off for this attempt. An agent that holds the key and does not
+/// Returns `None` when the identity's file has to be used: the agent does not
+/// hold the key, or is unreachable. There is no point in adding the key to an
+/// unreachable agent, so `setting` is then switched off for this attempt. An agent that holds the key and does not
 /// approve its use decides for the file as well, as in OpenSSH.
 #[cfg(not(target_os = "windows"))]
 async fn authenticate_with_agent_copy<H: Handler>(
@@ -1172,9 +1176,6 @@ async fn authenticate_with_agent_copy<H: Handler>(
 ) -> Option<Result<AttemptOutcome, super::Error>> {
     use russh::keys::agent::AgentIdentity;
 
-    if !setting.is_enabled() {
-        return None;
-    }
     let (mut agent, identity) = match find_agent_copy(handle, public_key, &mut session.agent).await
     {
         AgentCopy::Held(agent, identity) => (agent, *identity),
@@ -1392,16 +1393,17 @@ async fn authenticate_certificate_file<H: Handler>(
         && certificate.cert_type() == russh::keys::ssh_key::certificate::CertType::User
     {
         ensure_certificate_usable(session, certificate)?;
-        if let Some(result) = authenticate_with_agent_copy(
-            handle,
-            username,
-            certificate.public_key(),
-            Some(certificate),
-            &accepted,
-            &mut add_keys_to_agent,
-            session,
-        )
-        .await
+        if prefers_agent(&add_keys_to_agent, &key_file_path)
+            && let Some(result) = authenticate_with_agent_copy(
+                handle,
+                username,
+                certificate.public_key(),
+                Some(certificate),
+                &accepted,
+                &mut add_keys_to_agent,
+                session,
+            )
+            .await
         {
             return result;
         }
@@ -2196,16 +2198,17 @@ async fn authenticate_single<H: Handler>(
         } => {
             if let Some(public_key) = &public_key {
                 ensure_usable(session, public_key)?;
-                if let Some(result) = authenticate_with_agent_copy(
-                    handle,
-                    username,
-                    public_key,
-                    None,
-                    &accepted_algorithms,
-                    &mut add_keys_to_agent,
-                    session,
-                )
-                .await
+                if prefers_agent(&add_keys_to_agent, &key_file_path)
+                    && let Some(result) = authenticate_with_agent_copy(
+                        handle,
+                        username,
+                        public_key,
+                        None,
+                        &accepted_algorithms,
+                        &mut add_keys_to_agent,
+                        session,
+                    )
+                    .await
                 {
                     return result;
                 }
