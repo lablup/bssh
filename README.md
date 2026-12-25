@@ -978,11 +978,11 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 
 ### Large Outputs
 
-Without `--stream` and `--output-dir`, bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory. More goes to a temporary file in `TMPDIR`, or `/tmp` without it. The file has no name and nobody else can open it, and the system removes it however bssh ends. Small outputs need no file. The TUI shows the last 10 MB of each output and needs no file either.
+Without `--stream` and `--output-dir`, bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory. More goes to a temporary file in `TMPDIR`, or `/tmp` without it. The file has no name and nobody else can open it, and the system removes it however bssh ends. Small outputs need no file. The TUI shows the last 10 MB of each output and needs no file either. With more than 25 hosts, all outputs share 512 MB, so it keeps less of each, but at least 256 KB.
 
-The file may have 10 GB for all hosts together. None of several hosts stores more than it leaves free for the others, so one that prints without end takes at most half.
+The file may have 10 GB for all hosts together. None of several hosts stores more than it leaves free for the others, neither of the 10 GB nor on the disk, so one that prints without end takes at most half.
 
-If the file cannot be written or has no more room, the command ends on the hosts that print more. They fail with an error, after what they have printed until then, and bssh ends with 1, whatever the exit codes of the other hosts are. Use `--stream` or `--output-dir` for such outputs.
+If the file cannot be written or has no more room, the command ends on the hosts that print more. They fail with an error, after what they have printed until then, and bssh ends with 1, whatever the exit codes of the other hosts are. Use `--stream` or `--output-dir` for such outputs. The files of `--output-dir` have no limit, so a command that prints without end fills the disk.
 
 - **`TMPDIR`**: Directory for the temporary file. On many Linux systems, `/tmp` is in memory, so that `TMPDIR=/var/tmp` is the better place for large outputs
 - **`BSSH_MAX_TEMP_OUTPUT_MB`**: The most that the temporary file may have for all hosts together, in MB. Default: 10240
@@ -1939,7 +1939,7 @@ output-dir/
 ### File Types
 The time in the names is local time. If several hosts have the same address, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`, and if the port is the same too, the user, as in `admin@hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that started within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows.
 
-The files have the whole output, and they grow while the hosts run, so each running host takes up to three open files with its connection. The time is that of the start. The summary is complete when all hosts are done.
+The files have the whole output, and they grow while the hosts run. If the limit for open files (`ulimit -n`) is too low for the files of all running hosts, bssh closes those that have waited longest and opens them again when there is more to write. The time is that of the start. The summary is complete when all hosts are done.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)

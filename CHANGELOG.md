@@ -99,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
-- **Large outputs need less memory.** Without `--stream`, up to 256 KB of standard output and of standard error of each host stay in memory until they are shown, and more goes to a temporary file without a name in `TMPDIR`. 100 MB from one host took about 320 MB of memory and now take about 45 MB. The file may have 10 GB for all hosts, of which a single one of several takes at most half. If it cannot be written or has no more room, the hosts that print more fail with an error that names `--stream` and `--output-dir`, and bssh ends with 1. `BSSH_MAX_TEMP_OUTPUT_MB` changes the limit (#431).
+- **Large outputs need less memory.** Without `--stream`, up to 256 KB of standard output and of standard error of each host stay in memory until they are shown, and more goes to a temporary file without a name in `TMPDIR`. 100 MB from one host took about 320 MB of memory and now take about 45 MB. The file may have 10 GB for all hosts, or what is free on its disk if that is less, and a single one of several hosts takes at most half. If it cannot be written or has no more room, the hosts that print more fail with an error that names `--stream` and `--output-dir`, and bssh ends with 1. `BSSH_MAX_TEMP_OUTPUT_MB` changes the limit (#431).
 - With `--stream` and many hosts, output that waits for a slow reader needs about a third of the memory or less. With more hosts than `--parallel`, the next ones start only when the output of the others is read. With more than 32 hosts at a time, a single one sends more slowly if the connection has a long delay (#431).
 - If a server refuses one more session on a shared connection (`ControlMaster`), for example because of its `MaxSessions`, bssh says so and opens a connection of its own, as `ssh` does. It used to fail with `control socket I/O failed: early eof`, or to hang until its input ended. `LocalCommand` runs only once (#410).
 - Library: `AttachOutcome` has the variant `Refused` for this, and `prepare_attached_session` returns a `PreparedSession` (#410).
@@ -125,8 +125,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The TUI goes on showing new output after a host has printed 10 MB. The view stood still until a key was pressed (#431).
 - bssh ends when the terminal that it needs is closed, also if SIGHUP is ignored or does not arrive: the TUI with 129, even while a question is open, and a session on one host with 255. If a terminal closes to which bssh prints the output of commands, the run ends at the next output, as with a pipe that nobody reads. The TUI could go on with all of a processor or wait for the hosts, and a session without an end (#431).
+- With more than 25 hosts, the TUI keeps less than 10 MB of each output: all outputs share 512 MB, and each has at least 256 KB (#431).
 - The TUI is drawn again when the size of the terminal changes, not only with the next output (#431).
-- The TUI does not stand still after Alt+[ and Alt+O until another key is pressed, and it takes keys also if standard input is not the terminal, on macOS too (#431).
+- The TUI does not stand still after Alt+[ and Alt+O until another key is pressed, and it takes keys also if standard input is not the terminal, on macOS too. Keys that arrive together no longer wait for each other, and Ctrl+C ends the TUI at once, also after pasted text (#431).
+- If an output would exceed the limit of the shell for the size of files (`ulimit -f`), bssh reports this as an error and ends with 1, instead of being ended by a signal of the system (#431).
 - `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).

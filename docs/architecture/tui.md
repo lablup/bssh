@@ -140,7 +140,7 @@ TerminalGuard
 - Force terminal reset on panic: `\x1b[0m\x1b[?25h`
 - SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect. A thread ends the process if that has not happened after three seconds, for example because nobody reads the terminal
 - The event loop looks in every round whether the terminal is gone (`tty::is_gone`), also while a question has it, because SIGHUP may be ignored or not arrive. `run_tui` then returns an error, and `handle_tui_mode` ends the process as SIGHUP does. The thread does the same after three seconds, because each call that uses the terminal may hang: macOS waits without end when `/dev/tty` of a closed terminal is opened, as `crossterm` does for the size
-- `poll_event` reads the keys itself (`keyboard.rs`), once and only what is there. `crossterm` waits for the rest of a sequence, such as `ESC [` after Alt+[, and reads a closed terminal without end. The rest of a sequence has until the next round to arrive, then `ESC` alone is Esc, and any other start is dropped. Keys that the TUI does not use give no event
+- `poll_event` reads the keys itself (`keyboard.rs`), once and only what is there. `crossterm` waits for the rest of a sequence, such as `ESC [` after Alt+[, and reads a closed terminal without end. The rest of a sequence has until the next round to arrive, then `ESC` alone is Esc, and any other start is dropped. A byte that cannot belong to a sequence, such as Ctrl+C, ends it and is a key of its own. Each look reads what has arrived, so Ctrl+C is found behind other keys, which it drops, as a terminal does in its usual mode. At most 1024 keys wait, and there is no pause between them. Keys that the TUI does not use give no event
 
 #### Login prompts
 
@@ -381,7 +381,7 @@ async fn run_event_loop {
 
 3. **Memory Protection:**
  - Scroll positions limited to 100 nodes (HashMap)
- - RollingBuffer in streams limits to 10MB per node
+ - RollingBuffer in streams limits each output to 10MB, and all outputs of the TUI share 512MB (`share_buffers`), with at least 256KB for each
  - View mode validation prevents invalid indices
 
 4. **Terminal Safety:**
@@ -404,8 +404,8 @@ pub struct MultiNodeStreamManager {
 pub struct NodeStream {
  node: Node,
  receiver: mpsc::Receiver<CommandOutput>,
- stdout_buffer: RollingBuffer, // Max 10MB
- stderr_buffer: RollingBuffer, // Max 10MB
+ stdout_buffer: RollingBuffer, // Max 10MB, less in the TUI with more than 25 nodes
+ stderr_buffer: RollingBuffer, // The same
  status: ExecutionStatus,
  exit_code: Option<u32>,
  closed: bool,
@@ -419,6 +419,7 @@ pub struct NodeStream {
 **Implementation:**
 ```rust
 struct RollingBuffer {
+ limit: usize,
  data: Vec<u8>,
  total_bytes_received: usize,
  bytes_dropped: usize,
@@ -426,7 +427,7 @@ struct RollingBuffer {
 ```
 
 **Behavior:**
-- Accumulates data up to 10MB per stream
+- Accumulates data up to its limit, 10MB per stream or less in the TUI with many nodes
 - When exceeded, drops oldest data (FIFO)
 - Logs warnings about dropped data
 - Maintains total bytes received counter
@@ -487,7 +488,7 @@ fn should_use_tui -> bool {
 **Target Metrics:**
 - **Render latency**: <16ms (60 FPS)
 - **Event response**: <10ms (keyboard to UI update)
-- **Memory per node**: <10MB (buffer limit)
+- **Memory of the outputs**: 512MB for all nodes, plus up to a quarter before old data is moved out
 - **CPU usage**: <5% on modern systems
 
 **Optimization Strategies:**

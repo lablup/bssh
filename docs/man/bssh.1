@@ -3198,7 +3198,7 @@ Each output file includes metadata headers with command, host, user, exit status
 .IR hostname_PORT_YYYYMMDD_HHMMSS.stdout .
 Existing files are never replaced: if a name is taken, for example by another run that started within the same second, a number follows the time. New files have the permissions that the umask allows.
 
-The files have the whole output, and they grow while the hosts run. The time is that of the start. Until a host has ended, and if it has no exit status, the line
+The files have the whole output, and they grow while the hosts run. They have no limit, so a command that prints without end fills the disk. The time is that of the start. Until a host has ended, and if it has no exit status, the line
 .B "# Incomplete: end missing"
 stands in the place of the exit status. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete. Blanks may follow the time, so that the header keeps its size.
 
@@ -3383,7 +3383,7 @@ bssh shows the output of a host when all hosts are done. Of each host, up to 256
 
 .TP
 .B BSSH_MAX_TEMP_OUTPUT_MB
-The most that this file may have for all hosts together, in MB. None of several hosts stores more than it leaves free for the others, so one that prints without end takes at most half.
+The most that this file may have for all hosts together, in MB. None of several hosts stores more than it leaves free for the others, neither of this limit nor on the disk, so one that prints without end takes at most half.
 .br
 Default: 10240
 .br
