@@ -127,7 +127,7 @@ impl Queue {
     }
 
     /// Up to `max` events, as soon as there is one, or `None` after the end.
-    async fn take(&self, max: usize) -> Option<Vec<AuditEvent>> {
+    pub async fn take(&self, max: usize) -> Option<Vec<AuditEvent>> {
         loop {
             {
                 let mut state = self.state();

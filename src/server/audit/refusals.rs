@@ -147,17 +147,18 @@ mod tests {
 
     /// The details of all events that `work` makes.
     async fn details<F: Future<Output = ()>>(work: impl FnOnce(Arc<Refusals>) -> F) -> Vec<String> {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("audit.log");
         let config = AuditConfig::new()
             .with_enabled(true)
-            .with_exporters(vec![AuditExporterConfig::File { path: path.clone() }]);
+            .with_exporters(vec![AuditExporterConfig::Null]);
         let manager = Arc::new(AuditManager::new(&config).unwrap());
+        // The events stay in the queue.
+        for worker in manager.workers.lock().unwrap().drain(..) {
+            worker.abort();
+        }
         work(Arc::new(Refusals::new(Some(Arc::clone(&manager))))).await;
-        manager.shutdown(Duration::from_secs(600)).await;
-        let content = std::fs::read_to_string(path).unwrap();
-        let details = |line| serde_json::from_str::<AuditEvent>(line).unwrap().details;
-        content.lines().map(|line| details(line).unwrap()).collect()
+        manager.queues[0].close();
+        let events = manager.queues[0].take(100).await.unwrap_or_default();
+        events.into_iter().map(|it| it.details.unwrap()).collect()
     }
 
     /// Also of one that never stops.
