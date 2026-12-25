@@ -247,7 +247,7 @@ echo "status=$?"; stty -a"#
         command
             .stdin(pty.slave.try_clone().unwrap())
             .stdout(pty.slave.try_clone().unwrap())
-            .stderr(pty.slave);
+            .stderr(pty.slave.try_clone().unwrap());
         // SAFETY: these calls are async-signal-safe; stdin is the terminal.
         unsafe {
             command.pre_exec(|| {
@@ -269,8 +269,11 @@ echo "status=$?"; stty -a"#
             });
         }
         let mut child = command.spawn().unwrap();
-        // The parent must not keep the slave open, or reads never end.
+        // Reads only end when nobody has the slave open.
         drop(command);
+        // But until the program has ended, somebody else must. On macOS, the last
+        // output of any program is lost now and then if it is the only one.
+        let slave = pty.slave;
 
         let transcript = Arc::new(Mutex::new(String::new()));
         let output = Arc::clone(&transcript);
@@ -309,6 +312,7 @@ echo "status=$?"; stty -a"#
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        drop(slave);
         ended.store(true, Ordering::Relaxed);
         wait_for_last_output(&transcript, &reader).await;
         let output = transcript.lock().unwrap().clone();
