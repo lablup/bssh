@@ -145,7 +145,11 @@ impl server::Handler for TestServer {
 async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
     let mut config = server::Config::default();
     let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519);
-    config.keys = vec![key.unwrap()];
+    let key = key.unwrap();
+    let line = key.public_key().to_openssh().unwrap();
+    // This check writes to no file.
+    let check = ServerCheckMethod::with_public_key(line.split(' ').nth(1).unwrap());
+    config.keys = vec![key];
     // As bssh-server has them.
     config.maximum_packet_size = 65535;
     config.window_size = 8 << 20;
@@ -171,9 +175,9 @@ async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
     let counted = Arc::clone(&logins);
     let connect = move || {
         counted.fetch_add(1, Ordering::Relaxed);
+        let check = check.clone();
         async move {
             let password = AuthMethod::with_password("secret");
-            let check = ServerCheckMethod::NoCheck;
             Ok(Client::connect(address, "user", password, check).await?)
         }
         .boxed()
