@@ -30,13 +30,15 @@ mod unused_port;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use client::{Client, LIMIT, pause, wait_until};
 use control_master::Setup;
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
 use terminal::Reply;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use unused_port::unused_port;
 
 /// A server that sends everything back.
@@ -306,4 +308,131 @@ async fn a_browser_can_open_many_connections() {
         streams.push(connect(port).await);
     }
     assert!(streams.iter_mut().all(echoes));
+}
+
+/// More than all buffers and windows on the way hold.
+const MUCH: usize = 4_000_000;
+
+/// Other data for each connection and direction.
+fn content(seed: u8) -> Vec<u8> {
+    (0..MUCH)
+        .map(|at| (at ^ (at >> 8) ^ (at >> 16)) as u8 ^ seed)
+        .collect()
+}
+
+/// Send `data` and its end while receiving, and return what arrives until the end.
+async fn exchange(stream: impl AsyncRead + AsyncWrite, data: Vec<u8>) -> Vec<u8> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut received = Vec::new();
+    let (sent, read) = tokio::join!(
+        async {
+            writer.write_all(&data).await?;
+            writer.shutdown().await
+        },
+        reader.read_to_end(&mut received)
+    );
+    sent.unwrap();
+    read.unwrap();
+    received
+}
+
+/// The first byte of a connection tells which one it is. Returns the port, and which
+/// connections have received the right data.
+async fn start_exchanges() -> (u16, UnboundedReceiver<(u8, bool)>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (results, received) = unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let results = results.clone();
+            tokio::spawn(async move {
+                // A test for the port sends nothing.
+                if let Ok(number) = stream.read_u8().await {
+                    let received = exchange(stream, content(2 * number)).await;
+                    let _ = results.send((number, received == content(2 * number + 1)));
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+/// Ask a SOCKS server for a connection to this port.
+async fn ask_for(stream: &mut tokio::net::TcpStream, port: u16) {
+    let [high, low] = port.to_be_bytes();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut answer = [0; 2];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(answer, [5, 0]);
+    let request = [5, 1, 0, 1, 127, 0, 0, 1, high, low];
+    stream.write_all(&request).await.unwrap();
+    let mut answer = [0; 10];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(answer[..2], [5, 0]);
+}
+
+/// All kinds of forwardings at once over one connection, each with connections that
+/// carry much in both directions at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwardings_carry_much_in_both_directions() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let (target, mut results) = start_exchanges().await;
+    let [local, dynamic, remote, remote_dynamic] = [(); 4].map(|()| unused_port());
+    let socket = setup.path("remote");
+    let address = format!("127.0.0.1:{target}");
+    let local_spec = format!("{local}:{address}");
+    let remote_spec = format!("{remote}:{address}");
+    let socket_spec = format!("{socket}:{address}");
+    let _client = Client::start(
+        &setup.work,
+        &[
+            &["-N", "-L", &local_spec, "-D", &dynamic.to_string()][..],
+            &["-R", &remote_spec, "-R", &remote_dynamic.to_string()],
+            &["-R", &socket_spec, "here"],
+        ]
+        .concat(),
+    );
+    let ports = [local, dynamic, remote, remote_dynamic];
+    wait_until(|| std::path::Path::new(&socket).exists() && !ports.into_iter().any(is_free)).await;
+
+    let mut exchanges = tokio::task::JoinSet::new();
+    for number in 0..10 {
+        let socket = socket.clone();
+        exchanges.spawn(async move {
+            let data = content(2 * number + 1);
+            let received = if let Some(&port) = ports.get(usize::from(number) % 5) {
+                let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap();
+                if port == dynamic || port == remote_dynamic {
+                    ask_for(&mut stream, target).await;
+                }
+                stream.write_u8(number).await.unwrap();
+                exchange(stream, data).await
+            } else {
+                let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+                stream.write_u8(number).await.unwrap();
+                exchange(stream, data).await
+            };
+            assert!(
+                received == content(2 * number),
+                "{number}: {}",
+                received.len()
+            );
+        });
+    }
+    let all = async {
+        exchanges.join_all().await;
+        for _ in 0..10 {
+            let (number, is_right) = results.recv().await.unwrap();
+            assert!(is_right, "{number}");
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(120), all).await;
+    result.expect("they stop");
 }
