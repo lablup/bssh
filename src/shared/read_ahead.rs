@@ -90,10 +90,14 @@ impl Parts {
     }
 }
 
-/// How long a write may wait while nothing at all is written or read.
+/// How long a write may wait while nothing at all is written or read. It is counted
+/// in intervals, as the keepalive packets of russh: a program that was stopped for
+/// long, for example with Ctrl+Z, sees only one of them pass when it goes on.
 struct Patience {
-    limit: Duration,
-    /// Since the last byte in any direction.
+    interval: Duration,
+    count: usize,
+    /// The intervals since the last byte in any direction.
+    passed: usize,
     sleep: Pin<Box<Sleep>>,
     is_waiting: bool,
 }
@@ -102,14 +106,20 @@ impl Patience {
     fn poll(&mut self, has_progress: bool, context: &mut Context<'_>) -> Poll<io::Error> {
         if has_progress || !self.is_waiting {
             self.is_waiting = true;
-            self.sleep.as_mut().reset(Instant::now() + self.limit);
+            self.passed = 0;
+            self.sleep.as_mut().reset(Instant::now() + self.interval);
         }
-        self.sleep.as_mut().poll(context).map(|()| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the other side of the connection does not answer",
-            )
-        })
+        while self.sleep.as_mut().poll(context).is_ready() {
+            self.passed += 1;
+            if self.passed >= self.count {
+                return Poll::Ready(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the other side of the connection does not answer",
+                ));
+            }
+            self.sleep.as_mut().reset(Instant::now() + self.interval);
+        }
+        Poll::Pending
     }
 }
 
@@ -128,11 +138,14 @@ where
         }
     }
 
-    /// Writes fail when nothing was written or read for this time meanwhile.
-    pub(crate) fn with_patience(mut self, limit: Option<Duration>) -> Self {
-        self.patience = limit.map(|limit| Patience {
-            limit,
-            sleep: Box::pin(tokio::time::sleep(limit)),
+    /// Writes fail when nothing was written or read during so many intervals of
+    /// this length. Without this, they wait.
+    pub(crate) fn with_patience(mut self, limit: Option<(Duration, usize)>) -> Self {
+        self.patience = limit.map(|(interval, count)| Patience {
+            interval,
+            count,
+            passed: 0,
+            sleep: Box::pin(tokio::time::sleep(interval)),
             is_waiting: false,
         });
         self
@@ -344,7 +357,7 @@ mod tests {
     async fn a_silent_peer_ends_a_write() {
         const PATIENCE: Duration = Duration::from_secs(10);
         let (left, mut right) = tokio::io::duplex(10);
-        let mut stream = ReadAhead::new(left, NO_LIMIT).with_patience(Some(PATIENCE));
+        let mut stream = ReadAhead::new(left, NO_LIMIT).with_patience(Some((PATIENCE / 2, 2)));
 
         // A peer that is slow in either direction is not silent.
         let start = Instant::now();
@@ -366,5 +379,19 @@ mod tests {
         let error = stream.write_all(&[0; 1]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!((PATIENCE..PATIENCE + Duration::from_secs(1)).contains(&start.elapsed()));
+    }
+
+    /// The time in which the program itself did not run is one interval at most.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_of_the_program_ends_no_write() {
+        const INTERVAL: Duration = Duration::from_secs(10);
+        let (left, mut right) = tokio::io::duplex(10);
+        let mut stream = ReadAhead::new(left, NO_LIMIT).with_patience(Some((INTERVAL, 3)));
+        let mut write = Box::pin(stream.write_all(&[0; 20]));
+        assert!((&mut write).now_or_never().is_none());
+        tokio::time::advance(100 * INTERVAL).await;
+        assert!((&mut write).now_or_never().is_none());
+        right.read_exact(&mut [0; 10]).await.unwrap();
+        write.await.unwrap();
     }
 }

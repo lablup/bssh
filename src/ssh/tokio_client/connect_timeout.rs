@@ -68,11 +68,12 @@ pub(crate) const STAGE_KEY_EXCHANGE: &str = "key exchange";
 const MAX_AHEAD: usize = 64 * 1024 * 1024;
 
 /// How long a server may be silent with `ServerAliveInterval` and
-/// `ServerAliveCountMax`. russh asks no server while it writes.
-fn silence_limit(config: &Config) -> Option<Duration> {
-    let interval = config.keepalive_interval?;
-    let count = u32::try_from(config.keepalive_max).unwrap_or(u32::MAX);
-    (count > 0).then(|| interval.saturating_mul(count.saturating_add(1)))
+/// `ServerAliveCountMax`, as an interval and how often it may pass. russh asks no
+/// server while it writes.
+fn silence_limit(config: &Config) -> Option<(Duration, usize)> {
+    let interval = config.keepalive_interval.filter(|it| !it.is_zero())?;
+    let count = config.keepalive_max;
+    (count > 0).then(|| (interval, count.saturating_add(1)))
 }
 
 /// Budget left for the banner exchange and key exchange after a carrier

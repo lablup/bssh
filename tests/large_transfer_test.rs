@@ -60,8 +60,8 @@ fn content(size: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Knows the commands `echo`, `print`, `ignore`, `signals` and `open`, a shell that is `echo`, the
-/// SFTP subsystem and connections to other hosts.
+/// Knows the commands `echo`, `print`, `ignore` and `open`, a shell that is `echo`, the
+/// SFTP subsystem and connections to other hosts. The host `signals` sends signals.
 #[derive(Clone, Default)]
 struct EchoServer {
     /// The bytes that `print` could send.
@@ -107,15 +107,6 @@ impl EchoServer {
         tokio::spawn(async move {
             if command == "echo" {
                 let _ = echo(&mut stream).await;
-            } else if command == "signals" {
-                for _ in 0..20 {
-                    let (name, text) = (russh::Sig::TERM, "x".repeat(100_000));
-                    let _ = handle
-                        .exit_signal_request(id, name, false, text, String::new())
-                        .await;
-                }
-                // Until the client leaves.
-                let _ = stream.read_to_end(&mut Vec::new()).await;
             } else if command == "open" {
                 let results = open_channels(&handle).await;
                 let _ = stream.write_all(results.as_bytes()).await;
@@ -265,8 +256,23 @@ impl server::Handler for EchoServer {
         _originator: &str,
         _originator_port: u32,
         reply: server::ChannelOpenHandle,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> anyhow::Result<()> {
+        if host == "signals" {
+            let (id, handle) = (channel.id(), session.handle());
+            reply.accept().await;
+            tokio::spawn(async move {
+                for _ in 0..20 {
+                    let (name, text) = (russh::Sig::TERM, "x".repeat(100_000));
+                    let _ = handle
+                        .exit_signal_request(id, name, false, text, String::new())
+                        .await;
+                }
+                // Until the client leaves.
+                let _ = channel.into_stream().read_to_end(&mut Vec::new()).await;
+            });
+            return Ok(());
+        }
         let mut target = TcpStream::connect((host, port as u16)).await?;
         reply.accept().await;
         tokio::spawn(async move {
@@ -396,9 +402,8 @@ async fn answers_that_wait_do_not_stop_the_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_cannot_send_signals_without_end() {
     let (work, _server) = echo_host().await;
-    let mut command = tokio::process::Command::from(work.command(&["a", "signals"]));
+    let mut command = tokio::process::Command::from(work.command(&["-W", "signals:1", "a"]));
     let client = command.stdin(Stdio::piped()).kill_on_drop(true);
-    // The input stays open.
     let mut client = client.spawn().unwrap();
     let status = timeout(LIMIT, client.wait()).await.unwrap().unwrap();
     assert!(!status.success());
