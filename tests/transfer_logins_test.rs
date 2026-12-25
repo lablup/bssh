@@ -21,6 +21,8 @@
 mod client;
 #[path = "common/door.rs"]
 mod door;
+#[path = "common/own_server.rs"]
+mod own_server;
 #[path = "common/ssh_server.rs"]
 mod ssh_server;
 #[path = "common/terminal.rs"]
@@ -28,21 +30,16 @@ mod terminal;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 
-use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use bssh::server::BsshServer;
 use bssh::server::auth::hash_password;
 use bssh::server::config::{ServerConfig, UserDefinition};
-use tokio::net::TcpStream;
 
 use client::{Client, wait_until};
 use door::{Door, Fate};
 use ssh_server::{Log, TestServer, new_key};
 use terminal::Workspace;
-use unused_port::unused_port;
 
 const FILES: usize = 100;
 /// Of each file.
@@ -391,19 +388,10 @@ async fn a_password_is_asked_for_again_only_after_a_loss() {
         .allow_password_auth(true)
         .password_users(vec![user])
         .build();
-    let port = unused_port();
-    let address = (Ipv4Addr::LOCALHOST, port);
-    tokio::spawn(async move { BsshServer::new(config).run_at(address).await });
-    let start = async {
-        while TcpStream::connect(address).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let limit = Duration::from_secs(60);
-    tokio::time::timeout(limit, start).await.expect("no server");
+    let (address, _server) = own_server::start(config).await;
 
     let doors = [&[][..], &[Fate::HangUpAfterBytes(MIDDLE)]];
-    let doors = doors.map(|fates| Door::new(port, fates));
+    let doors = doors.map(|fates| Door::new(address.port(), fates));
     let doors = futures::future::join_all(doors).await;
     doors.iter().for_each(Door::open);
     work.config(&[("a", doors[0].port), ("b", doors[1].port)], "");
