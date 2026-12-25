@@ -283,7 +283,7 @@ As in OpenSSH, `-p`, `-l`, `user@host:port` and most `-o` options mean the desti
 
 1. The jump specification: `user@bastion:2222`
 2. ssh_config for that host: `Host bastion`, or another block that matches it, such as `Host *`
-3. The local user name and port 22
+3. The local user name, which is that of the account and not `USER` in the environment, and port 22
 
 The `HostName` of a jump host comes from ssh_config, else it is the name in the specification.
 

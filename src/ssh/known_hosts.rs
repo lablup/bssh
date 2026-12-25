@@ -264,7 +264,7 @@ pub(crate) fn expand_known_hosts_path(
     }
 
     let home = dirs::home_dir().map(|path| path.to_string_lossy().into_owned());
-    let local_username = crate::config::account_name();
+    let local_username = crate::config::get_current_username();
     let local_hostname = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
     let local_hostname_short = local_hostname.split('.').next().unwrap_or(&local_hostname);
     let original_host = connection_config
@@ -580,7 +580,7 @@ mod tests {
             ]),
             Some(vec!["/tmp/global".to_string()]),
         );
-        let local_username = crate::config::account_name();
+        let local_username = crate::config::get_current_username();
 
         let method = get_check_method_for_target(
             StrictHostKeyChecking::Yes,

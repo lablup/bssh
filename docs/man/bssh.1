@@ -3248,7 +3248,7 @@ Example: BSSH_TUI_LOG_MAX_ENTRIES=5000 bssh --cluster cluster "command"
 
 .TP
 .B USER
-Used as default username when not specified
+Used as the default user name only if the user ID has no account, as in some containers. Otherwise, the name of the account counts, as with ssh
 
 .TP
 .B HOME

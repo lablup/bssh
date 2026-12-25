@@ -20,7 +20,7 @@ pub(super) struct TokenContext {
 
 impl TokenContext {
     pub(super) fn new(original_host: &str, config: &SshHostConfig) -> Self {
-        let local_user = crate::config::account_name();
+        let local_user = crate::config::get_current_username();
         let local_home = dirs::home_dir()
             .unwrap_or_default()
             .to_string_lossy()

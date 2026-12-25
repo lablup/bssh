@@ -356,7 +356,7 @@ impl SessionPolicy {
 
 impl TokenContext {
     fn for_node(config: &SshHostConfig, node: &Node, jump_spec: Option<&str>) -> Result<Self> {
-        let local_user = crate::config::account_name();
+        let local_user = crate::config::get_current_username();
         let local_home = dirs::home_dir()
             .unwrap_or_default()
             .to_string_lossy()

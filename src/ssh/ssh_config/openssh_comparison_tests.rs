@@ -231,7 +231,7 @@ fn settings(config: &SshHostConfig, host: &str, user: Option<&str>, port: Option
     let user = user.or(config.user.as_deref());
     Some(vec![
         resolver::effective_hostname(config, host).to_ascii_lowercase(),
-        user.unwrap_or_else(|| tokens::default_user())
+        user.unwrap_or_else(|| tokens::local_user())
             .to_ascii_lowercase(),
         port.or(config.port).unwrap_or(22).to_string(),
         config.server_alive_interval.unwrap_or(0).to_string(),

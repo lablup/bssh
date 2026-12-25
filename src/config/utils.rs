@@ -87,19 +87,18 @@ fn variable_at_start(text: &str) -> (&str, usize) {
     (&name[..end], 1 + end)
 }
 
-/// The user name for a host or jump host without one of its own: that of the
-/// environment, or else the one of the account. Containers and services often
-/// have none in the environment, or an empty one.
+/// The name of the local user, which is also the user name for a host or jump host
+/// without one of its own. As in OpenSSH, it is that of the account, whatever the
+/// environment says.
+///
+/// Containers may run with a user ID that has no account, for which OpenSSH ends.
+/// Only then the environment counts.
 pub fn get_current_username() -> String {
-    ["USER", "USERNAME", "LOGNAME"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|user| !user.is_empty())
-        .unwrap_or_else(account_name)
-}
-
-/// The user name of the account, whatever the environment says. As in OpenSSH, it
-/// is the local user in ssh_config, such as `%u`.
-pub(crate) fn account_name() -> String {
-    whoami::username().unwrap_or_else(|_| "user".to_string())
+    whoami::username().unwrap_or_else(|_| {
+        ["USER", "USERNAME", "LOGNAME"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|user| !user.is_empty())
+            .unwrap_or_else(|| "user".to_string())
+    })
 }

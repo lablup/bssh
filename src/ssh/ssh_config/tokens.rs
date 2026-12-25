@@ -27,26 +27,20 @@ const HOST_TOKENS: [char; 7] = ['C', 'h', 'j', 'k', 'n', 'p', 'r'];
 /// asking for them can take longer than everything else.
 struct LocalIdentity {
     user: String,
-    login: String,
     host: String,
 }
 
 fn local_identity() -> &'static LocalIdentity {
     static IDENTITY: LazyLock<LocalIdentity> = LazyLock::new(|| LocalIdentity {
-        user: crate::config::account_name(),
-        login: crate::config::get_current_username(),
+        user: crate::config::get_current_username(),
         host: whoami::hostname().unwrap_or_else(|_| "localhost".to_string()),
     });
     &IDENTITY
 }
 
+/// Also the user of a host for which nothing names one.
 pub(super) fn local_user() -> &'static str {
     &local_identity().user
-}
-
-/// The user of a host for which nothing names one.
-pub(super) fn default_user() -> &'static str {
-    &local_identity().login
 }
 
 /// The values of one host at one place in the configuration.

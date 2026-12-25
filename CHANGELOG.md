@@ -115,7 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).
 - `LocalCommand` also runs with `-W`, as in OpenSSH (#429).
-- **Without the environment variable `USER`, `bssh host` logs in with the name of the account**, as `-H` and `--cluster` do. It took `root`. An empty `USER` counts as unset instead of making every mode fail, and jump hosts, `Match user` and `-G` have the same default user as the destination. `%u` is always the account, as in OpenSSH (#429).
+- **Without a user name in the command or the configuration, bssh logs in with the name of the account, as OpenSSH does.** `USER` in the environment has no effect anymore, so after `su` without `-` the new user counts. The destination took the name from `USER`, and `bssh host` took `root` without that variable, while jump hosts, `%u` and `-G` used the account. An empty `USER` made every mode fail. Only if the user ID has no account, as in some containers, `USER`, `USERNAME` or `LOGNAME` is used (#429).
 - `bssh -H host interactive` with input that is no terminal reports a shell that the server refuses, with the exit status 255. It waited without end, or ended with 0 (#429).
 - A `LocalCommand` that fails gives a warning, and the session goes on, as in OpenSSH. The remote command did not run (#429).
 - `-N` works for a host with a `RemoteCommand` in ssh_config (#429).

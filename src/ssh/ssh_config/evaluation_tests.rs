@@ -74,9 +74,9 @@ fn a_jump_host_is_compared_with_its_own_values() {
 }
 
 #[test]
-fn a_jump_host_without_a_user_starts_with_the_default_user() {
+fn a_jump_host_without_a_user_starts_with_the_local_user() {
     let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-    let local = tokens::default_user();
+    let local = tokens::local_user();
     let config = config(&format!("Match user {local}\n Port 1\n"), &["User=given"]);
     assert_eq!(
         ports(&config, "target", "hop,other@hop"),

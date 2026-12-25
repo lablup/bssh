@@ -529,12 +529,13 @@ async fn every_mode_has_the_same_default_user() {
         .map(|line| format!("{line}\n"))
         .collect::<String>();
     network.work.write_private(".ssh/config", &config);
-    let account = whoami::username().unwrap();
+    // As in OpenSSH, the environment does not matter.
+    let user = whoami::username().unwrap();
     let mut failures = Vec::new();
-    for (variables, user) in [
-        (&[][..], account.as_str()),
-        (&[("USER", "")], &account),
-        (&[("USER", "someone")], "someone"),
+    for variables in [
+        &[][..],
+        &[("USER", "")],
+        &[("USER", "someone"), ("LOGNAME", "someone")],
     ] {
         let expected = [format!("bastion:{user}"), format!("target:{user}")];
         let expected = expected.each_ref().map(String::as_str);
