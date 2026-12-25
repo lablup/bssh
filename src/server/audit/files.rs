@@ -20,6 +20,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,7 +39,8 @@ use crate::server::place::Problem;
 pub(in crate::server) struct FileEvent {
     pub kind: EventType,
     pub path: String,
-    /// The new path, or the target of a link.
+    /// The new path, the target of a link, or the file that was opened if `path`
+    /// has links.
     pub target: Option<String>,
     pub result: EventResult,
     pub bytes: Option<u64>,
@@ -222,18 +224,39 @@ struct OpenFile {
     is_refused: bool,
 }
 
+/// Where an open file is, without links, as far as the system tells that.
+fn path_of(file: &File) -> Option<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut path = PathBuf::new();
+        nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_GETPATH(&mut path)).ok()?;
+        Some(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// Counts what is read from and written to one file, and writes the result when
 /// it is closed. If this is dropped before, the transfer has failed.
 #[derive(Default)]
 pub(in crate::server) struct FileAudit(Option<Box<OpenFile>>);
 
 impl FileAudit {
-    /// Write that a file was opened, or why not.
+    /// Write that a file was opened, or why not. `file` finds it in the result.
     pub fn open<T>(
         log: &FileReporter,
         path: &(impl Asked + ?Sized),
         is_upload: bool,
         result: &Result<T, Problem>,
+        file: fn(&T) -> &File,
     ) -> Self {
         if !log.is_active() {
             return Self(None);
@@ -242,11 +265,15 @@ impl FileAudit {
             true => EventType::FileOpenWrite,
             false => EventType::FileOpenRead,
         };
-        log.done(kind, path, None, result);
+        let path = path.asked();
+        // The name of a link does not tell which file this is.
+        let real = result.as_ref().ok().map(file).and_then(path_of);
+        let real = real.filter(|real| *real != *path);
+        log.done(kind, &*path, real.as_deref(), result);
         Self(result.is_ok().then(|| {
             Box::new(OpenFile {
                 log: log.clone(),
-                path: path.asked().into_owned(),
+                path: path.into_owned(),
                 is_upload,
                 read: 0,
                 end: 0,
@@ -357,7 +384,8 @@ mod tests {
     fn download(parts: &[(u64, u64)]) -> FileEvent {
         let events = Arc::new(Events::default());
         let log = FileReporter::new(events.clone());
-        let mut file = FileAudit::open(&log, Path::new("/file"), false, &Ok(()));
+        let opened = Ok(File::open("/dev/null").unwrap());
+        let mut file = FileAudit::open(&log, Path::new("/file"), false, &opened, |it| it);
         for (offset, count) in parts {
             file.read(*offset, *count);
         }

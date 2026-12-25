@@ -103,7 +103,9 @@ fn operations(records: &[Value]) -> Vec<String> {
             text("result"),
             name(&record["path"])?
         );
-        if let Some(target) = name(&record["dest_path"]) {
+        // The directory of the test can have links in its own path.
+        let is_open = text("event_type").starts_with("file_open");
+        if let Some(target) = name(&record["dest_path"]).filter(|_| !is_open) {
             line += &format!(" {target}");
         }
         if let Some(bytes) = record["bytes"].as_u64() {
@@ -816,6 +818,56 @@ async fn decisions_of_the_filter() {
         [&denied["rule"], &denied["operation"]],
         ["keys", "download"]
     );
+}
+
+/// The name of a link does not tell which file a client has read or changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_behind_links() {
+    let server = start(json!({}));
+    server.files.write("secret", "1");
+    let secret = server.files.path("secret").canonicalize().unwrap();
+    let link = server.files.text("home/harmless");
+    symlink(&secret, &link).unwrap();
+    let sftp = Sftp::start(&server).await;
+    for (path, flags) in [
+        (&*link, OpenFlags::READ),
+        (&link, OpenFlags::WRITE),
+        // Without a link, there is nothing more to tell.
+        (secret.to_str().unwrap(), OpenFlags::READ),
+    ] {
+        let file = sftp.file(path, flags).await.unwrap();
+        sftp.session.close(&*file).await.unwrap();
+    }
+    sftp.end().await;
+    let mut expected = vec![
+        (link.clone(), Some(secret.clone())),
+        (link.clone(), Some(secret.clone())),
+        (secret.display().to_string(), None),
+    ];
+    if has_openssh() {
+        let from = format!("{{host}}:{link}");
+        let to = server.files.text("copy");
+        for arguments in [["-O", &from, &to], ["-O", &to, &from]] {
+            let copy = server.copy("scp", &arguments);
+            let (status, _, error) = tokio::task::spawn_blocking(|| run(copy)).await.unwrap();
+            assert_eq!(status, Some(0), "{error}");
+            expected.push((link.clone(), Some(secret.clone())));
+        }
+    }
+    let opened = |it: &Value| {
+        let kind = it["event_type"].as_str().unwrap();
+        let real = it["dest_path"].as_str().map(Into::into);
+        let path = it["path"].as_str().unwrap_or_default().to_string();
+        kind.starts_with("file_open").then_some((path, real))
+    };
+    let end = Instant::now() + LIMIT;
+    let mut files = Vec::new();
+    while files.len() < expected.len() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let records = records(&server.files.path("audit.log"));
+        files = records.iter().filter_map(opened).collect();
+    }
+    assert_eq!(files, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

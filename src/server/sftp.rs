@@ -935,7 +935,8 @@ impl russh_sftp::server::Handler for SftpHandler {
             let mode = attrs.permissions.map_or(0o666, |mode| mode & 0o777);
             let open = move || {
                 let result = open_file(&area, &path, pflags, mode);
-                let audit = FileAudit::open(&area.audit, &path, is_upload(pflags), &result);
+                let is_upload = is_upload(pflags);
+                let audit = FileAudit::open(&area.audit, &path, is_upload, &result, |it| &it.0);
                 Ok((result?, audit))
             };
             let ((file, names, upload), audit) = blocking(open).await?;

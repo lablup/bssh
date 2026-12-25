@@ -944,7 +944,7 @@ impl ScpHandler {
         let (area, new, keeps) = (self.area.clone(), path.clone(), self.preserve_times);
         let create = move || {
             let result = Self::create_file(&area, &new, mode, size, keeps);
-            let audit = FileAudit::open(&area.audit, &new, true, &result);
+            let audit = FileAudit::open(&area.audit, &new, true, &result, |it| &it.0);
             Ok((result?, audit))
         };
         let ((file, mode), mut audit) = match blocking(create).await {
@@ -1331,7 +1331,7 @@ impl ScpHandler {
         };
         let open = move || {
             let result = open(&place);
-            let audit = FileAudit::open(&audit, &place.names, false, &result);
+            let audit = FileAudit::open(&audit, &place.names, false, &result, |it| &it.0);
             Ok((result?, audit))
         };
         let ((file, stat), mut audit) = match blocking(open).await {
