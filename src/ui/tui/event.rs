@@ -16,6 +16,7 @@
 
 use super::app::{TuiApp, ViewMode};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use std::io;
 use std::time::Duration;
 
 /// Poll for keyboard events with a timeout
@@ -23,14 +24,7 @@ use std::time::Duration;
 /// Returns Some(KeyEvent) if a key was pressed, None if timeout occurred. It is an
 /// error if the terminal is gone.
 pub fn poll_event(timeout: Duration) -> anyhow::Result<Option<KeyEvent>> {
-    // crossterm would read the end of a closed terminal again and again without
-    // returning, so it only looks at what is there already.
-    #[cfg(unix)]
-    let timeout = {
-        terminal::wait_for_input(timeout)?;
-        Duration::ZERO
-    };
-    if event::poll(timeout)?
+    if has_event(timeout, wait_for_input, event::poll)?
         && let Event::Key(key) = event::read()?
     {
         return Ok(Some(key));
@@ -38,36 +32,60 @@ pub fn poll_event(timeout: Duration) -> anyhow::Result<Option<KeyEvent>> {
     Ok(None)
 }
 
-#[cfg(unix)]
-mod terminal {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use std::io::{self, IsTerminal as _};
-    use std::os::fd::AsFd as _;
-    use std::time::Duration;
-
-    /// Wait for a key, or for a signal such as that of another window size.
-    ///
-    /// # Errors
-    /// The terminal has been closed.
-    pub(super) fn wait_for_input(timeout: Duration) -> anyhow::Result<()> {
-        let (stdin, stdout) = (io::stdin(), io::stdout());
-        // Without a terminal as standard input, crossterm reads `/dev/tty`. That
-        // is the one of standard output, and opening it again may block.
-        let terminal = match stdin.is_terminal() {
-            true => stdin.as_fd(),
-            false => stdout.as_fd(),
-        };
-        let mut terminal = [PollFd::new(terminal, PollFlags::POLLIN)];
-        let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::ZERO);
-        // The event loop pauses anyway if this fails.
-        let has_event = poll(&mut terminal, timeout).is_ok_and(|count| count > 0);
-        let is_closed = has_event
-            && terminal[0]
-                .revents()
-                .is_some_and(|events| events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR));
-        anyhow::ensure!(!is_closed, "The terminal has been closed");
-        Ok(())
+/// Whether an event comes within `timeout`. `wait` waits for the terminal, and
+/// `look` also knows what was read before.
+///
+/// crossterm would read the end of a closed terminal again and again without
+/// returning, so it only looks at what is there already. It reads several keys
+/// at once, such as those of a paste, for which the terminal then has no more
+/// input.
+fn has_event(
+    timeout: Duration,
+    wait: impl Fn(Duration) -> anyhow::Result<()>,
+    look: impl Fn(Duration) -> io::Result<bool>,
+) -> anyhow::Result<bool> {
+    wait(Duration::ZERO)?;
+    if look(Duration::ZERO)? {
+        return Ok(true);
     }
+    wait(timeout)?;
+    Ok(look(Duration::ZERO)?)
+}
+
+/// Wait for a key, or for a signal such as that of another window size.
+///
+/// # Errors
+/// The terminal has been closed.
+#[cfg(unix)]
+fn wait_for_input(timeout: Duration) -> anyhow::Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::io::IsTerminal as _;
+    use std::os::fd::AsFd as _;
+
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    // Without a terminal as standard input, crossterm reads `/dev/tty`. That
+    // is the one of standard output, and opening it again may block.
+    let terminal = match stdin.is_terminal() {
+        true => stdin.as_fd(),
+        false => stdout.as_fd(),
+    };
+    let mut terminal = [PollFd::new(terminal, PollFlags::POLLIN)];
+    let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::ZERO);
+    // The event loop pauses anyway if this fails.
+    let has_event = poll(&mut terminal, timeout).is_ok_and(|count| count > 0);
+    let is_closed = has_event
+        && terminal[0]
+            .revents()
+            .is_some_and(|events| events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR));
+    anyhow::ensure!(!is_closed, "The terminal has been closed");
+    Ok(())
+}
+
+/// Other systems report the end of a terminal.
+#[cfg(not(unix))]
+fn wait_for_input(timeout: Duration) -> anyhow::Result<()> {
+    event::poll(timeout)?;
+    Ok(())
 }
 
 /// Handle a keyboard event and update app state
@@ -246,6 +264,30 @@ fn handle_diff_keys(app: &mut TuiApp, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn keys_that_were_read_together_need_no_wait() {
+        let waits = RefCell::new(Vec::new());
+        let wait = |timeout| {
+            waits.borrow_mut().push(timeout);
+            Ok(())
+        };
+        let timeout = Duration::from_millis(100);
+
+        assert!(has_event(timeout, wait, |_| Ok(true)).unwrap());
+        assert!(!waits.borrow().contains(&timeout), "{waits:?}");
+
+        assert!(!has_event(timeout, wait, |_| Ok(false)).unwrap());
+        assert!(waits.borrow().contains(&timeout), "{waits:?}");
+    }
+
+    #[test]
+    fn a_closed_terminal_is_never_read() {
+        let is_read = |_| -> io::Result<bool> { panic!("the terminal is closed") };
+        let closed = |_| anyhow::bail!("The terminal has been closed");
+        assert!(has_event(Duration::from_millis(100), closed, is_read).is_err());
+    }
 
     #[test]
     fn test_quit_keys() {
