@@ -857,10 +857,7 @@ fn record_host_identities(
         lines +=
             &super::hostkey_rotation::host_key_lines(&[name], server_public_key, hash_known_hosts)?;
     }
-    if !append_lines(known_hosts_path, lines.as_bytes(), since)? {
-        return Ok(false);
-    }
-    Ok(true)
+    append_lines(known_hosts_path, lines.as_bytes(), since)
 }
 
 fn tell_about_new_identities(identities: &[(&str, u16)], server_public_key: &PublicKey) {
