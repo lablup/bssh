@@ -670,6 +670,30 @@ async fn ctrl_c_in_interactive_types_nothing_into_the_remote_program() {
     }
 }
 
+/// Before the prompt with `{pwd}`, bssh waits a moment for the shells to tell it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_counts_while_the_directory_is_unknown() {
+    let Some(site) = Site::with_options(|_| "ForceCommand cat > /dev/null".into()) else {
+        return;
+    };
+    for (_, hosts) in SESSIONS {
+        let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+        client.args(hosts);
+        client.args(["interactive", "--prompt-format", "{pwd}> "]);
+        let replies = vec![
+            ("to quit.", Reply::Type("\x03")),
+            (HINT, Reply::Type("")),
+            (PROMPT, Reply::Type("\x04")),
+        ];
+        let output = site
+            .work
+            .run_program_in_shell(terminal::RUN_CLIENT, client, replies)
+            .await;
+        assert!(output.contains("status=0\r\n"), "{output}");
+        assert!(echoes(&output), "{output}");
+    }
+}
+
 /// The process ends with `exit` then. A shell would take over what it leaves behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_output_does_not_take_ctrl_c_from_the_shell() {

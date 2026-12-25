@@ -49,8 +49,14 @@ impl InteractiveCommand {
         let has_custom_prompt = !self.prompt_format.is_empty();
         let shows_directory =
             lines.is_at_terminal() && has_custom_prompt && self.prompt_format.contains("{pwd}");
-        if shows_directory {
-            self.await_directories(&mut sessions, &screen).await;
+        if shows_directory
+            && self
+                .await_directories(&mut sessions, &mut lines, &screen)
+                .await
+        {
+            // The terminal has shown the key.
+            crate::outln!("");
+            lines.handle_ctrl_c(&sessions).await;
         }
 
         // Main interactive loop
@@ -272,14 +278,14 @@ impl InteractiveCommand {
                     if !lines.is_at_terminal() {
                         continue;
                     }
-                    if shows_directory {
-                        self.await_directories(&mut sessions, &screen).await;
-                    }
+                    let mut has_pressed_key = shows_directory
+                        && self
+                            .await_directories(&mut sessions, &mut lines, &screen)
+                            .await;
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
-                    let mut has_pressed_key = false;
-                    loop {
+                    while !has_pressed_key {
                         let mut has_output = false;
                         let read = async {
                             for session in &mut sessions {
@@ -294,10 +300,7 @@ impl InteractiveCommand {
                         };
                         tokio::select! {
                             () = &mut output_timeout => break,
-                            () = lines.ctrl_c() => {
-                                has_pressed_key = true;
-                                break;
-                            }
+                            () = lines.ctrl_c() => has_pressed_key = true,
                             () = read => {}
                         }
                         if !has_output {
@@ -367,8 +370,14 @@ impl InteractiveCommand {
     }
 
     /// Show what the shells print, until each has told its directory. One that is
-    /// busy keeps the last known one.
-    async fn await_directories(&self, sessions: &mut [NodeSession], screen: &Screen) {
+    /// busy keeps the last known one. Returns whether Ctrl+C was pressed, which ends
+    /// this at once.
+    async fn await_directories(
+        &self,
+        sessions: &mut [NodeSession],
+        lines: &mut LineReader,
+        screen: &Screen,
+    ) -> bool {
         let shells = sessions.iter_mut().map(|session| async move {
             while session.is_connected && session.directory.is_awaited() {
                 if let Ok(Some(output)) = session.read_output().await {
@@ -377,8 +386,9 @@ impl InteractiveCommand {
             }
         });
         tokio::select! {
-            () = interrupted() => {}
-            _ = tokio::time::timeout(WAIT_FOR_DIRECTORY, futures::future::join_all(shells)) => {}
+            () = interrupted() => false,
+            () = lines.ctrl_c() => true,
+            _ = tokio::time::timeout(WAIT_FOR_DIRECTORY, futures::future::join_all(shells)) => false,
         }
     }
 
