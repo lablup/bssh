@@ -68,6 +68,8 @@ struct EchoServer {
     /// The bytes that `print` could send.
     printed: Arc<AtomicUsize>,
     root: PathBuf,
+    /// The window of russh, if this is `None`.
+    window: Option<u32>,
     channel: Option<Arc<std::sync::Mutex<Option<Channel<Msg>>>>>,
 }
 
@@ -84,6 +86,9 @@ impl EchoServer {
         config.keys = vec![new_key()];
         if !methods.is_empty() {
             config.preferred.kex = methods.to_vec().into();
+        }
+        if let Some(window) = self.window {
+            config.window_size = window;
         }
         config.auth_rejection_time = Duration::ZERO;
         config.auth_rejection_time_initial = Some(Duration::ZERO);
@@ -365,16 +370,25 @@ async fn a_jump_host_passes_both_directions() {
     assert_eq!(status, Some(7));
 }
 
-/// A program may write everything before it reads. The answers that it leaves
-/// meanwhile alternate with what the server says about the input that it has taken.
+/// A program may write everything before it reads. Answers follow then after many
+/// messages of the server that it has taken input.
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_that_wait_do_not_stop_the_input() {
     // More than the pipe of the output holds, and less than a window.
     const FIRST: usize = 1_500_000;
     const SENT: usize = 60_000_000;
-    // Less than the server takes before it says so.
-    const STEP: usize = 100_000;
-    let (work, _server) = echo_host().await;
+    // The server says more than 100 times before each answer that it has taken input.
+    // An answer right after another one needs no place in the queue of the client.
+    const STEP: usize = 20_000_000;
+    let (work, _) = echo_host().await;
+    let server = EchoServer {
+        window: Some(200_000),
+        ..Default::default()
+    };
+    work.config(
+        &[("a", server.start().await)],
+        "    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {

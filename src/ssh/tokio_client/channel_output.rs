@@ -211,12 +211,13 @@ mod tests {
         (client, ChannelOutput::new(reader), writer)
     }
 
-    /// The program that sends does not read, and the server tells often that it has
-    /// taken something.
+    /// The program that sends does not read. Before each answer, the server tells more
+    /// often than the queue has places that it has taken something. An answer right
+    /// after another one would need no place.
     #[tokio::test]
     async fn input_goes_on_while_its_answers_wait() {
-        const PART: usize = 5000;
-        const PARTS: usize = 400;
+        const PART: usize = 200_000;
+        const PARTS: usize = 10;
         let (_client, mut output, writer) = start(
             |channel, _| {
                 Box::pin(async move {
