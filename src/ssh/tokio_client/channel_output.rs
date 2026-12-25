@@ -25,7 +25,7 @@
 use std::collections::VecDeque;
 use std::pin::pin;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use russh::{ChannelMsg, ChannelReadHalf};
 
 /// The places in the queue of a channel. The memory for them is taken only as
@@ -110,6 +110,14 @@ impl ChannelOutput {
         }
     }
 
+    /// Let `data` be the next message again.
+    pub(crate) fn put_back(&mut self, data: Bytes) {
+        if !data.is_empty() {
+            self.size += MESSAGE + data.len();
+            self.kept.push_front(Kept::Data(None, data.into()));
+        }
+    }
+
     fn keep(&mut self, message: ChannelMsg) {
         let (ext, data) = match message {
             ChannelMsg::Data { data } => (None, data),
@@ -136,7 +144,7 @@ impl ChannelOutput {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -151,7 +159,8 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(60);
 
     /// Runs this for each session.
-    type Program = fn(Channel<Msg>, server::Handle) -> futures::future::BoxFuture<'static, ()>;
+    pub(crate) type Program =
+        fn(Channel<Msg>, server::Handle) -> futures::future::BoxFuture<'static, ()>;
 
     struct Server(Program);
 
@@ -174,7 +183,7 @@ mod tests {
         }
     }
 
-    struct AnyServer;
+    pub(crate) struct AnyServer;
 
     impl client::Handler for AnyServer {
         type Error = russh::Error;
@@ -188,14 +197,10 @@ mod tests {
     }
 
     /// A session with `program`, and a queue with this many places.
-    async fn start(
+    pub(crate) async fn start(
         program: Program,
         places: usize,
-    ) -> (
-        Handle<AnyServer>,
-        ChannelOutput,
-        ChannelWriteHalf<client::Msg>,
-    ) {
+    ) -> (Handle<AnyServer>, Channel<client::Msg>) {
         let key = russh::keys::Algorithm::Ed25519;
         let mut config = server::Config::default();
         config.keys = vec![russh::keys::PrivateKey::random(&mut rand::rng(), key).unwrap()];
@@ -207,7 +212,20 @@ mod tests {
         let connect = client::connect_stream(Arc::new(config), near, AnyServer);
         let mut client = connect.await.unwrap();
         assert!(client.authenticate_none("tester").await.unwrap().success());
-        let (reader, writer) = client.channel_open_session().await.unwrap().split();
+        let channel = client.channel_open_session().await.unwrap();
+        (client, channel)
+    }
+
+    async fn start_session(
+        program: Program,
+        places: usize,
+    ) -> (
+        Handle<AnyServer>,
+        ChannelOutput,
+        ChannelWriteHalf<client::Msg>,
+    ) {
+        let (client, channel) = start(program, places).await;
+        let (reader, writer) = channel.split();
         (client, ChannelOutput::new(reader), writer)
     }
 
@@ -218,7 +236,7 @@ mod tests {
     async fn input_goes_on_while_its_answers_wait() {
         const PART: usize = 200_000;
         const PARTS: usize = 10;
-        let (_client, mut output, writer) = start(
+        let (_client, mut output, writer) = start_session(
             |channel, _| {
                 Box::pin(async move {
                     let mut stream = channel.into_stream();
@@ -249,7 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn everything_stays_in_order() {
-        let (_client, mut output, _writer) = start(
+        let (_client, mut output, _writer) = start_session(
             |channel, handle| {
                 Box::pin(async move {
                     let id = channel.id();
@@ -307,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn only_so_much_is_kept() {
         const MESSAGES: u32 = 20_000;
-        let (_client, mut output, _writer) = start(
+        let (_client, mut output, _writer) = start_session(
             |channel, handle| {
                 Box::pin(async move {
                     for number in 0..MESSAGES {

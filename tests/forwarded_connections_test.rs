@@ -436,3 +436,60 @@ async fn forwardings_carry_much_in_both_directions() {
     let result = tokio::time::timeout(Duration::from_secs(120), all).await;
     result.expect("they stop");
 }
+
+/// Nobody listens at the target. The program at the other end is told so, instead of
+/// waiting for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_forwarding_without_a_target_ends_its_connections() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let [closed, to_port, to_socket, dynamic] = [(); 4].map(|()| unused_port());
+    let _client = Client::start(
+        &setup.work,
+        &[
+            &["-N", "-R", &format!("{to_port}:127.0.0.1:{closed}")][..],
+            &["-R", &format!("{to_socket}:{}", setup.path("missing"))],
+            &["-R", &dynamic.to_string(), "here"],
+        ]
+        .concat(),
+    );
+    let ports = [to_port, to_socket, dynamic];
+    wait_until(|| !ports.into_iter().any(is_free)).await;
+    for port in ports {
+        let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream.write_all(b"no SOCKS\n").await.unwrap();
+        let mut received = Vec::new();
+        let end = tokio::time::timeout(LIMIT, stream.read_to_end(&mut received)).await;
+        // It may be a reset.
+        let _ = end.unwrap_or_else(|_| panic!("the connection to {port} stays open"));
+        assert!(received.is_empty(), "{received:?}");
+    }
+}
+
+/// A client that sends its request, its data and its end at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_socks_client_need_not_wait_for_answers() {
+    let Some(setup) = Setup::without_master() else {
+        return;
+    };
+    let dynamic = unused_port();
+    let _client = Client::start(&setup.work, &["-N", "-R", &dynamic.to_string(), "here"]);
+    wait_until(|| !is_free(dynamic)).await;
+    let [high, low] = start_echo().to_be_bytes();
+    let socks5 = [&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, high, low][..], b"data"].concat();
+    let socks4 = [&[4, 1, high, low, 127, 0, 0, 1, 0][..], b"data"].concat();
+    for (request, answer_length) in [(socks5, 12), (socks4, 8)] {
+        let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, dynamic))
+            .await
+            .unwrap();
+        stream.write_all(&request).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        let end = tokio::time::timeout(LIMIT, stream.read_to_end(&mut received)).await;
+        end.expect("it stops").unwrap();
+        assert_eq!(received.get(answer_length..), Some(&b"data"[..]));
+    }
+}
