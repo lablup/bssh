@@ -37,8 +37,8 @@ multi-node session environments.
 
 .SS SSH-Compatible Options
 .PP
-The following seven short options use their OpenSSH meanings in the 3.0
-command-line contract. Scripts that used the former bssh meanings must migrate
+The short options \-N, \-f, \-C, \-A, \-S, \-k and \-b have their OpenSSH meanings
+since version 3.0. Scripts that used the former bssh meanings must migrate
 to the long options documented under Multi-Server Options. See
 .BR docs/openssh-short-flags-migration.md .
 
@@ -1083,7 +1083,7 @@ Prompt for the lines that bssh reads, with the variables {node} (user and host),
 .IP "\-\-history\-file PATH"
 History file path for command history (default: ~/.bssh_history). It is for the lines that bssh reads, as the prompt is
 .IP "\-\-work\-dir DIR"
-Initial working directory on remote hosts
+Initial working directory on remote hosts. bssh sends a cd with this text to each shell as its first line, so names with spaces need quotes for the remote shell
 .PP
 Interactive mode settings can be configured globally or per-cluster in the configuration file.
 CLI arguments override configuration file settings, and a cluster only overrides the global settings that it has itself.
@@ -1911,7 +1911,7 @@ Example:
 Specifies the maximum amount of data that may be transmitted or received before the session key
 is renegotiated, optionally followed by a maximum amount of time that may pass.
 Format: "data [time]" where data can use K, M, or G suffixes for kilobytes, megabytes, or gigabytes.
-Time can use s, m, h, d, or w suffixes. Default is "default none" (no rekeying based on data or time).
+Time can use s, m, h, d, or w suffixes. Default is "default none": after 1 gigabyte in one direction, and no limit of time. A higher limit of data counts as 1 gigabyte, with a warning.
 .br
 Example:
 .I RekeyLimit 1G 1h
@@ -2870,7 +2870,7 @@ The colors for the names of nodes in the output are black, red, green, yellow, b
 uses different exit code strategies depending on command-line flags.
 
 .SS Default Behavior
-Returns the exit code from the main rank (rank 0 or first node).
+Returns the exit code from the main rank (see Main Rank Detection under NOTES).
 This matches standard MPI tool behavior (mpirun, srun, mpiexec).
 
 .TP
@@ -3307,7 +3307,11 @@ With
 .B BACKENDAI_CLUSTER_HOST
 names, which is the current one
 .IP 2. 4
-First node in the list. In a session of Backend.AI, this is the main one
+In another container of such a session, the node
+.BR main1 ,
+as Backend.AI names the main one
+.IP 3. 4
+First node in the list
 .RE
 
 .SS Waiting for Questions of Other Hosts

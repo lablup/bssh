@@ -734,7 +734,8 @@ ssh_config의 `HostName` 별칭을 적용하고 `-4`, `-6`, `AddressFamily`에 �
 
 By default, bssh returns the main rank's exit code, matching MPI-oriented
 tools such as `mpirun`, `srun`, and `mpiexec`. Choose an explicit strategy
-when a workflow must account for every node.
+when a workflow must account for every node. In a multi-node session of
+Backend.AI, the main rank is the main container, and otherwise the first node.
 
 | Strategy | Behavior | Use case |
 |----------|----------|----------|
@@ -1646,6 +1647,8 @@ Options:
   -2                                      Use version 2 of the protocol (always so)
   -k                                      Disable GSSAPI credential delegation
   -b <BIND_ADDRESS>                       Bind to a local source address
+  -4, --ipv4                              Use IPv4 addresses only
+  -6, --ipv6                              Use IPv6 addresses only
   -J, --jump-host <JUMP_HOSTS>            Jump hosts: [user@]host[:port],... (else ssh_config, else local user and port 22)
   -L, --local-forward <SPEC>              Local port forwarding [bind_address:]port:host:hostport
   -R, --remote-forward <SPEC>             Remote port forwarding [bind_address:]port:host:hostport
@@ -1776,6 +1779,8 @@ clusters:
 A cluster only overrides the settings that its `interactive` block has.
 
 The prompt format is for the lines that bssh reads. `{node}` is the user and the host, and `{pwd}` is the directory of the remote shell, also after `cd`. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. Control characters in the values are escaped. With one host at a terminal, the remote shell shows its own prompt.
+
+For `work_dir` and `--work-dir`, bssh sends a `cd` with this text to each shell as its first line, so names with spaces need quotes for the remote shell.
 
 With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 

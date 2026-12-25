@@ -58,7 +58,14 @@ pub fn identify_main_rank(nodes: &[Node]) -> Option<usize> {
  }
  }
 
- // 2. Fallback: First node is main rank (standard convention)
+ // 2. The main container of the session, seen from another one
+ if env::var_os("BACKENDAI_CLUSTER_HOSTS").is_some {
+ if let Some(idx) = nodes.iter.position(|n| n.host == "main1") {
+ return Some(idx);
+ }
+ }
+
+ // 3. Fallback: First node is main rank (standard convention)
  if !nodes.is_empty {
  Some(0)
  } else {
@@ -69,7 +76,10 @@ pub fn identify_main_rank(nodes: &[Node]) -> Option<usize> {
 
 **Detection Priority**:
 1. `BACKENDAI_CLUSTER_ROLE=main` + `BACKENDAI_CLUSTER_HOST` match
-2. First node in the node list (index 0)
+2. In another container of a Backend.AI session, the node `main1`
+3. First node in the node list (index 0)
+
+`BACKENDAI_CLUSTER_ROLE` and `BACKENDAI_CLUSTER_HOST` describe the container that bssh runs in, so in a container with another role they do not name the main rank. Backend.AI names each container after its role and its number in this role, and a session has one container with the role `main`. The place of `main1` in `BACKENDAI_CLUSTER_HOSTS` is not fixed.
 
 **Backend.AI Integration**: Automatic detection in multi-node sessions without configuration.
 
