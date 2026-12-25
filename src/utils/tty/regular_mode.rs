@@ -118,6 +118,8 @@ mod tests {
         }
         let output = test.output().unwrap();
         assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(output.contains("1 passed"), "{output}");
     }
 
     fn check_child_process() {
