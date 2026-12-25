@@ -46,6 +46,18 @@ fn is_empty(directory: &Path) -> bool {
     std::fs::read_dir(directory).unwrap().next().is_none()
 }
 
+/// The most memory that a process has needed so far. `None` outside of Linux, where
+/// `wait4` tells it. On Linux, that includes what this process had when it started
+/// the other one, and the expected outputs of other tests are large.
+fn peak_memory(pid: u32) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let kilobytes: usize = peak.trim().strip_suffix(" kB")?.parse().ok()?;
+    Some(kilobytes * 1024)
+}
+
 /// The most memory that a client needed until its end, in bytes, its exit code and
 /// its standard output.
 // `wait4` waits instead of the standard library.
@@ -63,7 +75,9 @@ async fn run_and_measure(work: &Workspace, args: &[&str]) -> (usize, Option<i32>
             text
         });
         let start = Instant::now();
+        let mut most = 0;
         loop {
+            most = most.max(peak_memory(client.id()).unwrap_or(0));
             let mut status = 0;
             // SAFETY: a structure of numbers, for which all zeros are valid.
             let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -77,13 +91,11 @@ async fn run_and_measure(work: &Workspace, args: &[&str]) -> (usize, Option<i32>
                 )
             };
             if ended != 0 {
-                let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+                if !cfg!(target_os = "linux") {
+                    most = usage.ru_maxrss as usize;
+                }
                 let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-                return (
-                    usage.ru_maxrss as usize * unit,
-                    code,
-                    reader.join().unwrap(),
-                );
+                return (most, code, reader.join().unwrap());
             }
             if start.elapsed() > 2 * LIMIT {
                 client.kill().unwrap();
