@@ -55,6 +55,8 @@ pub struct FileTransferParams<'a> {
     pub connect_timeout: Option<u64>,
     /// `--batch`: the first Ctrl+C ends the transfer instead of reporting on it.
     pub batch: bool,
+    /// Print only errors and warnings.
+    pub quiet: bool,
 }
 
 impl FileTransferParams<'_> {
@@ -206,6 +208,8 @@ struct Progress {
     results: Vec<Vec<Option<Result<()>>>>,
     /// Hosts with directories that did not get their modes.
     mode_errors: Vec<(usize, anyhow::Error)>,
+    /// Show only what failed.
+    quiet: bool,
 }
 
 impl Progress {
@@ -215,6 +219,7 @@ impl Progress {
         files: Arc<Vec<(PathBuf, String)>>,
         events: UnboundedReceiver<(usize, UploadEvent)>,
         are_ready: bool,
+        quiet: bool,
     ) -> Self {
         let none = || nodes.iter().map(|_| None).collect();
         Self {
@@ -224,6 +229,7 @@ impl Progress {
             files,
             events,
             mode_errors: Vec::new(),
+            quiet,
         }
     }
 
@@ -266,10 +272,21 @@ impl Progress {
             self.files.len()
         };
         for file in 0..=count {
-            let next = (file < count).then(|| self.files[file].clone());
+            let quiet = self.quiet;
+            // Without all headers, a failure still tells its file.
+            let failed_file = file
+                .checked_sub(1)
+                .filter(|_| quiet && summaries.iter().any(|summary| !summary.is_success()))
+                .map(|file| self.files[file].clone());
+            let next = (file < count && !quiet).then(|| self.files[file].clone());
             stdout::print_meanwhile(move || {
+                if let Some((file, remote_path)) = failed_file {
+                    print_header(&file, &remote_path);
+                }
                 for summary in summaries {
-                    summary.print_summary();
+                    if !quiet || !summary.is_success() {
+                        summary.print_summary();
+                    }
                 }
                 if let Some((file, remote_path)) = next {
                     print_header(&file, &remote_path);
@@ -402,30 +419,31 @@ pub async fn upload_file(
     }
     stdout::go_on_when_closed();
 
-    // Display upload summary
-    crate::outln!(
-        "\n{} {} {} file(s) to {} nodes {}",
-        "▶".cyan(),
-        "Uploading".cyan().bold(),
-        files.len().to_string().yellow(),
-        params.nodes.len().to_string().yellow(),
-        "(SFTP)".dimmed()
-    );
-    for file in &files {
-        let size = std::fs::metadata(file)
-            .map_or_else(|_| "unknown".to_string(), |m| format_bytes(m.len()));
+    if !params.quiet {
         crate::outln!(
-            "  {} {} ({})",
-            "•".dimmed(),
-            escape_path(file),
-            size.yellow()
+            "\n{} {} {} file(s) to {} nodes {}",
+            "▶".cyan(),
+            "Uploading".cyan().bold(),
+            files.len().to_string().yellow(),
+            params.nodes.len().to_string().yellow(),
+            "(SFTP)".dimmed()
+        );
+        for file in &files {
+            let size = std::fs::metadata(file)
+                .map_or_else(|_| "unknown".to_string(), |m| format_bytes(m.len()));
+            crate::outln!(
+                "  {} {} ({})",
+                "•".dimmed(),
+                escape_path(file),
+                size.yellow()
+            );
+        }
+        crate::outln!(
+            "{} {}\n",
+            "Destination:".bold(),
+            validated_destination.green()
         );
     }
-    crate::outln!(
-        "{} {}\n",
-        "Destination:".bold(),
-        validated_destination.green()
-    );
 
     // Covers all files, so that a press between two of them is not lost.
     let mut ctrl_c = CtrlC::listen(params.batch)?;
@@ -445,14 +463,23 @@ pub async fn upload_file(
     })?;
     let show = async |events| {
         let (nodes, files) = (params.nodes.clone(), Arc::clone(&files));
-        Progress::new(nodes, files, events, are_ready).show().await
+        Progress::new(nodes, files, events, are_ready, params.quiet)
+            .show()
+            .await
     };
     let (success, failed) = hosts.finish("uploads", &mut ctrl_c, show).await;
 
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_transfer_summary(params.nodes.len(), files.len(), success, failed)
-    );
+    if !params.quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_transfer_summary(
+                params.nodes.len(),
+                files.len(),
+                success,
+                failed
+            )
+        );
+    }
     stdout::finish();
 
     if failed > 0 {

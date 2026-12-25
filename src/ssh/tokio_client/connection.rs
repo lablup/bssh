@@ -254,6 +254,9 @@ pub struct SshConnectionConfig {
     /// that is new to the files of the jump host must not contradict them.
     pub destination_host_key_options: Option<DestinationHostKeyOptions>,
 
+    /// How much a server may send on a channel before it is read, in bytes.
+    pub(crate) receive_window: u32,
+
     /// The only server that may answer, for a connection that takes the place of an
     /// earlier one.
     pub(crate) same_server: Option<ServerIdentity>,
@@ -307,6 +310,7 @@ impl Default for SshConnectionConfig {
             forwarding_plan: ForwardingPlan::default(),
             rekey_limit: RekeyLimit::default(),
             destination_host_key_options: None,
+            receive_window: 2 * 1024 * 1024,
             same_server: None,
             evaluation_error: None,
         }
@@ -1613,6 +1617,7 @@ impl SshConnectionConfig {
             .map(|seconds| Duration::from_secs(seconds.min(MAX_KEEPALIVE_INTERVAL)));
         config.keepalive_max = self.keepalive_max;
         config.inactivity_timeout = None;
+        config.window_size = self.receive_window;
         config.preferred = preferred;
         config
     }

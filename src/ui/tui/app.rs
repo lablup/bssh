@@ -103,7 +103,7 @@ impl TuiApp {
         let mut has_changes = false;
 
         for (idx, stream) in streams.iter().enumerate() {
-            let new_sizes = (stream.stdout().len(), stream.stderr().len());
+            let new_sizes = stream.received();
 
             if let Some(&old_sizes) = self.last_data_sizes.get(&idx) {
                 if old_sizes != new_sizes {

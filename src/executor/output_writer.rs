@@ -175,7 +175,7 @@ impl OutputWriter {
     }
 
     /// Note that a part of the output could not be stored where it belongs.
-    pub(super) fn set_failed(&self) {
+    pub(crate) fn set_failed(&self) {
         self.state.failed.store(true, Ordering::Release);
     }
 

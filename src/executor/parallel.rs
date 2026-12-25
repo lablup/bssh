@@ -22,15 +22,18 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
 use crate::commands::error_format::format_connection_error;
+use crate::commands::exec::shown_command;
 use crate::diagnosticln as eprintln;
 use crate::node::Node;
 use crate::pty::SilentTerminal;
 use crate::security::{Password, SudoPassword};
+use crate::ssh::client::{ArrivedOutput, CommandResult};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::{
     AddressFamily, CommandOutput, SshConnectionConfig, SshConnectionConfigResolver,
 };
 use crate::ssh::{CliTtyMode, SessionPolicy, SshConfig};
+use crate::utils::output::OutputFiles;
 use crate::utils::progress::new_multi_progress;
 
 use super::connection_manager::ExecutionConfig;
@@ -39,18 +42,29 @@ use super::execution_strategy::{
     create_progress_style, execute_command_task, setup_progress_bar, upload_file_task,
 };
 use super::fail_fast::FailFast;
+use super::host_output::{HostOutput, TempFile};
 use super::output_handlers::{AbortOnDrop, prepare_output_dir};
 use super::output_mode::OutputMode;
 use super::output_writer::{OutputWriter, WhenClosed};
 use super::rank_detector::RankDetector;
 use super::result_types::{ExecutionResult, UploadResult};
 use super::stream_manager::ExecutionStatus;
+use super::transfer::no_result;
+
+/// What a server may send for a command before it is read, which is also the most
+/// that waits in memory while the reader of the output is slow. The largest one is
+/// that of OpenSSH, and the others together are still enough for a fast network.
+const ALL_WINDOWS: usize = 64 * 1024 * 1024;
+const MIN_WINDOW: usize = 256 * 1024;
+const MAX_WINDOW: usize = 2 * 1024 * 1024;
 
 /// The end of a run on all hosts.
 #[derive(Default)]
 pub(crate) struct Execution {
     /// In the order of the hosts.
     pub(crate) results: Vec<ExecutionResult>,
+    /// What each host has printed, in normal mode. The results do not have it.
+    pub(crate) outputs: Vec<HostOutput>,
     /// The place of the host whose failure ended the others (`--fail-fast`).
     pub(crate) first_failure: Option<usize>,
 }
@@ -339,17 +353,47 @@ impl ParallelExecutor {
         self.ssh_connection_config_resolver.resolve_for_node(node)
     }
 
-    /// Execute a command on all nodes in parallel.
+    /// Execute a command on all nodes in parallel. The results have everything that
+    /// the nodes print, in memory.
     pub async fn execute(&self, command: &str) -> Result<Vec<ExecutionResult>> {
         let mut ctrl_c = CtrlC::listen_for_command(self.batch, self.nodes.len())?;
-        let execution = self.execute_until_interrupted(command, &mut ctrl_c).await?;
-        Ok(execution.results)
+        self.execute_in_memory(command, &mut ctrl_c).await
     }
 
-    /// [`Self::execute`] as one of several steps that share a listener.
+    async fn execute_in_memory(
+        &self,
+        command: &str,
+        ctrl_c: &mut CtrlC,
+    ) -> Result<Vec<ExecutionResult>> {
+        let Execution {
+            mut results,
+            outputs,
+            ..
+        } = self
+            .execute_until_interrupted(command, None, ctrl_c)
+            .await?;
+        for (result, output) in results.iter_mut().zip(outputs) {
+            let (output, stderr) = output.into_buffers();
+            let arrived = ArrivedOutput { output, stderr };
+            result.result = match std::mem::replace(&mut result.result, Err(no_result())) {
+                Ok(command) => Ok(CommandResult {
+                    output: arrived.output,
+                    stderr: arrived.stderr,
+                    ..command
+                }),
+                Err(error) if arrived.output.is_empty() && arrived.stderr.is_empty() => Err(error),
+                Err(error) => Err(error.context(arrived)),
+            };
+        }
+        Ok(results)
+    }
+
+    /// [`Self::execute`] as one of several steps that share a listener. The output
+    /// that is too much for the memory goes to `file`.
     pub(crate) async fn execute_until_interrupted(
         &self,
         command: &str,
+        file: Option<Arc<TempFile>>,
         ctrl_c: &mut CtrlC,
     ) -> Result<Execution> {
         let fail_fast = self.new_fail_fast();
@@ -379,10 +423,11 @@ impl ParallelExecutor {
                 let ssh_password = self.ssh_password.clone();
                 let semaphore = Arc::clone(&semaphore);
                 let pb = setup_progress_bar(&multi_progress, &node, style.clone(), "Connecting...");
+                let output = HostOutput::new(file.clone());
 
                 let ssh_config_ref = self.ssh_config.clone();
                 let ssh_connection_config_resolver = self.ssh_connection_config_resolver.clone();
-                let ssh_connection_config = self.connection_config_for_node(&node);
+                let ssh_connection_config = self.command_connection_config_for_node(&node);
 
                 tokio::spawn(async move {
                     let config = ExecutionConfig {
@@ -403,18 +448,43 @@ impl ParallelExecutor {
                         ssh_connection_config_resolver: Some(&ssh_connection_config_resolver),
                     };
 
-                    execute_command_task(node, command, config, semaphore, turn, pb).await
+                    execute_command_task(node, command, config, semaphore, turn, pb, output).await
                 })
             })
             .collect();
 
         let jobs = Jobs::new("jobs", &tasks);
         let results = fail_fast.run_all(join_all(tasks), |message| eprintln!("\n{message}"));
-        let results = ctrl_c.wait_for(results, &jobs).await;
+        let ended = ctrl_c.wait_for(results, &jobs).await;
+        let mut results = Vec::with_capacity(ended.len());
+        let mut outputs = Vec::with_capacity(ended.len());
+        for host in ended {
+            let (result, output) = match host {
+                Ok((result, output)) => (Ok(result), output),
+                Err(error) => (Err(error), HostOutput::default()),
+            };
+            results.push(result);
+            outputs.push(output);
+        }
         Ok(Execution {
             results: self.collect_results(results)?,
+            outputs,
             first_failure: fail_fast.first_failure(),
         })
+    }
+
+    fn hosts_at_a_time(&self) -> usize {
+        self.nodes.len().min(self.max_parallel).max(1)
+    }
+
+    /// [`Self::connection_config_for_node`] for a command. The more hosts there are
+    /// at a time, the less each may send before its output is read.
+    fn command_connection_config_for_node(&self, node: &Node) -> SshConnectionConfig {
+        let window = (ALL_WINDOWS / self.hosts_at_a_time()).clamp(MIN_WINDOW, MAX_WINDOW);
+        SshConnectionConfig {
+            receive_window: window as u32,
+            ..self.connection_config_for_node(node)
+        }
     }
 
     /// The session policy of `node`, which needs an ssh_config.
@@ -605,6 +675,8 @@ impl ParallelExecutor {
     /// - Stream: Real-time with [node] prefixes
     /// - File: Save per-node output to files
     ///
+    /// Only in Normal mode, the results have the output.
+    ///
     /// # Arguments
     /// * `command` - The command to execute
     /// * `output_mode` - How to handle output (Normal/Stream/File)
@@ -621,6 +693,10 @@ impl ParallelExecutor {
         command: &str,
         output_mode: OutputMode,
     ) -> Result<Vec<ExecutionResult>> {
+        if output_mode.is_normal() {
+            let _silent = self.silence_terminal(command, &output_mode)?;
+            return self.execute(command).await;
+        }
         let output = OutputWriter::new(WhenClosed::of(&output_mode))?;
         let mut ctrl_c = None;
         let Execution { results, .. } = self
@@ -644,17 +720,24 @@ impl ParallelExecutor {
         let _silent = self.silence_terminal(command, output_mode)?;
         if output_mode.is_normal() {
             let ctrl_c = ctrl_c.insert(CtrlC::listen_for_command(self.batch, self.nodes.len())?);
-            return self.execute_until_interrupted(command, ctrl_c).await;
+            let file = Arc::new(TempFile::from_environment());
+            return self
+                .execute_until_interrupted(command, Some(file), ctrl_c)
+                .await;
         }
         // Without a stream, the modes below would wait for the end of one forever.
         if self.nodes.is_empty() {
             return Ok(Execution::default());
         }
-        if let Some(output_dir) = output_mode.output_dir() {
-            prepare_output_dir(output_dir).await?;
-        }
+        let files = match output_mode.output_dir() {
+            Some(output_dir) => {
+                prepare_output_dir(output_dir).await?;
+                Some(OutputFiles::create(output_dir, shown_command(command), &self.nodes).await)
+            }
+            None => None,
+        };
 
-        use super::stream_manager::{CHANNEL, MultiNodeStreamManager, TUI_CHANNEL};
+        use super::stream_manager::{MultiNodeStreamManager, TUI_CHANNEL, channel_capacity};
         use crate::ssh::SshClient;
         use crate::ssh::client::ConnectionConfig;
         use tokio::sync::mpsc;
@@ -672,7 +755,11 @@ impl ParallelExecutor {
         }
 
         // Spawn tasks for each node with streaming
-        let capacity = if is_tui { TUI_CHANNEL } else { CHANNEL };
+        let capacity = if is_tui {
+            TUI_CHANNEL
+        } else {
+            channel_capacity(self.hosts_at_a_time())
+        };
         for (index, node) in self.nodes.iter().enumerate() {
             let (tx, rx) = mpsc::channel(capacity);
             let end = Arc::new(OnceLock::new());
@@ -694,7 +781,7 @@ impl ParallelExecutor {
             let ssh_password = self.ssh_password.clone();
             let semaphore = Arc::clone(&semaphore);
             let ssh_connection_config_resolver = self.ssh_connection_config_resolver.clone();
-            let ssh_connection_config = self.connection_config_for_node(node);
+            let ssh_connection_config = self.command_connection_config_for_node(node);
             let session_policy = self.session_policy_for(node, &command, &ssh_connection_config);
 
             let handle = tokio::spawn(async move {
@@ -792,17 +879,9 @@ impl ParallelExecutor {
 
         let _abort = AbortOnDrop::new(&handles);
         let results = if let Some(ctrl_c) = ctrl_c.as_mut() {
-            if let Some(output_dir) = output_mode.output_dir() {
-                self.handle_file_mode(
-                    &mut manager,
-                    handles,
-                    output_dir,
-                    command,
-                    &fail_fast,
-                    output,
-                    ctrl_c,
-                )
-                .await?
+            if let Some(files) = files {
+                self.handle_file_mode(&mut manager, handles, files, &fail_fast, output, ctrl_c)
+                    .await?
             } else {
                 let style = output_mode.line_style();
                 self.handle_stream_mode(&mut manager, handles, style, &fail_fast, output, ctrl_c)
@@ -814,6 +893,7 @@ impl ParallelExecutor {
         };
         Ok(Execution {
             results,
+            outputs: Vec::new(),
             first_failure: fail_fast.first_failure(),
         })
     }

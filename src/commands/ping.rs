@@ -123,12 +123,13 @@ pub async fn ping_nodes(
         ssh_password,
         ssh_connection_config_resolver,
         false,
+        false,
     )
     .await
 }
 
 /// Test connectivity to every node. With `batch`, the first Ctrl+C ends the
-/// process.
+/// process, and with `quiet`, only the hosts that cannot be reached are shown.
 ///
 /// `ssh_connection_config_resolver` carries the keepalive, compression, and
 /// address family sources so every ping target resolves settings against its
@@ -152,11 +153,14 @@ pub async fn ping_nodes_with_batch_mode(
     ssh_password: Option<Arc<Password>>,
     ssh_connection_config_resolver: SshConnectionConfigResolver,
     batch: bool,
+    quiet: bool,
 ) -> Result<PingOutcome> {
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_command_header("ping", nodes.len())
-    );
+    if !quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_command_header("ping", nodes.len())
+        );
+    }
 
     let key_path = key_path.map(|p| p.to_string_lossy().to_string());
 
@@ -186,10 +190,15 @@ pub async fn ping_nodes_with_batch_mode(
     let results = executor.execute("true").await?;
     let outcome = PingOutcome::from_results(&results);
 
-    crate::outln!("\n{} {}\n", "▶".cyan(), "Connection Test Results".bold());
+    if !quiet {
+        crate::outln!("\n{} {}\n", "▶".cyan(), "Connection Test Results".bold());
+    }
 
     for result in &results {
         if result.is_success() {
+            if quiet {
+                continue;
+            }
             crate::outln!(
                 "  {} {} - {}",
                 "●".green(),
@@ -218,10 +227,12 @@ pub async fn ping_nodes_with_batch_mode(
         }
     }
 
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_summary(outcome.total, outcome.succeeded, outcome.failed)
-    );
+    if !quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_summary(outcome.total, outcome.succeeded, outcome.failed)
+        );
+    }
 
     Ok(outcome)
 }

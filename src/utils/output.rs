@@ -13,17 +13,19 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use tokio::fs;
 
 use crate::commands::error_format::format_connection_error;
 use crate::executor::{ExecutionResult, StdoutClosed};
 use crate::node::Node;
-use crate::ssh::client::CommandResult;
+use crate::ssh::client::{ArrivedOutput, CommandResult};
 use crate::ui::Colorize;
 
 /// The longest start of a file name. With a number, the time and the kind, the
@@ -34,19 +36,12 @@ const MAX_NAME: usize = 200;
 /// than this do not end within a second.
 const MAX_NUMBER: usize = 1000;
 
-/// What [`save_outputs`] did.
+/// What is saved at the end of a run.
 pub(crate) struct SavedOutputs {
     /// Names the files, for standard output.
     pub(crate) report: String,
-    /// Why files are missing.
+    /// Why files are missing or incomplete.
     pub(crate) errors: Vec<anyhow::Error>,
-}
-
-/// What a host without an exit status printed, for which its result has no place.
-#[derive(Default)]
-pub(crate) struct PartialOutput {
-    pub(crate) stdout: Vec<u8>,
-    pub(crate) stderr: Vec<u8>,
 }
 
 /// Save the output of every host and a summary to files in `output_dir`, and
@@ -60,7 +55,7 @@ pub async fn save_outputs_to_files(
     output_dir: &Path,
     command: &str,
 ) -> Result<()> {
-    let saved = save_outputs(results, &[], output_dir, command).await;
+    let saved = save_outputs_at(&now(), results, output_dir, command).await;
     let written = std::io::stdout().write_all(saved.report.as_bytes());
     if let Some(error) = saved.errors.into_iter().next() {
         return Err(error);
@@ -71,69 +66,55 @@ pub async fn save_outputs_to_files(
     })
 }
 
-/// [`save_outputs_to_files`] that leaves the report to the caller. `partial` is
-/// in the order of the `results` or empty, and only used for those that failed.
-pub(crate) async fn save_outputs(
-    results: &[ExecutionResult],
-    partial: &[PartialOutput],
-    output_dir: &Path,
-    command: &str,
-) -> SavedOutputs {
-    // Local time, as in the headers
-    let timestamp = jiff::ZonedDateTime::now()
-        .strftime("%Y%m%d_%H%M%S")
-        .to_string();
-    save_outputs_at(&timestamp, results, partial, output_dir, command).await
-}
-
-/// [`save_outputs`] with the time for the file names.
+/// [`save_outputs_to_files`] with the time for the file names, and without the
+/// report on standard output.
 async fn save_outputs_at(
     timestamp: &str,
     results: &[ExecutionResult],
-    partial: &[PartialOutput],
     output_dir: &Path,
     command: &str,
 ) -> SavedOutputs {
-    let mut files = Files {
-        output_dir,
-        command,
-        timestamp,
-        number: 1,
-        report: format!(
-            "\n{} {} {:?}\n\n",
-            "▶".cyan(),
-            "Saving outputs to".cyan(),
-            output_dir
-        ),
-        errors: Vec::new(),
-    };
-
-    if let Err(error) = fs::create_dir_all(output_dir)
+    if let Err(error) = tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("Failed to create output directory: {output_dir:?}"))
     {
-        files.errors.push(error);
-    } else {
-        let summary = files.save_summary(results).await;
-        let nothing = PartialOutput::default();
-        let nodes: Vec<_> = results.iter().map(|result| result.node.clone()).collect();
-        let names = local_names(&nodes, &[""]).into_iter().flatten();
-        for (index, (result, name)) in results.iter().zip(names).enumerate() {
-            let partial = partial.get(index).unwrap_or(&nothing);
-            files.save_host(result, partial, &name).await;
-        }
-        if let Some(path) = summary {
-            files.report.push_str(&format!(
-                "\n  {} {} {path:?}\n\n",
-                "●".blue(),
-                "Saved execution summary to".blue()
-            ));
-        }
+        return SavedOutputs {
+            report: report_title(output_dir),
+            errors: vec![error],
+        };
     }
-    SavedOutputs {
-        report: files.report,
-        errors: files.errors,
+    let nodes: Vec<_> = results.iter().map(|result| result.node.clone()).collect();
+    let mut files = OutputFiles::create_at(timestamp, output_dir, command, &nodes).await;
+    for (host, result) in results.iter().enumerate() {
+        let (status, stdout, stderr) = match &result.result {
+            Ok(command) => (
+                Some(command.exit_status),
+                &command.output[..],
+                &command.stderr[..],
+            ),
+            Err(error) => match error.downcast_ref::<ArrivedOutput>() {
+                Some(arrived) => (None, &arrived.output[..], &arrived.stderr[..]),
+                None => (None, &[][..], &[][..]),
+            },
+        };
+        files
+            .add(host, status, stdout.to_vec(), stderr.to_vec())
+            .await;
+        files.finish_host(host, &result.result).await;
     }
+    files.finish(results).await
+}
+
+/// Local time, as in the headers.
+fn now() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d_%H%M%S")
+        .to_string()
+}
+
+fn report_title(output_dir: &Path) -> String {
+    let title = "Saving outputs to".cyan();
+    format!("\n{} {title} {output_dir:?}\n\n", "▶".cyan())
 }
 
 /// `text` without what a file name cannot or should not contain, cut to `length`.
@@ -234,71 +215,243 @@ fn number_equal_names(hosts: &[String], goes_first: &[bool], files: &[&str]) -> 
     names
 }
 
-struct Files<'a> {
-    output_dir: &'a Path,
-    command: &'a str,
-    timestamp: &'a str,
+/// Stands in the header in place of the exit status until all output is in the
+/// file. It is as long as the longest status, so that this can replace it.
+const INCOMPLETE: &str = "# Incomplete: end missing\n";
+
+/// The files of a run on several hosts, which get the output while it arrives.
+///
+/// A file whose host has not ended with an exit status says so in its header, also
+/// if this process is killed.
+pub(crate) struct OutputFiles {
+    output_dir: PathBuf,
+    command: String,
+    timestamp: String,
     /// Follows the time in the file names unless it is 1. Another run may have
-    /// ended within the same second.
+    /// started within the same second.
     number: usize,
-    report: String,
+    summary: Option<(PathBuf, Arc<File>)>,
+    hosts: Vec<HostFiles>,
     errors: Vec<anyhow::Error>,
 }
 
-impl Files<'_> {
-    async fn save_host(&mut self, result: &ExecutionResult, partial: &PartialOutput, name: &str) {
-        let node = result.node.to_string().bold().to_string();
-        let command = result.result.as_ref().ok();
-        let (stdout, stderr) = match command {
-            Some(command) => (&command.output, &command.stderr),
-            None => (&partial.stdout, &partial.stderr),
+struct HostFiles {
+    node: Node,
+    /// The start of the file names.
+    name: String,
+    stdout: Option<Growing>,
+    stderr: Option<Growing>,
+    /// Names the files of a host that has ended.
+    report: String,
+    has_ended: bool,
+}
+
+/// A file to which more may be added.
+struct Growing {
+    path: PathBuf,
+    /// `None` after an error, which is reported only once.
+    file: Option<Arc<File>>,
+    /// The header says that the end is missing.
+    is_incomplete: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Stdout,
+    Stderr,
+}
+
+impl HostFiles {
+    fn slot(&mut self, kind: Kind) -> &mut Option<Growing> {
+        match kind {
+            Kind::Stdout => &mut self.stdout,
+            Kind::Stderr => &mut self.stderr,
+        }
+    }
+}
+
+impl OutputFiles {
+    /// Create the summary in `output_dir`, which has to exist. The other files
+    /// follow when there is something for them.
+    pub(crate) async fn create(output_dir: &Path, command: &str, nodes: &[Node]) -> Self {
+        Self::create_at(&now(), output_dir, command, nodes).await
+    }
+
+    async fn create_at(timestamp: &str, output_dir: &Path, command: &str, nodes: &[Node]) -> Self {
+        let names = local_names(nodes, &[""]).into_iter().flatten();
+        let hosts = nodes.iter().zip(names).map(|(node, name)| HostFiles {
+            node: node.clone(),
+            name,
+            stdout: None,
+            stderr: None,
+            report: String::new(),
+            has_ended: false,
+        });
+        let mut files = Self {
+            output_dir: output_dir.to_path_buf(),
+            command: command.to_string(),
+            timestamp: timestamp.to_string(),
+            number: 1,
+            summary: None,
+            hosts: hosts.collect(),
+            errors: Vec::new(),
         };
-        let header = self.header(result, command);
-        for (kind, bytes, mark) in [
-            ("stdout", stdout, "●".green()),
-            ("stderr", stderr, "●".yellow()),
-        ] {
+        // This comes first, because it also finds a number that no other run uses.
+        let text = format!("{}The run has not ended.\n", files.summary_title());
+        if let Some((path, file, number)) = files.create_file("summary", "txt", text.into()).await {
+            files.number = number;
+            files.summary = Some((path, file));
+        }
+        files
+    }
+
+    /// Append what has just arrived from the host at this place of the nodes.
+    pub(crate) async fn write(&mut self, host: usize, stdout: Vec<u8>, stderr: Vec<u8>) {
+        self.add(host, None, stdout, stderr).await;
+    }
+
+    /// [`Self::write`] with the exit status, if it is known already.
+    async fn add(&mut self, host: usize, status: Option<u32>, stdout: Vec<u8>, stderr: Vec<u8>) {
+        for (kind, bytes) in [(Kind::Stdout, stdout), (Kind::Stderr, stderr)] {
             if bytes.is_empty() {
                 continue;
             }
-            let content = [header.as_bytes(), bytes].concat();
-            if let Some((path, _)) = self.write(name, kind, content).await {
-                self.report
-                    .push_str(&format!("  {mark} Saved {kind} for {node} to {path:?}\n"));
-            }
-        }
-
-        if let Err(error) = &result.result {
-            let content = format!("{header}Error: {}\n", format_connection_error(error));
-            if let Some((path, _)) = self.write(name, "error", content.into()).await {
-                self.report.push_str(&format!(
-                    "  {} Saved error for {node} to {path:?}\n",
-                    "●".red()
-                ));
-            }
-        } else if stdout.is_empty() && stderr.is_empty() {
-            // Without output, a marker file shows that the command ended.
-            let content = format!("{header}Command produced no output.\n");
-            if self.write(name, "empty", content.into()).await.is_some() {
-                self.report.push_str(&format!(
-                    "  ✓ Command produced no output for {} (created marker file)\n",
-                    result.node
-                ));
+            match self.hosts[host].slot(kind) {
+                Some(growing) => {
+                    let Some(file) = growing.file.clone() else {
+                        continue;
+                    };
+                    if let Err(error) = blocking(move || (&*file).write_all(&bytes)).await {
+                        growing.file = None;
+                        self.errors.push(not_written(&growing.path, error));
+                    }
+                }
+                None => {
+                    let header = match status {
+                        Some(status) => self.final_header(host, &status_line(status)),
+                        None => self.header(host, INCOMPLETE),
+                    };
+                    let content = [header.as_bytes(), &bytes].concat();
+                    let name = self.hosts[host].name.clone();
+                    let extension = match kind {
+                        Kind::Stdout => "stdout",
+                        Kind::Stderr => "stderr",
+                    };
+                    let new = self.create_file(&name, extension, content).await;
+                    let (path, file) = new.map(|(path, file, _)| (path, file)).unzip();
+                    *self.hosts[host].slot(kind) = Some(Growing {
+                        path: path.unwrap_or_default(),
+                        file,
+                        is_incomplete: status.is_none(),
+                    });
+                }
             }
         }
     }
 
-    /// Write the summary and return its path. This comes first, because it also
-    /// finds a number that no other run uses.
-    async fn save_summary(&mut self, results: &[ExecutionResult]) -> Option<PathBuf> {
-        let mut summary = format!(
+    /// Whether [`Self::finish_host`] was called for the host.
+    pub(crate) fn has_ended(&self, host: usize) -> bool {
+        self.hosts[host].has_ended
+    }
+
+    /// Complete the files of a host, all output of which was written. Without an
+    /// exit status, it stays unknown whether they have everything.
+    pub(crate) async fn finish_host(&mut self, host: usize, result: &Result<CommandResult>) {
+        let node = self.hosts[host].node.to_string();
+        let bold = node.bold().to_string();
+        let name = self.hosts[host].name.clone();
+        let mut report = String::new();
+        let mut has_output = false;
+        for (kind, text, mark) in [
+            (Kind::Stdout, "stdout", "●".green()),
+            (Kind::Stderr, "stderr", "●".yellow()),
+        ] {
+            // Closes the file as well.
+            let Some(growing) = self.hosts[host].slot(kind).take() else {
+                continue;
+            };
+            has_output = true;
+            let Some(file) = growing.file else {
+                continue;
+            };
+            if let (Ok(command), true) = (result, growing.is_incomplete) {
+                let header = self.header(host, &status_line(command.exit_status));
+                let write = move || file.write_all_at(header.as_bytes(), 0);
+                if let Err(error) = blocking(write).await {
+                    self.errors.push(not_written(&growing.path, error));
+                    continue;
+                }
+            }
+            let path = growing.path;
+            report.push_str(&format!("  {mark} Saved {text} for {bold} to {path:?}\n"));
+        }
+
+        if let Err(error) = result {
+            let reason = format_connection_error(error);
+            let content = format!("{}Error: {reason}\n", self.final_header(host, ""));
+            if let Some((path, ..)) = self.create_file(&name, "error", content.into()).await {
+                let mark = "●".red();
+                report.push_str(&format!("  {mark} Saved error for {bold} to {path:?}\n"));
+            }
+        } else if let Ok(command) = result
+            && !has_output
+        {
+            // Without output, a marker file shows that the command ended.
+            let header = self.final_header(host, &status_line(command.exit_status));
+            let content = format!("{header}Command produced no output.\n");
+            let new = self.create_file(&name, "empty", content.into()).await;
+            if new.is_some() {
+                report.push_str(&format!(
+                    "  ✓ Command produced no output for {node} (created marker file)\n"
+                ));
+            }
+        }
+        self.hosts[host].report = report;
+        self.hosts[host].has_ended = true;
+    }
+
+    /// The errors since the last call.
+    pub(crate) fn take_errors(&mut self) -> Vec<anyhow::Error> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Complete the summary with the results, which are in the order of the nodes.
+    pub(crate) async fn finish(mut self, results: &[ExecutionResult]) -> SavedOutputs {
+        let mut report = report_title(&self.output_dir);
+        report.extend(self.hosts.iter().map(|host| host.report.as_str()));
+        if let Some((path, file)) = self.summary.take() {
+            let text = self.summary_of(results);
+            let write = move || {
+                file.write_all_at(text.as_bytes(), 0)?;
+                file.set_len(text.len() as u64)
+            };
+            match blocking(write).await {
+                Ok(()) => report.push_str(&format!(
+                    "\n  {} {} {path:?}\n\n",
+                    "●".blue(),
+                    "Saved execution summary to".blue()
+                )),
+                Err(error) => self.errors.push(not_written(&path, error)),
+            }
+        }
+        SavedOutputs {
+            report,
+            errors: self.errors,
+        }
+    }
+
+    fn summary_title(&self) -> String {
+        format!(
             "Command Execution Summary\n{}\n\nCommand: {}\nTimestamp: {}\nTotal Nodes: {}\n\n",
             "=".repeat(60),
             self.command,
             self.timestamp,
-            results.len()
-        );
+            self.hosts.len()
+        )
+    }
 
+    fn summary_of(&self, results: &[ExecutionResult]) -> String {
+        let mut summary = self.summary_title();
         summary.push_str("Node Results:\n");
         summary.push_str("-".repeat(40).as_str());
         summary.push('\n');
@@ -335,49 +488,57 @@ impl Files<'_> {
         summary.push_str(&format!(
             "\nSummary: {success_count} successful, {failed_count} failed{cancelled}\n"
         ));
-
-        let (path, number) = self.write("summary", "txt", summary.into()).await?;
-        self.number = number;
-        Some(path)
+        summary
     }
 
-    /// Metadata at the start of each file. A host without `command` has no
-    /// exit status.
-    fn header(&self, result: &ExecutionResult, command: Option<&CommandResult>) -> String {
-        let status = command.map_or_else(String::new, |command| {
-            format!("# Exit Status: {}\n", command.exit_status)
-        });
+    /// A header that another one can replace, because all of them have the same
+    /// length. Blanks after the time make up for the length of the status.
+    fn header(&self, host: usize, status: &str) -> String {
+        let padding = INCOMPLETE.len().saturating_sub(status.len());
+        self.header_with(host, status, padding)
+    }
+
+    /// Metadata at the start of each file. `status` is a line or empty.
+    fn final_header(&self, host: usize, status: &str) -> String {
+        self.header_with(host, status, 0)
+    }
+
+    fn header_with(&self, host: usize, status: &str, padding: usize) -> String {
+        let node = &self.hosts[host].node;
         format!(
-            "# Command: {}\n# Host: {}\n# User: {}\n{status}# Timestamp: {}\n\n",
-            self.command, result.node.host, result.node.username, self.timestamp
+            "# Command: {}\n# Host: {}\n# User: {}\n{status}# Timestamp: {}{}\n\n",
+            self.command,
+            node.host,
+            node.username,
+            self.timestamp,
+            " ".repeat(padding)
         )
     }
 
-    /// Write one file and return its path and number, which is higher than that
-    /// of the run if the name is taken. An error does not keep the other files
-    /// from being written.
-    async fn write(
+    /// Create a file with `content`, and return its path and its number, which is
+    /// higher than that of the run if the name is taken. An error does not keep the
+    /// other files from being written.
+    async fn create_file(
         &mut self,
         name: &str,
-        kind: &str,
+        extension: &str,
         content: Vec<u8>,
-    ) -> Option<(PathBuf, usize)> {
+    ) -> Option<(PathBuf, Arc<File>, usize)> {
         let content = Bytes::from(content);
         let mut number = self.number;
         loop {
             let time = match number {
-                1 => self.timestamp.to_string(),
+                1 => self.timestamp.clone(),
                 _ => format!("{}_{number}", self.timestamp),
             };
-            let path = self.output_dir.join(format!("{name}_{time}.{kind}"));
+            let path = self.output_dir.join(format!("{name}_{time}.{extension}"));
             match write_new(&path, content.clone()).await {
-                Ok(()) => return Some((path, number)),
+                Ok(file) => return Some((path, Arc::new(file), number)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_NUMBER => {
                     number += 1;
                 }
                 Err(error) => {
-                    let context = format!("Failed to write {}", path.display());
-                    self.errors.push(anyhow::Error::new(error).context(context));
+                    self.errors.push(not_written(&path, error));
                     return None;
                 }
             }
@@ -385,13 +546,31 @@ impl Files<'_> {
     }
 }
 
-/// Write a file that must not exist yet. This neither replaces a file nor
-/// follows a link that somebody else has put there.
-pub(crate) async fn write_new(path: &Path, content: Bytes) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    let write = move || std::fs::File::create_new(path)?.write_all(&content);
-    let task = tokio::task::spawn_blocking(write);
+fn status_line(status: u32) -> String {
+    format!("# Exit Status: {status}\n")
+}
+
+fn not_written(path: &Path, error: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!("Failed to write {}", path.display()))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let task = tokio::task::spawn_blocking(work);
     task.await.map_err(std::io::Error::other)?
+}
+
+/// Write a file that must not exist yet, and return it for more. This neither
+/// replaces a file nor follows a link that somebody else has put there.
+pub(crate) async fn write_new(path: &Path, content: Bytes) -> std::io::Result<File> {
+    let path = path.to_path_buf();
+    blocking(move || {
+        let mut file = File::create_new(path)?;
+        file.write_all(&content)?;
+        Ok(file)
+    })
+    .await
 }
 
 #[cfg(test)]

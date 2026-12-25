@@ -44,11 +44,20 @@ const MAX_CHUNKS_PER_POLL: usize = 1000;
 /// poll must get all of it, so this is less than what a buffer keeps.
 const MAX_BYTES_PER_POLL: usize = MAX_BUFFER_SIZE / 2;
 
-/// Chunks that wait in the channel of a host, at most 4 MB at the usual size of
-/// up to 32 KB. Small, because each host needs that much while the reader is
-/// slow, and enough because [`MultiNodeStreamManager::arrival`] ends the pause
-/// as soon as there is something.
+/// Chunks that wait in the channels of all hosts together, about 64 MB at the usual
+/// size of up to 32 KB.
+const ALL_CHUNKS: usize = 2048;
+
+/// The most of them for one host, which is enough for a fast network because
+/// [`MultiNodeStreamManager::arrival`] ends the pause as soon as there is something.
 pub(crate) const CHANNEL: usize = 128;
+
+/// How many chunks may wait for each of `hosts` that run at a time. Every host needs
+/// this much memory while the reader of the output is slow. The SSH library joins
+/// what arrives meanwhile, so many small chunks become a few large ones.
+pub(crate) fn channel_capacity(hosts: usize) -> usize {
+    (ALL_CHUNKS / hosts.max(1)).clamp(16, CHANNEL)
+}
 
 /// The same for the TUI, which looks for output only a few times per second. A
 /// smaller channel would slow the hosts down.
@@ -298,6 +307,15 @@ impl NodeStream {
             }
             Poll::Pending => false,
         }
+    }
+
+    /// How much has arrived on standard output and standard error. Unlike the size
+    /// of the buffers, it always grows.
+    pub(crate) fn received(&self) -> (usize, usize) {
+        (
+            self.stdout_buffer.total_bytes_received,
+            self.stderr_buffer.total_bytes_received,
+        )
     }
 
     /// Get reference to stdout buffer

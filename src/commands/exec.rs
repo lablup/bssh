@@ -17,14 +17,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::executor::{
-    Execution, ExecutionResult, ExitCodeStrategy, Jobs, OutputMode, OutputWriter, ParallelExecutor,
-    RankDetector, StdoutClosed, WhenClosed, wait_for,
+    Execution, ExecutionResult, ExitCodeStrategy, HostOutput, Jobs, OutputMode, OutputWriter,
+    ParallelExecutor, RankDetector, StdoutClosed, WhenClosed, wait_for,
 };
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::tokio_client::{Error as SshError, SshConnectionConfigResolver};
 use crate::ssh::{CliTtyMode, SshConfig};
-use crate::ui::OutputFormatter;
+use crate::ui::{OutputBox, OutputFormatter};
 use crate::utils::interruption;
 
 pub struct ExecuteCommandParams<'a> {
@@ -182,6 +182,54 @@ fn stdout_closed_exit_code(output_mode: &OutputMode) -> i32 {
     }
 }
 
+/// [`OutputFormatter::format_node_output`] for an output that may be too large for
+/// the memory.
+async fn print_host(
+    output: &OutputWriter,
+    result: &ExecutionResult,
+    mut printed: HostOutput,
+) -> Result<()> {
+    let mut text = OutputFormatter::format_node_start(result).into_bytes();
+    let mut read_error = None;
+    for is_error in [false, true] {
+        if is_error {
+            if !printed.has_stderr() {
+                continue;
+            }
+            text.extend(OutputFormatter::format_stderr_title(result).into_bytes());
+        }
+        let mut rows = OutputBox::new(is_error);
+        loop {
+            let part = match is_error {
+                false => printed.next_stdout().await,
+                true => printed.next_stderr().await,
+            };
+            match part {
+                Ok(Some(part)) => rows.push(&part, &mut text),
+                Ok(None) => break,
+                Err(error) => {
+                    read_error.get_or_insert(error);
+                    break;
+                }
+            }
+            output.stdout(std::mem::take(&mut text)).await?;
+        }
+        rows.finish(&mut text);
+    }
+    text.extend(OutputFormatter::format_node_end(result).into_bytes());
+    output.stdout(text).await?;
+    if let Some(error) = read_error {
+        output.set_failed();
+        let message = format!(
+            "Error: The output of {} is incomplete, because its temporary file cannot be read: \
+             {error:#}",
+            result.node
+        );
+        output.diagnostic(message).await?;
+    }
+    Ok(())
+}
+
 /// Returns the exit code, or [`StdoutClosed`] as an error.
 async fn execute_in_mode(
     params: ExecuteCommandParams<'_>,
@@ -234,6 +282,7 @@ async fn execute_in_mode(
     let mut ctrl_c = None;
     let Execution {
         results,
+        outputs,
         first_failure,
     } = executor
         .execute_with_output(params.command, output_mode, &output, &mut ctrl_c)
@@ -243,9 +292,8 @@ async fn execute_in_mode(
     let print = async {
         // The other modes have printed or saved the output.
         if output_mode.is_normal() {
-            for result in &results {
-                let text = OutputFormatter::format_node_output(result);
-                output.stdout(text).await?;
+            for (result, printed) in results.iter().zip(outputs) {
+                print_host(&output, result, printed).await?;
             }
         }
         if has_summary {

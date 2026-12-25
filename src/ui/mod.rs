@@ -20,8 +20,10 @@
 
 pub mod basic;
 mod color;
+mod output_box;
 pub mod tui;
 
 // Re-export basic UI components for backward compatibility
 pub use basic::*;
 pub use color::{ColorMode, Colorize, OutputStream, colors_enabled, configure_color};
+pub(crate) use output_box::OutputBox;
