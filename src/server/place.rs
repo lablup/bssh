@@ -135,6 +135,11 @@ impl Area {
         if self.root.is_none() && !self.gate.is_active() {
             return Ok(Place::unchecked(path.to_path_buf()));
         }
+        // The path of the root can be a link, but for the user it is a directory.
+        let last = match &self.root {
+            Some(root) if root == path => Last::Follow,
+            _ => last,
+        };
         let place = match Place::find(path, last) {
             Ok(place) => place,
             // The error could tell what is there.
@@ -155,6 +160,13 @@ impl Area {
                 );
                 let message = "Access denied: path outside root";
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, message).into());
+            }
+            // Everybody who has this root would lose it. The system refuses the
+            // same for its own root.
+            if matches!(operation, Operation::Delete | Operation::Rename)
+                && place.names.path() == real_root
+            {
+                return Err(Errno::EBUSY.into());
             }
         }
         Ok(place)
@@ -467,6 +479,7 @@ impl Place {
         let top = open_at(AT_FDCWD, OsStr::new("/"), SEARCH | OFlag::O_DIRECTORY)?;
         let mut way = Way::new(top, "/".into(), SEARCH);
         let mut links = 0;
+        let mut length = 0;
         while let Some(name) = pending.pop() {
             if name == ".." {
                 // The one above the top is the top.
@@ -479,7 +492,6 @@ impl Place {
             }
             let is_last = pending.is_empty();
             let directory = way.directory()?;
-        let mut length = 0;
             if has_other_names(way.path(), &name) {
                 return Err(Errno::EACCES.into());
             }
@@ -1167,18 +1179,6 @@ mod tests {
         assert_eq!(error, Some(Some(libc::ENAMETOOLONG)));
     }
 
-    /// Only the last directories on the way are open. The others are opened again,
-    /// and never through a link.
-    #[test]
-    fn a_way_opens_its_directories_again() {
-        let (_guard, base) = directory();
-        std::fs::create_dir_all(base.join("a/b/c/d/e")).unwrap();
-        let top = open_at(AT_FDCWD, base.as_os_str(), SEARCH | OFlag::O_DIRECTORY).unwrap();
-        let mut way = Way::new(top, PathBuf::new(), SEARCH);
-        let names = ["a", "b", "c", "d", "e"];
-        for name in names {
-            let next = open_at(
-                way.directory().unwrap().as_fd(),
     /// Each link on the way to a file gives it one more name.
     #[test]
     fn all_names_together_have_a_limit() {
@@ -1202,6 +1202,18 @@ mod tests {
         assert_eq!(find(MAX_LINKS - 1), Err(Some(libc::ENAMETOOLONG)));
     }
 
+    /// Only the last directories on the way are open. The others are opened again,
+    /// and never through a link.
+    #[test]
+    fn a_way_opens_its_directories_again() {
+        let (_guard, base) = directory();
+        std::fs::create_dir_all(base.join("a/b/c/d/e")).unwrap();
+        let top = open_at(AT_FDCWD, base.as_os_str(), SEARCH | OFlag::O_DIRECTORY).unwrap();
+        let mut way = Way::new(top, PathBuf::new(), SEARCH);
+        let names = ["a", "b", "c", "d", "e"];
+        for name in names {
+            let next = open_at(
+                way.directory().unwrap().as_fd(),
                 OsStr::new(name),
                 way.flags,
             );

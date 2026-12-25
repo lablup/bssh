@@ -831,6 +831,7 @@ The SCP handler implements multiple security measures:
 **Symlink Escape Prevention:**
 - With a root directory, symlinks are followed before a file is opened, also in names that the client sends in recursive transfers and in links to files that do not exist yet
 - If the result is outside the root directory, access is denied
+- The root directory itself can be neither removed nor renamed. Its path can be a symlink
 - A recursive download copies what a symlink in a directory leads to, by the name of the link, as OpenSSH does. The root directory and the rules of the filter hold for the real path. A link that leads out of the root directory, to nothing, or back to a directory that contains it is reported to the client and left out, and the status is then 1
 
 **Input Validation:**
