@@ -230,9 +230,10 @@ async fn open_source(
     Ok((file, mode))
 }
 
-/// How soon the end of a connection shows if the network works. After a longer time, a
-/// request may still be on its way to the server.
-const PROMPT_END: Duration = Duration::from_secs(1);
+/// How soon the end of a connection shows if the network works. If it takes longer, a
+/// request may still be on its way to the server. Usual settings of
+/// `ServerAliveInterval` take longer as well.
+const PROMPT_END: Duration = Duration::from_secs(3);
 
 /// What became of the last request to open the file of an upload.
 #[derive(Clone, Copy, Default, PartialEq)]

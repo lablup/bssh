@@ -182,7 +182,7 @@ async fn download(session: &mut TransferSession, path: &str, to: &Path) -> anyho
 async fn a_file_without_an_answer_ends_alone() {
     let directory = tempfile::tempdir().unwrap();
     let (mut session, logins) = start(true).await;
-    for path in ["/first", STUCK, "/last"] {
+    for path in ["/first", STUCK, "/last", STUCK, STUCK, STUCK] {
         let local = directory.path().join(&path[1..]);
         let result = download(&mut session, path, &local).await;
         if path == STUCK {
@@ -193,6 +193,10 @@ async fn a_file_without_an_answer_ends_alone() {
             assert_eq!(std::fs::read_to_string(local).unwrap(), path);
         }
     }
+    // Now it is time to give up.
+    let result = download(&mut session, "/first", &directory.path().join("first")).await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert_eq!(error, "the host did not answer 3 times in a row");
     assert_eq!(logins.load(Ordering::Relaxed), 1);
 }
 

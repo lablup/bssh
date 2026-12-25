@@ -52,6 +52,10 @@ const STEP_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(300)
 };
 
+/// How many steps in a row may end at this limit. If the disk of the server hangs, each
+/// of thousands of files would take as long.
+const MAX_STALLS: usize = 3;
+
 /// Why a step was given up.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub(crate) enum NoAnswer {
@@ -125,6 +129,8 @@ pub(crate) struct TransferSession {
     may_reconnect: bool,
     /// The server of the first connection.
     server: Option<ServerIdentity>,
+    /// How many steps in a row have ended with [`NoAnswer::ToStep`].
+    stalls: usize,
     state: State,
 }
 
@@ -135,6 +141,7 @@ impl TransferSession {
             connect,
             may_reconnect: true,
             server: None,
+            stalls: 0,
             state: State::New,
         }
     }
@@ -154,7 +161,7 @@ impl TransferSession {
     ///
     /// An error of the server or of a local file concerns only this step. After the
     /// loss of the connection, the step runs again with a new one. If there is none,
-    /// this and all later steps fail.
+    /// this and all later steps fail. They also do so after [`MAX_STALLS`].
     pub(crate) async fn run<T, W>(
         &mut self,
         step: impl Fn(Arc<SftpClient>) -> W,
@@ -172,17 +179,25 @@ impl TransferSession {
             let work = step(Arc::clone(&connection.sftp));
             let result = connection.wait_for(work).await;
             let error = match result.unwrap_or_else(|error| Err(error.into())) {
-                Ok(output) => return Ok(output),
+                Ok(output) => {
+                    self.stalls = 0;
+                    return Ok(output);
+                }
                 Err(error) => error,
             };
+            let is_stalled = no_answer(&error) == Some(&NoAnswer::ToStep);
+            self.stalls = if is_stalled { self.stalls + 1 } else { 0 };
+            if self.stalls == MAX_STALLS {
+                self.state = State::Gone(format!(
+                    "{} did not answer {MAX_STALLS} times in a row",
+                    self.host
+                ));
+                return Err(error);
+            }
             match self.recover(&error).await {
                 Recovery::Works => return Err(error),
                 // If the rest of the connection was fine, the step is the reason.
-                Recovery::Renewed
-                    if is_repeated || no_answer(&error) == Some(&NoAnswer::ToStep) =>
-                {
-                    return Err(error);
-                }
+                Recovery::Renewed if is_repeated || is_stalled => return Err(error),
                 Recovery::Renewed => is_repeated = true,
                 Recovery::Gone => {
                     let State::Gone(reason) = &self.state else {
