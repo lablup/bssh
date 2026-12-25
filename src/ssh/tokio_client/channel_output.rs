@@ -22,7 +22,8 @@
 //! empties the queue also while the program does not read. bssh-server does the
 //! same, see `ClientInput`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::pin::pin;
 
 use bytes::{Bytes, BytesMut};
@@ -140,6 +141,48 @@ impl ChannelOutput {
         }
         self.size += MESSAGE;
         self.kept.push_back(Kept::Data(ext, data.into()));
+    }
+}
+
+/// The bytes that came with the signals that end programs, for each channel. They take
+/// no part of the window.
+#[derive(Debug, Clone)]
+pub(super) struct SignalTexts<C>(BTreeMap<C, usize>);
+
+impl<C> Default for SignalTexts<C> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<C: Ord> SignalTexts<C> {
+    /// The most bytes in one channel.
+    const MAX: usize = 1024 * 1024;
+
+    /// Nothing tells when bssh has closed a channel before the server. Of so many, the
+    /// first ones are over.
+    const MAX_CHANNELS: usize = 4096;
+
+    /// # Errors
+    ///
+    /// The channel has too many of them, and the connection has to end.
+    pub(super) fn add(&mut self, channel: C, length: usize) -> io::Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        let total = self.0.entry(channel).or_default();
+        *total = total.saturating_add(length);
+        if *total > Self::MAX {
+            return Err(io::Error::other("the server sends too much about signals"));
+        }
+        if self.0.len() > Self::MAX_CHANNELS {
+            self.0.pop_first();
+        }
+        Ok(())
+    }
+
+    pub(super) fn forget(&mut self, channel: C) {
+        self.0.remove(&channel);
     }
 }
 
@@ -357,5 +400,29 @@ pub(crate) mod tests {
         assert_eq!(output.size, 0);
         let last = timeout(LIMIT, output.wait()).await.unwrap();
         assert!(matches!(last, Some(ChannelMsg::Data { data }) if data == b"end"[..]));
+    }
+
+    #[test]
+    fn texts_of_signals_have_a_limit() {
+        const MAX: usize = SignalTexts::<u32>::MAX;
+        const CHANNELS: usize = SignalTexts::<u32>::MAX_CHANNELS;
+        let mut texts = SignalTexts::default();
+        for channel in 0..2 {
+            texts.add(channel, 0).unwrap();
+            assert!(texts.0.is_empty());
+        }
+        for channel in 0..2 {
+            texts.add(channel, MAX).unwrap();
+        }
+        assert!(texts.add(0, 1).is_err());
+        assert!(texts.add(1, usize::MAX).is_err());
+        texts.forget(1);
+        texts.add(1, MAX).unwrap();
+        // The server closes none of them.
+        for channel in 0..2 * CHANNELS {
+            texts.add(channel as u32, 1).ok();
+        }
+        assert_eq!(texts.0.len(), CHANNELS);
+        assert!(texts.add(2 * CHANNELS as u32 - 1, MAX).is_err());
     }
 }
