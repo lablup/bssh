@@ -37,6 +37,9 @@ use app::{TuiApp, ViewMode};
 use log_buffer::LogBuffer;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::io;
+use std::mem::ManuallyDrop;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use terminal_guard::TerminalGuard;
@@ -91,7 +94,7 @@ pub async fn run_tui_with_log_buffer(
 /// then, because fields are dropped in order, prints the messages that came
 /// meanwhile, lets signals take effect and passes the turn on.
 struct Screen {
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: ManuallyDrop<Terminal<CrosstermBackend<io::Stdout>>>,
     _guard: TerminalGuard,
     _messages: HeldFromTerminal,
     signals: EndingSignals,
@@ -106,7 +109,7 @@ impl Screen {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         terminal.hide_cursor()?;
         Ok(Self {
-            terminal,
+            terminal: ManuallyDrop::new(terminal),
             _guard: guard,
             _messages: messages,
             signals,
@@ -115,27 +118,52 @@ impl Screen {
     }
 }
 
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // ratatui would report a failure with `eprintln!`, which panics if the
+        // messages go to the same closed terminal.
+        if self.terminal.show_cursor().is_ok() {
+            // SAFETY: nothing uses it after this.
+            unsafe { ManuallyDrop::drop(&mut self.terminal) };
+        }
+    }
+}
+
 /// Holds back the signals that end the process, which would otherwise leave the
 /// user's shell in raw mode and on the alternate screen.
 #[cfg(unix)]
-struct EndingSignals(Option<SignalWatch>);
+struct EndingSignals {
+    watch: Option<SignalWatch>,
+    is_over: Arc<AtomicBool>,
+}
 
 #[cfg(unix)]
 impl EndingSignals {
     fn hold() -> Self {
-        Self(Some(SignalWatch::install(&ENDING)))
+        /// Far more than one round of the event loop takes.
+        const LIMIT: Duration = Duration::from_secs(3);
+
+        let watch = SignalWatch::install(&ENDING);
+        let is_over = Arc::<AtomicBool>::default();
+        let is_released = Arc::clone(&is_over);
+        std::thread::spawn(move || SignalWatch::enforce_ending(&is_released, LIMIT));
+        Self {
+            watch: Some(watch),
+            is_over,
+        }
     }
 
     fn have_arrived(&self) -> bool {
-        self.0.as_ref().is_some_and(SignalWatch::has_caught)
+        self.watch.as_ref().is_some_and(SignalWatch::has_caught)
     }
 }
 
 #[cfg(unix)]
 impl Drop for EndingSignals {
     fn drop(&mut self) {
-        if let Some(signals) = self.0.take() {
-            let _ = signals.release_and_raise();
+        self.is_over.store(true, Ordering::SeqCst);
+        if let Some(watch) = self.watch.take() {
+            let _ = watch.release_and_raise();
         }
     }
 }

@@ -106,6 +106,8 @@ pub(super) struct NodeSession {
     pub is_active: bool, // Whether this node is currently active for commands
     /// Puts the lines of the output together.
     pub lines: LineBuffer,
+    /// What has arrived and was not read yet.
+    unread: Bytes,
     /// What the remote shell ended with. A signal or a lost connection leaves none.
     exit_status: Option<u32>,
 }
@@ -128,6 +130,7 @@ impl NodeSession {
             is_connected: true,
             is_active: true,
             lines: LineBuffer::new(String::new(), Instant::now()),
+            unread: Bytes::new(),
             exit_status: None,
         }
     }
@@ -149,6 +152,14 @@ impl NodeSession {
         // - Short enough to maintain interactive responsiveness
         // - Allows polling loop to check for other events (shutdown, input)
         const SSH_OUTPUT_READ_TIMEOUT_MS: u64 = 100;
+        // One message can have megabytes of short lines, of which each gets a
+        // prefix. To show them all at once takes seconds, in which nothing hears
+        // the user.
+        const MAX_PART: usize = 16 * 1024;
+        if !self.unread.is_empty() {
+            let part = self.unread.len().min(MAX_PART);
+            return Ok(Some(self.unread.split_to(part)));
+        }
         let next = async {
             loop {
                 match self.channel.wait().await {
@@ -160,6 +171,12 @@ impl NodeSession {
                     Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => return Some(data),
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                         self.exit_status = Some(exit_status);
+                    }
+                    // Only the request for the shell has an answer.
+                    Some(russh::ChannelMsg::Failure) => {
+                        let refused = crate::ssh::tokio_client::Error::RequestRefused("shell");
+                        crate::diagnosticln!("{}: {refused}", self.node);
+                        return None;
                     }
                     // The connection may also end without a close.
                     None | Some(russh::ChannelMsg::Close) => return None,
@@ -173,7 +190,10 @@ impl NodeSession {
             return Ok(None);
         };
         self.is_connected = output.is_some();
-        Ok(output)
+        Ok(output.map(|mut output| {
+            self.unread = output.split_off(output.len().min(MAX_PART));
+            output
+        }))
     }
 
     /// Whether the user can go on with this node.
@@ -184,6 +204,11 @@ impl NodeSession {
     /// Whether the connection ended without the shell.
     pub fn has_lost_connection(&self) -> bool {
         self.exit_status.is_none() && self.client.is_closed()
+    }
+
+    /// Whether the shell has told how it ended.
+    pub fn has_status(&self) -> bool {
+        self.exit_status.is_some()
     }
 
     /// The exit code for a shell that has ended, 255 if it has none.

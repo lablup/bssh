@@ -180,7 +180,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 
 **Authentication Options:**
 - `IdentityFile` - SSH private key file (multiple allowed)
-- `CertificateFile` - SSH certificate file for PKI auth (max 100)
+- `CertificateFile` - SSH certificate file for PKI auth (max 100). `publickey_methods` skips one that cannot be used
 - `PubkeyAuthentication` - Enable public key auth
 - `PasswordAuthentication` - Enable password auth
 - `KbdInteractiveAuthentication` / `ChallengeResponseAuthentication` - Enable keyboard-interactive auth
@@ -201,6 +201,9 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `ExitOnForwardFailure` - Terminate on forwarding failure (yes/no)
 - `PermitRemoteOpen` - Destinations of remote dynamic forwards, all in one line (max 1000)
 
+**Destination Options:**
+- `RefuseConnection` - The evaluation of the host ends with this text as an error (`refused_by`)
+
 **Jump Host Options:**
 - `ProxyJump` - Jump host specification (-J)
 - `ProxyCommand` - Custom proxy command
@@ -209,7 +212,7 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `RequestTTY` - PTY allocation (yes/no/force/auto)
 - `ForwardAgent` - Agent forwarding
 - `SendEnv` - Environment variables to send
-- `SetEnv` - Environment variables to set
+- `SetEnv` - Environment variables to set (the first line that applies)
 
 **Options Without Effect:**
 The entries with `Unimplemented` in `ACCEPTED_KEYWORDS` (`parser/options/support.rs`) are parsed and shown by `-G`. `unsupported.rs` warns if the value in effect for a host asks for something that bssh does not do. A test compares the table with the man page.

@@ -154,7 +154,10 @@ impl Defect {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         match self {
             Self::Syntax => write(path, "clusters:\n  web: [\n"),
-            Self::Type => write(path, "defaults:\n  port: abc\n"),
+            Self::Type => write(
+                path,
+                "clusters:\n  web:\n    nodes: [a]\ndefaults:\n  port: abc\n",
+            ),
             Self::TypeOfNode => write(
                 path,
                 "clusters:\n  web:\n    nodes:\n      - host: a\n        port: abc\n",
@@ -255,11 +258,7 @@ async fn a_broken_file_of_bssh_is_an_error_in_every_run() {
 async fn a_broken_file_in_the_current_directory_counts_only_where_it_is_needed() {
     let setup = Setup::new().await;
     let path = setup.path("config.yaml");
-    // Nobody listens at this jump host, so its use would fail.
-    write(
-        &setup.path(HOME_FILE),
-        &format!("defaults:\n  jump_host: 127.0.0.1:1\n{}", setup.valid),
-    );
+    write(&setup.path(HOME_FILE), &setup.valid);
 
     for defect in Defect::ALL {
         defect.create(&path);
@@ -279,17 +278,7 @@ async fn a_broken_file_in_the_current_directory_counts_only_where_it_is_needed()
             let outcome = setup.run(args).await;
             assert_eq!(outcome.code, Some(0), "{defect:?}: {outcome}");
             assert_eq!(setup.connections(), 1, "{defect:?}: {outcome}");
-            let warnings: Vec<_> = outcome.stderr.lines().collect();
-            let [warning] = warnings[..] else {
-                panic!("{defect:?}: not one warning: {outcome}");
-            };
-            assert!(warning.contains("./config.yaml"), "{outcome}");
-            for setting in ["jump_host", "ssh_key", "timeout", "interactive"] {
-                assert!(warning.contains(setting), "{setting}: {outcome}");
-            }
-            if defect.has_location() {
-                assert_has_location(warning);
-            }
+            assert_eq!(outcome.stderr, "", "{defect:?}: {outcome}");
         }
         remove(&path);
     }
@@ -816,6 +805,32 @@ async fn unknown_options_of_pdsh_stop_before_a_connection() {
     assert_eq!(setup.connections(), 0);
 }
 
+/// Unix allows any bytes there.
+#[tokio::test(flavor = "multi_thread")]
+async fn arguments_that_are_not_utf8_give_an_error() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let setup = Setup::new().await;
+    for args in [
+        &["a"][..],
+        &["-H", "a"],
+        &["-G"],
+        &["--pdsh-compat", "-w", "a"],
+    ] {
+        let mut command = setup.work.program(env!("CARGO_BIN_EXE_bssh"));
+        command
+            .args(args)
+            .arg(std::ffi::OsStr::from_bytes(b"echo \xff"));
+        let (code, _, stderr) = Client::spawn(command, false).finish().await;
+        assert_eq!(code, Some(255), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr, "Error: The argument \"echo \\xFF\" is not valid UTF-8, which bssh needs\n",
+            "{args:?}"
+        );
+    }
+    assert_eq!(setup.connections(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_of_pdsh_keep_their_options() {
     let setup = Setup::new().await;
@@ -964,10 +979,13 @@ async fn a_file_in_the_current_directory_that_everybody_can_change_is_used_only_
             let outcome = setup.run(args).await;
             assert_eq!(outcome.code, Some(0), "{args:?}: {outcome}");
             assert_eq!(setup.connections(), 1, "{args:?}: {outcome}");
-            let warning = only_message(&outcome);
-            for part in ["./config.yaml", "mode 666", "--config ./config.yaml"] {
-                assert!(warning.contains(part), "{args:?}: {outcome}");
-            }
+            assert_eq!(outcome.stderr, "", "{args:?}: {outcome}");
+        }
+        let outcome = setup.run(&["--cluster", "web", "true"]).await;
+        assert_eq!(outcome.code, Some(1), "{outcome}");
+        let warning = outcome.stderr.lines().next().unwrap();
+        for part in ["./config.yaml", "mode 666", "--config ./config.yaml"] {
+            assert!(warning.contains(part), "{outcome}");
         }
         let outcome = setup.run(&["list"]).await;
         assert!(outcome.stdout.contains("home"), "{outcome}");
@@ -1061,9 +1079,146 @@ async fn a_pipe_in_the_current_directory_stops_no_run() {
     nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let outcome = setup.run(&["a", "true"]).await;
     assert_eq!(outcome.code, Some(0), "{outcome}");
-    assert!(only_message(&outcome).contains("named pipe"), "{outcome}");
+    assert_eq!(outcome.stderr, "", "{outcome}");
     let outcome = setup.run(&["list"]).await;
     assert_eq!(outcome.code, Some(1), "{outcome}");
+    assert!(outcome.stderr.contains("named pipe"), "{outcome}");
+}
+
+/// Nobody asked for this file: it can be part of a foreign repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_the_current_directory_counts_only_for_its_own_clusters() {
+    let setup = Setup::new().await;
+    let [a, b] = &setup.nodes;
+    write(
+        &setup.path(HOME_FILE),
+        &format!("clusters:\n  home:\n    nodes: ['{a}']\n  both:\n    nodes: ['{a}']\n"),
+    );
+    // Nobody listens at the jump host, so a run that uses it fails.
+    let clusters = format!(
+        "clusters:\n  web:\n    nodes: ['{b}']\n    jump_host: none\n  both:\n    nodes: ['{b}']\n    \
+         jump_host: none\n  far:\n    nodes: ['{b}']\n  bai_auto:\n    nodes: ['${{SECRET}}.invalid']\n"
+    );
+    write(
+        &setup.path("config.yaml"),
+        &format!(
+            "defaults:\n  jump_host: '${{SECRET}}@127.0.0.1:1'\n  user: other\n  ssh_key: missing\n  \
+             parallel: 0\ninteractive:\n  work_dir: /missing\n{clusters}"
+        ),
+    );
+    write(&setup.path("file"), "text");
+    let secret = [("SECRET", "hidden")];
+    let run = async |args: &[&str]| setup.run_with(&secret, args).await;
+    let connections = || {
+        let events = setup
+            .logs
+            .each_ref()
+            .map(|log| std::mem::take(&mut *log.lock().unwrap()));
+        events.map(|events| events.iter().filter(|event| *event == "connected").count())
+    };
+
+    for args in [
+        &["a", "true"][..],
+        &["-H", "a", "true"],
+        &["-H", "a", "--stream", "true"],
+        &["-H", "a", "ping"],
+        &["--pdsh-compat", "-w", "a", "true"],
+        &["--cluster", "home", "true"],
+        &["--cluster", "home", "ping"],
+    ] {
+        let outcome = run(args).await;
+        let result = (outcome.code, &*outcome.stderr, connections());
+        assert_eq!(result, (Some(0), "", [1, 0]), "{args:?}: {outcome}");
+    }
+
+    // A cluster of the file is only used by its name, not as that of Backend.AI.
+    let outcome = run(&["ping"]).await;
+    assert_eq!(outcome.code, Some(255), "{outcome}");
+    assert!(outcome.stderr.contains("No hosts specified"), "{outcome}");
+
+    // All of the file counts for its clusters. The name says which file it is.
+    let args = ["--parallel", "1", "-l", "tester", "--cluster"];
+    let outcome = run(&[&args[..], &["web", "true"]].concat()).await;
+    assert_eq!(
+        (outcome.code, connections()),
+        (Some(0), [0, 1]),
+        "{outcome}"
+    );
+    assert!(outcome.stderr.contains("missing"), "the ssh_key: {outcome}");
+    let outcome = run(&[&args[..], &["far", "true"]].concat()).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    assert_eq!(connections(), [0, 0], "{outcome}");
+    let outcome = run(&[&args[..], &["both", "true"]].concat()).await;
+    assert_eq!(
+        (outcome.code, connections()),
+        (Some(0), [0, 1]),
+        "{outcome}"
+    );
+    let warning = outcome.stderr.lines().next().unwrap();
+    for part in ["'both'", "./config.yaml", HOME_FILE, "--config"] {
+        assert!(warning.contains(part), "{outcome}");
+    }
+
+    // Everything that can be used is listed.
+    let outcome = run(&["list"]).await;
+    assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""), "{outcome}");
+    for name in ["home", "web", "both", "far"] {
+        assert_eq!(outcome.stdout.matches(&format!("{name} ")).count(), 1);
+    }
+    let outcome = run(&["--cluster", "wbe", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    let expected = "Available clusters: bai_auto, both, far, home, web";
+    assert!(outcome.stderr.contains(expected), "{outcome}");
+
+    // As before, the option selects the file for every run.
+    let outcome = run(&["--config", "./config.yaml", "--parallel=1", "a", "true"]).await;
+    assert_eq!(outcome.code, Some(255), "{outcome}");
+    assert_eq!(connections(), [0, 0], "{outcome}");
+}
+
+/// The file may come from somebody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_names_of_clusters_stay_on_their_line() {
+    let setup = Setup::new().await;
+    let names = "clusters:\n  \"a\\nSummary\": { nodes: [host] }\n";
+    write(&setup.path("config.yaml"), names);
+    let outcome = setup.run_with(&[], &["--cluster", "b", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    let expected = "Available clusters: a\\nSummary\n";
+    assert!(outcome.stderr.contains(expected), "{outcome}");
+}
+
+/// Both names lead to one file there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_directory_of_the_file_of_the_user_gives_no_warning() {
+    let setup = Setup::new().await;
+    write(&setup.path(HOME_FILE), &setup.valid);
+    let mut command = setup.work.program(env!("CARGO_BIN_EXE_bssh"));
+    command.args(["--cluster", "web", "true"]);
+    command.current_dir(setup.path(".config/bssh"));
+    let (code, _, errors) = Client::spawn(command, false).finish().await;
+    assert_eq!((code, &*errors), (Some(0), ""));
+}
+
+/// The README describes this for sessions of Backend.AI.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_clusters_can_be_used_in_a_session_of_backendai() {
+    let setup = Setup::new().await;
+    write(&setup.path(HOME_FILE), &setup.valid);
+    let session = [
+        ("BACKENDAI_CLUSTER_HOSTS", "main1,sub1"),
+        ("BACKENDAI_CLUSTER_HOST", "main1"),
+        ("BACKENDAI_CLUSTER_ROLE", "main"),
+    ];
+    let args = ["--cluster", "web", "true"];
+    let outcome = setup.run_with(&session, &args).await;
+    assert_eq!((outcome.code, &*outcome.stderr), (Some(0), ""), "{outcome}");
+    assert_eq!(setup.connections(), 1);
+
+    let outcome = setup.run_with(&session, &["list"]).await;
+    for name in ["bai_auto", "web"] {
+        assert!(outcome.stdout.contains(name), "{outcome}");
+    }
 }
 
 /// The commas in brackets belong to the name.

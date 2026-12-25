@@ -29,7 +29,11 @@ pub(crate) fn write_terminal_cleanup(writer: &mut impl Write, state: &ProtocolSt
     let _ = (|| -> std::io::Result<()> {
         writer.write_all(COMMON_RESET_PREFIX)?;
         let Some(initial_alternate) = state.initial_screen_alternate else {
-            writer.write_all(b"\x1b[?1049l")?;
+            // Outside of that screen, terminals would still move the cursor to
+            // where it was saved last, or to the top.
+            if state.current_1049 == Some(true) {
+                writer.write_all(LEAVE_1049_SCREEN)?;
+            }
             writer.write_all(KEYBOARD_RESET)?;
             writer.write_all(SHOW_CURSOR)?;
             return writer.flush();
@@ -143,6 +147,25 @@ mod tests {
               \x1b[?47h\x1b[<999u\x1b[=0u\x1b[>4;0m\
               \x1b[=7u\x1b[>4;1m\x1b[?25h"
         );
+    }
+
+    #[test]
+    fn an_unknown_initial_screen_is_only_left_after_a_switch() {
+        for (current_1049, leaves) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let state = ProtocolState {
+                current_1049,
+                ..ProtocolState::default()
+            };
+            let mut output = Vec::new();
+
+            write_terminal_cleanup(&mut output, &state);
+
+            let left = output
+                .windows(LEAVE_1049_SCREEN.len())
+                .any(|window| window == LEAVE_1049_SCREEN);
+            assert_eq!(left, leaves, "{current_1049:?}");
+            assert!(output.ends_with(SHOW_CURSOR));
+        }
     }
 
     #[test]

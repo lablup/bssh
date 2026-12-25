@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ctrl+C at the question of the last host that is not done ends the run with 130, without a second press. `bssh host command` used to end with 255 (#411).
 - **A pattern of `--exclude` or `-x` without a wildcard means the whole name of a host, as in pdsh.** `-x node1` also left out `node10`. A warning lists hosts that have the pattern as a part of their names and are used now. `'*node1*'` gives the old result. The same applies to `--filter` (#417).
 - **A pattern of `--filter`, `--exclude` or `-x` that matches no host is an error with status 1** before any connection. `--exclude` with a typing error ran the command on the host that should be left out. Of the entries of a file, one has to match. `--exclude 'web[12]'` is an error if it is not clear whether `web12` or `web1` and `web2` are meant (#417).
+- **`./config.yaml` counts only for the clusters in it.** `bssh --cluster NAME` uses the file, with its `defaults` and `interactive`, if it has the cluster. All other runs, such as `bssh host`, `bssh -H hosts` and `--cluster` with a cluster of the file in the home directory, take nothing from it anymore, so its `jump_host`, `ssh_key` and `timeout` do not apply to hosts that have nothing to do with it. Add `--config ./config.yaml` to use the file for such a run, or move its settings to `~/.config/bssh/config.yaml`. It used to hide the file in the home directory, whose clusters now work in every directory. A warning says so if both files have the cluster, and `bssh list` shows the clusters of both (#429).
 - **The nodes of `--cluster` use `-p`, `-l`, `-o Port` and `-o User`, and `HostName`, `Port` and `User` of ssh_config.** They had no effect. `Host *` counts too, but `config.yaml` wins. The README has the order (#417).
 - Files in `--output-dir` have the user in their names if hosts have the same address and port. It was a number (#417).
 - `upload` refuses two files with the same target, and `upload -r` and `download -r` use SFTP only, so they need no shell on the host. `download` of a directory without `-r` is an error that names the option (#417).
@@ -117,10 +118,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
+- `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
+- An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).
+- `LocalCommand` also runs with `-W`, as in OpenSSH (#429).
+- **Without a user name in the command or the configuration, bssh logs in with the name of the account, as OpenSSH does.** `USER` in the environment has no effect anymore, so after `su` without `-` the new user counts. The destination took the name from `USER`, and `bssh host` took `root` without that variable, while jump hosts, `%u` and `-G` used the account. An empty `USER` made every mode fail. Only if the user ID has no account, as in some containers, `USER`, `USERNAME` or `LOGNAME` is used (#429).
+- `bssh -H host interactive` with input that is no terminal reports a shell that the server refuses, with the exit status 255. It waited without end, or ended with 0 (#429).
+- A `LocalCommand` that fails gives a warning, and the session goes on, as in OpenSSH. The remote command did not run (#429).
+- `-N` works for a host with a `RemoteCommand` in ssh_config (#429).
+- The exit code of a command counts also if the server closes the connection directly after it. bssh reported the failed goodbye instead, with 255 or 1, in every mode (#429).
+- Output that cannot be written, for example to a full disk, is an error also with a control master, whose clients ended with 0. For `bssh host`, the code is 1 as everywhere else, not 255 (#429).
+- `bssh -N` ends with 130 after Ctrl+C, not with 0 (#429).
+- The TUI ends when its terminal closes. It went on with all of a processor, and SIGTERM had no effect. If it cannot end in three seconds after a signal, for example because nobody reads its terminal, the signal ends it at once (#429).
+- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts (#427). SIGINT and SIGTERM end it also if nobody reads its output, after three seconds at most (#429).
+- `bssh interactive` and lost connections do not move the cursor to the top of the screen anymore. bssh leaves the alternate screen only if a remote program has switched to it (#429).
+- Without `--stream`, `--output-dir` or the TUI, bssh shows all output of the hosts: standard error of a command that succeeded, which needed `-v`, and what a host printed before its connection broke, its time was over or `--fail-fast` ended its command, which was lost. Long lines are wrapped only at a terminal, not in a file or a pipe (#429).
+- Library: `OutputFormatter::format_node_output` and `ExecutionResult::print_output` have no `verbose` anymore, nor has `ExecuteCommandParams`. An error after which output had arrived has it as the context `ArrivedOutput` (#429).
+- With `--stream` at a terminal, the output of other hosts waits while a question is open. It appeared in the middle of the answer (#429).
+- Characters that are invisible or change the direction of the text are escaped in all messages with text of servers, files and arguments, as they were in the questions of servers (#429).
+- `bssh -V` and `-O` do not panic if nobody reads standard error (#429).
+- If a server closes the connection during the login, the error names that and shows the text that the server gave as the reason, also for jump hosts. It was `Could not reach the event loop` if that happened while bssh asked for a passphrase (#429).
+- What a `ProxyCommand` writes to standard error appears while it runs, as with OpenSSH, for example the address where to log in. bssh showed it only if the command failed (#429).
+- The log panel of the TUI shows messages for the user that bssh prints when the TUI ends, such as the request to touch a security key (#429).
+- Ctrl+C, `~.` and everything else that is typed reach a shell whose program prints without a pause. bssh read the input only when the output stopped (#429).
+- `bssh interactive` with several hosts shows its prompt while a program prints without a pause, so `exit` and Ctrl+D work (#429).
+- A `LocalCommand` that takes longer than three seconds keeps the shared connection of a control master. The session failed or got a connection of its own (#429).
+- A line of a megabyte in the output of a host takes no minute anymore to be wrapped for the terminal (#429).
+- A server that stops answering during the login, or while bssh sends data to it, is given up after the time of `ServerAliveInterval` and `ServerAliveCountMax`. Without them, it has 10 minutes for each answer during the login, because it may itself wait for a person, and 30 minutes for all answers of a login together, whatever the options say. bssh waited for ever, also with other hosts that had finished. The error names this reason, and `-N` ends with 255 then, as OpenSSH does (#429).
+- A connection that ends during the check of a key is reported as such, and not as a key that the server has refused (#429).
+- A control master and a session whose server takes no more data end within a few seconds when they are asked to (#429).
+- bssh raises the limit of open files for itself, so that `--parallel` can be high. The programs that it starts get the limit that it was started with (#429).
+- Large values of `ServerAliveInterval` and `ServerAliveCountMax` do not make every connection fail anymore, also from the configuration file and the options (#429).
+- Banners and messages of a `ProxyCommand` that come without end do not use up the memory while the TUI runs. It prints the last 256 KB of them when it ends. They also wait while a question of another host is open (#429).
+- A server that opens a channel of a type that bssh does not know gets one refusal. It got two, and ended the connection (#429).
+- Forwarded connections (`-L`, `-R`, `-D`) stay open after the end of the command or shell, after `-O stop`, `-O cancel` and the time of `ControlPersist`, as with OpenSSH. bssh cut them, so that `bssh -f -L ... host "sleep 10"` was of no use (#429).
+- A forwarding serves up to 4096 connections at the same time. The limit was 100 (#429).
+- `-O forward -R 0:...` prints the port that the server has chosen, and so does a session on a control master with such a `-R` (#429).
+- A private key file that other users can read or change is not used, as with OpenSSH, and the message names the command that corrects it. bssh used it with a warning, or without one for the default keys. If the agent has the key, it is used from there (#429).
+- `${NAME}` in `IdentityFile` and `CertificateFile` can be any environment variable. bssh knew only some, and used the text as the name of the file for the others. A variable that is not set is an error for the hosts that use the line (#429).
+- `IdentityFile /dev/null` and keys below directories such as `dev` and `bin` do not end every run any more, and neither do a missing or damaged `CertificateFile`, a directory that a pattern of `Include` matches, `WarnWeakCrypto no-pq-kex` and a variable of `SendEnv` that is too long (#429).
+- `RefuseConnection` in ssh_config is supported (#429).
+- Only the first `SetEnv` line that applies counts, as with OpenSSH. bssh added up all lines (#429).
+- `IdentitiesOnly yes` without an `IdentityFile` uses the default keys. bssh offered no key (#429).
+- Something else than a socket at the path of `ControlPath` does not end the run any more, and `-M`, `-S` and `-O` give a warning where they have no effect (#429).
+- Questions name the port if several hosts of the run have the same address, so that no password goes to the wrong one (#429).
+- If a server closes the connection instead of answering a password, bssh says that it may have expired (#429).
+- `upload` and `download` accept local paths with `..` or `//`, and remote paths with letters of any language (#429).
+- `bssh -H a,b interactive` with redirected input ends with the exit code of the shell on the main host, or with 255 if a host could not be connected or its shell had no status. It was often 0, depending on what ended first (#429).
+- `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#429).
 - bssh does not look up the name of a host behind a jump host anymore. Names that only the jump host knows work, and the host key is checked and stored under the name (#427).
 - `--fail-fast` and `-k` work in every output mode, also with `--stream`, `--output-dir` and the TUI. After the first failure no other host starts, running commands are ended and shown as cancelled, and the exit code is that of the host that failed. `upload`, `download`, `ping` and `interactive` say that they ignore it (#427).
 - A command that `--timeout` or `-u` ends has the exit code 124, as documented, and does not go on at the server (#427).
-- Ctrl+C in `interactive` with several hosts, pressed twice within a second, ends the remote shells of all active hosts together with what they run, and the session goes on with the others. It had no effect on the hosts before. After redirected input, the exit code is always that of the shell of the main rank (#427).
+- Ctrl+C in `interactive` with several hosts, pressed twice within a second, ends the remote shells of all active hosts together with what they run, and the session goes on with the others. It had no effect on the hosts before (#427).
 - `bssh interactive` sends `pwd` to the remote shells only for a prompt with `{pwd}`. A session that reads lines began with it on every host, so a menu, a password question or another program of a forced command got it as input (#427).
 - `bssh interactive &` can be brought to the front in a session that reads lines. It ended with an error on macOS (#427).
 - A remote shell whose exit status is a multiple of 256 ends `bssh interactive` with 1, not 0 (#427).
@@ -366,11 +415,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `jump_host` of a node in `config.yaml` is used.** It was documented but ignored, so the node was reached through the jump host of its cluster or directly. It now comes before the one of the cluster and of `defaults` in every mode, and after `-J` and the `ProxyJump` or `ProxyCommand` of ssh_config. **Check the values in your nodes before the update** (#413).
 - **The `ssh_key` of a `jump_host` is used**, at every level and only for this jump host. It was ignored, so the login used the key of the cluster (#413).
 - **A `jump_host` that cannot be used is an error before the first connection.** A variable with an empty value, `"@"` without a name or an invalid value of a node led to a direct connection without a message. `-J` and ssh_config still replace such a value. `none` means a direct connection, like `""` (#413).
-- **A `./config.yaml` without `defaults`, `clusters` and `interactive` belongs to another program and is skipped**, which `-v` shows with the reason. So does a file with a list or a single value for one of these keys, or with several documents. It used to hide the configuration in the home directory. If `./config.yaml` cannot be read or parsed, `bssh host` and `bssh -H hosts` print a warning and use no configuration file, and other runs fail (#413).
+- **A `./config.yaml` without `defaults`, `clusters` and `interactive` belongs to another program and is skipped**, which `-v` shows with the reason. So does a file with a list or a single value for one of these keys, or with several documents. It used to hide the configuration in the home directory (#413).
 - **`./config.yaml` is only used if it belongs to you or to root and is not writable for everybody**, because bssh uses it without being asked. A symbolic link also has to belong to you or root. Any other file is skipped with a warning, and the error for a cluster that is only in it says so. Use `--config ./config.yaml` for such a file, for example with `sudo` in the directory of a user, or on a drive where files have other owners. The file in the home or XDG directory is still used, with a warning in the same cases (#413).
 - **`--exclude`, `--filter` and `-x` in pdsh mode know the names of ssh_config.** They only compared the address of a host, so `bssh -H web1,web2 --exclude web1` still ran the command on `web1` if ssh_config has a `HostName` for it (#413).
 - Lists in brackets work with `-H`, `-w`, `--exclude` and `-x`, as in `node[1,3]`. They were an error (#413).
 - A configuration file can have at most 16 MiB, and one with very many unknown keys no longer takes minutes. A named pipe as `./config.yaml` is an error instead of a wait without end (#413).
+- `--cluster` finds the clusters of the configuration file in a session of Backend.AI, as the README says. Only `bai_auto` was known there (#429).
 - Unknown keys in `config.yaml`, such as `prot` for `port`, give one warning with their lines. Top-level keys that begin with `x-` do not (#413).
 - An environment variable in a host, user or `jump_host` of `config.yaml` that is not set is an error if the cluster is used. Its text was used as the name. A dollar sign in the value of a variable is no variable again, and a host that cannot be used is an error with the cluster and the number of the node. User and host names with characters outside ASCII reach the server unchanged (#413).
 - `BSSH_*` variables for caches, jump hosts, the TUI log and pdsh mode take `yes`, `no`, `on` and `off` as well, so `BSSH_CACHE_ENABLED=off` turns the cache off and `BSSH_PDSH_COMPAT=yes` turns pdsh mode on. A value that cannot be read gives one warning (#413).

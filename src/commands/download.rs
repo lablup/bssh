@@ -438,7 +438,8 @@ mod tests {
             ("/logs/[ab]?", "No nodes available"),
             ("/logs/*;id", "Invalid source path"),
             ("/logs/*$(id)", "Invalid source path"),
-            ("/logs/*'", "Invalid source path"),
+            // Only SFTP reads the path, so a quote is part of the name.
+            ("/logs/*'", "No nodes available"),
             ("/logs/*\nid", "Invalid source path"),
             ("/logs/../*", "Invalid source path"),
         ] {

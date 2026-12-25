@@ -29,9 +29,12 @@ use crate::executor::rank_detector::RankDetector;
 
 impl InteractiveCommand {
     /// Run interactive mode with multiple nodes (multiplex)
+    ///
+    /// `is_complete` says whether all nodes of the run are connected.
     pub(super) async fn run_multiplex_mode(
         &self,
         mut sessions: Vec<NodeSession>,
+        is_complete: bool,
     ) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
         let mut status = None;
@@ -280,7 +283,10 @@ impl InteractiveCommand {
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
-                    while !has_pressed_key {
+                    // The timer alone may not be noticed while output comes without
+                    // a pause.
+                    let deadline = output_timeout.deadline();
+                    while !has_pressed_key && Instant::now() < deadline {
                         let mut has_output = false;
                         let read = async {
                             for session in &mut sessions {
@@ -332,6 +338,7 @@ impl InteractiveCommand {
             }
         }
 
+        let failure = status;
         let mut status = status.unwrap_or_else(|| {
             if sessions.iter().any(NodeSession::is_usable) {
                 // The user has left, and has seen how each command ended.
@@ -353,11 +360,11 @@ impl InteractiveCommand {
             tokio::select! {
                 () = interrupted() => status = interrupt_status(),
                 () = self.show_all(&mut sessions, &screen) => {
-                    status = if sessions.iter().all(NodeSession::has_lost_connection) {
-                        SSH_FAILURE
-                    } else {
-                        status_of_main_rank(&sessions)
-                    };
+                    status = failure.unwrap_or_else(|| status_of_main_rank(&sessions));
+                    let has_all = is_complete && sessions.iter().all(NodeSession::has_status);
+                    if status == 0 && !has_all {
+                        status = SSH_FAILURE;
+                    }
                 }
             }
         }
@@ -378,6 +385,8 @@ impl InteractiveCommand {
                 if let Ok(Some(output)) = session.read_output().await {
                     self.show(session, &output, screen);
                 }
+                // The time limit must be noticed while a shell prints without a pause.
+                tokio::task::yield_now().await;
             }
         });
         tokio::select! {
@@ -401,6 +410,8 @@ impl InteractiveCommand {
                     }
                     _ => self.show_incomplete_line(session, screen),
                 }
+                // Shells that print without a pause must not keep the input waiting.
+                tokio::task::yield_now().await;
             }
         });
         futures::future::join_all(shells).await;

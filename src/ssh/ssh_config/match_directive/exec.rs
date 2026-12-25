@@ -109,6 +109,7 @@ fn shell_command(shell: &OsStr, command: &str) -> Result<Command> {
     let mut process = Command::new(shell);
     process.arg(if cfg!(windows) { "/C" } else { "-c" });
     process.arg(command);
+    crate::utils::descriptors::only_standard_streams(&mut process);
     Ok(process)
 }
 

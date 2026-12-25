@@ -22,8 +22,8 @@
 //! files of others, or keep them open. So the new process sets the flag for all
 //! of its descriptors, right before it becomes the program.
 //!
-//! A server needs many descriptors, and can raise the limit for itself. Some
-//! programs cannot deal with numbers above the usual limit, so they get the
+//! A server and a client with many hosts need many descriptors, and can raise the
+//! limit for themselves. Some programs cannot deal with numbers above the usual limit, so they get the
 //! limit back that this process was started with.
 
 use std::io;
@@ -73,13 +73,13 @@ pub(crate) fn only_standard_streams(_command: &mut Command) {}
 /// Raise the limit of open files of this process as far as the system allows.
 /// Programs that start with [`only_standard_streams`] do not get it.
 #[cfg(unix)]
-pub(crate) fn raise_limit() -> io::Result<()> {
+pub fn raise_limit() -> io::Result<()> {
     limit::raise()
 }
 
 /// There is no such limit on other systems.
 #[cfg(not(unix))]
-pub(crate) fn raise_limit() -> io::Result<()> {
+pub fn raise_limit() -> io::Result<()> {
     Ok(())
 }
 

@@ -32,4 +32,4 @@ mod result;
 // Re-export public API
 pub use config::ConnectionConfig;
 pub use core::SshClient;
-pub use result::CommandResult;
+pub use result::{ArrivedOutput, CommandResult};

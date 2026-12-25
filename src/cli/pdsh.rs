@@ -236,8 +236,8 @@ pub fn is_pdsh_compat_mode() -> bool {
     }
 
     // Check argv[0] for "pdsh" binary name
-    if let Some(arg0) = std::env::args().next()
-        && is_pdsh_binary_name(&arg0)
+    if let Some(arg0) = std::env::args_os().next()
+        && is_pdsh_binary_name(&arg0.to_string_lossy())
     {
         return true;
     }

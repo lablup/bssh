@@ -32,6 +32,7 @@ const READCONF: &[(&str, usize, &str)] = &[
     ("user", 1, "name other"),
     ("port", 1, "22 23"),
     ("tag", 1, "one two"),
+    ("refuseconnection", ANY, "use another host"),
     ("identityfile", 1, "/tmp/a /tmp/b"),
     ("identitiesonly", 1, "yes no"),
     ("addkeystoagent", 2, "confirm 5m 6m"),

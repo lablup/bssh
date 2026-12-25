@@ -18,8 +18,7 @@ use std::io::IsTerminal as _;
 use std::time::Duration;
 
 use crate::node::Node;
-use crate::ssh::ssh_config::diagnostic::escape_field;
-use crate::ssh::tokio_client::keyboard_interactive::{escape_line, is_deceptive};
+use crate::ssh::ssh_config::diagnostic::{escape_field, is_deceptive};
 
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession};
 
@@ -63,10 +62,10 @@ struct Place {
 impl Place {
     fn new(node: &Node, directory: &str) -> Self {
         Self {
-            node: escape_line(&node.label_with_user()),
-            user: escape_line(&node.username),
-            host: escape_line(&node.host),
-            directory: escape_line(directory),
+            node: escape_field(&node.label_with_user()).into_owned(),
+            user: escape_field(&node.username).into_owned(),
+            host: escape_field(&node.host).into_owned(),
+            directory: escape_field(directory).into_owned(),
         }
     }
 }
@@ -98,7 +97,7 @@ fn shown_format(format: &str) -> String {
             kept.len()
         } else {
             let length = rest.chars().next().map_or(0, char::len_utf8);
-            shown += &escape_line(&rest[..length]);
+            shown += &escape_field(&rest[..length]);
             length
         };
         rest = &rest[length..];

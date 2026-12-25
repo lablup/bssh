@@ -15,6 +15,7 @@
 //! Command dispatcher for routing CLI commands to their implementations
 
 use anyhow::{Context, Result};
+use bssh::utils::diagnostics::write_answer;
 use bssh::{
     cli::{Cli, Commands},
     commands::{
@@ -236,7 +237,7 @@ fn resolve_direct_session(
         std::io::stdin().is_terminal(),
         jump_spec.as_deref(),
     )?;
-    let fork_after_authentication = effective.fork_after_authentication.unwrap_or(false);
+    let fork_after_authentication = forks_after_authentication(cli, &effective);
     if fork_after_authentication {
         anyhow::ensure!(
             !matches!(policy.request, SessionRequest::Shell),
@@ -331,7 +332,7 @@ fn resolve_control_invocation(
         std::io::stdin().is_terminal(),
         jump_spec.as_deref(),
     )?;
-    let fork_after_authentication = effective.fork_after_authentication.unwrap_or(false);
+    let fork_after_authentication = forks_after_authentication(cli, &effective);
     if fork_after_authentication {
         anyhow::ensure!(
             !matches!(session_policy.request, SessionRequest::Shell),
@@ -401,16 +402,20 @@ async fn try_existing_control_master(
             send_control_command(&control.path, command, forwards, control.address_family).await?;
         match response {
             ControlResponseKind::Alive { pid } => {
-                eprint!("Master running (pid={pid})\r\n");
+                write_answer(&format!("Master running (pid={pid})\r\n"));
             }
             ControlResponseKind::Info { message } => {
                 bssh::out!("{message}");
             }
-            ControlResponseKind::Ok => {
+            ControlResponseKind::Ok { allocated_ports } => {
+                // A script reads it, as with OpenSSH.
+                for (port, _) in allocated_ports {
+                    bssh::outln!("{port}");
+                }
                 if !control.quiet_notifications {
                     match command {
-                        ControlCommand::Exit => eprint!("Exit request sent.\r\n"),
-                        ControlCommand::Stop => eprint!("Stop listening request sent.\r\n"),
+                        ControlCommand::Exit => write_answer("Exit request sent.\r\n"),
+                        ControlCommand::Stop => write_answer("Stop listening request sent.\r\n"),
                         _ => {}
                     }
                 }
@@ -433,7 +438,7 @@ async fn try_existing_control_master(
     let refused = |refusal: Refusal| {
         anyhow::ensure!(!proxy_session, "{refusal} ('{}')", control.path.display());
         if !control.quiet_notifications {
-            eprint!("{refusal}. Opening another connection.\r\n");
+            write_answer(&format!("{refusal}. Opening another connection.\r\n"));
         }
         Ok(ExistingMaster::Refused)
     };
@@ -512,15 +517,25 @@ async fn prepare_existing_master(
     if holds_connection {
         return Ok(Some(ExistingMaster::Unsuitable));
     }
-    if !forwards.is_empty()
-        && let Err(error) = ask(ControlCommand::Forward, forwards.clone()).await
-    {
-        let error = error.context("The control master did not set up the forwardings");
-        if proxy_session {
-            return Err(error);
+    if !forwards.is_empty() {
+        match ask(ControlCommand::Forward, forwards.clone()).await {
+            Ok(ControlResponseKind::Ok { allocated_ports }) => {
+                for (port, target) in allocated_ports {
+                    write_answer(&format!(
+                        "Allocated port {port} for remote forward to {target}\r\n"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let error = error.context("The control master did not set up the forwardings");
+                if proxy_session {
+                    return Err(error);
+                }
+                eprintln!("Warning: {error:#}; using a connection of its own");
+                return Ok(Some(ExistingMaster::Unsuitable));
+            }
         }
-        eprintln!("Warning: {error:#}; using a connection of its own");
-        return Ok(Some(ExistingMaster::Unsuitable));
     }
     if cli.password && !control.quiet_notifications {
         eprintln!(
@@ -537,7 +552,7 @@ async fn execute_initial_control_session(
     policy: &SessionPolicy,
     limit: Option<&TimeLimit>,
 ) -> Result<Option<u32>> {
-    policy.run_local_command().await?;
+    policy.run_local_command().await;
     if matches!(policy.request, SessionRequest::None) {
         return Ok(Some(0));
     }
@@ -546,7 +561,7 @@ async fn execute_initial_control_session(
         return Ok(TimeLimit::apply(limit, session).await??);
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel(128);
-    // Returns whether standard output is still read.
+    // Returns why standard output takes no more.
     let mut output = tokio::spawn(async move {
         use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
@@ -563,10 +578,8 @@ async fn execute_initial_control_session(
         while let Some(event) = receiver.recv().await {
             match event {
                 bssh::ssh::tokio_client::CommandOutput::StdOut(bytes) => {
-                    if let Err(error) = write(&mut stdout, &bytes).await
-                        && error.kind() == std::io::ErrorKind::BrokenPipe
-                    {
-                        return false;
+                    if let Err(error) = write(&mut stdout, &bytes).await {
+                        return Some(error);
                     }
                 }
                 bssh::ssh::tokio_client::CommandOutput::StdErr(bytes) if stderr_open => {
@@ -575,8 +588,13 @@ async fn execute_initial_control_session(
                 _ => {}
             }
         }
-        true
+        None
     });
+    // As in OpenSSH, a closed output ends the session. Others may go on.
+    let ended = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::BrokenPipe => Ok(Some(LEFT_SESSION_STATUS)),
+        _ => Err(bssh::ssh::tokio_client::Error::OutputWrite(error).into()),
+    };
     let session = async {
         if policy.stdin_null {
             client.execute_session_streaming(policy, sender).await
@@ -591,18 +609,25 @@ async fn execute_initial_control_session(
     let result = tokio::select! {
         biased;
         result = &mut session => {
-            output.await.context("Control-master output task failed")?;
+            if let Some(error) = output.await.context("Control-master output task failed")? {
+                return ended(error);
+            }
             result
         }
-        is_read = &mut output => {
-            if !is_read.context("Control-master output task failed")? {
-                // As in OpenSSH, this ends the session. Others may go on.
-                return Ok(Some(LEFT_SESSION_STATUS));
+        error = &mut output => {
+            if let Some(error) = error.context("Control-master output task failed")? {
+                return ended(error);
             }
             session.await
         }
     };
     Ok(Some(result??))
+}
+
+fn is_output_failure(error: &anyhow::Error) -> bool {
+    use bssh::ssh::tokio_client::Error::OutputWrite;
+
+    matches!(error.downcast_ref(), Some(OutputWrite(_)))
 }
 
 /// Whether this run can become the master at `path`. Removes what a master left
@@ -623,14 +648,8 @@ async fn can_become_master(path: &Path) -> Result<bool> {
     if remove_stale_control_socket(path, device, inode)? {
         return Ok(true);
     }
-    match probe().await? {
-        ControlPathState::Stale { .. } => anyhow::bail!(
-            "Refusing to remove stale ControlPath '{}': it is not an owned Unix socket",
-            path.display()
-        ),
-        // Another run was faster.
-        state => Ok(state == ControlPathState::Free),
-    }
+    // Another run may have been faster.
+    Ok(probe().await? == ControlPathState::Free)
 }
 
 fn report_existing_master(control: &ResolvedControlInvocation) {
@@ -739,7 +758,7 @@ async fn handle_control_master(
         if !initial_request_was_none {
             warn_about_timeout_in_background(cli);
         }
-        control.session_policy.run_local_command().await?;
+        control.session_policy.run_local_command().await;
         background_worker
             .context("-f requires the supervised SSH worker")?
             .detach(&BackgroundEvent::Detached { exit_code: 0 }, kept)
@@ -778,12 +797,16 @@ async fn handle_control_master(
             return Ok(SSH_CLIENT_FAILURE);
         }
         // Others that share the connection go on, as after any other end.
-        Err(error) if TimedOut::is_cause_of(&error) => {
+        Err(error) if TimedOut::is_cause_of(&error) || is_output_failure(&error) => {
             eprintln!("Error: {error:#}");
             master
                 .finish_after_initial(control.policy.persist, false)
                 .await?;
-            return Ok(TIMED_OUT_STATUS.into());
+            let status = match TimedOut::is_cause_of(&error) {
+                true => TIMED_OUT_STATUS.into(),
+                false => 1,
+            };
+            return Ok(status);
         }
         Err(error) => {
             if let Err(shutdown_error) = master.shutdown_immediately().await {
@@ -863,7 +886,7 @@ async fn run_on_own_connection(
     background_worker: Option<&BackgroundWorker>,
 ) -> Result<i32> {
     let operation = async {
-        resolved_session.policy.run_local_command().await?;
+        resolved_session.policy.run_local_command().await;
         let kept = resolved_session
             .fork_after_authentication
             .then(|| KeptOutput::for_fork(&resolved_session.policy, cli.verbose > 0));
@@ -883,19 +906,17 @@ async fn run_on_own_connection(
         if let Some(kept) = kept {
             kept.end_of_command()?;
         }
+        if let Ok(Some(_)) = status {
+            client.wait_for_forwarded_connections().await;
+        }
         status.map(|status| status.unwrap_or(LEFT_SESSION_STATUS))
     }
     .await;
-    let disconnect = client.disconnect().await;
-    match (operation, disconnect) {
-        (Ok(status), Ok(())) => Ok(i32::try_from(status).unwrap_or(255)),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(error).context("Could not disconnect SSH transport"),
-        (Err(error), Err(disconnect_error)) => {
-            tracing::warn!("SSH operation failed and disconnect also failed: {disconnect_error}");
-            Err(error)
-        }
+    // The session is over, also if the server has closed the connection first.
+    if let Err(error) = client.disconnect().await {
+        tracing::debug!("Could not disconnect SSH transport: {error}");
     }
+    operation.map(|status| i32::try_from(status).unwrap_or(255))
 }
 
 async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client) -> Result<u32> {
@@ -905,13 +926,12 @@ async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client)
         tokio::select! {
             signal = &mut ctrl_c => {
                 signal.context("Could not listen for Ctrl-C while keeping the SSH transport open")?;
-                return Ok(0);
+                return Ok(bssh::utils::interruption::INTERRUPTED as u32);
             }
             () = tokio::time::sleep(Duration::from_secs(1)) => {
-                anyhow::ensure!(
-                    !client.is_closed(),
-                    "SSH transport closed while no remote session was requested"
-                );
+                if client.is_closed() {
+                    return Err(client.reason_of_end().await.into());
+                }
             }
         }
     }
@@ -1090,6 +1110,21 @@ pub async fn dispatch_command_with_background(
         eprintln!(
             "Warning: --password has no effect for the `{}` subcommand and will be ignored",
             subcommand_name(&cli.command)
+        );
+    }
+
+    if cli.fork_after_authentication && cli.stdio_forward.is_some() {
+        eprintln!("Warning: -f has no effect with -W and will be ignored");
+    }
+    let names_master = cli.control_master > 0
+        || cli.control_command.is_some()
+        || cli
+            .control_path
+            .as_ref()
+            .is_some_and(|path| !path.as_os_str().eq_ignore_ascii_case("none"));
+    if names_master && !cli.is_ssh_mode() {
+        eprintln!(
+            "Warning: -M, -S and -O have no effect with -H, --cluster and subcommands, because these make their own connections"
         );
     }
 
@@ -1534,6 +1569,11 @@ fn terminal_name() -> String {
     std::env::var("TERM").unwrap_or_else(|_| PtyConfig::default().term_type)
 }
 
+/// `-W` serves the program that started it, so it stays in the foreground.
+fn forks_after_authentication(cli: &Cli, effective: &bssh::ssh::ssh_config::SshHostConfig) -> bool {
+    cli.stdio_forward.is_none() && effective.fork_after_authentication.unwrap_or(false)
+}
+
 fn cli_tty_mode(cli: &Cli) -> CliTtyMode {
     match cli.tty_requests {
         _ if cli.no_tty => CliTtyMode::Disable,
@@ -1620,6 +1660,7 @@ async fn handle_exec_command(
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let resolver = build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
         let resolved = resolver.resolve_for_node(node);
+        let policy = resolver.policy_without_session_options(node, &resolved)?;
         let key_path = determine_ssh_key_path(
             cli,
             &ctx.config,
@@ -1641,7 +1682,7 @@ async fn handle_exec_command(
             jump_hosts_spec: cli.jump_hosts.as_deref(),
             ssh_connection_config: Some(&resolved),
             ssh_connection_config_resolver: Some(&resolver),
-            session_policy: None,
+            session_policy: Some(&policy),
             ssh_password,
         };
         let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
@@ -1800,7 +1841,6 @@ async fn handle_exec_command(
             command,
             max_parallel: ctx.max_parallel,
             key_path: key_path.as_deref(),
-            verbose: cli.verbose > 0,
             use_agent: cli.use_agent,
             use_password: cli.password,
             ssh_password,

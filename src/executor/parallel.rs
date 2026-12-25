@@ -710,7 +710,8 @@ impl ParallelExecutor {
                             node_clone.host.clone(),
                             node_clone.port,
                             node_clone.username.clone(),
-                        );
+                        )
+                        .for_only_destination(owns_stdin);
                         let config = ConnectionConfig {
                             key_path: key_path.as_deref().map(Path::new),
                             strict_mode,

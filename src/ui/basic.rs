@@ -15,7 +15,9 @@
 use crate::commands::error_format::format_connection_error;
 use crate::executor::ExecutionResult;
 use crate::node::Node;
+use crate::ssh::client::ArrivedOutput;
 use crate::ui::Colorize;
+use std::io::IsTerminal as _;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// `text`, cut to at most `max` bytes with an ellipsis if it is longer. Never
@@ -198,7 +200,7 @@ impl OutputFormatter {
         )
     }
 
-    pub fn format_node_output(result: &ExecutionResult, verbose: bool) -> String {
+    pub fn format_node_output(result: &ExecutionResult) -> String {
         let mut output = String::new();
 
         let node_str = result.node.to_string();
@@ -212,89 +214,78 @@ impl OutputFormatter {
 
         output.push_str(&format!("\n{} {}\n", status_symbol, node_str.bold()));
 
-        match &result.result {
-            Ok(cmd_result) => {
-                if cmd_result.is_success() {
-                    let stdout = cmd_result.stdout_string();
-                    if !stdout.is_empty() {
-                        output.push_str(&Self::format_output_box(&stdout, false));
-                    }
-
-                    if verbose {
-                        let stderr = cmd_result.stderr_string();
-                        if !stderr.is_empty() {
-                            output.push_str(&format!("\n{}\n", "stderr:".yellow()));
-                            output.push_str(&Self::format_output_box(&stderr, true));
-                        }
-                    }
-                } else {
-                    output.push_str(&format!(
-                        "{} Exit code: {}\n",
-                        "⚠".yellow(),
-                        cmd_result.exit_status.to_string().yellow()
-                    ));
-
-                    let stdout = cmd_result.stdout_string();
-                    if !stdout.is_empty() {
-                        output.push_str(&Self::format_output_box(&stdout, false));
-                    }
-
-                    let stderr = cmd_result.stderr_string();
-                    if !stderr.is_empty() {
-                        output.push_str(&format!("\n{}\n", "stderr:".red()));
-                        output.push_str(&Self::format_output_box(&stderr, true));
-                    }
-                }
+        let printed = match &result.result {
+            Ok(command) => Some((&command.output, &command.stderr)),
+            Err(error) => error
+                .downcast_ref::<ArrivedOutput>()
+                .map(|arrived| (&arrived.output, &arrived.stderr)),
+        };
+        if let Ok(command) = &result.result
+            && !command.is_success()
+        {
+            output.push_str(&format!(
+                "{} Exit code: {}\n",
+                "⚠".yellow(),
+                command.exit_status.to_string().yellow()
+            ));
+        }
+        if let Some((stdout, stderr)) = printed {
+            if !stdout.is_empty() {
+                let stdout = String::from_utf8_lossy(stdout);
+                output.push_str(&Self::format_output_box(&stdout, false));
             }
-            Err(error) if result.is_cancelled() => {
-                output.push_str(&format!("{}\n", error.to_string().yellow()));
+            if !stderr.is_empty() {
+                let title = match result.is_success() {
+                    true => "stderr:".yellow(),
+                    false => "stderr:".red(),
+                };
+                output.push_str(&format!("\n{title}\n"));
+                let stderr = String::from_utf8_lossy(stderr);
+                output.push_str(&Self::format_output_box(&stderr, true));
             }
-            Err(error) => {
-                let error = format_connection_error(error);
-                output.push_str(&format!("{} Error: {}\n", "✗".red(), error.red()));
+        }
+        if let Err(error) = &result.result {
+            let text = format_connection_error(error);
+            if result.is_cancelled() {
+                output.push_str(&format!("{}\n", text.yellow()));
+            } else {
+                output.push_str(&format!("{} Error: {}\n", "✗".red(), text.red()));
             }
         }
 
         output
     }
 
+    /// Lines are only wrapped for a terminal. In a file or for another program,
+    /// that would change them.
     fn format_output_box(content: &str, is_error: bool) -> String {
-        let terminal_width = terminal_size::terminal_size()
-            .map(|(w, _)| w.0 as usize)
-            .unwrap_or(80);
-        Self::format_lines(content, is_error, terminal_width)
+        let width = match std::io::stdout().is_terminal() {
+            true => terminal_size::terminal_size().map_or(80, |(width, _)| width.0 as usize),
+            false => usize::MAX,
+        };
+        Self::format_lines(content, is_error, width)
     }
 
     fn format_lines(content: &str, is_error: bool, terminal_width: usize) -> String {
         let mut output = String::new();
         let indent = "  ";
-        // At least the widest character, or nothing would ever fit.
         let max_width = terminal_width.saturating_sub(4).max(2);
 
         for line in content.lines() {
-            if line.width() > max_width {
-                // Wrap long lines
-                let mut remaining = line;
-                while remaining.width() > max_width {
-                    let (chunk, rest) = Self::split_at_width(remaining, max_width);
-                    if is_error {
-                        output.push_str(&format!("{}{}\n", indent, chunk.dimmed()));
-                    } else {
-                        output.push_str(&format!("{indent}{chunk}\n"));
-                    }
-                    remaining = rest;
+            // An empty line is shown as well.
+            let mut rest = line;
+            loop {
+                let (part, next) = Self::split_at_width(rest, max_width);
+                output.push_str(indent);
+                match is_error {
+                    true => output.push_str(&part.dimmed().to_string()),
+                    false => output.push_str(part),
                 }
-                if !remaining.is_empty() {
-                    if is_error {
-                        output.push_str(&format!("{}{}\n", indent, remaining.dimmed()));
-                    } else {
-                        output.push_str(&format!("{indent}{remaining}\n"));
-                    }
+                output.push('\n');
+                if next.is_empty() {
+                    break;
                 }
-            } else if is_error {
-                output.push_str(&format!("{}{}\n", indent, line.dimmed()));
-            } else {
-                output.push_str(&format!("{indent}{line}\n"));
+                rest = next;
             }
         }
 
@@ -307,7 +298,8 @@ impl OutputFormatter {
 
         for (i, ch) in s.char_indices() {
             let ch_width = ch.width().unwrap_or(0);
-            if width + ch_width > max_width {
+            // At least one character, or a line would never end.
+            if width + ch_width > max_width && split_pos > 0 {
                 break;
             }
             width += ch_width;
@@ -437,9 +429,29 @@ mod tests {
             result: Err(anyhow::anyhow!("\u{1b}]0;title\u{7}").context("no connection")),
             is_main_rank: false,
         };
-        let text = OutputFormatter::format_node_output(&result, false);
+        let text = OutputFormatter::format_node_output(&result);
         let expected = "no connection: \\u{1b}]0;title\\u{7}";
         assert!(text.contains(expected), "{text}");
+    }
+
+    /// The time used to grow with the square of the length, to minutes.
+    #[test]
+    fn a_long_line_is_wrapped_at_once() {
+        let line = "x".repeat(4_000_000);
+        let start = std::time::Instant::now();
+        let text = OutputFormatter::format_lines(&line, false, 80);
+        assert_eq!(text.lines().count(), 4_000_000_usize.div_ceil(76));
+        assert_eq!(text.matches('x').count(), line.len());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_character_that_is_too_wide_has_a_line_of_its_own() {
+        // Three columns, and the only one with more than two.
+        for text in ["\u{17d8}", "\u{17d8}a", "a\u{17d8}"] {
+            let (part, _) = OutputFormatter::split_at_width(text, 2);
+            assert_eq!(part.chars().count(), 1, "{text}");
+        }
     }
 
     #[test]

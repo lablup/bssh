@@ -15,9 +15,11 @@
 //! Signal handling for interactive mode
 
 use anyhow::Result;
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::signal;
 use tracing::{debug, info};
 
@@ -36,6 +38,14 @@ pub fn interrupt_status() -> i32 {
         128 + libc::SIGTERM
     } else {
         crate::utils::interruption::INTERRUPTED
+    }
+}
+
+#[cfg(unix)]
+fn ending_signal() -> Signal {
+    match TERMINATED.load(Ordering::Relaxed) {
+        true => Signal::SIGTERM,
+        false => Signal::SIGINT,
     }
 }
 
@@ -98,7 +108,8 @@ pub fn setup_signal_handlers() -> Result<Arc<AtomicBool>> {
     Ok(shutdown)
 }
 
-/// Set up async signal handlers for tokio runtime
+/// Let SIGTERM end the session. SIGHUP and SIGQUIT end the process at once, which
+/// [`RegularMode`](crate::utils::tty::regular_mode::RegularMode) prepares.
 pub async fn setup_async_signal_handlers(shutdown: Arc<AtomicBool>) {
     tokio::spawn(async move {
         // Handle SIGTERM (Unix only)
@@ -117,6 +128,41 @@ pub async fn setup_async_signal_handlers(shutdown: Arc<AtomicBool>) {
             }
         }
     });
+}
+
+/// Ends the process if a session does not end within some seconds after SIGINT or
+/// SIGTERM, for example because nobody reads its output. Works until it is dropped.
+#[cfg(unix)]
+pub(super) struct EndingLimit(Arc<AtomicBool>);
+
+#[cfg(unix)]
+impl EndingLimit {
+    pub(super) fn new() -> Self {
+        /// Far more than a session needs that can end.
+        const LIMIT: Duration = Duration::from_secs(3);
+        const PAUSE: Duration = Duration::from_millis(100);
+
+        let is_over = Arc::<AtomicBool>::default();
+        let is_released = Arc::clone(&is_over);
+        // The threads of the runtime may be blocked.
+        std::thread::spawn(move || {
+            let mut since = None;
+            while !is_released.load(Ordering::SeqCst) {
+                if is_interrupted() && since.get_or_insert_with(Instant::now).elapsed() > LIMIT {
+                    crate::utils::socket_file::end_by(ending_signal());
+                }
+                std::thread::sleep(PAUSE);
+            }
+        });
+        Self(is_over)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EndingLimit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Handle terminal resize signal (Unix only)

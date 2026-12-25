@@ -108,12 +108,17 @@ impl ConnectionEnd {
         self.0.end.get().is_some()
     }
 
-    /// The end of a connection that russh has already closed.
-    async fn wait(&self) -> End {
+    /// Wait until the end of a connection that russh has already closed is known.
+    pub(super) async fn wait_for_record(&self) {
         let recorded = self.0.recorded.notified();
         if !self.is_recorded() {
             let _ = tokio::time::timeout(REASON_DELAY, recorded).await;
         }
+    }
+
+    /// The end of a connection that russh has already closed.
+    async fn wait(&self) -> End {
+        self.wait_for_record().await;
         self.0.end.get().copied().unwrap_or(End {
             at: Instant::now(),
             how: How::Silently,
@@ -376,6 +381,14 @@ pub(super) async fn take_turn_between_connections() -> PromptTurn {
     match kept {
         Some(turn) => turn,
         None => lock_auth_prompt().await,
+    }
+}
+
+/// Whether the server gave no reason for closing the current connection.
+pub(super) async fn has_ended_without_reason() -> bool {
+    match current() {
+        Some(login) => login.end().await.how != How::WithMessage,
+        None => true,
     }
 }
 

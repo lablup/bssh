@@ -28,7 +28,6 @@ mod terminal;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -46,7 +45,8 @@ const START: &str = "bssh::config::loader";
 const CONNECTION: &str = "russh::";
 
 /// What the server of `Mode::Code` asks.
-const QUESTION: &str = "(tester@127.0.0.1) Code: ";
+/// Hosts with the same address have the port in front of it.
+const QUESTION: &str = ") Code: ";
 
 /// What is on the usual screen, and what is drawn on the screen of the TUI.
 fn around_the_tui(output: &str) -> (String, String) {
@@ -98,11 +98,12 @@ async fn runs_without_the_tui_show_the_log_on_a_terminal() {
 /// These end only with a signal.
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_until_a_signal_show_the_log_on_a_terminal() {
+    // Without a listener, `-W` ends by itself.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let silent = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap().to_string();
     for args in [
         &["-vv", "-N", "a"][..],
-        &["-vv", "-W", &silent, "a"],
+        &["-vv", "-W", &target, "a"],
         &["-vv", "-H", "a", "interactive"],
     ] {
         let (work, logs) = two_hosts(TestServer::default()).await;
@@ -171,10 +172,9 @@ async fn a_failure_before_the_tui_shows_the_log() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quiet_runs_show_no_warnings_of_the_log() {
     let work = hosts().await;
-    let mode = fs::Permissions::from_mode(0o644);
-    fs::set_permissions(work.root.join("id"), mode).unwrap();
     for (args, expected) in [(&["a", "true"][..], true), (&["-q", "a", "true"], false)] {
-        let (succeeded, output) = work.run_on_tty(args, &[]).await;
+        let args = [&["-i", "/missing"], args].concat();
+        let (succeeded, output) = work.run_on_tty(&args, &[]).await;
         assert!(succeeded, "{output}");
         assert_eq!(output.contains("WARN"), expected, "{args:?}: {output}");
     }
@@ -259,6 +259,39 @@ async fn the_log_waits_while_a_question_is_open() {
     assert_eq!(answer.trim(), "", "{output}");
     // The first log line about the other host after its answer.
     assert!(log.contains("beginning re-key"), "{output}");
+}
+
+/// So would their output, which used to appear in the middle of the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_waits_while_a_question_is_open() {
+    let asking = start_recording_server(Mode::Code, new_key(), None).await;
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    let server = TestServer::default();
+    let (may_print, log) = (Arc::clone(&server.answer), Arc::clone(&server.log));
+    work.config(
+        &[("a", asking.port), ("b", server.start().await)],
+        "    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
+    // The message about a new host key does not wait, so the key is known before.
+    let (succeeded, output) = work.run(&["-H", "b", "--stream", "both"]).await;
+    assert!(succeeded, "{output}");
+    log.lock().unwrap().clear();
+    // The other host prints when the question is on the screen, and is done.
+    let is_ready = move || {
+        may_print.store(true, Ordering::SeqCst);
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "disconnected")
+    };
+    let replies = vec![(QUESTION, Reply::When(Box::new(is_ready), "123456\n"))];
+    let command = work.command(&["-H", "a,b", "--stream", "ask"]);
+    let (_, output) = work.run_command_on_tty(command, replies).await;
+    let (_, after) = output.split_once(QUESTION).unwrap();
+    let (answer, rest) = after.split_once('\n').unwrap();
+    assert_eq!(answer.trim(), "", "{output}");
+    assert!(rest.contains("hello"), "{output}");
 }
 
 /// Nobody reads the output anymore, which ends the run while a question is open.

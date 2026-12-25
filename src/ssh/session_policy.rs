@@ -16,15 +16,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::process::ExitStatus;
 
 use anyhow::{Context, Result};
 use glob::Pattern;
 use tokio::process::Command;
 
 use crate::node::Node;
+use crate::utils::diagnostics::log_warning_once;
 
 use super::ssh_config::SshHostConfig;
+use super::ssh_config::diagnostic::escape_field;
 use super::tokens::{canonical_host, connection_hash, last_jump_host};
 
 pub const MAX_ENVIRONMENT_NAME_BYTES: usize = 256;
@@ -266,7 +267,7 @@ impl SessionPolicy {
         let configured_command = config
             .remote_command
             .as_deref()
-            .filter(|command| !command.eq_ignore_ascii_case("none"))
+            .filter(|_| config.has_remote_command())
             .map(|command| {
                 expand_tokens(
                     command,
@@ -344,22 +345,23 @@ impl SessionPolicy {
         self
     }
 
-    /// Run the configured local command once after authentication.
-    pub async fn run_local_command(&self) -> Result<()> {
+    /// Run the configured local command once after authentication. As in OpenSSH,
+    /// the session goes on if it fails, with a warning.
+    pub async fn run_local_command(&self) {
         let Some(command) = self.local_command.as_deref() else {
-            return Ok(());
+            return;
         };
-        let status = local_shell(command)
-            .status()
-            .await
-            .with_context(|| "Failed to execute LocalCommand")?;
-        ensure_local_command_success(status)
+        match local_shell(command).status().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => crate::diagnosticln!("Warning: LocalCommand failed ({status})"),
+            Err(error) => crate::diagnosticln!("Warning: cannot run LocalCommand: {error}"),
+        }
     }
 }
 
 impl TokenContext {
     fn for_node(config: &SshHostConfig, node: &Node, jump_spec: Option<&str>) -> Result<Self> {
-        let local_user = whoami::username().unwrap_or_else(|_| "user".to_string());
+        let local_user = crate::config::get_current_username();
         let local_home = dirs::home_dir()
             .unwrap_or_default()
             .to_string_lossy()
@@ -419,7 +421,14 @@ fn resolve_environment(
     let mut environment = BTreeMap::new();
     for (name, value) in local_environment {
         if send_env_selected(name, &send_env_patterns) {
-            validate_environment(name, value)?;
+            // The user did not choose the value of each variable that is there.
+            if let Err(error) = validate_environment(name, value) {
+                log_warning_once!(
+                    "The environment variable {} is not sent: {error}",
+                    escape_field(name)
+                );
+                continue;
+            }
             environment.insert(name.clone(), value.clone());
             validate_environment_count(environment.len())?;
         }
@@ -621,14 +630,6 @@ fn validate_shell_token_value(name: &str, value: &str) -> Result<()> {
         anyhow::bail!("Unsafe {name} value for SSH command token expansion");
     }
     Ok(())
-}
-
-fn ensure_local_command_success(status: ExitStatus) -> Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("LocalCommand exited with status {status}")
-    }
 }
 
 #[cfg(unix)]

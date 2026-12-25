@@ -137,7 +137,8 @@ TerminalGuard
 - Error logging (can't panic in Drop)
 - Direct stderr writes as last resort
 - Force terminal reset on panic: `\x1b[0m\x1b[?25h`
-- SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect
+- SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect. A thread ends the process if that has not happened after three seconds, for example because nobody reads the terminal
+- `poll_event` waits for the terminal itself, because `crossterm` reads a closed one without end
 
 #### Login prompts
 
@@ -148,7 +149,7 @@ A connection may ask for a password, passphrase, PIN, or keyboard-interactive an
 **Problem Solved:**
 When ERROR or WARN level logs occur during TUI mode execution, the log messages were previously printed directly to the screen, breaking the ratatui alternate screen layout. The log panel captures these messages in a buffer and displays them in a dedicated panel within the TUI.
 
-Messages that bssh writes for the user with `diagnosticln!` do not go through tracing. `HeldFromTerminal` in `src/utils/diagnostics.rs` keeps them off the terminal while the TUI draws, and prints them when it leaves the screen, also for a password prompt. With `-E`, or if standard error is not a terminal, they are written at once. The banner of a server takes the same way with `write_banner`, but goes to standard error also with `-E`, as in OpenSSH.
+Messages that bssh writes for the user with `diagnosticln!` do not go through tracing. `HeldFromTerminal` in `src/utils/diagnostics.rs` keeps them off the terminal while the TUI draws, and prints them when it leaves the screen, also for a password prompt. With `-E`, or if standard error is not a terminal, they are written at once. The banner of a server takes the same way with `write_banner`, but goes to standard error also with `-E`, as in OpenSSH. Banners and the messages of a `ProxyCommand` are of the kind `Foreign`: they can come without end, so only the last 256 KB are kept, and they also wait while a question of another host is open.
 
 `init_logging` also writes every log message through `diagnostics.rs`, so the same rule decides where it goes: to standard error, unless the TUI has the screen at that moment. No code predicts whether a run will open the TUI. Messages for the user are all kept until the TUI ends, but of the log only the last `BSSH_TUI_LOG_MAX_ENTRIES` lines (at most 4 MiB), with a note about the number of older ones. A question on the terminal keeps the log back in the same way. The thread `bssh-log` decides this when it writes a line, and not the task that logs it: this thread holds the lock while the terminal takes no output, and a task that waits for the lock could not be ended with Ctrl+C. If the process exits while the question is open, the lines are printed then.
 

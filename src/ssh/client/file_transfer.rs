@@ -758,8 +758,8 @@ impl SshClient {
         ssh_connection_config: &SshConnectionConfig,
         ssh_connection_config_resolver: Option<&SshConnectionConfigResolver>,
     ) -> Result<Client> {
-        // Determine authentication method
-        // Note: use_keychain is set to false for file transfers to avoid prompts
+        // Determine authentication method. `UseKeychain` is part of the policy in
+        // `ssh_connection_config`.
         let auth_method = self
             .determine_auth_method(
                 key_path,

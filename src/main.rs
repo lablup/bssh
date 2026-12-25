@@ -21,13 +21,16 @@ use bssh::cli::{
     unknown_option_message, warn_about_pdsh_compat_variable,
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
+use bssh::config::{Config, ConfigUse};
 use bssh::ssh::{TIMED_OUT_STATUS, TimedOut};
-use bssh::utils::diagnostics::printable;
+use bssh::utils::diagnostics::{printable, write_answer};
 use bssh::utils::interruption;
 use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 
 mod app;
+
+const VERSION_LINE: &str = concat!("bssh_", env!("CARGO_PKG_VERSION"), "\n");
 
 #[cfg(unix)]
 use app::background;
@@ -72,8 +75,25 @@ fn report(error: &anyhow::Error) {
     bssh::diagnosticln!("Error: {}", printable(&format!("{error:?}")));
 }
 
+/// The arguments, which can be any bytes on Unix.
+fn arguments() -> Result<Vec<String>> {
+    std::env::args_os()
+        .map(|argument| {
+            argument.into_string().map_err(|argument| {
+                anyhow::anyhow!("The argument {argument:?} is not valid UTF-8, which bssh needs")
+            })
+        })
+        .collect()
+}
+
 async fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match arguments() {
+        Ok(args) => args,
+        Err(error) => {
+            report(&error);
+            std::process::exit(255);
+        }
+    };
 
     // Check for pdsh compatibility mode
     // Priority: env var / binary name > --pdsh-compat flag
@@ -101,7 +121,7 @@ async fn run() -> Result<()> {
             }
         };
         if invocation.version {
-            eprintln!("bssh_{}", env!("CARGO_PKG_VERSION"));
+            write_answer(VERSION_LINE);
             return Ok(());
         }
         if let Some(query) = invocation.query.as_deref() {
@@ -277,7 +297,7 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     bssh::ui::configure_color(cli.color);
 
     if cli.version {
-        eprintln!("bssh_{}", env!("CARGO_PKG_VERSION"));
+        write_answer(VERSION_LINE);
         return Ok(());
     }
 
@@ -302,7 +322,8 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
         if cli.verbose > 0 {
             init_logging_console_only(cli.verbose);
         }
-        let config = bssh::config::Config::load_with_priority(cli.config.as_deref()).await?;
+        let config = Config::load_with_priority(cli.config.as_deref(), ConfigUse::AllClusters);
+        let config = config.await?;
         bssh::commands::list::list_clusters(&config);
         return Ok(());
     }
@@ -349,6 +370,11 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
             .await
             .map_err(|error| map_hard_failure(&cli.command, true, error))?;
         std::process::exit(exit_code);
+    }
+
+    // Each connection and each forwarded one needs some.
+    if let Err(error) = bssh::utils::descriptors::raise_limit() {
+        tracing::debug!("Cannot raise the limit of open files: {error}");
     }
 
     // Dispatch to the appropriate command handler

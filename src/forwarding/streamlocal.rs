@@ -47,7 +47,6 @@ use nix::sys::signal::Signal;
 use russh::{Channel, client::Msg};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinSet;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -418,7 +417,7 @@ impl LocalStreamForwarder {
 
         let connect = Arc::new(connect);
         let semaphore = Arc::new(Semaphore::new(config.max_connections));
-        let mut connections = JoinSet::new();
+        let connections = ssh_client.forwarded_connections();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -431,7 +430,7 @@ impl LocalStreamForwarder {
                         };
                         let client = Arc::clone(&ssh_client);
                         let connect = Arc::clone(&connect);
-                        let cancel = cancel_token.clone();
+                        let cancel = connections.end_token();
                         let address_family = config.address_family;
                         connections.spawn(async move {
                             let _permit = permit;
@@ -456,13 +455,10 @@ impl LocalStreamForwarder {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 },
-                _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = cancel_token.cancelled() => break,
             }
         }
 
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
         listener.close();
         tracing::info!("Local forwarding on {listen} stopped");
         send_status(ForwardingStatus::Stopped);
@@ -492,7 +488,7 @@ pub(super) async fn run_remote_unix_listener(
 
     let target = Arc::new(RemoteForwardTarget::for_endpoint(
         connect.clone(),
-        cancel.clone(),
+        ssh_client.forwarded_connections().clone(),
         request_timeout,
         config.max_connections,
     ));

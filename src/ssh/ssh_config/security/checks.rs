@@ -15,17 +15,32 @@
 //! Security checks for different file types
 
 use anyhow::Result;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::super::diagnostic::escape_path;
+
+/// Whether `pattern`, which is an absolute path or a part of a name, is in `path`.
+/// `/home/me/dev/key` is not in `/dev/`.
+fn is_in(path: &str, pattern: &str) -> bool {
+    if pattern.starts_with('/') {
+        // macOS has `/etc` as a link to `/private/etc`.
+        let path = path.strip_prefix("/private").unwrap_or(path);
+        path.starts_with(pattern)
+    } else {
+        path.contains(pattern)
+    }
+}
 
 /// Validate security properties of identity files
 pub fn validate_identity_file_security(path: &Path, line_number: usize) -> Result<()> {
     // Check for sensitive system paths
     let path_str = path.to_string_lossy();
     let escaped_path = escape_path(path);
+
+    // The usual way to name no key.
+    if path == Path::new("/dev/null") {
+        return Ok(());
+    }
 
     // Block access to critical system files
     let sensitive_patterns = [
@@ -45,48 +60,10 @@ pub fn validate_identity_file_security(path: &Path, line_number: usize) -> Resul
     ];
 
     for pattern in &sensitive_patterns {
-        if path_str.contains(pattern) {
+        if is_in(&path_str, pattern) {
             anyhow::bail!(
                 "Security violation: Identity file path '{escaped_path}' at line {line_number} points to sensitive system location. \
                  Access to system files is not allowed for security reasons."
-            );
-        }
-    }
-
-    // On Unix systems, check file permissions if the file exists
-    #[cfg(unix)]
-    if path.exists()
-        && path.is_file()
-        && let Ok(metadata) = std::fs::metadata(path)
-    {
-        let permissions = metadata.permissions();
-        let mode = permissions.mode();
-
-        // Check if file is world-readable (dangerous for private keys)
-        if mode & 0o004 != 0 {
-            tracing::warn!(
-                "Security warning: Identity file '{}' at line {} is world-readable. \
-                     Private SSH keys should not be readable by other users (chmod 600 recommended).",
-                escaped_path,
-                line_number
-            );
-        }
-
-        // Check if file is group-readable (also not ideal for private keys)
-        if mode & 0o040 != 0 {
-            tracing::warn!(
-                "Security warning: Identity file '{}' at line {} is group-readable. \
-                     Private SSH keys should only be readable by the owner (chmod 600 recommended).",
-                escaped_path,
-                line_number
-            );
-        }
-
-        // Check if file is world-writable (very dangerous)
-        if mode & 0o002 != 0 {
-            anyhow::bail!(
-                "Security violation: Identity file '{escaped_path}' at line {line_number} is world-writable. \
-                     This is extremely dangerous and must be fixed immediately."
             );
         }
     }
@@ -117,7 +94,7 @@ pub fn validate_known_hosts_file_security(path: &Path, line_number: usize) -> Re
     ];
 
     for pattern in &sensitive_patterns {
-        if path_str.contains(pattern) {
+        if is_in(&path_str, pattern) {
             anyhow::bail!(
                 "Security violation: Known hosts file path '{escaped_path}' at line {line_number} points to sensitive system location. \
                  Access to system files is not allowed for security reasons."
@@ -173,36 +150,10 @@ pub fn validate_certificate_file_security(path: &Path, line_number: usize) -> Re
         ".zsh_history",
         ".mysql_history",
         ".psql_history",
-        "id_rsa", // Private keys should not be used as certificates
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
     ];
 
     for pattern in &forbidden_patterns {
-        if path_str.contains(pattern) {
-            // Special handling for SSH key patterns
-            if pattern.starts_with("id_") {
-                // Check if this looks like a private key (not a certificate)
-                // Allow: id_rsa-cert.pub, id_rsa_cert.pub, etc.
-                // Block: id_rsa, id_rsa.pub (regular public key, not certificate)
-                if path_str.ends_with("-cert.pub")
-                    || path_str.ends_with("_cert.pub")
-                    || path_str.ends_with("-cert.pem")
-                {
-                    continue; // This is a certificate file, allow it
-                }
-
-                // Check if it's exactly the private key name without certificate suffix
-                if path_str.ends_with(pattern) || path_str.ends_with(&format!("{pattern}.pub")) {
-                    anyhow::bail!(
-                        "Security violation: Certificate file path '{escaped_path}' at line {line_number} appears to be a private key or regular public key. \
-                         SSH certificate files should end with '-cert.pub' or similar suffix. Use CertificateFile for certificates, not regular keys."
-                    );
-                }
-                continue; // For other cases with id_* in path, allow them
-            }
-
+        if is_in(&path_str, pattern) {
             anyhow::bail!(
                 "Security violation: Certificate file path '{escaped_path}' at line {line_number} points to forbidden system location. \
                  System files and sensitive locations cannot be used as SSH certificates."
@@ -271,7 +222,7 @@ pub fn validate_general_file_security(path: &Path, line_number: usize) -> Result
     ];
 
     for pattern in &forbidden_patterns {
-        if path_str.contains(pattern) {
+        if is_in(&path_str, pattern) {
             anyhow::bail!(
                 "Security violation: File path '{escaped_path}' at line {line_number} points to forbidden system location. \
                  Access to this location is not allowed for security reasons."

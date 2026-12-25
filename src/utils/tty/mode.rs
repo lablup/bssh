@@ -21,6 +21,7 @@ use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
 use nix::sys::termios::{self, FlushArg, InputFlags, LocalFlags, OutputFlags, SetArg, Termios};
@@ -200,6 +201,32 @@ impl SignalWatch {
             Some(previous)
         });
         Self { previous }
+    }
+
+    /// Wait until `is_over`, and end the process if a signal that ends it has not
+    /// taken effect after `limit`. What holds the signals may hang meanwhile, for
+    /// example in a terminal that nobody reads.
+    pub(crate) fn enforce_ending(is_over: &AtomicBool, limit: Duration) {
+        const PAUSE: Duration = Duration::from_millis(100);
+
+        let mut since: Option<Instant> = None;
+        while !is_over.load(Ordering::SeqCst) {
+            let caught = WATCHED
+                .iter()
+                .zip(&CAUGHT)
+                .find(|(signal, caught)| ENDING.contains(signal) && caught.load(Ordering::SeqCst));
+            if let Some((signal, _)) = caught
+                && since.get_or_insert_with(Instant::now).elapsed() > limit
+            {
+                // Does not wait for the output, unlike leaving the screen.
+                let _ = crossterm::terminal::disable_raw_mode();
+                let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+                // SAFETY: the default action runs no code of this process.
+                let _ = unsafe { sigaction(*signal, &action) };
+                let _ = raise(*signal);
+            }
+            std::thread::sleep(PAUSE);
+        }
     }
 
     pub(crate) fn has_caught(&self) -> bool {

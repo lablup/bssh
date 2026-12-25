@@ -80,8 +80,8 @@ impl ExecutionResult {
 
     /// Print the output of the host. A closed or failing standard output is
     /// ignored, because this has no result to report it with.
-    pub fn print_output(&self, verbose: bool) {
-        let output = OutputFormatter::format_node_output(self, verbose);
+    pub fn print_output(&self) {
+        let output = OutputFormatter::format_node_output(self);
         let _ = std::io::stdout().write_all(output.as_bytes());
     }
 }

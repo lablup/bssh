@@ -14,14 +14,36 @@
 
 use std::{borrow::Cow, path::Path};
 
+/// Characters that are not control characters but are invisible or change the
+/// order of the text around them, so what is shown is not what was sent.
+/// Joiners are not listed, because some scripts and emoji need them.
+pub(crate) fn is_deceptive(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// `value` for the terminal, with every control and deceptive character escaped.
 pub(crate) fn escape_field(value: &str) -> Cow<'_, str> {
-    if !value.chars().any(char::is_control) {
+    let must_escape = |character: char| character.is_control() || is_deceptive(character);
+    if !value.chars().any(must_escape) {
         return Cow::Borrowed(value);
     }
 
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
-        if character.is_control() {
+        if must_escape(character) {
             escaped.extend(character.escape_default());
         } else {
             escaped.push(character);

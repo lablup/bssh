@@ -128,6 +128,11 @@ async fn remote_commands_of_several_hosts() {
     for (args, message) in [
         (&["-H", "here,third"][..], "RemoteCommand for third"),
         (&["-H", "third"], "No command specified"),
+        // No session is wanted there, so nothing would run.
+        (
+            &["-o", "SessionType=none", "-H", "here,other"],
+            "No command specified",
+        ),
         (
             &["-H", "here,other", "true"],
             "RemoteCommand cannot be used",

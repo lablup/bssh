@@ -35,7 +35,9 @@ mod ssh_server;
 mod terminal;
 
 use client::{Client, kinds, pause, saved_files, two_hosts, wait_until};
-use ssh_server::{TestServer, closed_port, has_received, new_key, numbered_lines, workspace};
+use ssh_server::{
+    BREAK_OFF, GO_ON, TestServer, closed_port, has_received, new_key, numbered_lines, workspace,
+};
 use terminal::Workspace;
 
 // ------------------------------------------------------------- blocked output
@@ -366,6 +368,17 @@ async fn a_closed_pipe_causes_no_panic_in_the_other_modes() {
     }
 }
 
+/// The version goes to standard error, as with OpenSSH.
+#[test]
+fn a_closed_standard_error_is_no_reason_to_panic() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let work = Workspace::new();
+    let mut client = work.command(&["-V"]);
+    client.stderr(writer).stdout(std::process::Stdio::null());
+    assert_eq!(client.status().unwrap().code(), Some(0));
+}
+
 /// The exit code of `bssh host command` is only for output that is passed on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_pipe_leaves_the_files_of_a_single_host() {
@@ -401,7 +414,52 @@ async fn a_closed_stderr_ends_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_write_error_is_reported_once_and_the_hosts_go_on() {
     let (work, logs) = two_hosts(TestServer::default()).await;
-    let mut command = work.command(&["-H", "a,b", "--stream", "lines 100000"]);
+    let command = work.command(&["-H", "a,b", "--stream", "lines 100000"]);
+    let command = with_full_disk(&work, command);
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("Could not write to standard output"));
+    wait_until(has_received(&logs, "disconnected", 2)).await;
+}
+
+/// A shared connection used to cut the output and to end with 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_error_is_reported_with_a_control_master() {
+    let (work, logs) = two_hosts(TestServer::default()).await;
+    let path = format!("ControlPath={}", work.root.join("s").display());
+    let master = ["-o", &path, "-o", "ControlMaster=yes"];
+    let own = [&master[..], &["a", "lines 100000"]].concat();
+    let command = with_full_disk(&work, work.command(&own));
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Could not write to standard output"),
+        "{stderr}"
+    );
+
+    let master = Client::start(&work, &[&master[..], &["-N", "a"]].concat());
+    wait_until(|| work.root.join("s").exists()).await;
+    let command = work.command(&["-o", &path, "a", "lines 100000"]);
+    let command = with_full_disk(&work, command);
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Could not write to standard output"),
+        "{stderr}"
+    );
+    let logins = logs[0]
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| *event == "connected")
+        .count();
+    assert_eq!(logins, 2);
+    drop(master);
+}
+
+/// `command` with a file as standard output that takes only its first 100 kB.
+fn with_full_disk(work: &Workspace, mut command: std::process::Command) -> std::process::Command {
     let file = std::fs::File::create(work.root.join("full")).unwrap();
     // SAFETY: all calls are async-signal-safe.
     unsafe {
@@ -420,11 +478,7 @@ async fn another_write_error_is_reported_once_and_the_hosts_go_on() {
             Ok(())
         });
     }
-    let (code, _, stderr) = Client::spawn(command, false).finish().await;
-    assert_eq!(code, Some(1), "{stderr}");
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.contains("Could not write to standard output"));
-    wait_until(has_received(&logs, "disconnected", 2)).await;
+    command
 }
 
 // ------------------------------------------------------------ lines in parts
@@ -479,4 +533,80 @@ async fn a_question_appears_while_the_command_waits() {
         shown.contains("[127.0.0.1] name: \n[127.0.0.1] hello\n"),
         "{shown}"
     );
+}
+
+/// Everything that a host printed appears in every mode: what its command wrote
+/// to standard error although it was successful, and what came before the end of
+/// the connection or of the time. Only `--stream` and `--output-dir` showed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_output_of_a_host_gets_lost() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let limit = &["--timeout", "2"][..];
+    for (command, limit, code) in [
+        ("both", &[][..], 0),
+        (BREAK_OFF, &[], 1),
+        (GO_ON, limit, 124),
+    ] {
+        for mode in [&[][..], &["--stream"], &["--output-dir", "files"]] {
+            let args = [&["-H", "a,b"][..], mode, limit, &[command]].concat();
+            let (status, stdout, stderr) = Client::start(&work, &args).finish().await;
+            assert_eq!(status, Some(code), "{args:?}: {stderr}");
+            let shown = match mode {
+                ["--output-dir", directory] => {
+                    let files = std::fs::read_dir(work.root.join(directory)).unwrap();
+                    let texts = files.map(|file| {
+                        std::fs::read_to_string(file.unwrap().path()).unwrap_or_default()
+                    });
+                    let shown = texts.collect::<Vec<_>>().join("\n");
+                    std::fs::remove_dir_all(work.root.join(directory)).unwrap();
+                    shown
+                }
+                _ => String::from_utf8(stdout).unwrap() + &stderr,
+            };
+            for part in ["out", "err"] {
+                // Without the prefix or the indentation.
+                let texts = shown
+                    .lines()
+                    .map(|line| line.rsplit("] ").next().unwrap().trim());
+                let count = texts.filter(|text| *text == part);
+                assert_eq!(count.count(), 2, "{args:?}, {part}: {shown}");
+            }
+        }
+    }
+}
+
+/// Another program gets the lines of a host as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_lines_are_only_wrapped_for_a_terminal() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let command = format!("say {}", "long ".repeat(100));
+    let (status, stdout, stderr) = Client::start(&work, &["-H", "a,b", &command])
+        .finish()
+        .await;
+    assert_eq!(status, Some(0), "{stderr}");
+    let stdout = String::from_utf8(stdout).unwrap();
+    let printed = "long ".repeat(100);
+    let whole = stdout.lines().filter(|line| line.trim() == printed.trim());
+    // The header names the command as well.
+    assert_eq!(whole.count(), 2, "{stdout}");
+}
+
+/// The code used to be 0, as if everything had been done.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_a_connection_without_a_session_with_its_code() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let options = ["-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo on"];
+    // Until bssh waits, the signal has its usual effect. That can take longer on
+    // a busy machine.
+    for millis in [300, 1000, 5000, 20_000] {
+        let mut client = Client::start(&work, &[&options[..], &["-N", "a"]].concat());
+        client.read_until("on\n").await;
+        pause(millis).await;
+        client.interrupt();
+        if let Some(code) = client.exit_code().await {
+            assert_eq!(code, 130);
+            return;
+        }
+    }
+    panic!("the signal always ended the process at once");
 }

@@ -642,8 +642,10 @@ async fn parallel_hosts_never_run_two_programs() {
     askpass(&work, ANSWER);
     let mut hosts = Vec::new();
     let mut logs = Vec::new();
+    let mut questions = Vec::new();
     for name in ["a", "b", "c"] {
         let (port, log) = start_server(Mode::Code).await;
+        questions.push(format!("1||(tester@127.0.0.1:{port}) Code: "));
         hosts.push((name, port));
         logs.push(log);
     }
@@ -653,7 +655,10 @@ async fn parallel_hosts_never_run_two_programs() {
     for log in logs {
         assert_eq!(events(&log), ["start", "code 123456", "exec"]);
     }
-    assert_eq!(calls(&work), [(); 3].map(|()| format!("1||{PROMPT}")));
+    let mut calls = calls(&work);
+    calls.sort();
+    questions.sort();
+    assert_eq!(calls, questions);
 }
 
 #[tokio::test(flavor = "multi_thread")]

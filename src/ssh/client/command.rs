@@ -93,7 +93,10 @@ impl SshClient {
         use crate::ssh::tokio_client::Error;
         let has_started = matches!(
             error,
-            Error::CommandEndedBySignal(_) | Error::CommandStopped | Error::ClosedByServer(_)
+            Error::CommandEndedBySignal(_)
+                | Error::CommandStopped
+                | Error::ClosedByServer(_)
+                | Error::ServerSilent(_)
         );
         let error = anyhow::Error::new(error);
         if has_started {
@@ -105,28 +108,24 @@ impl SshClient {
         ))
     }
 
+    /// Leave the server. The operation is over, so its result counts, also if the
+    /// server has closed the connection first.
     async fn finish_with_disconnect<T>(
         &self,
         client: &crate::ssh::tokio_client::Client,
         operation: Result<T>,
     ) -> Result<T> {
-        let disconnect = client.disconnect().await.with_context(|| {
-            format!(
-                "Failed to disconnect SSH connection from {}:{}",
-                self.host, self.port
-            )
-        });
-        match (operation, disconnect) {
-            (Err(operation_error), Err(disconnect_error)) => {
-                tracing::warn!(
-                    "SSH operation failed and connection teardown also failed: {disconnect_error:#}"
-                );
-                Err(operation_error)
-            }
-            (Err(operation_error), Ok(())) => Err(operation_error),
-            (Ok(_), Err(disconnect_error)) => Err(disconnect_error),
-            (Ok(value), Ok(())) => Ok(value),
+        if self.is_only_one && operation.is_ok() {
+            client.wait_for_forwarded_connections().await;
         }
+        if let Err(error) = client.disconnect().await {
+            tracing::debug!(
+                "Could not disconnect from {}:{}: {error}",
+                self.host,
+                self.port
+            );
+        }
+        operation
     }
 
     /// Connect and run the session of `config` on the terminal of the user, for
@@ -144,15 +143,20 @@ impl SshClient {
             .context("A session on the terminal needs a policy")?;
         let client = self.connect_authenticated(config).await?;
         let operation = async {
-            policy.run_local_command().await?;
+            policy.run_local_command().await;
             let session = client.run_session_on_terminal(policy, sudo_password);
             let limit = TimeLimit::new(config.timeout_seconds, &self.host, self.port);
             let status = TimeLimit::apply(limit.as_ref(), session).await?;
             let status = status
                 .with_context(|| format!("The session on {}:{} failed", self.host, self.port))?;
-            Ok(status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS))
+            Ok(status)
         }
         .await;
+        if let Ok(None) = operation {
+            // The user has left all of it.
+            self.is_only_one = false;
+        }
+        let operation = operation.map(|status| status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS));
         self.finish_with_disconnect(&client, operation).await
     }
 
@@ -196,10 +200,16 @@ impl SshClient {
             .map_or(crate::ssh::tokio_client::AddressFamily::Any, |value| {
                 value.address_family
             });
-        let operation = client
-            .forward_stdio(target, address_family)
-            .await
-            .context("Failed to forward standard I/O over SSH");
+        let operation = async {
+            if let Some(policy) = config.session_policy {
+                policy.run_local_command().await;
+            }
+            client
+                .forward_stdio(target, address_family)
+                .await
+                .context("Failed to forward standard I/O over SSH")
+        }
+        .await;
         self.finish_with_disconnect(&client, operation).await
     }
 
@@ -269,7 +279,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command: {}", command);
             self.execute_with_timeout(
@@ -404,7 +414,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command with streaming: {}", command);
             self.execute_streaming_with_timeout(
@@ -551,7 +561,7 @@ impl SshClient {
         tracing::debug!("Connected and authenticated successfully");
         let operation = async {
             if let Some(policy) = config.session_policy {
-                policy.run_local_command().await?;
+                policy.run_local_command().await;
             }
             tracing::debug!("Executing command with sudo support: {}", command);
             self.execute_sudo_with_timeout(

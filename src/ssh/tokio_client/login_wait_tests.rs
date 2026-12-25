@@ -99,7 +99,7 @@ where
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let key = key.encrypt(&mut rand::rng(), "secret").unwrap();
     let path = directory.path().join("id");
-    std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    crate::test_helpers::write_private(&path, key.to_openssh(LineEnding::LF).unwrap());
 
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let known = host_key.public_key().to_openssh().unwrap();

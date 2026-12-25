@@ -228,6 +228,22 @@ pub fn parse_option(
             environment::parse_environment_option(host, keyword, args, line_number)
         }
 
+        // Destination options
+        "refuseconnection" => {
+            if args.is_empty() {
+                anyhow::bail!("RefuseConnection requires a message at line {line_number}");
+            }
+            host.refused_by.get_or_insert_with(|| {
+                let message = args.join(" ");
+                format!(
+                    "{}: RefuseConnection: {}",
+                    source.location(),
+                    escape_field(&message)
+                )
+            });
+            Ok(())
+        }
+
         // UI options
         "requesttty" | "escapechar" | "loglevel" | "syslogfacility" | "protocol" => {
             ui::parse_ui_option(host, keyword, args, line_number)
@@ -324,8 +340,13 @@ fn validate_retained_option(keyword: &str, args: &[String], line_number: usize) 
         | "gssapikeyexchange"
         | "gssapirenewalforcesrekey"
         | "gssapitrustdns"
-        | "streamlocalbindunlink"
-        | "warnweakcrypto" => boolean()?,
+        | "streamlocalbindunlink" => boolean()?,
+        "warnweakcrypto" => {
+            one()?;
+            if !args[0].eq_ignore_ascii_case("no-pq-kex") {
+                boolean()?;
+            }
+        }
         "tunnel" => {
             one()?;
             if !matches!(

@@ -18,8 +18,9 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -33,7 +34,7 @@ mod terminal;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{Files, Running, Server, USER, run};
-use terminal::{RUN_CLIENT, Reply, Workspace};
+use terminal::{RUN_CLIENT, Reply, Workspace, echoes};
 
 /// `hosts` are names and ports. The files are those of the first server.
 fn interactive(files: &Files, hosts: &[(&str, u16)]) -> Command {
@@ -147,8 +148,10 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
     // SAFETY: `signal` may be called after `fork`.
     unsafe {
         client.pre_exec(|| {
-            // Who starts the tests may ignore it.
+            // Who starts the tests may ignore them, as a shell does for `&`.
             nix::libc::signal(nix::libc::SIGINT, nix::libc::SIG_DFL);
+            nix::libc::signal(nix::libc::SIGQUIT, nix::libc::SIG_DFL);
+            nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL);
             Ok(())
         });
     }
@@ -240,6 +243,8 @@ fn a_signal_ends_a_session_without_a_terminal() {
             (true, Signal::SIGINT, 130),
             (false, Signal::SIGINT, 130),
             (true, Signal::SIGTERM, 143),
+            (true, Signal::SIGHUP, 129),
+            (true, Signal::SIGQUIT, 131),
         ] {
             let (mut client, mut stdin) = with_pipe(&server, hosts);
             writeln!(stdin, "echo st''arted; sleep 100").unwrap();
@@ -249,11 +254,169 @@ fn a_signal_ends_a_session_without_a_terminal() {
             });
             let pid = Pid::from_raw(i32::try_from(client.process.id()).unwrap());
             kill(pid, signal).unwrap();
-            let status = client.finish().status.code();
+            let status = client.finish().status;
+            // What a shell makes of a signal that has ended the program.
+            let status = status.code().or(status.signal().map(|signal| 128 + signal));
             assert_eq!(status, Some(code), "{signal}, {has_input}: {}", hosts.len());
             drop(stdin);
         }
     }
+}
+
+/// Nothing looks for the signal while the output waits for its reader.
+#[test]
+fn a_signal_ends_a_session_whose_output_nobody_reads() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for hosts in [&hosts[..1], &hosts] {
+        for signal in [
+            Signal::SIGINT,
+            Signal::SIGTERM,
+            Signal::SIGHUP,
+            Signal::SIGQUIT,
+        ] {
+            let mut client = interactive(&server.files, hosts);
+            let (reader, writer) = std::io::pipe().unwrap();
+            client
+                .stdin(Stdio::piped())
+                .stdout(writer)
+                .stderr(Stdio::null());
+            // SAFETY: `signal` may be called after `fork`.
+            unsafe {
+                client.pre_exec(|| {
+                    for number in [
+                        nix::libc::SIGINT,
+                        nix::libc::SIGTERM,
+                        nix::libc::SIGHUP,
+                        nix::libc::SIGQUIT,
+                    ] {
+                        nix::libc::signal(number, nix::libc::SIG_DFL);
+                    }
+                    Ok(())
+                });
+            }
+            let mut process = client.spawn().unwrap();
+            // It holds the writing end as well.
+            drop(client);
+            let mut stdin = process.stdin.take().unwrap();
+            stdin.write_all(b"yes\n").unwrap();
+            wait_until_full(&reader);
+            kill(Pid::from_raw(process.id().cast_signed()), signal).unwrap();
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = process.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(20) {
+                    process.kill().unwrap();
+                    process.wait().unwrap();
+                    panic!("{signal} does not end a session with {}", hosts.len());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.signal(), Some(signal as i32), "{status}");
+        }
+    }
+}
+
+/// Wait until the pipe has something, and does not get more for a second.
+fn wait_until_full(reader: &std::io::PipeReader) {
+    use std::os::fd::AsRawFd as _;
+
+    let start = Instant::now();
+    let mut last = (0, start);
+    while last.0 == 0 || last.1.elapsed() < Duration::from_secs(1) {
+        let mut waiting: nix::libc::c_int = 0;
+        // SAFETY: the call writes one integer.
+        let result =
+            unsafe { nix::libc::ioctl(reader.as_raw_fd(), nix::libc::FIONREAD, &mut waiting) };
+        assert_eq!(result, 0);
+        if waiting != last.0 {
+            last = (waiting, Instant::now());
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{waiting} bytes");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the user types has to arrive while a program prints without a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_prints_without_end_can_be_stopped() {
+    let server = Server::start(json!({}));
+    let port = server.address.port().to_string();
+    let endless = "yes endl''ess\n";
+    // The first line of the program follows the one that is typed.
+    let line = "\nendless";
+    for (args, stop, status) in [
+        (&["-p", &port, "127.0.0.1"][..], "\x03", 7),
+        (&["-p", &port, "127.0.0.1"], "\r~.", 255),
+        (&["-p", &port, "-H", "127.0.0.1", "interactive"], "\x03", 7),
+        (&["-p", &port, "-M", "-S", "s", "127.0.0.1"], "\x03", 7),
+    ] {
+        let known_hosts = format!("UserKnownHostsFile={}", server.files.text("known_hosts"));
+        let mut client = Command::new(env!("CARGO_BIN_EXE_bssh"));
+        server.files.isolate(&mut client);
+        client
+            .env("TERM", "xterm")
+            .args(["-F", "/dev/null", "-o", &known_hosts, "-l", USER])
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-i",
+                &server.files.text("id"),
+            ])
+            .args(args);
+        let mut replies = vec![
+            type_at("", "echo re''ady\n"),
+            type_at("\nready", endless),
+            type_at(line, stop),
+        ];
+        if status == 7 {
+            replies.push(type_at("^C", "echo stop''ped; exit 7\n"));
+        }
+        let output = at_terminal(client, replies, status).await;
+        assert_eq!(output.contains("\nstopped"), status == 7, "{args:?}");
+    }
+}
+
+/// The prompt comes back, and what the user types counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_hosts_can_be_left_while_they_print_without_end() {
+    let server = Server::start(json!({}));
+    for leave in ["exit\n", "\x04"] {
+        let client = interactive(&server.files, &both_names(&server));
+        let replies = vec![type_at("bssh> ", "yes\n"), type_at("bssh> ", leave)];
+        at_terminal(client, replies, 0).await;
+    }
+}
+
+/// SIGHUP and SIGQUIT used to leave the terminal in the mode of the line editor,
+/// and every end moved the cursor to the top of the screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_at_the_prompt_leaves_a_usable_terminal() {
+    let server = Server::start(json!({}));
+    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+        let client = interactive(&server.files, &both_names(&server));
+        let replies = vec![("bssh> ", Reply::Signal(signal))];
+        let output = at_terminal(client, replies, 128 + signal as i32).await;
+        assert!(echoes(&output), "{signal}: {output}");
+        assert!(!output.contains("\x1b[?1049l"), "{signal}: {output:?}");
+    }
+}
+
+/// Only if a remote program has switched to the other screen, and is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_hosts_leave_the_screen_of_a_program() {
+    let server = Server::start(json!({}));
+    let client = interactive(&server.files, &both_names(&server));
+    let replies = vec![
+        type_at("bssh> ", "printf '\\033[?1049h%s' sho''wn\n"),
+        type_at("shown", ""),
+        type_at("bssh> ", "exit\n"),
+    ];
+    let output = at_terminal(client, replies, 0).await;
+    let left = output.rfind("\x1b[?1049l");
+    assert!(left > output.rfind("\x1b[?1049h"), "{output:?}");
 }
 
 /// The user has seen the failures of single commands.

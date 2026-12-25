@@ -157,18 +157,21 @@ impl ForwardingRuntime {
     /// multiplexing behavior. New requests are not reported as ready until
     /// their local listener is bound or their remote forwarding request has
     /// been acknowledged by the server. Independent requests are attempted
-    /// even if another request fails.
+    /// even if another request fails. Returns the ports that the server chose, with
+    /// the target of each.
     pub async fn add_control_forwardings(
         &self,
         client: &Client,
         plan: &ForwardingPlan,
-    ) -> Result<()> {
+    ) -> Result<Vec<(u32, String)>> {
         let forwards = plan.parse()?;
         if forwards.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut state = self.state.lock().await;
+        // Those of the master itself.
+        client.remote_forward_registry().take_allocated_ports();
         if let Some(address_family) = state.address_family {
             anyhow::ensure!(
                 address_family == plan.address_family,
@@ -250,7 +253,7 @@ impl ForwardingRuntime {
         state.shutdown_if_idle().await?;
 
         if failures.is_empty() {
-            Ok(())
+            Ok(client.remote_forward_registry().take_allocated_ports())
         } else {
             anyhow::bail!(
                 "One or more control forwarding requests failed: {}",

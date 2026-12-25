@@ -223,6 +223,14 @@ pub enum Error {
     /// file.
     #[error("The key {key} is not used: {reason}. This converts it: ssh-keygen -p -f FILE")]
     KeyEncryptionUnsupported { key: String, reason: String },
+    /// Other users may read or change the file of a private key.
+    #[error(
+        "The key {key} is not used: its permissions {mode:04o} are too open, because only its owner may have access. This corrects them: chmod 600 FILE"
+    )]
+    KeyFileTooOpen { key: String, mode: u32 },
+    /// A certificate cannot be used with any key. The login goes on without it.
+    #[error("The certificate {0}")]
+    CertificateUnusable(String),
     #[error("Unable to load key, bad format or passphrase: {0}")]
     KeyInvalid(russh::keys::Error),
     #[error("SSH authentication policy rejected the configured credential: {0}")]
@@ -357,6 +365,14 @@ pub enum Error {
         path: std::path::PathBuf,
         reason: &'static str,
     },
+    /// The server hung up during the login, maybe with a `message` without
+    /// control characters. See [`Error::login_failure`].
+    #[error("The server closed the connection during the login{}", said(.message))]
+    ClosedDuringLogin {
+        // Not named `source`: its text says less.
+        failure: Box<Error>,
+        message: String,
+    },
     /// The login ended with `failure`, and `methods` were left out because
     /// nobody can be asked. See [`Error::login_failure`].
     #[error("{failure}\nbssh: Skipped {methods}, because nobody can be asked: {reason}")]
@@ -418,6 +434,15 @@ pub enum Error {
     /// The text of the server, without control characters.
     #[error("The server closed the connection: {0}")]
     ClosedByServer(String),
+    /// `ServerAliveInterval` and `ServerAliveCountMax` have ended the connection
+    /// to this host.
+    #[error("Timeout, server {0} not responding.")]
+    ServerSilent(String),
+    /// The server is there, but the login has taken too much time.
+    #[error(
+        "The login was given up after {minutes} minutes in which bssh waited for answers of the server"
+    )]
+    LoginTooLong { minutes: u64 },
     /// The server refused what the session is for, such as a subsystem that it
     /// does not have, or a terminal that was asked for.
     #[error("{0} request failed: the server refused it")]
@@ -602,6 +627,10 @@ bssh: Password and keyboard-interactive authentication are not used, because the
     SameLocalName { first: String, second: String },
     #[error("I/O operation failed: {0}")]
     IoError(#[from] io::Error),
+
+    /// For example a full disk. This is no failure of the connection.
+    #[error("Could not write to standard output: {0}")]
+    OutputWrite(#[source] io::Error),
     #[error("SSH channel open failed: {source}")]
     ChannelOpen {
         #[source]
@@ -639,10 +668,13 @@ impl Error {
                 | Self::DisconnectedAfterPrompt { .. }
                 | Self::DisconnectedWhileWaiting { .. }
                 | Self::DisconnectedAfterWait { .. }
+                | Self::ClosedDuringLogin { .. }
                 | Self::SecondConnectionFailed { .. }
                 | Self::KeyAuthFailed
                 | Self::RsaKeyTooSmall { .. }
                 | Self::KeyEncryptionUnsupported { .. }
+                | Self::KeyFileTooOpen { .. }
+                | Self::CertificateUnusable(_)
                 | Self::KeyInvalid(_)
                 | Self::AuthenticationPolicy(_)
                 | Self::KeyPassphrasePromptDisabled { .. }
@@ -675,6 +707,8 @@ impl Error {
                 | Self::CommandEndedBySignal(_)
                 | Self::CommandStopped
                 | Self::ClosedByServer(_)
+                | Self::ServerSilent(_)
+                | Self::LoginTooLong { .. }
                 | Self::RequestRefused(_)
                 | Self::SharedSessionFailed(_)
                 | Self::ServerCheckFailed
@@ -727,11 +761,47 @@ impl Error {
         }
     }
 
-    /// The error itself, or the one that [`Error::MethodsSkipped`] adds to.
+    /// Add what the server said when it closed the connection, to the error of a
+    /// failed login. Without that, only errors get another text that name a part of
+    /// russh.
+    pub(super) fn with_last_words(self, message: Option<&str>) -> Self {
+        match self {
+            Self::MethodsSkipped {
+                failure,
+                methods,
+                reason,
+            } => Self::MethodsSkipped {
+                failure: Box::new(failure.with_last_words(message)),
+                methods,
+                reason,
+            },
+            Self::SshError(russh::Error::SendError | russh::Error::RecvError)
+            | Self::SendError(_)
+            | Self::DisconnectedAfterPrompt { .. } => Self::ClosedDuringLogin {
+                failure: Box::new(self),
+                message: message.unwrap_or_default().to_string(),
+            },
+            Self::SshError(russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_)) => {
+                match message {
+                    Some(message) => Self::ClosedDuringLogin {
+                        failure: Box::new(self),
+                        message: message.to_string(),
+                    },
+                    None => self,
+                }
+            }
+            error => error,
+        }
+    }
+
+    /// The error itself, or the one that [`Error::MethodsSkipped`] or
+    /// [`Error::ClosedDuringLogin`] adds to.
     #[must_use]
     pub fn login_failure(&self) -> &Self {
         match self {
-            Self::MethodsSkipped { failure, .. } => failure,
+            Self::MethodsSkipped { failure, .. } | Self::ClosedDuringLogin { failure, .. } => {
+                failure.login_failure()
+            }
             error => error,
         }
     }
@@ -759,11 +829,24 @@ impl Error {
                 | Self::ConnectionAttemptsExhausted { .. }
                 | Self::ConnectionTimeout { .. }
                 | Self::ClosedBeforeKeyExchange { .. }
+                | Self::ServerSilent(_)
+                | Self::LoginTooLong { .. }
                 | Self::ProtocolNegotiation { .. }
                 | Self::ProxyCommandSpawn { .. }
                 | Self::ProxyCommandFailed { .. }
                 | Self::ChannelOpen { .. }
         )
+    }
+
+    /// Whether a connection has ended because the server did not respond.
+    pub(super) fn is_silence(&self) -> bool {
+        match self {
+            Self::SshError(russh::Error::KeepaliveTimeout) => true,
+            Self::SshError(russh::Error::IO(error)) | Self::IoError(error) => {
+                error.kind() == io::ErrorKind::TimedOut
+            }
+            _ => false,
+        }
     }
 
     /// Whether the text already says that a lower `--parallel` helps against a

@@ -20,20 +20,14 @@ Host example.com
     }
 
     #[test]
-    fn test_certificate_file_blocks_private_key() {
+    fn a_file_that_is_no_certificate_does_not_stop_all_runs() {
         let _home_lock = crate::test_helpers::EnvGuard::lock_home();
-        // Test that private keys without -cert.pub extension are blocked
+        // The login gives a warning and goes on without it.
         let content = r#"
 Host example.com
     CertificateFile ~/.ssh/id_rsa
 "#;
-        let result = SshConfig::parse(content);
-        assert!(
-            result.is_err(),
-            "Should reject private key as certificate file"
-        );
-        // The important thing is that it's rejected, not the exact error message
-        // since the error gets wrapped multiple times
+        assert!(SshConfig::parse(content).is_ok());
     }
 
     #[test]

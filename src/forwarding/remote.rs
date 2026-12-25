@@ -11,8 +11,7 @@ use anyhow::{Context, Result};
 use russh::{Channel, client::Msg};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,6 +20,7 @@ use super::{
     ForwardingConfig, ForwardingMessage, ForwardingStatus, ForwardingType, StreamEndpoint,
     StreamListener,
 };
+use crate::forwarding::ForwardedConnections;
 use crate::forwarding::dynamic::socks::{
     handle_socks4_connection_with, handle_socks5_connection_with,
 };
@@ -31,9 +31,8 @@ type ForwardKey = (String, u32);
 #[derive(Debug)]
 pub(super) struct RemoteForwardTarget {
     mode: RemoteForwardMode,
-    cancel: CancellationToken,
+    connections: ForwardedConnections,
     closed: AtomicBool,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
     connect_timeout: Duration,
     connection_semaphore: Arc<Semaphore>,
 }
@@ -58,19 +57,18 @@ impl RemoteForwardTarget {
     /// Target for the connect side of a Unix-domain forwarding.
     pub(super) fn for_endpoint(
         endpoint: StreamEndpoint,
-        cancel: CancellationToken,
+        connections: ForwardedConnections,
         connect_timeout: Duration,
         max_connections: usize,
     ) -> Self {
         match endpoint {
             StreamEndpoint::Tcp { host, port } => {
-                Self::new_tcp(host, port, cancel, connect_timeout, max_connections)
+                Self::new_tcp(host, port, connections, connect_timeout, max_connections)
             }
             StreamEndpoint::Unix { path } => Self {
                 mode: RemoteForwardMode::Unix { path },
-                cancel,
+                connections,
                 closed: AtomicBool::new(false),
-                tasks: Mutex::new(Vec::new()),
                 connect_timeout,
                 connection_semaphore: Arc::new(Semaphore::new(max_connections)),
             },
@@ -80,7 +78,7 @@ impl RemoteForwardTarget {
     fn new_tcp(
         local_host: String,
         local_port: u16,
-        cancel: CancellationToken,
+        connections: ForwardedConnections,
         connect_timeout: Duration,
         max_connections: usize,
     ) -> Self {
@@ -89,9 +87,8 @@ impl RemoteForwardTarget {
                 local_host,
                 local_port,
             },
-            cancel,
+            connections,
             closed: AtomicBool::new(false),
-            tasks: Mutex::new(Vec::new()),
             connect_timeout,
             connection_semaphore: Arc::new(Semaphore::new(max_connections)),
         }
@@ -100,7 +97,7 @@ impl RemoteForwardTarget {
     fn new_dynamic(
         permitted_destinations: Vec<String>,
         address_family: AddressFamily,
-        cancel: CancellationToken,
+        connections: ForwardedConnections,
         connect_timeout: Duration,
         max_connections: usize,
     ) -> Self {
@@ -109,9 +106,8 @@ impl RemoteForwardTarget {
                 permitted_destinations,
                 address_family,
             },
-            cancel,
+            connections,
             closed: AtomicBool::new(false),
-            tasks: Mutex::new(Vec::new()),
             connect_timeout,
             connection_semaphore: Arc::new(Semaphore::new(max_connections)),
         }
@@ -134,7 +130,8 @@ impl RemoteForwardTarget {
             return;
         };
         let target = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        let cancel = self.connections.end_token();
+        self.connections.spawn(async move {
             let _connection_permit = connection_permit;
             let result = match &target.mode {
                 RemoteForwardMode::Tcp {
@@ -154,9 +151,9 @@ impl RemoteForwardTarget {
                                 return;
                             }
                         },
-                        _ = target.cancel.cancelled() => return,
+                        _ = cancel.cancelled() => return,
                     };
-                    Tunnel::run(stream, channel, target.cancel.clone())
+                    Tunnel::run(stream, channel, cancel.clone())
                         .await
                         .map(|_| ())
                 }
@@ -173,9 +170,9 @@ impl RemoteForwardTarget {
                                 return;
                             }
                         },
-                        _ = target.cancel.cancelled() => return,
+                        _ = cancel.cancelled() => return,
                     };
-                    Tunnel::run(stream, channel, target.cancel.clone())
+                    Tunnel::run(stream, channel, cancel.clone())
                         .await
                         .map(|_| ())
                 }
@@ -188,7 +185,7 @@ impl RemoteForwardTarget {
                     permitted_destinations,
                     *address_family,
                     target.connect_timeout,
-                    target.cancel.clone(),
+                    cancel.clone(),
                 )
                 .await
                 .map(|_| ()),
@@ -197,25 +194,11 @@ impl RemoteForwardTarget {
                 tracing::warn!("Remote forwarding tunnel failed: {error}");
             }
         });
-
-        let mut tasks = self.tasks.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            task.abort();
-            let _ = task.await;
-        } else {
-            tasks.retain(|task| !task.is_finished());
-            tasks.push(task);
-        }
     }
 
-    async fn shutdown(&self) {
+    /// Take no more connections. Those that are open go on.
+    fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
-        self.cancel.cancel();
-        let tasks = std::mem::take(&mut *self.tasks.lock().await);
-        for task in tasks {
-            task.abort();
-            let _ = task.await;
-        }
     }
 }
 
@@ -440,9 +423,28 @@ pub(crate) struct RemoteForwardRegistry {
     targets: Arc<RwLock<HashMap<ForwardKey, Arc<RemoteForwardTarget>>>>,
     /// `streamlocal-forward@openssh.com` listeners keyed by remote socket path.
     unix_targets: Arc<RwLock<HashMap<String, Arc<RemoteForwardTarget>>>>,
+    /// The ports that the server chose, with the target of each, until somebody
+    /// is told.
+    allocated: Arc<std::sync::Mutex<Vec<(u32, String)>>>,
 }
 
 impl RemoteForwardRegistry {
+    pub(super) fn take_allocated_ports(&self) -> Vec<(u32, String)> {
+        let mut allocated = self.allocated.lock();
+        std::mem::take(
+            allocated
+                .as_deref_mut()
+                .unwrap_or_else(|poisoned| poisoned.get_mut()),
+        )
+    }
+
+    fn note_allocated_port(&self, port: u32, target: &str) {
+        self.allocated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((port, target.to_string()));
+    }
+
     pub(super) async fn register_unix(
         &self,
         path: String,
@@ -547,7 +549,7 @@ impl RemoteForwardRegistry {
             .write()
             .await
             .retain(|_, current| !Arc::ptr_eq(current, target));
-        target.shutdown().await;
+        target.shutdown();
     }
 }
 
@@ -619,7 +621,7 @@ impl RemoteForwarder {
                     Arc::new(RemoteForwardTarget::new_tcp(
                         local_host,
                         local_port,
-                        cancel.clone(),
+                        ssh_client.forwarded_connections().clone(),
                         request_timeout,
                         config.max_connections,
                     )),
@@ -636,7 +638,7 @@ impl RemoteForwarder {
                 Arc::new(RemoteForwardTarget::new_dynamic(
                     permitted_destinations,
                     config.address_family,
-                    cancel.clone(),
+                    ssh_client.forwarded_connections().clone(),
                     request_timeout,
                     config.max_connections,
                 )),
@@ -665,7 +667,7 @@ impl RemoteForwarder {
                     bind_port,
                     Arc::new(RemoteForwardTarget::for_endpoint(
                         connect,
-                        cancel.clone(),
+                        ssh_client.forwarded_connections().clone(),
                         request_timeout,
                         config.max_connections,
                     )),
@@ -736,6 +738,7 @@ impl RemoteForwarder {
             anyhow::bail!(message);
         }
         if requested_port == 0 {
+            registry.note_allocated_port(allocated_port, &target_description);
             crate::diagnosticln!(
                 "Allocated port {allocated_port} for remote forward to {target_description}"
             );
@@ -770,7 +773,7 @@ mod tests {
         let target = RemoteForwardTarget::new_tcp(
             "127.0.0.1".to_string(),
             22,
-            CancellationToken::new(),
+            ForwardedConnections::default(),
             Duration::from_secs(1),
             2,
         );
@@ -799,7 +802,7 @@ mod tests {
         let target = RemoteForwardTarget::new_dynamic(
             Vec::new(),
             AddressFamily::Any,
-            CancellationToken::new(),
+            ForwardedConnections::default(),
             Duration::from_millis(10),
             1,
         );

@@ -415,7 +415,7 @@ async fn a_problem_names_the_file() {
     let error = load(&path, None).await.unwrap_err();
     assert!(matches!(error, Error::KeyInvalid(KeyError::IO(_))));
 
-    std::fs::write(&path, file!("ed25519.camellia.pem")).unwrap();
+    crate::test_helpers::write_private(&path, file!("ed25519.camellia.pem"));
     let expected = format!(
         "The key \"{}/a\\nkey\" is not used: its encryption is not supported (cipher \
          1.2.392.200011.61.1.1.1.4). This converts it: ssh-keygen -p -f FILE",

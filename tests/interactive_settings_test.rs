@@ -235,6 +235,22 @@ async fn the_prompt_waits_for_the_directory_and_ignores_errors() {
     assert!(!output.contains("in /wrong"), "{output}");
 }
 
+/// The shell cannot tell its directory then, and the last known one is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prompt_comes_while_a_program_prints_without_end() {
+    let server = Server::start(json!({}));
+    let options = ["--prompt-format", "<{pwd}> "];
+    let client = interactive(&server, 2, json!({}), json!({}), &options);
+    let start = Instant::now();
+    let replies = vec![
+        type_at("/home> ", "cd /; yes\n"),
+        type_at("/home> ", "exit\n"),
+    ];
+    at_terminal(client, replies).await;
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(15), "{time:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shell_of_one_host_starts_in_the_directory() {
     let server = Server::start(json!({}));
