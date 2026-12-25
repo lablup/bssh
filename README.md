@@ -1944,7 +1944,7 @@ The files have the whole output, and they grow while the hosts run. The time is 
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
 - **`.error`**: Contains the reason why a host has no exit status, such as a failed connection
 - **`.empty`**: Marker file when command produces no output
-- **`summary_*.txt`**: Overall execution summary with success/failure counts
+- **`summary_*.txt`**: Overall execution summary with success/failure counts. It also says for which hosts not all output could be saved
 
 ### File Headers
 Each output file includes metadata headers:

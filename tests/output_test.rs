@@ -478,6 +478,30 @@ async fn a_write_error_is_reported_with_a_control_master() {
     drop(master);
 }
 
+/// The files say it as well, but a script may read only the summary.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_names_hosts_whose_output_is_not_saved() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let ssh_config = std::fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    // Without a command, each host runs its own one.
+    let commands = "Host a\n    RemoteCommand lines 100000\nHost b\n    RemoteCommand both\n";
+    work.write_private("ssh_config", &format!("{ssh_config}{commands}"));
+    let command = work.command(&["-H", "a,b", "--output-dir", "output"]);
+    let (code, _, stderr) = Client::spawn(with_full_disk(&work, command, 100_000), false)
+        .finish()
+        .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr.matches("Failed to write").count(), 1, "{stderr}");
+    let files = saved_files(&work.root.join("output"));
+    let summary = &files.iter().find(|(kind, _)| kind == "txt").unwrap().1;
+    let statuses: Vec<_> = summary
+        .lines()
+        .filter_map(|line| Some(line.split_once("Exit Status: ")?.1))
+        .collect();
+    let expected = ["0 ✓ (not all output could be saved)", "0 ✓"];
+    assert_eq!(statuses, expected, "{summary}");
+}
+
 /// `command` with a file as standard output that takes only its first `size` bytes.
 fn with_full_disk(
     work: &Workspace,

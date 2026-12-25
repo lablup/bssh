@@ -243,6 +243,8 @@ struct HostFiles {
     stderr: Option<Growing>,
     /// Names the files of a host that has ended.
     report: String,
+    /// Some of its output is in no file.
+    has_lost_output: bool,
     has_ended: bool,
 }
 
@@ -285,6 +287,7 @@ impl OutputFiles {
             stdout: None,
             stderr: None,
             report: String::new(),
+            has_lost_output: false,
             has_ended: false,
         });
         let mut files = Self {
@@ -372,6 +375,7 @@ impl OutputFiles {
             };
             has_output = true;
             let Some(file) = growing.file else {
+                self.hosts[host].has_lost_output = true;
                 continue;
             };
             if let (Ok(command), true) = (result, growing.is_incomplete) {
@@ -379,6 +383,7 @@ impl OutputFiles {
                 let write = move || file.write_all_at(header.as_bytes(), 0);
                 if let Err(error) = blocking(write).await {
                     self.errors.push(not_written(&growing.path, error));
+                    self.hosts[host].has_lost_output = true;
                     continue;
                 }
             }
@@ -450,18 +455,24 @@ impl OutputFiles {
         )
     }
 
+    /// `results` are in the order of the hosts.
     fn summary_of(&self, results: &[ExecutionResult]) -> String {
         let mut summary = self.summary_title();
         summary.push_str("Node Results:\n");
         summary.push_str("-".repeat(40).as_str());
         summary.push('\n');
 
-        for result in results {
+        for (result, host) in results.iter().zip(&self.hosts) {
             match &result.result {
                 Ok(command) => {
                     let mark = if command.is_success() { "✓" } else { "✗" };
+                    let note = if host.has_lost_output {
+                        " (not all output could be saved)"
+                    } else {
+                        ""
+                    };
                     summary.push_str(&format!(
-                        "  {} - Exit Status: {} {mark}\n",
+                        "  {} - Exit Status: {} {mark}{note}\n",
                         result.node, command.exit_status,
                     ));
                 }

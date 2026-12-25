@@ -30,6 +30,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use tokio::task::JoinHandle;
 
+use crate::ssh::ssh_config::diagnostic::escape_path;
 use crate::ssh::tokio_client::CommandOutput;
 use crate::utils::env_vars;
 
@@ -52,7 +53,7 @@ pub(crate) enum StoreError {
     #[error(
         "Cannot keep the output in a temporary file in {}. Use --stream or --output-dir, or set \
          TMPDIR to another directory: {source}",
-        directory.display()
+        escape_path(directory)
     )]
     Write {
         directory: PathBuf,
