@@ -85,6 +85,12 @@ async fn connect(port: u16) -> TcpStream {
     }
 }
 
+/// Whether nothing listens anymore. To connect would be a new forwarded connection,
+/// and as many of them as a slow machine cannot end in time keep bssh running.
+fn is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
 /// `ssh -f -L ... host sleep 10` is the usual way to forward for one program.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_leaves_its_forwarded_connections_open() {
@@ -113,7 +119,7 @@ async fn a_session_leaves_its_forwarded_connections_open() {
         drop(second);
         let status = if options.is_empty() { 3 } else { 0 };
         assert_eq!(client.exit_code().await, Some(status), "{options:?}");
-        wait_until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()).await;
+        wait_until(|| is_free(port)).await;
     }
 }
 
@@ -225,7 +231,7 @@ async fn a_master_stays_for_its_forwarded_connections() {
             assert!(start.elapsed() < LIMIT, "{command}");
             pause(100).await;
         }
-        wait_until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()).await;
+        wait_until(|| is_free(port)).await;
     }
 }
 
