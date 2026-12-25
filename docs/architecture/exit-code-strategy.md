@@ -89,7 +89,7 @@ Four strategies are available to handle different scenarios:
 
 **Example**:
 ```bash
-bssh exec "mpirun -n 16 ./simulation"
+bssh --cluster production "mpirun -n 16 ./simulation"
 EXIT_CODE=$?
 
 case $EXIT_CODE in
@@ -125,7 +125,7 @@ ExitCodeStrategy::MainRank => {
 
 **Example**:
 ```bash
-bssh --require-all-success exec "disk-check"
+bssh --require-all-success --cluster production "disk-check"
 if [ $? -ne 0 ]; then
  alert_ops "Node failure detected"
 fi
@@ -154,7 +154,7 @@ ExitCodeStrategy::RequireAllSuccess => {
 
 **Example**:
 ```bash
-bssh --check-all-nodes exec "mpirun ./program"
+bssh --check-all-nodes --cluster production "mpirun ./program"
 # Main failed → main's exit code
 # Main OK + others failed → 1
 # All OK → 0
@@ -355,11 +355,11 @@ if exit_code != 0 {
 
 ```bash
 # Before: Exit code discarded
-bssh exec "mpirun ./program"
+bssh --cluster production "mpirun ./program"
 # Returns: 1 (just "failed", no details)
 
 # After: Exit code preserved
-bssh exec "mpirun ./program"
+bssh --cluster production "mpirun ./program"
 # Returns: 139 (SIGSEGV - immediate diagnosis!)
 
 # ✅ No changes needed - behavior improved
@@ -369,10 +369,10 @@ bssh exec "mpirun ./program"
 
 ```bash
 # Before: Implicit all-must-succeed
-bssh exec "health-check"
+bssh --cluster production "health-check"
 
 # After: Add --require-all-success flag
-bssh --require-all-success exec "health-check"
+bssh --require-all-success --cluster production "health-check"
 
 # ⚠️ Action required: Add flag to preserve behavior
 ```

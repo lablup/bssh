@@ -37,14 +37,14 @@ Interactive mode provides persistent shell sessions with single-node or multiple
  - Multiplex mode (default) for parallel execution
  - Node switching commands (`!node1`, `!node2`, etc.)
  - Broadcast command (`!broadcast <cmd>`)
- - Visual status indicators (● active, ○ inactive)
+ - Visual status indicators (● active, · inactive, ○ disconnected)
  - Smart prompt scaling for many nodes
 
 4. **Configuration Management:**
  - Global and per-cluster interactive settings
  - Customizable prompts and prefixes
  - Color schemes and timestamps
- - CLI arguments override config values
+ - CLI arguments override config values, and a cluster only the global settings that it has itself
 
 ### Sessions That Read Lines
 
