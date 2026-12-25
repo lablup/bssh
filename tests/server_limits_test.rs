@@ -44,7 +44,9 @@ use tokio::time::timeout;
 mod bssh_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use bssh_server::{AnyKey, Client, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
+use bssh_server::{
+    AnyKey, Client, Files, LIMIT, Running, Server, USER, connect, connect_over, has_openssh, run,
+};
 
 /// What a refused client gets.
 const NO_RESOURCES: &str = "The server has no resources left\r\n";
@@ -229,12 +231,29 @@ async fn the_limits_for_one_address_can_be_raised() {
         assert!(greeting.starts_with("SSH-"), "{greeting}\n{}", server.log());
         streams.push(stream);
     }
-    drop(streams);
+    // They count until the server has noticed that they are gone. It then closes
+    // its side, which these clients wait for.
+    for stream in &mut streams {
+        stream.get_mut().shutdown().await.unwrap();
+    }
+    for mut stream in streams {
+        let mut rest = Vec::new();
+        within(stream.read_to_end(&mut rest)).await.unwrap();
+    }
 
-    let mut logins = tokio::task::JoinSet::new();
+    // All of them are connected before the first one logs in. The server has taken
+    // each one that it sends its greeting to, because the system refuses more
+    // than some that wait for that.
+    let mut streams = Vec::new();
     for _ in 0..CLIENTS {
+        let stream = TcpStream::connect(server.address).await.unwrap();
+        within(stream.peek(&mut [0])).await.unwrap();
+        streams.push(stream);
+    }
+    let mut logins = JoinSet::new();
+    for stream in streams {
         let server = Arc::clone(&server);
-        logins.spawn(async move { [connect(&server, USER).await] });
+        logins.spawn(async move { [connect_over(stream, &server, USER).await] });
     }
     let clients = tokio::time::timeout(LIMIT, logins.join_all());
     assert_eq!(clients.await.unwrap().len(), CLIENTS);
