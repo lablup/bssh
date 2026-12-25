@@ -317,8 +317,12 @@ async fn a_server_without_compression_is_reported_for_the_flag() {
     let Some(servers) = Servers::start() else {
         return;
     };
-    let warning =
-        "Warning: 127.0.0.1 does not offer compression (zlib@openssh.com); -C has no effect\n";
+    let warning_for = |port: u16| {
+        format!(
+            "Warning: [127.0.0.1]:{port} does not offer compression (zlib@openssh.com), so this connection is not compressed\n"
+        )
+    };
+    let warning = warning_for(servers.refuses.port);
     let shown = |output: &Output| {
         stderr(output)
             .split_inclusive('\n')
@@ -327,9 +331,9 @@ async fn a_server_without_compression_is_reported_for_the_flag() {
     };
 
     for (args, expected) in [
-        (&["-C", "refuses"][..], warning),
+        (&["-C", "refuses"][..], warning.as_str()),
         // Several key exchanges, one warning.
-        (&["-C", "-o", "RekeyLimit=256K", "refuses"], warning),
+        (&["-C", "-o", "RekeyLimit=256K", "refuses"], &warning),
         (&["-C", "-q", "refuses"], ""),
         (&["-o", "Compression=yes", "refuses"], ""),
         (&["refuses"], ""),
@@ -342,10 +346,30 @@ async fn a_server_without_compression_is_reported_for_the_flag() {
     let line = shown(&output);
     assert!(
         line.contains(&format!(
-            "{DELAYED} to the server, {DELAYED} from the server"
+            "[127.0.0.1]:{}: {DELAYED} to the server, {DELAYED} from the server",
+            servers.offers.port
         )),
         "{line}"
     );
+
+    // Each host has a warning of its own, also at the same address.
+    let again = Relay::start(servers.refuses.port);
+    let path = servers.work().root.join("ssh_config");
+    let hosts = std::fs::read_to_string(&path).unwrap();
+    let more = format!(
+        "Host again\n    HostName 127.0.0.1\n    Port {}\n",
+        again.port
+    );
+    std::fs::write(&path, hosts + &more).unwrap();
+    let output = servers
+        .run(&["-C", "-H", "refuses,again,offers", "true"])
+        .await;
+    let text = shown(&output);
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    lines.sort_unstable();
+    let mut expected = [&warning, &warning_for(again.port)];
+    expected.sort_unstable();
+    assert_eq!(lines, expected);
 }
 
 /// `bssh-server` offers compression only with `server.compression`.

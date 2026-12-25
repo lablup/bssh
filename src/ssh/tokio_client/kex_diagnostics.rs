@@ -14,6 +14,8 @@
 
 //! What a user can learn about a completed key exchange.
 
+use super::host_verification::known_hosts_entry_name;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::utils::diagnostics::is_new_warning;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,18 +46,21 @@ impl AskedCompression {
         }
     }
 
-    pub(super) fn report(self, host: &str, names: &russh::Names) {
+    pub(super) fn report(self, host: &str, port: u16, names: &russh::Names) {
         if self == Self::Nobody {
             return;
         }
+        // Several hosts may differ in the port only.
+        let entry = known_hosts_entry_name(host, port);
+        let server = escape_field(&entry);
         let to_server = compression_name(&names.client_compression);
         let from_server = compression_name(&names.server_compression);
         tracing::info!(
-            "Compression of the connection to {host}: {to_server} to the server, {from_server} from the server"
+            "Compression of the connection to {server}: {to_server} to the server, {from_server} from the server"
         );
         if self == Self::CommandLine && (to_server, from_server) == ("none", "none") {
             let warning = format!(
-                "Warning: {host} does not offer compression (zlib@openssh.com); -C has no effect"
+                "Warning: {server} does not offer compression (zlib@openssh.com), so this connection is not compressed"
             );
             if is_new_warning(&warning) {
                 crate::warningln!("{warning}");

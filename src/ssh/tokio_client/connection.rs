@@ -4200,7 +4200,7 @@ impl Handler for ClientHandler {
         if is_first {
             self.emit_kex_diagnostics
                 .compression
-                .report(&self.hostname, names);
+                .report(&self.hostname, self.host.port(), names);
         }
         Ok(())
     }
