@@ -3105,9 +3105,7 @@ Ctrl+C terminated the run, also with
 Standard output was closed, as by a pipe to
 .BR head ,
 or with the terminal.
-This is noticed when the next output is written. The hosts are then disconnected. With
-.BR nohup (1),
-a run that prints nothing goes on until its hosts are done. With
+This is noticed when the next output is written. The hosts are then disconnected. If SIGHUP is ignored, a run that prints nothing goes on until its hosts are done. With
 .BR --output-dir ,
 also for a single host, all files are written first, and
 .BR upload " and " download

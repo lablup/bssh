@@ -786,7 +786,7 @@ These exit codes do not depend on the strategy:
 | 141 | Standard output was closed, as by `\| head` or with the terminal. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
 | 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, the shell ended without an exit status, or the terminal was closed |
 
-A closed pipe is noticed when the next output is written, and so is a closed terminal without the TUI or a session. With `nohup`, a run that prints nothing goes on until its hosts are done.
+A closed pipe is noticed when the next output is written, and so is a closed terminal without the TUI or a session. If SIGHUP is ignored, a run that prints nothing goes on until its hosts are done.
 
 See [examples/mpi_exit_code.sh](examples/mpi_exit_code.sh) and [examples/health_check.sh](examples/health_check.sh) for detailed examples.
 
