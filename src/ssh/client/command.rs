@@ -72,7 +72,7 @@ impl SshClient {
     }
 
     /// Wait for `session` at most for `seconds`, where 0 means no limit, or for the
-    /// default. `what` is its name in the error.
+    /// default. `what` starts the reason in the error.
     async fn within_time_limit<T>(
         &self,
         what: &str,
@@ -319,7 +319,7 @@ impl SshClient {
     ) -> Result<crate::ssh::tokio_client::CommandExecutedResult> {
         let session = Self::execute_resolved_session(client, command, session_policy);
         self.within_time_limit(
-            &format!("The command '{command}'"),
+            &format!("The command '{command}' did not complete"),
             timeout_seconds,
             session,
         )
@@ -467,7 +467,7 @@ impl SshClient {
             forward_stdin,
         );
         self.within_time_limit(
-            &format!("The command '{command}'"),
+            &format!("The command '{command}' did not complete"),
             timeout_seconds,
             session,
         )
@@ -585,7 +585,7 @@ impl SshClient {
         let session =
             client.execute_with_sudo_policy(command, output_sender, sudo_password, session_policy);
         self.within_time_limit(
-            &format!("The sudo command '{command}'"),
+            &format!("The sudo command '{command}' did not complete"),
             timeout_seconds,
             session,
         )

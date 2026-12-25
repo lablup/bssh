@@ -2919,10 +2919,12 @@ Main rank failed with this exit code
 with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
 main rank if all shells have ended, and with 255 if no host can be connected or all
 connections are lost. With one host, it ends with the exit code of the
-remote shell. Ctrl+C at a running command, or SIGINT, ends it with 130. After the end of a
+remote shell. SIGINT from another program ends it with 130. Ctrl+C at the terminal ends the
+commands on all active hosts (which needs OpenSSH 7.9 or later there), clears the line, and
+the session goes on. After the end of a
 redirected input, it waits until the remote shells have ended, as
 .BR ssh (1)
-does.
+does, and ends with the exit code of the shell of the main rank.
 
 .SS Largest Exit Code (--any-failure)
 With

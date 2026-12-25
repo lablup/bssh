@@ -162,7 +162,7 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
 fn a_busy_shell_ends_after_its_input() {
     let server = Server::start(json!({}));
     let hosts = both_names(&server);
-    for (hosts, status) in [(&hosts[..1], 7), (&hosts, 0)] {
+    for hosts in [&hosts[..1], &hosts] {
         for leave in ["", "exit\n"] {
             let (client, mut stdin) = with_pipe(&server, hosts);
             let input = format!("sleep 6; echo d''one; test -n '{leave}' || exit 7\n{leave}");
@@ -171,7 +171,7 @@ fn a_busy_shell_ends_after_its_input() {
             let output = client.finish();
             let shown = String::from_utf8_lossy(&output.stdout);
             assert_eq!(shown.matches("done\n").count(), hosts.len(), "{shown}");
-            let status = if leave.is_empty() { status } else { 0 };
+            let status = if leave.is_empty() { 7 } else { 0 };
             assert_eq!(output.status.code(), Some(status), "{shown}");
         }
     }
@@ -342,6 +342,22 @@ async fn ctrl_c_before_the_session_ends_with_130() {
         let client = interactive_with(&strange, hosts, &options);
         let output = at_terminal(client, vec![type_at("password: ", "\x03")], 130).await;
         assert_eq!(output.matches("password: ").count(), 1, "{output}");
+    }
+}
+
+/// The status does not depend on whether the shells end before the client has seen
+/// the end of the input.
+#[test]
+fn a_redirected_input_ends_with_the_status_of_the_first_shell() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for (input, status) in [("exit 6\n", 6), ("sleep 1; exit 6\n", 6), ("false\n", 1)] {
+        for _ in 0..5 {
+            let (client, mut stdin) = with_pipe(&server, &hosts);
+            stdin.write_all(input.as_bytes()).unwrap();
+            drop(stdin);
+            assert_eq!(client.finish().status.code(), Some(status), "{input}");
+        }
     }
 }
 

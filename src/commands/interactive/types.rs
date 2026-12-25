@@ -76,6 +76,11 @@ pub struct InteractiveCommand {
     pub connect_timeout: Option<u64>,
 }
 
+/// The first line for a shell without a terminal. The signal for its commands also
+/// reaches the shell, which would end. Now it leaves its loops instead, and goes on
+/// after the command that has ended. Its commands do not inherit this.
+pub(super) const KEEP_SHELL: &str = "trap 'break 99 2>/dev/null' INT\n";
+
 /// What `ssh` and `bssh` end with if the connection fails.
 pub(super) const SSH_FAILURE: i32 = 255;
 
@@ -186,6 +191,16 @@ impl NodeSession {
         self.exit_status.map_or(SSH_FAILURE, |status| {
             i32::try_from(status).unwrap_or(SSH_FAILURE)
         })
+    }
+
+    /// End what the remote shell runs, as Ctrl+C does at a terminal. The shell itself
+    /// goes on, see [`KEEP_SHELL`].
+    pub async fn interrupt(&self) {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let signal = self.channel.signal(russh::Sig::INT);
+        if !matches!(tokio::time::timeout(LIMIT, signal).await, Ok(Ok(()))) {
+            tracing::debug!("Cannot interrupt {}", self.node);
+        }
     }
 
     /// The user sends no more. The remote shell has no terminal in this mode, so

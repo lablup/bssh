@@ -27,8 +27,9 @@ pub const TIMED_OUT_STATUS: u8 = 124;
 
 /// A session took longer than its [`TimeLimit`].
 #[derive(Debug, thiserror::Error)]
-#[error("Command execution timeout: {what} did not complete within {seconds} seconds on {server}")]
+#[error("Command execution timeout: {what} within {seconds} seconds on {server}")]
 pub struct TimedOut {
+    /// What did not happen.
     what: String,
     seconds: NonZeroU64,
     server: String,
@@ -62,10 +63,10 @@ impl TimeLimit {
     /// Wait for `session`, but not longer than `limit`, which ends its command.
     /// The error is [`TimedOut`] then.
     pub async fn apply<T>(limit: Option<&Self>, session: impl Future<Output = T>) -> Result<T> {
-        Self::apply_to("The session", limit, session).await
+        Self::apply_to("The session did not end", limit, session).await
     }
 
-    /// [`Self::apply`] with a name of the session for the message.
+    /// [`Self::apply`] with another start of the message.
     pub(crate) async fn apply_to<T>(
         what: &str,
         limit: Option<&Self>,

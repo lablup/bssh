@@ -36,7 +36,7 @@ use crate::ssh::{
     },
 };
 
-use super::types::{InteractiveCommand, NodeSession};
+use super::types::{InteractiveCommand, KEEP_SHELL, NodeSession};
 
 /// Total bound for an interactive jump connection when neither
 /// `--connect-timeout` nor any involved ssh_config `ConnectTimeout` is set:
@@ -472,6 +472,8 @@ impl InteractiveCommand {
 
         // Note: Terminal resize handling would require channel cloning or Arc<Mutex>
         // which russh doesn't support directly. This is a limitation of the current implementation.
+
+        channel.data(KEEP_SHELL.as_bytes()).await?;
 
         // Set initial working directory if specified
         let working_dir = if let Some(ref dir) = self.work_dir {

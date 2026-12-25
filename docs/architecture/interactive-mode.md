@@ -282,6 +282,7 @@ struct NodeSession {
  - With several hosts, always the line editor, because the keys can go to one remote shell only
  - Ends with `exit`, Ctrl+D, or when no remote shell is left, with the status in [Exit Code Strategy](./exit-code-strategy.md#interactive-sessions)
  - Commands sent to all nodes
+ - Ctrl+C sends the SSH `signal` request INT to all active nodes, because their shells have no terminal. `sshd` passes it to the process group of the shell. The shell has a `trap` that keeps it alive and leaves loops (`KEEP_SHELL`). While no line is read, the terminal sends SIGQUIT for Ctrl+C, so that SIGINT from another program can still end the session
  - Synchronized output display
  - Node status tracking
 

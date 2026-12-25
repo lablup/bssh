@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! End-to-end tests of commands that bssh ends: with `--fail-fast` after another
-//! host has failed, and at the time limit. The real program runs against a real
+//! host has failed, at the time limit, and with Ctrl+C in `interactive`. The real program runs against a real
 //! `sshd`, which shows whether processes stay on the hosts.
 
 #![cfg(unix)]
@@ -347,7 +347,7 @@ async fn the_time_limit_has_status_124_in_every_mode() {
         let expected = if args[0] == PDSH {
             "slow: command timeout"
         } else {
-            "did not complete within 2 seconds"
+            "within 2 seconds"
         };
         assert!(output.contains(expected), "{args:?}: {output}");
         site.assert_ended("slow.pid").await;
@@ -413,4 +413,80 @@ async fn a_line_in_pdsh_mode_appears_before_the_command_ends() {
     lines.sort();
     assert_eq!(lines, ["good: out good", "slow: out slow"]);
     assert!(is_running);
+}
+
+/// A session with two hosts, and what is typed at which output.
+async fn interactive(site: &Site, replies: Vec<(&'static str, Reply)>) -> String {
+    let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+    client.args(["-H", "good,good2", "interactive"]);
+    let output = site
+        .work
+        .run_program_in_shell(terminal::RUN_CLIENT, client, replies)
+        .await;
+    assert!(output.contains("status=0\r\n"), "{output}");
+    assert!(echoes(&output), "{output}");
+    assert!(output.contains("intr = ^C"), "{output}");
+    output
+}
+
+/// Before and while the next line is read, and at an empty prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_ends_the_commands_and_not_the_session() {
+    let Some(site) = Site::new() else { return };
+    let start = Instant::now();
+    let output = interactive(
+        &site,
+        vec![
+            (
+                "bssh> ",
+                Reply::Type("X=kept; echo st''arted; sleep 300 && echo n''ever\n"),
+            ),
+            ("] started", Reply::Type("")),
+            ("] started", Reply::Type("\x03")),
+            ("bssh> ", Reply::Type("echo o''ne $X\n")),
+            ("] one kept", Reply::Type("")),
+            ("] one kept", Reply::Type("")),
+            (
+                "bssh> ",
+                Reply::Type("echo lo''op; while :; do sleep 0.2; done\n"),
+            ),
+            ("] loop", Reply::Type("")),
+            ("] loop", Reply::Type("")),
+            ("bssh> ", Reply::Type("garbage\x03")),
+            ("bssh> ", Reply::Type("\x03")),
+            ("bssh> ", Reply::Type("echo t''wo $X\n")),
+            ("] two kept", Reply::Type("")),
+            ("] two kept", Reply::Type("")),
+            ("bssh> ", Reply::Type("exit\n")),
+        ],
+    )
+    .await;
+    assert!(start.elapsed() < Duration::from_secs(60), "{output}");
+    assert!(!output.contains("] never"), "{output}");
+    assert!(!output.contains("not found"), "{output}");
+}
+
+/// Only hosts that get the lines get the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_does_not_concern_inactive_hosts() {
+    let Some(site) = Site::new() else { return };
+    let done = site.work.root.join("done");
+    let wait = format!("sleep 8 && echo done >> {}\n", done.display());
+    let is_done = {
+        let done = done.clone();
+        move || done.exists()
+    };
+    let output = interactive(
+        &site,
+        vec![
+            ("bssh> ", Reply::Type(wait.leak())),
+            ("bssh> ", Reply::Type("!node1\n")),
+            ("bssh> ", Reply::Type("\x03")),
+            ("bssh> ", Reply::When(Box::new(is_done), "exit\n")),
+        ],
+    )
+    .await;
+    // The first host would write it at about the same time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fs::read_to_string(done).unwrap(), "done\n", "{output}");
 }

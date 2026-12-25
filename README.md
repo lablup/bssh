@@ -1781,9 +1781,11 @@ clusters:
 
 With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 
-The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. Ctrl+C at a running command, or SIGINT, ends the session with 130.
+The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. SIGINT from another program ends the session with 130.
 
-With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does.
+Ctrl+C ends what the remote shells of all active hosts run, and the session goes on. At the prompt it also clears the line. The remote shells have no terminal, so bssh asks the servers to interrupt their commands (`signal` request, OpenSSH 7.9 or later on the server). Loops end as a whole, but in a line such as `a; b` the shell goes on with `b`, which the next Ctrl+C ends.
+
+With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 
