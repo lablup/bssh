@@ -14,7 +14,7 @@
 
 mod common;
 
-use bssh::config::Config;
+use bssh::config::{Config, ConfigUse};
 use common::EnvGuard;
 use serial_test::serial;
 
@@ -27,7 +27,7 @@ async fn test_backendai_env_auto_detection() {
     let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "main");
 
     // Load config with priority (should detect Backend.AI env)
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load with Backend.AI env");
 
@@ -77,7 +77,7 @@ async fn test_backendai_env_with_single_host() {
     let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
 
     // Load config
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load");
 
@@ -105,7 +105,7 @@ async fn test_no_backendai_env() {
     let _xdg = EnvGuard::remove("XDG_CONFIG_HOME");
 
     // Load config without Backend.AI env
-    let config = Config::load_with_priority(None)
+    let config = Config::load_with_priority(None, ConfigUse::GeneralSettings)
         .await
         .expect("Config should load");
 
@@ -117,6 +117,7 @@ async fn test_no_backendai_env() {
 #[test]
 fn the_program_lists_all_nodes_for_each_role() {
     let home = tempfile::tempdir().unwrap();
+    let user = bssh::config::get_current_username();
     for (host, role) in [
         ("main1", Some("main")),
         ("sub1", Some("sub")),
@@ -126,7 +127,7 @@ fn the_program_lists_all_nodes_for_each_role() {
         bssh.current_dir(home.path())
             .env_clear()
             .env("HOME", home.path())
-            .env("USER", "work")
+            .env("USER", &user)
             .env("BACKENDAI_CLUSTER_HOSTS", "main1,sub1,sub2")
             .env("BACKENDAI_CLUSTER_HOST", host)
             .arg("list");
@@ -137,7 +138,7 @@ fn the_program_lists_all_nodes_for_each_role() {
         let shown = String::from_utf8(output.stdout).unwrap();
         assert!(shown.contains("bai_auto (3 nodes)"), "{role:?}: {shown}");
         for node in ["main1", "sub1", "sub2"] {
-            assert!(shown.contains(&format!("work@{node}:2200")), "{shown}");
+            assert!(shown.contains(&format!("{user}@{node}:2200")), "{shown}");
         }
     }
 }

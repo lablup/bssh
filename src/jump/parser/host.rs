@@ -73,7 +73,7 @@ impl JumpHost {
     pub fn effective_user(&self) -> String {
         self.user
             .clone()
-            .unwrap_or_else(|| whoami::username().unwrap_or_else(|_| "user".to_string()))
+            .unwrap_or_else(crate::config::get_current_username)
     }
 
     /// Get the effective port (provided or default SSH port)

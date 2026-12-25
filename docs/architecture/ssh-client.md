@@ -45,7 +45,10 @@
   - `keepalive_interval`: Interval between keepalive packets (default: 30s, 0 to disable)
   - `keepalive_max`: Maximum unanswered keepalive packets before disconnect (default: 3)
   - Equivalent to OpenSSH `ServerAliveInterval` and `ServerAliveCountMax`
-  - russh sends no such packets while a write waits, so `ReadAhead` in `src/shared/read_ahead.rs` ends a write when nothing at all was written or read for the same time, `keepalive_interval` times `keepalive_max + 1`
+  - russh sends these packets only after the login, and not while it waits for a write. `ServerAlive` in `tokio_client/server_alive.rs`, around the stream of each connection, covers the rest: it fails a write that does not go on, and a read after something was sent that the server does not react to, after the same time. With the default values, the limit of such a read is 10 minutes, because a server may wait for a person during the login, and OpenSSH sets no limit without `ServerAliveInterval`. It starts after the key exchange, for which `ConnectTimeout` counts, and does not count while the user is asked something
+  - Both end with `Error::ServerSilent`
+  - Every message of the server starts these times again. `tokio_client/login_limit.rs` ends a login whose server keeps sending something, or asks again and again: it adds up how long bssh waits for the answers of one login, and gives up after 30 minutes with `Error::LoginTooLong`. Each request of a login goes through `answer`, and each signature through `signature`, so the time that the user needs for a question, a key or the agent does not count
+- `raise_limit` in `utils/descriptors.rs` lets bssh open as many files as the system allows. The programs that it starts get the limit that it was started with
 - `ReadAhead` also reads from the server while a write waits, up to 64 MiB, because russh does not. Otherwise two sides that both send much at once could wait for each other forever
 - Each channel has a queue for about a million messages (`CHANNEL_MESSAGES` in `src/ssh/tokio_client/connection.rs`). The window limits the data in it, but not the messages between them, and a full queue stops the whole connection
 

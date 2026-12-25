@@ -37,6 +37,11 @@ pub struct Config {
     /// A `./config.yaml` that was left out, for messages.
     #[serde(skip)]
     pub skipped: Option<SkippedFile>,
+
+    /// The clusters of a `./config.yaml` that does not have the one that was asked
+    /// for, for messages.
+    #[serde(skip)]
+    pub unused: Vec<String>,
 }
 
 /// A configuration file that is not used, because somebody other than the user

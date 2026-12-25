@@ -226,7 +226,10 @@ async fn two_passengers_share_exactly_one_authenticated_transport() {
     )
     .await
     .expect("add control forwarding");
-    assert_eq!(forward, ControlResponseKind::Ok);
+    assert!(
+        matches!(forward, ControlResponseKind::Ok { .. }),
+        "{forward:?}"
+    );
     assert!(
         TcpListener::bind((Ipv4Addr::LOCALHOST, forwarding_port))
             .await
@@ -241,7 +244,10 @@ async fn two_passengers_share_exactly_one_authenticated_transport() {
     )
     .await
     .expect("cancel control forwarding");
-    assert_eq!(cancel, ControlResponseKind::Ok);
+    assert!(
+        matches!(cancel, ControlResponseKind::Ok { .. }),
+        "{cancel:?}"
+    );
     TcpListener::bind((Ipv4Addr::LOCALHOST, forwarding_port))
         .await
         .expect("cancel command must release its listener before replying");

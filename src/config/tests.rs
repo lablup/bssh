@@ -274,7 +274,9 @@ fn test_backendai_env_parsing() {
     let _hosts = EnvGuard::set("BACKENDAI_CLUSTER_HOSTS", "sub1,main1");
     let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "main1");
     let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "main");
+    // The account of the session counts, as for all hosts.
     let _user = EnvGuard::set("USER", "testuser");
+    let user = whoami::username().unwrap();
 
     let cluster = Config::from_backendai_env().unwrap();
 
@@ -283,7 +285,7 @@ fn test_backendai_env_parsing() {
     // Check first node (should include port 2200)
     match &cluster.nodes[0] {
         NodeConfig::Simple(host) => {
-            assert_eq!(host, "testuser@sub1:2200");
+            assert_eq!(host, &format!("{user}@sub1:2200"));
         }
         _ => panic!("Expected Simple node config"),
     }
@@ -298,7 +300,7 @@ fn test_backendai_env_parsing() {
 
     match &cluster.nodes[1] {
         NodeConfig::Simple(host) => {
-            assert_eq!(host, "testuser@main1:2200");
+            assert_eq!(host, &format!("{user}@main1:2200"));
         }
         _ => panic!("Expected Simple node config"),
     }

@@ -17,6 +17,7 @@ pub struct SshClient {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) username: String,
+    pub(super) is_only_one: bool,
 }
 
 impl SshClient {
@@ -26,7 +27,17 @@ impl SshClient {
             host,
             port,
             username,
+            is_only_one: false,
         }
+    }
+
+    /// This is the client for the only destination of the run, so the end of its
+    /// session waits for the forwarded connections, as with OpenSSH. Several
+    /// destinations do not wait for each other.
+    #[must_use]
+    pub(crate) fn for_only_destination(mut self, is_only_one: bool) -> Self {
+        self.is_only_one = is_only_one;
+        self
     }
 }
 

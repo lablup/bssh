@@ -143,13 +143,15 @@ impl Config {
     /// out here.
     pub fn resolve_nodes(&self, cluster_name: &str, login: CommandLineLogin) -> Result<Vec<Node>> {
         let cluster = self.get_cluster(cluster_name).ok_or_else(|| {
-            let mut names: Vec<_> = self.clusters.keys().map(String::as_str).collect();
+            let unused = self.unused.iter();
+            let mut names: Vec<_> = self.clusters.keys().chain(unused).map(String::as_str).collect();
             names.sort_unstable();
+            names.dedup();
             anyhow::anyhow!(
                 "Cluster '{cluster_name}' not found in configuration{}.\n{}Available clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.",
                 self.source(),
                 self.hint_at_skipped_file(cluster_name),
-                names.join(", ")
+                escape_field(&names.join(", "))
             )
         })?;
 

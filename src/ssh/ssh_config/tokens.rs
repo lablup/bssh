@@ -32,12 +32,13 @@ struct LocalIdentity {
 
 fn local_identity() -> &'static LocalIdentity {
     static IDENTITY: LazyLock<LocalIdentity> = LazyLock::new(|| LocalIdentity {
-        user: whoami::username().unwrap_or_else(|_| "user".to_string()),
+        user: crate::config::get_current_username(),
         host: whoami::hostname().unwrap_or_else(|_| "localhost".to_string()),
     });
     &IDENTITY
 }
 
+/// Also the user of a host for which nothing names one.
 pub(super) fn local_user() -> &'static str {
     &local_identity().user
 }

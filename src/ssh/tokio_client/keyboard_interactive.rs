@@ -24,9 +24,11 @@ use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse
 use russh::{MethodKind, MethodSet};
 
 use super::auth_session::{AttemptOutcome, AuthSession};
+use super::login_limit::answer;
 use super::login_prompt::{Question, ask_user, ensure_available};
 use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_field;
+pub(crate) use crate::ssh::ssh_config::diagnostic::is_deceptive;
 
 /// Information requests accepted within one attempt. PAM needs a handful.
 const MAX_ROUNDS: usize = 32;
@@ -89,7 +91,7 @@ pub(super) async fn authenticate_by_asking<H: Handler>(
     if !session.knows_offered_methods() {
         // A `none` request returns the list of methods. OpenSSH starts every
         // login with it; here only a plan that begins with this method needs it.
-        let result = handle.authenticate_none(username).await?;
+        let result = answer(handle.authenticate_none(username)).await?;
         let outcome = session.record(result, super::Error::KeyboardInteractiveAuthFailed);
         if matches!(outcome, AttemptOutcome::Success) {
             tracing::debug!("The server requires no authentication");
@@ -129,9 +131,8 @@ async fn attempt<H: Handler>(
     limit: &mut RoundLimit,
     session: &mut AuthSession,
 ) -> Result<AuthResult, super::Error> {
-    let mut response = handle
-        .authenticate_keyboard_interactive_start(username, None)
-        .await?;
+    let mut response =
+        answer(handle.authenticate_keyboard_interactive_start(username, None)).await?;
     loop {
         let (name, instructions, prompts) = match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
@@ -172,9 +173,7 @@ async fn attempt<H: Handler>(
         // russh takes plain strings, so the copies made here are freed without
         // being wiped, as are those in its message queue and packet buffer.
         let answers = answers.iter().map(|answer| answer.to_string()).collect();
-        response = handle
-            .authenticate_keyboard_interactive_respond(answers)
-            .await?;
+        response = answer(handle.authenticate_keyboard_interactive_respond(answers)).await?;
     }
 }
 
@@ -201,39 +200,6 @@ fn display_paragraph(text: &str) -> String {
     shown
 }
 
-/// Characters that are not control characters but are invisible or change the
-/// order of the text around them, so what is shown is not what was sent.
-/// Joiners are not listed, because some scripts and emoji need them.
-pub(crate) fn is_deceptive(character: char) -> bool {
-    matches!(
-        character,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
-}
-
-/// Escape every control and deceptive character.
-pub(crate) fn escape_line(line: &str) -> String {
-    let mut escaped = String::with_capacity(line.len());
-    for character in escape_field(line).chars() {
-        if is_deceptive(character) {
-            escaped.extend(character.escape_unicode());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
-}
-
 /// Escape every control and deceptive character except line breaks.
 pub(super) fn escape_lines(text: &str) -> String {
     let shown = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
@@ -242,7 +208,7 @@ pub(super) fn escape_lines(text: &str) -> String {
         if index > 0 {
             escaped.push('\n');
         }
-        escaped += &escape_line(line.strip_suffix('\r').unwrap_or(line));
+        escaped += &escape_field(line.strip_suffix('\r').unwrap_or(line));
     }
     if shown.len() < text.len() {
         let _ = write!(escaped, "[{} more bytes]", text.len() - shown.len());

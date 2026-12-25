@@ -89,13 +89,8 @@ fn validate_nonexistent_path(path: &Path, depth: u32) -> Result<PathBuf> {
     }
 }
 
-/// Validate and sanitize a local file path to prevent path traversal attacks.
-///
-/// This function ensures:
-/// - No path traversal sequences (..)
-/// - No double slashes (//)
-/// - Path is canonical and resolved
-/// - No symlink attacks
+/// The absolute form of a path that the user has named, without links. The user may
+/// name any file, so nothing is refused.
 ///
 /// # Arguments
 ///
@@ -108,8 +103,6 @@ fn validate_nonexistent_path(path: &Path, depth: u32) -> Result<PathBuf> {
 /// # Errors
 ///
 /// Returns an error if:
-/// - Path contains traversal sequences (..)
-/// - Path contains double slashes (//)
 /// - Path cannot be canonicalized
 ///
 /// # Examples
@@ -122,24 +115,11 @@ fn validate_nonexistent_path(path: &Path, depth: u32) -> Result<PathBuf> {
 /// let result = validate_local_path(Path::new("/tmp/test.txt"));
 /// assert!(result.is_ok());
 ///
-/// // Invalid path with traversal
-/// let result = validate_local_path(Path::new("../etc/passwd"));
-/// assert!(result.is_err());
+/// // The user may name any own file.
+/// let result = validate_local_path(Path::new("../test.txt"));
+/// assert!(result.is_ok());
 /// ```
 pub fn validate_local_path(path: &Path) -> Result<PathBuf> {
-    // Convert to string to check for dangerous patterns
-    let path_str = path.to_string_lossy();
-
-    // Check for path traversal attempts
-    if path_str.contains("..") {
-        anyhow::bail!("Path traversal detected: path contains '..'");
-    }
-
-    // Check for double slashes
-    if path_str.contains("//") {
-        anyhow::bail!("Invalid path: contains double slashes");
-    }
-
     // Get canonical path (resolves symlinks, .., ., etc.)
     // This will fail if the path doesn't exist yet, so we handle that case
     let canonical = if path.exists() {
@@ -235,25 +215,10 @@ pub fn validate_remote_path(path: &str) -> Result<String> {
         anyhow::bail!("Remote path contains double slashes");
     }
 
-    // Validate that path contains only allowed characters
-    // Allow: alphanumeric, spaces, and common path characters
-    let valid_chars = path.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || c == '/'
-            || c == '\\'
-            || c == '.'
-            || c == '-'
-            || c == '_'
-            || c == ' '
-            || c == '~'
-            || c == '='
-            || c == ','
-            || c == ':'
-            || c == '@'
-    });
-
-    if !valid_chars {
-        anyhow::bail!("Remote path contains invalid characters");
+    // Names in other scripts and other punctuation are usual, and no shell reads
+    // the path.
+    if path.contains(char::is_control) {
+        anyhow::bail!("Remote path contains a control character");
     }
 
     Ok(path.to_string())
@@ -484,9 +449,9 @@ mod tests {
         assert!(validate_local_path(Path::new("./test.txt")).is_ok());
 
         // Invalid paths with traversal
-        assert!(validate_local_path(Path::new("../etc/passwd")).is_err());
-        assert!(validate_local_path(Path::new("/tmp/../etc/passwd")).is_err());
-        assert!(validate_local_path(Path::new("/tmp//test")).is_err());
+        for path in ["../test.txt", "/tmp/../tmp/test", "/tmp//test", "a..b"] {
+            assert!(validate_local_path(Path::new(path)).is_ok(), "{path}");
+        }
     }
 
     #[test]
@@ -503,6 +468,8 @@ mod tests {
         assert!(validate_remote_path("/tmp/test`id`").is_err());
         assert!(validate_remote_path("/tmp/test|cat").is_err());
         assert!(validate_remote_path("").is_err());
+        assert!(validate_remote_path("/tmp/a\u{1b}[2J").is_err());
+        assert!(validate_remote_path("/tmp/자료 é+#1%.txt").is_ok());
     }
 
     #[test]

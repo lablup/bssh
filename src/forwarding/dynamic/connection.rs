@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
@@ -67,13 +66,13 @@ impl ConnectionHandler {
         tcp_stream: TcpStream,
         peer_addr: SocketAddr,
         connection_permit: OwnedSemaphorePermit,
-        connections: &mut JoinSet<()>,
     ) {
         let _session_id = self.session_id;
         let socks_version = self.socks_version;
         let ssh_client = Arc::clone(&self.ssh_client);
         let stats = Arc::clone(&self.stats);
-        let cancel_token = self.cancel_token.clone();
+        let connections = ssh_client.forwarded_connections().clone();
+        let cancel_token = connections.end_token();
         let buffer_size = self.buffer_size;
         let address_family = self.address_family;
         let connect_timeout = self.connect_timeout;
@@ -241,7 +240,6 @@ impl ConnectionHandler {
         listener: tokio::net::TcpListener,
         connection_semaphore: Arc<Semaphore>,
     ) -> anyhow::Result<()> {
-        let mut connections = JoinSet::new();
         loop {
             tokio::select! {
                 // Accept new SOCKS connections
@@ -267,7 +265,6 @@ impl ConnectionHandler {
                                 stream,
                                 peer_addr,
                                 connection_permit,
-                                &mut connections,
                             );
                         }
                         Err(e) => {
@@ -279,7 +276,6 @@ impl ConnectionHandler {
                         }
                     }
                 }
-                _ = connections.join_next(), if !connections.is_empty() => {}
                 // Handle cancellation
                 _ = self.cancel_token.cancelled() => {
                     debug!("SOCKS proxy cancelled, stopping listener");
@@ -288,8 +284,6 @@ impl ConnectionHandler {
             }
         }
 
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
         Ok(())
     }
 }

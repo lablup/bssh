@@ -51,7 +51,9 @@ use super::proxy_command::{
 use super::rsa_size::MIN_RSA_BITS;
 use super::session_end::SessionEnd;
 use crate::forwarding::remote::RemoteForwardRegistry;
-use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
+use crate::forwarding::{
+    ForwardedConnections, ForwardingDirective, ForwardingPlan, ForwardingRuntime,
+};
 use crate::jump::JumpHost;
 use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
@@ -61,7 +63,7 @@ use crate::ssh::ssh_config::{
     RekeyLimit, SshHostConfig,
 };
 use crate::ssh::tokens::last_jump_host;
-use crate::ssh::{SessionPurpose, SshConfig};
+use crate::ssh::{CliTtyMode, SessionPolicy, SessionPurpose, SshConfig};
 
 /// `ExitOnForwardFailure` of a jump host if it is not set, as for `ssh -W`, with
 /// which OpenSSH connects one.
@@ -529,6 +531,7 @@ impl SshConnectionConfigResolver {
             config.proxy_mode = Some(proxy_jump_mode(&jump_host.hosts));
             config.proxy_jump_key.clone_from(&jump_host.ssh_key);
         }
+        config.auth_policy.shown_host = node.shared_address();
         config
     }
 
@@ -822,7 +825,10 @@ impl SshConnectionConfigResolver {
                     } else {
                         AddKeysToAgent::default()
                     },
+                    #[cfg(target_os = "macos")]
+                    use_keychain: config.use_keychain.unwrap_or(false),
                     host_key_alias: None,
+                    shown_host: None,
                 }
             })
             .unwrap_or_default();
@@ -946,6 +952,33 @@ impl SshConnectionConfigResolver {
             .with_auth_policy(auth_policy)
             .with_forwarding_plan(forwarding_plan)
             .with_rekey_limit(rekey_limit)
+    }
+
+    /// The policy for `node` where the options that choose a session do not
+    /// count: for the shells of `bssh interactive`, and for `-W`, which has
+    /// none. `connection` has the settings of the node from this resolver.
+    pub fn policy_without_session_options(
+        &self,
+        node: &Node,
+        connection: &SshConnectionConfig,
+    ) -> anyhow::Result<SessionPolicy> {
+        let mut config = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.find_node_config(node))
+            .unwrap_or_default();
+        config.remote_command = None;
+        config.session_type = None;
+        config.stdin_null = None;
+        config.request_tty = None;
+        SessionPolicy::resolve_with_jump_spec(
+            &config,
+            node,
+            None,
+            CliTtyMode::Default,
+            true,
+            connection.jump_hosts_for_tokens(),
+        )
     }
 
     /// Warn about unimplemented ssh_config options in effect for `nodes` and
@@ -1588,7 +1621,11 @@ impl SshConnectionConfig {
 
         let mut config = Config::default();
         config.limits = self.rekey_limit.to_russh_limits();
-        config.keepalive_interval = self.keepalive_interval.map(Duration::from_secs);
+        // The largest one of OpenSSH. russh adds it to the time, which has an end.
+        const MAX_KEEPALIVE_INTERVAL: u64 = i32::MAX as u64;
+        config.keepalive_interval = self
+            .keepalive_interval
+            .map(|seconds| Duration::from_secs(seconds.min(MAX_KEEPALIVE_INTERVAL)));
         config.keepalive_max = self.keepalive_max;
         config.inactivity_timeout = None;
         config.preferred = preferred;
@@ -1609,8 +1646,12 @@ impl SshConnectionConfig {
         let interval = self
             .keepalive_interval
             .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL);
+        // Linux takes no larger ones.
+        const MAX_SECONDS: u64 = 32_767;
+        const MAX_RETRIES: usize = 127;
         // Start probing after `interval` seconds of idleness, probe every
         // half-interval, up to keepalive_max retries.
+        let interval = interval.min(MAX_SECONDS);
         let probe_interval = (interval / 2).max(1);
         let ka = socket2::TcpKeepalive::new()
             .with_time(Duration::from_secs(interval))
@@ -1624,7 +1665,7 @@ impl SshConnectionConfig {
             target_os = "watchos",
             target_os = "ios",
         ))]
-        let ka = ka.with_retries(self.keepalive_max.max(1) as u32);
+        let ka = ka.with_retries(self.keepalive_max.clamp(1, MAX_RETRIES) as u32);
         Some(ka)
     }
 }
@@ -1979,6 +2020,7 @@ pub struct Client {
     fatal_transport: FatalTransportState,
     hostkey_rotation: HostkeyRotationTasks,
     forwarding_runtime: Arc<ForwardingRuntime>,
+    forwarded_connections: ForwardedConnections,
     remote_forward_registry: RemoteForwardRegistry,
     agent_forwarding: AgentForwardingState,
     connection_info: ConnectionInfoState,
@@ -2406,6 +2448,25 @@ impl FatalTransportState {
             .take()
             .map(|cause| super::Error::TransportIntegrity { cause })
     }
+
+    /// The error of a login that ended with `error`, with what is known about
+    /// the end of the connection.
+    pub(crate) async fn explain_login(&self, error: super::Error) -> super::Error {
+        if error.is_connection_failure() {
+            // The handler may still have to hear of it.
+            self.end.wait_for_record().await;
+        }
+        self.take_error()
+            .unwrap_or_else(|| self.reasons.explain_login(error))
+    }
+
+    /// The same for the error of a jump host.
+    pub(crate) async fn explain_chain_login(&self, error: anyhow::Error) -> anyhow::Error {
+        match error.downcast::<super::Error>() {
+            Ok(error) => anyhow::Error::new(self.explain_login(error).await),
+            Err(error) => self.take_error().map_or(error, anyhow::Error::new),
+        }
+    }
 }
 
 struct DirectCarrierOptions<'a> {
@@ -2758,7 +2819,7 @@ impl Client {
         )
         .await
         {
-            return Err(fatal_transport.take_error().unwrap_or(error));
+            return Err(fatal_transport.explain_login(error).await);
         }
         let connection_handle = Arc::new(handle);
         let client = Self {
@@ -2770,6 +2831,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -2984,7 +3046,7 @@ impl Client {
         let connection_info = handler.connection_info_state();
         // The connect time is deducted from the banner and key exchange
         // budget, as kex_exchange_identification does with the remainder
-        // ssh_connect_direct leaves behind. Authentication below is unbounded.
+        // ssh_connect_direct leaves behind. `ServerAlive` limits the login.
         let mut handle = super::connect_timeout::bounded_handshake(
             config,
             stream,
@@ -3011,7 +3073,7 @@ impl Client {
         )
         .await
         {
-            return Err(fatal_transport.take_error().unwrap_or(error));
+            return Err(fatal_transport.explain_login(error).await);
         }
 
         let connection_handle = Arc::new(handle);
@@ -3024,6 +3086,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -3045,6 +3108,13 @@ impl Client {
         self.fatal_transport
             .take_error()
             .unwrap_or_else(|| self.fatal_transport.reasons.explain(fallback))
+    }
+
+    /// Why the connection has ended, once [`Self::is_closed`] says so.
+    pub async fn reason_of_end(&self) -> super::Error {
+        // The handler may still have to hear of it.
+        self.fatal_transport.end.wait_for_record().await;
+        self.session_error_or(super::Error::SshError(russh::Error::Disconnect))
     }
 
     /// Never forward the agent on this connection, whatever a session asks for.
@@ -3132,6 +3202,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation: HostkeyRotationTasks::new(false),
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info: ConnectionInfoState::new(address),
@@ -3158,6 +3229,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -3170,6 +3242,27 @@ impl Client {
         Self {
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
             ..self.clone()
+        }
+    }
+
+    pub(crate) fn forwarded_connections(&self) -> &ForwardedConnections {
+        &self.forwarded_connections
+    }
+
+    /// Wait until all forwarded connections have ended, as OpenSSH does after the
+    /// last session. New ones are taken meanwhile.
+    ///
+    /// Signals end the process, because nothing listens for them anymore. The
+    /// sockets of forwardings are removed then.
+    pub async fn wait_for_forwarded_connections(&self) {
+        if self.forwarded_connections.are_open() {
+            #[cfg(unix)]
+            if let Err(error) =
+                crate::utils::socket_file::end_cleanly_after(&crate::utils::tty::ENDING)
+            {
+                tracing::debug!("Cannot handle the signals that end bssh: {error}");
+            }
+            self.forwarded_connections.wait_for_end().await;
         }
     }
 
@@ -3198,10 +3291,11 @@ impl Client {
         result
     }
 
+    /// Returns the ports that the server chose, with the target of each.
     pub(crate) async fn add_control_forwardings(
         &self,
         plan: &ForwardingPlan,
-    ) -> Result<(), super::Error> {
+    ) -> Result<Vec<(u32, String)>, super::Error> {
         if self.connection_info.has_changed_key() {
             return Err(super::Error::PortForwardRequestFailed(
                 PORT_FORWARDING_DISABLED.to_string(),
@@ -3248,21 +3342,34 @@ impl Client {
     }
 
     /// Disconnect from the remote host.
+    ///
+    /// The result does not matter to a session that is over, so this gives up soon
+    /// if the server takes no more data.
     pub async fn disconnect(&self) -> Result<(), super::Error> {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let result = tokio::time::timeout(LIMIT, self.say_goodbye()).await;
+        if let Some(process) = &self.proxy_process {
+            process.terminate();
+        }
+        result.unwrap_or_else(|_| {
+            tracing::debug!("The server does not take the end of the connection");
+            Ok(())
+        })
+    }
+
+    async fn say_goodbye(&self) -> Result<(), super::Error> {
         let forwarding_result = self
             .forwarding_runtime
             .shutdown()
             .await
             .map_err(|error| super::Error::PortForwardRequestFailed(format!("{error:#}")));
+        self.forwarded_connections.end().await;
         self.flush_hostkey_updates().await;
         let disconnect_result = self
             .connection_handle
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await
             .map_err(super::Error::SshError);
-        if let Some(process) = &self.proxy_process {
-            process.terminate();
-        }
         match (forwarding_result, disconnect_result) {
             (Err(forwarding_error), Err(disconnect_error)) => {
                 tracing::warn!(
@@ -3791,10 +3898,7 @@ impl ClientHandler {
         };
 
         let lookup_host = super::host_verification::known_hosts_entry_name(hostname, port);
-        let local_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()));
+        let local_user = crate::config::get_current_username();
         let local_user_id = local_user_id();
         let local_hostname_fqdn = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
         let local_hostname = local_hostname_fqdn
@@ -3984,10 +4088,7 @@ pub(crate) async fn apply_known_hosts_command_order(
     let mut command_output = None;
     if let Some(command) = policy.known_hosts_command.as_deref() {
         let lookup_host = super::host_verification::known_hosts_entry_name(hostname, lookup_port);
-        let local_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| whoami::username().unwrap_or_else(|_| "user".to_string()));
+        let local_user = crate::config::get_current_username();
         let local_user_id = local_user_id();
         let local_hostname_fqdn = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
         let local_hostname = local_hostname_fqdn
@@ -4297,10 +4398,36 @@ impl Handler for ClientHandler {
             }
             DisconnectReason::Error(error) => {
                 self.fatal_transport.record(&error);
+                if error.is_silence() {
+                    self.fatal_transport.reasons.record_silence(&self.hostname);
+                }
                 self.fatal_transport.end.record_error(&error);
                 Err(error)
             }
         }
+    }
+
+    /// A type that bssh does not know is refused in
+    /// [`Self::server_channel_open_unknown`], because russh refuses it twice if
+    /// this returns false, and servers end the connection then.
+    async fn should_accept_unknown_server_channel(
+        &mut self,
+        _id: russh::ChannelId,
+        _channel_type: &str,
+    ) -> bool {
+        true
+    }
+
+    async fn server_channel_open_unknown(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(russh::ChannelOpenFailure::UnknownChannelType)
+            .await;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

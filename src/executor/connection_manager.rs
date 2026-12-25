@@ -23,10 +23,11 @@ use crate::node::Node;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::{
     CliTtyMode, SessionPolicy, SshClient, SshConfig,
-    client::{CommandResult, ConnectionConfig},
+    client::{ArrivedOutput, CommandResult, ConnectionConfig},
     known_hosts::StrictHostKeyChecking,
     tokio_client::{
-        Client, SshConnectionConfig, SshConnectionConfigResolver, is_direct_proxy_jump,
+        Client, CommandOutput, SshConnectionConfig, SshConnectionConfigResolver,
+        is_direct_proxy_jump,
     },
 };
 
@@ -115,41 +116,44 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
         ssh_password: config.ssh_password.clone(),
     };
 
-    // If sudo password is provided, use streaming execution to handle prompts
-    if let Some(ref sudo_password) = config.sudo_password {
-        use crate::ssh::tokio_client::CommandOutput;
-        use tokio::sync::mpsc;
-
-        let (tx, mut rx) = mpsc::channel(1000);
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let collect = async {
-            while let Some(output) = rx.recv().await {
-                match output {
-                    CommandOutput::StdOut(data) => stdout.extend_from_slice(&data),
-                    CommandOutput::StdErr(data) => stderr.extend_from_slice(&data),
-                    CommandOutput::ExitCode(_) => {
-                        // Exit code is already captured from the function return value
-                    }
-                }
+    let (sender, mut arriving) = tokio::sync::mpsc::channel(1000);
+    let mut output = Vec::new();
+    let mut stderr = Vec::new();
+    let collect = async {
+        while let Some(part) = arriving.recv().await {
+            match part {
+                CommandOutput::StdOut(data) => output.extend_from_slice(&data),
+                CommandOutput::StdErr(data) => stderr.extend_from_slice(&data),
+                // The execution returns it.
+                CommandOutput::ExitCode(_) => {}
             }
-        };
-        // The command waits as long as nobody takes its output.
-        let execution =
-            client.connect_and_execute_with_sudo(command, &connection_config, tx, sudo_password);
-        let (exit_status, ()) = tokio::join!(execution, collect);
-        let exit_status = exit_status?;
-
-        Ok(CommandResult {
+        }
+    };
+    let execution = async {
+        match &config.sudo_password {
+            Some(password) => {
+                client
+                    .connect_and_execute_with_sudo(command, &connection_config, sender, password)
+                    .await
+            }
+            None => {
+                client
+                    .connect_and_execute_with_output_streaming(command, &connection_config, sender)
+                    .await
+            }
+        }
+    };
+    // The command waits as long as nobody takes its output.
+    let (exit_status, ()) = tokio::join!(execution, collect);
+    match exit_status {
+        Ok(exit_status) => Ok(CommandResult {
             host: node.host.clone(),
-            output: stdout,
+            output,
             stderr,
             exit_status,
-        })
-    } else {
-        client
-            .connect_and_execute_with_jump_hosts(command, &connection_config)
-            .await
+        }),
+        Err(error) if output.is_empty() && stderr.is_empty() => Err(error),
+        Err(error) => Err(error.context(ArrivedOutput { output, stderr })),
     }
 }
 

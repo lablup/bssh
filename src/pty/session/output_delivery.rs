@@ -29,6 +29,7 @@ pub(super) fn deliver_session_output(
 ) -> io::Result<()> {
     if transparent {
         writer.write_all(input)?;
+        commit(input);
         let _ = writer.flush();
         return Ok(());
     }
@@ -76,15 +77,16 @@ mod tests {
         let mut filter = EscapeSequenceFilter::new();
         let input = b"\0\xff\x1b]10;payload\x07\x80";
         let mut output = Vec::new();
-        let mut committed = false;
+        let mut committed = Vec::new();
 
-        deliver_session_output(true, &mut filter, &mut output, input, |_| {
-            committed = true;
+        deliver_session_output(true, &mut filter, &mut output, input, |delivered| {
+            committed.extend_from_slice(delivered);
         })
         .unwrap();
 
         assert_eq!(output, input);
-        assert!(!committed);
+        // A program may have switched the screen.
+        assert_eq!(committed, input);
     }
 
     #[test]

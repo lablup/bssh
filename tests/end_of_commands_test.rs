@@ -231,6 +231,11 @@ async fn the_first_failure_ends_the_commands_of_the_other_hosts() {
             output.contains(" failed (exit code 3)"),
             "{args:?}: {output}"
         );
+        if !args.contains(&"--output-dir") {
+            for printed in ["out slow", "err slow"] {
+                assert!(output.contains(printed), "{args:?}: {output}");
+            }
+        }
         if args[0] != PDSH {
             assert!(
                 output.contains("1 successful • 1 failed • 1 cancelled"),

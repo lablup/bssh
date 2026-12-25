@@ -203,7 +203,12 @@ bssh -L 5432:postgres:5432 user@host "psql -h localhost"
 
 # Port forwarding without opening a remote shell
 bssh -N -L 8080:internal:80 user@gateway
+
+# In the background, for the first connection and as long as one is open
+bssh -f -L 8080:internal:80 user@gateway "sleep 10"
 ```
+
+As with OpenSSH, bssh stays after the end of the command or shell for as long as a forwarded connection is open. Ctrl+C ends it. The same is true for `-O stop` and the end of `ControlPersist`, and `-O cancel` only stops new connections. A command with `-H` or `-C`, also for one host, and every run with several hosts end their forwarded connections with the session. A forwarding serves up to 4096 connections at the same time.
 
 ### Connection Sharing (ControlMaster)
 
@@ -233,7 +238,13 @@ What options do when a master is already running:
 
 A signal ends a master and removes its socket. One that arrives during the login of `-f` or with `ControlPersist` ends the login. A master with `ControlMaster ask` also asks before `-O stop` and `-O exit`.
 
+Without `ControlPersist`, a master removes its socket at the end of its own command or shell. It stays until the sessions and forwarded connections that others have opened are over, but takes no new ones and no `-O` commands, unlike the master of OpenSSH. A signal ends it then.
+
 A session on a master ends with its client, however that ends: the remote program gets what it would get from a closed `ssh`, `-O channels` no longer lists it, and `ControlPersist` counts from then. The end of the standard input alone does not end a session. If a session ends without an exit status, for example because the master has lost its connection, the client ends with 255 and the command does not start again. If the master ends before the command has started, bssh makes its own connection. If nobody reads the output anymore, as with `bssh host command | head -1`, the session ends with 255.
+
+Only `bssh host` and `bssh host command` share a connection. With `-H`, `--cluster` or a subcommand such as `upload`, and in pdsh mode, bssh makes its own connections, whatever `ControlMaster` and `ControlPath` say, and `-M`, `-S` and `-O` give a warning.
+
+If something else than the socket of a master is at the control path, such as a file, it stays there and bssh makes its own connection.
 
 Older and newer versions of bssh work together. With an older client or master, the remote terminal keeps the size 80x24.
 
@@ -274,7 +285,7 @@ As in OpenSSH, `-p`, `-l`, `user@host:port` and most `-o` options mean the desti
 
 1. The jump specification: `user@bastion:2222`
 2. ssh_config for that host: `Host bastion`, or another block that matches it, such as `Host *`
-3. The local user name and port 22
+3. The local user name, which is that of the account and not `USER` in the environment, and port 22
 
 The `HostName` of a jump host comes from ssh_config, else it is the name in the specification.
 
@@ -397,7 +408,9 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
-After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled. The exit status is that of the host that failed. The signals, also those of `--timeout`, need OpenSSH 7.9 or later on the server and have no effect on a forced command, which goes on there. `--fail-fast` is for commands: `upload`, `download`, `ping` and `interactive` ignore it with a warning.
+A server that does not answer anymore is given up after three intervals of 30 seconds, as `--server-alive-interval` and `--server-alive-count-max` say. This also counts during the login and while bssh sends data to it, but not while bssh asks you something. With the default values, a server has 10 minutes for each answer during the login, because it may itself wait for a person, such as for a confirmation on a telephone. For all answers of one login together it has 30 minutes, whatever the options say, so a server that keeps sending something cannot hold a run for ever.
+
+After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled, with what they had printed. The exit status is that of the host that failed. The signals, also those of `--timeout`, need OpenSSH 7.9 or later on the server and have no effect on a forced command, which goes on there. `--fail-fast` is for commands: `upload`, `download`, `ping` and `interactive` ignore it with a warning.
 
 #### Lists of hosts
 
@@ -767,8 +780,8 @@ These exit codes do not depend on the strategy:
 
 | Exit code | Meaning |
 |-----------|---------|
-| 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
-| 130 | Ctrl+C terminated the run |
+| 1 | Output could not be written, for example to a full disk, also for `bssh host`. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
+| 130 | Ctrl+C terminated the run, also with `-N` |
 | 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
 | 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, or the shell ended without an exit status |
 
@@ -782,6 +795,8 @@ bssh supports multiple authentication methods:
 
 ### SSH Key Authentication
 - **Default keys**: Automatically tries `~/.ssh/id_ed25519`, `~/.ssh/id_ed25519_sk`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`, `~/.ssh/id_ecdsa_sk`, `~/.ssh/id_dsa`, `~/.ssh/id_mldsa44_ed25519` (the `*_sk` FIDO keys sign with an attached authenticator through the built-in `SecurityKeyProvider internal`, or an sk-api library if configured; on Linux the user needs access to the `/dev/hidraw*` device, usually through the FIDO udev rules of the `libfido2` packages; CTAP 2.1 biometric UV tokens are supported, and Windows needs an sk-api library)
+- **Permissions of keys**: The file of a private key of yours that other users can read or change is not used, as in OpenSSH. `chmod 600 FILE` corrects it. If the agent has the key, it is used from there.
+- **`IdentitiesOnly yes`** without an `IdentityFile` or `-i` uses the default keys, but no other key of an agent.
 - **Key generation**: `bssh-keygen` with no options writes an ECDSA P-384 key to `~/.ssh/id_ecdsa`, following OpenSSH's default. Use `-t ecdsa -b 256` or `-b 521` for the other NIST curves, `-t ed25519` for `~/.ssh/id_ed25519`, or `-t rsa` (4096 bits by default) for legacy systems.
 - **Key exchange**: bssh offers hybrid post-quantum methods first, then Curve25519, the Diffie-Hellman group exchange and the Diffie-Hellman groups 16, 18 and 14, in OpenSSH's order. `bssh -Q kex` lists all methods that `KexAlgorithms` can add, as in `-o KexAlgorithms=+diffie-hellman-group15-sha512`. bssh-server also offers `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521`, but not the groups 15 to 18.
 - **Post-quantum keys**: `bssh-keygen -t mldsa44-ed25519` writes an ML-DSA-44/Ed25519 composite key (`ssh-mldsa44-ed25519`, draft-ietf-sshm-composite-sigs) to `~/.ssh/id_mldsa44_ed25519`; it interoperates with OpenSSH 10.6 and later, which also offer it as a host key. `-t mldsa87-p384` (ML-DSA-87/ECDSA P-384) is available for peers that implement it, such as bssh-server; OpenSSH does not yet. Key exchange is post-quantum hybrid by default (`mlkem768x25519-sha256`, then `sntrup761x25519-sha512`), as in OpenSSH 10.
@@ -797,7 +812,7 @@ bssh supports multiple authentication methods:
 - Use `--password` to enable password authentication
 - The password is prompted **once up-front**, before any parallel connection tasks start, and is shared securely across all nodes — the prompt appears exactly once regardless of how many hosts are targeted
 - Password is prompted securely without echo on the terminal, or by an [askpass program](#askpass-programs). As in OpenSSH, the question has no time limit
-- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set. `-o HostKeyAlias` means the destination only: the question of a jump host shows the alias of its own `Host` block, or its real name. Parallel hosts ask one at a time
+- Without `--password`, a login that needs a password asks `user@host's password: ` after the other methods, as in OpenSSH. The host is the `HostKeyAlias` if one is set, and the address with the port if several hosts of the run have the same address. `-o HostKeyAlias` means the destination only: the question of a jump host shows the alias of its own `Host` block, or its real name. Parallel hosts ask one at a time
 - For automation, set `BSSH_PASSWORD` in the environment (not recommended; see security notes in the Sudo Password section)
 
 ### Keyboard-Interactive Authentication
@@ -991,19 +1006,21 @@ A run of bssh keeps the ssh_config files and environment variables that it has r
 bssh uses the first of these sources:
 
 1. **CLI specified path** (via `--config` flag). The file has to exist, and no other is used
-2. **Backend.AI Environment Variables** (automatic detection)
-3. **Current directory** (`./config.yaml`), unless the file belongs to another program, or to another user
+2. **Backend.AI Environment Variables** (automatic detection), unless `--cluster` names another cluster
+3. **Current directory** (`./config.yaml`), only for a cluster of this file that `--cluster` names
 4. **XDG config directory** (`$XDG_CONFIG_HOME/bssh/config.yaml`, or `~/.config/bssh/config.yaml` if the variable is not set)
 
 A file that cannot be read or parsed is an error that names it, and no later file is used instead. A file can have at most 16 MiB. No file at all and an empty file are valid.
 
-`config.yaml` is a common name, so other rules apply to `./config.yaml`:
+Nobody asks for `./config.yaml`: it comes with the directory, which can be the copy of a foreign repository, and other programs use this name, too. So these rules apply to it:
 
+- It counts only if `--cluster` names one of its clusters. The run then uses the whole file, with its `defaults` and `interactive`, and no other. All other runs, such as `bssh host`, `bssh -H hosts`, or `--cluster` with a cluster of your own file, take nothing from it. `--config ./config.yaml` uses it for every run.
+- If your own file has a cluster of the same name, a warning says which one is used.
+- `bssh list` shows the clusters of both files.
 - A file belongs to another program if it has none of the keys `defaults`, `clusters` and `interactive`, if one of them has a list or a single value such as `true`, or if the file has several documents. It is skipped, which `-v` shows with the reason.
 - If the user has no access to the current directory, as after `sudo -u somebody` in a home directory, the file does not count.
-- If the file cannot be read or parsed, it is an error for `list` and `--cluster`. A run that names its hosts, such as `bssh host` or `bssh -H hosts`, prints a warning and uses no configuration file at all, so the settings of `defaults` and `interactive` do not apply.
-
-bssh uses `./config.yaml` without being asked, so it checks which file that is. The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file is skipped with a warning that names the reason, and the next source is used. If the cluster of `--cluster` is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
+- If the file cannot be read or parsed, it is an error for `list`, and for `--cluster` unless it is clear that the file does not have this cluster.
+- The file has to belong to the user or to root, and must not be writable for everybody. For a symbolic link, the owner of the link and the owner and mode of its target count. Any other file with the cluster is skipped with a warning that names the reason, and the next source is used. If the cluster is only in the skipped file, the error says so. `--config ./config.yaml` uses the file regardless. This is needed with `sudo` in the directory of a user, and where files have other owners or modes, as in some containers and on network or Windows drives.
 
 The file in the home or XDG directory is always used. If another user owns it, or everybody can write to it, a warning says so. A file that its group can write to is fine in both places.
 
@@ -1055,8 +1072,8 @@ bssh -H specific-host "command"   # Use specific host
 ### Manual Configuration File
 
 Create a configuration file at any of these locations:
-- `./config.yaml` (current directory), if the file is yours or that of root, and not writable for everybody
-- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`)
+- `~/.config/bssh/config.yaml` (user config directory, or `$XDG_CONFIG_HOME/bssh/config.yaml`), for all runs
+- `./config.yaml` (current directory), only for its own clusters, as in `bssh --cluster production "uptime"`. The file has to be yours or that of root, and not writable for everybody
 
 Or select a file elsewhere with `--config`.
 
@@ -1189,7 +1206,10 @@ Each destination and each jump host has its own evaluation of the files, with on
 - `Match` knows `all`, `canonical`, `final`, `host`, `originalhost`, `user`, `localuser`, `tagged`, `command`, `sessiontype`, `version`, `localnetwork` and `exec`. `Tag` in ssh_config or `-P` (`--tag`) sets the tag of the destination.
 - `Match exec` runs its command in your shell (`$SHELL`), at most once per run for each different command after its tokens are replaced. Pipes and other shell syntax work. bssh refuses commands of more than 8,192 bytes and commands with control characters other than a tab, and it ends a command after 30 seconds. As in OpenSSH, its error messages are shown, or are in the file of `-E`, and its other output is not. A question on the terminal works, but with several hosts, up to 16 different commands run at the same time. With `-f` or `ControlPersist`, the process in the background uses the results that are already there.
 - `%j` is the name of the last jump host, without its user and port and without the jump hosts before it, and `%C` contains this name. This is the same in all options, such as `ControlPath`, `UserKnownHostsFile` and `LocalCommand`. As in OpenSSH, `-J a,inner` and `-J user@inner:2222` have the same `ControlPath` with `%C`, so a run can use the connection that the other one opened. **If `inner` is a different machine behind another jump host**, give it another name in ssh_config or use another `ControlPath`.
-- `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, for example `IdentityFile ~/.ssh/%n`. Each host has its own values. `User` cannot contain `%r` or `%C`. As in OpenSSH, an unknown token is an error before any connection.
+- `User`, `IdentityFile`, `CertificateFile`, `ForwardAgent` and the socket paths in `LocalForward`, `RemoteForward`, `-L` and `-R` can contain tokens, for example `IdentityFile ~/.ssh/%n`. Each host has its own values. `User` cannot contain `%r` or `%C`. As in OpenSSH, an unknown token is an error before any connection. `${NAME}` in `IdentityFile` and `CertificateFile` is the environment variable `NAME`. If it is not set, this is an error for the hosts that use the line.
+- As in OpenSSH, only the first `SetEnv` line that applies counts. It can have several variables, as in `SetEnv A=1 B=2`. A variable that `SendEnv` selects but that has more than 32 KiB is not sent, with a warning.
+- `RefuseConnection "text"` ends bssh with this text before any connection if it applies to a host or jump host of the run.
+- A directory that a pattern in `Include` matches is skipped, for example with `Include conf.d/*`.
 - `Match version` compares with `OpenSSH_10.3p1`. For `Match sessiontype` and `Match command`, `upload` and `download` are a `subsystem` with the command `sftp`, `ping` is an `exec` of `true`, and `interactive` is a `shell`. `network-ping` and `-W` have the type `none`.
 - A line that cannot be evaluated ends bssh before the first connection, with the name of the host. Examples are an included file with an error, or a `Match exec` command that is refused, killed or too slow. Any other exit status than 0 means that the block does not apply. A file of more than 16 MiB is an error, too.
 - Hosts that `--filter` or `--exclude` leaves out by the name that you gave, or that `config.yaml` has, are not evaluated, so their errors and commands do not matter. See [Lists of hosts](#lists-of-hosts).
@@ -1202,7 +1222,7 @@ These options enable enterprise-grade PKI authentication using SSH certificates:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **CertificateFile** | SSH certificate file for PKI authentication (max 100 files) | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
+| **CertificateFile** | SSH certificate file for PKI authentication (max 100 files). One that is missing or damaged gives a warning, and the login goes on with the keys | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
 | **CASignatureAlgorithms** | CA signature algorithms for certificate validation (max 256) | `CASignatureAlgorithms ssh-ed25519,rsa-sha2-512` |
 
 ### Port Forwarding Control Options
@@ -1223,7 +1243,7 @@ These options control SSH proxy connection behavior:
 | **ProxyCommand** | Run a shell command whose stdin/stdout carry the SSH transport; supports `%%`, `%h`, `%k`, `%n`, `%p`, and `%r` | `ProxyCommand nc %h %p` |
 | **ProxyUseFdpass** | Request descriptor passing from ProxyCommand (recognized but not supported by bssh) | `ProxyUseFdpass no` |
 
-**ProxyCommand** uses the user's shell so OpenSSH-style quoting, redirection, and pipelines work. `ProxyCommand none` explicitly selects a direct connection. `ProxyCommand` and `ProxyJump` follow OpenSSH's first-obtained ssh_config rule, while command-line `-J` takes precedence over both. As in OpenSSH, `ProxyJump none` and `-J none` only turn off jump hosts, so a `ProxyCommand` that comes later is used.
+**ProxyCommand** uses the user's shell so OpenSSH-style quoting, redirection, and pipelines work. `ProxyCommand none` explicitly selects a direct connection. `ProxyCommand` and `ProxyJump` follow OpenSSH's first-obtained ssh_config rule, while command-line `-J` takes precedence over both. As in OpenSSH, `ProxyJump none` and `-J none` only turn off jump hosts, so a `ProxyCommand` that comes later is used. What the command writes to standard error appears while it runs. If it fails, the error names its status and these messages.
 
 Endpoint data for `%h`, `%n`, `%r`, and `%k` is checked before starting any ProxyCommand, including data from CLI arguments, YAML inventory, environment expansion, and library callers. Only values actually substituted into the command are checked; unused fields and escaped literal tokens such as `%%h` are unrestricted. Substituted values must be nonempty and contain only ASCII letters, digits, `.`, `_`, `:`, `@`, or `-`, with no leading `-`. Whitespace, shell substitutions, wildcards, quotes, and non-ASCII characters are rejected even when the template quotes the token. Use ASCII/punycode names and unbracketed IPv6 literals; scoped IPv6 (`%zone`) and raw bracketed literals are unsupported at this boundary. Normal aliases and authored quoting, redirection, and pipelines continue to work. ProxyCommand templates (including nested shells or `eval`) remain trusted executable code; endpoint data must never be used as code deliberately by a template.
 
@@ -1238,7 +1258,7 @@ These options enable powerful automation workflows and command execution feature
 | Option | Description | Example |
 |--------|-------------|---------|
 | **PermitLocalCommand** | Allow local command execution after connection (yes/no, default: no) | `PermitLocalCommand yes` |
-| **LocalCommand** | Execute local command after successful connection (supports tokens such as %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
+| **LocalCommand** | Execute local command after successful connection. If it fails, bssh prints a warning and goes on (supports tokens such as %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
 | **RemoteCommand** | Execute command on remote host instead of shell. With `-H` or `--cluster` and no command, each host runs its own one, and all hosts need one | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
 | **KnownHostsCommand** | Command to fetch host keys dynamically (supports tokens) | `KnownHostsCommand /usr/local/bin/fetch-host-key %H` |
 | **ForkAfterAuthentication** | Fork to background after authentication (yes/no) | `ForkAfterAuthentication yes` |
@@ -1750,6 +1770,8 @@ bssh --cluster staging interactive --work-dir /var/www
 bssh --cluster production --server-alive-interval 30 --server-alive-count-max 5 interactive
 ```
 
+The shells use the ssh_config options of each host, such as `SendEnv`, `SetEnv`, `ForwardAgent` and `LocalCommand`, as `bssh host` does. `RemoteCommand`, `SessionType`, `RequestTTY` and `StdinNull` do not apply to them.
+
 #### Interactive Mode Configuration
 
 Interactive mode can be configured in your `config.yaml` file with both global and per-cluster settings. CLI arguments always override configuration file settings.
@@ -1800,7 +1822,7 @@ In a session that reads whole lines, Ctrl+C removes the line that you type. The 
 
 To keep the shells, type `trap : INT` first, if they are POSIX shells such as bash, dash or zsh. The second press then ends only the command that runs, and the shell goes on with the rest of its line.
 
-With redirected input, for example `bssh --cluster production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
+With redirected input, for example `bssh --cluster production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does. The exit code is then that of the shell of the main rank, or 255 instead of 0 if another host could not be connected or its shell ended without a status. `--require-all-success`, `--check-all-nodes` and `--any-failure` apply only to commands.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 

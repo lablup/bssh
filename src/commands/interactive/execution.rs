@@ -24,8 +24,9 @@ use crate::node::Node;
 use crate::pty::PtyManager;
 
 use super::super::interactive_signal::{
-    TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
+    EndingLimit, TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
 };
+use super::connection::PtyConnection;
 use super::types::{InteractiveCommand, InteractiveResult};
 use super::work_dir;
 
@@ -55,7 +56,7 @@ impl InteractiveCommand {
 
     /// A session with one host, whose bytes go to the remote terminal and back
     /// unchanged.
-    pub(super) async fn execute_with_pty(mut self) -> Result<InteractiveResult> {
+    pub(super) async fn execute_with_pty(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
         let ssh_compatible = self.session_policy.is_some();
 
@@ -67,8 +68,12 @@ impl InteractiveCommand {
         // from the end of a remote shell.
         let node = self.select_nodes_to_connect()?.into_iter().next();
         let node = node.context("No host to connect to")?;
-        let (client, channel, agent_forwarding_lease) =
-            self.connect_to_node_pty(node.clone()).await?;
+        let PtyConnection {
+            client,
+            channel,
+            agent_forwarding_lease,
+            policy,
+        } = self.connect_to_node_pty(node.clone()).await?;
         if !ssh_compatible {
             crate::outln!("✓ Connected to {}", node.to_string().green());
         }
@@ -77,7 +82,7 @@ impl InteractiveCommand {
         // As if the user typed it, with the Enter key of a terminal.
         let cd = self.work_dir.as_deref().map(work_dir::cd_command);
         session_config.first_input = cd.map(|command| command + "\r");
-        if let Some(policy) = self.session_policy.take() {
+        if let Some(policy) = policy {
             session_config.environment = policy.environment;
             session_config.escape_char = policy.escape_char;
         }
@@ -95,12 +100,15 @@ impl InteractiveCommand {
         }
         .await;
         drop(agent_forwarding_lease);
-        let disconnect_result = client.disconnect().await;
-
         if requested_remote_pty {
             crate::pty::terminal::force_terminal_cleanup();
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
+        // The user has left a session without a status.
+        if let Ok(Some(_)) = session_result {
+            client.wait_for_forwarded_connections().await;
+        }
+        let disconnect_result = client.disconnect().await;
 
         let exit_status = match (session_result, disconnect_result) {
             (Err(session_error), Err(disconnect_error)) => {
@@ -173,13 +181,15 @@ impl InteractiveCommand {
         let shutdown = setup_signal_handlers()?;
         setup_async_signal_handlers(Arc::clone(&shutdown)).await;
         reset_interrupt();
+        let _ending_limit = EndingLimit::new();
 
         // Enter interactive mode
         let (commands_executed, status) = if self.single_node {
             self.run_single_node_mode(sessions.into_iter().next().unwrap())
                 .await?
         } else {
-            self.run_multiplex_mode(sessions).await?
+            self.run_multiplex_mode(sessions, first_error.is_none())
+                .await?
         };
 
         Ok(InteractiveResult {

@@ -196,6 +196,9 @@ pub(super) fn evaluate(
         evaluation.included_files = 0;
         evaluation.pass(sources)?;
     }
+    if let Some(refusal) = evaluation.config.refused_by {
+        anyhow::bail!("{}", refusal);
+    }
     evaluation.expand_settings()?;
     let mut config = evaluation.config;
     if target.previous_jump_host.is_some() {
@@ -477,12 +480,13 @@ impl Evaluation<'_> {
     }
 }
 
-/// The path was checked without the values of the tokens.
+/// The path was checked without the values of the tokens and of most variables.
 fn expand_file(file: &mut PathBuf, tokens: &HostTokens) -> Result<()> {
-    let Some(path) = file.to_str().filter(|path| path.contains('%')) else {
+    let is_template = |path: &&str| path.contains('%') || path.contains("${");
+    let Some(path) = file.to_str().filter(is_template) else {
         return Ok(());
     };
-    let expanded = tokens.expand(path)?;
+    let expanded = expand_with_variables(path, tokens)?;
     let mut components = Path::new(&expanded).components();
     if components.any(|component| component == Component::ParentDir) {
         anyhow::bail!("The path '{}' contains '..'", escape_field(&expanded));

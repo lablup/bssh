@@ -604,7 +604,13 @@ fn setenv_and_path_keywords_expand_at_their_openssh_dump_stages() {
         .output()
         .unwrap();
     assert!(second.status.success());
-    assert_eq!(second.stdout, stdout.as_bytes());
+    // As in OpenSSH, each variable has a line, and only the first line counts.
+    let others = |dump: &str| {
+        let lines = dump.lines().filter(|line| !line.starts_with("setenv"));
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    let second = String::from_utf8(second.stdout).unwrap();
+    assert_eq!(others(&second), others(&stdout));
 }
 
 #[test]

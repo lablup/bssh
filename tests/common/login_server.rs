@@ -19,6 +19,7 @@
 #![allow(dead_code)]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +47,11 @@ pub enum Mode {
     HangUpOnCode,
     /// Closes the connection when it receives a key. Offers no codes.
     HangUpOnKey,
+    /// Closes the connection when it receives a password, the only method.
+    HangUpOnPassword,
+    /// Hangs up with a reason when it receives a password: the question for the
+    /// methods was the only attempt that it allows.
+    NoAttemptLeft,
     /// Accepts any password and then requires a public key.
     PasswordThenKey,
     /// Never answers when a key is offered.
@@ -100,6 +106,9 @@ impl server::Handler for TestServer {
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> anyhow::Result<Auth> {
         self.log(format!("password {password}"));
+        if self.mode == Mode::HangUpOnPassword {
+            anyhow::bail!("hang up");
+        }
         Ok(if self.mode == Mode::PasswordThenKey {
             Auth::Reject {
                 proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
@@ -378,6 +387,7 @@ async fn start_recording_server_with_keys(
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
+        Mode::HangUpOnPassword | Mode::NoAttemptLeft => &[MethodKind::Password],
         _ => &[
             MethodKind::PublicKey,
             MethodKind::KeyboardInteractive,
@@ -390,6 +400,9 @@ async fn start_recording_server_with_keys(
     config.methods = MethodSet::from(methods);
     config.auth_rejection_time = Duration::ZERO;
     config.auth_rejection_time_initial = Some(Duration::ZERO);
+    if mode == Mode::NoAttemptLeft {
+        config.max_auth_attempts = 1;
+    }
     let config = Arc::new(config);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
     RunningServer {
@@ -399,6 +412,48 @@ async fn start_recording_server_with_keys(
         keys,
         environment,
     }
+}
+
+/// Lets a server close its connection.
+#[derive(Clone, Default)]
+pub struct Goodbye {
+    pub is_due: Arc<AtomicBool>,
+    pub is_said: Arc<AtomicBool>,
+}
+
+/// A server for one connection. It closes that with `message`, which may be empty,
+/// when the [`Goodbye`] is due.
+pub async fn start_server_that_leaves(message: &'static str) -> (u16, Goodbye) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+    let listener = listener.await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let goodbye = Goodbye::default();
+    let Goodbye { is_due, is_said } = goodbye.clone();
+    let server = TestServer {
+        mode: Mode::AcceptKey,
+        log: Arc::default(),
+        users: Arc::default(),
+        keys: Arc::default(),
+        environment: Arc::default(),
+    };
+    tokio::spawn(async move {
+        let mut config = server::Config::default();
+        config.keys = vec![new_key()];
+        let (stream, _) = listener.accept().await.unwrap();
+        let session = server::run_stream(Arc::new(config), stream, server);
+        let session = session.await.unwrap();
+        while !is_due.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reason = russh::Disconnect::ByApplication;
+        let handle = session.handle();
+        let _ = handle
+            .disconnect(reason, message.into(), String::new())
+            .await;
+        let _ = session.await;
+        is_said.store(true, Ordering::SeqCst);
+    });
+    (port, goodbye)
 }
 
 pub fn new_key() -> PrivateKey {

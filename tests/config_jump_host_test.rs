@@ -118,7 +118,7 @@ impl Network {
         ] {
             config = config.replace(name, &port.to_string());
         }
-        self.work.write_private("config.yaml", &config);
+        self.work.write_private(".config/bssh/config.yaml", &config);
     }
 
     async fn run(&self, args: &[&str]) -> Outcome {
@@ -513,6 +513,49 @@ async fn a_jump_host_that_cannot_be_used_is_an_error() {
             if outcome.success || !is_complete || output.contains("\\x1b[31m") {
                 failures.push(format!("{context}: wrong message: {output}"));
             }
+        }
+    }
+    assert_none(failures);
+}
+
+/// Without a user anywhere, all modes and `-G` agree, for jump hosts too.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_mode_has_the_same_default_user() {
+    let network = Network::start().await;
+    let config = fs::read_to_string(network.work.root.join(".ssh/config")).unwrap();
+    let config = config
+        .lines()
+        .filter(|line| !line.starts_with(" User "))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    network.work.write_private(".ssh/config", &config);
+    // As in OpenSSH, the environment does not matter.
+    let user = whoami::username().unwrap();
+    let mut failures = Vec::new();
+    for variables in [
+        &[][..],
+        &[("USER", "")],
+        &[("USER", "someone"), ("LOGNAME", "someone")],
+    ] {
+        let expected = [format!("bastion:{user}"), format!("target:{user}")];
+        let expected = expected.each_ref().map(String::as_str);
+        for (mode, args) in SINGLE.into_iter().chain([
+            ("-H", &["-H", "target", "true"][..]),
+            ("-H interactive", &["-H", "target", "interactive"]),
+        ]) {
+            let args = [&["-J", "bastion"], args].concat();
+            let outcome = network.run_with(variables, &args).await;
+            failures.extend(compare(
+                &outcome,
+                &expected,
+                &format!("{variables:?} {mode}"),
+            ));
+        }
+        let shown = network.run_with(variables, &["-G", "target"]).await.output;
+        if !shown.contains(&format!("\\nuser {user}\\n"))
+            && !shown.contains(&format!("\"user {user}\\n"))
+        {
+            failures.push(format!("{variables:?} -G: {shown}"));
         }
     }
     assert_none(failures);

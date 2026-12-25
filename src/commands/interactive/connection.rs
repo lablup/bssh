@@ -104,6 +104,14 @@ fn interactive_target_connection_config(
     )
 }
 
+/// A login with a channel for a shell that has a terminal.
+pub(super) struct PtyConnection {
+    pub client: Client,
+    pub channel: Channel<Msg>,
+    pub agent_forwarding_lease: Option<AgentForwardingLease>,
+    pub policy: Option<SessionPolicy>,
+}
+
 impl InteractiveCommand {
     /// Helper function to establish SSH connection with proper error handling and rate limiting
     /// This eliminates code duplication across different connection paths and prevents brute-force attacks
@@ -365,31 +373,42 @@ impl InteractiveCommand {
         }
     }
 
+    /// The policy of the caller, or else what ssh_config says for `node`.
+    fn policy_for(
+        &self,
+        node: &Node,
+        target_config: &SshConnectionConfig,
+    ) -> Result<Option<SessionPolicy>> {
+        if self.session_policy.is_some() {
+            return Ok(self.session_policy.clone());
+        }
+        let resolver = self.ssh_connection_config_resolver.as_ref();
+        resolver
+            .map(|resolver| resolver.policy_without_session_options(node, target_config))
+            .transpose()
+    }
+
     /// Run post-authentication policy and open a session channel while
     /// preserving ownership of the channel for the interactive byte-stream loop.
     async fn open_interactive_channel(
-        &self,
         client: &Client,
+        policy: Option<&SessionPolicy>,
         term_type: &str,
         width: u32,
         height: u32,
     ) -> Result<(Channel<Msg>, Option<AgentForwardingLease>)> {
-        if let Some(policy) = self.session_policy.as_ref() {
+        if let Some(policy) = policy {
             if !matches!(policy.request, SessionRequest::Shell) {
                 anyhow::bail!("Interactive mode requires a shell session policy");
             }
-            policy.run_local_command().await?;
+            policy.run_local_command().await;
         }
 
         let channel = client
             .request_interactive_shell(term_type, width, height)
             .await
             .context("Failed to open interactive session channel")?;
-        let agent_forwarding_lease = if self
-            .session_policy
-            .as_ref()
-            .is_some_and(|policy| policy.forward_agent)
-        {
+        let agent_forwarding_lease = if policy.is_some_and(|policy| policy.forward_agent) {
             client
                 .request_agent_forwarding(&channel)
                 .await
@@ -410,6 +429,7 @@ impl InteractiveCommand {
         // Resolve from the node's original ssh_config alias before selecting
         // credentials so authentication, host verification, and transport all
         // consume the same destination policy.
+        let policy = self.policy_for(&node, &target_config)?;
         let auth_method = self.determine_auth_method(&node, &target_config).await?;
 
         // Set up host key checking using the mode of this host
@@ -459,16 +479,23 @@ impl InteractiveCommand {
         // Get terminal dimensions
         let (width, height) = terminal::size().unwrap_or((80, 24));
 
-        let (channel, agent_forwarding_lease) = self
-            .open_interactive_channel(
-                &client,
-                "xterm-256color",
-                u32::from(width),
-                u32::from(height),
-            )
-            .await?;
+        let (channel, agent_forwarding_lease) = Self::open_interactive_channel(
+            &client,
+            policy.as_ref(),
+            "xterm-256color",
+            u32::from(width),
+            u32::from(height),
+        )
+        .await?;
+        for (name, value) in policy.iter().flat_map(|policy| &policy.environment) {
+            channel
+                .set_env(false, name, value)
+                .await
+                .with_context(|| format!("Failed to send SSH environment variable {name}"))?;
+        }
+        // `read_output` gets the answer, so that a slow host stops no other one.
         channel
-            .request_shell(false)
+            .request_shell(true)
             .await
             .context("Failed to request interactive shell")?;
 
@@ -491,10 +518,7 @@ impl InteractiveCommand {
     }
 
     /// Connect to a single node and establish a PTY-enabled SSH channel
-    pub(super) async fn connect_to_node_pty(
-        &self,
-        node: Node,
-    ) -> Result<(Client, Channel<Msg>, Option<AgentForwardingLease>)> {
+    pub(super) async fn connect_to_node_pty(&self, node: Node) -> Result<PtyConnection> {
         let target_config = interactive_target_connection_config(
             &node,
             &self.ssh_connection_config,
@@ -502,6 +526,7 @@ impl InteractiveCommand {
         );
         // Keep PTY authentication on the same per-node alias policy used by
         // host verification and the direct or jump transport.
+        let policy = self.policy_for(&node, &target_config)?;
         let auth_method = self.determine_auth_method(&node, &target_config).await?;
 
         // Set up host key checking using the mode of this host
@@ -553,12 +578,22 @@ impl InteractiveCommand {
 
         // The PTY manager retains channel ownership for raw stdin, resize, and
         // byte-transparent output. It requests PTY and shell after policy env.
-        let (channel, agent_forwarding_lease) = self
-            .open_interactive_channel(&client, &self.pty_config.term_type, width, height)
-            .await
-            .context("Failed to request interactive shell with PTY")?;
+        let (channel, agent_forwarding_lease) = Self::open_interactive_channel(
+            &client,
+            policy.as_ref(),
+            &self.pty_config.term_type,
+            width,
+            height,
+        )
+        .await
+        .context("Failed to request interactive shell with PTY")?;
 
-        Ok((client, channel, agent_forwarding_lease))
+        Ok(PtyConnection {
+            client,
+            channel,
+            agent_forwarding_lease,
+            policy,
+        })
     }
 }
 
@@ -592,6 +627,8 @@ pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
         SshError::KeyAuthFailed
         | SshError::RsaKeyTooSmall { .. }
         | SshError::KeyEncryptionUnsupported { .. }
+        | SshError::KeyFileTooOpen { .. }
+        | SshError::CertificateUnusable(_)
         | SshError::AgentAuthenticationFailed
         | SshError::AgentNoIdentities
         | SshError::AgentConnectionFailed

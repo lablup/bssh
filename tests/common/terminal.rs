@@ -84,6 +84,7 @@ impl Workspace {
 
     pub fn write_private(&self, name: &str, content: &str) -> PathBuf {
         let path = self.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path

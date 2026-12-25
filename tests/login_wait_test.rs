@@ -50,11 +50,14 @@ mod terminal;
 mod unused_port;
 
 use door::{Door, Fate};
-use login_server::{Mode, events, new_key, start_server, start_server_with_key};
+use login_server::{
+    Mode, events, new_key, start_server, start_server_that_leaves, start_server_with_key,
+};
 use terminal::{Reply, Workspace};
 use unused_port::unused_port;
 
-const CODE: &str = "(tester@127.0.0.1) Code: ";
+/// Hosts with the same address have the port in front of it.
+const CODE: &str = ") Code: ";
 const PASSWORD: &str = "tester@bee's password: ";
 /// Part of the advice in every message about the wait.
 const ADVICE: &str = "lower --parallel";
@@ -649,6 +652,52 @@ async fn a_server_that_hangs_up_after_a_refusal_is_not_contacted_again() {
     assert_eq!(hosts.door.connections(), 1, "{terminal}");
     assert!(!terminal.contains(PASSWORD), "{terminal}");
     assert!(!terminal.contains(ADVICE), "{terminal}");
+}
+
+/// The message used to be about the event loop of a library, and the reason of the
+/// server was only in the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_hangs_up_during_a_question_is_named_as_the_reason() {
+    for (message, expected) in [
+        ("", "The server closed the connection during the login"),
+        (
+            "Too slow\u{1b}[2J",
+            "The server closed the connection during the login: Too slow\\u{1b}[2J",
+        ),
+    ] {
+        for (hop, method, question) in [
+            (false, "publickey", "Enter passphrase for key "),
+            (true, "publickey", "Enter passphrase for key "),
+            (false, "password", "'s password: "),
+            (true, "password", "'s password: "),
+        ] {
+            let (port, goodbye) = start_server_that_leaves(message).await;
+            let work = Workspace::new();
+            write_encrypted_key(&work, &new_key());
+            work.config(
+                &[("a", port), ("b", unused_port())],
+                &format!("    IdentityFile ~/id\n    IdentitiesOnly yes\n    PreferredAuthentications {method}"),
+            );
+            let is_ready = move || {
+                goodbye.is_due.store(true, Ordering::SeqCst);
+                goodbye.is_said.load(Ordering::SeqCst)
+            };
+            let answer = Reply::When(Box::new(is_ready), "secret\n");
+            let args = match hop {
+                true => &["-J", "a", "b", "true"][..],
+                false => &["a", "true"],
+            };
+            let replies = vec![(question, answer)];
+            let command = work.command(args);
+            let (success, terminal) = work.run_command_on_tty(command, replies).await;
+            assert!(!success, "{terminal}");
+            let case = format!("{hop} {method}: {terminal}");
+            assert!(terminal.contains(expected), "{case}");
+            for wrong in ["event loop", "send error", "password has expired"] {
+                assert!(!terminal.contains(wrong), "{case}");
+            }
+        }
+    }
 }
 
 /// Another server answers the second time. Its host key is checked like that of

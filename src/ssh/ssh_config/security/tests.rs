@@ -121,7 +121,7 @@ fn test_validate_identity_file_security() {
         Path::new("/etc/passwd"),
         Path::new("/etc/shadow"),
         Path::new("/proc/version"),
-        Path::new("/dev/null"),
+        Path::new("/dev/sda"),
     ];
 
     for path in sensitive_paths {

@@ -102,7 +102,8 @@ fn start_agent(directory: &Path, key: &PrivateKey, signs: bool) -> (PathBuf, Arc
 
 // ------------------------------------------------------------------- client
 
-const PROMPT: &str = "(tester@127.0.0.1) Code: ";
+/// The end of the question. Hosts with the same address have the port in front of it.
+const PROMPT: &str = ") Code: ";
 
 // -------------------------------------------------------------------- tests
 
@@ -165,8 +166,39 @@ async fn a_jump_host_and_the_destination_each_ask() {
     }
 }
 
+const EXPIRED: &str = "If the password has expired";
+
+/// Some servers ask for a new password instead, which bssh cannot see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_without_an_answer_may_have_expired() {
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::HangUpOnPassword).await;
+    work.config(&[("a", port)], "");
+    let replies = [("'s password: ", "secret\n")];
+    let (success, terminal) = work.run_on_tty(&["a", "true"], &replies).await;
+    assert!(!success, "{terminal}");
+    assert_eq!(events(&log), ["password secret"], "{terminal}");
+    assert_eq!(terminal.matches(EXPIRED).count(), 1, "{terminal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_after_too_many_others_has_not_expired() {
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::NoAttemptLeft).await;
+    work.config(&[("a", port)], "");
+    let replies = [("'s password: ", "secret\n")];
+    let (success, terminal) = work.run_on_tty(&["a", "true"], &replies).await;
+    assert!(!success, "{terminal}");
+    assert_eq!(events(&log), [""; 0], "{terminal}");
+    assert!(
+        terminal.contains("Too many authentication attempts"),
+        "{terminal}"
+    );
+    assert!(!terminal.contains(EXPIRED), "{terminal}");
+}
+
 /// Also while the TUI runs, which reads keys from the same terminal: digits and
-/// `q` are commands there.
+/// `q` are commands there. The questions tell hosts with the same address apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_hosts_ask_one_after_the_other() {
     for (args, replies) in [
@@ -201,8 +233,10 @@ async fn parallel_hosts_ask_one_after_the_other() {
             .collect::<String>();
         // Neither prompt appeared before the other was answered.
         assert_eq!(terminal.matches(PROMPT).count(), 2, "{terminal}");
-        let answered = format!("{PROMPT}\r\n");
-        assert_eq!(terminal.matches(&answered).count(), 2, "{terminal}");
+        for port in [first, second] {
+            let answered = format!("(tester@127.0.0.1:{port}{PROMPT}\r\n");
+            assert_eq!(terminal.matches(&answered).count(), 1, "{terminal}");
+        }
         // The prompts are shown outside the alternate screen.
         let before = &terminal[..terminal.rfind(PROMPT).unwrap()];
         assert_eq!(

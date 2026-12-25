@@ -36,6 +36,7 @@ use tokio::sync::mpsc;
 use super::types::NodeSession;
 use crate::commands::interactive_key::CtrlCKey;
 use crate::executor::CONFIRMATION_WINDOW;
+use crate::pty::terminal::ScreenObserver;
 use crate::utils::stdout::print_bytes;
 use crate::utils::tty::regular_mode::RegularMode;
 use crate::utils::tty::session::{set_mode, wait_until_in_foreground};
@@ -43,17 +44,31 @@ use crate::utils::tty::session::{set_mode, wait_until_in_foreground};
 /// The output of the remote shells. It waits while a user types a line at the
 /// terminal, which it would garble.
 #[derive(Clone, Default)]
-pub(super) struct Screen(Arc<Mutex<Option<Vec<u8>>>>);
+pub(super) struct Screen(Arc<Mutex<Shown>>);
+
+#[derive(Default)]
+struct Shown {
+    waiting: Option<Vec<u8>>,
+    observer: ScreenObserver,
+}
+
+impl Shown {
+    fn print(&mut self, output: &[u8]) {
+        print_bytes(output);
+        self.observer.observe(output);
+    }
+}
 
 impl Screen {
-    fn waiting(&self) -> MutexGuard<'_, Option<Vec<u8>>> {
+    fn shown(&self) -> MutexGuard<'_, Shown> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn print(&self, output: &[u8]) {
-        match &mut *self.waiting() {
+        let mut shown = self.shown();
+        match &mut shown.waiting {
             Some(waiting) => waiting.extend_from_slice(output),
-            None => print_bytes(output),
+            None => shown.print(output),
         }
     }
 
@@ -62,7 +77,8 @@ impl Screen {
         const MAX_WAITING: usize = 1024 * 1024;
         const INTERVAL: Duration = Duration::from_millis(50);
         while self
-            .waiting()
+            .shown()
+            .waiting
             .as_ref()
             .is_some_and(|output| output.len() > MAX_WAITING)
         {
@@ -71,12 +87,13 @@ impl Screen {
     }
 
     fn hold(&self) {
-        self.waiting().get_or_insert_default();
+        self.shown().waiting.get_or_insert_default();
     }
 
     fn release(&self) {
-        if let Some(output) = self.waiting().take() {
-            print_bytes(&output);
+        let mut shown = self.shown();
+        if let Some(output) = shown.waiting.take() {
+            shown.print(&output);
         }
     }
 }

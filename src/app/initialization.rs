@@ -18,7 +18,7 @@ use super::background::BackgroundWorker;
 use anyhow::{Context, Result};
 use bssh::{
     cli::{Cli, Commands, PdshCli},
-    config::Config,
+    config::{BACKENDAI_CLUSTER, Config, ConfigUse},
     jump::parse_jump_hosts,
     node::Node,
     ssh::{
@@ -159,8 +159,10 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
         && cli.hosts.is_none()
         && !destination_looks_like_host
     {
-        cli.cluster = Some("bai_auto".to_string());
-        tracing::debug!("Auto-detected Backend.AI environment, setting cluster to 'bai_auto'");
+        cli.cluster = Some(BACKENDAI_CLUSTER.to_string());
+        tracing::debug!(
+            "Auto-detected Backend.AI environment, setting cluster to '{BACKENDAI_CLUSTER}'"
+        );
     }
 
     // A wrong list ends the run before any `Match exec` command
@@ -174,14 +176,11 @@ pub async fn initialize_app(cli: &mut Cli, args: &[String]) -> Result<AppContext
             .any(|arg| arg == "--parallel" || arg.starts_with("--parallel="))
     };
 
-    // Hosts of the command line need no configuration, unless the settings of a
-    // cluster are asked for.
-    let names_hosts = cli.cluster.is_none() && (cli.hosts.is_some() || cli.is_ssh_mode());
-    let config = if names_hosts {
-        Config::load_for_named_hosts(cli.config.as_deref()).await?
-    } else {
-        Config::load_with_priority(cli.config.as_deref()).await?
+    let purpose = match cli.cluster.as_deref() {
+        Some(name) => ConfigUse::Cluster(name),
+        None => ConfigUse::GeneralSettings,
     };
+    let config = Config::load_with_priority(cli.config.as_deref(), purpose).await?;
 
     let ssh_destination = if cli.is_ssh_mode() {
         cli.parse_destination_result()?

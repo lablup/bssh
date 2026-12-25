@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
+use crate::ssh::client::ArrivedOutput;
 use crate::ssh::command_stop::run_until;
 
 use super::output_mode::{LineStyle, pdsh_name};
@@ -100,7 +101,14 @@ impl FailFast {
         let result = match run_until(work, self.cancelled.cancelled()).await {
             Ok(result) => result,
             Err(Some(Ok(output))) => Ok(output),
-            Err(_) => return Err(Cancelled.into()),
+            Err(Some(Err(error))) => {
+                let cancelled = anyhow::Error::new(Cancelled);
+                return Err(match error.downcast::<ArrivedOutput>() {
+                    Ok(arrived) => cancelled.context(arrived),
+                    Err(_) => cancelled,
+                });
+            }
+            Err(None) => return Err(Cancelled.into()),
         };
         let reason = match &result {
             Ok(output) => match status(output) {

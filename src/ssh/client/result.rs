@@ -38,6 +38,20 @@ impl CommandResult {
     }
 }
 
+/// What a host printed before its connection broke or its time was over. It is
+/// the outermost context of the error, whose causes tell the reason.
+#[derive(Debug, Clone)]
+pub struct ArrivedOutput {
+    pub output: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl std::fmt::Display for ArrivedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The command did not end")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

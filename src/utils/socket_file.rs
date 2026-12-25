@@ -123,23 +123,39 @@ pub(crate) extern "C" fn remove_sockets() {
 /// Let `signals`, whose default action ends the process, first remove its sockets and
 /// restore the mode of the terminal.
 pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
+    // What a session or a prompt installs comes before this and goes away again.
+    // What was ignored stays ignored.
+    handle(signals, |previous| matches!(previous, SigHandler::SigDfl))
+}
+
+/// Let `signals` end the process in this way also if something else handles them by
+/// now, which nobody listens to anymore.
+pub(crate) fn end_cleanly_after(signals: &[Signal]) -> io::Result<()> {
+    handle(signals, |previous| !matches!(previous, SigHandler::SigIgn))
+}
+
+/// Handle those of `signals` whose present action `gives_way`.
+fn handle(signals: &[Signal], gives_way: impl Fn(SigHandler) -> bool) -> io::Result<()> {
+    let action = SigAction::new(
+        SigHandler::Handler(end_cleanly),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
     for &signal in signals {
-        let action = SigAction::new(
-            SigHandler::Handler(end_cleanly),
-            SaFlags::empty(),
-            SigSet::empty(),
-        );
-        // What a session or a prompt installs comes before this and goes away again.
-        // What was ignored stays ignored.
         // SAFETY: the handler is async-signal-safe.
         unsafe {
             let previous = sigaction(signal, &action)?;
-            if !matches!(previous.handler(), SigHandler::SigDfl) {
+            if !gives_way(previous.handler()) {
                 sigaction(signal, &previous)?;
             }
         }
     }
     Ok(())
+}
+
+/// End the process as `signal` does without a handler, but cleanly.
+pub(crate) fn end_by(signal: Signal) {
+    end_cleanly(signal as libc::c_int);
 }
 
 extern "C" fn end_cleanly(number: libc::c_int) {

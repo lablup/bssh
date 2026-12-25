@@ -346,7 +346,10 @@ mod tests {
         use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
 
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        std::fs::write(path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        crate::test_helpers::write_private(
+            path,
+            key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+        );
     }
 
     /// The jump hosts that a connection uses, or `None` for a direct one.
@@ -476,6 +479,35 @@ Host effective-target
                 assert!(key_file_path.is_absolute());
             }
             _ => panic!("Expected policy-aware private-key auth method"),
+        }
+    }
+
+    /// Only `bssh host` used the option: a run with several hosts, a transfer and
+    /// a jump host asked for the passphrase each time.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stored_passphrases_of_macos_are_used_in_every_mode() {
+        let _home_lock = crate::test_helpers::EnvGuard::lock_home();
+        let temp_dir = TempDir::new().unwrap();
+        let key_path = temp_dir.path().join("test_key");
+        write_test_key(&key_path);
+        let ssh_config = SshConfig::parse("Host with\n    UseKeychain yes\n").unwrap();
+        let resolver = SshConnectionConfigResolver::new().with_ssh_config(Some(ssh_config));
+
+        for (host, expected) in [("with", true), ("without", false)] {
+            let mut config = resolver.resolve_for_host(host);
+            config.auth_policy.identities_only = true;
+            let client = SshClient::new(host.to_string(), 22, "user".to_string());
+            // The value of the caller, who does not know the host of each task.
+            let auth = client
+                .determine_auth_method(Some(&key_path), false, false, false, None, Some(&config))
+                .await
+                .unwrap();
+            let AuthMethod::PrivateKeyFileWithPolicy { use_keychain, .. } = split_skipped(auth).0
+            else {
+                panic!("expected a private key");
+            };
+            assert_eq!(use_keychain, expected, "{host}");
         }
     }
 

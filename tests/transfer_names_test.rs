@@ -123,6 +123,28 @@ impl Setup {
     }
 }
 
+/// The user may name any own file, and people write names in their language.
+#[tokio::test(flavor = "multi_thread")]
+async fn usual_paths_are_accepted() {
+    let setup = Setup::new().await;
+    write(setup.work.root.join("a..b"), "local");
+    std::fs::create_dir(setup.work.root.join("here")).unwrap();
+    for (source, destination) in [
+        ("a..b", "/one"),
+        ("here/../a..b", "/자료 é+#1%.txt"),
+        ("here//../a..b", "/three"),
+    ] {
+        let (code, stdout, stderr) = setup.run(&["-H", "a", "upload", source, destination]).await;
+        assert_eq!(code, Some(0), "{source}: {stdout}{stderr}");
+        let copy = setup.work.root.join("a").join(&destination[1..]);
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "local");
+    }
+    let args = ["-H", "a", "download", "/one", "here/../new"];
+    let (code, stdout, stderr) = setup.run(&args).await;
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(tree(&setup.work.root.join("new")).len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_download_has_its_own_file() {
     let setup = Setup::new().await;

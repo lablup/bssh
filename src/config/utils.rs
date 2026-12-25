@@ -15,6 +15,7 @@
 //! Configuration utility functions.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Expand tilde (~) in path to home directory.
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -87,13 +88,21 @@ fn variable_at_start(text: &str) -> (&str, usize) {
     (&name[..end], 1 + end)
 }
 
-/// Get current username from environment or system.
+/// The name of the local user, which is also the user name for a host or jump host
+/// without one of its own. As in OpenSSH, it is that of the account, whatever the
+/// environment says.
+///
+/// Containers may run with a user ID that has no account, for which OpenSSH ends.
+/// Only then the environment counts.
 pub fn get_current_username() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| {
-            // Try to get current user from system
-            whoami::username().unwrap_or_else(|_| "user".to_string())
-        })
+    // Every host asks for it, and a directory service may be slow.
+    static ACCOUNT: OnceLock<Option<String>> = OnceLock::new();
+    let account = ACCOUNT.get_or_init(|| whoami::username().ok());
+    account.clone().unwrap_or_else(|| {
+        ["USER", "USERNAME", "LOGNAME"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|user| !user.is_empty())
+            .unwrap_or_else(|| "user".to_string())
+    })
 }

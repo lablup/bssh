@@ -49,6 +49,27 @@ fn publish_protocol_state(state: &ProtocolState) {
     *lock_recover(&SAVED_PROTOCOL_STATE) = Some(state.clone());
 }
 
+/// Watches the output of hosts that the terminal gets without a
+/// [`TerminalStateGuard`], so that the cleanup leaves the alternate screen.
+#[derive(Debug)]
+pub(crate) struct ScreenObserver(ScreenModeTracker);
+
+impl Default for ScreenObserver {
+    fn default() -> Self {
+        Self(ScreenModeTracker::new())
+    }
+}
+
+impl ScreenObserver {
+    pub(crate) fn observe(&mut self, output: &[u8]) {
+        if let Some(current) = self.0.observe(output) {
+            lock_recover(&SAVED_PROTOCOL_STATE)
+                .get_or_insert_default()
+                .current_1049 = Some(current);
+        }
+    }
+}
+
 struct TerminalOwner;
 
 impl TerminalOwner {

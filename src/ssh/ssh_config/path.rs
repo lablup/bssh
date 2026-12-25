@@ -199,13 +199,8 @@ fn secure_expand_environment_variables(input: &str) -> Result<String> {
         pos = 0;
         while let Some(start) = result[pos..].find('$') {
             let abs_start = pos + start;
-            if abs_start + 1 < result.len()
-                && !result
-                    .chars()
-                    .nth(abs_start + 1)
-                    .unwrap()
-                    .is_ascii_alphabetic()
-            {
+            let next = result[abs_start + 1..].chars().next();
+            if next.is_some_and(|next| !next.is_ascii_alphabetic()) {
                 pos = abs_start + 1;
                 continue;
             }
@@ -252,6 +247,10 @@ fn secure_expand_environment_variables(input: &str) -> Result<String> {
             // Note: The environment cache now handles whitelist validation,
             // but we keep this check for defense in depth
             if !safe_variables.contains(var_name.as_str()) {
+                if is_braced {
+                    // Expanded for the host that uses the path.
+                    continue;
+                }
                 tracing::warn!(
                     "Blocked expansion of non-whitelisted environment variable '{}'. \
                      Only specific safe variables are allowed.",
@@ -279,13 +278,8 @@ fn secure_expand_environment_variables(input: &str) -> Result<String> {
                     );
                 }
                 Ok(None) => {
-                    // Variable not found or not whitelisted - leave as-is or replace with empty based on SSH conventions
-                    if is_braced {
-                        // ${VAR} when VAR doesn't exist typically becomes empty
-                        result.replace_range(start_pos..end_pos, "");
-                        changed = true;
-                    }
-                    // $VAR when VAR doesn't exist is typically left as-is
+                    // `$VAR` stays as it is, and `${VAR}` is an error for the
+                    // host that uses the path.
                 }
                 Err(e) => {
                     tracing::warn!(

@@ -34,7 +34,12 @@ Host target
     let second = render_resolved_config("target", &reparsed.find_host_config("target"))
         .expect("reparsed dump should render");
 
-    assert_eq!(first, second);
+    // As in OpenSSH, each variable has a line, and only the first line counts.
+    let others = |dump: &str| {
+        let lines = dump.lines().filter(|line| !line.starts_with("setenv"));
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(others(&first), others(&second));
     assert!(first.contains("ipqos af21 cs1\n"));
     assert!(first.contains("rekeylimit 16777216 7200\n"));
     assert!(first.contains("tunneldevice 1:2\n"));

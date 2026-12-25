@@ -1948,18 +1948,9 @@ async fn test_includes_preserve_global_and_host_first_obtained_context() {
     assert_eq!(effective.port, Some(2200));
     assert_eq!(effective.hostname.as_deref(), Some("included.example.com"));
     assert_eq!(effective.host_key_alias.as_deref(), Some("caller-context"));
-    assert_eq!(
-        effective.set_env.get("ORDER").map(String::as_str),
-        Some("global")
-    );
-    assert_eq!(
-        effective.set_env.get("NESTED").map(String::as_str),
-        Some("yes")
-    );
-    assert_eq!(
-        effective.set_env.get("HOST_CONTEXT").map(String::as_str),
-        Some("yes")
-    );
+    let variables = [("ORDER", "global"), ("GLOBAL", "yes")];
+    let expected = variables.map(|(name, value)| (name.to_string(), value.to_string()));
+    assert_eq!(effective.set_env, expected.into());
 }
 
 #[tokio::test]

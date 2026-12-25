@@ -21,18 +21,17 @@
 //! versions and other programs with russh at the other end: they read into memory
 //! for as long as a write waits.
 //!
-//! No timer of russh runs during a write either, so the time that the other side
-//! may take none of the data is limited here as well.
+//! No timer of russh runs during a write either. The streams inside this one limit
+//! how long the other side may be silent: `ServerAlive` in bssh, `Watched` in
+//! bssh-server.
 
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use bytes::{Buf as _, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, Sleep};
 use tokio_util::io::poll_read_buf;
 
 /// The size of the parts in memory.
@@ -47,7 +46,6 @@ pub(crate) struct ReadAhead<S, L> {
     ahead: Parts,
     /// The end of the input or its error, to be given after `ahead`.
     end: Option<io::Result<()>>,
-    patience: Option<Patience>,
 }
 
 /// Bytes in parts, so that growing copies nothing, and what was read is free.
@@ -90,39 +88,6 @@ impl Parts {
     }
 }
 
-/// How long a write may wait while nothing at all is written or read. It is counted
-/// in intervals, as the keepalive packets of russh: a program that was stopped for
-/// long, for example with Ctrl+Z, sees only one of them pass when it goes on.
-struct Patience {
-    interval: Duration,
-    count: usize,
-    /// The intervals since the last byte in any direction.
-    passed: usize,
-    sleep: Pin<Box<Sleep>>,
-    is_waiting: bool,
-}
-
-impl Patience {
-    fn poll(&mut self, has_progress: bool, context: &mut Context<'_>) -> Poll<io::Error> {
-        if has_progress || !self.is_waiting {
-            self.is_waiting = true;
-            self.passed = 0;
-            self.sleep.as_mut().reset(Instant::now() + self.interval);
-        }
-        while self.sleep.as_mut().poll(context).is_ready() {
-            self.passed += 1;
-            if self.passed >= self.count {
-                return Poll::Ready(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the other side of the connection does not answer",
-                ));
-            }
-            self.sleep.as_mut().reset(Instant::now() + self.interval);
-        }
-        Poll::Pending
-    }
-}
-
 impl<S, L> ReadAhead<S, L>
 where
     S: AsyncRead + Unpin,
@@ -134,27 +99,11 @@ where
             limit,
             ahead: Parts::default(),
             end: None,
-            patience: None,
         }
     }
 
-    /// Writes fail when nothing was written or read during so many intervals of
-    /// this length. Without this, they wait.
-    pub(crate) fn with_patience(mut self, limit: Option<(Duration, usize)>) -> Self {
-        self.patience = limit.map(|(interval, count)| Patience {
-            interval,
-            count,
-            passed: 0,
-            sleep: Box::pin(tokio::time::sleep(interval)),
-            is_waiting: false,
-        });
-        self
-    }
-
-    /// Read what there is, and have the task woken for more. Returns whether
-    /// there was something.
-    fn read_ahead(&mut self, context: &mut Context<'_>) -> bool {
-        let before = self.ahead.length;
+    /// Read what there is, and have the task woken for more.
+    fn read_ahead(&mut self, context: &mut Context<'_>) {
         while self.end.is_none() && self.ahead.length < (self.limit)() {
             let room = self.ahead.room();
             match poll_read_buf(Pin::new(&mut self.inner), context, room) {
@@ -164,7 +113,6 @@ where
                 Poll::Pending => break,
             }
         }
-        self.ahead.length > before
     }
 
     /// Go on reading if a write waits.
@@ -175,17 +123,9 @@ where
     ) -> Poll<io::Result<T>> {
         let result = write(Pin::new(&mut self.inner), context);
         if result.is_pending() {
-            let has_progress = self.read_ahead(context);
-            if let Some(patience) = &mut self.patience
-                && let Poll::Ready(error) = patience.poll(has_progress, context)
-            {
-                return Poll::Ready(Err(error));
-            }
+            self.read_ahead(context);
         } else {
             self.ahead.drop_empty();
-            if let Some(patience) = &mut self.patience {
-                patience.is_waiting = false;
-            }
         }
         result
     }
@@ -240,6 +180,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use futures::FutureExt as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -351,47 +293,5 @@ mod tests {
         written.unwrap();
         read.unwrap();
         assert_eq!(stream.ahead.parts.capacity(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_peer_ends_a_write() {
-        const PATIENCE: Duration = Duration::from_secs(10);
-        let (left, mut right) = tokio::io::duplex(10);
-        let mut stream = ReadAhead::new(left, NO_LIMIT).with_patience(Some((PATIENCE / 2, 2)));
-
-        // A peer that is slow in either direction is not silent.
-        let start = Instant::now();
-        let slow = async {
-            for _ in 0..5 {
-                tokio::time::sleep(PATIENCE * 2 / 3).await;
-                right.write_all(b"x").await.unwrap();
-                tokio::time::sleep(PATIENCE * 2 / 3).await;
-                right.read_exact(&mut [0; 5]).await.unwrap();
-            }
-        };
-        let (written, ()) = tokio::join!(stream.write_all(&[0; 35]), slow);
-        written.unwrap();
-        assert!(start.elapsed() > 5 * PATIENCE);
-
-        // The time between two writes does not count.
-        tokio::time::sleep(3 * PATIENCE).await;
-        let start = Instant::now();
-        let error = stream.write_all(&[0; 1]).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!((PATIENCE..PATIENCE + Duration::from_secs(1)).contains(&start.elapsed()));
-    }
-
-    /// The time in which the program itself did not run is one interval at most.
-    #[tokio::test(start_paused = true)]
-    async fn a_pause_of_the_program_ends_no_write() {
-        const INTERVAL: Duration = Duration::from_secs(10);
-        let (left, mut right) = tokio::io::duplex(10);
-        let mut stream = ReadAhead::new(left, NO_LIMIT).with_patience(Some((INTERVAL, 3)));
-        let mut write = Box::pin(stream.write_all(&[0; 20]));
-        assert!((&mut write).now_or_never().is_none());
-        tokio::time::advance(100 * INTERVAL).await;
-        assert!((&mut write).now_or_never().is_none());
-        right.read_exact(&mut [0; 10]).await.unwrap();
-        write.await.unwrap();
     }
 }

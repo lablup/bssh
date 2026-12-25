@@ -60,6 +60,8 @@ pub struct TestServer {
     pub status: u32,
     /// Lets the command `ask` go on.
     pub answer: Arc<AtomicBool>,
+    /// Refuse every request for a shell.
+    pub refuses_shells: bool,
     /// Sent before the login.
     pub banner: Option<&'static str>,
     /// The type of the host key.
@@ -81,6 +83,16 @@ pub const OPEN_DIRECTORY: &str = "opendir";
 pub const OPEN_FILE: &str = "open a file";
 /// Read a file that is not at its start any more.
 pub const READ_REST: &str = "read the rest";
+
+/// A command after whose exit status the server closes the connection at once.
+pub const HANG_UP: &str = "hang up";
+
+/// A command that prints as `both` does, after which the server closes the
+/// connection without an exit status.
+pub const BREAK_OFF: &str = "both, then break off";
+
+/// A command that prints as `both` does and never ends.
+pub const GO_ON: &str = "both, then go on";
 
 /// A file as in `/proc`, which has no size and comes in small pieces.
 pub const UNSIZED: &str = "unsized.log";
@@ -229,6 +241,7 @@ impl Default for TestServer {
             limit: None,
             status: 0,
             answer: Arc::default(),
+            refuses_shells: false,
             banner: None,
             host_key: Algorithm::Ed25519,
             files: None,
@@ -274,7 +287,7 @@ async fn print(command: &str, handle: &server::Handle, id: ChannelId, answer: &A
     const PAUSE: Duration = Duration::from_millis(60);
 
     let send = async |data: &[u8]| handle.data(id, data.to_vec()).await.is_ok();
-    match command.split_once(' ').unwrap_or((command, "")) {
+    match command.split_once([' ', ',']).unwrap_or((command, "")) {
         ("flood", _) => while send(&[b'x'; 8000]).await {},
         ("lines", count) => {
             let lines = numbered_lines(count.parse().unwrap());
@@ -287,6 +300,9 @@ async fn print(command: &str, handle: &server::Handle, id: ChannelId, answer: &A
         ("both", _) => {
             send(b"out\n").await;
             let _ = handle.extended_data(id, 1, b"err\n".to_vec()).await;
+        }
+        ("say", text) => {
+            send(text.as_bytes()).await;
         }
         ("parts", _) => {
             // The second part starts within a character.
@@ -411,7 +427,19 @@ impl server::Handler for TestServer {
                 }
             }
             print(&command, &handle, id, &answer).await;
-            let _ = handle.exit_status_request(id, status).await;
+            if command == GO_ON {
+                return;
+            }
+            if command != BREAK_OFF {
+                let _ = handle.exit_status_request(id, status).await;
+            }
+            if [HANG_UP, BREAK_OFF].contains(&command.as_str()) {
+                let reason = russh::Disconnect::ByApplication;
+                let _ = handle
+                    .disconnect(reason, String::new(), String::new())
+                    .await;
+                return;
+            }
             let _ = handle.eof(id).await;
             let _ = handle.close(id).await;
         });
@@ -420,7 +448,11 @@ impl server::Handler for TestServer {
 
     /// A shell that does nothing and ends with its input.
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        session.channel_success(id)?;
+        if self.refuses_shells {
+            session.channel_failure(id)?;
+        } else {
+            session.channel_success(id)?;
+        }
         Ok(())
     }
 

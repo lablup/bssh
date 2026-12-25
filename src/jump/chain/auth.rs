@@ -122,13 +122,12 @@ mod tests {
             russh::keys::ssh_key::Algorithm::Ed25519,
         )
         .expect("generate test key");
-        std::fs::write(
+        crate::test_helpers::write_private(
             &key_path,
             key.to_openssh(LineEnding::LF)
                 .expect("encode test key")
                 .as_bytes(),
-        )
-        .expect("write test key");
+        );
         key_path
     }
 

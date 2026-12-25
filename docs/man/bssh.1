@@ -179,11 +179,29 @@ A session without an exit status, for example because the master has lost its co
 .IP \[bu] 2
 If nobody reads the output anymore, as with "bssh host command | head \-1", the session ends with 255.
 .IP \[bu] 2
+Only "bssh host" and "bssh host command" share a connection. With
+.BR \-H ,
+.B \-\-cluster
+or a subcommand, and in pdsh mode, bssh makes its own connections, and
+.BR \-M ,
+.B \-S
+and
+.B \-O
+give a warning. It also makes its own connection if something else than the socket of a master is at the path.
+.IP \[bu] 2
 A signal ends a master and removes its socket. One that arrives during the login of
 .B \-f
 or with
 .B ControlPersist
 ends the login.
+.IP \[bu] 2
+Without
+.BR ControlPersist ,
+a master removes its socket at the end of its own command or shell. It stays until
+the sessions and forwarded connections that others have opened are over, but takes
+no new ones and no
+.B \-O
+commands, unlike the master of OpenSSH. A signal ends it then.
 .IP \[bu] 2
 .B \-N
 makes its own connection and holds it until it is interrupted. With
@@ -248,6 +266,7 @@ SSH private key file path (same as ssh -i). It can be given several times. bssh 
 and
 .B ~user
 at the start of the path, also if the shell did not because of quotes.
+As in OpenSSH, a file of yours that other users can read or change is not used.
 
 .TP
 .BR \-l ", " \-\-login " " \fIlogin_name\fR
@@ -565,6 +584,14 @@ Local port forwarding. Binds a local port to forward connections to a remote des
 Multiple -L options can be specified for multiple forwards.
 Example: -L 8080:example.com:80 (localhost:8080 → example.com:80)
 .br
+After the end of the command or shell, bssh stays as long as a connection forwarded with -L, -R or -D is open, as OpenSSH does. Ctrl+C ends it.
+.B \-O stop
+and the end of
+.B ControlPersist
+wait in the same way, and
+.B \-O cancel
+only stops new connections. A command with \-H or \-C, also for one host, and every run with several hosts end their forwarded connections with the session. A forwarding serves up to 4096 connections at the same time.
+.br
 With
 .BR bssh-server (8)
 as the destination, each connection fails, because that server does not forward.
@@ -869,6 +896,8 @@ of ssh_config and then server_alive_interval of config.yaml count.
 End the connection after this many messages without an answer. The default is 3. Without this option,
 .B ServerAliveCountMax
 of ssh_config and then server_alive_count_max of config.yaml count.
+.IP
+The messages start after the login. During it, a server that sends nothing is given up after the same time, or after 10 minutes with the default values, because it may itself wait for a person. For all answers of one login together it has 30 minutes, whatever the options say.
 
 .TP
 .BR \-\-output\-dir " " \fIOUTPUT_DIR\fR
@@ -1115,10 +1144,11 @@ uses the first of these sources:
 .IP 1. 4
 The file of \-\-config, which has to exist, and then no other
 .IP 2. 4
-Backend.AI environment variables (automatic detection)
+Backend.AI environment variables (automatic detection), unless \-\-cluster names
+another cluster
 .IP 3. 4
-Current directory (./config.yaml), unless the file belongs to another program, or to
-another user
+Current directory (./config.yaml), only for a cluster of this file that \-\-cluster
+names
 .IP 4. 4
 XDG config directory ($XDG_CONFIG_HOME/bssh/config.yaml, or
 ~/.config/bssh/config.yaml if XDG_CONFIG_HOME is not set)
@@ -1128,18 +1158,30 @@ instead. A file can have at most 16 MiB. Unknown keys give one warning, except t
 .PP
 A key without a value counts as missing. parallel: 0 is an error if the value is used.
 .PP
+Nobody asks for ./config.yaml, so it counts only if \-\-cluster names one of its
+clusters. The run then uses the whole file, with its defaults and interactive, and no
+other. All other runs, such as
+.B bssh host
+or
+.BR "bssh \-H hosts" ,
+take nothing from it.
+.B \-\-config ./config.yaml
+uses it for every run. If the file of the user has a cluster of the same name, a
+warning says which one is used.
+.B bssh list
+shows the clusters of both files.
+.PP
 \&./config.yaml belongs to another program if it has none of the keys defaults,
 clusters and interactive, if one of them has a list or a single value, or if the
 file has several documents. It is then skipped, which \-v shows with the reason.
 Without access to the current directory, the file does not count. If it cannot be read
-or parsed, a run that names its hosts prints a warning and uses no configuration
-file, so the settings of defaults and interactive do not apply. For list and
-\-\-cluster it is an error.
+or parsed, it is an error for list, and for \-\-cluster unless it is clear that the
+file does not have this cluster.
 .PP
-bssh uses ./config.yaml without being asked, so the file has to belong to you or to
+The file ./config.yaml has to belong to you or to
 root, and must not be writable for everybody. For a symbolic link, the owner of the
-link and the owner and mode of its target count. Any other file is skipped with a
-warning that names the reason, and the next source is used.
+link and the owner and mode of its target count. Any other file with the cluster is
+skipped with a warning that names the reason, and the next source is used.
 .B \-\-config ./config.yaml
 uses it regardless. This is needed with sudo in the directory of a user, and where
 files have other owners or modes, as in some containers and on network or Windows
@@ -1322,7 +1364,17 @@ and the socket paths in
 .BR RemoteForward ,
 \-L and \-R can contain tokens, for example IdentityFile ~/.ssh/%n. Each host has its
 own values. User cannot contain %r or %C. An unknown token is an error before any
-connection.
+connection. ${NAME} in IdentityFile and CertificateFile is the environment variable
+NAME. If it is not set, this is an error for the hosts that use the line.
+
+Only the first
+.B SetEnv
+line that applies counts. It can have several variables. A variable that
+.B SendEnv
+selects but that has more than 32 KiB is not sent, with a warning.
+.B RefuseConnection
+"text" ends bssh with this text before any connection if it applies to a host or
+jump host of the run. A directory that a pattern in Include matches is skipped.
 
 A line that cannot be evaluated, also one in a file that only one host includes,
 ends bssh before the first connection. The message names the host. A file of more
@@ -1487,6 +1539,8 @@ explicitly selects a direct connection. When ProxyCommand and ProxyJump both
 appear in ssh_config, the first obtained value is used; command-line -J takes
 precedence over both. ProxyJump none and \-J none only turn off jump hosts, so a
 ProxyCommand that comes later is used.
+What the command writes to standard error appears while it runs. If it fails, the
+error names its status and these messages.
 .br
 Example:
 .I ProxyCommand nc %h %p
@@ -1514,7 +1568,8 @@ Example:
 .TP
 .B LocalCommand
 Specifies a local command to execute after successfully connecting to the remote host.
-Requires PermitLocalCommand to be enabled. Supports token substitution:
+Requires PermitLocalCommand to be enabled. If the command fails, bssh prints a warning and goes on.
+Supports token substitution:
 .RS
 .IP \[bu] 2
 .B %h
@@ -1944,6 +1999,7 @@ These options provide essential authentication management, security enforcement,
 .B IdentitiesOnly
 Specifies that SSH should only use identity files explicitly configured in the SSH config.
 When enabled, SSH agent keys are ignored, preventing authentication conflicts in multi-account setups.
+Without an IdentityFile, the default files are used.
 Default is no.
 .br
 Example:
@@ -1957,6 +2013,7 @@ The key is added after the server accepts it and before it signs, at most once p
 With any value other than
 .BR no ,
 a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
+This is also done, whatever the value is, if the file is not used because other users can read or change it.
 The key file is used when the agent is unreachable, does not list the key, or closes the connection before it answers, and a problem with adding a key never fails the connection.
 When the agent holds the key but refuses to sign, for example because its
 .B confirm
@@ -2802,7 +2859,9 @@ Downloads all files matching app*.log from /var/log/ on each node
 Start interactive mode with all nodes:
 .B bssh --cluster production interactive
 .RS
-Opens an interactive shell session with all nodes in multiplex mode
+Opens an interactive shell session with all nodes in multiplex mode.
+The shells use the ssh_config options of each host, such as SendEnv, SetEnv, ForwardAgent and LocalCommand.
+RemoteCommand, SessionType, RequestTTY and StdinNull do not apply to them.
 .RE
 
 .TP
@@ -2829,6 +2888,7 @@ Interactive mode with keepalive for long-running sessions:
 .RS
 Configure SSH keepalive settings to prevent idle disconnection in long-running sessions (e.g., tmux).
 The keepalive settings apply to both the destination host and any jump hosts in the connection chain.
+They also end a login that the server does not go on with, and a transfer to a server that takes no more data.
 .RE
 
 .SS Exit Code Handling Examples
@@ -2989,11 +3049,19 @@ Main rank failed with this exit code
 .B bssh interactive
 with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
 main rank if all shells have ended, and with 255 if no host can be connected or all
-connections are lost. With one host, it ends with the exit code of the
-remote shell. SIGINT from another program ends it with 130. After the end of a
+connections are lost. With redirected input, it ends with the exit code of that shell,
+or with 255 instead of 0 if another host could not be connected or its shell ended
+without a status.
+.BR --require-all-success ,
+.B --check-all-nodes
+and
+.B --any-failure
+apply only to commands. With one host, it ends with the exit code of the
+remote shell. SIGINT from another program ends it with 130, SIGHUP with 129, SIGQUIT with
+131, and SIGTERM with 143. After the end of a
 redirected input, it waits until the remote shells have ended, as
 .BR ssh (1)
-does, and ends with the exit code of the shell of the main rank.
+does.
 .PP
 In a session that reads whole lines, Ctrl+C removes the line that is typed. If there is none,
 a second Ctrl+C within one second ends the remote shells of all active hosts together with
@@ -3018,12 +3086,15 @@ The strategies give the same result in every output mode. A host without an exit
 
 .TP
 .B 1
-Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for
+Output could not be written, for example to a full disk, also for
+.BR "bssh host" .
+Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for
 .B bssh host command
 
 .TP
 .B 130
-Ctrl+C terminated the run
+Ctrl+C terminated the run, also with
+.B \-N
 
 .TP
 .B 141
@@ -3320,7 +3391,7 @@ If one of them is set, the TUI does not open.
 
 .TP
 .B USER
-Used as default username when not specified
+Used as the default user name only if the user ID has no account, as in some containers. Otherwise, the name of the account counts, as with ssh
 
 .TP
 .B HOME
