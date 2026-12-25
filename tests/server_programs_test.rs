@@ -462,6 +462,46 @@ async fn a_connection_is_idle_after_its_work() {
     kill(left, Signal::SIGKILL).unwrap();
 }
 
+/// The input of a client that has left is there for a program that takes it. The
+/// server does not keep it for one that goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_input_of_a_client_that_has_left_does_not_stay() {
+    const PART: usize = 10_000;
+    const PARTS: usize = 500;
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    files.script("home/quick", "cat >../quick.new\nmv ../quick.new ../quick");
+    files.script(
+        "home/slow",
+        &format!(
+            "while dd bs={PART} count=1 >part 2>part.log; [ -s part ]; do \
+             cat part >>../slow.new; sleep .05; done; mv ../slow.new ../slow"
+        ),
+    );
+    for program in ["./quick", "./slow"] {
+        let client = connect(&server, USER).await;
+        let channel = client.channel_open_session().await.unwrap();
+        channel.exec(false, program).await.unwrap();
+        channel.data_bytes(vec![1; PART * PARTS]).await.unwrap();
+        channel.eof().await.unwrap();
+        channel.close().await.unwrap();
+        let end = client.disconnect(russh::Disconnect::ByApplication, "", "");
+        end.await.unwrap();
+    }
+    let result = async |name| {
+        let path = files.path(name);
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(start.elapsed() < LIMIT, "no {name}: {}", server.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::read(path).unwrap()
+    };
+    assert_eq!(result("quick").await.len(), PART * PARTS);
+    let slow = result("slow").await.len();
+    assert!((1..PART * PARTS).contains(&slow), "{slow}");
+}
+
 /// The end of the server is the end of all programs, and a new server can take
 /// over at once.
 #[test]

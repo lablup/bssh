@@ -43,6 +43,10 @@ const BUFFER_SIZE: usize = 32 * 1024;
 /// client that does not read must not keep it any longer.
 pub(super) const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
+/// How long a program may take the rest of the input of a client that has left. It
+/// is in the memory of the server, also if the program goes on without reading.
+const INPUT_GRACE: Duration = Duration::from_secs(5);
+
 /// The channel or the connection is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the channel is closed")]
@@ -280,8 +284,9 @@ impl ChannelOutput {
 /// Wait for a program that has pipes, until it has ended and nothing holds its
 /// output open anymore, as OpenSSH does.
 ///
-/// It gets `input`, or none. When the client has left, the pipes close, which
-/// ends a program that goes on reading or printing. Others run to their end.
+/// It gets `input`, or none. When the client has left, the pipes close, that of the
+/// input after [`INPUT_GRACE`] at the latest. This ends a program that goes on
+/// reading or printing. Others run to their end.
 ///
 /// Returns `None` if the program ran for longer than `limit`. Its process
 /// group, which it must lead, is ended then, and also when the connection has
@@ -301,13 +306,24 @@ pub async fn run_with_pipes(
         );
     };
     let feed = async {
-        if let (Some(mut input), Some(mut stdin)) = (input, stdin) {
+        let (Some(mut input), Some(mut stdin)) = (input, stdin) else {
+            return;
+        };
+        let write = async {
             while let Some(data) = input.next().await {
                 // The program may take no more input and still go on.
                 if input.during(stdin.write_all(&data)).await.is_err() {
                     break;
                 }
             }
+        };
+        let too_late = async {
+            output.closed().await;
+            tokio::time::sleep(INPUT_GRACE).await;
+        };
+        tokio::select! {
+            () = write => {}
+            () = too_late => {}
         }
     };
     let program = async {
@@ -331,10 +347,11 @@ pub async fn run_with_pipes(
         }
         status
     };
-    tokio::pin!(feed, program);
+    tokio::pin!(program);
     tokio::select! {
         status = &mut program => return status,
-        () = &mut feed => {}
+        // It frees the input.
+        () = feed => {}
     }
     program.await
 }
