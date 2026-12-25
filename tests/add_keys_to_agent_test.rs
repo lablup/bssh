@@ -625,9 +625,8 @@ async fn values_control_whether_and_how_the_key_is_added() {
             .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(agent.constraints(), expected, "{value:?}");
-        if value.is_none() || value == Some("no") {
-            assert_eq!(*agent.lists.lock().unwrap(), 0, "the agent is not queried");
-        } else {
+        assert_eq!(*agent.lists.lock().unwrap(), 1, "{value:?}");
+        if value.is_some_and(|value| value != "no") {
             let added = agent.added.lock().unwrap();
             assert_eq!(added[0].public_key, *key.public_key().key_data());
             // An unbound connection may loosen the constraints of a copy that
@@ -860,9 +859,10 @@ async fn encrypted_key_held_by_the_agent_is_used_without_a_prompt() {
     assert_eq!(log.signed.lock().unwrap().len(), 1);
     assert_eq!(agent.adds(), 0, "the agent already holds the key");
 
-    // The control case shows that the setting is what enables this.
+    // The setting is not needed for this.
     work.config(&[("a", port)], "    AddKeysToAgent no");
-    assert!(!work.run(Some(&agent), &args).await.status.success());
+    assert_success(&work.run(Some(&agent), &args).await);
+    assert_eq!(*agent.signatures.lock().unwrap(), 2);
 }
 
 /// Only the file is refused then, not the key. As in OpenSSH, the agent may still

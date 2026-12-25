@@ -225,6 +225,15 @@ where
     }
 }
 
+/// Whether the agent has listed any key in this process.
+fn has_answered(agent: &IdentityAgent) -> bool {
+    let socket = agent.socket();
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(listed_by, _)| *listed_by == socket)
+}
+
 /// The plain keys that the agent holds. `None` if it does not answer.
 pub(super) async fn held_keys<H: Handler>(
     handle: &Handle<H>,
@@ -241,8 +250,10 @@ pub(super) async fn held_keys<H: Handler>(
                 .collect(),
         ),
         Err(error) => {
-            // Not noted: a question for another host may keep it busy, and
-            // `find_agent_copy` waits for that.
+            // An agent that has answered before may be busy with a question for
+            // another host. `find_agent_copy` waits for that.
+            let timed_out = matches!(error, super::Error::AgentOperationTimeout { .. });
+            history.unresponsive |= timed_out && !has_answered(&history.agent);
             tracing::debug!("The keys of the agent are not known: {error}");
             None
         }

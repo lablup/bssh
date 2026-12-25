@@ -1083,7 +1083,7 @@ bssh -H specific-host "command"   # Use specific host
 
 Everything else is a command for all nodes. Put it in quotes if its first word is the name of a node: `bssh "sub1 --option"`. Use `-H` for another host, such as a `Host` entry of ssh_config.
 
-bssh can therefore be the program that other tools start for a connection:
+bssh can therefore be the program that other tools start for a connection. `mpirun` looks for it on every node, so install it on all of them:
 
 ```bash
 mpirun --mca plm_rsh_agent bssh --host main1,sub1 ./program

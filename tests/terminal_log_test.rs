@@ -172,9 +172,10 @@ async fn a_failure_before_the_tui_shows_the_log() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quiet_runs_show_no_warnings_of_the_log() {
     let work = hosts().await;
+    let config = fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    work.write_private("ssh_config", &format!("{config}    AddressFamily foo\n"));
     for (args, expected) in [(&["a", "true"][..], true), (&["-q", "a", "true"], false)] {
-        let args = [&["-i", "/missing"], args].concat();
-        let (succeeded, output) = work.run_on_tty(&args, &[]).await;
+        let (succeeded, output) = work.run_on_tty(args, &[]).await;
         assert!(succeeded, "{output}");
         assert_eq!(output.contains("WARN"), expected, "{args:?}: {output}");
     }
@@ -198,7 +199,8 @@ async fn runs_without_v_show_no_noise() {
     let mut command = work.command(&args);
     command.env("BSSH_MAX_JUMP_HOSTS", "0");
     let (_, output) = work.run_without_tty(command, Stdio::null()).await;
-    for expected in ["'/missing' is not accessible", "AddressFamily value 'foo'"] {
+    let missing = "Warning: Identity file /missing not accessible: No such file or directory.";
+    for expected in [missing, "AddressFamily value 'foo'"] {
         assert_eq!(output.matches(expected).count(), 1, "{expected}: {output}");
     }
 }

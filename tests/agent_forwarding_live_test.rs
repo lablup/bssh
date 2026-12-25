@@ -251,7 +251,10 @@ async fn agent_channel_bridges_only_after_forwarding_is_requested() {
     });
 
     {
-        let _socket = EnvGuard::remove("SSH_AUTH_SOCK");
+        // As with OpenSSH, there has to be an agent for the login as well.
+        let usual_socket = directory.path().join("usual-agent.sock");
+        let _usual_agent = UnixListener::bind(&usual_socket).expect("bind the usual SSH agent");
+        let _socket = EnvGuard::set("SSH_AUTH_SOCK", &usual_socket);
         let ssh = RunningSshServer::start().await;
         let config = SshConnectionConfig::default()
             .with_forward_agent_socket_path(Some(enabled_socket.to_string_lossy().into_owned()));
