@@ -80,8 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SFTP clients get the first part of the list of a large directory from bssh-server sooner, because the server reads it in parts. It used to read all of it before the first answer, and kept it in memory (#410).
 - Library: `Config::resolve_nodes` takes a `CommandLineLogin`, and its nodes have no settings of ssh_config until `Node::resolve`. `hostlist::HostLists` and `HostSelector` replace `expand_host_specs`, `expand_hostlist_patterns`, `parse_hostfile` and `rejoin_brackets`. `QueryResult` is gone. `tokio_client::Error` has the variants `RemoteDirectory`, `RemoteIsDirectory`, `NotRegularFile`, `LocalLink`, `AtPath` and `SameLocalName`. `SftpClient` has `open_with_mode`, `upload_with_mode`, `stat` and `set_mode`. `download_dir` returns the number of entries that it left out, and `resolve_source_files` returns `SourceFiles` (#417).
 - **`upload` and `download` use one connection to each host for everything.** The hosts work on their files independently, and the results are still shown in the order of the files. `download -r` copies from all hosts at the same time instead of one after the other. For Ctrl+C, a host counts as completed when it is done with all files (#425).
-- If `upload` or `download` loses the connection to a host, bssh connects again once, with a warning, and repeats the file that was interrupted. If that fails, or if the server has another address or host key, the rest of the files of this host are errors, without a login for each (#425).
-- `upload` and `download` have no time limit for a file as long as the server answers. It was 5 minutes for a file, 10 minutes for a directory of `download -r`, and 10 seconds for each SFTP request, so large files could fail on connections with less than 2 MB/s and with busy disks (#425).
+- If `upload` or `download` loses the connection to a host, bssh connects again once to the same address, with a warning, and repeats the file that was interrupted. If that fails, or if the server has another host key, the rest of the files of this host are errors, without a login for each (#425).
+- `upload` and `download` have no time limit for a file as long as the server sends or takes at least 32 KB of it in 5 minutes. It was 5 minutes for a file, 10 minutes for a directory of `download -r`, and 10 seconds for each SFTP request, so large files could fail on connections with less than 2 MB/s and with busy disks (#425).
 
 ### Improvements
 
@@ -404,6 +404,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library: `Error::HostKeyChanged` and `Error::HostKeyRevoked` have a `KnownHostsPlace` with file and line instead of `line`. `Error::HostKeyRefused`, `Error::HostKeyUnknown`, `Error::HostKeyUnusable`, `Error::HostKeyNotConfirmed`, `Error::SecretsWithheld` and `Error::SudoPasswordWithheld` are new, and so are `StrictHostKeyChecking::Ask` and `ServerCheckMethod::AskKnownHostsFiles`. `get_check_method` returns the variants of `ServerCheckMethod` for several files (#412).
 - `upload` and `download` with `-r`, a pattern or several files no longer log in for each file, which took most of the time and could ask for a one-time code each time (#425).
 - Ctrl+C ends `upload` and `download` while nobody reads the output (#425).
+- An upload needs at most 4 MB of memory for the file of each host instead of 16 MB (#425).
+- After the last press of Ctrl+C, bssh waits up to two seconds for its message to be shown. It was often lost while the output of hosts filled the terminal or a pipe (#425).
+- A question for a password that waits for another question to end is given up when its connection ends (#425).
 - `upload` reports an error if a file became shorter while it was read, and `download` if the local file system reports one when the file is closed, as network file systems do if there is no space left (#425).
 - `upload` and `download` report at once that a server refuses SFTP. OpenSSH servers without the subsystem led to a timeout after 10 seconds (#425).
 
