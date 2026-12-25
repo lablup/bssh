@@ -632,7 +632,7 @@ pub struct AuthContext {
 impl AuthContext {
  pub fn determine_method(&self) -> Result<AuthMethod> {
  // In the order of PreferredAuthentications, by default:
- // 1. Public keys (certificates, key files, agent, default keys if no key is named)
+ // 1. Public keys (certificates, agent, key files or, if none is named, the default ones)
  // 2. Keyboard-interactive prompts, after the password if --password is given
  // 3. Password
  }
@@ -655,7 +655,9 @@ let auth_method = auth_ctx.determine_method?;
 - As in `load_public_identity_files` of OpenSSH, the default keys are only used if no key is named. A `-i` without its file is dropped with a warning, and does not count as named. An `IdentityFile` or `ssh_key` counts also without its file. For a jump host (`AuthContext::for_jump_host`), only its own keys count, because the ones of the destination are offered to it in addition
 - `AuthMethod::KeyFiles` is a note in the plan that is never tried. A failed login takes from it which files were tried and which default keys were left out (`Error::DefaultKeysUnused`), or why there was nothing to offer (`Error::NothingToOffer`). The second one replaces "Permission denied" if the server had nothing to check
 - `ssh_config/identity_agent.rs` has the forms of `IdentityAgent`. OpenSSH sets `SSH_AUTH_SOCK` in its own process, which bssh cannot do, because each host may have another agent. `IdentityAgent` is therefore part of `SshAuthenticationPolicy`, of the policy of the connection handler, which forwards the agent, and of `SessionPolicy` for `LocalCommand`. An agent that cannot be reached is not asked again in the same login
-- Before the first attempt, `held_keys_first` lists the keys of the agent and moves the named keys that it holds before the other ones of the same group. A key that the agent holds is signed there, and the file is not read. A plain key that the server has refused is not offered again from its file
+- `determine_method` makes a plan that does not know the agent. `order_keys` brings its keys into the order of OpenSSH before the first attempt: those that the agent holds in its order, all other ones of the agent, and the other files. The agent is asked for its list once per login. A key that it holds is signed there, over a connection that is opened when the server wants the signature, and the file is not read. A key or certificate that the server has refused is not offered again from its file
+- `Offer` is what a login offers, a key or a certificate, from the agent or a file. `authenticate_key_file` asks for the passphrase of a file only if the server wants the key: `Offer::is_wanted` offers it with a signer that does not sign, then the user is asked, and then it is offered again. russh does not read from the connection while a signer runs, so a question there would hide that the server has hung up (`login_wait.rs`)
+- `bounded_agent_operation` gives an agent 5 seconds, and 30 seconds if it has answered before in this run (`KeysOfAgents`), because `ssh-agent` serves nobody while it shows a question
 
 **Security Features:**
 - Uses `zeroize` crate to clear passwords and passphrases from memory

@@ -1909,7 +1909,7 @@ Example:
 .TP
 .B NumberOfPasswordPrompts
 Specifies the number of attempts before giving up, counted separately for password and
-keyboard-interactive authentication.
+keyboard-interactive authentication and for the passphrase of each key.
 Valid range is 1-10. Default is 3 in OpenSSH.
 Setting this to 1 is useful for automated scripts to fail quickly.
 .br
@@ -1996,7 +1996,7 @@ These options provide essential authentication management, security enforcement,
 .TP
 .B IdentitiesOnly
 Specifies that SSH should only use identity files explicitly configured in the SSH config.
-When enabled, SSH agent keys are ignored, preventing authentication conflicts in multi-account setups.
+When enabled, the keys of the agent that are not named in this way are not offered, preventing authentication conflicts in multi-account setups.
 Without an IdentityFile, the default files are used, and with one they are not, whatever the value of this option is.
 Default is no.
 .br
@@ -2020,7 +2020,9 @@ and the tokens of ssh_config. The agent is used for the login,
 .B ForwardAgent yes
 and as
 .B SSH_AUTH_SOCK
-in a
+in
+.B KnownHostsCommand
+and
 .BR LocalCommand .
 If it cannot be reached, there is no agent, and no other one is used instead.
 .B \-v
@@ -3241,12 +3243,23 @@ Configuration file when XDG_CONFIG_HOME is set
 Files with the keys of known hosts. New keys go to the first one.
 
 .TP
-.I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa, ~/.ssh/id_mldsa44_ed25519
-Default SSH private keys (checked in order of preference). They are only used if no key is named with
+.I ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_mldsa44_ed25519, ~/.ssh/id_dsa
+Default SSH private keys, in the order in which they are offered. They are only used if no key is named with
 .BR \-i ,
 .B IdentityFile
-or ssh_key in config.yaml. If a key is
-encrypted and the agent does not hold it, bssh will prompt for the passphrase.
+or ssh_key in config.yaml.
+.IP
+As with OpenSSH, bssh offers the certificates of
+.BR CertificateFile ,
+the named keys or default keys that the agent holds in the order of the agent, the other keys of the agent, and then the files that the agent does not hold in the order in which they are named. A certificate FILE\-cert.pub comes after its key, and only counts if no
+.B CertificateFile
+is given. A server ends the login after a number of keys (MaxAuthTries, 6 by default in OpenSSH). If the agent holds many keys,
+.B IdentitiesOnly yes
+leaves out those that are not named.
+.IP
+If a key is encrypted and the agent does not hold it, bssh asks for the passphrase after the server has accepted the public key. After a wrong passphrase it asks again, up to
+.B NumberOfPasswordPrompts
+times in all, and an empty answer goes on with the next key. A key in a PEM file needs KEY.pub for that, otherwise bssh asks first.
 .IP
 PKCS#8 files
 .RB ( "BEGIN ENCRYPTED PRIVATE KEY" )
