@@ -120,7 +120,8 @@ fn test_download_command_with_options() {
         // `HostLists` splits it.
         Some(vec!["node1,node2".to_string()])
     );
-    assert_eq!(cli.identity, vec![PathBuf::from("~/.ssh/id_ed25519")]);
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(cli.identity, vec![home.join(".ssh/id_ed25519")]);
     assert_eq!(cli.parallel, 20);
     assert!(cli.use_agent);
 
