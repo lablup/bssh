@@ -154,9 +154,10 @@ pub(super) fn parse_connection_option(
             let policy = RekeyLimit::parse(args)
                 .with_context(|| format!("Invalid RekeyLimit value at line {line_number}"))?;
             if policy.data_is_capped() {
-                tracing::warn!(
-                    "RekeyLimit data policy at line {line_number} exceeds russh's 1 GiB \
-                     nonce-safety ceiling and will be capped"
+                // Without the line, because `-o` is parsed several times.
+                crate::utils::diagnostics::log_warning_once!(
+                    "RekeyLimit {} exceeds the maximum of 1 GiB, which is used instead",
+                    args[0]
                 );
             }
             host.rekey_limit = Some(policy);

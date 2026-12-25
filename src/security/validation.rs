@@ -72,10 +72,12 @@ mod tests {
         assert!(validate_hostname("server-01.example.com").is_ok());
         assert!(validate_hostname("[::1]").is_ok());
         assert!(validate_hostname("fe80::1%eth0").is_ok());
+        // An alias of ssh_config, and an international name.
+        assert!(validate_hostname("web_1").is_ok());
+        assert!(validate_hostname("xn--bcher-kva.example").is_ok());
 
         // Invalid hostnames
         assert!(validate_hostname("example..com").is_err());
-        assert!(validate_hostname("server--01").is_err());
         assert!(validate_hostname("example.com; ls").is_err());
         assert!(validate_hostname("example.com%eth0").is_err());
         assert!(validate_hostname("fe80::1%a;b").is_err());

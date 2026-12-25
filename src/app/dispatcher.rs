@@ -90,6 +90,7 @@ fn build_ssh_connection_config_resolver(
         .with_yaml_keepalive_max(ctx.config.get_server_alive_count_max(cluster_name))
         .with_cli_address_family(AddressFamily::from_flags(cli.ipv4, cli.ipv6))
         .with_cli_quiet(cli.quiet)
+        .with_cli_compression(cli.compression)
         .with_cli_strict_host_key_checking(cli.strict_host_key_checking)
         .with_cli_proxy_jump(cli.jump_hosts.clone())
         .with_cli_forwarding_order(cli.forwarding_order.clone())
@@ -1337,8 +1338,8 @@ pub async fn dispatch_command_with_background(
                 ctx,
                 *single_node,
                 *multiplex,
-                prompt_format,
-                history_file,
+                prompt_format.as_deref(),
+                history_file.as_deref(),
                 work_dir.as_deref(),
                 ssh_password.clone(),
             )
@@ -1372,13 +1373,13 @@ async fn handle_interactive_command(
     ctx: &AppContext,
     single_node: bool,
     multiplex: bool,
-    prompt_format: &str,
-    history_file: &Path,
+    prompt_format: Option<&str>,
+    history_file: Option<&Path>,
     work_dir: Option<&str>,
     ssh_password: Option<Arc<Password>>,
 ) -> Result<i32> {
     // Get interactive config from configuration file (with cluster-specific overrides)
-    let cluster_name = cli.cluster.as_deref();
+    let cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
     let interactive_config = ctx.config.get_interactive_config(cluster_name);
 
     // Merge CLI arguments with config settings (CLI takes precedence)
@@ -1388,25 +1389,21 @@ async fn handle_interactive_command(
         (false, true)
     } else {
         match interactive_config.default_mode {
-            InteractiveMode::SingleNode => (true, false),
-            InteractiveMode::Multiplex => (false, true),
+            Some(InteractiveMode::SingleNode) => (true, false),
+            Some(InteractiveMode::Multiplex) | None => (false, true),
         }
     };
 
-    // Use CLI values if provided, otherwise use config values
-    let merged_prompt = if prompt_format != "[{node}:{user}@{host}:{pwd}]$ " {
-        prompt_format.to_string()
-    } else {
-        interactive_config.prompt_format.clone()
-    };
+    // Without one, the built-in prompt is used.
+    let merged_prompt = prompt_format
+        .or(interactive_config.prompt_format.as_deref())
+        .unwrap_or_default()
+        .to_string();
 
-    let merged_history = if history_file.to_string_lossy() != "~/.bssh_history" {
-        history_file.to_path_buf()
-    } else if let Some(config_history) = interactive_config.history_file.clone() {
-        PathBuf::from(config_history)
-    } else {
-        history_file.to_path_buf()
-    };
+    let merged_history = history_file
+        .or(interactive_config.history_file.as_deref().map(Path::new))
+        .unwrap_or(Path::new("~/.bssh_history"))
+        .to_path_buf();
 
     let merged_work_dir = work_dir
         .map(|s| s.to_string())
@@ -1480,6 +1477,19 @@ async fn handle_interactive_command(
         ssh_connection_config_resolver: Some(ssh_connection_config_resolver),
         connect_timeout: cli.connect_timeout,
     };
+
+    if interactive_cmd.has_remote_prompt()? {
+        for (option, given) in [
+            ("--prompt-format", prompt_format.is_some()),
+            ("--history-file", history_file.is_some()),
+        ] {
+            if given {
+                bssh::warningln!(
+                    "Warning: {option} has no effect here, because the shell of the only host shows its own prompt and keeps its own history"
+                );
+            }
+        }
+    }
 
     let result = interactive_cmd.execute().await?;
     bssh::outln!("\nInteractive session ended.");
@@ -1642,7 +1652,7 @@ async fn handle_exec_command(
         let interactive_cmd = InteractiveCommand {
             single_node: true,
             multiplex: false,
-            prompt_format: "[{user}@{host}:{pwd}]$ ".to_string(),
+            prompt_format: String::new(),
             history_file: PathBuf::from("~/.bssh_history"),
             work_dir: None,
             nodes: ctx.nodes.clone(),
@@ -1771,8 +1781,8 @@ mod tests {
         Some(Commands::Interactive {
             single_node: false,
             multiplex: true,
-            prompt_format: "[{node}:{user}@{host}:{pwd}]$ ".to_string(),
-            history_file: PathBuf::from("~/.bssh_history"),
+            prompt_format: None,
+            history_file: None,
             work_dir: None,
         })
     }

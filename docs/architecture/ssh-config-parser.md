@@ -176,13 +176,11 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `ServerAliveInterval` - Keepalive interval
 - `ServerAliveCountMax` - Keepalive retry count
 - `SecurityKeyProvider` - Library implementing OpenSSH's `sk-api.h` for `sk-*` identities, `internal` (the built-in USB HID provider and the default), `none`, or a `$VAR` reference. Stored verbatim in `security_key_provider`; `-G` prints the raw value and expansion happens in `src/ssh/tokio_client/security_key_signer.rs` when an `sk-*` identity is used.
-- `Compression` - Advertise transport compression to the server (yes/no, default: no). `yes` offers eager `zlib` ahead of `none`; `no`/unset offers only `none`. `zlib@openssh.com` is never advertised because russh's delayed-zlib codec desyncs the flate2 stream a few packets after activation; wiring is in `SshConnectionConfig::to_russh_config` (`src/ssh/tokio_client/connection.rs`).
+- `Compression` - Advertise transport compression to the server (yes/no, default: no). `yes` offers `zlib@openssh.com`, which starts after the login, ahead of `none`; `no`/unset offers only `none`. The older `zlib` compresses before the login too, and is not offered. With `-C`, a server without it gives a warning. russh limits a decompressed packet, so a small one cannot fill the memory. Wiring is in `SshConnectionConfig::to_russh_config` (`src/ssh/tokio_client/connection.rs`).
 
 **Authentication Options:**
 - `IdentityFile` - SSH private key file (multiple allowed)
 - `CertificateFile` - SSH certificate file for PKI auth (max 100)
-- `HostbasedAuthentication` - Enable host-based auth (yes/no)
-- `HostbasedAcceptedAlgorithms` - Host-based auth algorithms (max 256)
 - `PubkeyAuthentication` - Enable public key auth
 - `PasswordAuthentication` - Enable password auth
 - `KbdInteractiveAuthentication` / `ChallengeResponseAuthentication` - Enable keyboard-interactive auth
@@ -200,9 +198,8 @@ bssh supports 40+ SSH configuration directives organized into categories:
 - `LocalForward` - Local port forwarding (-L)
 - `RemoteForward` - Remote port forwarding (-R)
 - `DynamicForward` - SOCKS proxy (-D)
-- `GatewayPorts` - Remote forwarding access control (yes/no/clientspecified)
 - `ExitOnForwardFailure` - Terminate on forwarding failure (yes/no)
-- `PermitRemoteOpen` - Allowed remote forward destinations (max 1000)
+- `PermitRemoteOpen` - Destinations of remote dynamic forwards, all in one line (max 1000)
 
 **Jump Host Options:**
 - `ProxyJump` - Jump host specification (-J)
@@ -211,9 +208,11 @@ bssh supports 40+ SSH configuration directives organized into categories:
 **PTY and Session Options:**
 - `RequestTTY` - PTY allocation (yes/no/force/auto)
 - `ForwardAgent` - Agent forwarding
-- `ForwardX11` - X11 forwarding
 - `SendEnv` - Environment variables to send
 - `SetEnv` - Environment variables to set
+
+**Options Without Effect:**
+The entries with `Unimplemented` in `ACCEPTED_KEYWORDS` (`parser/options/support.rs`) are parsed and shown by `-G`. `unsupported.rs` warns if the value in effect for a host asks for something that bssh does not do. A test compares the table with the man page.
 
 **Option Value Formats:**
 All options support both OpenSSH-compatible syntaxes:
@@ -229,8 +228,9 @@ All options support both OpenSSH-compatible syntaxes:
 
 **Configuration Merging Rules:**
 - **Scalar options** (Port, User, HostName): First match wins (SSH-compatible)
-- **Vector options** (IdentityFile, CertificateFile, PermitRemoteOpen): Accumulate across matches with deduplication
-- **Algorithm lists** (CASignatureAlgorithms, HostbasedAcceptedAlgorithms): First match wins
+- **Vector options** (IdentityFile, CertificateFile): Accumulate across matches with deduplication
+- **PermitRemoteOpen**: Only the first line counts
+- **Algorithm lists** (such as CASignatureAlgorithms): First match wins
 - CLI arguments always take precedence over config file options
 
 **Example Configuration:**
@@ -241,7 +241,6 @@ All options support both OpenSSH-compatible syntaxes:
 Host *
  ServerAliveInterval 60
  ServerAliveCountMax 3
- HostbasedAuthentication no
 
 # Production servers with certificate authentication
 Host *.prod.example.com
@@ -249,15 +248,11 @@ Host *.prod.example.com
  CertificateFile ~/.ssh/prod-user-cert.pub
  CertificateFile ~/.ssh/prod-host-cert.pub
  CASignatureAlgorithms ssh-ed25519,rsa-sha2-512
- HostbasedAuthentication yes
- HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512
 
 # Secure hosts with strict port forwarding
 Match host *.secure.prod.example.com
- GatewayPorts clientspecified
  ExitOnForwardFailure yes
- PermitRemoteOpen localhost:8080
- PermitRemoteOpen db.internal:5432
+ PermitRemoteOpen localhost:8080 db.internal:5432
 ```
 
 ### 7. SSH Configuration Caching (`ssh/config_cache/*`)
@@ -331,14 +326,7 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 - **Lower CPU:** Avoids re-parsing SSH config syntax
 - **Memory Overhead:** ~1KB per cached config entry
 
-**CLI Integration:**
-New `cache-stats` command provides comprehensive monitoring:
-```bash
-bssh cache-stats # Basic statistics
-bssh cache-stats --detailed # Per-entry information
-bssh cache-stats --clear # Clear cache
-bssh cache-stats --maintain # Remove expired entries
-```
+The cache lives in one process, so nothing of it is left for the next run.
 
 **Security Considerations:**
 - Path canonicalization prevents traversal attacks

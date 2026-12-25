@@ -17,64 +17,27 @@
 use super::types::{Config, InteractiveConfig};
 
 impl Config {
-    /// Get interactive configuration for a cluster (with fallback to global).
+    /// The interactive settings for a cluster. Each one that it does not have is
+    /// that of the whole file.
     pub fn get_interactive_config(&self, cluster_name: Option<&str>) -> InteractiveConfig {
-        let mut config = self.interactive.clone();
-
-        if let Some(cluster_name) = cluster_name
-            && let Some(cluster) = self.get_cluster(cluster_name)
-            && let Some(ref cluster_interactive) = cluster.interactive
-        {
-            // Merge cluster-specific overrides with global config
-            // Cluster settings take precedence where specified
-            config.default_mode = cluster_interactive.default_mode.clone();
-
-            if !cluster_interactive.prompt_format.is_empty() {
-                config.prompt_format = cluster_interactive.prompt_format.clone();
-            }
-
-            if cluster_interactive.history_file.is_some() {
-                config.history_file = cluster_interactive.history_file.clone();
-            }
-
-            if cluster_interactive.work_dir.is_some() {
-                config.work_dir = cluster_interactive.work_dir.clone();
-            }
-
-            if cluster_interactive.broadcast_prefix.is_some() {
-                config.broadcast_prefix = cluster_interactive.broadcast_prefix.clone();
-            }
-
-            if cluster_interactive.node_switch_prefix.is_some() {
-                config.node_switch_prefix = cluster_interactive.node_switch_prefix.clone();
-            }
-
-            // Note: For booleans, we always use the cluster value since there's no "unset" state
-            config.show_timestamps = cluster_interactive.show_timestamps;
-
-            // Merge colors (cluster colors override global ones)
-            for (k, v) in &cluster_interactive.colors {
-                config.colors.insert(k.clone(), v.clone());
-            }
-
-            // Merge keybindings
-            if !cluster_interactive.keybindings.switch_node.is_empty() {
-                config.keybindings.switch_node =
-                    cluster_interactive.keybindings.switch_node.clone();
-            }
-            if !cluster_interactive.keybindings.broadcast_toggle.is_empty() {
-                config.keybindings.broadcast_toggle =
-                    cluster_interactive.keybindings.broadcast_toggle.clone();
-            }
-            if !cluster_interactive.keybindings.quit.is_empty() {
-                config.keybindings.quit = cluster_interactive.keybindings.quit.clone();
-            }
-            if cluster_interactive.keybindings.clear_screen.is_some() {
-                config.keybindings.clear_screen =
-                    cluster_interactive.keybindings.clear_screen.clone();
-            }
+        let of_file = self.interactive.clone();
+        let of_cluster = cluster_name
+            .and_then(|name| self.get_cluster(name))
+            .and_then(|cluster| cluster.interactive.clone());
+        let Some(of_cluster) = of_cluster else {
+            return of_file;
+        };
+        let mut colors = of_file.colors;
+        colors.extend(of_cluster.colors);
+        InteractiveConfig {
+            default_mode: of_cluster.default_mode.or(of_file.default_mode),
+            prompt_format: of_cluster.prompt_format.or(of_file.prompt_format),
+            history_file: of_cluster.history_file.or(of_file.history_file),
+            colors,
+            broadcast_prefix: of_cluster.broadcast_prefix.or(of_file.broadcast_prefix),
+            node_switch_prefix: of_cluster.node_switch_prefix.or(of_file.node_switch_prefix),
+            show_timestamps: of_cluster.show_timestamps.or(of_file.show_timestamps),
+            work_dir: of_cluster.work_dir.or(of_file.work_dir),
         }
-
-        config
     }
 }

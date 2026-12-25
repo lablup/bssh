@@ -18,15 +18,23 @@
 //! is the primary node that coordinates execution. This module provides functionality
 //! to identify the main rank node using hierarchical detection:
 //!
-//! 1. Backend.AI environment variables (BACKENDAI_CLUSTER_ROLE=main)
-//! 2. Backend.AI hostname matching (BACKENDAI_CLUSTER_HOST)
+//! 1. With BACKENDAI_CLUSTER_ROLE=main, the node that BACKENDAI_CLUSTER_HOST names
+//! 2. In another container of a Backend.AI session, the node `main1`
 //! 3. Fallback to first node in the list
+//!
+//! Both variables describe the container that bssh runs in. In one with another
+//! role, the host is therefore not the main rank. Backend.AI names each container
+//! after its role and its number in this role, and there is one main container. Its
+//! place in the list is not fixed.
 //!
 //! This enables bssh to align with standard MPI tools (mpirun, srun, mpiexec) by
 //! returning the main rank's exit code by default.
 
 use crate::node::Node;
 use std::env;
+
+/// The name of the container with the role `main` in each session of Backend.AI.
+const MAIN_CONTAINER: &str = "main1";
 
 /// Detector for identifying the main rank in a cluster.
 pub struct RankDetector;
@@ -35,8 +43,9 @@ impl RankDetector {
     /// Identify the main rank index in the nodes array.
     ///
     /// Uses hierarchical detection strategy:
-    /// 1. Check if BACKENDAI_CLUSTER_ROLE=main (Backend.AI native)
-    /// 2. Try to match BACKENDAI_CLUSTER_HOST with node list
+    /// 1. With BACKENDAI_CLUSTER_ROLE=main, match BACKENDAI_CLUSTER_HOST with the
+    ///    node list
+    /// 2. With BACKENDAI_CLUSTER_HOSTS, match the name of the main container
     /// 3. Fallback to first node (index 0) if nodes exist
     ///
     /// # Arguments
@@ -65,21 +74,28 @@ impl RankDetector {
             return None;
         }
 
+        let named = |host: &str| {
+            nodes
+                .iter()
+                .position(|n| n.host == host || n.original_host == host)
+        };
+
         // 1. Check Backend.AI CLUSTER_ROLE environment variable
-        if Self::is_backendai_main() {
-            // Try to match by hostname
-            if let Some(host) = Self::get_backendai_host() {
-                // Find node matching the Backend.AI host
-                if let Some(idx) = nodes
-                    .iter()
-                    .position(|n| n.host == host || n.original_host == host)
-                {
-                    return Some(idx);
-                }
-            }
+        if Self::is_backendai_main()
+            && let Some(host) = Self::get_backendai_host()
+            && let Some(idx) = named(&host)
+        {
+            return Some(idx);
         }
 
-        // 2. Fallback: First node is main rank (standard convention)
+        // 2. The main container of the session, seen from another one
+        if env::var_os("BACKENDAI_CLUSTER_HOSTS").is_some()
+            && let Some(idx) = named(MAIN_CONTAINER)
+        {
+            return Some(idx);
+        }
+
+        // 3. Fallback: First node is main rank (standard convention)
         Some(0)
     }
 
@@ -187,6 +203,43 @@ mod tests {
 
         // Should fallback to first node
         assert_eq!(RankDetector::identify_main_rank(&nodes), Some(0));
+    }
+
+    /// In a container with another role, the host is not the main rank.
+    #[test]
+    #[serial]
+    fn the_host_of_another_role_is_not_the_main_rank() {
+        let nodes = ["main1", "sub1", "sub2"]
+            .map(|host| Node::new(host.to_string(), 22, "user".to_string()));
+        let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", "sub");
+        let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "sub1");
+        assert_eq!(RankDetector::identify_main_rank(&nodes), Some(0));
+    }
+
+    /// The list of a session need not start with the main container.
+    #[test]
+    #[serial]
+    fn the_main_container_is_found_by_its_name() {
+        let of = |hosts: &[&str]| {
+            let node = |host: &&str| Node::new(host.to_string(), 2200, "work".to_string());
+            RankDetector::identify_main_rank(&hosts.iter().map(node).collect::<Vec<_>>())
+        };
+        let list = ["sub1", "main1", "sub2"];
+        {
+            let _hosts = EnvGuard::set("BACKENDAI_CLUSTER_HOSTS", list.join(","));
+            let _host = EnvGuard::set("BACKENDAI_CLUSTER_HOST", "sub2");
+            for role in ["sub", "worker"] {
+                let _role = EnvGuard::set("BACKENDAI_CLUSTER_ROLE", role);
+                assert_eq!(of(&list), Some(1), "{role}");
+                assert_eq!(of(&["web1", "web2"]), Some(0), "{role}");
+            }
+            let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
+            assert_eq!(of(&list), Some(1));
+        }
+        // Elsewhere, the name says nothing.
+        let _hosts = EnvGuard::remove("BACKENDAI_CLUSTER_HOSTS");
+        let _role = EnvGuard::remove("BACKENDAI_CLUSTER_ROLE");
+        assert_eq!(of(&list), Some(0));
     }
 
     #[test]
