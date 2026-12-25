@@ -28,7 +28,7 @@ use russh_sftp::client::error::Error as SftpError;
 use tokio::time::Instant;
 
 use super::connection::{Client, ServerIdentity};
-use super::sftp_client::SftpClient;
+use super::sftp_client::{MIN_PROGRESS, SftpClient};
 
 /// How long the server may send nothing before it is asked whether it is there.
 const QUIET: Duration = if cfg!(test) {
@@ -44,8 +44,8 @@ const ALIVE_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// How long a step may take without anything for it from a server that is there. A
-/// busy disk can take minutes for one request.
+/// How long a step may take without an answer for it, or [`MIN_PROGRESS`], from a server
+/// that is there. A busy disk can take minutes for one request.
 const STEP_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(5)
 } else {
@@ -74,7 +74,7 @@ pub(crate) type Connect =
 struct Connection {
     client: Client,
     sftp: Arc<SftpClient>,
-    /// How many bytes the server has sent for SFTP.
+    /// How many bytes the server has sent for SFTP, whatever they mean.
     received: Arc<AtomicU64>,
 }
 
@@ -83,7 +83,7 @@ impl Connection {
         let received = Arc::new(AtomicU64::new(0));
         let start = client.open_counted_sftp(Arc::clone(&received));
         let ask = || client.answers();
-        let sftp = while_answered(&received, ask, || STEP_LIMIT, start).await??;
+        let sftp = while_answered(&received, || 0, ask, || STEP_LIMIT, start).await??;
         Ok(Box::new(Self {
             client,
             sftp: Arc::new(sftp),
@@ -95,7 +95,8 @@ impl Connection {
     async fn wait_for<T>(&self, work: impl Future<Output = T>) -> Result<T, NoAnswer> {
         let ask = || self.client.answers();
         let limit = || STEP_LIMIT + self.sftp.patience();
-        while_answered(&self.received, ask, limit, work).await
+        let progress = || self.sftp.progress();
+        while_answered(&self.received, progress, ask, limit, work).await
     }
 
     /// Whether the server still works for this session.
@@ -302,28 +303,33 @@ fn no_answer(error: &anyhow::Error) -> Option<&NoAnswer> {
     error.downcast_ref()
 }
 
-/// Wait for `work` as long as `received` grows, or `is_there` tells that the connection
-/// works. In the second case, `limit` is the longest time without a change.
+/// Wait for `work` as long as `progress` grows by [`MIN_PROGRESS`] within `limit`. If
+/// `received` does not grow either, `is_there` has to tell that the connection works.
 async fn while_answered<T, A: Future<Output = bool>>(
     received: &AtomicU64,
+    progress: impl Fn() -> u64,
     is_there: impl Fn() -> A,
     limit: impl Fn() -> Duration,
     work: impl Future<Output = T>,
 ) -> Result<T, NoAnswer> {
     let mut work = std::pin::pin!(work);
     let mut seen = received.load(Ordering::Relaxed);
-    let mut since = Instant::now();
+    let (mut done, mut since) = (progress(), Instant::now());
     loop {
         if let Ok(output) = tokio::time::timeout(QUIET, &mut work).await {
             return Ok(output);
         }
-        let now = received.load(Ordering::Relaxed);
-        if now != seen {
-            (seen, since) = (now, Instant::now());
-            continue;
+        let now = progress();
+        if now - done >= MIN_PROGRESS {
+            (done, since) = (now, Instant::now());
         }
         if since.elapsed() >= limit() {
             return Err(NoAnswer::ToStep);
+        }
+        let now = received.load(Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            continue;
         }
         let is_there = tokio::select! {
             output = &mut work => return Ok(output),

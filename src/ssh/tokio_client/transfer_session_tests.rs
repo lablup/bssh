@@ -23,6 +23,7 @@ use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode, Version,
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::super::file_transfer::{Attempts, download_file_with, upload_file_with};
 use super::super::{AuthMethod, ServerCheckMethod};
@@ -100,10 +101,35 @@ impl russh_sftp::server::Handler for Files {
     }
 }
 
+/// What a server does with a request for SFTP.
+#[derive(Clone, Copy)]
+enum Sftp {
+    Files,
+    Refused,
+    /// Sends this again and again after its version, whatever it is asked for.
+    Noise {
+        start: &'static [u8],
+        repeated: &'static [u8],
+        pause: Duration,
+    },
+}
+
 /// Lets everybody in.
 struct TestServer {
-    has_sftp: bool,
+    sftp: Sftp,
     channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+async fn send_noise(channel: Channel<Msg>, start: &[u8], repeated: &[u8], pause: Duration) {
+    let (mut requests, mut answers) = tokio::io::split(channel.into_stream());
+    let version = [0, 0, 0, 5, 2, 0, 0, 0, 3];
+    let _ = requests.read_exact(&mut [0; 9]).await;
+    let mut result = answers.write_all(&[&version, start].concat()).await;
+    tokio::spawn(async move { while let Ok(1..) = requests.read(&mut [0; 1000]).await {} });
+    while result.is_ok() {
+        tokio::time::sleep(pause).await;
+        result = answers.write_all(repeated).await;
+    }
 }
 
 impl server::Handler for TestServer {
@@ -130,19 +156,28 @@ impl server::Handler for TestServer {
         _name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.has_sftp {
+        if matches!(self.sftp, Sftp::Refused) {
             // As OpenSSH does, this leaves the channel open.
             return session.channel_failure(id);
         }
         session.channel_success(id)?;
         let channel = self.channels.remove(&id).unwrap();
-        crate::server::sftp_loop::run(channel.into_stream(), Files).await;
+        if let Sftp::Noise {
+            start,
+            repeated,
+            pause,
+        } = self.sftp
+        {
+            tokio::spawn(send_noise(channel, start, repeated, pause));
+        } else {
+            crate::server::sftp_loop::run(channel.into_stream(), Files).await;
+        }
         Ok(())
     }
 }
 
 /// A session with a server of its own, and how often it has logged in.
-async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
+async fn start(sftp: Sftp) -> (TransferSession, Arc<AtomicU64>) {
     let mut config = server::Config::default();
     let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519);
     let key = key.unwrap();
@@ -160,7 +195,7 @@ async fn start(has_sftp: bool) -> (TransferSession, Arc<AtomicU64>) {
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let handler = TestServer {
-                has_sftp,
+                sftp,
                 channels: HashMap::new(),
             };
             let config = Arc::clone(&config);
@@ -199,7 +234,7 @@ async fn download(session: &mut TransferSession, path: &str, to: &Path) -> anyho
 #[tokio::test]
 async fn a_file_without_an_answer_ends_alone() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut session, logins) = start(true).await;
+    let (mut session, logins) = start(Sftp::Files).await;
     for path in ["/first", STUCK, "/last", STUCK, STUCK, STUCK] {
         let local = directory.path().join(&path[1..]);
         let result = download(&mut session, path, &local).await;
@@ -225,7 +260,7 @@ async fn a_disk_that_hangs_is_no_lost_connection() {
     let source = directory.path().join("source");
     let file = std::fs::File::create(&source).unwrap();
     file.set_len(64 << 20).unwrap();
-    let (mut session, logins) = start(true).await;
+    let (mut session, logins) = start(Sftp::Files).await;
     let attempts = Arc::new(Attempts::default());
     let step = |sftp: Arc<SftpClient>| {
         let (source, attempts) = (source.clone(), Arc::clone(&attempts));
@@ -238,10 +273,46 @@ async fn a_disk_that_hangs_is_no_lost_connection() {
     assert_eq!(logins.load(Ordering::Relaxed), 1);
 }
 
+/// Bytes alone do not bring a file any further.
+#[tokio::test]
+async fn a_server_that_only_makes_noise_is_given_up() {
+    let runs = [
+        // The parts of an answer that is never complete.
+        (&[0, 3, 0, 0, 103][..], &[0][..], Duration::from_millis(50)),
+        // Answers to a request that nobody has made.
+        (
+            &[],
+            &[
+                0, 0, 0, 17, 101, 0, 99, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            Duration::ZERO,
+        ),
+    ]
+    .map(|(start, repeated, pause)| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut session, logins) = self::start(Sftp::Noise {
+            start,
+            repeated,
+            pause,
+        })
+        .await;
+        for _ in 0..MAX_STALLS {
+            let path = directory.path().join("file");
+            let result = download(&mut session, "/file", &path);
+            let result = tokio::time::timeout(STEP_LIMIT * 6, result).await;
+            let error = result.expect("the transfer has no end").unwrap_err();
+            assert_eq!(no_answer(&error), Some(&NoAnswer::ToStep), "{error:#}");
+        }
+        assert!(matches!(session.state, State::Gone(_)));
+        assert_eq!(logins.load(Ordering::Relaxed), 1);
+    });
+    futures::future::join_all(runs).await;
+}
+
 #[tokio::test]
 async fn a_server_without_sftp_is_an_error_at_once() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut session, logins) = start(false).await;
+    let (mut session, logins) = start(Sftp::Refused).await;
     for path in ["/first", "/second"] {
         let result = download(&mut session, path, &directory.path().join("file")).await;
         let error = format!("{:#}", result.unwrap_err());
@@ -253,21 +324,34 @@ async fn a_server_without_sftp_is_an_error_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn work_goes_on_as_long_as_the_server_answers() {
-    let received = AtomicU64::new(0);
-    let slow = async |pause| {
-        for _ in 0..10 {
+    let (received, progress) = (AtomicU64::new(0), AtomicU64::new(0));
+    // The parts of answers, and how much each one has.
+    let slow = async |pause, parts, count| {
+        for part in 1..=10 * parts {
             tokio::time::sleep(pause).await;
             received.fetch_add(1, Ordering::Relaxed);
+            if part % parts == 0 {
+                progress.fetch_add(count, Ordering::Relaxed);
+            }
         }
     };
+    let done = || progress.load(Ordering::Relaxed);
     let limit = || STEP_LIMIT;
     let yes = || std::future::ready(true);
-    let work = slow(STEP_LIMIT * 9 / 10);
-    assert_eq!(while_answered(&received, yes, limit, work).await, Ok(()));
+    let work = slow(STEP_LIMIT * 9 / 10, 1, MIN_PROGRESS);
+    let ended = while_answered(&received, done, yes, limit, work).await;
+    assert_eq!(ended, Ok(()));
     // The answer to the question waits behind the data on a slow connection.
     let never = std::future::pending;
-    let work = slow(ALIVE_LIMIT);
-    assert_eq!(while_answered(&received, never, limit, work).await, Ok(()));
+    let limit = || ALIVE_LIMIT * 4;
+    let work = slow(ALIVE_LIMIT, 3, MIN_PROGRESS);
+    let ended = while_answered(&received, done, never, limit, work).await;
+    assert_eq!(ended, Ok(()));
+    // Too little to matter, so that a server cannot keep a transfer for ever.
+    let work = slow(QUIET / 2, 1000, MIN_PROGRESS / 1000);
+    let limit = || QUIET * 1000;
+    let ended = while_answered(&received, done, never, limit, work).await;
+    assert_eq!(ended, Err(NoAnswer::ToStep));
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,7 +366,7 @@ async fn work_ends_without_an_answer() {
         let start = Instant::now();
         let answer = async || is_there || std::future::pending().await;
         let stuck = std::future::pending::<()>();
-        let ended = while_answered(&received, answer, || limit, stuck).await;
+        let ended = while_answered(&received, || 0, answer, || limit, stuck).await;
         assert_eq!(ended, Err(expected));
         let shortest = if is_there { limit } else { ALIVE_LIMIT };
         let waited = start.elapsed();
