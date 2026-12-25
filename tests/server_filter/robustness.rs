@@ -52,6 +52,12 @@ pub(super) fn files() -> Files {
     files
 }
 
+/// The words of the system for an error, which are not the same everywhere.
+pub(super) fn words_of(code: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(code).to_string();
+    text.split(" (os error").next().unwrap().to_string()
+}
+
 #[track_caller]
 pub(super) fn assert_status(
     what: &str,
@@ -134,7 +140,8 @@ async fn a_deep_tree_is_copied_as_far_as_paths_go() {
         assert_eq!(lines('E').len(), entered, "{kind}");
         let warnings = lines('\u{1}');
         assert_eq!(warnings.len(), 1, "{kind}: {warnings:?}");
-        assert!(warnings[0].ends_with(": File name too long"), "{kind}");
+        let expected = format!(": {}", words_of(libc::ENAMETOOLONG));
+        assert!(warnings[0].ends_with(&expected), "{kind}: {warnings:?}");
 
         // Rules for paths that nobody can use would take long.
         let sftp = Sftp::start(&server).await;
