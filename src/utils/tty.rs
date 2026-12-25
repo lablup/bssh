@@ -14,11 +14,12 @@
 
 //! Questions on the controlling terminal.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, raise};
@@ -95,7 +96,9 @@ pub(super) fn confirm(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> io::Result<bool> {
-    let _turn = prompt_turn();
+    let Some(_turn) = prompt_turn(&|| cancelled.load(Ordering::Relaxed)) else {
+        return Ok(false);
+    };
     let _pause = InputPause::new();
     let _log = HeldFromTerminal::hold_log();
     // A session shows nothing that is typed, and its output may be anywhere in
@@ -122,30 +125,99 @@ pub(super) fn confirm(
     Ok(false)
 }
 
-/// The terminal mode and the signal actions belong to the whole process.
-pub(super) fn prompt_turn() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+/// The right to ask. The terminal mode and the signal actions belong to the whole
+/// process.
+pub(super) struct Turn(&'static Line);
+
+/// Those who want to ask, in the order in which they came. The first one has its turn.
+struct Line {
+    waiting: Mutex<Waiting>,
+    moved: Condvar,
+}
+
+struct Waiting {
+    numbers: VecDeque<u64>,
+    next: u64,
+}
+
+impl Line {
+    const fn new() -> Self {
+        let waiting = Waiting {
+            numbers: VecDeque::new(),
+            next: 0,
+        };
+        Self {
+            waiting: Mutex::new(waiting),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn turn(&'static self, is_cancelled: &impl Fn() -> bool) -> Option<Turn> {
+        let mut waiting = self.waiting();
+        let number = waiting.next;
+        waiting.next += 1;
+        waiting.numbers.push_back(number);
+        while waiting.numbers.front() != Some(&number) {
+            if is_cancelled() {
+                waiting.numbers.retain(|other| *other != number);
+                return None;
+            }
+            let result = self.moved.wait_timeout(waiting, POLL_INTERVAL);
+            (waiting, _) = result.unwrap_or_else(PoisonError::into_inner);
+        }
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.waiting().numbers.pop_front();
+        self.0.moved.notify_all();
+    }
+}
+
+/// Wait for the end of the other questions, which may have no limit, or until
+/// `is_cancelled` holds.
+pub(super) fn prompt_turn(is_cancelled: &impl Fn() -> bool) -> Option<Turn> {
+    static LINE: Line = Line::new();
+    LINE.turn(is_cancelled)
 }
 
 /// Print `prompt` on `tty` and read the line typed in reply, without its line
 /// ending. The reply is only visible while it is typed if `echo` is set.
 ///
-/// Fails with [`io::ErrorKind::TimedOut`] after `timeout`, if there is one, and
-/// within [`POLL_INTERVAL`] after `cancelled` is set. End of file is an empty reply,
+/// Fails with [`io::ErrorKind::TimedOut`] after `timeout`, if there is one, which
+/// starts when no other question is open, and within [`POLL_INTERVAL`] after
+/// `cancelled` is set. End of file is an empty reply,
 /// as for OpenSSH. The call blocks its thread.
 ///
 /// A signal that would end the process does so once the terminal is restored.
 /// If the process handles the signal instead, the prompt fails with
 /// [`io::ErrorKind::Interrupted`]. After a suspension the question is repeated.
 pub(super) fn read_answer(
+    tty: File,
+    prompt: &str,
+    echo: bool,
+    timeout: Option<Duration>,
+    cancelled: &AtomicBool,
+) -> io::Result<Zeroizing<String>> {
+    let turn = prompt_turn(&|| cancelled.load(Ordering::Relaxed));
+    let turn = turn.ok_or(io::ErrorKind::TimedOut)?;
+    read_answer_in(&turn, tty, prompt, echo, timeout, cancelled)
+}
+
+fn read_answer_in(
+    _turn: &Turn,
     mut tty: File,
     prompt: &str,
     echo: bool,
     timeout: Option<Duration>,
     cancelled: &AtomicBool,
 ) -> io::Result<Zeroizing<String>> {
-    let _turn = prompt_turn();
     let _pause = InputPause::new();
     loop {
         wait_for_foreground(&tty, timeout, cancelled)?;
@@ -391,7 +463,11 @@ mod tests {
     /// A terminal whose user types `input` once the prompt is visible. Returns
     /// the result, what the terminal showed, and whether its mode was restored.
     /// A refused or accepted answer must leave nothing to read.
+    ///
+    /// The other tests ask as well, so the caller has the turn before it looks at the
+    /// time.
     fn answer(
+        turn: &Turn,
         input: &'static [u8],
         echo: bool,
         timeout: Option<Duration>,
@@ -426,7 +502,8 @@ mod tests {
             }
             (terminal, String::from_utf8(shown).unwrap())
         });
-        let result = read_answer(
+        let result = read_answer_in(
+            turn,
             slave.try_clone().unwrap(),
             "Code: ",
             echo,
@@ -449,6 +526,7 @@ mod tests {
 
     #[test]
     fn answers_are_echoed_only_on_request_and_the_mode_is_restored() {
+        let turn = prompt_turn(&|| false).unwrap();
         let waiting = AtomicBool::new(false);
         for (echo, input, expected) in [
             (false, &b"s3cret\r"[..], "s3cret"),
@@ -456,7 +534,7 @@ mod tests {
             (false, b"\n", ""),
         ] {
             let timeout = Some(Duration::from_secs(10));
-            let (result, shown, restored) = answer(input, echo, timeout, &waiting);
+            let (result, shown, restored) = answer(&turn, input, echo, timeout, &waiting);
             assert_eq!(result.unwrap().as_str(), expected, "{input:?}");
             let visible = !expected.is_empty() && shown.contains(expected);
             assert_eq!(visible, echo, "{shown:?}");
@@ -467,9 +545,11 @@ mod tests {
     /// The next message starts on a new line then, too.
     #[test]
     fn ctrl_d_ends_the_answer_and_its_line() {
+        let turn = prompt_turn(&|| false).unwrap();
         for echo in [false, true] {
             let timeout = Some(Duration::from_secs(10));
-            let (result, shown, restored) = answer(b"\x04", echo, timeout, &AtomicBool::new(false));
+            let waiting = AtomicBool::new(false);
+            let (result, shown, restored) = answer(&turn, b"\x04", echo, timeout, &waiting);
             assert_eq!(result.unwrap().as_str(), "");
             assert!(shown.ends_with('\n') && restored, "{shown:?}");
         }
@@ -477,22 +557,24 @@ mod tests {
 
     #[test]
     fn unanswered_and_cancelled_prompts_end_and_restore_the_mode() {
-        for (timeout, cancel) in [(100, false), (60_000, true)] {
+        for (timeout, cancel) in [(100, false), (3_600_000, true)] {
+            let turn = prompt_turn(&|| false).unwrap();
             let started = Instant::now();
             let cancelled = AtomicBool::new(cancel);
             let timeout = Some(Duration::from_millis(timeout));
-            let (result, shown, restored) = answer(b"half", false, timeout, &cancelled);
+            let (result, shown, restored) = answer(&turn, b"half", false, timeout, &cancelled);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             assert!(!shown.contains("half"), "{shown:?}");
             assert!(restored);
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(60));
         }
     }
 
     #[test]
     fn a_prompt_without_a_limit_waits_until_it_is_answered_or_cancelled() {
+        let turn = prompt_turn(&|| false).unwrap();
         let waiting = AtomicBool::new(false);
-        let (result, _, restored) = answer(b"s3cret\n", false, None, &waiting);
+        let (result, _, restored) = answer(&turn, b"s3cret\n", false, None, &waiting);
         assert_eq!(result.unwrap().as_str(), "s3cret");
         assert!(restored);
 
@@ -503,7 +585,7 @@ mod tests {
             cancel.store(true, Ordering::Relaxed);
         });
         let started = Instant::now();
-        let (result, _, restored) = answer(b"half", false, None, &cancelled);
+        let (result, _, restored) = answer(&turn, b"half", false, None, &cancelled);
         canceller.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= Duration::from_millis(500));
@@ -556,7 +638,8 @@ mod tests {
         };
         let waiting = AtomicBool::new(false);
         let timeout = Some(Duration::from_secs(10));
-        let (result, _, restored) = answer(&LINE, false, timeout, &waiting);
+        let turn = prompt_turn(&|| false).unwrap();
+        let (result, _, restored) = answer(&turn, &LINE, false, timeout, &waiting);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(restored);
     }
@@ -580,18 +663,23 @@ mod tests {
         .unwrap();
         let slave = File::from(pty.slave);
         termios::tcflow(&slave, termios::FlowArg::TCOOFF).unwrap();
+        let (started, has_started) = std::sync::mpsc::channel();
         let (ended, has_ended) = std::sync::mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&cancelled);
         std::thread::spawn(move || {
-            let result = read_answer(slave, "Code: ", false, limit, &cancel);
+            // Questions of other tests are open for as long as they take.
+            let turn = prompt_turn(&|| false).unwrap();
+            started.send(()).unwrap();
+            let result = read_answer_in(&turn, slave, "Code: ", false, limit, &cancel);
             let _ = ended.send(result.map(|_| ()));
         });
+        has_started.recv().unwrap();
         if limit.is_none() {
             std::thread::sleep(Duration::from_millis(200));
             cancelled.store(true, Ordering::Relaxed);
         }
-        let result = has_ended.recv_timeout(Duration::from_secs(10));
+        let result = has_ended.recv_timeout(Duration::from_secs(60));
         // Lets a prompt that did hang go on, for the sake of the other tests.
         drop(pty.master);
         assert_eq!(
@@ -600,11 +688,68 @@ mod tests {
         );
     }
 
+    /// The one that has the turn may have no limit.
+    #[test]
+    fn a_question_that_waits_for_its_turn_can_be_cancelled() {
+        let turn = prompt_turn(&|| false);
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        for is_confirmation in [false, true] {
+            let tty = nix::pty::openpty(None, None).unwrap();
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let (slave, limit) = (File::from(tty.slave), Duration::from_secs(3600));
+                let cancelled = AtomicBool::new(true);
+                let result = if is_confirmation {
+                    confirm(slave, "Go on? ", limit, &cancelled).map(|answer| assert!(!answer))
+                } else {
+                    read_answer(slave, "Code: ", false, None, &cancelled).map(drop)
+                };
+                let _ = ended.send((is_confirmation, result.map_err(|error| error.kind())));
+            });
+        }
+        for _ in 0..2 {
+            let result = has_ended.recv_timeout(Duration::from_secs(60));
+            let (is_confirmation, result) = result.expect("a question still waits");
+            let expected = if is_confirmation {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::TimedOut)
+            };
+            assert_eq!(result, expected);
+        }
+        drop(turn);
+    }
+
+    /// One that asks again and again must not keep the others from it.
+    #[test]
+    fn questions_come_in_the_order_of_their_callers() {
+        static LINE: Line = Line::new();
+        let first = LINE.turn(&|| false);
+        let (ask, asked) = std::sync::mpsc::channel();
+        for number in 1..=5 {
+            let ask = ask.clone();
+            std::thread::spawn(move || {
+                let turn = LINE.turn(&|| number == 3);
+                ask.send((number, turn.is_some())).unwrap();
+            });
+            // The third one leaves again.
+            let length = [1, 2, 3, 3, 4, 5][number];
+            while LINE.waiting().next <= number as u64 || LINE.waiting().numbers.len() != length {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(first);
+        let order: Vec<_> = asked.iter().take(5).collect();
+        let expected = [(3, false), (1, true), (2, true), (4, true), (5, true)];
+        assert_eq!(order, expected);
+    }
+
     #[test]
     fn invalid_utf8_is_refused_without_repeating_it() {
         let waiting = AtomicBool::new(false);
         let timeout = Some(Duration::from_secs(10));
-        let (result, _, restored) = answer(b"pw\xff\n", false, timeout, &waiting);
+        let turn = prompt_turn(&|| false).unwrap();
+        let (result, _, restored) = answer(&turn, b"pw\xff\n", false, timeout, &waiting);
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!error.to_string().contains("pw"));

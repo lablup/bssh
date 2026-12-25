@@ -19,13 +19,14 @@ use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::commands::error_format::format_connection_error;
-use crate::executor::{CtrlC, ParallelExecutor, UploadResult};
+use crate::executor::{CtrlC, ParallelExecutor, Upload, UploadEvent, UploadResult, no_result};
 use crate::node::Node;
 use crate::security::Password;
 use crate::ssh::ssh_config::diagnostic::{escape_field, escape_path};
-use crate::ssh::tokio_client::{SftpClient, SshConnectionConfigResolver};
+use crate::ssh::tokio_client::SshConnectionConfigResolver;
 use crate::ssh::{CliTtyMode, SshConfig};
 use crate::ui::OutputFormatter;
 use crate::utils::fs::{SourceFiles, format_bytes, resolve_source_files};
@@ -193,40 +194,128 @@ fn directory_modes(
     modes
 }
 
-/// Give directories that nobody could write to during the upload their modes. The
-/// nodes with the same directories have one entry.
-async fn set_final_modes(
-    params: &FileTransferParams<'_>,
-    final_modes: HashMap<Vec<(String, u32)>, Vec<Node>>,
-    ctrl_c: &mut CtrlC,
-) -> Result<()> {
-    for (directories, nodes) in final_modes {
-        let set = move |sftp: SftpClient| {
-            let directories = directories.clone();
-            async move {
-                // The inner ones first, as the others may not let them be reached
-                // afterwards.
-                for (directory, mode) in directories.iter().rev() {
-                    let set = sftp.set_mode(directory, *mode).await;
-                    set.with_context(|| {
-                        format!("Cannot set the mode of {}", escape_field(directory))
-                    })?;
+/// What is known about an upload to several hosts. It is shown in the order of the
+/// files, however far each host is.
+struct Progress {
+    nodes: Vec<Node>,
+    files: Arc<Vec<(PathBuf, String)>>,
+    events: UnboundedReceiver<(usize, UploadEvent)>,
+    /// Whether each host takes files, once it is known.
+    ready: Vec<Option<Result<()>>>,
+    /// The results of each file from each host.
+    results: Vec<Vec<Option<Result<()>>>>,
+    /// Hosts with directories that did not get their modes.
+    mode_errors: Vec<(usize, anyhow::Error)>,
+}
+
+impl Progress {
+    /// With `are_ready`, no host has to create directories first.
+    fn new(
+        nodes: Vec<Node>,
+        files: Arc<Vec<(PathBuf, String)>>,
+        events: UnboundedReceiver<(usize, UploadEvent)>,
+        are_ready: bool,
+    ) -> Self {
+        let none = || nodes.iter().map(|_| None).collect();
+        Self {
+            ready: nodes.iter().map(|_| are_ready.then_some(Ok(()))).collect(),
+            results: files.iter().map(|_| none()).collect(),
+            nodes,
+            files,
+            events,
+            mode_errors: Vec::new(),
+        }
+    }
+
+    /// Wait until `is_known`, or until all hosts are done.
+    async fn receive_until(&mut self, is_known: impl Fn(&Self) -> bool) {
+        while !is_known(self) {
+            match self.events.recv().await {
+                Some((node, UploadEvent::Ready(result))) => self.ready[node] = Some(result),
+                Some((node, UploadEvent::File(file, result))) => {
+                    self.results[file][node] = Some(result);
                 }
-                Ok(())
-            }
-        };
-        let executor = params.executor(nodes.clone());
-        let results = executor.run_sftp("uploads", set, ctrl_c).await?;
-        for (node, result) in nodes.iter().zip(results) {
-            if let Err(error) = result {
-                crate::warningln!(
-                    "Warning: the owner can write to more directories on {node} than to their sources: {}",
-                    format_connection_error(&error)
-                );
+                Some((node, UploadEvent::Modes(error))) => self.mode_errors.push((node, error)),
+                None => return,
             }
         }
     }
-    Ok(())
+
+    /// Show everything while it happens. Returns how many transfers succeeded and how
+    /// many failed.
+    async fn show(mut self) -> (usize, usize) {
+        self.receive_until(|this| this.ready.iter().all(Option::is_some))
+            .await;
+        let mut hosts = Vec::new();
+        let mut summaries = Vec::new();
+        let ready = std::mem::take(&mut self.ready);
+        for (index, (node, ready)) in self.nodes.iter().zip(ready).enumerate() {
+            match ready.unwrap_or_else(|| Err(no_result())) {
+                Ok(()) => hosts.push(index),
+                Err(error) => summaries.push(UploadResult {
+                    node: node.clone(),
+                    result: Err(error),
+                }),
+            }
+        }
+        let mut failed = summaries.len() * self.files.len();
+        let mut success = 0;
+        let count = if hosts.is_empty() {
+            0
+        } else {
+            self.files.len()
+        };
+        for file in 0..=count {
+            let next = (file < count).then(|| self.files[file].clone());
+            stdout::print_meanwhile(move || {
+                for summary in summaries {
+                    summary.print_summary();
+                }
+                if let Some((file, remote_path)) = next {
+                    print_header(&file, &remote_path);
+                }
+            })
+            .await;
+            if file == count {
+                break;
+            }
+            self.receive_until(|this| hosts.iter().all(|host| this.results[file][*host].is_some()))
+                .await;
+            summaries = Vec::new();
+            for host in &hosts {
+                let result = self.results[file][*host].take();
+                let result = result.unwrap_or_else(|| Err(no_result()));
+                *(if result.is_ok() {
+                    &mut success
+                } else {
+                    &mut failed
+                }) += 1;
+                let node = self.nodes[*host].clone();
+                summaries.push(UploadResult { node, result });
+            }
+        }
+        self.receive_until(|_| false).await;
+        self.mode_errors.sort_by_key(|(node, _)| *node);
+        for (node, error) in self.mode_errors {
+            crate::warningln!(
+                "Warning: the owner can write to more directories on {} than to their sources: {}",
+                self.nodes[node],
+                format_connection_error(&error)
+            );
+        }
+        (success, failed)
+    }
+}
+
+fn print_header(file: &Path, remote_path: &str) {
+    crate::outln!(
+        "\n{} {} {} {} {}",
+        "▶".cyan(),
+        "Uploading".cyan(),
+        escape_path(file),
+        "→".dimmed(),
+        escape_field(remote_path).green()
+    );
 }
 
 /// The directories that hold `remote_paths`, each one once.
@@ -341,94 +430,32 @@ pub async fn upload_file(
     // Covers all files, so that a press between two of them is not lost.
     let mut ctrl_c = CtrlC::listen(params.batch)?;
 
-    let mut failed_nodes = 0;
-    let mut ready_nodes = params.nodes.clone();
-    // The modes that directories get when their files are there.
-    let mut final_modes: HashMap<_, Vec<_>> = HashMap::new();
-    // One file takes care of its directory during its own login.
-    if !directories.is_empty() && (files.len() > 1 || !modes.is_empty()) {
-        let work = Arc::new((directories, modes));
-        let create = move |sftp: SftpClient| {
-            let work = Arc::clone(&work);
-            async move {
-                let (directories, modes) = &*work;
-                let mut final_modes = Vec::new();
-                for directory in directories {
-                    final_modes.extend(sftp.create_directories(directory, modes).await?);
-                }
-                Ok(final_modes)
-            }
-        };
-        let results = params
-            .executor(params.nodes.clone())
-            .run_sftp("uploads", create, &mut ctrl_c)
-            .await?;
-        ready_nodes.clear();
-        for (node, result) in params.nodes.iter().zip(results) {
-            let node = node.clone();
-            match result {
-                Ok(directories) => {
-                    if !directories.is_empty() {
-                        let nodes = final_modes.entry(directories).or_default();
-                        nodes.push(node.clone());
-                    }
-                    ready_nodes.push(node);
-                }
-                Err(error) => {
-                    failed_nodes += 1;
-                    let result = Err(error);
-                    UploadResult { node, result }.print_summary();
-                }
-            }
-        }
-    }
-    let executor = params.executor(ready_nodes.clone());
-
-    let mut total_success = 0;
-    let mut total_failed = failed_nodes * files.len();
-
-    // Upload each file
-    for (file, remote_path) in files.iter().zip(&remote_paths) {
-        if ready_nodes.is_empty() {
-            break;
-        }
-        crate::outln!(
-            "\n{} {} {} {} {}",
-            "▶".cyan(),
-            "Uploading".cyan(),
-            escape_path(file),
-            "→".dimmed(),
-            escape_field(remote_path).green()
-        );
-        let results = executor
-            .upload_file_until_interrupted(file, remote_path, &mut ctrl_c)
-            .await?;
-
-        // Print results for this file
-        for result in &results {
-            result.print_summary();
-        }
-
-        let success_count = results.iter().filter(|r| r.is_success()).count();
-        let failed_count = results.len() - success_count;
-
-        total_success += success_count;
-        total_failed += failed_count;
-    }
-    set_final_modes(&params, final_modes, &mut ctrl_c).await?;
+    // One file takes care of its directory itself.
+    let directories = if files.len() > 1 || !modes.is_empty() {
+        directories
+    } else {
+        Vec::new()
+    };
+    let are_ready = directories.is_empty();
+    let files: Arc<Vec<_>> = Arc::new(files.into_iter().zip(remote_paths).collect());
+    let hosts = params.executor(params.nodes.clone()).start_upload(Upload {
+        files: Arc::clone(&files),
+        directories,
+        modes,
+    })?;
+    let show = async |events| {
+        let (nodes, files) = (params.nodes.clone(), Arc::clone(&files));
+        Progress::new(nodes, files, events, are_ready).show().await
+    };
+    let (success, failed) = hosts.finish("uploads", &mut ctrl_c, show).await;
 
     crate::outln!(
         "{}",
-        OutputFormatter::format_transfer_summary(
-            params.nodes.len(),
-            files.len(),
-            total_success,
-            total_failed
-        )
+        OutputFormatter::format_transfer_summary(params.nodes.len(), files.len(), success, failed)
     );
     stdout::finish();
 
-    if total_failed > 0 {
+    if failed > 0 {
         std::process::exit(interruption::exit_code(1));
     }
 

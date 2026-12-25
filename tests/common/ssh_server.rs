@@ -62,6 +62,8 @@ pub struct TestServer {
     pub answer: Arc<AtomicBool>,
     /// Sent before the login.
     pub banner: Option<&'static str>,
+    /// The type of the host key.
+    pub host_key: Algorithm,
     /// The directory that clients see over SFTP as `/`.
     pub files: Option<PathBuf>,
     /// The names in every directory that clients see over SFTP. Each is a file
@@ -85,6 +87,10 @@ pub const UNSIZED: &str = "unsized.log";
 
 /// The same, with a mode that lets nobody else read it.
 pub const PRIVATE_UNSIZED: &str = "private-unsized.log";
+
+/// A file that a busy server opens only after this time.
+pub const SLOW: &str = "slow.log";
+pub const SLOW_OPEN: Duration = Duration::from_secs(12);
 
 /// Directories with the same files, whatever names a real file system allows. A
 /// client can wait for the answer to one request until it ends.
@@ -175,6 +181,9 @@ impl russh_sftp::server::Handler for Names {
         _attributes: FileAttributes,
     ) -> Result<Handle, StatusCode> {
         self.reach(OPEN_FILE).await;
+        if path.ends_with(SLOW) {
+            tokio::time::sleep(SLOW_OPEN).await;
+        }
         let handle = path.into();
         Ok(Handle { id, handle })
     }
@@ -221,6 +230,7 @@ impl Default for TestServer {
             status: 0,
             answer: Arc::default(),
             banner: None,
+            host_key: Algorithm::Ed25519,
             files: None,
             names: &[],
             users: Log::default(),
@@ -242,7 +252,8 @@ impl TestServer {
         let listener = tokio::net::TcpListener::bind((address, 0)).await?;
         let port = listener.local_addr().unwrap().port();
         let mut config = server::Config::default();
-        config.keys = vec![new_key()];
+        let key = PrivateKey::random(&mut rand::rng(), self.host_key.clone());
+        config.keys = vec![key.unwrap()];
         config.auth_rejection_time = Duration::ZERO;
         config.auth_rejection_time_initial = Some(Duration::ZERO);
         let config = Arc::new(config);

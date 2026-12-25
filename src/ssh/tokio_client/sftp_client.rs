@@ -21,7 +21,9 @@
 //! a caller-chosen depth of full-size requests outstanding instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::Config;
@@ -40,6 +42,19 @@ pub(crate) const MAX_DIRECTORY_SIZE: usize = if cfg!(test) { 1 << 20 } else { 25
 /// How many parts of a file may wait for the one before them. A server that answers
 /// each request with a few bytes, but not the first one, would fill the memory.
 const MAX_WAITING_PARTS: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+/// How much of a file may be on its way at once. All of it can be in memory if the
+/// server or the local disk is slow. The SSH channel lets a side send half of this at a
+/// time, so more would hardly make a transfer faster.
+const MAX_AHEAD: u64 = 4 << 20;
+/// The smallest request for data after a server gave less than it was asked for.
+const MIN_READ_LENGTH: usize = 32 << 10;
+/// How much of a file the first requests of an upload carry.
+const FIRST_WRITE_LENGTH: usize = 32 << 10;
+/// What a server has to do in a certain time to count as busy. This is less than one
+/// usual request for the content of a file.
+pub(super) const MIN_PROGRESS: u64 = 32 << 10;
+/// How long a handle that is no longer needed may take to close.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 /// WRITE request framing without the handle bytes: packet_len(4) + type(1) +
 /// id(4) + handle_len(4) + offset(8) + data_len(4).
 const WRITE_OVERHEAD_LENGTH: u32 = 25;
@@ -53,10 +68,32 @@ struct Negotiated {
     fsync: bool,
 }
 
+/// What the server has done for a session: the bytes of files that it has sent or
+/// taken, and [`MIN_PROGRESS`] for each other answer. Bytes on the connection do not
+/// count, because they can belong to no answer, or to one that never ends.
+#[derive(Clone, Default)]
+struct Progress(Arc<AtomicU64>);
+
+impl Progress {
+    fn add(&self, bytes: u64) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Wait for the answer to a request that is not about the content of a file.
+    async fn after<T>(&self, answer: impl Future<Output = T>) -> T {
+        let answer = answer.await;
+        self.add(MIN_PROGRESS);
+        answer
+    }
+}
+
 /// An SFTP session with pipelined file transfers.
 pub struct SftpClient {
     session: Arc<RawSftpSession>,
     negotiated: Negotiated,
+    progress: Progress,
+    /// See [`Self::patience`].
+    extra_secs: AtomicU64,
 }
 
 /// One entry returned by [`SftpClient::read_dir`], excluding `.` and `..`. The
@@ -135,7 +172,25 @@ impl SftpClient {
         Ok(Self {
             session: Arc::new(session),
             negotiated,
+            progress: Progress::default(),
+            extra_secs: AtomicU64::new(0),
         })
+    }
+
+    /// A number that grows by at least [`MIN_PROGRESS`] with each answer, or with this
+    /// many bytes of a file.
+    pub(super) fn progress(&self) -> u64 {
+        self.progress.0.load(Ordering::Relaxed)
+    }
+
+    /// How much longer than usual the server may need for its next answer.
+    pub(super) fn patience(&self) -> Duration {
+        Duration::from_secs(self.extra_secs.load(Ordering::Relaxed))
+    }
+
+    /// Set [`Self::patience`].
+    pub(super) fn set_patience(&self, extra: Duration) {
+        self.extra_secs.store(extra.as_secs(), Ordering::Relaxed);
     }
 
     /// Set the per-request response timeout in seconds.
@@ -175,9 +230,11 @@ impl SftpClient {
         mode: Option<u32>,
     ) -> SftpResult<RemoteFile> {
         let attrs = only_mode(mode);
-        let handle = self.session.open(path, flags, attrs).await?.handle;
+        let opened = self.session.open(path, flags, attrs);
+        let handle = self.progress.after(opened).await?.handle;
         Ok(RemoteFile {
             session: Arc::clone(&self.session),
+            progress: self.progress.clone(),
             handle,
             negotiated: self.negotiated,
             attrs: None,
@@ -225,13 +282,23 @@ impl SftpClient {
 
     /// The attributes of `path`, or of what it links to.
     pub async fn stat(&self, path: &str) -> SftpResult<FileAttributes> {
-        Ok(self.session.stat(path).await?.attrs)
+        Ok(self.progress.after(self.session.stat(path)).await?.attrs)
+    }
+
+    /// [`Self::stat`], or nothing if the server does not tell.
+    pub(super) async fn try_stat(&self, path: &str) -> SftpResult<Option<FileAttributes>> {
+        match self.stat(path).await {
+            Ok(attrs) => Ok(Some(attrs)),
+            Err(Error::Status(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Set the mode of `path`.
     pub async fn set_mode(&self, path: &str, mode: u32) -> SftpResult<()> {
         let attrs = only_mode(Some(mode));
-        self.session.setstat(path, attrs).await.map(|_| ())
+        let set = self.session.setstat(path, attrs);
+        self.progress.after(set).await.map(|_| ())
     }
 
     /// What `path` is, or what it links to.
@@ -255,6 +322,29 @@ impl SftpClient {
         path: &str,
         modes: &HashMap<String, u32>,
     ) -> Result<Vec<(String, u32)>, super::Error> {
+        let restricted = Mutex::default();
+        self.make_directories(path, modes, &restricted).await?;
+        let mut final_modes = Vec::new();
+        for (directory, mode) in restricted
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            let final_mode = self.final_mode(&directory, mode).await.unwrap_or(mode);
+            final_modes.push((directory, final_mode));
+        }
+        Ok(final_modes)
+    }
+
+    /// [`Self::create_directories`] that adds the directories whose owner has more
+    /// access than their mode allows to `restricted`, also if this fails. They have
+    /// their mode in `modes` there, for [`Self::restrict`].
+    pub(super) async fn make_directories(
+        &self,
+        path: &str,
+        modes: &HashMap<String, u32>,
+        restricted: &Mutex<Vec<(String, u32)>>,
+    ) -> Result<(), super::Error> {
+        let restricted = || restricted.lock().unwrap_or_else(PoisonError::into_inner);
         let mut missing = Vec::new();
         let mut current = path.trim_end_matches('/');
         // The root and the directory where the session starts always exist.
@@ -277,38 +367,56 @@ impl SftpClient {
             current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
             current = current.trim_end_matches('/');
         }
-        let mut final_modes = Vec::new();
         for (directory, is_refused) in missing.into_iter().rev() {
             let mode = modes.get(directory).map(|mode| mode & 0o777);
-            let more = mode.map_or(0, |mode| 0o300 & !mode);
+            let more = mode.map_or(0, more_for_owner);
             let attrs = only_mode(mode.map(|mode| mode | more));
-            if let Err(error) = self.session.mkdir(directory, attrs).await {
-                // Another client may have been faster. After a refusal, the
-                // upload shows whether the directory can be used.
-                if !is_refused && self.kind(directory).await.ok() != Some(RemoteKind::Directory) {
-                    return Err(super::Error::RemoteDirectory {
-                        path: directory.to_string(),
-                        reason: error.to_string(),
-                    });
+            // Before the request, because its answer may be lost.
+            if let Some(mode) = mode.filter(|_| more != 0) {
+                restricted().push((directory.to_string(), mode));
+            }
+            let made = self.session.mkdir(directory, attrs);
+            let made = self.progress.after(made).await;
+            let Err(error) = made else { continue };
+            if more != 0 && matches!(error, Error::Status(_)) {
+                restricted().pop();
+            }
+            // Another client may have been faster. After a refusal, the upload
+            // shows whether the directory can be used.
+            if !is_refused && self.kind(directory).await.ok() != Some(RemoteKind::Directory) {
+                if !matches!(error, Error::Status(_)) {
+                    return Err(error.into());
                 }
-            } else if let Some(mode) = mode
-                && more != 0
-            {
-                let attrs = self.stat(directory).await.ok();
-                let actual = attrs.and_then(|attrs| attrs.permissions);
-                let mode = actual.map_or(mode, |actual| actual & 0o7777 & !more);
-                final_modes.push((directory.to_string(), mode));
+                return Err(super::Error::RemoteDirectory {
+                    path: directory.to_string(),
+                    reason: error.to_string(),
+                });
             }
         }
-        Ok(final_modes)
+        Ok(())
+    }
+
+    /// What is left of the mode of `directory` without the access that its owner has
+    /// only during the upload. `mode` is the one of its source.
+    async fn final_mode(&self, directory: &str, mode: u32) -> SftpResult<u32> {
+        let actual = self.stat(directory).await?.permissions;
+        Ok(actual.map_or(mode, |actual| actual & 0o7777 & !more_for_owner(mode)))
+    }
+
+    /// Give a directory of [`Self::make_directories`] its final mode.
+    pub(super) async fn restrict(&self, directory: &str, mode: u32) -> SftpResult<()> {
+        let mode = match self.final_mode(directory, mode).await {
+            // The server may allow the change and not this.
+            Err(Error::Status(_)) => mode,
+            mode => mode?,
+        };
+        self.set_mode(directory, mode).await
     }
 
     /// Create a remote directory.
     pub async fn create_dir(&self, path: impl Into<String>) -> SftpResult<()> {
-        self.session
-            .mkdir(path, FileAttributes::empty())
-            .await
-            .map(|_| ())
+        let made = self.session.mkdir(path, FileAttributes::empty());
+        self.progress.after(made).await.map(|_| ())
     }
 
     /// List a remote directory, excluding `.` and `..`.
@@ -317,11 +425,12 @@ impl SftpClient {
     /// caller that joins it to a local directory would leave that directory. Also
     /// fails if the list has no end.
     pub async fn read_dir(&self, path: impl Into<String>) -> SftpResult<Vec<DirEntry>> {
-        let handle = self.session.opendir(path).await?.handle;
+        let opened = self.session.opendir(path);
+        let handle = self.progress.after(opened).await?.handle;
         let mut entries = Vec::new();
         let mut size = 0;
         let listing = loop {
-            match self.session.readdir(&handle).await {
+            match self.progress.after(self.session.readdir(&handle)).await {
                 // OpenSSH takes this as the end too.
                 Ok(name) if name.files.is_empty() => break Ok(entries),
                 Ok(name) => {
@@ -346,7 +455,7 @@ impl SftpClient {
                 Err(error) => break Err(error),
             }
         };
-        let closed = self.session.close(handle).await;
+        let closed = self.progress.after(self.session.close(handle)).await;
         let entries = listing?;
         closed?;
         if let Some(entry) = entries.iter().find(|entry| !is_component(&entry.name)) {
@@ -362,6 +471,11 @@ impl SftpClient {
     pub async fn close(&self) -> SftpResult<()> {
         self.session.close_session()
     }
+}
+
+/// The access of the owner that an upload into a directory with `mode` lacks.
+fn more_for_owner(mode: u32) -> u32 {
+    0o300 & !mode
 }
 
 /// Attributes for a request that sets nothing but the mode.
@@ -382,6 +496,7 @@ fn is_component(name: &str) -> bool {
 /// reply. A handle dropped without it is closed in the background.
 pub struct RemoteFile {
     session: Arc<RawSftpSession>,
+    progress: Progress,
     handle: SftpHandle,
     negotiated: Negotiated,
     /// The answer to [`Self::stat`], until the content is read.
@@ -393,7 +508,8 @@ pub struct RemoteFile {
 impl RemoteFile {
     /// The attributes of this file, whatever its path stands for by now.
     pub async fn stat(&mut self) -> SftpResult<&FileAttributes> {
-        let attrs = self.session.fstat(&self.handle).await?.attrs;
+        let answer = self.session.fstat(&self.handle);
+        let attrs = self.progress.after(answer).await?.attrs;
         Ok(self.attrs.insert(attrs))
     }
 
@@ -484,10 +600,15 @@ impl RemoteFile {
     /// [`RawSftpSession::write_nowait`], so the data is copied once, into the
     /// outgoing frame. A slice longer than one request is split.
     ///
-    /// At most `max_inflight` acknowledgements are outstanding. When the window
-    /// is full the oldest one is awaited before the reader is polled again,
-    /// so a slow server throttles the upload instead of letting requests pile
-    /// up. The first failed acknowledgement, in request order, is returned.
+    /// At most `max_inflight` acknowledgements for [`MAX_AHEAD`] bytes are
+    /// outstanding. When the window is full the oldest one is awaited before the
+    /// reader is polled again, so a slow server throttles the upload instead of
+    /// letting requests pile up.
+    ///
+    /// A request holds what the server takes in about a second. The answers show
+    /// that it is there, and would be too rare on a slow connection otherwise.
+    ///
+    /// The first failed acknowledgement, in request order, is returned.
     pub async fn write_all_pipelined_buf<R>(
         &mut self,
         reader: &mut R,
@@ -502,17 +623,24 @@ impl RemoteFile {
             ));
         }
 
-        let chunk_size = self.effective_write_len()?;
+        let largest = self.effective_write_len()?;
+        let mut chunk_size = largest.min(FIRST_WRITE_LENGTH);
 
+        let start = Instant::now();
         let mut total: u64 = 0;
+        let mut acknowledged: u64 = 0;
         let mut offset = self.pos;
-        let mut in_flight: VecDeque<PendingWrite> = VecDeque::new();
+        let mut in_flight: VecDeque<(PendingWrite, u64)> = VecDeque::new();
 
         loop {
-            if in_flight.len() >= max_inflight
-                && let Some(oldest) = in_flight.pop_front()
-            {
+            let is_full = in_flight.len() >= max_inflight
+                || total - acknowledged + chunk_size as u64 > MAX_AHEAD;
+            if is_full && let Some((oldest, count)) = in_flight.pop_front() {
                 oldest.await?;
+                self.progress.add(count);
+                acknowledged += count;
+                let in_a_second = acknowledged as f64 / start.elapsed().as_secs_f64();
+                chunk_size = largest.min(FIRST_WRITE_LENGTH.max(in_a_second as usize));
                 continue;
             }
 
@@ -525,14 +653,15 @@ impl RemoteFile {
                 .session
                 .write_nowait(self.handle.as_bytes(), offset, &buf[..n])?;
             reader.consume(n);
-            in_flight.push_back(pending);
+            in_flight.push_back((pending, n as u64));
 
             offset += n as u64;
             total += n as u64;
         }
 
-        while let Some(pending) = in_flight.pop_front() {
+        while let Some((pending, count)) = in_flight.pop_front() {
             pending.await?;
+            self.progress.add(count);
         }
 
         self.pos = offset;
@@ -549,7 +678,9 @@ impl RemoteFile {
     /// avoid speculative reads beyond EOF, and an empty reply before it is an
     /// error. Files such as those in `/proc` have a size of zero in spite of their
     /// content, so without a size the transfer goes on until EOF. A short read is
-    /// always retried for the missing range.
+    /// always retried for the missing range, and later requests are as short.
+    ///
+    /// At most [`MAX_AHEAD`] bytes are asked for ahead of the writer.
     ///
     /// Returns the number of bytes streamed and advances the file position.
     pub async fn read_to_writer_pipelined<W>(
@@ -566,7 +697,7 @@ impl RemoteFile {
             ));
         }
 
-        let chunk_size = self.effective_read_len()?;
+        let mut chunk_size = self.effective_read_len()?;
         if self.attrs.is_none() {
             let _ = self.stat().await;
         }
@@ -598,6 +729,8 @@ impl RemoteFile {
         loop {
             while !eof
                 && in_flight.len() + pending.len() < window
+                && (in_flight.is_empty()
+                    || next_offset - next_to_write + chunk_size as u64 <= MAX_AHEAD)
                 && file_end.is_none_or(|end| next_offset < end)
             {
                 let session = Arc::clone(&self.session);
@@ -636,6 +769,7 @@ impl RemoteFile {
                                 data.len()
                             )));
                         }
+                        self.progress.add(data.len() as u64);
                         window = max_inflight.min(window.saturating_mul(2));
                         // This is at most `len`, as checked above.
                         let missing = len - data.len() as u32;
@@ -643,6 +777,7 @@ impl RemoteFile {
                             let session = Arc::clone(&self.session);
                             let handle = self.handle.clone();
                             in_flight.push(read_request(session, handle, got_end, missing));
+                            chunk_size = chunk_size.min(data.len().max(MIN_READ_LENGTH));
                         }
 
                         pending.insert(off, data);
@@ -683,13 +818,15 @@ impl RemoteFile {
         if !self.negotiated.fsync {
             return Ok(());
         }
-        self.session.fsync(&self.handle).await.map(|_| ())
+        let synced = self.session.fsync(&self.handle);
+        self.progress.after(synced).await.map(|_| ())
     }
 
     /// Close the handle and wait for the server to confirm it.
     pub async fn close(mut self) -> SftpResult<()> {
         self.closed = true;
-        self.session.close(&self.handle).await.map(|_| ())
+        let closed = self.session.close(&self.handle);
+        self.progress.after(closed).await.map(|_| ())
     }
 }
 
@@ -703,7 +840,8 @@ impl Drop for RemoteFile {
             let session = Arc::clone(&self.session);
             let handle = std::mem::take(&mut self.handle);
             runtime.spawn(async move {
-                let _ = session.close(handle).await;
+                // Without a limit, a server that does not answer keeps the session.
+                let _ = tokio::time::timeout(CLOSE_LIMIT, session.close(handle)).await;
             });
         }
     }

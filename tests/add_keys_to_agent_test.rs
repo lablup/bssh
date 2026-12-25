@@ -529,7 +529,7 @@ impl Workspace {
         command
             .stdin(pty.slave.try_clone().unwrap())
             .stdout(pty.slave.try_clone().unwrap())
-            .stderr(pty.slave);
+            .stderr(pty.slave.try_clone().unwrap());
         // SAFETY: both calls are async-signal-safe; stdin is the terminal.
         unsafe {
             command.pre_exec(|| {
@@ -541,12 +541,15 @@ impl Workspace {
             });
         }
         let mut child = command.spawn().unwrap();
-        // The parent must not keep the slave open, or reads never end.
+        // Reads only end when nobody has the slave open.
         drop(command);
+        // But until the program has ended, somebody else must. On macOS, the last
+        // output of any program is lost now and then if it is the only one.
+        let slave = pty.slave;
 
         let transcript = Arc::new(Mutex::new(String::new()));
         let output = Arc::clone(&transcript);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut terminal = fs::File::from(pty.master);
             let mut buffer = [0; 1024];
             let mut answered = false;
@@ -574,7 +577,11 @@ impl Workspace {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(slave);
+        let ended = Instant::now();
+        while !reader.is_finished() && ended.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let output = transcript.lock().unwrap().clone();
         (status.success(), output)
     }

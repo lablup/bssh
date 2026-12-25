@@ -28,6 +28,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat};
@@ -46,55 +47,65 @@ pub(super) fn at_path<E: Into<Error>>(path: impl ToString) -> impl FnOnce(E) -> 
 /// The files and directories that a download has made, by the number that the
 /// file system gave them, with their remote paths. It finds two remote names that
 /// are one local name, whatever the rules of the file system are.
+///
+/// Each has the number of the step that made it, which may run twice.
 #[derive(Default)]
-pub(crate) struct Created(HashMap<(u64, u64), String>);
+pub(crate) struct Created(HashMap<(u64, u64), (String, usize)>);
 
 impl Created {
-    /// Fail if `local_path` exists because of another remote path.
-    pub(crate) async fn check(&self, local_path: &Path, remote_path: &str) -> Result<(), Error> {
-        let Ok(metadata) = tokio::fs::symlink_metadata(local_path).await else {
-            return Ok(());
-        };
-        self.check_id((metadata.dev(), metadata.ino()), remote_path)
-    }
-
-    pub(crate) async fn add(&mut self, local_path: &Path, remote_path: &str) -> Result<(), Error> {
-        let metadata = tokio::fs::symlink_metadata(local_path).await?;
-        let id = (metadata.dev(), metadata.ino());
-        self.0.insert(id, remote_path.to_string());
-        Ok(())
-    }
-
-    fn check_id(&self, id: (u64, u64), remote_path: &str) -> Result<(), Error> {
+    /// Fail if the open file or directory exists because of another step.
+    fn check_and_add(
+        &mut self,
+        found: &Found,
+        remote_path: &str,
+        step: usize,
+    ) -> Result<(), Error> {
+        let id = (found.metadata.dev(), found.metadata.ino());
         match self.0.get(&id) {
-            Some(first) => Err(Error::SameLocalName {
-                first: first.clone(),
-                second: remote_path.to_string(),
-            }),
-            None => Ok(()),
+            // A new one can have the number of one that somebody has removed.
+            Some((first, first_step)) if !found.is_new && *first_step != step => {
+                Err(Error::SameLocalName {
+                    first: first.clone(),
+                    second: remote_path.to_string(),
+                })
+            }
+            _ => {
+                self.0.insert(id, (remote_path.to_string(), step));
+                Ok(())
+            }
         }
-    }
-
-    /// Both steps for an open file or directory.
-    fn check_and_add(&mut self, metadata: &Metadata, remote_path: &str) -> Result<(), Error> {
-        let id = (metadata.dev(), metadata.ino());
-        self.check_id(id, remote_path)?;
-        self.0.insert(id, remote_path.to_string());
-        Ok(())
     }
 }
 
-/// Open the local file `path` for the content of a remote file with the mode
-/// `source_mode`, if the server tells it.
-pub(super) fn create_file(path: &Path, source_mode: Option<u32>) -> Result<File, Error> {
-    let (file, metadata) = open_file(AT_FDCWD, path.as_os_str(), path, source_mode)?;
-    empty(file, &metadata, path)
+/// What a step has found at the path of a file or directory.
+struct Found {
+    metadata: Metadata,
+    /// Whether the step has made it.
+    is_new: bool,
+}
+
+/// Open the local file `path` for the content of the remote file `remote_path` with
+/// the mode `source_mode`, if the server tells it.
+pub(super) fn create_file(
+    path: &Path,
+    source_mode: Option<u32>,
+    created: &Mutex<Created>,
+    remote_path: &str,
+    step: usize,
+) -> Result<File, Error> {
+    let (file, found) = open_file(AT_FDCWD, path.as_os_str(), path, source_mode)?;
+    // Before the content of another remote file is gone.
+    created
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .check_and_add(&found, remote_path, step)?;
+    empty(file, &found, path)
 }
 
 /// Remove the content of `file`.
-fn empty(file: File, metadata: &Metadata, shown: &Path) -> Result<File, Error> {
+fn empty(file: File, found: &Found, shown: &Path) -> Result<File, Error> {
     // Most files are new.
-    if metadata.len() > 0 {
+    if found.metadata.len() > 0 {
         file.set_len(0).map_err(at_path(shown.display()))?;
     }
     Ok(file)
@@ -130,8 +141,9 @@ impl LocalTree {
             std::fs::create_dir_all(parent).map_err(at_path(parent.display()))?;
         }
         let mut created = Created::default();
-        let (root, final_mode) = make_directory(AT_FDCWD, path.as_os_str(), &path, source_mode)?;
-        created.check_and_add(&root.metadata()?, remote_path)?;
+        let (root, found, final_mode) =
+            make_directory(AT_FDCWD, path.as_os_str(), &path, source_mode)?;
+        created.check_and_add(&found, remote_path, 0)?;
         let current = root.try_clone()?;
         Ok(Self {
             path,
@@ -164,36 +176,39 @@ impl LocalTree {
     }
 
     /// Create a directory in the current one, and return its path below the root.
+    /// `step` is a number above 0 that no other entry of the tree has.
     pub(super) fn create_directory(
         &mut self,
         name: &OsStr,
         source_mode: Option<u32>,
         remote_path: &str,
+        step: usize,
     ) -> Result<PathBuf, Error> {
         let (parent, relative) = &self.current;
         let relative = relative.join(name);
         let shown = self.path.join(&relative);
-        let (directory, final_mode) = make_directory(parent.as_fd(), name, &shown, source_mode)?;
-        self.created
-            .check_and_add(&directory.metadata()?, remote_path)?;
+        let (_, found, final_mode) = make_directory(parent.as_fd(), name, &shown, source_mode)?;
+        self.created.check_and_add(&found, remote_path, step)?;
         self.final_modes
             .extend(final_mode.map(|mode| (relative.clone(), mode)));
         Ok(relative)
     }
 
-    /// [`create_file`] in the current directory.
+    /// [`create_file`] in the current directory. This can be repeated with the
+    /// same `step`.
     pub(super) fn create_file(
         &mut self,
         name: &OsStr,
         source_mode: Option<u32>,
         remote_path: &str,
+        step: usize,
     ) -> Result<File, Error> {
         let (parent, relative) = &self.current;
         let shown = self.path.join(relative).join(name);
-        let (file, metadata) = open_file(parent.as_fd(), name, &shown, source_mode)?;
+        let (file, found) = open_file(parent.as_fd(), name, &shown, source_mode)?;
         // Before the content of another remote file is gone.
-        self.created.check_and_add(&metadata, remote_path)?;
-        empty(file, &metadata, &shown)
+        self.created.check_and_add(&found, remote_path, step)?;
+        empty(file, &found, &shown)
     }
 
     /// Take away the access that directories had only until all is in them.
@@ -258,17 +273,20 @@ fn open_file(
     name: &OsStr,
     shown: &Path,
     source_mode: Option<u32>,
-) -> Result<(File, Metadata), Error> {
+) -> Result<(File, Found), Error> {
     // The owner can write to it, or the next download would fail.
     let mode = source_mode.map_or(0o666, |mode| mode & 0o777) | 0o200;
     // Without waiting for the reader of a pipe.
     let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NONBLOCK;
-    let file = open(directory, name, shown, flags, mode)?;
+    let new = open(directory, name, shown, flags | OFlag::O_EXCL, mode);
+    let is_new = new.is_ok();
+    // Also if there is no new one because of an error, which comes again.
+    let file = new.or_else(|_| open(directory, name, shown, flags, mode))?;
     let metadata = file.metadata().map_err(at_path(shown.display()))?;
     if !metadata.is_file() {
         return Err(Error::NotRegularFile(shown.display().to_string()));
     }
-    Ok((file, metadata))
+    Ok((file, Found { metadata, is_new }))
 }
 
 fn open_directory(directory: BorrowedFd<'_>, name: &OsStr, shown: &Path) -> Result<File, Error> {
@@ -278,13 +296,13 @@ fn open_directory(directory: BorrowedFd<'_>, name: &OsStr, shown: &Path) -> Resu
 
 /// Create the directory `name` if it does not exist, and open it. The owner has all
 /// access to a new one until the transfer ends. If its source does not allow that,
-/// the second value is the mode for the end.
+/// the last value is the mode for the end.
 fn make_directory(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     shown: &Path,
     source_mode: Option<u32>,
-) -> Result<(File, Option<u32>), Error> {
+) -> Result<(File, Found, Option<u32>), Error> {
     let mode = source_mode.map_or(0o777, |mode| mode & 0o777);
     let is_new = match mkdirat(parent, name, mode_of(mode | 0o700)) {
         Ok(()) => true,
@@ -293,14 +311,12 @@ fn make_directory(
         Err(error) => return Err(at_path(shown.display())(io::Error::from(error))),
     };
     let directory = open_directory(parent, name, shown)?;
-    let missing = 0o700 & !mode;
-    if !is_new || missing == 0 {
-        return Ok((directory, None));
-    }
     let metadata = directory.metadata().map_err(at_path(shown.display()))?;
+    let missing = 0o700 & !mode;
     // The umask has been applied already.
-    let final_mode = metadata.permissions().mode() & 0o7777 & !missing;
-    Ok((directory, Some(final_mode)))
+    let final_mode =
+        (is_new && missing != 0).then(|| metadata.permissions().mode() & 0o7777 & !missing);
+    Ok((directory, Found { metadata, is_new }, final_mode))
 }
 
 #[cfg(test)]
@@ -317,11 +333,11 @@ mod tests {
         let mut tree = LocalTree::new(&path, Some(0o755), "/tree").unwrap();
         let sub = OsStr::new("sub");
         let sub = tree
-            .create_directory(sub, Some(0o555), "/tree/sub")
+            .create_directory(sub, Some(0o555), "/tree/sub", 1)
             .unwrap();
         tree.enter(&sub).unwrap();
         let inner = OsStr::new("inner");
-        let inner = tree.create_directory(inner, None, "/tree/sub/inner");
+        let inner = tree.create_directory(inner, None, "/tree/sub/inner", 2);
         let inner = inner.unwrap();
 
         std::fs::rename(path.join("sub"), path.join("moved")).unwrap();
@@ -336,7 +352,7 @@ mod tests {
 
         // What was opened before stays the directory of the tree.
         let file = OsStr::new("file");
-        tree.create_file(file, None, "/tree/sub/file").unwrap();
+        tree.create_file(file, None, "/tree/sub/file", 3).unwrap();
         assert!(path.join("moved/file").exists());
         assert!(!other.join("file").exists());
     }
@@ -347,7 +363,7 @@ mod tests {
         let path = work.path().join("tree");
         let mut tree = LocalTree::new(&path, Some(0o500), "/tree").unwrap();
         let name = OsStr::new("sub");
-        tree.create_directory(name, Some(0o400), "/tree/sub")
+        tree.create_directory(name, Some(0o400), "/tree/sub", 1)
             .unwrap();
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&path), mode(&path.join("sub"))), (0o700, 0o700));
@@ -357,17 +373,50 @@ mod tests {
         std::fs::set_permissions(&path, mode).unwrap();
     }
 
+    /// Somebody may take the files away while the rest is on its way, and the file
+    /// system may give their numbers to new ones.
+    #[test]
+    fn a_new_file_is_not_mistaken_for_one_that_is_gone() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("tree");
+        let mut tree = LocalTree::new(&path, None, "/tree").unwrap();
+        let single = Mutex::default();
+        for step in 1..200 {
+            let (name, remote) = (format!("{step}"), format!("/tree/{step}"));
+            let is_directory = step % 3 == 0;
+            if is_directory {
+                let made = tree.create_directory(name.as_ref(), None, &remote, step);
+                made.unwrap();
+                std::fs::remove_dir(path.join(&name)).unwrap();
+                continue;
+            }
+            let file = if step % 3 == 1 {
+                tree.create_file(name.as_ref(), None, &remote, step)
+            } else {
+                create_file(&path.join(&name), None, &single, &remote, step)
+            };
+            drop(file.unwrap());
+            std::fs::remove_file(path.join(&name)).unwrap();
+        }
+    }
+
     #[test]
     fn two_names_for_one_file_are_noticed_before_it_is_changed() {
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("tree");
         let mut tree = LocalTree::new(&path, None, "/tree").unwrap();
-        let mut create = |name: &str, remote: &str| tree.create_file(name.as_ref(), None, remote);
-        create("first", "/tree/first").unwrap();
+        let mut create = |name: &str, remote: &str, step| {
+            let file = tree.create_file(name.as_ref(), None, remote, step);
+            file.map(|_| ())
+        };
+        create("first", "/tree/first", 1).unwrap();
+        std::fs::write(path.join("first"), "part").unwrap();
+        // Again after the connection was lost.
+        create("first", "/tree/first", 1).unwrap();
         std::fs::write(path.join("first"), "text").unwrap();
         // One file with two names, as `a` and `A` are on some file systems.
         std::fs::hard_link(path.join("first"), path.join("second")).unwrap();
-        let error = create("second", "/tree/second").unwrap_err().to_string();
+        let error = create("second", "/tree/second", 2).unwrap_err().to_string();
         assert!(error.contains("/tree/first and /tree/second"), "{error}");
         assert_eq!(std::fs::read_to_string(path.join("first")).unwrap(), "text");
     }

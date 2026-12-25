@@ -23,7 +23,7 @@
 
 use std::fs::File;
 use std::io::Read as _;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
@@ -49,6 +49,9 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 struct OnTerminal {
     child: Child,
     master: Option<File>,
+    /// On macOS, the last output of any program is lost now and then if nobody
+    /// else has its terminal open.
+    _slave: OwnedFd,
     home: TempDir,
 }
 
@@ -110,6 +113,7 @@ fn spawn(
     OnTerminal {
         child,
         master: Some(File::from(pty.master)),
+        _slave: pty.slave,
         home,
     }
 }

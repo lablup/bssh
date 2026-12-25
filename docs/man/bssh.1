@@ -888,7 +888,11 @@ DESTINATION is a directory if it ends with /, if several files are uploaded, or 
 Missing directories are created. If one cannot be created, nothing is uploaded to this host.
 Two files with the same target are an error before the first upload.
 In a directory, symbolic links and special files are left out, and a warning has their number. Empty directories are copied.
-A new file or directory has the mode of its source, less what the umask of the server takes away, and without the setuid, setgid and sticky bits. One that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR. Directories without write permission get their modes after the last file, with one more login.
+A new file or directory has the mode of its source, less what the umask of the server takes away, and without the setuid, setgid and sticky bits. One that exists keeps its mode. This is as with \fBscp\fR without \fB-p\fR. Directories without write permission get their modes after the last file, also if a file failed.
+.br
+Each host gets one connection for all files, and the hosts do not wait for each other. The results are shown in the order of the files. An error of one file does not end the others. See
+.B Lost Connections in Transfers
+in NOTES.
 Uses SFTP protocol for secure file transfer with progress indicators.
 .RE
 
@@ -911,7 +915,7 @@ A new file or directory has the mode of its source, less what the umask takes aw
 .PP
 A local link in the place of a file or directory is an error, and nothing is written to what it leads to. DESTINATION, and the directories above it, can be links.
 .PP
-The first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
+Each host gets one connection for the search and all files. An error of one file that matches a pattern does not end the others. With \fB-r\fR, the first error in a directory ends its download from this host, and the message has the path. The file that was in transfer can stay incomplete, so look at the exit status before you use the files.
 .PP
 A pattern may hold *, ? and [...], and is resolved on the first host; a backslash takes the next character literally, and a leading ~/ is the home directory.
 Quote it to keep the local shell from expanding it.
@@ -3260,6 +3264,17 @@ in OpenSSH, which refuses some from 10 on by default) or from one address (50 wi
 because each host has its own connection to the jump host. Use a lower
 .B \-\-parallel
 then.
+
+.SS Lost Connections in Transfers
+If
+.B upload
+or
+.B download
+loses the connection to a host, bssh connects again once, with a warning, and goes on with the file that was interrupted, which it transfers from its start. This is a new login, which can ask for a password or a code again. It goes to the same address as the first one, also if the name has others. If it fails, if the server has another host key, or if the connection is lost again, the rest of the files from this host are errors. An upload is an error as well, and not repeated, if the connection fell silent before the server had opened the file, because the request that empties the file could still arrive.
+.PP
+Slow connections and servers have as much time as they need, and there is no limit for the whole transfer. After 10 seconds without data, bssh asks the server whether it is there. If it does not answer within 30 seconds, the connection is lost. If it does, but does nothing for the file for 5 minutes, or sends or takes less than 32 KB of it in this time, this file is an error, and after three such files in a row, so is the rest of the files from this host. At the end of a large upload, there is more time to write it to the disk.
+.PP
+A transfer is an error if the file becomes shorter while it is read. An incomplete file can remain after an error, so look at the exit status before you use the files.
 
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.

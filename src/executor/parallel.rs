@@ -14,12 +14,11 @@
 
 //! Core parallel executor implementation.
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use futures::future::join_all;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use crate::commands::error_format::format_connection_error;
@@ -28,25 +27,22 @@ use crate::node::Node;
 use crate::pty::SilentTerminal;
 use crate::security::{Password, SudoPassword};
 use crate::ssh::known_hosts::StrictHostKeyChecking;
-use crate::ssh::tokio_client::local_files::Created;
 use crate::ssh::tokio_client::{
-    AddressFamily, CommandOutput, SftpClient, SshConnectionConfig, SshConnectionConfigResolver,
+    AddressFamily, CommandOutput, SshConnectionConfig, SshConnectionConfigResolver,
 };
 use crate::ssh::{CliTtyMode, SessionPolicy, SshConfig};
-use crate::utils::output::local_names;
 use crate::utils::progress::new_multi_progress;
 
-use super::connection_manager::{ExecutionConfig, connect_for_transfer};
+use super::connection_manager::ExecutionConfig;
 use super::ctrl_c::{self, CtrlC, Jobs};
 use super::execution_strategy::{
-    create_progress_style, download_file_task, execute_command_task, setup_download_progress_bar,
-    setup_progress_bar, short_error, upload_file_task,
+    create_progress_style, execute_command_task, setup_progress_bar, short_error, upload_file_task,
 };
 use super::output_handlers::{AbortOnDrop, prepare_output_dir};
 use super::output_mode::OutputMode;
 use super::output_writer::{OutputWriter, WhenClosed};
 use super::rank_detector::RankDetector;
-use super::result_types::{DownloadResult, ExecutionResult, UploadResult};
+use super::result_types::{ExecutionResult, UploadResult};
 
 /// Parallel executor for running commands across multiple nodes.
 pub struct ParallelExecutor {
@@ -84,22 +80,6 @@ async fn report_stream_exit_status(
     if let Ok(exit_status) = result {
         let _ = sender.send(CommandOutput::ExitCode(*exit_status)).await;
     }
-}
-
-/// How long work in an SFTP session may take that transfers no file.
-const SFTP_WORK_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// The names of the local files for each of `remote_paths` from each of `nodes`.
-pub(crate) fn local_names_of(nodes: &[Node], remote_paths: &[String]) -> Vec<Vec<String>> {
-    let names: Vec<_> = remote_paths
-        .iter()
-        .map(|path| {
-            let name = Path::new(path).file_name();
-            name.map_or("download".into(), |name| name.to_string_lossy())
-        })
-        .collect();
-    let names: Vec<_> = names.iter().map(|name| name.as_ref()).collect();
-    local_names(nodes, &names)
 }
 
 impl ParallelExecutor {
@@ -662,17 +642,20 @@ impl ParallelExecutor {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<Vec<UploadResult>> {
+        if !local_path.is_file() {
+            return self.upload_directory(local_path, remote_path).await;
+        }
         self.upload_file_until_interrupted(local_path, remote_path, &mut CtrlC::listen(self.batch)?)
             .await
     }
 
-    /// [`Self::upload_file`] as one of several steps that share a listener.
-    pub(crate) async fn upload_file_until_interrupted(
+    /// [`Self::upload_file`] for a directory, or for a path that does not exist.
+    async fn upload_directory(
         &self,
         local_path: &Path,
         remote_path: &str,
-        ctrl_c: &mut CtrlC,
     ) -> Result<Vec<UploadResult>> {
+        let mut ctrl_c = CtrlC::listen(self.batch)?;
         let semaphore = Arc::new(Semaphore::new(self.max_parallel));
         let multi_progress = new_multi_progress();
         let style = create_progress_style()?;
@@ -721,175 +704,6 @@ impl ParallelExecutor {
         let jobs = Jobs::new("uploads", &tasks);
         let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
         self.collect_upload_results(results)
-    }
-
-    /// Download a file from all nodes in parallel.
-    pub async fn download_file(
-        &self,
-        remote_path: &str,
-        local_dir: &Path,
-    ) -> Result<Vec<DownloadResult>> {
-        self.download_files(vec![remote_path.to_string()], local_dir)
-            .await
-    }
-
-    /// Download multiple files from all nodes.
-    pub async fn download_files(
-        &self,
-        remote_paths: Vec<String>,
-        local_dir: &Path,
-    ) -> Result<Vec<DownloadResult>> {
-        self.download_files_until_interrupted(
-            remote_paths,
-            local_dir,
-            &mut CtrlC::listen(self.batch)?,
-        )
-        .await
-    }
-
-    /// [`Self::download_files`] as one of several steps that share a listener.
-    pub(crate) async fn download_files_until_interrupted(
-        &self,
-        remote_paths: Vec<String>,
-        local_dir: &Path,
-        ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<DownloadResult>> {
-        // Known for all hosts and files before the first one is written, so that
-        // no two of them get the same name.
-        let local_names = local_names_of(&self.nodes, &remote_paths);
-        let mut created = Created::default();
-        let mut all_results = Vec::new();
-        for (index, remote_path) in remote_paths.iter().enumerate() {
-            let mut targets = Vec::new();
-            for (node, names) in self.nodes.iter().zip(&local_names) {
-                let node = node.clone();
-                let local_path = local_dir.join(&names[index]);
-                // Two names can still be one name for the file system.
-                match created.check(&local_path, remote_path).await {
-                    Ok(()) => targets.push((node, local_path)),
-                    Err(error) => all_results.push(DownloadResult {
-                        node,
-                        result: Err(error.into()),
-                    }),
-                }
-            }
-            for result in self.download_file_to(remote_path, targets, ctrl_c).await? {
-                if let Ok(local_path) = &result.result {
-                    created.add(local_path, remote_path).await?;
-                }
-                all_results.push(result);
-            }
-        }
-        Ok(all_results)
-    }
-
-    /// Download `remote_path` from each node of `targets` to the path with it.
-    pub(crate) async fn download_file_to(
-        &self,
-        remote_path: &str,
-        targets: Vec<(Node, PathBuf)>,
-        ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<DownloadResult>> {
-        let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let multi_progress = new_multi_progress();
-        let style = create_progress_style()?;
-
-        let nodes: Vec<_> = targets.iter().map(|(node, _)| node.clone()).collect();
-        let tasks: Vec<_> = nodes
-            .iter()
-            .zip(targets)
-            .map(|(node, (_, local_path))| {
-                let pb =
-                    setup_download_progress_bar(&multi_progress, node, style.clone(), remote_path);
-                tokio::spawn(download_file_task(
-                    node.clone(),
-                    remote_path.to_string(),
-                    local_path,
-                    self.key_path.clone(),
-                    self.strict_mode,
-                    self.use_agent,
-                    self.use_password,
-                    self.jump_hosts.clone(),
-                    self.connect_timeout,
-                    self.ssh_config.clone(),
-                    self.ssh_password.clone(),
-                    self.connection_config_for_node(node),
-                    self.ssh_connection_config_resolver.clone(),
-                    Arc::clone(&semaphore),
-                    pb,
-                ))
-            })
-            .collect();
-
-        let jobs = Jobs::new("downloads", &tasks);
-        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
-        Ok(collect_download_results(nodes, results))
-    }
-
-    /// Run `work` in an SFTP session on every node, and return what it returns, in
-    /// the order of the nodes. `what` is a plural noun for messages.
-    pub(crate) async fn run_sftp<T, F, W>(
-        &self,
-        what: &'static str,
-        work: F,
-        ctrl_c: &mut CtrlC,
-    ) -> Result<Vec<Result<T>>>
-    where
-        T: Send + 'static,
-        F: Fn(SftpClient) -> W + Clone + Send + Sync + 'static,
-        W: Future<Output = Result<T>> + Send,
-    {
-        let semaphore = Arc::new(Semaphore::new(self.max_parallel));
-        let tasks: Vec<_> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                let node = node.clone();
-                let key_path = self.key_path.clone();
-                let strict_mode = self.strict_mode;
-                let use_agent = self.use_agent;
-                let use_password = self.use_password;
-                let jump_hosts = self.jump_hosts.clone();
-                let connect_timeout = self.connect_timeout;
-                let ssh_config = self.ssh_config.clone();
-                let ssh_password = self.ssh_password.clone();
-                let connection_config = self.connection_config_for_node(&node);
-                let resolver = self.ssh_connection_config_resolver.clone();
-                let semaphore = Arc::clone(&semaphore);
-                let work = work.clone();
-                tokio::spawn(async move {
-                    let _permit = semaphore.acquire().await?;
-                    let client = connect_for_transfer(
-                        &node,
-                        key_path.as_deref(),
-                        strict_mode,
-                        use_agent,
-                        use_password,
-                        jump_hosts.as_deref(),
-                        connect_timeout,
-                        ssh_config.as_ref(),
-                        ssh_password,
-                        &connection_config,
-                        &resolver,
-                    )
-                    .await?;
-                    let session = async { work(client.open_sftp().await?).await };
-                    let result = tokio::time::timeout(SFTP_WORK_TIMEOUT, session).await;
-                    client.flush_hostkey_updates().await;
-                    result.context("The server did not answer within 5 minutes")?
-                })
-            })
-            .collect();
-
-        let jobs = Jobs::new(what, &tasks);
-        let results = ctrl_c.wait_for(join_all(tasks), &jobs).await;
-        Ok(results
-            .into_iter()
-            .map(|result| {
-                result
-                    .unwrap_or_else(|error| Err(anyhow::anyhow!("Task execution failed: {error}")))
-            })
-            .collect())
     }
 
     /// Collect execution results, handling any task panics.
@@ -1204,20 +1018,6 @@ impl ParallelExecutor {
     }
 }
 
-/// The result of the task of each node, also if it had a panic.
-fn collect_download_results(
-    nodes: Vec<Node>,
-    results: Vec<Result<DownloadResult, tokio::task::JoinError>>,
-) -> Vec<DownloadResult> {
-    let results = nodes.into_iter().zip(results).map(|(node, result)| {
-        result.unwrap_or_else(|error| DownloadResult {
-            node,
-            result: Err(anyhow::anyhow!("Task execution failed: {error}")),
-        })
-    });
-    results.collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,7 +1109,7 @@ mod tests {
     async fn a_transfer_that_panicked_is_reported_as_failed() {
         let nodes = two_nodes();
         let executor = ParallelExecutor::new(nodes.clone(), 2, None);
-        let (first, second) = (nodes[0].clone(), nodes[0].clone());
+        let first = nodes[0].clone();
         let uploads = vec![
             tokio::spawn(async move {
                 UploadResult {
@@ -1327,22 +1127,6 @@ mod tests {
             .map(|upload| (&upload.node, upload.is_success()))
             .collect();
         assert_eq!(uploads, [(&nodes[0], true), (&nodes[1], false)]);
-
-        let downloads = vec![
-            tokio::spawn(async move {
-                DownloadResult {
-                    node: second,
-                    result: Ok("file".into()),
-                }
-            }),
-            tokio::spawn(async { panics() }),
-        ];
-        let downloads = collect_download_results(nodes.clone(), join_all(downloads).await);
-        let downloads: Vec<_> = downloads
-            .iter()
-            .map(|download| (&download.node, download.is_success()))
-            .collect();
-        assert_eq!(downloads, [(&nodes[0], true), (&nodes[1], false)]);
     }
 
     async fn assert_stream_exit_follows_output(exit_status: u32) {

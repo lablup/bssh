@@ -31,9 +31,9 @@ use crate::utils::interruption::{INTERRUPTED, Interruption};
 /// A second press within this time after the first one ends all jobs.
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
 
-/// How long the end of the process waits for the last message. The message may
-/// go to a pipe that nobody reads.
-const MESSAGE_LIMIT: Duration = Duration::from_millis(200);
+/// How long the end of the process waits for the last message. The message may go
+/// to a pipe that nobody reads, or that is full of the output of hosts.
+const MESSAGE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Messages that wait while standard error is blocked. Later ones are dropped.
 const MAX_MESSAGES: usize = 16;

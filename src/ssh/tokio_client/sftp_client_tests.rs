@@ -21,6 +21,8 @@ use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
     Version,
 };
+use tokio::io::AsyncReadExt as _;
+use tokio_util::io::InspectReader;
 
 use super::*;
 
@@ -135,4 +137,140 @@ async fn a_file_in_tiny_parts_does_not_fill_the_memory() {
     let read = within_limit(file.read_to_writer_pipelined(&mut sink, 64)).await;
     let error = read.unwrap_err().to_string();
     assert!(error.contains("many short ones"), "{error}");
+}
+
+/// Gives what it is asked for, and counts it. It never answers a write.
+struct Counting(Arc<AtomicU64>);
+
+impl russh_sftp::server::Handler for Counting {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        _flags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let handle = path.into();
+        Ok(Handle { id, handle })
+    }
+
+    async fn fstat(&mut self, id: u32, _handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let mut attrs = FileAttributes::empty();
+        attrs.size = Some(1 << 30);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        _handle: SftpHandle,
+        _offset: u64,
+        length: u32,
+    ) -> Result<Data, Self::Error> {
+        let data = vec![0; length as usize];
+        self.0.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        _id: u32,
+        _handle: SftpHandle,
+        _offset: u64,
+        _data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        std::future::pending().await
+    }
+}
+
+/// A disk that does not take anything.
+struct Blocked;
+
+impl AsyncWrite for Blocked {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        _data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Wait until `count` does not grow any more.
+async fn settled(count: &AtomicU64) -> u64 {
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = count.load(Ordering::Relaxed);
+        if now == last && now > 0 {
+            return now;
+        }
+        last = now;
+    }
+}
+
+/// Each of many hosts can have this much of its file in memory.
+#[tokio::test]
+async fn a_download_does_not_run_far_ahead_of_the_disk() {
+    let sent = Arc::new(AtomicU64::new(0));
+    let (client, server) = tokio::io::duplex(1 << 16);
+    crate::server::sftp_loop::run(server, Counting(Arc::clone(&sent))).await;
+    let sftp = SftpClient::new(client).await.unwrap();
+    let mut file = sftp.open("/file").await.unwrap();
+    let mut disk = Blocked;
+    let read = file.read_to_writer_pipelined(&mut disk, 64);
+    let sent = tokio::select! {
+        _ = read => unreachable!("nothing can be written"),
+        sent = within_limit(settled(&sent)) => sent,
+    };
+    assert!(sent <= MAX_AHEAD, "{sent}");
+}
+
+#[tokio::test]
+async fn an_upload_does_not_run_far_ahead_of_the_server() {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    crate::server::sftp_loop::run(server, Counting(Arc::default())).await;
+    let sftp = SftpClient::new(client).await.unwrap();
+    let mut file = sftp.open("/file").await.unwrap();
+    let count = AtomicU64::new(0);
+    let source = tokio::io::repeat(0).take(1 << 30);
+    let mut source = InspectReader::new(source, |data| {
+        count.fetch_add(data.len() as u64, Ordering::Relaxed);
+    });
+    let write = file.write_all_pipelined(&mut source, 64);
+    let read = tokio::select! {
+        _ = write => unreachable!("nothing is answered"),
+        read = within_limit(settled(&count)) => read,
+    };
+    // One more part is ready.
+    let most = MAX_AHEAD + u64::from(sftp.negotiated.max_packet_len);
+    assert!(read <= most, "{read}");
 }
