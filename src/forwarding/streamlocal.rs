@@ -581,6 +581,12 @@ mod tests {
         let path = path.into_string().unwrap();
         let listen = StreamListener::Unix { path: path.clone() };
         let control = format!("{path}-control");
+        // Other sockets at the same time must not take a signal away.
+        std::thread::spawn(|| {
+            loop {
+                clean_up_until_heard(Signal::SIGINT).unwrap();
+            }
+        });
         loop {
             drop(BoundListener::bind(&listen).await.unwrap());
             drop(crate::ssh::control::bind_control_socket(Path::new(&control)).unwrap());
@@ -616,8 +622,19 @@ mod tests {
             std::thread::sleep(Duration::from_micros(rand::random_range(0..3000)));
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id() as i32), signal).unwrap();
             // It must not wait for its output.
-            lines.for_each(drop);
-            assert_eq!(child.wait().unwrap().signal(), Some(signal as i32));
+            std::thread::spawn(|| lines.for_each(drop));
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(20) {
+                    child.kill().unwrap();
+                    panic!("{signal} in round {round} has no effect");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(status.signal(), Some(signal as i32));
             let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
             assert!(left.is_empty(), "{signal} in round {round}: {left:?}");
         }

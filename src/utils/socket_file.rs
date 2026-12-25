@@ -160,9 +160,8 @@ pub(crate) extern "C" fn remove_sockets() {
 pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
     // What a session or a prompt installs comes before this and goes away again.
     // What was ignored stays ignored.
-    handle(signals, end_cleanly, |previous| match previous {
-        SigHandler::Handler(handler) => is_the_same(handler, end_unless_heard),
-        previous => matches!(previous, SigHandler::SigDfl),
+    handle(signals, end_cleanly, |previous| {
+        [libc::SIG_DFL, address(end_unless_heard)].contains(&previous)
     })
 }
 
@@ -170,27 +169,38 @@ pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
 /// what a session listens to once it waits.
 pub(crate) fn clean_up_until_heard(signal: Signal) -> io::Result<()> {
     handle(&[signal], end_unless_heard, |previous| {
-        matches!(previous, SigHandler::SigDfl)
+        previous == libc::SIG_DFL
     })
 }
 
 /// Let `signals` end the process in this way also if something else handles them by
 /// now, which nobody listens to anymore.
 pub(crate) fn end_cleanly_after(signals: &[Signal]) -> io::Result<()> {
-    handle(signals, end_cleanly, |previous| {
-        !matches!(previous, SigHandler::SigIgn)
-    })
+    handle(signals, end_cleanly, |previous| previous != libc::SIG_IGN)
 }
 
-fn is_the_same(left: extern "C" fn(libc::c_int), right: extern "C" fn(libc::c_int)) -> bool {
-    std::ptr::fn_addr_eq(left, right)
+fn address(handler: extern "C" fn(libc::c_int)) -> libc::sighandler_t {
+    handler as *const () as libc::sighandler_t
+}
+
+/// The present action of a signal: `SIG_DFL`, `SIG_IGN` or the address of a handler.
+/// May be used in a signal handler.
+fn action_of(number: libc::c_int) -> io::Result<libc::sighandler_t> {
+    let mut present = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: the call fills `present` if it succeeds.
+    unsafe {
+        if libc::sigaction(number, std::ptr::null(), present.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(present.assume_init().sa_sigaction)
+    }
 }
 
 /// Let `handler` handle those of `signals` whose present action `gives_way`.
 fn handle(
     signals: &[Signal],
     handler: extern "C" fn(libc::c_int),
-    gives_way: impl Fn(SigHandler) -> bool,
+    gives_way: impl Fn(libc::sighandler_t) -> bool,
 ) -> io::Result<()> {
     let action = SigAction::new(
         SigHandler::Handler(handler),
@@ -198,10 +208,21 @@ fn handle(
         SigSet::empty(),
     );
     for &signal in signals {
+        // To replace what stays, only for a moment, could lose a signal.
+        if !gives_way(action_of(signal as libc::c_int)?) {
+            continue;
+        }
         // SAFETY: the handler is async-signal-safe.
         unsafe {
             let previous = sigaction(signal, &action)?;
-            if !gives_way(previous.handler()) {
+            // Something else may have come first.
+            let handler = match previous.handler() {
+                SigHandler::SigDfl => libc::SIG_DFL,
+                SigHandler::SigIgn => libc::SIG_IGN,
+                SigHandler::Handler(handler) => address(handler),
+                SigHandler::SigAction(handler) => handler as *const () as libc::sighandler_t,
+            };
+            if !gives_way(handler) {
                 sigaction(signal, &previous)?;
             }
         }
@@ -216,13 +237,13 @@ pub(crate) fn end_by(signal: Signal) {
 
 /// The handlers of tokio call the one that was there before.
 extern "C" fn end_unless_heard(number: libc::c_int) {
-    let mut present = MaybeUninit::<libc::sigaction>::uninit();
-    // SAFETY: this call may be used here, and fills `present` if it succeeds.
-    let is_heard = unsafe {
-        libc::sigaction(number, std::ptr::null(), present.as_mut_ptr()) == 0
-            && present.assume_init().sa_sigaction != end_unless_heard as *const () as usize
-    };
-    if !is_heard {
+    // Something may just have replaced this without listening.
+    let unheard = [
+        address(end_unless_heard),
+        address(end_cleanly),
+        libc::SIG_DFL,
+    ];
+    if action_of(number).map_or(true, |present| unheard.contains(&present)) {
         end_cleanly(number);
     }
 }
