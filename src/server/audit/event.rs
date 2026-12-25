@@ -40,9 +40,9 @@ const MAX_COMMAND: usize = 8192;
 ///
 /// Characters that could look like the end of a record or like another text are
 /// written as escapes: `\n`, `\r`, `\t`, `\x1b` for other control
-/// characters, `\u{202e}` for characters that change the text around them, and
-/// `\xff` for bytes that are not UTF-8. A backslash becomes two, so each text
-/// belongs to one input only.
+/// characters, `\u{202e}` for characters that are invisible or change the text
+/// around them, and `\xff` for bytes that are not UTF-8. A backslash becomes two,
+/// so each text belongs to one input only.
 ///
 /// A longer text ends after about `limit` bytes with `\[N more bytes]`, which no
 /// input can write.
@@ -64,7 +64,7 @@ pub(super) fn text(input: &[u8], limit: usize) -> String {
                 character if character.is_ascii_control() => {
                     write!(text, "\\x{:02x}", u32::from(character))
                 }
-                character if character.is_control() || is_deceptive(character) => {
+                character if character.is_control() || is_unclear(character) => {
                     write!(text, "{}", character.escape_unicode())
                 }
                 character => text.write_char(character),
@@ -79,6 +79,27 @@ pub(super) fn text(input: &[u8], limit: usize) -> String {
         }
     }
     text
+}
+
+/// Whether nobody can see what this is. Names in some languages and emoji need
+/// joiners and selectors, but a record has to tell two names apart.
+fn is_unclear(character: char) -> bool {
+    let is_other_space = character.is_whitespace() && character != ' ';
+    is_other_space
+        || is_deceptive(character)
+        || matches!(
+            character,
+            '\u{34f}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200c}'..='\u{200d}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{ffa0}'
+                | '\u{e0080}'..='\u{e0fff}'
+        )
 }
 
 fn cut(mut text: String, left: usize) -> String {
@@ -581,6 +602,12 @@ mod tests {
                 r"\u{202e}\u{2028}\u{85}",
             ),
             (b"\"}", "\"}"),
+            // Invisible, or like a space
+            (
+                "root\u{200d}\u{fe0f}\u{3164}\u{34f}\u{e0101}".as_bytes(),
+                r"root\u{200d}\u{fe0f}\u{3164}\u{34f}\u{e0101}",
+            ),
+            ("a\u{a0}b\u{3000}".as_bytes(), r"a\u{a0}b\u{3000}"),
         ] {
             assert_eq!(text(input, 100), expected);
         }

@@ -672,7 +672,7 @@ async fn uploads_that_have_no_room() {
     let file = sftp.file(&path("sftp"), NEW).await.unwrap();
     let write = async |offset, length| {
         let data = vec![b'x'; length];
-        sftp.session.write(&*file, offset, data.into()).await
+        sftp.session.write(&*file, offset, data).await
     };
     write(0, 60_000).await.unwrap();
     write(60_000, 60_000).await.unwrap_err();

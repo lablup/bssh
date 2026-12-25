@@ -194,13 +194,13 @@ impl AuditConfig {
         self
     }
 
-    /// Set how many events can wait for each exporter.
+    /// Set how many events can wait for each exporter. One always can.
     pub fn with_buffer_size(mut self, size: usize) -> Self {
         self.buffer_size = size;
         self
     }
 
-    /// Set how many events an exporter gets at once.
+    /// Set how many events an exporter gets at once, which is at least one.
     pub fn with_batch_size(mut self, size: usize) -> Self {
         self.batch_size = size;
         self
@@ -244,6 +244,7 @@ impl AuditManager {
         let mut queues = Vec::new();
         let mut workers = Vec::new();
         for (name, exporter) in exporters {
+            tracing::info!("Audit events are written to {name}");
             let queue = Queue::new(name, config.buffer_size, config.buffer_bytes);
             let queue = Arc::new(queue);
             let worker = Worker::new(Arc::clone(&queue), exporter, config.batch_size);
@@ -292,9 +293,19 @@ impl AuditManager {
             if unwritten > 0 {
                 let name = queue.name();
                 tracing::error!(
-                    "{unwritten} audit events for {name} are lost, because the server ends"
+                    "{unwritten} audit events for {name} are lost: they were not written \
+                     before the end of the server"
                 );
             }
+        }
+    }
+}
+
+impl Drop for AuditManager {
+    /// Otherwise the tasks would wait for events forever.
+    fn drop(&mut self) {
+        for queue in &self.queues {
+            queue.close();
         }
     }
 }
@@ -350,6 +361,56 @@ mod tests {
         manager.shutdown(Duration::from_millis(100)).await;
         assert_eq!(manager.queues[0].unwritten(), 500);
         assert_eq!(manager.queues[1].unwritten(), 0);
+    }
+
+    #[tokio::test]
+    async fn null_exporter_takes_everything() {
+        let config = AuditConfig::new()
+            .with_enabled(true)
+            .with_buffer_size(0)
+            .with_batch_size(0)
+            .with_exporters(vec![AuditExporterConfig::Null]);
+        let manager = AuditManager::new(&config).unwrap();
+        assert!(manager.is_enabled());
+        for _ in 0..3 {
+            manager.log(event("alice"));
+            let wait = async {
+                while manager.queues[0].unwritten() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, wait).await.unwrap();
+        }
+        manager.shutdown(LIMIT).await;
+    }
+
+    /// As after an error at the start of the server.
+    #[tokio::test]
+    async fn tasks_end_with_their_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = AuditConfig::new().with_enabled(true).with_exporters(vec![
+            AuditExporterConfig::Logstash {
+                host: "127.0.0.1".into(),
+                port,
+                tls: false,
+            },
+            AuditExporterConfig::File {
+                path: directory.path().join("audit.log"),
+            },
+        ]);
+        let manager = AuditManager::new(&config).unwrap();
+        manager.log(event("alice"));
+        let workers = std::mem::take(&mut *manager.workers.lock().unwrap());
+        drop(manager);
+        for worker in workers {
+            tokio::time::timeout(LIMIT / 4, worker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[test]

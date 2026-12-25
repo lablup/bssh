@@ -217,7 +217,10 @@ async fn a_silent_logstash_does_not_keep_the_server() {
     let (_, log) = tokio::task::spawn_blocking(|| terminate(server))
         .await
         .unwrap();
-    assert!(log.contains("are lost, because the server ends"), "{log}");
+    assert!(
+        log.contains("not written before the end of the server"),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -377,7 +380,7 @@ async fn opentelemetry() {
     let is_report = |it: &Value| it["event.type"] == "events_lost";
     let records = collector.wait_for(is_report).await;
     let report = records.iter().find(|it| is_report(it)).unwrap();
-    assert_eq!(report["details"], "1 events were lost");
+    assert_eq!(report["details"], "1 event was lost");
 }
 
 /// A collector that is away and comes back at the same address.
@@ -418,6 +421,9 @@ async fn opentelemetry_with_tls() {
     let (_, log) = tokio::task::spawn_blocking(|| terminate(server))
         .await
         .unwrap();
-    assert!(log.contains("are lost, because the server ends"), "{log}");
+    assert!(
+        log.contains("not written before the end of the server"),
+        "{log}"
+    );
     assert!(collector.records.lock().unwrap().is_empty());
 }

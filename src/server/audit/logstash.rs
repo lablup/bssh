@@ -364,6 +364,25 @@ mod tests {
         assert_eq!(error.written, 0);
     }
 
+    /// It accepts the connection, and never says anything.
+    #[tokio::test]
+    async fn tls_with_a_silent_server_is_an_error() {
+        let (listener, mut exporter) = listen().await;
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        exporter.tls = Some(TlsConnector::from(Arc::new(config)));
+        exporter.limit = Duration::from_millis(200);
+        let events = [event("1")];
+        let export = tokio::time::timeout(WAIT, exporter.export_batch(&events));
+        let (error, _server) = tokio::join!(export, listener.accept());
+        let error = error.unwrap().unwrap_err().to_string();
+        assert!(error.contains("No connection in time"), "{error}");
+    }
+
     #[tokio::test]
     async fn a_server_that_does_not_read_is_an_error() {
         let (listener, mut exporter) = listen().await;

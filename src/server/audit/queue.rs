@@ -106,8 +106,9 @@ impl Queue {
         let size = event.size();
         let begins_to_lose = {
             let mut state = self.state();
-            let is_full =
-                state.events.len() >= self.max_events || state.size + size > self.max_size;
+            // Without room for one event, there would never be any.
+            let is_full = !state.events.is_empty()
+                && (state.events.len() >= self.max_events || state.size + size > self.max_size);
             if state.is_closed || is_full {
                 state.lose(1) && !state.is_closed
             } else {
@@ -202,7 +203,8 @@ impl Worker {
             tracing::warn!("Audit events have to wait, because {name} does not work: {error:#}");
         }
         while let Some(events) = self.queue.take(self.batch_size).await {
-            self.write(events).await;
+            let refused = self.write(events).await;
+            self.queue.state().lose(refused as u64);
             self.report_lost().await;
         }
         if let Err(error) = self.exporter.close().await {
@@ -210,21 +212,21 @@ impl Worker {
         }
     }
 
-    /// Write `events`, and try again until that works.
-    async fn write(&mut self, mut events: Vec<AuditEvent>) {
+    /// Write `events`, and try again until that works. Returns how many the
+    /// destination has refused.
+    async fn write(&mut self, mut events: Vec<AuditEvent>) -> usize {
         while !events.is_empty() {
             let error = match self.exporter.export_batch(&events).await {
                 Ok(refused) => {
-                    let mut state = self.queue.state();
-                    state.pending = 0;
-                    state.lose(refused as u64);
-                    drop(state);
+                    self.queue.state().pending = 0;
                     self.succeeded(refused);
-                    return;
+                    return refused;
                 }
                 Err(Unsent { written, error }) => {
                     events.drain(..written.min(events.len()));
-                    self.queue.state().pending = events.len();
+                    let mut state = self.queue.state();
+                    // The number of lost events is no event of its own.
+                    state.pending = state.pending.min(events.len());
                     error
                 }
             };
@@ -235,8 +237,15 @@ impl Worker {
                 tracing::debug!("Still cannot write audit events to {name}: {error:#}");
             }
             self.failures = self.failures.saturating_add(1);
+            // Nobody waits for the end of this task or could tell what is lost.
+            if self.queue.closed.is_cancelled() && Arc::strong_count(&self.queue) == 1 {
+                let count = self.queue.unwritten();
+                tracing::error!("{count} audit events for {name} are lost: {error:#}");
+                return 0;
+            }
             self.queue.pause(self.failures).await;
         }
+        0
     }
 
     fn succeeded(&mut self, refused: usize) {
@@ -255,16 +264,20 @@ impl Worker {
         let Some(lost) = self.queue.state().lost_to_report() else {
             return;
         };
-        let name = self.queue.name().to_string();
+        let details = match lost {
+            1 => "1 event was lost".to_string(),
+            _ => format!("{lost} events were lost"),
+        };
         let event = AuditEvent::new(EventType::EventsLost, "", "")
             .with_result(EventResult::Error)
-            .with_details(&format!("{lost} events were lost"));
-        // After an error, the next report has them.
-        if matches!(self.exporter.export_batch(&[event]).await, Ok(0)) {
+            .with_details(&details);
+        // If the destination refuses it, the next one has the number again.
+        if self.write(vec![event]).await == 0 {
             let mut state = self.queue.state();
             state.lost -= lost;
             state.lost_since = (state.lost > 0).then(Instant::now);
             drop(state);
+            let name = self.queue.name();
             tracing::error!("{lost} audit events for {name} were lost");
         }
     }
@@ -373,6 +386,40 @@ mod tests {
         tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
         assert_eq!(target.details()[7], "13");
         assert_eq!(queue.unwritten(), 1);
+    }
+
+    /// Nothing else may ever happen that would take the number along.
+    #[tokio::test(start_paused = true)]
+    async fn the_number_of_lost_events_is_tried_again() {
+        let target = Target::default();
+        let (queue, task) = start(&target, 5);
+        queue.push(event(0));
+        while queue.state().pending == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        (1..=7).for_each(|number| queue.push(event(number)));
+        // Not for the number
+        *target.room.lock().unwrap() = 6;
+        target.wait_for(6).await;
+        tokio::time::sleep(LONGEST_PAUSE).await;
+        assert_eq!(queue.unwritten(), 2);
+        *target.room.lock().unwrap() = 1;
+        target.wait_for(7).await;
+        assert_eq!(target.details()[6], "2 events were lost");
+        queue.close();
+        tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        assert_eq!(queue.unwritten(), 0);
+    }
+
+    #[test]
+    fn each_queue_has_room_for_one_event() {
+        for (events, size) in [(0, 0), (1, 1), (0, usize::MAX)] {
+            let queue = Queue::new("a test".into(), events, size);
+            queue.push(event(1));
+            queue.push(event(2));
+            let state = queue.state();
+            assert_eq!((state.events.len(), state.lost), (1, 1));
+        }
     }
 
     #[test]

@@ -144,15 +144,18 @@ fn is_at(_file: &File, path: &Path) -> bool {
 struct Log {
     path: PathBuf,
     file: File,
+    /// Somebody kept the lock for longer than a server does.
+    is_lock_kept: bool,
 }
 
 /// Unlocks when it is dropped.
 struct Lock<'a>(&'a File);
 
 impl<'a> Lock<'a> {
-    /// `None` if another server keeps it, or if the file system has no locks.
-    fn of(file: &'a File) -> Option<Self> {
-        let end = Instant::now() + LOCK_TIME;
+    /// `None` if somebody else keeps it for longer than `time`, or if the file
+    /// system has no locks.
+    fn of(file: &'a File, time: Duration) -> Option<Self> {
+        let end = Instant::now() + time;
         loop {
             match file.try_lock() {
                 Ok(()) => return Some(Self(file)),
@@ -190,7 +193,14 @@ impl Log {
         if !is_at(&self.file, &self.path) {
             self.file = open(&self.path).with_context(|| self.cannot("open"))?;
         }
-        let lock = Lock::of(&self.file);
+        // Everybody who can read the file can lock it, which must not slow each
+        // batch down.
+        let time = match self.is_lock_kept {
+            true => Duration::ZERO,
+            false => LOCK_TIME,
+        };
+        let lock = Lock::of(&self.file, time);
+        self.is_lock_kept = lock.is_none();
         let begin = self.file.metadata().map_err(anyhow::Error::from)?.len();
         // A server may have ended in the middle of a record.
         let is_open =
@@ -271,6 +281,7 @@ impl FileExporter {
         let mut log = Log {
             path: path.to_path_buf(),
             file,
+            is_lock_kept: false,
         };
         let (jobs, receiver) = mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -437,6 +448,24 @@ mod tests {
             serde_json::from_str::<AuditEvent>(rest).unwrap().user,
             "next"
         );
+    }
+
+    /// Everybody who can read the file can lock it.
+    #[tokio::test]
+    async fn a_lock_of_others_does_not_slow_each_batch_down() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("audit.log");
+        let exporter = FileExporter::new(&path).unwrap();
+        let other = File::open(&path).unwrap();
+        other.lock().unwrap();
+        exporter.export_batch(&[event("0")]).await.unwrap();
+        let begin = Instant::now();
+        for _ in 0..9 {
+            exporter.export_batch(&[event("1")]).await.unwrap();
+        }
+        let time = begin.elapsed();
+        assert!(time < 5 * LOCK_TIME, "{time:?}");
+        assert_eq!(users(&path).len(), 10);
     }
 
     /// Two servers with one file, each with its own descriptor.
