@@ -19,7 +19,7 @@ use bssh::{
     cli::{Cli, Commands},
     commands::{
         download::download_file,
-        exec::{ExecuteCommandParams, execute_command},
+        exec::{ExecuteCommandParams, execute_command, keep_failure},
         interactive::InteractiveCommand,
         list::list_clusters,
         network_ping::network_ping_nodes,
@@ -1515,7 +1515,7 @@ async fn handle_interactive_command(
     bssh::outln!("Duration: {}", format_duration(result.duration));
     bssh::outln!("Commands executed: {}", result.commands_executed);
     bssh::outln!("Nodes connected: {}", result.nodes_connected);
-    Ok(shell_exit_code(result.exit_status))
+    Ok(keep_failure(shell_exit_code(result.exit_status)))
 }
 
 /// The exit code for a remote shell. One without a status has lost its connection,

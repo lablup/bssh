@@ -158,14 +158,19 @@ pub async fn execute_command(params: ExecuteCommandParams<'_>) -> Result<()> {
 }
 
 /// The system keeps only the lowest 8 bits, and hosts may send larger numbers.
-/// A failure must not become a success that way, except where OpenSSH does the
-/// same.
-fn process_exit_code(exit_code: i32, output_mode: &OutputMode) -> i32 {
+/// A failure must not become a success that way.
+#[must_use]
+pub fn keep_failure(exit_code: i32) -> i32 {
     let looks_like_success = exit_code != 0 && exit_code & 0xff == 0;
-    if looks_like_success && !output_mode.is_raw_stream() {
-        1
-    } else {
+    if looks_like_success { 1 } else { exit_code }
+}
+
+/// `bssh host command` returns what OpenSSH does.
+fn process_exit_code(exit_code: i32, output_mode: &OutputMode) -> i32 {
+    if output_mode.is_raw_stream() {
         exit_code
+    } else {
+        keep_failure(exit_code)
     }
 }
 

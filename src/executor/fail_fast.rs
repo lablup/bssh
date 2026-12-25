@@ -107,7 +107,10 @@ impl FailFast {
                 0 => return result,
                 status => format!("exit code {status}"),
             },
-            Err(error) => format_connection_error(error),
+            Err(error) => {
+                let text = format_connection_error(error);
+                text.lines().next().unwrap_or_default().to_string()
+            }
         };
         let node = node.clone();
         // Only the first one counts.
@@ -181,6 +184,22 @@ mod tests {
                 message.contains("first") && message.contains("exit code 3"),
                 "{message}"
             );
+        }
+    }
+
+    /// The message about the host itself has the other lines.
+    #[tokio::test]
+    async fn the_message_is_one_line() {
+        let fail_fast = FailFast::new(true);
+        let node = Node::new("first".into(), 22, "tester".into());
+        let refused = async { Err::<u32, _>(anyhow::anyhow!("denied.\nbssh: use another key")) };
+        let failed = fail_fast.run(0, &node, refused, |status| *status);
+        failed.await.unwrap_err();
+        let pdsh = LineStyle::Pdsh { no_prefix: false };
+        for style in [LineStyle::Prefixed, pdsh] {
+            let message = fail_fast.known_message(style).unwrap();
+            assert!(message.ends_with(" failed (denied.)"), "{message}");
+            assert_eq!(message.lines().count(), 1, "{message}");
         }
     }
 }
