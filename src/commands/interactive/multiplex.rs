@@ -21,7 +21,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt, interrupt_status, interrupted, is_interrupted};
 use super::lines::{LineReader, Screen};
 use super::prompt::WAIT_FOR_DIRECTORY;
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE};
@@ -50,10 +50,15 @@ impl InteractiveCommand {
         crate::outln!("");
 
         let has_custom_prompt = !self.prompt_format.is_empty();
-        let shows_directory =
-            lines.is_at_terminal() && has_custom_prompt && self.prompt_format.contains("{pwd}");
-        if shows_directory {
-            self.await_directories(&mut sessions, &screen).await;
+        let shows_directory = self.shows_directory();
+        if shows_directory
+            && self
+                .await_directories(&mut sessions, &mut lines, &screen)
+                .await
+        {
+            // The terminal has shown the key.
+            crate::outln!("");
+            lines.handle_ctrl_c(&sessions).await;
         }
 
         // Main interactive loop
@@ -219,16 +224,13 @@ impl InteractiveCommand {
                     for session in &mut sessions {
                         if session.is_connected && session.is_active {
                             has_active_node = true;
-                            let command = if shows_directory {
-                                session.directory.follow(&command_to_execute)
-                            } else {
-                                command_to_execute.clone()
-                            };
+                            let command = session.directory.follow(&command_to_execute);
                             let mut sending = std::pin::pin!(session.send(&command));
                             let mut sent = Ok(());
                             while session.is_connected {
                                 tokio::select! {
                                     () = interrupted() => break,
+                                    () = lines.leave() => interrupt(),
                                     result = &mut sending => {
                                         sent = result;
                                         break;
@@ -274,16 +276,17 @@ impl InteractiveCommand {
                     if !lines.is_at_terminal() {
                         continue;
                     }
-                    if shows_directory {
-                        self.await_directories(&mut sessions, &screen).await;
-                    }
+                    let mut has_pressed_key = shows_directory
+                        && self
+                            .await_directories(&mut sessions, &mut lines, &screen)
+                            .await;
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
                     // The timer alone may not be noticed while output comes without
                     // a pause.
                     let deadline = output_timeout.deadline();
-                    while tokio::time::Instant::now() < deadline {
+                    while !has_pressed_key && Instant::now() < deadline {
                         let mut has_output = false;
                         let read = async {
                             for session in &mut sessions {
@@ -298,6 +301,7 @@ impl InteractiveCommand {
                         };
                         tokio::select! {
                             () = &mut output_timeout => break,
+                            () = lines.ctrl_c() => has_pressed_key = true,
                             () = read => {}
                         }
                         if !has_output {
@@ -307,9 +311,15 @@ impl InteractiveCommand {
                     for session in &mut sessions {
                         self.show_incomplete_line(session, &screen);
                     }
+                    if has_pressed_key {
+                        // The terminal has shown the key.
+                        crate::outln!("");
+                        lines.handle_ctrl_c(&sessions).await;
+                    }
                 }
                 Err(ReadlineError::Interrupted) => {
                     crate::outln!("^C");
+                    lines.handle_ctrl_c(&sessions).await;
                 }
                 Err(ReadlineError::Eof) => {
                     crate::outln!("^D");
@@ -362,8 +372,14 @@ impl InteractiveCommand {
     }
 
     /// Show what the shells print, until each has told its directory. One that is
-    /// busy keeps the last known one.
-    async fn await_directories(&self, sessions: &mut [NodeSession], screen: &Screen) {
+    /// busy keeps the last known one. Returns whether Ctrl+C was pressed, which ends
+    /// this at once.
+    async fn await_directories(
+        &self,
+        sessions: &mut [NodeSession],
+        lines: &mut LineReader,
+        screen: &Screen,
+    ) -> bool {
         let shells = sessions.iter_mut().map(|session| async move {
             while session.is_connected && session.directory.is_awaited() {
                 if let Ok(Some(output)) = session.read_output().await {
@@ -374,8 +390,9 @@ impl InteractiveCommand {
             }
         });
         tokio::select! {
-            () = interrupted() => {}
-            _ = tokio::time::timeout(WAIT_FOR_DIRECTORY, futures::future::join_all(shells)) => {}
+            () = interrupted() => false,
+            () = lines.ctrl_c() => true,
+            _ = tokio::time::timeout(WAIT_FOR_DIRECTORY, futures::future::join_all(shells)) => false,
         }
     }
 

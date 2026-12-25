@@ -243,7 +243,7 @@ bssh -H nodes --batch --timeout 600 "backup-operation"
 **pdsh Compat**: `-k`
 
 **Behavior**:
-- Cancels remaining commands if any host fails
+- After the first host that fails (no connection, or an exit status other than 0), no other host starts, and running commands are ended. The exit status is that of the host that failed
 - Useful for critical operations that require all hosts to succeed
 
 **Syntax**:
@@ -306,6 +306,8 @@ pdsh -w cloud-instances -t 90 "deploy.sh"
 
 **Default**: 300 seconds (5 minutes)
 
+A command that takes longer is ended, with the message `pdsh@localhost: host: command timeout`. Its exit status is 124.
+
 **Syntax**:
 ```bash
 # Short timeout for quick commands
@@ -347,8 +349,10 @@ pdsh -w hosts -t 10 -u 600 "deploy-application.sh"
 **pdsh Compat**: `-N`
 
 **Behavior**:
-- **Without `-N`**: `[hostname] output line`
+- **Without `-N`**: `hostname: output line` in pdsh mode, as pdsh prints it, and `[hostname] output line` with `bssh --stream`
 - **With `-N`**: `output line` (no prefix)
+- In pdsh mode, each line appears as it arrives, also on a terminal, and there is no header or summary. The name is that of `-w`, without the user and the port, unless two hosts have the same name. The bytes of a line stay as they are, and each line ends with a line feed, also a last one that had none
+- Messages about hosts go to standard error, as in `pdsh@localhost: web1: ssh exited with exit code 1`
 - No effect with `--output-dir`, whose files have no prefixes
 
 **Syntax**:
@@ -362,8 +366,11 @@ pdsh -w hosts -N "hostname"
 # Default behavior (with prefix)
 pdsh -w web[1-2] "echo hello"
 # Output:
-# [web1] hello
-# [web2] hello
+# web1: hello
+# web2: hello
+
+# Show hosts with the same output together
+pdsh -w web[1-2] "uname -r" | dshbak -c
 
 # With -N flag (no prefix)
 pdsh -w web[1-2] -N "echo hello"

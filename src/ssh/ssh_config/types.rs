@@ -214,3 +214,34 @@ impl fmt::Display for SshHostConfig {
         Ok(())
     }
 }
+
+impl SshHostConfig {
+    fn has_log_level(&self, levels: &[&str]) -> bool {
+        self.log_level
+            .as_deref()
+            .is_some_and(|value| levels.iter().any(|level| level.eq_ignore_ascii_case(value)))
+    }
+
+    /// Whether `LogLevel` hides everything but errors that end the program.
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.has_log_level(&["quiet"])
+    }
+
+    /// Whether `LogLevel` hides messages that are no errors.
+    #[must_use]
+    pub fn hides_info(&self) -> bool {
+        self.has_log_level(&["quiet", "fatal", "error"])
+    }
+
+    /// Whether `RemoteCommand` has a command. As in OpenSSH, it does not count where
+    /// no session is wanted.
+    #[must_use]
+    pub fn has_remote_command(&self) -> bool {
+        self.session_type.as_deref() != Some("none")
+            && self
+                .remote_command
+                .as_deref()
+                .is_some_and(|command| !command.eq_ignore_ascii_case("none"))
+    }
+}

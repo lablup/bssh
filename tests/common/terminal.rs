@@ -375,6 +375,12 @@ fn reply_to(
                 keyboard.write_all(text.as_bytes()).unwrap();
             }
             Reply::Do(action) => action(),
+            Reply::Until(is_done, text) => {
+                while !is_done() && !is_over() {
+                    keyboard.write_all(text.as_bytes()).unwrap();
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
             Reply::Resize(rows, columns) => {
                 let size = nix::pty::Winsize {
                     ws_row: rows,
@@ -431,6 +437,9 @@ pub enum Reply {
     /// The window gets this many rows and columns.
     Resize(u16, u16),
     Do(Box<dyn Fn() + Send>),
+    /// Typed again and again until the condition holds. For what counts only if it
+    /// comes twice within a short time, which a busy machine may miss.
+    Until(Box<dyn Fn() -> bool + Send>, &'static str),
 }
 
 /// Whether the last `stty -a` in `output` shows a terminal in its usual mode.

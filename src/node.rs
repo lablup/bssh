@@ -111,6 +111,8 @@ pub struct Node {
     given_name: Option<String>,
     /// What tells this node from the others of a run, if the address does not.
     label: Option<String>,
+    /// Another node of the run has the same `original_host`.
+    shares_name: bool,
     pub port: u16,
     pub username: String,
     /// Whether nothing named the user, so that ssh_config or the environment
@@ -130,6 +132,7 @@ impl Node {
             original_host,
             given_name: None,
             label: None,
+            shares_name: false,
             port,
             username,
             has_default_user: false,
@@ -227,6 +230,16 @@ impl Node {
         self.given_name.as_deref().unwrap_or(&self.original_host)
     }
 
+    /// The host as given, without the user and the port, unless only these tell the
+    /// node apart from another one.
+    pub(crate) fn name_in_pdsh_mode(&self) -> &str {
+        if self.shares_name {
+            self.given_name()
+        } else {
+            &self.original_host
+        }
+    }
+
     /// What to call this node next to the others of its run: its address, unless
     /// [`Self::tell_apart`] has found another node with the same one.
     pub fn label(&self) -> &str {
@@ -259,7 +272,9 @@ impl Node {
         let mut addresses = HashMap::new();
         let mut ports = HashMap::new();
         let mut logins = HashMap::new();
+        let mut names = HashMap::new();
         for node in nodes.iter() {
+            *names.entry(node.original_host.to_lowercase()).or_insert(0) += 1;
             let address = node.host.to_lowercase();
             let login = (address.clone(), node.port, node.username.clone());
             *logins.entry(login).or_insert(0) += 1;
@@ -267,6 +282,7 @@ impl Node {
             *addresses.entry(address).or_insert(0) += 1;
         }
         for node in nodes {
+            node.shares_name = names[&node.original_host.to_lowercase()] > 1;
             let address = node.host.to_lowercase();
             node.label = if addresses[&address] == 1 {
                 match escape_field(&node.host) {
@@ -334,6 +350,7 @@ impl Node {
             original_host: spec.host.to_string(),
             given_name: None,
             label: None,
+            shares_name: false,
             port: spec.port.unwrap_or(22),
             username,
             has_default_user: given_user.is_none(),

@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`-t` without a local terminal requests no remote one**, as with `ssh`, and says so. `-tt` requests one all the same (#427).
+- **pdsh mode prints as pdsh**: `host: line` as the lines arrive, or only the line with `-N`, without header, summary and TUI. Messages about hosts go to standard error in the form of pdsh, so `dshbak` can read the output (#427).
+- Ctrl+C ends a command on one host at the first press, as with `ssh` (#427).
+- `-H` or `--cluster` without a command runs the `RemoteCommand` of each host, if all of them have one (#427).
 - **bssh-server does not start with settings that are wrong or cannot take effect.** The error lists all of them. New errors are: unknown settings in the configuration file or in `users_file`; a `users_file` that is missing or invalid also without password authentication; `authorized_keys_dir` together with `authorized_keys_pattern`; a `sftp.root` or `scp.root` that is not a directory; a `shell.default` that is not an executable file; variables such as `LD_PRELOAD` in `shell.env` or the `env` of a user; invalid entries of `whitelist_ips`; 0 for `max_auth_attempts`; and `-p 0` (#410).
 - **bssh-server does not start with `audit.enabled: true` if the audit log cannot be written**: without an exporter, with a file that cannot be opened or is a symbolic link, with an encrypted collector on a system without root certificates, or with an `endpoint` that has a path, which OTLP over gRPC does not use. The setting had no effect before (#410).
 - Library: `AuditEvent` takes texts as `&str` and has its paths as escaped text, `AuditManager::log` does not wait, `AuditExporter` has one method for a batch, and `FileExporter` has no rotation of its own, which no setting could turn on. It creates a new file when the old one was moved (#410).
@@ -126,9 +130,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Output that cannot be written, for example to a full disk, is an error also with a control master, whose clients ended with 0. For `bssh host`, the code is 1 as everywhere else, not 255 (#429).
 - `bssh -N` ends with 130 after Ctrl+C, not with 0 (#429).
 - The TUI ends when its terminal closes. It went on with all of a processor, and SIGTERM had no effect. If it cannot end in three seconds after a signal, for example because nobody reads its terminal, the signal ends it at once (#429).
-- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts. The codes are 129 and 131 (#429).
+- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts (#427).
 - `bssh interactive` and lost connections do not move the cursor to the top of the screen anymore. bssh leaves the alternate screen only if a remote program has switched to it (#429).
-- Without `--stream`, `--output-dir` or the TUI, bssh shows all output of the hosts: standard error of a command that succeeded, which needed `-v`, and what a host printed before its connection broke or its time was over, which was lost. Long lines are wrapped only at a terminal, not in a file or a pipe (#429).
+- Without `--stream`, `--output-dir` or the TUI, bssh shows all output of the hosts: standard error of a command that succeeded, which needed `-v`, and what a host printed before its connection broke, its time was over or `--fail-fast` ended its command, which was lost. Long lines are wrapped only at a terminal, not in a file or a pipe (#429).
 - Library: `OutputFormatter::format_node_output` and `ExecutionResult::print_output` have no `verbose` anymore, nor has `ExecuteCommandParams`. An error after which output had arrived has it as the context `ArrivedOutput` (#429).
 - With `--stream` at a terminal, the output of other hosts waits while a question is open. It appeared in the middle of the answer (#429).
 - Characters that are invisible or change the direction of the text are escaped in all messages with text of servers, files and arguments, as they were in the questions of servers (#429).
@@ -162,6 +166,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `upload` and `download` accept local paths with `..` or `//`, and remote paths with letters of any language (#429).
 - `bssh -H a,b interactive` with redirected input ends with the exit code of the shell on the main host, or with 255 if a host could not be connected or its shell had no status. It was often 0, depending on what ended first (#429).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#429).
+- bssh does not look up the name of a host behind a jump host anymore. Names that only the jump host knows work, and the host key is checked and stored under the name (#427).
+- `--fail-fast` and `-k` work in every output mode, also with `--stream`, `--output-dir` and the TUI. After the first failure no other host starts, running commands are ended and shown as cancelled, and the exit code is that of the host that failed. `upload`, `download`, `ping` and `interactive` say that they ignore it (#427).
+- A command that `--timeout` or `-u` ends has the exit code 124, as documented, and does not go on at the server (#427).
+- Ctrl+C in `interactive` with several hosts, pressed twice within a second, ends the remote shells of all active hosts together with what they run, and the session goes on with the others. It had no effect on the hosts before (#427).
+- `bssh interactive` sends `pwd` to the remote shells only for a prompt with `{pwd}`. A session that reads lines began with it on every host, so a menu, a password question or another program of a forced command got it as input (#427).
+- `bssh interactive &` can be brought to the front in a session that reads lines. It ended with an error on macOS (#427).
+- A remote shell whose exit status is a multiple of 256 ends `bssh interactive` with 1, not 0 (#427).
+- Escape characters such as `~.` have no effect in input from a pipe or a file, as documented (#427).
+- `-q` and `LogLevel QUIET`, `FATAL` or `ERROR` hide the message about a new host key. `-q` and `QUIET` also hide the header and the summary of a run (#427).
+- The local socket of `-L` is removed also after SIGTERM and SIGHUP (#427).
+- `--stream` and pdsh mode print bytes that are no UTF-8 as they are, for example of a log in another encoding. They were replaced (#427).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).
 - `scp -O` downloads a symbolic link from bssh-server by its own name. The client refused it with `filename does not match request` (#410).

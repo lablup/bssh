@@ -14,6 +14,7 @@
 
 pub mod auth;
 pub mod client;
+pub(crate) mod command_stop;
 pub mod config_cache;
 pub mod control;
 pub mod handler;
@@ -42,4 +43,4 @@ pub use session_policy::{
     CliTtyMode, EscapeChar, LEFT_SESSION_STATUS, SessionPolicy, SessionPurpose, SessionRequest,
 };
 pub use ssh_config::{SshConfig, SshHostConfig};
-pub use time_limit::TimeLimit;
+pub use time_limit::{TIMED_OUT_STATUS, TimeLimit, TimedOut};

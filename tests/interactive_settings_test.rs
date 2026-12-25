@@ -354,6 +354,11 @@ fn the_history_is_in_the_file_of_the_option() {
 #[test]
 fn nodes_have_the_colors_of_the_file() {
     let server = Server::start(json!({}));
+    server.files.write("lines", "pwd\n");
+    let run = |mut client: Command| {
+        client.stdin(std::fs::File::open(server.files.path("lines")).unwrap());
+        run(client)
+    };
     let of_file = json!({ "colors": { "127.0.0.1": "red", "localhost": "blurple" } });
     let client = interactive_with(
         &["--color=always"],

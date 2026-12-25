@@ -57,6 +57,8 @@ Several hosts, and one host without a local terminal or with `-T`, get whole lin
 - While a user types at the terminal, output waits in `Screen` until the line is complete, up to 1 MiB. Then the remote shells wait. Without a terminal, output is printed at once.
 - A line is sent while the output is read, because a shell whose output nobody reads may take no input.
 - If the session ends while the user types, the terminal gets its mode back, and the thread ends with the process.
+- The remote program may be no shell, so it gets nothing that the user does not need. bssh sends `pwd` only if `InteractiveCommand::shows_directory` finds `{pwd}` in a prompt at a terminal, and `Directory` reads the answer. `--work-dir` needs only the `cd`.
+- In the background, the terminal has the mode of the shell. `LineReader::start` stops the process until it is in front, and only then reads the mode that the terminal gets back at the end.
 
 ## PTY Implementation Design
 
@@ -269,7 +271,7 @@ struct NodeSession {
  node: Node,
  client: Client,
  channel: Channel<Msg>,
- working_dir: String,
+ directory: Directory,
  is_connected: bool,
 }
 ```
@@ -286,6 +288,8 @@ struct NodeSession {
  - With several hosts, always the line editor, because the keys can go to one remote shell only
  - Ends with `exit`, Ctrl+D, or when no remote shell is left, with the status in [Exit Code Strategy](./exit-code-strategy.md#interactive-sessions)
  - Commands sent to all nodes
+ - Ctrl+C removes the typed line. Otherwise the second press within a second sends the SSH `signal` request INT to all active nodes (`LineReader::handle_ctrl_c`). Their shells have no terminal, and `sshd` passes the signal to the process group, so most shells end with their command. A `trap` typed by bssh would keep them, but would also be input for forced commands, menus, `csh` and other programs, and after `a; b` a shell with a trap goes on with `b`
+ - SIGINT from another program still ends the session: while no line is read, Linux tells where the signal comes from, and elsewhere Ctrl+C sends SIGINFO (`commands/interactive_key.rs`). `utils/tty/regular_mode.rs` restores the mode of the terminal, also after `exit`, SIGHUP and SIGQUIT. These two end the process at once. A shell gives the terminal its own mode after Ctrl+Z, so `CtrlCKey::keep_mode` sets that for SIGINFO again. A shell that does not, such as `dash` on macOS, has no Ctrl+C until `fg` and the end of the session, or `stty sane`
  - Synchronized output display
  - Node status tracking
 

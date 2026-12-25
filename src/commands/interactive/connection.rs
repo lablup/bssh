@@ -36,6 +36,7 @@ use crate::ssh::{
     },
 };
 
+use super::prompt::Directory;
 use super::types::{InteractiveCommand, NodeSession};
 use super::work_dir;
 
@@ -501,20 +502,17 @@ impl InteractiveCommand {
         // Note: Terminal resize handling would require channel cloning or Arc<Mutex>
         // which russh doesn't support directly. This is a limitation of the current implementation.
 
-        // Set initial working directory if specified
-        if let Some(ref dir) = self.work_dir {
-            let cmd = format!("{} && pwd\n", work_dir::cd_command(dir));
-            channel.data(cmd.as_bytes()).await?;
-        } else {
-            // Get current directory
-            let pwd_cmd = b"pwd\n";
-            channel.data(&pwd_cmd[..]).await?;
+        let directory = Directory::new(self.shows_directory());
+        let cd = self.work_dir.as_deref().map(work_dir::cd_command);
+        if let Some(line) = directory.first_line(cd) {
+            channel.data(line.as_bytes()).await?;
         }
 
         Ok(NodeSession::new(
             node,
             client,
             channel,
+            directory,
             agent_forwarding_lease,
         ))
     }

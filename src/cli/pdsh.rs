@@ -442,7 +442,7 @@ impl PdshCli {
             stdio_forward: None,
             ssh_config: None,
             quiet: false,
-            force_tty: false,
+            tty_requests: 0,
             no_tty: false,
             no_x11: false,
             ipv4: false,

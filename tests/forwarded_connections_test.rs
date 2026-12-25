@@ -29,11 +29,13 @@ mod unused_port;
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::time::Instant;
 
 use client::{Client, LIMIT, pause, wait_until};
 use control_master::Setup;
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::unistd::Pid;
 use terminal::Reply;
 use unused_port::unused_port;
 
@@ -146,23 +148,52 @@ async fn a_shell_leaves_its_forwarded_connections_open() {
     assert!(!succeeded, "{output}");
 }
 
-/// Nothing else would react to them while bssh waits.
+/// Nothing else would react to them while bssh waits, nor remove the sockets of its
+/// forwardings.
 #[tokio::test(flavor = "multi_thread")]
-async fn ctrl_c_ends_the_wait_for_forwarded_connections() {
+async fn signals_end_the_wait_for_forwarded_connections() {
     let Some(setup) = Setup::without_master() else {
         return;
     };
-    let (spec, port) = forwarding(start_echo());
-    let mut client = Client::start(&setup.work, &["-L", &spec, "here", "sleep 1"]);
-    let mut stream = connect(port).await;
-    pause(2500).await;
-    assert!(echoes(&mut stream));
-    client.interrupt();
-    let status = client.wait_and(|_| {}).await;
-    assert!(
-        status.signal() == Some(2) || status.code() == Some(130),
-        "{status:?}"
-    );
+    let echo = start_echo();
+    let runs = [
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGQUIT,
+    ]
+    .map(|number| {
+        let (spec, port) = forwarding(echo);
+        let socket = setup.path(&format!("forward-{}", number as i32));
+        let second = format!("{socket}:127.0.0.1:{echo}");
+        let mut command = setup
+            .work
+            .command(&["-L", &spec, "-L", &second, "here", "sleep 1"]);
+        // SAFETY: `signal` may be called after `fork`.
+        unsafe {
+            command.pre_exec(|| {
+                // Who starts the tests may ignore them.
+                for number in [Signal::SIGHUP, Signal::SIGQUIT] {
+                    signal(number, SigHandler::SigDfl)?;
+                }
+                Ok(())
+            });
+        }
+        let mut client = Client::spawn(command, false);
+        async move {
+            let mut stream = connect(port).await;
+            pause(2500).await;
+            assert!(echoes(&mut stream));
+            let is_there = || std::path::Path::new(&socket).exists();
+            assert!(is_there(), "{number}");
+            kill(Pid::from_raw(client.child.id().cast_signed()), number).unwrap();
+            let status = client.wait_and(|_| {}).await;
+            let code = status.code().or(status.signal().map(|signal| 128 + signal));
+            assert_eq!(code, Some(128 + number as i32), "{status:?}");
+            assert!(!is_there(), "{number}");
+        }
+    });
+    futures::future::join_all(runs).await;
 }
 
 /// Each of the forwarded connections used to add a line about its channel.

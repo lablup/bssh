@@ -22,7 +22,6 @@ use crate::ssh::tokio_client::CommandOutput;
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
 // SSH command execution timeout design:
@@ -72,6 +71,19 @@ impl SshClient {
         .await
     }
 
+    /// Wait for `session` at most for `seconds`, where 0 means no limit, or for the
+    /// default. `what` starts the reason in the error.
+    async fn within_time_limit<T>(
+        &self,
+        what: &str,
+        seconds: Option<u64>,
+        session: impl Future<Output = T>,
+    ) -> Result<T> {
+        let seconds = seconds.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS);
+        let limit = TimeLimit::new(Some(seconds), &self.host, self.port);
+        TimeLimit::apply_to(what, limit.as_ref(), session).await
+    }
+
     /// Name the command in `error`, unless the error is about its end.
     fn command_error(
         &self,
@@ -81,7 +93,10 @@ impl SshClient {
         use crate::ssh::tokio_client::Error;
         let has_started = matches!(
             error,
-            Error::CommandEndedBySignal(_) | Error::ClosedByServer(_) | Error::ServerSilent(_)
+            Error::CommandEndedBySignal(_)
+                | Error::CommandStopped
+                | Error::ClosedByServer(_)
+                | Error::ServerSilent(_)
         );
         let error = anyhow::Error::new(error);
         if has_started {
@@ -312,37 +327,14 @@ impl SshClient {
         timeout_seconds: Option<u64>,
         session_policy: Option<&crate::ssh::SessionPolicy>,
     ) -> Result<crate::ssh::tokio_client::CommandExecutedResult> {
-        if let Some(timeout_secs) = timeout_seconds {
-            if timeout_secs == 0 {
-                // No timeout (unlimited)
-                tracing::debug!("Executing command with no timeout (unlimited)");
-                Self::execute_resolved_session(client, command, session_policy)
-                    .await
-                    .map_err(|error| self.command_error(command, error))
-            } else {
-                // With timeout
-                let command_timeout = Duration::from_secs(timeout_secs);
-                tracing::debug!("Executing command with timeout of {} seconds", timeout_secs);
-                tokio::time::timeout(
-                    command_timeout,
-                    Self::execute_resolved_session(client, command, session_policy)
-                )
-                .await
-                .with_context(|| format!("Command execution timeout: The command '{}' did not complete within {} seconds on {}:{}", command, timeout_secs, self.host, self.port))?
-                .map_err(|error| self.command_error(command, error))
-            }
-        } else {
-            // Default timeout if not specified
-            let command_timeout = Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS);
-            tracing::debug!("Executing command with default timeout of 300 seconds");
-            tokio::time::timeout(
-                command_timeout,
-                Self::execute_resolved_session(client, command, session_policy)
-            )
-            .await
-            .with_context(|| format!("Command execution timeout: The command '{}' did not complete within 5 minutes on {}:{}", command, self.host, self.port))?
-            .map_err(|error| self.command_error(command, error))
-        }
+        let session = Self::execute_resolved_session(client, command, session_policy);
+        self.within_time_limit(
+            &format!("The command '{command}' did not complete"),
+            timeout_seconds,
+            session,
+        )
+        .await?
+        .map_err(|error| self.command_error(command, error))
     }
 
     /// Execute a command with streaming output support
@@ -477,58 +469,20 @@ impl SshClient {
         session_policy: Option<&crate::ssh::SessionPolicy>,
         forward_stdin: bool,
     ) -> Result<u32> {
-        if let Some(timeout_secs) = timeout_seconds {
-            if timeout_secs == 0 {
-                // No timeout (unlimited)
-                tracing::debug!("Executing command with streaming, no timeout (unlimited)");
-                Self::execute_resolved_session_streaming(
-                    client,
-                    command,
-                    output_sender,
-                    session_policy,
-                    forward_stdin,
-                )
-                .await
-                .map_err(|error| self.command_error(command, error))
-            } else {
-                // With timeout
-                let command_timeout = Duration::from_secs(timeout_secs);
-                tracing::debug!(
-                    "Executing command with streaming, timeout of {} seconds",
-                    timeout_secs
-                );
-                tokio::time::timeout(
-                    command_timeout,
-                    Self::execute_resolved_session_streaming(
-                        client,
-                        command,
-                        output_sender,
-                        session_policy,
-                        forward_stdin,
-                    )
-                )
-                .await
-                .with_context(|| format!("Command execution timeout: The command '{}' did not complete within {} seconds on {}:{}", command, timeout_secs, self.host, self.port))?
-                .map_err(|error| self.command_error(command, error))
-            }
-        } else {
-            // Default timeout if not specified
-            let command_timeout = Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS);
-            tracing::debug!("Executing command with streaming, default timeout of 300 seconds");
-            tokio::time::timeout(
-                command_timeout,
-                Self::execute_resolved_session_streaming(
-                    client,
-                    command,
-                    output_sender,
-                    session_policy,
-                    forward_stdin,
-                )
-            )
-            .await
-            .with_context(|| format!("Command execution timeout: The command '{}' did not complete within 5 minutes on {}:{}", command, self.host, self.port))?
-            .map_err(|error| self.command_error(command, error))
-        }
+        let session = Self::execute_resolved_session_streaming(
+            client,
+            command,
+            output_sender,
+            session_policy,
+            forward_stdin,
+        );
+        self.within_time_limit(
+            &format!("The command '{command}' did not complete"),
+            timeout_seconds,
+            session,
+        )
+        .await?
+        .map_err(|error| self.command_error(command, error))
     }
 
     async fn execute_streaming_once(
@@ -638,45 +592,19 @@ impl SshClient {
         sudo_password: &SudoPassword,
         session_policy: Option<&crate::ssh::SessionPolicy>,
     ) -> Result<u32> {
-        if let Some(timeout_secs) = timeout_seconds {
-            if timeout_secs == 0 {
-                // No timeout (unlimited)
-                tracing::debug!("Executing sudo command with no timeout (unlimited)");
-                client
-                    .execute_with_sudo_policy(command, output_sender, sudo_password, session_policy)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to execute sudo command '{}' on {}:{}",
-                            command, self.host, self.port
-                        )
-                    })
-            } else {
-                // With timeout
-                let command_timeout = Duration::from_secs(timeout_secs);
-                tracing::debug!(
-                    "Executing sudo command with timeout of {} seconds",
-                    timeout_secs
-                );
-                tokio::time::timeout(
-                    command_timeout,
-                    client.execute_with_sudo_policy(command, output_sender, sudo_password, session_policy)
-                )
-                .await
-                .with_context(|| format!("Command execution timeout: The sudo command '{}' did not complete within {} seconds on {}:{}", command, timeout_secs, self.host, self.port))?
-                .with_context(|| format!("Failed to execute sudo command '{}' on {}:{}", command, self.host, self.port))
-            }
-        } else {
-            // Default timeout if not specified
-            let command_timeout = Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS);
-            tracing::debug!("Executing sudo command with default timeout of 300 seconds");
-            tokio::time::timeout(
-                command_timeout,
-                client.execute_with_sudo_policy(command, output_sender, sudo_password, session_policy)
+        let session =
+            client.execute_with_sudo_policy(command, output_sender, sudo_password, session_policy);
+        self.within_time_limit(
+            &format!("The sudo command '{command}' did not complete"),
+            timeout_seconds,
+            session,
+        )
+        .await?
+        .with_context(|| {
+            format!(
+                "Failed to execute sudo command '{command}' on {}:{}",
+                self.host, self.port
             )
-            .await
-            .with_context(|| format!("Command execution timeout: The sudo command '{}' did not complete within 5 minutes on {}:{}", command, self.host, self.port))?
-            .with_context(|| format!("Failed to execute sudo command '{}' on {}:{}", command, self.host, self.port))
-        }
+        })
     }
 }

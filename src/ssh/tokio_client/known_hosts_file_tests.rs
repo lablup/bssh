@@ -100,7 +100,7 @@ fn lines_are_recognized_in_all_their_forms() {
     let certificates = [certificate(&key), certificate(&other)];
     let folder = Folder::new();
     // KEY is the offered key, and OTHER another one. CERTIFICATE is for KEY, and
-    // ANOTHER for OTHER.
+    // FOREIGN for OTHER.
     let port_22: &[(String, &str, usize)] = &[
         ("node.example KEY".into(), "found", 1),
         ("node.example KEY comment with words".into(), "found", 1),
@@ -150,7 +150,7 @@ fn lines_are_recognized_in_all_their_forms() {
         ("@revoked node.example KEY\r comment".into(), "revoked", 1),
         // A certificate counts for its key, but only in this place.
         ("@revoked node.example CERTIFICATE".into(), "revoked", 1),
-        ("@revoked * ANOTHER".into(), "new", 0),
+        ("@revoked * FOREIGN".into(), "new", 0),
         ("node.example CERTIFICATE".into(), "unusable", 1),
         // Keys that cannot be read.
         ("node.example ssh-ed25519".into(), "unusable", 1),
@@ -188,11 +188,13 @@ fn lines_are_recognized_in_all_their_forms() {
     ];
     for (port, lines) in [(22, port_22), (2222, port_2222)] {
         for (index, (line, word, number)) in lines.iter().enumerate() {
+            // The long names come last, because the text of a certificate can have
+            // the short ones in it by chance.
             let content = line
-                .replace("CERTIFICATE", &certificates[0])
-                .replace("ANOTHER", &certificates[1])
                 .replace("KEY", &text(&key))
-                .replace("OTHER", &text(&other));
+                .replace("OTHER", &text(&other))
+                .replace("CERTIFICATE", &certificates[0])
+                .replace("FOREIGN", &certificates[1]);
             let host = HostName::new("Node.Example", Some(port));
             let expected = (word.to_string(), *number);
             for end in ["", "\n", "\n\n", "\n\u{0}\n"] {

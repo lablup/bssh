@@ -173,27 +173,12 @@ pub fn allow_leaving_workers() {
 /// for its reader.
 #[cfg(unix)]
 pub fn restore_ctrl_c() {
-    restore_default(nix::sys::signal::Signal::SIGINT);
-}
-
-/// The same for all signals that ask a program to end.
-#[cfg(unix)]
-pub(crate) fn restore_ending_signals() {
-    use nix::sys::signal::Signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-
-    for ending in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
-        restore_default(ending);
-    }
-}
-
-#[cfg(unix)]
-fn restore_default(of: nix::sys::signal::Signal) {
-    use nix::sys::signal::{SigHandler, signal};
+    use nix::sys::signal::{SigHandler, Signal, signal};
 
     // SAFETY: neither action runs code of this process.
     unsafe {
-        if let Ok(SigHandler::SigIgn) = signal(of, SigHandler::SigDfl) {
-            let _ = signal(of, SigHandler::SigIgn);
+        if let Ok(SigHandler::SigIgn) = signal(Signal::SIGINT, SigHandler::SigDfl) {
+            let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
         }
     }
 }

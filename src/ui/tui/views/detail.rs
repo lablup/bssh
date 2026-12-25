@@ -76,6 +76,7 @@ fn render_header(f: &mut Frame, area: Rect, stream: &NodeStream, node_index: usi
         ExecutionStatus::Pending => ("Pending", Color::Gray),
         ExecutionStatus::Running => ("Running", Color::Blue),
         ExecutionStatus::Completed => ("Completed", Color::Green),
+        ExecutionStatus::Cancelled => ("Cancelled", Color::Yellow),
         ExecutionStatus::Failed(msg) => {
             let title = format!(
                 " [{}] {}:{} ({}) - Failed: {} ",

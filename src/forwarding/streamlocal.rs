@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::sys::signal::Signal;
 use russh::{Channel, client::Msg};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -57,6 +58,7 @@ use super::{
     StreamListener,
 };
 use crate::ssh::tokio_client::{AddressFamily, Client};
+use crate::utils::socket_file::RemovalAtExit;
 
 /// Size of `sockaddr_un::sun_path`, including the terminating NUL.
 #[cfg(target_os = "linux")]
@@ -71,7 +73,7 @@ const SOCKET_MODE: u32 = 0o600;
 
 /// Bind a Unix-domain listener at `path` without following symlinks or
 /// unlinking an existing node.
-pub(crate) fn bind_unix_listener(path: &str) -> Result<UnixListener> {
+pub(crate) fn bind_unix_listener(path: &str) -> Result<(UnixListener, RemovalAtExit)> {
     super::ForwardingSpec::validate_socket_path(path)?;
     let socket_path = Path::new(path);
     match std::fs::symlink_metadata(socket_path) {
@@ -84,7 +86,7 @@ pub(crate) fn bind_unix_listener(path: &str) -> Result<UnixListener> {
         }
     }
 
-    let listener = bind_owner_only(socket_path)
+    let (listener, removal) = bind_owner_only(socket_path)
         .with_context(|| format!("cannot bind Unix-domain listener {path}"))?;
 
     // Refuse to serve anything that is not the plain socket node this call
@@ -97,13 +99,22 @@ pub(crate) fn bind_unix_listener(path: &str) -> Result<UnixListener> {
     listener
         .set_nonblocking(true)
         .with_context(|| format!("cannot configure Unix-domain listener {path}"))?;
-    UnixListener::from_std(listener)
-        .with_context(|| format!("cannot register Unix-domain listener {path}"))
+    let listener = UnixListener::from_std(listener)
+        .with_context(|| format!("cannot register Unix-domain listener {path}"))?;
+    Ok((listener, removal))
+}
+
+/// Let the end of the process remove the socket that all `paths` stand for.
+fn remove_at_exit(paths: &[&Path]) -> std::io::Result<RemovalAtExit> {
+    let socket = std::fs::symlink_metadata(paths[0])?;
+    RemovalAtExit::new(paths, &socket, &ENDING)
 }
 
 /// Create a listening socket at `path` whose node is created owner-only.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn bind_owner_only(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+fn bind_owner_only(
+    path: &Path,
+) -> std::io::Result<(std::os::unix::net::UnixListener, RemovalAtExit)> {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -115,15 +126,17 @@ fn bind_owner_only(path: &Path) -> std::io::Result<std::os::unix::net::UnixListe
     )
     .map_err(std::io::Error::from)?;
     socket.bind(&SockAddr::unix(path)?)?;
+    // Right away, because a signal may come at any time.
+    let removal = remove_at_exit(&[path])?;
     socket.listen(nix::libc::SOMAXCONN)?;
-    Ok(socket.into())
+    Ok((socket.into(), removal))
 }
 
 /// Create a listening socket at `path` whose node is owner-only before it
 /// appears there: it is bound and narrowed in a private sibling directory,
 /// then moved into place without replacing an existing node.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn bind_owner_only(path: &Path) -> Result<std::os::unix::net::UnixListener> {
+fn bind_owner_only(path: &Path) -> Result<(std::os::unix::net::UnixListener, RemovalAtExit)> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -140,9 +153,12 @@ fn bind_owner_only(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     let listener = std::os::unix::net::UnixListener::bind(&temporary)
         .context("cannot bind the socket in its private directory")?;
     restrict_bound_socket(&temporary)?;
+    // Before anybody can see it, because a signal may come at any time.
+    let removal =
+        remove_at_exit(&[&temporary, path]).context("cannot prepare the removal of the socket")?;
     move_without_replacing(&temporary, path)
         .context("cannot move the owner-only socket into place")?;
-    Ok(listener)
+    Ok((listener, removal))
 }
 
 /// A `mkdtemp` directory (mode 0700) beside the listener path. Dropping it
@@ -310,8 +326,13 @@ enum BoundListener {
     Unix {
         listener: UnixListener,
         path: String,
+        _removal: RemovalAtExit,
     },
 }
+
+/// Signals that end the process. SIGINT is not one of them here: whoever waits for
+/// the session handles it, and then leaves with `exit`.
+const ENDING: [Signal; 3] = [Signal::SIGHUP, Signal::SIGQUIT, Signal::SIGTERM];
 
 impl BoundListener {
     async fn bind(listen: &StreamListener) -> Result<Self> {
@@ -326,10 +347,14 @@ impl BoundListener {
                     .map(Self::Tcp)
                     .with_context(|| format!("Failed to bind to {address}"))
             }
-            StreamListener::Unix { path } => Ok(Self::Unix {
-                listener: bind_unix_listener(path)?,
-                path: path.clone(),
-            }),
+            StreamListener::Unix { path } => {
+                let (listener, removal) = bind_unix_listener(path)?;
+                Ok(Self::Unix {
+                    listener,
+                    path: path.clone(),
+                    _removal: removal,
+                })
+            }
         }
     }
 
@@ -339,7 +364,7 @@ impl BoundListener {
                 let (stream, peer) = listener.accept().await?;
                 Ok((Either::Left(stream), peer.to_string()))
             }
-            Self::Unix { listener, path } => {
+            Self::Unix { listener, path, .. } => {
                 let (stream, _) = listener.accept().await?;
                 Ok((Either::Right(stream), format!("unix client of {path}")))
             }
@@ -347,7 +372,7 @@ impl BoundListener {
     }
 
     fn close(self) {
-        if let Self::Unix { listener, path } = self {
+        if let Self::Unix { listener, path, .. } = self {
             drop(listener);
             remove_unix_socket(&path);
         }
@@ -548,7 +573,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("listen.sock");
         let path_str = path.to_str().expect("utf-8 path");
-        let listener = bind_unix_listener(path_str).expect("bind fresh path");
+        let (listener, _removal) = bind_unix_listener(path_str).expect("bind fresh path");
         let mode = std::fs::metadata(&path)
             .expect("socket metadata")
             .permissions()

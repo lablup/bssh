@@ -80,10 +80,14 @@ fn render_header(
 
     let title = format!(" Cluster: {cluster_name} - {command} ");
 
-    let in_progress = total - completed - failed;
+    let cancelled = manager.cancelled_count();
+    let in_progress = total - completed - failed - cancelled;
+    let cancelled = match cancelled {
+        0 => String::new(),
+        count => format!(" • ○ {count} cancelled"),
+    };
     let status = format!(
-        " Total: {} • ✓ {} • ✗ {} • {} in progress ",
-        total, completed, failed, in_progress
+        " Total: {total} • ✓ {completed} • ✗ {failed}{cancelled} • {in_progress} in progress "
     );
 
     let header_text = vec![Line::from(vec![
@@ -117,6 +121,7 @@ fn render_node_list(f: &mut Frame, area: Rect, manager: &MultiNodeStreamManager)
             ExecutionStatus::Pending => ("⊙", Color::Gray),
             ExecutionStatus::Running => ("⟳", Color::Blue),
             ExecutionStatus::Completed => ("✓", Color::Green),
+            ExecutionStatus::Cancelled => ("○", Color::Yellow),
             ExecutionStatus::Failed(msg) => {
                 // Show failed node with error message
                 lines.push(Line::from(vec![
@@ -176,6 +181,7 @@ fn render_node_list(f: &mut Frame, area: Rect, manager: &MultiNodeStreamManager)
                         "Completed".to_string()
                     }
                 }
+                ExecutionStatus::Cancelled => "Cancelled".to_string(),
                 ExecutionStatus::Failed(_) => unreachable!(),
             };
 

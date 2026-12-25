@@ -16,6 +16,7 @@ pub mod download;
 pub mod error_format;
 pub mod exec;
 pub mod interactive;
+mod interactive_key;
 pub mod interactive_signal;
 pub mod list;
 pub mod network_ping;

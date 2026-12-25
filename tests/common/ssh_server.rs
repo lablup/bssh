@@ -56,7 +56,7 @@ pub struct TestServer {
     pub busy_with: &'static str,
     /// Ends the busy command after this time.
     pub limit: Option<Duration>,
-    /// The exit status of every command.
+    /// The exit status of every command and shell.
     pub status: u32,
     /// Lets the command `ask` go on.
     pub answer: Arc<AtomicBool>,
@@ -369,7 +369,20 @@ impl server::Handler for TestServer {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> anyhow::Result<()> {
-        let mut tcp = tokio::net::TcpStream::connect((host, u16::try_from(port)?)).await?;
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("connect to {host}:{port}"));
+        let address = if host.ends_with(BEHIND_HOP) {
+            "127.0.0.1"
+        } else {
+            host
+        };
+        let tcp = tokio::net::TcpStream::connect((address, u16::try_from(port)?)).await;
+        let Ok(mut tcp) = tcp else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
         reply.accept().await;
         tokio::spawn(async move {
             let mut ssh = channel.into_stream();
@@ -446,7 +459,7 @@ impl server::Handler for TestServer {
     async fn channel_eof(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
         // The other programs have taken their channel.
         if self.channels.lock().unwrap().remove(&id).is_some() {
-            session.exit_status_request(id, 0)?;
+            session.exit_status_request(id, self.status)?;
             session.eof(id)?;
             session.close(id)?;
         }
@@ -542,3 +555,7 @@ pub fn has_received(
             >= count
     })
 }
+
+/// Hosts whose names end with this can only be found by a server that works as a
+/// jump host. They stand for the local host.
+pub const BEHIND_HOP: &str = ".behind.invalid";

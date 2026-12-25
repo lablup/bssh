@@ -19,7 +19,11 @@
 //! - Stream: Real-time streaming with [node] prefixes
 //! - File: Save per-node output to separate files
 
+use std::borrow::Cow;
 use std::path::PathBuf;
+
+use crate::node::Node;
+use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Output mode for command execution
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,6 +42,10 @@ pub enum OutputMode {
     /// commands across multiple nodes.
     /// The bool indicates whether to disable the prefix (no_prefix option).
     Stream { no_prefix: bool },
+
+    /// The output of pdsh: as [`Self::Stream`], but with `host: ` as the prefix
+    /// and without a header and a summary.
+    Pdsh { no_prefix: bool },
 
     /// Byte-transparent streaming for a single SSH-compatible destination.
     /// Chunks are written unchanged without prefixes or newline synthesis.
@@ -139,7 +147,10 @@ impl OutputMode {
 
     /// Check if this is stream mode
     pub fn is_stream(&self) -> bool {
-        matches!(self, OutputMode::Stream { .. } | OutputMode::RawStream)
+        matches!(
+            self,
+            OutputMode::Stream { .. } | OutputMode::Pdsh { .. } | OutputMode::RawStream
+        )
     }
 
     /// Check if this is file mode
@@ -163,10 +174,27 @@ impl OutputMode {
     /// Check if prefix is disabled for this output mode
     pub fn is_no_prefix(&self) -> bool {
         match self {
-            OutputMode::Stream { no_prefix } => *no_prefix,
+            OutputMode::Stream { no_prefix } | OutputMode::Pdsh { no_prefix } => *no_prefix,
             OutputMode::File { no_prefix, .. } => *no_prefix,
             OutputMode::RawStream => true,
             _ => false,
+        }
+    }
+
+    /// Check if this prints as pdsh does.
+    pub fn is_pdsh(&self) -> bool {
+        matches!(self, OutputMode::Pdsh { .. })
+    }
+
+    /// How a mode that prints the output as it arrives shows a line.
+    pub(crate) fn line_style(&self) -> LineStyle {
+        match self {
+            Self::RawStream => LineStyle::Raw,
+            Self::Pdsh { no_prefix } => LineStyle::Pdsh {
+                no_prefix: *no_prefix,
+            },
+            _ if self.is_no_prefix() => LineStyle::Plain,
+            _ => LineStyle::Prefixed,
         }
     }
 
@@ -174,6 +202,46 @@ impl OutputMode {
     pub fn is_raw_stream(&self) -> bool {
         matches!(self, OutputMode::RawStream)
     }
+}
+
+/// How the output of a host is shown while it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineStyle {
+    /// Unchanged, not by lines.
+    Raw,
+    /// `[host] line`
+    Prefixed,
+    Plain,
+    /// `host: line`, and messages in the form of pdsh.
+    Pdsh {
+        no_prefix: bool,
+    },
+}
+
+impl LineStyle {
+    /// What to call the host. As in pdsh, it is the host as given, without its
+    /// user, and other programs that read the output rely on it.
+    pub(crate) fn name(self, node: &Node) -> Cow<'_, str> {
+        match self {
+            Self::Pdsh { .. } => escape_field(node.name_in_pdsh_mode()),
+            _ => node.label().into(),
+        }
+    }
+
+    pub(crate) fn prefix(self, node: &Node) -> String {
+        let host = self.name(node);
+        match self {
+            Self::Prefixed => format!("[{host}] "),
+            Self::Pdsh { no_prefix: false } => format!("{host}: "),
+            Self::Raw | Self::Plain | Self::Pdsh { no_prefix: true } => String::new(),
+        }
+    }
+}
+
+/// How pdsh starts its messages.
+pub(super) fn pdsh_name() -> String {
+    let host = whoami::hostname().unwrap_or_else(|_| "localhost".to_string());
+    format!("pdsh@{}", host.split('.').next().unwrap_or_default())
 }
 
 /// Check if stdout is a TTY

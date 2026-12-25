@@ -17,8 +17,31 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use super::command_stop::run_until;
+
+/// The exit status of a command that took too long, as that of `timeout`.
+pub const TIMED_OUT_STATUS: u8 = 124;
+
+/// A session took longer than its [`TimeLimit`].
+#[derive(Debug, thiserror::Error)]
+#[error("Command execution timeout: {what} within {seconds} seconds on {server}")]
+pub struct TimedOut {
+    /// What did not happen.
+    what: String,
+    seconds: NonZeroU64,
+    server: String,
+}
+
+impl TimedOut {
+    /// Whether `error` is about this.
+    #[must_use]
+    pub fn is_cause_of(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
+}
 
 /// The limit for a session, from the request for it on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,17 +60,28 @@ impl TimeLimit {
         })
     }
 
-    /// Wait for `session`, but not longer than `limit`. Dropping it has to end it.
+    /// Wait for `session`, but not longer than `limit`, which ends its command.
+    /// The error is [`TimedOut`] then.
     pub async fn apply<T>(limit: Option<&Self>, session: impl Future<Output = T>) -> Result<T> {
+        Self::apply_to("The session did not end", limit, session).await
+    }
+
+    /// [`Self::apply`] with another start of the message.
+    pub(crate) async fn apply_to<T>(
+        what: &str,
+        limit: Option<&Self>,
+        session: impl Future<Output = T>,
+    ) -> Result<T> {
         let Some(Self { seconds, server }) = limit else {
             return Ok(session.await);
         };
-        tokio::time::timeout(Duration::from_secs(seconds.get()), session)
-            .await
-            .with_context(|| {
-                format!(
-                    "Command execution timeout: The session did not end within {seconds} seconds on {server}"
-                )
+        let limit = tokio::time::sleep(Duration::from_secs(seconds.get()));
+        run_until(session, limit).await.map_err(|_| {
+            anyhow::Error::new(TimedOut {
+                what: what.to_string(),
+                seconds: *seconds,
+                server: server.clone(),
             })
+        })
     }
 }

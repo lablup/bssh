@@ -109,7 +109,8 @@ The executor supports two modes for handling Ctrl+C (SIGINT) signals during para
 - The public methods create their own listener. `upload` and `download` create one for the whole transfer in `src/commands/` and pass it to the `*_until_interrupted` variants, so it also covers the search for a pattern, the time between two files, and recursive directory downloads.
 - Streaming and file mode take a limited amount of output per look (`NodeStream::poll`), so a host that never stops printing cannot keep them from `wait_for`. The limit is below the size of the buffers, so streaming mode, which empties them after each look, loses nothing. If output is left, the next look follows without the usual pause.
 - The messages are written by a thread of their own, because standard error may be the same blocked pipe. The end of the process waits at most two seconds for the last one, which may be behind the output of the hosts.
-- TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag. Fail-fast execution without streaming installs no listener, so Ctrl+C ends the process directly.
+- With one host, `CtrlC::listen_for_command` makes the first press end the run without a message, as with `ssh`.
+- TUI mode has its own quit handling (q or Ctrl+C) and ignores the batch flag.
 
 The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `FileTransferParams.batch` and `ping_nodes_with_batch_mode`.
 
@@ -138,30 +139,17 @@ useful for:
 
 ### Implementation
 
-Implementation uses cancellation signaling via `tokio::sync::watch`:
+It works in the same way in all output modes. The tasks of the hosts share a `FailFast` (`executor/fail_fast.rs`):
 
-```rust
-// Cancellation signaling via tokio::sync::watch
-let (cancel_tx, cancel_rx) = watch::channel(false);
-
-// Task selection with cancellation check
-tokio::select! {
- biased; // Prioritize cancellation check
- _ = cancel_rx.changed => {
- // Task cancelled due to fail-fast
- return Err(anyhow!("Execution cancelled due to fail-fast"));
- }
- permit = semaphore.acquire => {
- // Execute task normally
- }
-}
-```
+- `FailFast::acquire` waits for a place of `--parallel` and looks again whether a host has failed, and `FailFast::run` stores the first failure before the task gives its place back. After a failure, no other host starts. With `--parallel 1`, exactly one host runs if the first one fails.
+- A host that is still connecting is dropped. A running command is ended by `ssh::command_stop::run_until`, which `--timeout` uses as well. A server lets a command without a terminal go on after its channel is closed, so `exchange` sends it SIGTERM, then after one second SIGKILL, and then closes the channel. Servers that do not support the `signal` request, such as sshd before OpenSSH 7.9, only get the end of the channel, and sshd refuses the request for forced commands.
+- If the exit status of a command has arrived, it counts, also if a process that the command left behind keeps the channel open. That process is left alone.
+- The other hosts have the error `Cancelled`, with what had arrived as its context `ArrivedOutput`. They are shown and counted as cancelled in the summary, the files of `--output-dir` and the TUI.
 
 ### Integration with Other Flags
 
 The fail-fast mode integrates with:
-- `--require-all-success`: Both require all nodes to succeed, but fail-fast stops early
-- `--check-all-nodes`: Fail-fast stops early, check-all-nodes affects final exit code
+- Exit code: the status of the host that failed first, also if it is not the main rank. With `--require-all-success` it is 1, and with `--any-failure` the largest status of the hosts that were not cancelled
 - `--parallel N`: Cancels pending tasks waiting in the semaphore queue
 
 ---
