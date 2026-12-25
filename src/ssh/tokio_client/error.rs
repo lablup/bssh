@@ -83,6 +83,15 @@ fn said(text: &str) -> String {
     }
 }
 
+/// What to do if `message` of a server says that it has refused too many keys.
+fn key_limit(message: &str) -> &'static str {
+    if message.contains("Too many authentication failures") {
+        "\nbssh: A server takes only a few keys for each login. If the agent holds many, IdentitiesOnly yes offers only the named ones"
+    } else {
+        ""
+    }
+}
+
 /// The text of an error of russh.
 ///
 /// russh checks the signature before bssh sees the host key, and takes RSA keys
@@ -389,7 +398,7 @@ pub enum Error {
     },
     /// The server hung up during the login, maybe with a `message` without
     /// control characters. See [`Error::login_failure`].
-    #[error("The server closed the connection during the login{}", said(.message))]
+    #[error("The server closed the connection during the login{}{}", said(.message), key_limit(.message))]
     ClosedDuringLogin {
         // Not named `source`: its text says less.
         failure: Box<Error>,
@@ -953,6 +962,25 @@ impl Error {
 mod tests {
     use super::{Error, KnownHostsPlace, TransportIntegrityCause};
     use std::io;
+
+    /// An agent with many keys can use up the attempts, as with ssh.
+    #[test]
+    fn a_server_that_has_refused_too_many_keys_gets_a_hint() {
+        for (message, expected) in [
+            ("Too many authentication failures", true),
+            ("Too many authentication failures for alice", true),
+            ("Too many connections", false),
+            ("", false),
+        ] {
+            let error = Error::ClosedDuringLogin {
+                failure: Box::new(Error::KeyAuthFailed),
+                message: message.to_string(),
+            };
+            let shown = error.to_string();
+            assert!(shown.contains(message), "{shown}");
+            assert_eq!(shown.contains("IdentitiesOnly yes"), expected, "{shown}");
+        }
+    }
 
     #[test]
     fn io_backed_errors_name_the_layer_and_preserve_the_os_cause() {
