@@ -65,22 +65,7 @@ impl RemovalAtExit {
         REGISTER.call_once(|| unsafe {
             libc::atexit(remove_sockets);
         });
-        for &signal in signals {
-            let action = SigAction::new(
-                SigHandler::Handler(end_without_sockets),
-                SaFlags::empty(),
-                SigSet::empty(),
-            );
-            // What a session or a prompt installs comes before this and goes
-            // away again. What was ignored stays ignored.
-            // SAFETY: the handler is async-signal-safe.
-            unsafe {
-                let previous = sigaction(signal, &action)?;
-                if !matches!(previous.handler(), SigHandler::SigDfl) {
-                    sigaction(signal, &previous)?;
-                }
-            }
-        }
+        clean_up_after(signals)?;
         Ok(removal)
     }
 }
@@ -135,8 +120,31 @@ pub(crate) extern "C" fn remove_sockets() {
     }
 }
 
-extern "C" fn end_without_sockets(number: libc::c_int) {
+/// Let `signals`, whose default action ends the process, first remove its sockets and
+/// restore the mode of the terminal.
+pub(crate) fn clean_up_after(signals: &[Signal]) -> io::Result<()> {
+    for &signal in signals {
+        let action = SigAction::new(
+            SigHandler::Handler(end_cleanly),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        // What a session or a prompt installs comes before this and goes away again.
+        // What was ignored stays ignored.
+        // SAFETY: the handler is async-signal-safe.
+        unsafe {
+            let previous = sigaction(signal, &action)?;
+            if !matches!(previous.handler(), SigHandler::SigDfl) {
+                sigaction(signal, &previous)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn end_cleanly(number: libc::c_int) {
     remove_sockets();
+    super::tty::regular_mode::restore();
     // SAFETY: both calls may be used here. The signal takes effect when this
     // handler returns.
     unsafe {

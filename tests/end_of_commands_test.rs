@@ -669,6 +669,39 @@ async fn a_closed_output_does_not_take_ctrl_c_from_the_shell() {
     assert!(echoes(&output), "{output}");
 }
 
+/// Their default action ends the process at once, at a prompt or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn signals_that_end_an_interactive_session_restore_the_terminal() {
+    use nix::sys::signal::Signal::{SIGHUP, SIGQUIT, SIGTERM};
+
+    let Some(site) = Site::new() else { return };
+    for (signal, status) in [(SIGHUP, 129), (SIGQUIT, 131)] {
+        for line in [None, Some("while echo o''ut; do sleep 0.02; done\n")] {
+            let mut replies = vec![(PROMPT, Reply::Signal(signal))];
+            if let Some(line) = line {
+                replies = vec![
+                    (PROMPT, Reply::Type(line)),
+                    (ENTERED, Reply::Signal(signal)),
+                ];
+            }
+            let output = interactive(&site, &["-T", "-H", "good"], replies).await;
+            let status = format!("status={status}\r\n");
+            assert!(output.contains(&status), "{output}");
+        }
+    }
+
+    // A forwarding with a socket acts on the same signals.
+    let socket = site.work.root.join("forwarding");
+    let forwarding = format!("{}:127.0.0.1:1", socket.display());
+    for (signal, status) in [(SIGHUP, 129), (SIGQUIT, 131), (SIGTERM, 143)] {
+        let replies = vec![(PROMPT, Reply::Signal(signal))];
+        let output = interactive(&site, &["-L", &forwarding, "-T", "-H", "good"], replies).await;
+        let status = format!("status={status}\r\n");
+        assert!(output.contains(&status), "{output}");
+        assert!(!socket.exists(), "{output}");
+    }
+}
+
 /// Another program means the session, not the remote commands.
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_from_outside_ends_an_interactive_session_at_a_terminal() {

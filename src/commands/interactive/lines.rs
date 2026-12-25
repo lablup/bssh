@@ -18,7 +18,7 @@ use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as thread_mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,7 @@ use super::types::NodeSession;
 use crate::commands::interactive_key::CtrlCKey;
 use crate::executor::CONFIRMATION_WINDOW;
 use crate::utils::stdout::print_bytes;
+use crate::utils::tty::regular_mode::RegularMode;
 
 /// The output of the remote shells. It waits while a user types a line at the
 /// terminal, which it would garble.
@@ -78,42 +79,6 @@ impl Screen {
         if let Some(output) = self.waiting().take() {
             print_bytes(&output);
         }
-    }
-}
-
-/// The regular mode of the terminal, while a session changes it.
-static REGULAR_MODE: Mutex<Option<Termios>> = Mutex::new(None);
-
-extern "C" fn restore_mode() {
-    let mut mode = REGULAR_MODE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(mode) = mode.take() {
-        // A thread that still reads ends with the process.
-        let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &mode);
-    }
-}
-
-/// Puts the regular mode back, also if the process ends with `exit`, which drops
-/// nothing. A shell takes over what a program leaves behind, and would have no
-/// Ctrl+C on systems where the key gets another signal.
-struct ModeGuard;
-
-impl ModeGuard {
-    fn new(regular: &Termios) -> Self {
-        static AT_EXIT: Once = Once::new();
-        AT_EXIT.call_once(|| {
-            // SAFETY: the callback is a plain function that does not unwind.
-            // Without it a failed registration only loses the restoration.
-            unsafe { nix::libc::atexit(restore_mode) };
-        });
-        let mut mode = REGULAR_MODE.lock().unwrap_or_else(PoisonError::into_inner);
-        *mode = Some(regular.clone());
-        Self
-    }
-}
-
-impl Drop for ModeGuard {
-    fn drop(&mut self) {
-        restore_mode();
     }
 }
 
@@ -158,7 +123,7 @@ pub(super) struct LineReader {
     /// The thread waits for a line.
     is_reading: bool,
     /// Exists if the lines come from a terminal.
-    mode: Option<ModeGuard>,
+    mode: Option<RegularMode>,
     screen: Screen,
 }
 
@@ -186,7 +151,7 @@ impl LineReader {
                 bind(KeyEvent::new(char::from(key), Modifiers::NONE));
             }
         }
-        let guard = mode.as_ref().map(ModeGuard::new);
+        let guard = mode.as_ref().map(RegularMode::new);
         let key = mode.as_ref().map(listen_for_ctrl_c).transpose()?;
         let (requests, waiting) = thread_mpsc::channel();
         let (found, lines) = mpsc::unbounded_channel();
