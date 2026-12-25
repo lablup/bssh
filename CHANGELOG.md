@@ -130,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A login waits up to 30 seconds for an agent that shows a question for another host. It gave up after 5 seconds (#432).
 - The keys of an agent can be used if the comment of one of them is not UTF-8, or if bssh cannot read one of them. No key of the agent was used then. As in OpenSSH, bssh takes lists of up to 2048 keys (#432).
 - A login that fails says if the agent does not list its keys or has refused to sign (#432).
+- A file of more than 1 MiB that is named as a key is not read, and bssh says so (#432).
 - `~user` is expanded in `UserKnownHostsFile`, `ControlPath` and `IdentityAgent`. A user that does not exist is an error (#432).
 - `ForwardAgent` with a path or variable works the same with and without a jump host or `ProxyCommand` (#432).
 - With `--sudo-password`, bssh also offers `SUDO_PROMPT` to bssh-server. It only did so with OpenSSH (#432).

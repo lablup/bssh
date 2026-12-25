@@ -288,7 +288,8 @@ pub(crate) fn expand_known_hosts_path(
     // As in OpenSSH, only a `~` of the template itself counts.
     let Some((mut expanded, rest)) = split_home(template, home.as_deref().map(Path::new))? else {
         tracing::warn!(
-            "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {template}"
+            "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {}",
+            escape_field(template)
         );
         return Ok(None);
     };
