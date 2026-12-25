@@ -1021,7 +1021,10 @@ fn values_that_change_nothing_are_not_reported() {
     for option in ["fingerprinthash md5", "useblacklistedkeys yes"] {
         let shown = of(&format!("Host target\n {option}\n"));
         let (keyword, _) = option.split_once(' ').unwrap();
-        let warning = format!("Unsupported SSH config option '{keyword}' at line 2");
+        let warning = format!(
+            "Unsupported SSH config option '{keyword}' at {}:2;",
+            path(&config)
+        );
         assert!(shown.starts_with(&warning), "{shown}");
         assert_eq!(shown.lines().count(), 1, "{shown}");
     }
