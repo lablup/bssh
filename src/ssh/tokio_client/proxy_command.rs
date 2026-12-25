@@ -194,7 +194,6 @@ impl AsyncWrite for ProxyCommandStream {
 #[derive(Debug)]
 struct ProxyCompletion {
     status: Result<ExitStatus, String>,
-    stderr: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -202,13 +201,13 @@ struct ProxyProcessState {
     command: String,
     completion: Mutex<Option<ProxyCompletion>>,
     completed: Notify,
+    messages: Mutex<Messages>,
 }
 
 impl ProxyProcessState {
-    fn record(&self, status: io::Result<ExitStatus>, stderr: Vec<u8>) {
+    fn record(&self, status: io::Result<ExitStatus>) {
         let completion = ProxyCompletion {
             status: status.map_err(|error| error.to_string()),
-            stderr,
         };
         *self
             .completion
@@ -228,9 +227,13 @@ impl ProxyProcessState {
             Ok(status) => status.to_string(),
             Err(error) => format!("could not read exit status: {error}"),
         };
-        let stderr = String::from_utf8_lossy(&completion.stderr)
+        let messages = lock(&self.messages);
+        let mut stderr = String::from_utf8_lossy(&messages.captured)
             .trim()
             .to_string();
+        if messages.is_truncated {
+            stderr.push_str("\n[proxy stderr truncated]");
+        }
 
         Some(ProxyFailure {
             command: self.command.clone(),
@@ -284,6 +287,10 @@ impl ProxyCommandProcess {
 
     pub(crate) fn terminate(&self) {
         self.monitor.abort();
+        // The error has those of a proxy that failed.
+        if self.state.failure().is_none() {
+            show_waiting(&self.state.messages);
+        }
     }
 }
 
@@ -354,13 +361,16 @@ pub(crate) fn spawn_proxy_command(
         command: expanded,
         completion: Mutex::new(None),
         completed: Notify::new(),
+        messages: Mutex::default(),
     });
     let monitor_state = Arc::clone(&state);
     let monitor = tokio::spawn(async move {
-        let stderr_task = tokio::spawn(drain_stderr(stderr));
-        let status = child.wait().await;
-        let stderr = stderr_task.await.unwrap_or_default();
-        monitor_state.record(status, stderr);
+        let messages = &monitor_state.messages;
+        let (status, ()) = tokio::join!(child.wait(), take_messages(stderr, messages));
+        if status.as_ref().is_ok_and(ExitStatus::success) {
+            show_waiting(messages);
+        }
+        monitor_state.record(status);
     });
     let monitor = monitor.abort_handle();
 
@@ -370,26 +380,75 @@ pub(crate) fn spawn_proxy_command(
     })
 }
 
-async fn drain_stderr(mut stderr: ChildStderr) -> Vec<u8> {
-    let mut captured = Vec::new();
+/// The messages of a proxy. As with OpenSSH, the user sees them while it runs: it
+/// may ask to log in somewhere and wait for that. Those of a proxy that fails are
+/// in the error, so they appear only after a moment.
+#[derive(Debug, Default)]
+struct Messages {
+    /// For the error.
+    captured: Vec<u8>,
+    is_truncated: bool,
+    /// What the user has not seen yet.
+    waiting: Vec<u8>,
+}
+
+impl Messages {
+    /// How long a proxy may take to end after the message that says why.
+    const DELAY: Duration = Duration::from_millis(500);
+
+    fn add(&mut self, bytes: &[u8]) {
+        let room = MAX_CAPTURED_STDERR.saturating_sub(self.captured.len());
+        self.captured
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        self.is_truncated |= bytes.len() > room;
+        self.waiting.extend_from_slice(bytes);
+    }
+}
+
+fn lock(messages: &Mutex<Messages>) -> std::sync::MutexGuard<'_, Messages> {
+    messages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Show what the user has not seen of the messages of a proxy.
+fn show_waiting(messages: &Mutex<Messages>) {
+    let waiting = std::mem::take(&mut lock(messages).waiting);
+    if !waiting.is_empty() {
+        crate::utils::diagnostics::write_of_program(&waiting);
+    }
+}
+
+async fn take_messages(mut stderr: ChildStderr, messages: &Mutex<Messages>) {
     let mut buffer = [0_u8; 4096];
-    let mut truncated = false;
-
-    while let Ok(read) = stderr.read(&mut buffer).await {
-        if read == 0 {
-            break;
+    let mut due: Option<tokio::time::Instant> = None;
+    loop {
+        let delay = async {
+            match due {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            read = stderr.read(&mut buffer) => match read {
+                Ok(read) if read > 0 => {
+                    let now = tokio::time::Instant::now();
+                    let mut messages = lock(messages);
+                    messages.add(&buffer[..read]);
+                    if messages.waiting.len() > MAX_CAPTURED_STDERR {
+                        due = Some(now);
+                    } else {
+                        due.get_or_insert(now + Messages::DELAY);
+                    }
+                }
+                _ => return,
+            },
+            () = delay => {
+                show_waiting(messages);
+                due = None;
+            }
         }
-        let remaining = MAX_CAPTURED_STDERR.saturating_sub(captured.len());
-        if remaining > 0 {
-            captured.extend_from_slice(&buffer[..read.min(remaining)]);
-        }
-        truncated |= read > remaining;
     }
-
-    if truncated {
-        captured.extend_from_slice(b"\n[proxy stderr truncated]");
-    }
-    captured
 }
 
 #[cfg(unix)]

@@ -1335,6 +1335,8 @@ explicitly selects a direct connection. When ProxyCommand and ProxyJump both
 appear in ssh_config, the first obtained value is used; command-line -J takes
 precedence over both. ProxyJump none and \-J none only turn off jump hosts, so a
 ProxyCommand that comes later is used.
+What the command writes to standard error appears while it runs. If it fails, the
+error names its status and these messages.
 .br
 Example:
 .I ProxyCommand nc %h %p

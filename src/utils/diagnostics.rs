@@ -67,7 +67,10 @@ impl Held {
     fn keep(&mut self, kind: Kind, line: &[u8]) -> bool {
         match kind {
             Kind::Log => self.push_log(line),
-            Kind::Message if self.screens > 0 => self.lines.push_back((false, line.to_vec())),
+            Kind::Message if self.screens > 0 => {
+                show_in_log_panel(line);
+                self.lines.push_back((false, line.to_vec()));
+            }
             Kind::Message => return false,
         }
         true
@@ -101,6 +104,23 @@ impl Held {
             bytes.extend_from_slice(&line);
         }
         bytes
+    }
+}
+
+/// Let the TUI show a message that waits for its end. Some ask for something, such
+/// as the touch of a security key.
+fn show_in_log_panel(message: &[u8]) {
+    use crate::ui::tui::log_buffer::LogEntry;
+
+    let Some(buffer) = crate::utils::get_log_buffer() else {
+        return;
+    };
+    let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    for line in String::from_utf8_lossy(message).lines() {
+        let line = escape_field(line.trim_end()).into_owned();
+        if !line.is_empty() {
+            buffer.push(LogEntry::new(tracing::Level::WARN, "bssh".into(), line));
+        }
     }
 }
 
@@ -450,6 +470,11 @@ pub(crate) fn write_banner(banner: &str) {
     if write_on_thread(None, Kind::Message, bytes, Wait::UntilReleased).is_none() {
         let _ = write_to(None, Kind::Message, bytes);
     }
+}
+
+/// Write what a program that bssh runs prints to standard error, unchanged.
+pub(crate) fn write_of_program(bytes: &[u8]) {
+    let _ = write(Kind::Message, bytes, Wait::UntilReleased);
 }
 
 /// Write one human-facing diagnostic line to the configured destination.
