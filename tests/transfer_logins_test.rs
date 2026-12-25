@@ -25,14 +25,24 @@ mod door;
 mod ssh_server;
 #[path = "common/terminal.rs"]
 mod terminal;
+#[path = "common/unused_port.rs"]
+mod unused_port;
 
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use bssh::server::BsshServer;
+use bssh::server::auth::hash_password;
+use bssh::server::config::{ServerConfig, UserDefinition};
+use tokio::net::TcpStream;
 
 use client::{Client, wait_until};
 use door::{Door, Fate};
 use ssh_server::{Log, TestServer, new_key};
 use terminal::Workspace;
+use unused_port::unused_port;
 
 const FILES: usize = 200;
 /// Of each file.
@@ -360,6 +370,60 @@ async fn another_host_does_not_get_the_rest() {
         }
     });
     futures::future::join_all(runs).await;
+}
+
+/// A code can be used only once, and nobody waits for thousands of questions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_is_asked_for_again_only_after_a_loss() {
+    const QUESTION: &str = "tester@127.0.0.1's password: ";
+    let work = Workspace::new();
+    make_tree(&work.root.join("tree"));
+    let user = UserDefinition {
+        name: "tester".into(),
+        password_hash: hash_password("secret").unwrap(),
+        shell: Some("/bin/sh".into()),
+        home: Some(work.root.clone()),
+        env: Default::default(),
+    };
+    let config = ServerConfig::builder()
+        .host_key(work.write_key("host", &new_key()))
+        .allow_publickey_auth(false)
+        .allow_password_auth(true)
+        .password_users(vec![user])
+        .build();
+    let port = unused_port();
+    let address = (Ipv4Addr::LOCALHOST, port);
+    tokio::spawn(async move { BsshServer::new(config).run_at(address).await });
+    let start = async {
+        while TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let limit = Duration::from_secs(60);
+    tokio::time::timeout(limit, start).await.expect("no server");
+
+    let doors = [&[][..], &[Fate::HangUpAfterBytes(MIDDLE)]];
+    let doors = doors.map(|fates| Door::new(port, fates));
+    let doors = futures::future::join_all(doors).await;
+    doors.iter().for_each(Door::open);
+    work.config(&[("a", doors[0].port), ("b", doors[1].port)], "");
+    for (host, questions) in [("a", 1), ("b", 2)] {
+        let copy = work.root.join(format!("copy-{host}"));
+        let args = ["-H", host, "upload", "-r", "tree", copy.to_str().unwrap()];
+        let replies = vec![(QUESTION, "secret\n"); questions];
+        let (success, terminal) = work.run_on_tty(&args, &replies).await;
+        assert!(success, "{terminal}");
+        assert_eq!(terminal.matches(QUESTION).count(), questions, "{terminal}");
+        assert_eq!(count_complete(|index| copy.join(name(index))), FILES);
+        set_mode(&copy.join("d1"), 0o755);
+    }
+    set_mode(&work.root.join("tree/d1"), 0o755);
+
+    // Nobody can answer.
+    let args = ["-H", "a", "upload", "-r", "tree", "nowhere"];
+    let (success, output) = work.run(&args).await;
+    assert!(!success, "{output}");
+    assert!(output.contains("200 transfers failed"), "{output}");
 }
 
 /// The file is known before a host has its turn.

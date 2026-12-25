@@ -137,8 +137,7 @@ async fn a_file_in_tiny_parts_does_not_fill_the_memory() {
     assert!(error.contains("many short ones"), "{error}");
 }
 
-/// Gives as much for one request as OpenSSH did before it told its limits, and counts
-/// it.
+/// Gives what it is asked for, and counts it.
 struct Counting(Arc<AtomicU64>);
 
 impl russh_sftp::server::Handler for Counting {
@@ -180,7 +179,7 @@ impl russh_sftp::server::Handler for Counting {
         _offset: u64,
         length: u32,
     ) -> Result<Data, Self::Error> {
-        let data = vec![0; length.min(64 << 10) as usize];
+        let data = vec![0; length as usize];
         self.0.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(Data { id, data })
     }
