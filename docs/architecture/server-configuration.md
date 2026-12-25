@@ -838,6 +838,7 @@ The SCP handler implements multiple security measures:
 **Symlink Escape Prevention:**
 - With a root directory, symlinks are followed before a file is opened, also in names that the client sends in recursive transfers and in links to files that do not exist yet
 - If the result is outside the root directory, access is denied
+- The root directory itself can be neither removed nor renamed. Its path can be a symlink
 - A recursive download copies what a symlink in a directory leads to, by the name of the link, as OpenSSH does. The root directory and the rules of the filter hold for the real path. A link that leads out of the root directory, to nothing, or back to a directory that contains it is reported to the client and left out, and the status is then 1
 
 **Input Validation:**
@@ -1064,7 +1065,7 @@ For the order of the arguments of `symlink`, the server does as OpenSSH: the tar
 ### Security Features
 
 **Paths:**
-Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
+Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. A path whose links make all of these together longer than 32 KiB is refused. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
 
 The file that was checked is the one that is used: no link is followed after the check. If a path cannot be checked, the operation is refused. The rename of a directory is the exception: what another program puts into it between the check and the rename is moved too.
 

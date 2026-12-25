@@ -61,7 +61,6 @@ use std::ffi::OsStr;
 use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Buf as _, Bytes};
@@ -75,6 +74,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::attributes::{Changed, Changes};
 use super::audit::{EventType, FileAudit, FileReporter};
 use super::confine::resolve_inside;
+use super::exec::loggable;
+use super::filter::gate::Names;
 use super::filter::{Operation, TransferGate};
 use super::place::{
     Area, Entry, Last, Listing, Place, Problem, blocking, is_too_long, is_type, regular_size,
@@ -213,7 +214,7 @@ struct Entered {
 
 /// A directory that is sent to the client, and what is left of it.
 struct Sent {
-    place: Place,
+    names: Names,
     target: Target,
     /// The device and the number of the directory.
     id: (libc::dev_t, libc::ino_t),
@@ -561,7 +562,7 @@ impl ScpHandler {
         tracing::debug!(
             user = %user_info.username,
             mode = %mode,
-            path = %target_path.display(),
+            path = %loggable(&target_path.to_string_lossy()),
             chroot = ?root_dir.as_ref().map(|p| p.display().to_string()),
             cwd = %cwd.display(),
             "Creating SCP handler"
@@ -681,7 +682,7 @@ impl ScpHandler {
         tracing::info!(
             user = %self.user_info.username,
             mode = %self.mode,
-            path = %self.target_path.display(),
+            path = %loggable(&self.target_path.to_string_lossy()),
             recursive = %self.recursive,
             "Starting SCP session"
         );
@@ -1409,8 +1410,8 @@ impl ScpHandler {
                 continue;
             };
             let target = last.target.join(&name);
-            let directory = Arc::new(last.listing.as_fd().try_clone_to_owned()?);
-            let entry = last.place.entry(&directory, &name);
+            let directory = last.listing.as_fd().try_clone_to_owned()?;
+            let entry = Place::entry(directory, &last.names, &name);
             sent.push(last);
             let is_link = matches!(&stat, Ok(stat) if is_type(stat, SFlag::S_IFLNK));
             let kind = match stat {
@@ -1495,26 +1496,27 @@ impl ScpHandler {
             gate.check(Operation::ListDir, &place.names, None)?;
             let listing = Listing::new(place.open_directory()?)?;
             let stat = fstat(&listing)?;
-            Ok((place, listing, stat))
+            // The place keeps the directory open that this one is in.
+            Ok((place.names, listing, stat))
         };
         let open = audit.record(EventType::DirectoryListed, asked, None, open);
-        let (place, listing, stat) = match blocking(open).await {
+        let (names, listing, stat) = match blocking(open).await {
             Ok(opened) => opened,
             Err(problem) => {
                 return self.report(output, &target.shown, &problem).await;
             }
         };
-        let path = place.names.path();
+        let path = names.path();
 
         tracing::debug!(
             user = %self.user_info.username,
             path = %path.display(),
             "Sending directory"
         );
-        let names = (&*target.shown, path);
-        if self.announce(output, 'D', &stat, 0, names, input).await? {
+        let shown = (&*target.shown, path);
+        if self.announce(output, 'D', &stat, 0, shown, input).await? {
             sent.push(Sent {
-                place,
+                names,
                 target,
                 id: id(&stat),
                 listing,
@@ -1561,7 +1563,7 @@ impl ScpHandler {
         self.has_errors = true;
         tracing::warn!(
             user = %self.user_info.username,
-            path = ?shown,
+            path = %loggable(&shown.to_string_lossy()),
             "SCP cannot transfer a file: {reason}"
         );
         let path = shown.to_string_lossy().replace('\n', "\\^J");

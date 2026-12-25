@@ -18,6 +18,7 @@
 //! and the name of the user. It has no reference to the server or to the
 //! connection. What it decides goes through [`DecisionLog`].
 
+use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -94,45 +95,73 @@ impl std::error::Error for Refused {}
 
 /// All names of one file that are known: that of the client, those of the links
 /// on the way, and last the one without links.
+///
+/// The names of everything in a directory begin with those of the directory, which
+/// they share: a walk through a deep tree keeps the names of each level.
 #[derive(Debug, Clone)]
-pub(crate) struct Names(Vec<PathBuf>);
+pub(crate) struct Names {
+    /// The names of a directory that the file is in, or of the file itself.
+    first: Arc<[PathBuf]>,
+    /// The way from there to the file, which is empty for the file itself.
+    below: PathBuf,
+    /// The path without links.
+    path: PathBuf,
+}
 
 impl Names {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self(vec![path])
+        Self {
+            first: [path.clone()].into(),
+            below: PathBuf::new(),
+            path,
+        }
     }
 
     /// Add a name, which is nearer to the file than those before.
     pub(crate) fn push(&mut self, path: PathBuf) {
-        if self.0.last() != Some(&path) {
-            self.0.push(path);
+        if self.path != path {
+            let names = self.all().map(Cow::into_owned);
+            self.first = names.chain([path.clone()]).collect();
+            self.below = PathBuf::new();
+            self.path = path;
         }
     }
 
     /// The path as the client asked for it, on the host.
-    pub(crate) fn asked(&self) -> &Path {
-        self.0.first().map_or(Path::new("/"), PathBuf::as_path)
+    pub(crate) fn asked(&self) -> Cow<'_, Path> {
+        self.all().next().unwrap_or(Cow::Borrowed(&self.path))
     }
 
     /// The path without links.
     pub(crate) fn path(&self) -> &Path {
-        self.0.last().map_or(Path::new("/"), PathBuf::as_path)
+        &self.path
     }
 
-    #[cfg(test)]
-    pub(crate) fn all(&self) -> &[PathBuf] {
-        &self.0
+    pub(crate) fn all(&self) -> impl Iterator<Item = Cow<'_, Path>> {
+        let is_first = self.below.as_os_str().is_empty();
+        self.first.iter().map(move |path| match is_first {
+            true => Cow::Borrowed(path.as_path()),
+            false => Cow::Owned(path.join(&self.below)),
+        })
     }
 
     /// The names of the directory that this is in.
     pub(crate) fn parent(&self) -> Self {
-        let parent = |path: &PathBuf| path.parent().unwrap_or(path).to_path_buf();
-        Self(self.0.iter().map(parent).collect())
+        let parent = |path: &Path| path.parent().unwrap_or(path).to_path_buf();
+        Self {
+            first: self.all().map(|path| parent(&path)).collect(),
+            below: PathBuf::new(),
+            path: parent(&self.path),
+        }
     }
 
     /// The names of something in this directory.
     pub(crate) fn join(&self, name: &Path) -> Self {
-        Self(self.0.iter().map(|path| path.join(name)).collect())
+        Self {
+            first: Arc::clone(&self.first),
+            below: self.below.join(name),
+            path: self.path.join(name),
+        }
     }
 }
 
@@ -254,8 +283,8 @@ impl TransferGate {
     ) -> Verdict<'p> {
         files
             .iter()
-            .flat_map(|names| &names.0)
-            .map(|path| policy.evaluate(path, size, operation, &self.user))
+            .flat_map(|names| names.all())
+            .map(|path| policy.evaluate(&path, size, operation, &self.user))
             .reduce(Verdict::stricter)
             .unwrap_or(Verdict {
                 result: FilterResult::Deny,

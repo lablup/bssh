@@ -67,6 +67,7 @@ use tokio::sync::Mutex;
 use super::attributes::{Changed, Changes};
 use super::audit::{EventType, FileAudit, FileReporter};
 use super::confine::resolve_inside;
+use super::exec::loggable;
 use super::filter::gate::Names;
 use super::filter::{FilterResult, Operation, TransferGate};
 use super::place::{Area, Last, Listing, Place, Problem, blocking, regular_size};
@@ -1469,7 +1470,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         let audit = self.area.audit.clone();
         let work = move |gate: &TransferGate, names: &Names, file: BorrowedFd<'_>| {
             let result = change(gate, names, file);
-            audit.done(EventType::AttributesChanged, names.asked(), None, &result);
+            audit.done(EventType::AttributesChanged, &names.asked(), None, &result);
             result
         };
         self.with_handle(&handle, work).await?;
@@ -1607,8 +1608,8 @@ impl SftpHandler {
         if !is_inside || !resolved.starts_with(root) {
             tracing::warn!(
                 user = %self.user_info.username,
-                link = %link_path.display(),
-                target = %targetpath,
+                link = %loggable(&link_path.to_string_lossy()),
+                target = %loggable(targetpath),
                 "Relative symlink target escapes chroot"
             );
             let reason = "The target of a new link is outside the root";
