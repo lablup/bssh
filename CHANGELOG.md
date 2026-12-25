@@ -417,7 +417,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `upload` and `download` report at once that a server refuses SFTP. OpenSSH servers without the subsystem led to a timeout after 10 seconds (#425).
 - **`-C` and `Compression yes` compress connections to OpenSSH servers**, with `zlib@openssh.com` after the login. They used to have no effect there. With `-C`, a server without it gives a warning (#428).
 - `default_mode`, `prompt_format`, `colors` and `work_dir` in the `interactive` block of `config.yaml` take effect in every session, and so do `--prompt-format` and `--work-dir`. A cluster only overrides the settings that its own block has. Keys without effect, such as `keybindings`, give a warning (#428).
-- `!broadcast` works also if `broadcast_prefix` or `node_switch_prefix` is set (#428).
+- Every character of `--work-dir` and `work_dir` is a part of the name, also spaces, quotes and semicolons. Only `~` at the start and variables such as `$USER` are replaced on the host. A name with control characters is an error (#428).
+- Prompts of interactive sessions show invisible and reordering characters in the names of hosts, users and directories escaped. `prompt_format` can have colors and line breaks, but no other control characters (#428).
+- `!broadcast` works also if `broadcast_prefix` or `node_switch_prefix` is set. An empty prefix counts as not set (#428).
 - In a Backend.AI session, commands run on all nodes from each container, and the exit code is that of the main container. From a sub container, bssh used to leave out the first node (#428).
 - `-H` accepts host names with `_`, such as aliases of ssh_config, and with `--`, such as international names (#428).
 - `-i` finds a file whose path starts with `~` in quotes, and `~user` works there and in `IdentityFile` (#428).

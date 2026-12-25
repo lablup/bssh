@@ -65,6 +65,9 @@ and without
 Enable SSH transport compression. Equivalent to
 .IR "Compression yes" .
 It uses the method zlib@openssh.com, which starts after the login. If the server does not offer it, a warning says so, and the connection has no compression.
+As with OpenSSH, everything that flows over a connection in one direction is compressed together, also passwords for sudo and forwarded connections.
+The size of the packets then says something about the content, so do not use it for a connection that carries secrets next to data that others can choose.
+Compression helps on slow connections and slows down transfers on fast ones.
 .B \-v
 shows what the two sides agreed on.
 
