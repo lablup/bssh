@@ -115,7 +115,7 @@ The end of a program can come after the `session_end` of its connection, because
 
 ### Refused Logins
 
-- A public key without a valid signature is an `auth_failure` too. Clients offer their keys first and sign with one that the server accepts, so a connection has at most one event for all keys that it only offered, with the last of them in `key` and their number in `details`.
+- A public key without a valid signature is an `auth_failure` too. Clients offer their keys first and sign with one that the server accepts, so a connection has at most one event for all keys that it only offered, with the last of them in `user` and `key` and their number in `details`.
 - A connection that has no login after `server.timeout` has an event with the result `denied` and an empty `user`.
 - When the server has too many connections, each connection has one event.
 - Connections that are refused before they can log in have the event `ip_blocked`. This also happens if the system has no file descriptors or processes left for them.
