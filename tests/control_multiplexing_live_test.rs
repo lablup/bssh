@@ -204,7 +204,7 @@ async fn two_passengers_share_exactly_one_authenticated_transport() {
     assert!(message.contains("\r\n  kexalgorithm "));
     assert!(message.contains("\r\n  hostkeyalgorithm ssh-ed25519\r\n"));
     assert!(message.contains("\r\n  cipher "));
-    assert!(message.contains("\r\n  compression zlib\r\n"));
+    assert!(message.contains("\r\n  compression zlib@openssh.com\r\n"));
     assert!(message.contains("\r\n    compressed traffic statistics unavailable\r\n"));
     assert!(!message.contains("kexalgorithm unavailable"));
     assert!(!message.contains("hostkeyalgorithm unavailable"));

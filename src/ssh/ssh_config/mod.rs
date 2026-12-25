@@ -137,6 +137,7 @@ pub use evaluation::SessionContext;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
 pub use jump_host::DestinationHostKeyOptions;
 pub(crate) use jump_host::Hop;
+pub(crate) use path::expand_home;
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };

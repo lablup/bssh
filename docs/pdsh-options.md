@@ -632,8 +632,10 @@ pdsh --version
 
 **Example Output** (when running as pdsh):
 ```
-bssh 1.4.2 (pdsh compatibility mode)
+pdsh X.Y.Z
 ```
+
+X.Y.Z is the version of bssh.
 
 ### `-h` (--help)
 

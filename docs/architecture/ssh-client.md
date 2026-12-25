@@ -42,7 +42,7 @@
 - Full SFTP support for file transfers
 - SFTP uploads/downloads use bounded pipelined streaming with up to 64 concurrent SFTP READ/WRITE requests, capped at the default russh-sftp packet size to avoid whole-file buffering and oversized server-advertised limits; the pipelining is bssh's own (`src/ssh/tokio_client/sftp_client.rs`, on russh-sftp's public `RawSftpSession`), and uploads request `fsync@openssh.com` before closing when the server offers it
 - SSH keepalive support via `SshConnectionConfig`:
-  - `keepalive_interval`: Interval between keepalive packets (default: 60s, 0 to disable)
+  - `keepalive_interval`: Interval between keepalive packets (default: 30s, 0 to disable)
   - `keepalive_max`: Maximum unanswered keepalive packets before disconnect (default: 3)
   - Equivalent to OpenSSH `ServerAliveInterval` and `ServerAliveCountMax`
 
@@ -594,7 +594,6 @@ lazy_static = "1.5" # Regex compilation optimization
 ```
 
 **Future Enhancements:**
-- Configuration file for custom keybindings
 - Output filtering/search within TUI
 - Mouse support for clickable UI
 - Session recording and replay
@@ -853,7 +852,6 @@ pub struct ConnectionPool {
 **Recommendation:**
 Focus on more impactful optimizations like:
 - Connection timeout tuning
-- SSH compression for large outputs
 - Buffered I/O optimizations
 - Early termination on critical failures
 - Parallel DNS resolution

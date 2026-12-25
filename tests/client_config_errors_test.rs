@@ -498,16 +498,18 @@ clusters:
         "defaults.sshkey (line 7), did you mean 'ssh_key'?",
         "defaults.jump_host.prt (line 10), did you mean 'port'?",
         "interactive.promt_format (line 12), did you mean 'prompt_format'?",
-        "interactive.keybindings.quti (line 16), did you mean 'quit'?",
         "clusters.web.parallell (line 3), did you mean 'parallel'?",
         "clusters.web.jump_hosts (line 20), did you mean 'jump_host'?",
         "clusters.web.nodes[1].prot (line 26), did you mean 'port'?",
         // All settings of this jump host are in ssh_config.
         "clusters.web.nodes[1].jump_host.user (line 29)",
-        "clusters.web.interactive.keybindings.nonsense_key (line 32)",
     ];
     let path = setup.path(HOME_FILE);
     let start = format!("Unknown keys in {}: ", path.display());
+    let unused = format!(
+        "Keys without effect in {}: interactive.keybindings (line 15); clusters.web.interactive.keybindings (line 31)\n",
+        path.display()
+    );
 
     for args in [
         &["list"][..],
@@ -518,7 +520,8 @@ clusters:
         let outcome = setup.run(args).await;
         assert_eq!(outcome.code, Some(0), "{outcome}");
         assert_eq!(outcome.stderr.matches(&start).count(), 1, "{outcome}");
-        assert_eq!(outcome.stderr.lines().count(), 1, "{outcome}");
+        assert_eq!(outcome.stderr.lines().count(), 2, "{outcome}");
+        assert!(outcome.stderr.contains(&unused), "{outcome}");
         for (index, key) in expected.iter().enumerate() {
             assert_eq!(outcome.stderr.contains(key), index != 0, "{key}: {outcome}");
         }

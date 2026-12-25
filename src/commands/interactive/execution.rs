@@ -27,6 +27,7 @@ use super::super::interactive_signal::{
     TerminalGuard, reset_interrupt, setup_async_signal_handlers, setup_signal_handlers,
 };
 use super::types::{InteractiveCommand, InteractiveResult};
+use super::work_dir;
 
 /// The first error has the type and the reason, all have been shown.
 fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
@@ -37,13 +38,14 @@ fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
 impl InteractiveCommand {
     /// Main entry point for interactive session execution
     pub async fn execute(mut self) -> Result<InteractiveResult> {
+        self.work_dir = work_dir::check(self.work_dir)?;
         // SSH-compatible shells always use the raw byte-stream runner. Regular
         // bssh interactive sessions retain their traditional line UI fallback.
         // The keys can go to one remote shell only, so several hosts always get
         // whole lines.
-        let has_one_host = self.single_node || self.nodes.len() == 1;
-        self.single_node = has_one_host;
-        if has_one_host && self.should_use_raw_session()? {
+        let has_remote_prompt = self.has_remote_prompt()?;
+        self.single_node |= self.nodes.len() == 1;
+        if has_remote_prompt {
             self.execute_with_pty().await
         } else {
             // Use traditional rustyline-based interactive mode (existing implementation)
@@ -72,6 +74,9 @@ impl InteractiveCommand {
         }
 
         let mut session_config = self.pty_config.clone();
+        // As if the user typed it, with the Enter key of a terminal.
+        let cd = self.work_dir.as_deref().map(work_dir::cd_command);
+        session_config.first_input = cd.map(|command| command + "\r");
         if let Some(policy) = self.session_policy.take() {
             session_config.environment = policy.environment;
             session_config.escape_char = policy.escape_char;
@@ -125,6 +130,7 @@ impl InteractiveCommand {
     /// Execute traditional interactive session (existing implementation)
     pub(super) async fn execute_traditional(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
+        self.warn_unknown_colors();
 
         // Determine which nodes to connect to
         let mut nodes_to_connect = self.select_nodes_to_connect()?;

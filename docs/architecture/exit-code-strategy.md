@@ -58,7 +58,14 @@ pub fn identify_main_rank(nodes: &[Node]) -> Option<usize> {
  }
  }
 
- // 2. Fallback: First node is main rank (standard convention)
+ // 2. The main container of the session, seen from another one
+ if env::var_os("BACKENDAI_CLUSTER_HOSTS").is_some {
+ if let Some(idx) = nodes.iter.position(|n| n.host == "main1") {
+ return Some(idx);
+ }
+ }
+
+ // 3. Fallback: First node is main rank (standard convention)
  if !nodes.is_empty {
  Some(0)
  } else {
@@ -69,7 +76,10 @@ pub fn identify_main_rank(nodes: &[Node]) -> Option<usize> {
 
 **Detection Priority**:
 1. `BACKENDAI_CLUSTER_ROLE=main` + `BACKENDAI_CLUSTER_HOST` match
-2. First node in the node list (index 0)
+2. In another container of a Backend.AI session, the node `main1`
+3. First node in the node list (index 0)
+
+`BACKENDAI_CLUSTER_ROLE` and `BACKENDAI_CLUSTER_HOST` describe the container that bssh runs in, so in a container with another role they do not name the main rank. Backend.AI names each container after its role and its number in this role, and a session has one container with the role `main`. The place of `main1` in `BACKENDAI_CLUSTER_HOSTS` is not fixed.
 
 **Backend.AI Integration**: Automatic detection in multi-node sessions without configuration.
 
@@ -89,7 +99,7 @@ Four strategies are available to handle different scenarios:
 
 **Example**:
 ```bash
-bssh exec "mpirun -n 16 ./simulation"
+bssh --cluster production "mpirun -n 16 ./simulation"
 EXIT_CODE=$?
 
 case $EXIT_CODE in
@@ -125,7 +135,7 @@ ExitCodeStrategy::MainRank => {
 
 **Example**:
 ```bash
-bssh --require-all-success exec "disk-check"
+bssh --require-all-success --cluster production "disk-check"
 if [ $? -ne 0 ]; then
  alert_ops "Node failure detected"
 fi
@@ -154,7 +164,7 @@ ExitCodeStrategy::RequireAllSuccess => {
 
 **Example**:
 ```bash
-bssh --check-all-nodes exec "mpirun ./program"
+bssh --check-all-nodes --cluster production "mpirun ./program"
 # Main failed → main's exit code
 # Main OK + others failed → 1
 # All OK → 0
@@ -357,11 +367,11 @@ if exit_code != 0 {
 
 ```bash
 # Before: Exit code discarded
-bssh exec "mpirun ./program"
+bssh --cluster production "mpirun ./program"
 # Returns: 1 (just "failed", no details)
 
 # After: Exit code preserved
-bssh exec "mpirun ./program"
+bssh --cluster production "mpirun ./program"
 # Returns: 139 (SIGSEGV - immediate diagnosis!)
 
 # ✅ No changes needed - behavior improved
@@ -371,10 +381,10 @@ bssh exec "mpirun ./program"
 
 ```bash
 # Before: Implicit all-must-succeed
-bssh exec "health-check"
+bssh --cluster production "health-check"
 
 # After: Add --require-all-success flag
-bssh --require-all-success exec "health-check"
+bssh --require-all-success --cluster production "health-check"
 
 # ⚠️ Action required: Add flag to preserve behavior
 ```

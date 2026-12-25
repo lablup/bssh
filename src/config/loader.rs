@@ -74,17 +74,25 @@ impl Config {
         })?;
         config.path = Some(path.to_path_buf());
 
-        if let Some(unknown) = structure.and_then(|keys| keys.describe_unknown_keys()) {
-            crate::warningln!("Unknown keys in {}: {unknown}", escape_path(path));
+        if let Some(structure) = structure {
+            let unused = structure.unused_keys();
+            for (what, keys) in [
+                ("Unknown keys", unused.unknown),
+                ("Keys without effect", unused.without_effect),
+            ] {
+                if let Some(keys) = keys {
+                    crate::warningln!("{what} in {}: {keys}", escape_path(path));
+                }
+            }
         }
         Ok(config)
     }
 
-    /// Create a cluster configuration from Backend.AI environment variables.
+    /// Create a cluster configuration from Backend.AI environment variables. It has
+    /// all nodes of the session, whatever the role of this one is.
     pub fn from_backendai_env() -> Option<Cluster> {
         let cluster_hosts = env::var("BACKENDAI_CLUSTER_HOSTS").ok()?;
         let _current_host = env::var("BACKENDAI_CLUSTER_HOST").ok()?;
-        let cluster_role = env::var("BACKENDAI_CLUSTER_ROLE").ok();
 
         // Parse the hosts into nodes
         let mut nodes = Vec::new();
@@ -101,22 +109,8 @@ impl Config {
             return None;
         }
 
-        // Check if we should filter nodes based on role
-        let filtered_nodes = if let Some(role) = &cluster_role {
-            if role == "main" {
-                // If current node is main, execute on all nodes
-                nodes
-            } else {
-                // If current node is sub, only execute on sub nodes
-                // For now, we'll execute on all nodes except the main (first) node
-                nodes.into_iter().skip(1).collect()
-            }
-        } else {
-            nodes
-        };
-
         Some(Cluster {
-            nodes: filtered_nodes,
+            nodes,
             defaults: ClusterDefaults {
                 ssh_key: Some("/home/config/ssh/id_cluster".to_string()),
                 ..ClusterDefaults::default()

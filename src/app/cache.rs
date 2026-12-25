@@ -122,8 +122,12 @@ pub async fn handle_cache_stats(detailed: bool, clear: bool, maintain: bool) {
         bssh::outln!("\n{}", "Note: Caching is currently disabled".red());
         bssh::outln!("Unset BSSH_CACHE_ENABLED to enable caching");
     } else if stats.current_entries == 0 && total_requests == 0 {
-        bssh::outln!("\n{}", "Note: No SSH configs have been loaded yet".yellow());
-        bssh::outln!("Try running some bssh commands to populate the cache");
+        // Nothing is stored between runs.
+        bssh::outln!(
+            "\n{}",
+            "Note: Each run of bssh has a cache of its own, so this command always shows an empty one"
+                .yellow()
+        );
     }
 
     bssh::outln!("\n{}", "Environment Variables:".bright_blue());

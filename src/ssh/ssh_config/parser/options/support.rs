@@ -705,4 +705,62 @@ mod tests {
 
         assert_eq!(unimplemented, expected);
     }
+
+    /// The man page names every keyword, and describes none that has no effect as
+    /// if it had one.
+    #[test]
+    fn the_man_page_has_all_keywords_in_the_right_place() {
+        use crate::test_helpers::{man_entries, man_section};
+
+        let words = |text: &str| -> HashSet<String> {
+            text.split(|character: char| !character.is_ascii_alphanumeric())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        };
+        let options = man_section("SSH CONFIGURATION OPTIONS");
+        let (before, rest) = options
+            .split_once("\n.SS Keywords Without Effect\n")
+            .expect("a list of the keywords without effect");
+        let (list, after) = rest.split_once("\n.SS ").unwrap();
+        let without_effect = words(list);
+        let described = format!("{before}\n.SS {after}");
+        let entries: HashSet<_> = man_entries(&described).flat_map(words).collect();
+        let everywhere_else = words(&format!("{}{described}", man_section("OPTIONS")));
+
+        let mut wrong = Vec::new();
+        for (keyword, _, support, _) in ACCEPTED_KEYWORDS {
+            let right = match support {
+                Unimplemented => without_effect.contains(*keyword) && !entries.contains(*keyword),
+                Runtime(_) => {
+                    everywhere_else.contains(*keyword) && !without_effect.contains(*keyword)
+                }
+            };
+            if !right {
+                wrong.push(keyword);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The examples of the documents show nothing that has no effect.
+    #[test]
+    fn the_examples_of_the_documents_have_an_effect() {
+        let page = include_str!("../../../../../docs/man/bssh.1");
+        let (_, page) = page.split_once("\n# ~/.ssh/config\n").unwrap();
+        let readme = include_str!("../../../../../README.md");
+        let mut examples: Vec<_> = readme
+            .split("\n```ssh-config\n")
+            .skip(1)
+            .map(|example| example.split_once("\n```").unwrap().0)
+            .collect();
+        examples.push(page.split_once("\n.fi\n").unwrap().0);
+        assert!(examples.len() > 5);
+        for example in examples {
+            let config = crate::ssh::ssh_config::SshConfig::parse(example).unwrap();
+            for host in config.hosts.iter() {
+                let options = &host.unimplemented_options;
+                assert!(options.is_empty(), "{options:?} in {example}");
+            }
+        }
+    }
 }

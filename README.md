@@ -498,11 +498,11 @@ The TUI includes an in-app log panel that captures error and warning messages wi
 - Panel height adjustable from 3-10 lines
 
 **TUI Activation:**
-- **Automatic**: Multi-node execution in interactive terminal
+- **Automatic**: Command on the hosts of `-H` or `--cluster` in an interactive terminal, also if it is only one
 - **Disabled when**:
-  - Single node execution
+  - A single destination as in `bssh host command`
   - Output piped or redirected (`| tee`, `>`)
-  - CI environment (`CI=true`)
+  - CI environment (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL` or `TRAVIS` is set)
   - Explicit flags (`--stream`, `--output-dir`)
 - **Minimum terminal size**: 40x10 characters
 
@@ -742,7 +742,8 @@ ssh_config의 `HostName` 별칭을 적용하고 `-4`, `-6`, `AddressFamily`에 �
 
 By default, bssh returns the main rank's exit code, matching MPI-oriented
 tools such as `mpirun`, `srun`, and `mpiexec`. Choose an explicit strategy
-when a workflow must account for every node.
+when a workflow must account for every node. In a multi-node session of
+Backend.AI, the main rank is the main container, and otherwise the first node.
 
 | Strategy | Behavior | Use case |
 |----------|----------|----------|
@@ -953,6 +954,19 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 - **`SSH_AUTH_SOCK`**: SSH agent socket path (Unix-like systems)
 - **`SSH_ASKPASS`**, **`SSH_ASKPASS_REQUIRE`**: Program that answers questions, and when it is used. See [Askpass Programs](#askpass-programs)
 
+### Output and Log Variables
+
+- **`NO_COLOR`**: If it is set and not empty, the output has no colors, except with `--color always`. `TERM=dumb` does the same
+- **`RUST_LOG`**: Filter for the log, for example `RUST_LOG=bssh=debug,russh=trace`. It replaces the level of `-v`
+- **`CI`**, **`GITHUB_ACTIONS`**, **`GITLAB_CI`**, **`JENKINS_URL`**, **`TRAVIS`**: If one of them is set, the TUI does not open
+
+### Cache Variables
+
+A run of bssh keeps the ssh_config files and environment variables that it has read, for a short time and only for itself.
+
+- **`BSSH_CACHE_ENABLED`**, **`BSSH_CACHE_SIZE`**, **`BSSH_CACHE_TTL`**: For ssh_config files. Defaults: yes, 100 files, 300 seconds
+- **`BSSH_ENV_CACHE_ENABLED`**, **`BSSH_ENV_CACHE_SIZE`**, **`BSSH_ENV_CACHE_TTL`**: For environment variables in paths of ssh_config. Defaults: yes, 50 variables, 30 seconds
+
 ### SSH Password Variable
 
 - **`BSSH_PASSWORD`**: SSH password for automated password authentication
@@ -1020,7 +1034,7 @@ Backend.AI environment variables used:
 Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured.
 
 **Automatic Detection:**
-When these environment variables are set, bssh automatically creates a "backendai" cluster and uses it by default when no `--cluster` or `-H` options are specified.
+When these environment variables are set, bssh automatically creates the cluster `bai_auto` and uses it by default when no `--cluster` or `-H` options are specified. It has all nodes, whether the current one is the main node or not.
 
 Example:
 ```bash
@@ -1060,20 +1074,15 @@ defaults:
 # Global interactive mode settings (optional)
 interactive:
   default_mode: multiplex        # single_node or multiplex
-  prompt_format: "[{node}] $ "   # Variables: {node}, {user}, {host}, {pwd}
+  prompt_format: "{host} $ "     # Variables: {node}, {user}, {host}, {pwd}
   history_file: ~/.bssh_history
   show_timestamps: false         # Show timestamps in output
   work_dir: /home/admin          # Initial working directory
-  broadcast_prefix: "!all "      # Prefix for broadcasting to all nodes
+  broadcast_prefix: "!all "      # Also sends a line to all nodes, like "!broadcast "
   node_switch_prefix: "!"        # Prefix for special commands
-  colors:                        # Node-specific colors in output
-    node1: red
-    node2: blue
-    node3: green
-  keybindings:
-    switch_node: "Ctrl+N"
-    broadcast_toggle: "Ctrl+B"
-    quit: "Ctrl+Q"
+  colors:                        # Colors of the names of nodes in output
+    web1.example.com: red        # black, red, green, yellow, blue, magenta, cyan or white,
+    web2.example.com: bright_blue  # also with bright_ before it
 
 clusters:
   production:
@@ -1168,7 +1177,7 @@ If jump host authentication fails due to username mismatch, specify the username
 
 ## SSH Configuration Support
 
-bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts. `GSSAPIAuthentication`, which most Linux distributions enable for all hosts, is only mentioned with `-v`. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
+bssh reads OpenSSH-style configuration through `-F` or the default locations (`~/.ssh/config`, `/etc/ssh/ssh_config`), including certificate authentication and forwarding directives. Runtime support is tracked per keyword; accepted but unimplemented directives emit a warning when they are in effect for a target host or one of its jump hosts, unless the value asks for what bssh does anyway. `GSSAPIAuthentication`, which most Linux distributions enable for all hosts, is only mentioned with `-v`. See the [compatibility status ledger](docs/openssh-compatibility-status.md) for remaining semantic and protocol gaps.
 
 If `/etc/ssh/ssh_config` does not exist, bssh reads `/usr/etc/ssh/ssh_config`, the file of openSUSE. Its relative `Include` paths start at `/etc/ssh` too.
 
@@ -1195,8 +1204,6 @@ These options enable enterprise-grade PKI authentication using SSH certificates:
 |--------|-------------|---------|
 | **CertificateFile** | SSH certificate file for PKI authentication (max 100 files) | `CertificateFile ~/.ssh/id_rsa-cert.pub` |
 | **CASignatureAlgorithms** | CA signature algorithms for certificate validation (max 256) | `CASignatureAlgorithms ssh-ed25519,rsa-sha2-512` |
-| **HostbasedAuthentication** | Enable host-based authentication (yes/no) | `HostbasedAuthentication yes` |
-| **HostbasedAcceptedAlgorithms** | Algorithms for host-based auth (max 256) | `HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
 
 ### Port Forwarding Control Options
 
@@ -1204,9 +1211,8 @@ These options provide fine-grained control over SSH port forwarding:
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| **GatewayPorts** | Control remote port forwarding (yes/no/clientspecified) | `GatewayPorts clientspecified` |
 | **ExitOnForwardFailure** | Terminate connection if port forwarding fails (yes/no) | `ExitOnForwardFailure yes` |
-| **PermitRemoteOpen** | Allowed destinations for remote forwarding (max 1000) | `PermitRemoteOpen localhost:8080` |
+| **PermitRemoteOpen** | Destinations that the users of a remote dynamic forward (`-R` without a target) can reach, all in one line (max 1000). As in OpenSSH, only the first line counts | `PermitRemoteOpen localhost:8080 db.internal:5432` |
 
 ### Proxy Options
 
@@ -1232,8 +1238,8 @@ These options enable powerful automation workflows and command execution feature
 | Option | Description | Example |
 |--------|-------------|---------|
 | **PermitLocalCommand** | Allow local command execution after connection (yes/no, default: no) | `PermitLocalCommand yes` |
-| **LocalCommand** | Execute local command after successful connection (supports tokens: %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
-| **RemoteCommand** | Execute command on remote host instead of shell. With `-H` or `-C` and no command, each host runs its own one, and all hosts need one | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
+| **LocalCommand** | Execute local command after successful connection (supports tokens such as %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
+| **RemoteCommand** | Execute command on remote host instead of shell. With `-H` or `--cluster` and no command, each host runs its own one, and all hosts need one | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
 | **KnownHostsCommand** | Command to fetch host keys dynamically (supports tokens) | `KnownHostsCommand /usr/local/bin/fetch-host-key %H` |
 | **ForkAfterAuthentication** | Fork to background after authentication (yes/no) | `ForkAfterAuthentication yes` |
 | **SessionType** | Session type: none/subsystem/default | `SessionType none` |
@@ -1241,13 +1247,15 @@ These options enable powerful automation workflows and command execution feature
 
 **Token Substitution:**
 LocalCommand and KnownHostsCommand support the following tokens:
-- `%h` - Remote hostname (from config)
-- `%H` - Remote hostname (as specified on command line)
-- `%n` - Original hostname
+- `%h` - Remote hostname, after `HostName` of ssh_config
+- `%n` - Hostname as given on the command line
 - `%p` - Remote port
 - `%r` - Remote username
 - `%u` - Local username
+- `%C`, `%d`, `%i`, `%j`, `%k`, `%L`, `%l` - As in OpenSSH
 - `%%` - Literal percent sign
+
+`%T` exists only in LocalCommand, and `%H`, the name that is looked up in known_hosts, only in KnownHostsCommand.
 
 ### Host Key Verification & Security Options
 
@@ -1256,13 +1264,11 @@ These options provide enhanced security and host key management features:
 | Option | Description | Example |
 |--------|-------------|---------|
 | **StrictHostKeyChecking** | How to check host keys, for each host (yes/ask/accept-new/no, default: accept-new). See [How host keys are checked](#how-host-keys-are-checked) | `StrictHostKeyChecking yes` |
-| **NoHostAuthenticationForLocalhost** | Skip host key verification for localhost (yes/no, default: no) | `NoHostAuthenticationForLocalhost yes` |
 | **HashKnownHosts** | Hash hostnames in known_hosts file for security (yes/no, default: no) | `HashKnownHosts yes` |
 | **CheckHostIP** | Check host IP address in known_hosts (yes/no, default: no) | `CheckHostIP no` |
-| **VisualHostKey** | Display ASCII art of host key fingerprint (yes/no, default: no) | `VisualHostKey yes` |
 | **HostKeyAlias** | Alias for host key lookup in known_hosts. `-o HostKeyAlias` applies to the destination only; a jump host uses the alias of its own `Host` block | `HostKeyAlias lb.example.com` |
 | **VerifyHostKeyDNS** | Verify host keys using DNS SSHFP records (yes/no/ask, default: no) | `VerifyHostKeyDNS ask` |
-| **UpdateHostKeys** | Accept updated host keys from server (yes/no/ask, default: no) | `UpdateHostKeys ask` |
+| **UpdateHostKeys** | Accept updated host keys from server (yes/no, default: no). bssh cannot ask, so `ask` rejects them with a warning | `UpdateHostKeys yes` |
 
 #### How host keys are checked
 
@@ -1385,7 +1391,6 @@ These options provide fine-grained control over authentication behavior:
 |--------|-------------|---------|
 | **NumberOfPasswordPrompts** | Attempts for password and for keyboard-interactive authentication, counted separately (1-10, default: 3) | `NumberOfPasswordPrompts 1` |
 | **KbdInteractiveAuthentication** | Answer the server's own prompts, such as one-time codes, on the terminal (yes/no, default: yes; `ChallengeResponseAuthentication` is an alias) | `KbdInteractiveAuthentication no` |
-| **EnableSSHKeysign** | Enable ssh-keysign for host-based auth (yes/no, default: no) | `EnableSSHKeysign yes` |
 
 ### Network & Connection Options
 
@@ -1394,17 +1399,20 @@ These options control network-level connection behavior:
 | Option | Description | Example |
 |--------|-------------|---------|
 | **BindInterface** | Bind connection to specific network interface | `BindInterface tun0` |
-| **IPQoS** | Set IP QoS/DSCP values (interactive bulk) | `IPQoS lowdelay throughput` |
+| **IPQoS** | Set IP QoS/DSCP values for sessions with a terminal and for everything else (default: `ef cs0`). The older `lowdelay`, `throughput` and `reliability` change nothing, as in OpenSSH | `IPQoS af21 cs1` |
 | **RekeyLimit** | Control SSH session key renegotiation (data time) | `RekeyLimit 1G 1h` |
 
-### X11 Forwarding Options
+### Options Without Effect
 
-These options control X11 display forwarding behavior:
+bssh knows these keywords of OpenSSH, of its older versions and of the packages of distributions, but does not implement them. `bssh -G` prints them as given. If the value asks for something that bssh does not do, a warning says so.
 
-| Option | Description | Example |
-|--------|-------------|---------|
-| **ForwardX11Timeout** | Timeout for untrusted X11 forwarding (0 = no timeout) | `ForwardX11Timeout 1h` |
-| **ForwardX11Trusted** | Enable trusted X11 forwarding (yes/no, default: no) | `ForwardX11Trusted yes` |
+- **X11**: `ForwardX11`, `ForwardX11Timeout`, `ForwardX11Trusted`, `XAuthLocation`
+- **Host-based and GSSAPI authentication**: `HostbasedAuthentication`, `HostbasedAcceptedAlgorithms` (also `HostbasedKeyTypes`), `EnableSSHKeysign`, `GSSAPIAuthentication`, `GSSAPIDelegateCredentials`, `GSSAPIKeyExchange`, `GSSAPIKexAlgorithms`, `GSSAPIClientIdentity`, `GSSAPIServerIdentity`, `GSSAPIRenewalForcesRekey`, `GSSAPITrustDns`
+- **Agent**: `IdentityAgent`. Set `SSH_AUTH_SOCK` for another agent
+- **Host keys and names**: `NoHostAuthenticationForLocalhost`, `VisualHostKey`, `FingerprintHash` (fingerprints are SHA256), `WarnWeakCrypto`, `GlobalKnownHostsFile2`, `UserKnownHostsFile2`, `UseBlacklistedKeys`, `CanonicalizeHostname`, `CanonicalDomains`, `CanonicalizeFallbackLocal`, `CanonicalizeMaxDots`, `CanonicalizePermittedCNAMEs`
+- **Forwarding and tunnels**: `GatewayPorts` (name the address in the forwarding instead, as in `-L 0.0.0.0:8080:web:80`), `StreamLocalBindMask`, `StreamLocalBindUnlink`, `Tunnel`, `TunnelDevice`
+- **Session and log**: `ChannelTimeout`, `EnableEscapeCommandline`, `ObscureKeystrokeTiming`, `LogVerbose`, `SyslogFacility`, `AppleMultiPath`
+- **Obsolete**: `Cipher`, `FallBackToRsh`, `Protocol` (always 2), `ProtocolKeepAlives`, `RhostsAuthentication`, `SetupTimeOut`, `UsePrivilegedPort`, `UseRoaming`, `UseRsh`
 
 ### Authentication and Security Management Options
 
@@ -1416,10 +1424,8 @@ These options provide essential authentication management, security enforcement,
 | **AddKeysToAgent** | Add a key read from a file to the SSH agent once the server accepts it (yes/no/ask/confirm, a lifetime such as `1h`, or `confirm 1h`; default: no) | `AddKeysToAgent yes` |
 | **UseKeychain** | **[macOS only]** Use macOS Keychain for SSH key passphrases (yes/no) | `UseKeychain yes` |
 | **IgnoreUnknown** | Silently skip later unknown options matching a pattern list | `IgnoreUnknown UseKeychain` |
-| **IdentityAgent** | Custom SSH agent socket path or "none" (parsed and shown by `-G`, not applied yet) | `IdentityAgent ~/.1password/agent.sock` |
 | **PubkeyAcceptedAlgorithms** | Restrict allowed public key algorithms (max 256) | `PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512` |
 | **RequiredRSASize** | Smallest RSA key in bits for host keys and user keys (default: 1024, which is also the least that applies). See [Small RSA keys](#small-rsa-keys) | `RequiredRSASize 2048` |
-| **FingerprintHash** | Fingerprint hash algorithm (md5/sha256; parsed and shown by `-G`, not applied yet) | `FingerprintHash sha256` |
 
 **Key Benefits:**
 - **IdentitiesOnly**: Solves multi-account authentication conflicts
@@ -1447,8 +1453,6 @@ Host *.prod.example.com
     CertificateFile ~/.ssh/prod-user-cert.pub
     CertificateFile ~/.ssh/prod-host-cert.pub
     CASignatureAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
-    HostbasedAuthentication yes
-    HostbasedAcceptedAlgorithms ssh-ed25519,rsa-sha2-512
 ```
 
 #### Strict Port Forwarding Control
@@ -1456,11 +1460,8 @@ Host *.prod.example.com
 ```ssh-config
 # Secure hosts with restricted port forwarding
 Host *.secure.prod.example.com
-    GatewayPorts clientspecified
     ExitOnForwardFailure yes
-    PermitRemoteOpen localhost:8080
-    PermitRemoteOpen db.internal:5432
-    PermitRemoteOpen cache.internal:6379
+    PermitRemoteOpen localhost:8080 db.internal:5432 cache.internal:6379
 ```
 
 #### Proxy Connection Optimization
@@ -1505,17 +1506,15 @@ Host tunnel
 #### Host Key Verification, Authentication, and Network Options
 
 ```ssh-config
-# Local development environment - skip localhost verification
+# Local development environment
 Host localhost 127.0.0.1 ::1
-    NoHostAuthenticationForLocalhost yes
     NumberOfPasswordPrompts 1
 
 # Security-hardened configuration with host key protection
 Host *.secure.example.com
     HashKnownHosts yes
-    VisualHostKey yes
     VerifyHostKeyDNS ask
-    UpdateHostKeys ask
+    UpdateHostKeys yes
     CheckHostIP no
 
 # Load-balanced service with shared host key
@@ -1525,17 +1524,11 @@ Host lb-node-*
 # Multi-homed host with specific interface binding
 Host vpn-only
     BindInterface tun0
-    IPQoS lowdelay throughput
+    IPQoS af21 cs1
 
 # High-security session with frequent rekeying
 Host sensitive-data
     RekeyLimit 500M 30m
-
-# X11 forwarding with timeout and trust for graphics workstation
-Host graphics-workstation
-    ForwardX11 yes
-    ForwardX11Trusted yes
-    ForwardX11Timeout 2h
 ```
 
 #### Authentication and Security Best Practices
@@ -1563,30 +1556,17 @@ Host *
     IgnoreUnknown UseKeychain
     UseKeychain yes
 
-# Custom SSH agent (1Password, gpg-agent); bssh does not apply IdentityAgent yet,
-# so set SSH_AUTH_SOCK for bssh
-Host secure-*
-    IdentityAgent ~/.1password/agent.sock
-
-# Disable SSH agent for specific hosts
-Host no-agent-host
-    IdentityAgent none
-
 # Security-hardened production servers
 Host *.prod.example.com
     # Only allow modern, secure algorithms
     PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
     # Enforce strong RSA keys
     RequiredRSASize 2048
-    # Use modern fingerprint hashing
-    FingerprintHash sha256
 
 # Legacy system compatibility
 Host legacy.example.com
     # Allow older RSA keys
     RequiredRSASize 1024
-    # Use MD5 for legacy fingerprint verification
-    FingerprintHash md5
 ```
 
 #### Complete Example with Include and Match
@@ -1594,7 +1574,6 @@ Host legacy.example.com
 ```ssh-config
 # Base security settings
 Host *
-    HostbasedAuthentication no
     ExitOnForwardFailure no
     PermitLocalCommand no
 
@@ -1602,11 +1581,9 @@ Host *
 Host *.prod.example.com
     CertificateFile ~/.ssh/prod-cert.pub
     CASignatureAlgorithms ssh-ed25519,rsa-sha2-512
-    HostbasedAuthentication yes
 
 # Match directive for secure hosts
 Match host *.secure.prod.example.com
-    GatewayPorts clientspecified
     ExitOnForwardFailure yes
     PermitRemoteOpen localhost:8080
 
@@ -1626,7 +1603,7 @@ Host web.secure.prod.example.com
 
 A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces. An empty value such as `User ""` is an error too, except for keywords where OpenSSH allows it. `LocalForward` and `RemoteForward` take the listener and the target as two words, as in `LocalForward 8080 internal-server:80`. Only `RemoteForward` may leave out the target, which makes it a dynamic forward.
 
-Keywords that the OpenSSH packages of Linux distributions and macOS add, such as `GSSAPIKexAlgorithms`, are known, but have no effect in bssh. `bssh -G` prints them as given.
+`bssh -G host` prints the values in effect for a host. What is not set has the value that bssh uses, for example `connecttimeout 30`. The settings of `config.yaml` are not included.
 
 ```bash
 # Use default SSH config (~/.ssh/config)
@@ -1647,37 +1624,64 @@ bssh -F ~/.ssh/prod-config --cluster production upload app.tar.gz /opt/
 ```
 Options:
   -H, --hosts <HOSTS>                     Comma-separated list of hosts (user@host:port format, ranges, ^file)
-  -C                                      Enable SSH compression
+  -C                                      Enable SSH compression (zlib@openssh.com, after the login)
   -f                                      Go to background after authentication; the output still appears
   --cluster <CLUSTER>                     Cluster name from configuration file
   --filter <PATTERN>                      Use only these hosts, by name or address (comma-separated, wildcards like 'web*', ranges, ^file)
   --exclude <HOSTS>                       Exclude hosts from target list by name or address (comma-separated, wildcards, ranges, ^file)
   --config <FILE>                         Configuration file to use, and no other
   -l, --login <USER>                      User to log in as on the remote hosts, not on jump hosts
-  -i, --identity <IDENTITY>               SSH private key file path (prompts for passphrase if encrypted)
+  -i, --identity <IDENTITY>               SSH private key file path, also with ~ (prompts for passphrase if encrypted)
+  -p, --port <PORT>                       Port of the remote hosts, not of jump hosts
+  -o, --option <OPTION>                   Option in the format of ssh_config, such as -o Compression=yes
+  -F, --ssh-config <FILE>                 ssh_config file to use instead of the default ones
+  -P, --tag <TAG>                         Tag for Match tagged in ssh_config
+  -c, --cipher <CIPHERS>                  Ciphers, separated by commas
+  -m, --macs <MACS>                       MAC algorithms, separated by commas
   -A                                      Enable authentication-agent forwarding
   --use-agent                             Use SSH agent for authentication (Unix/Linux/macOS only)
   --password                              Use password authentication (will prompt for password)
-  -S <CONTROL_PATH>                       Multiplexing control socket path
+  -S, --control-path <CONTROL_PATH>       Multiplexing control socket path
+  -M, --control-master                    Become the master of a shared connection (twice: confirm each use)
+  -O, --control-command <COMMAND>         Command for the master: check, forward, cancel, exit, stop, proxy, conninfo, channels
   -e, --escape-char <CHAR>                Escape character of sessions with a remote terminal, or none [default: ~]
   --sudo-password                         Prompt for sudo password to auto-respond to sudo prompts
   -N                                      Do not execute a remote command
+  -n, --stdin-null                        Read standard input from /dev/null
+  -s, --subsystem                         The command is the name of a subsystem
+  -t, --tty                               Request a remote terminal
+  -T, --no-tty                            Do not request a remote terminal
+  -x, --no-x11                            Disable X11 forwarding (bssh never forwards X11)
+  -2                                      Use version 2 of the protocol (always so)
   -k                                      Disable GSSAPI credential delegation
   -b <BIND_ADDRESS>                       Bind to a local source address
+  -4, --ipv4                              Use IPv4 addresses only
+  -6, --ipv6                              Use IPv6 addresses only
   -J, --jump-host <JUMP_HOSTS>            Jump hosts: [user@]host[:port],... (else ssh_config, else local user and port 22)
   -L, --local-forward <SPEC>              Local port forwarding [bind_address:]port:host:hostport
   -R, --remote-forward <SPEC>             Remote port forwarding [bind_address:]port:host:hostport
   -D, --dynamic-forward <SPEC>            Dynamic port forwarding (SOCKS) [bind_address:]port[/version]
-  --strict-host-key-checking <MODE>       Host key checking mode for all hosts (yes/no/accept-new) [default: -o, then ssh_config, then accept-new]
+  -W, --stdio-forward <HOST:PORT>         Connect standard input and output to a port that the server can reach
+  --strict-host-key-checking <MODE>       Host key checking mode for all hosts (yes/ask/accept-new/no) [default: -o, then ssh_config, then accept-new]
   --parallel <PARALLEL>                   Maximum parallel connections [default: 10]
-  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300, none with a local terminal or a shared connection]
+  --timeout <TIMEOUT>                     Command timeout in seconds (0 for unlimited) [default: 300, none with -t at a local terminal or a shared connection]
   --connect-timeout <SECONDS>             SSH connection timeout in seconds (default: ssh_config ConnectTimeout, else 30)
   --server-alive-interval <SECONDS>       SSH keepalive interval in seconds (0 to disable) [default: 30]
   --server-alive-count-max <COUNT>        Max keepalive messages without response [default: 3]
   --output-dir <OUTPUT_DIR>               Output directory for command results
+  --stream                                Print output as it arrives, each line with its host, also in a pipe
   --no-prefix                             Disable hostname prefix in output
+  --color <WHEN>                          Color the output: auto, always or never [default: auto]
   --fail-fast                             Stop on the first failed node
+  --any-failure                           Return the largest exit code of all nodes
+  --require-all-success                   Return 0 only if all nodes succeeded, else 1
+  --check-all-nodes                       Return the exit code of the main rank, or 1 if only other nodes failed
   --batch                                 Terminate all jobs on the first Ctrl+C
+  --pdsh-compat                           Take the options of pdsh
+  -G                                      Print the ssh_config values in effect for a host and exit
+  -Q, --query <QUERY>                     List supported algorithms (-Q help shows the queries)
+  -E <FILE>                               Append messages and the log to a file
+  -q, --quiet                             Print only errors
   -v, --verbose                           Increase verbosity (-v, -vv, -vvv)
   -h, --help                              Print help
   -V, --version                           Print version
@@ -1754,11 +1758,11 @@ Interactive mode can be configured in your `config.yaml` file with both global a
 ```yaml
 interactive:
   default_mode: multiplex        # or single_node
-  prompt_format: "[{node}] $ "
+  prompt_format: "{host} $ "
   history_file: ~/.bssh_history
   show_timestamps: true          # Add timestamps to output
   work_dir: /home/user
-  broadcast_prefix: "!all "      # Custom prefix for broadcast commands
+  broadcast_prefix: "!all "      # Second name for "!broadcast "
   node_switch_prefix: "!"        # Custom prefix for special commands
 ```
 
@@ -1780,6 +1784,12 @@ clusters:
 3. Global configuration
 4. Built-in defaults
 
+A cluster only overrides the settings that its `interactive` block has.
+
+The prompt format is for the lines that bssh reads. `{node}` is the user and the host, and `{pwd}` is the directory of the remote shell, also after `cd`. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. Control characters and invisible characters in the values are escaped. The format can have colors, such as `"\e[32m{host}\e[0m> "` in `config.yaml`, and line breaks, and its other control characters are escaped. With one host at a terminal, the remote shell shows its own prompt.
+
+For `work_dir` and `--work-dir`, bssh sends a `cd` to each shell as its first line. The shell replaces `~` at the start and variables such as `$USER`, and every other character is a part of the name, also spaces and quotes. A name with control characters is an error. A program that runs instead of a shell, or a login script that reads input, gets the line as if it was typed.
+
 With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 
 The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. SIGINT from another program ends the session with 130.
@@ -1788,7 +1798,7 @@ In a session that reads whole lines, Ctrl+C removes the line that you type. The 
 
 To keep the shells, type `trap : INT` first, if they are POSIX shells such as bash, dash or zsh. The second press then ends only the command that runs, and the shell goes on with the rest of its line.
 
-With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
+With redirected input, for example `bssh --cluster production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 
@@ -1814,23 +1824,24 @@ Interactive mode supports special commands for node management. By default, thes
 | `!help` or `!?` | Show help for special commands |
 | `exit` | Exit interactive mode |
 
-**Note**: The `!` prefix and `!broadcast` command can be customized via configuration:
+**Note**: The `!` prefix can be changed in the configuration, and `!broadcast` can get a second name:
 ```yaml
 interactive:
-  node_switch_prefix: "@"        # Use @ instead of !
-  broadcast_prefix: "@all "      # Use @all instead of !broadcast
+  node_switch_prefix: "@"        # @node1, @list and @broadcast instead of !node1, !list and !broadcast
+  broadcast_prefix: "@all "      # "@all uptime" is the same as "@broadcast uptime"
 ```
 
 #### Node Indicators in Prompt
 
 The prompt shows node status with visual indicators:
 - `●` Active node (commands will be executed)
-- `○` Inactive node (connected but not receiving commands)
-- `·` Disconnected node
+- `·` Inactive node (connected but not receiving commands)
+- `○` Disconnected node
+
+If some nodes are inactive, the active ones show their number.
 
 Examples:
 - `[● ● ●] bssh>` - All 3 nodes active
-- `[● ○ ○] bssh>` - Only first node active
 - `[1 · ·] (1/3) bssh>` - Node 1 active, nodes 2 and 3 inactive
 
 For large clusters (>10 nodes), the prompt uses a compact format:
@@ -1850,16 +1861,16 @@ Active nodes: node1.example.com, node2.example.com, node3.example.com
 [● ● ●] bssh> !node1
 Switched to node 1
 
-[● ○ ○] (1/3) bssh> hostname
+[1 · ·] (1/3) bssh> hostname
 [node1] node1.example.com
 
-[● ○ ○] (1/3) bssh> !broadcast date
+[1 · ·] (1/3) bssh> !broadcast date
 Broadcasting command to all connected nodes...
 [node1] Thu Aug 22 10:30:00 UTC 2025
 [node2] Thu Aug 22 10:30:00 UTC 2025
 [node3] Thu Aug 22 10:30:00 UTC 2025
 
-[● ○ ○] (1/3) bssh> !all
+[1 · ·] (1/3) bssh> !all
 All nodes activated
 
 [● ● ●] bssh> df -h /

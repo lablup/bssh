@@ -54,14 +54,14 @@ const INTERACTIVE: &[&str] = &[
     "prompt_format",
     "history_file",
     "colors",
-    "keybindings",
     "broadcast_prefix",
     "node_switch_prefix",
     "show_timestamps",
     "work_dir",
 ];
 
-const KEYBINDINGS: &[&str] = &["switch_node", "broadcast_toggle", "quit", "clear_screen"];
+/// Keys of [`INTERACTIVE`] in files for older versions, which never used them.
+const WITHOUT_EFFECT: &[&str] = &["keybindings"];
 
 /// The structure of a YAML document, without its scalars.
 pub(super) enum Structure {
@@ -120,16 +120,14 @@ impl Structure {
         names.map(|(name, _)| name.name.clone()).collect()
     }
 
-    /// A list of all unknown keys with their paths and lines, if there are any.
-    pub(super) fn describe_unknown_keys(&self) -> Option<String> {
-        let mut unknown = Unknown::default();
-        unknown.check_top_level(self);
-        let count = unknown.found.len();
-        let mut listed = unknown.listed;
-        if count > MAX_LISTED {
-            listed.push(format!("and {} more", count - MAX_LISTED));
+    /// Look for keys that bssh does not use.
+    pub(super) fn unused_keys(&self) -> UnusedKeys {
+        let mut found = Unknown::default();
+        found.check_top_level(self);
+        UnusedKeys {
+            unknown: found.unknown.describe(),
+            without_effect: found.without_effect.describe(),
         }
-        (count > 0).then(|| listed.join("; "))
     }
 
     fn entries(&self) -> &[(Key, Structure)] {
@@ -140,12 +138,51 @@ impl Structure {
     }
 }
 
+/// Descriptions of keys with their paths and lines, where there are any.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnusedKeys {
+    pub unknown: Option<String>,
+    /// Keys that bssh knows, but does not use.
+    pub without_effect: Option<String>,
+}
+
 #[derive(Default)]
 struct Unknown {
-    /// The names and lines of all unknown keys.
+    unknown: KeyList,
+    /// The known keys that do nothing.
+    without_effect: KeyList,
+}
+
+#[derive(Default)]
+struct KeyList {
+    /// The names and lines of all keys.
     found: HashSet<(String, u64)>,
     /// Descriptions of the first ones.
     listed: Vec<String>,
+}
+
+impl KeyList {
+    /// Add `key`, and return the list if a description is needed.
+    fn add(&mut self, key: &Key) -> Option<&mut Vec<String>> {
+        // An anchor that several clusters use would repeat its keys.
+        let is_new = self.found.insert((key.name.clone(), key.line));
+        (is_new && self.listed.len() < MAX_LISTED).then_some(&mut self.listed)
+    }
+
+    fn describe(mut self) -> Option<String> {
+        let count = self.found.len();
+        if count > MAX_LISTED {
+            self.listed.push(format!("and {} more", count - MAX_LISTED));
+        }
+        (count > 0).then(|| self.listed.join("; "))
+    }
+}
+
+/// `key` in `path`, as a message shows it.
+fn describe_key(path: &str, key: &Key) -> String {
+    let separator = if path.is_empty() { "" } else { "." };
+    let place = format!("{path}{separator}{}", key.name);
+    format!("{} (line {})", escape_field(&place), key.line)
 }
 
 impl Unknown {
@@ -206,10 +243,15 @@ impl Unknown {
     }
 
     fn check_interactive(&mut self, path: &str, value: &Structure) {
-        self.check_plain(path, value, INTERACTIVE);
         for (key, value) in value.entries() {
-            if key.name == "keybindings" {
-                self.check_plain(&format!("{path}.keybindings"), value, KEYBINDINGS);
+            if !WITHOUT_EFFECT.contains(&key.name.as_str()) {
+                if !INTERACTIVE.contains(&key.name.as_str()) {
+                    self.add(path, key, INTERACTIVE.iter());
+                }
+            } else if !matches!(value, Structure::Null)
+                && let Some(listed) = self.without_effect.add(key)
+            {
+                listed.push(describe_key(path, key));
             }
         }
     }
@@ -224,18 +266,14 @@ impl Unknown {
     }
 
     fn add<'a>(&mut self, path: &str, key: &Key, known: impl Iterator<Item = &'a &'static str>) {
-        // An anchor that several clusters use would repeat its keys.
-        let is_new = self.found.insert((key.name.clone(), key.line));
-        if !is_new || self.listed.len() == MAX_LISTED {
+        let Some(listed) = self.unknown.add(key) else {
             return;
-        }
-        let separator = if path.is_empty() { "" } else { "." };
-        let place = format!("{path}{separator}{}", key.name);
-        let mut text = format!("{} (line {})", escape_field(&place), key.line);
+        };
+        let mut text = describe_key(path, key);
         if let Some(similar) = most_similar(&key.name, known) {
             text.push_str(&format!(", did you mean '{similar}'?"));
         }
-        self.listed.push(text);
+        listed.push(text);
     }
 }
 
@@ -376,8 +414,7 @@ impl<'de> Visitor<'de> for KeyVisitor {
 mod tests {
     use super::*;
     use crate::config::{
-        Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, JumpHostConfig, KeyBindings,
-        NodeConfig,
+        Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, JumpHostConfig, NodeConfig,
     };
     use std::collections::BTreeSet;
 
@@ -399,7 +436,6 @@ mod tests {
         assert_eq!(keys_of(Config::default()), set(&[TOP_LEVEL]));
         assert_eq!(keys_of(Defaults::default()), set(&[DEFAULTS]));
         assert_eq!(keys_of(InteractiveConfig::default()), set(&[INTERACTIVE]));
-        assert_eq!(keys_of(KeyBindings::default()), set(&[KEYBINDINGS]));
         let cluster = Cluster {
             nodes: Vec::new(),
             defaults: ClusterDefaults::default(),
@@ -437,7 +473,7 @@ mod tests {
     }
 
     fn describe(text: &str) -> Option<String> {
-        Structure::parse(text).unwrap().describe_unknown_keys()
+        Structure::parse(text).unwrap().unused_keys().unknown
     }
 
     #[test]
@@ -468,6 +504,15 @@ mod tests {
         assert_eq!(
             describe(text).unwrap(),
             "clusters.one.prot (line 2), did you mean 'port'?"
+        );
+
+        let text = "x-a: &a\n  keybindings: {}\nclusters:\n  one:\n    interactive:\n      <<: *a\n  two:\n    interactive:\n      <<: *a\n";
+        assert_eq!(
+            Structure::parse(text).unwrap().unused_keys(),
+            UnusedKeys {
+                unknown: None,
+                without_effect: Some("clusters.one.interactive.keybindings (line 2)".to_string()),
+            }
         );
     }
 }

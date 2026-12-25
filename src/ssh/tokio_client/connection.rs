@@ -37,6 +37,9 @@ use super::host_certificate::CertificateVerdict;
 use super::host_key_question::{NewKey, QuestionSlot, with_answers};
 use super::host_verification::{Changed, CheckMode, HostKeyTrust, KeyCheck, Verdict};
 use super::jump_host_key::{Contradiction, JumpHostKeyCheck};
+use super::kex_diagnostics::{
+    AskedCompression, KexDiagnostics, compression_name, kex_diagnostic_lines,
+};
 #[cfg(test)]
 use super::known_hosts_file::Unreadable;
 use super::known_hosts_file::{HostName, KnownHostsLookup, Purpose, look_up};
@@ -179,10 +182,8 @@ pub struct SshConnectionConfig {
     /// `FATAL` or `ERROR`.
     pub hides_info: bool,
 
-    /// Emit OpenSSH-compatible key-exchange diagnostics requested by a
-    /// `LogLevel DEBUG*` ssh_config value even when CLI verbosity did not
-    /// globally enable debug tracing.
-    pub emit_kex_diagnostics: bool,
+    /// What to say about the key exchange.
+    pub emit_kex_diagnostics: KexDiagnostics,
 
     /// Interactive and bulk socket traffic classes selected by `IPQoS`.
     pub ip_qos: IpQosPolicy,
@@ -275,7 +276,7 @@ impl Default for SshConnectionConfig {
             forward_agent_socket_path: None,
             suppress_auth_banner: false,
             hides_info: false,
-            emit_kex_diagnostics: false,
+            emit_kex_diagnostics: KexDiagnostics::default(),
             ip_qos: IpQosPolicy::default(),
             session_purpose: SessionPurpose::Bulk,
             strict_host_key_checking: StrictHostKeyChecking::default(),
@@ -329,6 +330,7 @@ pub struct SshConnectionConfigResolver {
     yaml_keepalive_max: Option<usize>,
     cli_address_family: Option<AddressFamily>,
     cli_quiet: bool,
+    cli_compression: bool,
     cli_host_key_alias: Option<String>,
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
     cli_proxy_jump: Option<String>,
@@ -420,6 +422,13 @@ impl SshConnectionConfigResolver {
             config.hides_info = quiet;
         }
         self.cli_quiet = quiet;
+        self
+    }
+
+    /// Whether `-C` asked for compression, which `-o` can still have refused.
+    #[must_use]
+    pub fn with_cli_compression(mut self, asked: bool) -> Self {
+        self.cli_compression = asked;
         self
     }
 
@@ -658,7 +667,7 @@ impl SshConnectionConfigResolver {
                 .is_some_and(|level| level.eq_ignore_ascii_case("quiet"));
         let hides_info =
             self.cli_quiet || host_config.as_ref().is_some_and(SshHostConfig::hides_info);
-        let emit_kex_diagnostics = !self.cli_quiet
+        let kex_lines = !self.cli_quiet
             && host_config
                 .as_ref()
                 .and_then(|config| config.log_level.as_deref())
@@ -668,6 +677,10 @@ impl SshConnectionConfigResolver {
                         "debug" | "debug1" | "debug2" | "debug3"
                     )
                 });
+        let emit_kex_diagnostics = KexDiagnostics {
+            lines: kex_lines,
+            compression: AskedCompression::new(compression, self.cli_compression),
+        };
         let ip_qos = host_config
             .as_ref()
             .and_then(|config| config.ipqos)
@@ -1130,17 +1143,12 @@ const NONE_ONLY_COMPRESSION: &[russh::compression::Name] = &[russh::compression:
 /// Compression preference advertised when ssh_config resolves `Compression
 /// yes`.
 ///
-/// This deliberately omits `russh::compression::ZLIB_LEGACY`
-/// (`zlib@openssh.com`). #215 found that russh's delayed-zlib transport
-/// desyncs the flate2 stream a few packets after compression activates
-/// post-auth, corrupting the next packet's length prefix (reproducible on
-/// russh 0.61.1 and 0.62.1). That bug lives in russh's compression codec, not
-/// the server role, so a bssh client that advertised `zlib@openssh.com` would
-/// be just as exposed when talking to a server that selects it. Eager `zlib`
-/// (activated immediately after key exchange, not delayed) does not exhibit
-/// the same desync and is offered ahead of `none`.
+/// `zlib@openssh.com` begins after the login. The `zlib` of RFC 4253 begins
+/// before it, so OpenSSH no longer has it, and it is not offered here either.
+/// russh limits what one packet can expand to (`MAXIMUM_DECOMPRESSED_PACKET_LEN`,
+/// 256 KiB).
 const COMPRESSED_ORDER: &[russh::compression::Name] =
-    &[russh::compression::ZLIB, russh::compression::NONE];
+    &[russh::compression::ZLIB_LEGACY, russh::compression::NONE];
 
 impl SshConnectionConfig {
     /// Create a new configuration with default values.
@@ -1285,10 +1293,10 @@ impl SshConnectionConfig {
         self
     }
 
-    /// Set whether ssh_config requested OpenSSH-style key-exchange diagnostics.
+    /// Set what to say about the key exchange.
     #[must_use]
-    pub fn with_kex_diagnostics(mut self, enabled: bool) -> Self {
-        self.emit_kex_diagnostics = enabled;
+    pub fn with_kex_diagnostics(mut self, diagnostics: KexDiagnostics) -> Self {
+        self.emit_kex_diagnostics = diagnostics;
         self
     }
 
@@ -1502,9 +1510,8 @@ impl SshConnectionConfig {
     /// detector; when it is disabled, the client leaves idle sessions alone.
     ///
     /// `preferred.compression` is derived from `self.compression`: `false`
-    /// advertises only `none`; `true` advertises `zlib` ahead of `none`.
-    /// `zlib@openssh.com` is never advertised; see [`COMPRESSED_ORDER`] for
-    /// why.
+    /// advertises only `none`; `true` advertises `zlib@openssh.com` ahead of
+    /// `none`. See [`COMPRESSED_ORDER`].
     pub fn to_russh_config(&self) -> Config {
         let compression_order = if self.compression {
             COMPRESSED_ORDER
@@ -2397,7 +2404,7 @@ struct DirectCarrierOptions<'a> {
     bind_interface: Option<&'a str>,
     ip_qos: IpQosValue,
     suppress_auth_banner: bool,
-    emit_kex_diagnostics: bool,
+    emit_kex_diagnostics: KexDiagnostics,
 }
 
 const PORT_FORWARDING_DISABLED: &str =
@@ -2660,7 +2667,7 @@ impl Client {
         proxy: &ProxyCommandConfig,
         connect_timeout: Option<Duration>,
         suppress_auth_banner: bool,
-        emit_kex_diagnostics: bool,
+        emit_kex_diagnostics: KexDiagnostics,
     ) -> Result<Self, super::Error> {
         let required_rsa_size = policy.required_rsa_size;
         let proxy_session = spawn_proxy_command(proxy, host, port, username)?;
@@ -2790,7 +2797,7 @@ impl Client {
                         bind_interface: None,
                         ip_qos: IpQosValue::None,
                         suppress_auth_banner: false,
-                        emit_kex_diagnostics: false,
+                        emit_kex_diagnostics: KexDiagnostics::default(),
                     },
                 )
             })
@@ -3645,7 +3652,7 @@ pub struct ClientHandler {
     agent_forwarding: AgentForwardingState,
     suppress_auth_banner: bool,
     shown_banners: Option<ShownBanners>,
-    emit_kex_diagnostics: bool,
+    emit_kex_diagnostics: KexDiagnostics,
     connection_info: ConnectionInfoState,
     /// Trust is preflighted before russh exposes the KEX names. Persistence
     /// and connection state are published only after their type check.
@@ -3690,7 +3697,7 @@ impl ClientHandler {
             agent_forwarding: AgentForwardingState::default(),
             suppress_auth_banner: false,
             shown_banners: ShownBanners::current(),
-            emit_kex_diagnostics: false,
+            emit_kex_diagnostics: KexDiagnostics::default(),
             connection_info: ConnectionInfoState::new(host),
             pending_host_key: None,
             initial_host_key_verified: false,
@@ -3710,8 +3717,8 @@ impl ClientHandler {
         self
     }
 
-    pub(crate) fn with_kex_diagnostics(mut self, enabled: bool) -> Self {
-        self.emit_kex_diagnostics = enabled;
+    pub(crate) fn with_kex_diagnostics(mut self, diagnostics: KexDiagnostics) -> Self {
+        self.emit_kex_diagnostics = diagnostics;
         self
     }
 
@@ -4192,35 +4199,6 @@ fn is_pinned(
     Ok(expected == *server_key)
 }
 
-fn compression_name(compression: &russh::compression::Compression) -> &'static str {
-    match compression {
-        russh::compression::Compression::None => "none",
-        russh::compression::Compression::Zlib => "zlib",
-        russh::compression::Compression::ZlibOpenSSH => "zlib@openssh.com",
-    }
-}
-
-/// OpenSSH-style `-vv` lines describing one completed key exchange.
-fn kex_diagnostic_lines(names: &russh::Names) -> [String; 5] {
-    [
-        format!("debug1: kex: algorithm: {}", names.kex.as_ref()),
-        format!("debug1: kex: host key algorithm: {}", names.key.as_str()),
-        format!(
-            "debug1: kex: client->server cipher: {} MAC: {} compression: {}",
-            names.client_cipher.as_ref(),
-            names.client_mac.as_ref(),
-            compression_name(&names.client_compression),
-        ),
-        format!(
-            "debug1: kex: server->client cipher: {} MAC: {} compression: {}",
-            names.server_cipher.as_ref(),
-            names.server_mac.as_ref(),
-            compression_name(&names.server_compression),
-        ),
-        "debug1: SSH2_MSG_NEWKEYS sent".to_string(),
-    ]
-}
-
 impl Handler for ClientHandler {
     type Error = super::Error;
 
@@ -4230,16 +4208,22 @@ impl Handler for ClientHandler {
         names: &russh::Names,
         session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
+        let is_first = !self.initial_host_key_verified;
         self.finish_host_key_verification(&names.key).await?;
         self.connection_info.update_names(names);
         let is_openssh = session.remote_sshid().starts_with(b"SSH-2.0-OpenSSH_");
         self.connection_info
             .is_openssh
             .store(is_openssh, Ordering::Release);
-        if self.emit_kex_diagnostics || tracing::enabled!(tracing::Level::DEBUG) {
+        if self.emit_kex_diagnostics.lines || tracing::enabled!(tracing::Level::DEBUG) {
             for line in kex_diagnostic_lines(names) {
                 crate::diagnosticln!("{line}");
             }
+        }
+        if is_first {
+            self.emit_kex_diagnostics
+                .compression
+                .report(&self.hostname, self.host.port(), names);
         }
         Ok(())
     }

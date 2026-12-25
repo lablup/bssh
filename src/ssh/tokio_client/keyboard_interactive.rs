@@ -221,6 +221,19 @@ pub(crate) fn is_deceptive(character: char) -> bool {
     )
 }
 
+/// Escape every control and deceptive character.
+pub(crate) fn escape_line(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    for character in escape_field(line).chars() {
+        if is_deceptive(character) {
+            escaped.extend(character.escape_unicode());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 /// Escape every control and deceptive character except line breaks.
 pub(super) fn escape_lines(text: &str) -> String {
     let shown = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
@@ -229,13 +242,7 @@ pub(super) fn escape_lines(text: &str) -> String {
         if index > 0 {
             escaped.push('\n');
         }
-        for character in escape_field(line.strip_suffix('\r').unwrap_or(line)).chars() {
-            if is_deceptive(character) {
-                escaped.extend(character.escape_unicode());
-            } else {
-                escaped.push(character);
-            }
-        }
+        escaped += &escape_line(line.strip_suffix('\r').unwrap_or(line));
     }
     if shown.len() < text.len() {
         let _ = write!(escaped, "[{} more bytes]", text.len() - shown.len());

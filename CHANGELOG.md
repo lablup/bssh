@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`-t` without a local terminal requests no remote one**, as with `ssh`, and says so. `-tt` requests one all the same (#427).
 - **pdsh mode prints as pdsh**: `host: line` as the lines arrive, or only the line with `-N`, without header, summary and TUI. Messages about hosts go to standard error in the form of pdsh, so `dshbak` can read the output (#427).
 - Ctrl+C ends a command on one host at the first press, as with `ssh` (#427).
-- `-H` or `-C` without a command runs the `RemoteCommand` of each host, if all of them have one (#427).
+- `-H` or `--cluster` without a command runs the `RemoteCommand` of each host, if all of them have one (#427).
 - **bssh-server does not start with settings that are wrong or cannot take effect.** The error lists all of them. New errors are: unknown settings in the configuration file or in `users_file`; a `users_file` that is missing or invalid also without password authentication; `authorized_keys_dir` together with `authorized_keys_pattern`; a `sftp.root` or `scp.root` that is not a directory; a `shell.default` that is not an executable file; variables such as `LD_PRELOAD` in `shell.env` or the `env` of a user; invalid entries of `whitelist_ips`; 0 for `max_auth_attempts`; and `-p 0` (#410).
 - **bssh-server does not start with `audit.enabled: true` if the audit log cannot be written**: without an exporter, with a file that cannot be opened or is a symbolic link, with an encrypted collector on a system without root certificates, or with an `endpoint` that has a path, which OTLP over gRPC does not use. The setting had no effect before (#410).
 - Library: `AuditEvent` takes texts as `&str` and has its paths as escaped text, `AuditManager::log` does not wait, `AuditExporter` has one method for a batch, and `FileExporter` has no rotation of its own, which no setting could turn on. It creates a new file when the old one was moved (#410).
@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`upload` and `download` use one connection to each host for everything.** The hosts work on their files independently, and the results are still shown in the order of the files. `download -r` copies from all hosts at the same time instead of one after the other. For Ctrl+C, a host counts as completed when it is done with all files (#425).
 - If `upload` or `download` loses the connection to a host, bssh connects again once to the same address, with a warning, and repeats the file that was interrupted. If that fails, or if the server has another host key, the rest of the files of this host are errors, without a login for each (#425).
 - `upload` and `download` have no time limit for a file as long as the server sends or takes at least 32 KB of it in 5 minutes. It was 5 minutes for a file, 10 minutes for a directory of `download -r`, and 10 seconds for each SFTP request, so large files could fail on connections with less than 2 MB/s and with busy disks (#425).
+- `bssh -G` prints the values that bssh uses where the default of OpenSSH differs, such as `connecttimeout 30` and `stricthostkeychecking accept-new`, and the default keys in the order in which they are tried. It accepts more long options, such as `--connect-timeout` and `--quiet` (#428).
+- The older method `zlib` is no longer offered with `Compression yes`, because it also compresses the login (#428).
+- `cache-stats` is no longer in the help, because the cache of each run is its own. It still works (#428).
+- Library: the fields of `InteractiveConfig` are optional, without `keybindings`, and `PtyConfig` has the new field `first_input` (#428).
 
 ### Improvements
 
@@ -423,6 +427,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A question for a password that waits for another question to end is given up when its connection ends (#425).
 - `upload` reports an error if a file became shorter while it was read, and `download` if the local file system reports one when the file is closed, as network file systems do if there is no space left (#425).
 - `upload` and `download` report at once that a server refuses SFTP. OpenSSH servers without the subsystem led to a timeout after 10 seconds (#425).
+- **`-C` and `Compression yes` compress connections to OpenSSH servers**, with `zlib@openssh.com` after the login. They used to have no effect there. With `-C`, a server without it gives a warning (#428).
+- `default_mode`, `prompt_format`, `colors` and `work_dir` in the `interactive` block of `config.yaml` take effect in every session, and so do `--prompt-format` and `--work-dir`. A cluster only overrides the settings that its own block has. Keys without effect, such as `keybindings`, give a warning (#428).
+- Every character of `--work-dir` and `work_dir` is a part of the name, also spaces, quotes and semicolons. Only `~` at the start and variables such as `$USER` are replaced on the host. A name with control characters is an error (#428).
+- Prompts of interactive sessions show invisible and reordering characters in the names of hosts, users and directories escaped. `prompt_format` can have colors and line breaks, but no other control characters (#428).
+- `!broadcast` works also if `broadcast_prefix` or `node_switch_prefix` is set. An empty prefix counts as not set (#428).
+- In a Backend.AI session, commands run on all nodes from each container, and the exit code is that of the main container. From a sub container, bssh used to leave out the first node (#428).
+- `-H` accepts host names with `_`, such as aliases of ssh_config, and with `--`, such as international names (#428).
+- `-i` finds a file whose path starts with `~` in quotes, and `~user` works there and in `IdentityFile` (#428).
+- Options of ssh_config with values that ask for the present behavior, such as `Tunnel no` or `Protocol 2`, give no warning. `UseBlacklistedKeys yes` gives one (#428).
+- `-Q help` lists all queries (#428).
 
 ## [3.3.1] - 2026-12-21
 

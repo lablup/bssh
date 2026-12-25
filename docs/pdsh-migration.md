@@ -94,7 +94,7 @@ ls -l $(which pdsh)
 
 # Verify version
 pdsh --version
-# Output: bssh X.Y.Z (in pdsh compatibility mode)
+# Output: pdsh X.Y.Z (the version of bssh)
 ```
 
 ## Enabling pdsh Compatibility Mode
@@ -423,7 +423,7 @@ echo $PATH | grep -o '/usr/local/bin'
 ```bash
 # Check if running in compatibility mode
 pdsh --version
-# Should show: "bssh X.Y.Z (pdsh compatibility mode)" or similar
+# Should show: "pdsh X.Y.Z", with the version of bssh
 
 # Manually enable compatibility mode
 BSSH_PDSH_COMPAT=1 bssh -w hosts "cmd"
