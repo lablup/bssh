@@ -173,6 +173,10 @@ impl ChannelOutput {
         self.connection.stop.cancelled().await;
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
     pub(super) fn is_stopped(&self) -> bool {
         self.connection.stop.is_cancelled()
     }

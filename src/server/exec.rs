@@ -312,7 +312,7 @@ impl CommandExecutor {
             return Ok(EXIT_CODE_TIMEOUT.into());
         };
 
-        self.audit.ended(end);
+        self.audit.ended(end, output.is_closed());
         tracing::debug!(user = %user_info.username, command = %logged, ?end, "Command completed");
         Ok(end)
     }

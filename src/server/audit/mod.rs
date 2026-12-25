@@ -65,7 +65,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokio::task::JoinHandle;
 
-pub(super) use connection::{Audit, ConnectionAudit, ProgramAudit};
+pub(super) use connection::{Audit, ConnectionAudit, KeyOffers, ProgramAudit};
 pub use event::{AuditEvent, EventResult, EventType};
 pub use exporter::{AuditExporter, NullExporter, Unsent};
 pub use file::FileExporter;

@@ -17,9 +17,12 @@
 
 #![cfg(unix)]
 
+use std::io::BufRead as _;
 use std::net::TcpStream;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +39,8 @@ mod bssh_server;
 // Not a file of its own in `tests`, because each of them is another large program.
 #[path = "server_audit/collectors.rs"]
 mod collectors;
+#[path = "server_audit/logins.rs"]
+mod logins;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{
@@ -364,6 +369,78 @@ async fn requests_that_are_not_served() {
     );
 }
 
+/// What the client asks for has an event also if nothing can be started for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_program_in_a_channel() {
+    let server = start(json!({}));
+    let client = connect(&server, USER).await;
+    let channel = client.channel_open_session().await.unwrap();
+    channel.exec(true, "sleep 100").await.unwrap();
+    records_until(&server, |it| is(it, "command_started"));
+    channel.exec(true, "second").await.unwrap();
+    channel.request_shell(true).await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let records = records_until(&server, |it| is(it, "command_blocked"));
+    let seen: Vec<_> = records
+        .iter()
+        .skip(2)
+        .map(|it| ["event_type", "result", "command"].map(|key| it[key].as_str().unwrap_or("-")))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ["command_started", "success", "sleep 100"],
+            ["command_executed", "error", "second"],
+            ["shell_ended", "error", "-"],
+            ["command_blocked", "denied", "sftp"],
+        ]
+    );
+    for record in &records[3..] {
+        assert_eq!(record["details"], "The channel already has a program");
+    }
+}
+
+/// A program that the server or the end of its channel has ended did not end by
+/// itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_without_their_client() {
+    let server = start(json!({}));
+    let client = connect(&server, USER).await;
+    let open = async |command: Option<&str>| {
+        let channel = client.channel_open_session().await.unwrap();
+        let pty = channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]);
+        pty.await.unwrap();
+        match command {
+            Some(command) => channel.exec(true, command).await.unwrap(),
+            None => channel.request_shell(true).await.unwrap(),
+        }
+        channel
+    };
+    let started = |command: &'static str| {
+        move |it: &Value| is(it, "command_started") && it["command"] == command
+    };
+    let left = open(Some("sleep 100")).await;
+    records_until(&server, started("sleep 100"));
+    left.close().await.unwrap();
+    let end = ended(&server, "command_executed", Some("sleep 100"));
+    assert_eq!(end["result"], "failure");
+    assert_eq!(end["details"], "Its channel was closed before");
+    let shell = open(None).await;
+    records_until(&server, |it| is(it, "shell_started"));
+    shell.close().await.unwrap();
+    let end = ended(&server, "shell_ended", None);
+    assert_eq!(end["details"], "Its channel was closed before");
+
+    let _running = open(Some("sleep 101")).await;
+    records_until(&server, started("sleep 101"));
+    let (files, _) = terminate(server);
+    let records = records(&files.path("audit.log"));
+    let end = |it: &&Value| is(it, "command_executed") && it["command"] == "sleep 101";
+    let end = records.iter().find(end).unwrap();
+    assert_eq!(end["result"], "error", "{end}");
+    assert!(end["signal"].is_null() && end["exit_status"].is_null());
+}
+
 /// Names of users, also long ones, are those of the client.
 #[tokio::test(flavor = "multi_thread")]
 async fn names_cannot_forge_records() {
@@ -592,7 +669,7 @@ fn a_tree_with_links_and_other_things() {
     let files = &server.files;
     files.write("outside", "12");
     let make = |command: &str, arguments: &[&str]| {
-        let done = std::process::Command::new(command)
+        let done = Command::new(command)
             .args(arguments)
             .current_dir(files.path("home"))
             .status();
@@ -720,31 +797,67 @@ async fn a_moved_file_and_two_servers() {
     assert_eq!(mode.mode() & 0o777, 0o600);
 }
 
+/// Start `command` with a limit of the system, which `set` sets.
+fn limit(command: &mut Command, value: libc::rlim_t, set: fn(&libc::rlimit) -> libc::c_int) {
+    let limit = move || {
+        let limit = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        // SAFETY: this is only a system call.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        match set(&limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    // SAFETY: both are only system calls.
+    unsafe { command.pre_exec(limit) };
+}
+
+/// Neither those that the server sees nor those that it cannot even accept.
+#[test]
+fn connections_that_the_system_has_no_room_for() {
+    let files = Files::new();
+    let change = with_file(&files, json!({}));
+    let server = Server::start_prepared(files, change, |command| {
+        // SAFETY: the pointer is valid.
+        let set = |limit: &_| unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+        limit(command, 64, set);
+    });
+    let mut open = Vec::new();
+    let is_refused = |stream: &TcpStream| {
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        line == "The server has no resources left\r\n"
+    };
+    loop {
+        let stream = TcpStream::connect(server.address).unwrap();
+        if is_refused(&stream) {
+            break;
+        }
+        open.push(stream);
+        assert!(open.len() < 100);
+    }
+    let records = records_until(&server, |it| is(it, "ip_blocked"));
+    let record = records.iter().find(|it| is(it, "ip_blocked")).unwrap();
+    assert_eq!(record["details"], "The server has no resources left");
+    assert_eq!(record["result"], "denied");
+    assert_eq!(record["client_ip"], "127.0.0.1");
+}
+
 /// As with a full disk: the first part of a batch fits, the rest does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_cannot_be_written() {
-    use std::os::unix::process::CommandExt as _;
     const SIZE: u64 = 5000;
     let files = Files::new();
     let change = with_file(&files, json!({}));
     let server = Server::start_prepared(files, change, |command| {
-        let limit = || {
-            let limit = libc::rlimit {
-                rlim_cur: SIZE,
-                rlim_max: SIZE,
-            };
-            // SAFETY: both are only system calls, and the pointer is valid.
-            let result = unsafe {
-                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-                libc::setrlimit(libc::RLIMIT_FSIZE, &limit)
-            };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        };
-        // SAFETY: see above.
-        unsafe { command.pre_exec(limit) };
+        // SAFETY: the pointer is valid.
+        let set = |limit: &_| unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, limit) };
+        limit(command, SIZE, set);
     });
     let path = server.files.path("audit.log");
     let mut count = 0;

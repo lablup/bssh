@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use russh::MethodKind;
+use russh::keys::ssh_key;
 use tokio::sync::mpsc;
 
 use super::files::{FileEvent, FileLog, FileReporter};
@@ -89,11 +90,14 @@ impl Audit {
 
     fn write_as(&self, kind: EventType, user: &str, change: impl FnOnce(AuditEvent) -> AuditEvent) {
         if let Some(context) = &self.context {
-            let event = AuditEvent::new(kind, user, &context.session_id)
-                .with_client_ip(context.client_ip)
-                .with_protocol(self.protocol);
-            context.manager.log(change(event));
+            context.manager.log(change(self.event(context, kind, user)));
         }
+    }
+
+    fn event(&self, context: &Context, kind: EventType, user: &str) -> AuditEvent {
+        AuditEvent::new(kind, user, &context.session_id)
+            .with_client_ip(context.client_ip)
+            .with_protocol(self.protocol)
     }
 
     /// `user` has logged in, and the session begins.
@@ -106,6 +110,13 @@ impl Audit {
             event.with_login(method.into(), key)
         });
         self.write(EventType::SessionStart, |event| event);
+    }
+
+    /// The client had no login before the server ended the connection.
+    pub fn no_login(&self, reason: &str) {
+        self.write(EventType::AuthFailure, |event| {
+            event.with_result(EventResult::Denied).with_details(reason)
+        });
     }
 
     /// `user` is what the client gave. `reason` is not for the client.
@@ -141,6 +152,76 @@ impl Audit {
                 .with_result(EventResult::Denied)
                 .with_details(reason)
         });
+    }
+}
+
+/// Keys that a client says to have. The transport checks its signature, and tells
+/// nobody that there was a wrong one or none.
+///
+/// A client can offer any number of keys, so all of them together make one event,
+/// at the login or at the end of the connection.
+#[derive(Default)]
+pub(in crate::server) struct KeyOffers {
+    /// The signature can still come.
+    last: Option<Box<Offer>>,
+    unproven: Option<Box<Offer>>,
+    count: u64,
+}
+
+struct Offer {
+    audit: Audit,
+    event: AuditEvent,
+}
+
+impl KeyOffers {
+    pub fn offered(&mut self, audit: &Audit, user: &str, key: &ssh_key::PublicKey) {
+        let Some(context) = &audit.context else {
+            return;
+        };
+        self.expire();
+        let key = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+        let event = audit
+            .event(context, EventType::AuthFailure, user)
+            .with_login((&MethodKind::PublicKey).into(), Some(&key))
+            .with_result(EventResult::Failure);
+        let audit = audit.clone();
+        self.last = Some(Box::new(Offer { audit, event }));
+    }
+
+    /// The signature for the last offer is valid.
+    pub fn proven(&mut self) {
+        self.last = None;
+    }
+
+    fn expire(&mut self) {
+        if let Some(offer) = self.last.take() {
+            self.unproven = Some(offer);
+            self.count += 1;
+        }
+    }
+
+    /// Write an event if there were offers without a signature.
+    pub fn report(&mut self) {
+        self.expire();
+        let count = std::mem::take(&mut self.count);
+        let Some(offer) = self.unproven.take() else {
+            return;
+        };
+        let details = match count {
+            1 => "The client sent no valid signature for this key".into(),
+            _ => {
+                format!("The client sent no valid signature for {count} keys, and this is the last")
+            }
+        };
+        if let Some(context) = &offer.audit.context {
+            context.manager.log(offer.event.with_details(&details));
+        }
+    }
+}
+
+impl Drop for KeyOffers {
+    fn drop(&mut self) {
+        self.report();
     }
 }
 
@@ -249,8 +330,8 @@ impl ProgramAudit {
         }
     }
 
-    /// The program has ended by itself.
-    pub fn ended(&self, end: ProgramEnd) {
+    /// The program has ended by itself, or because its channel is closed.
+    pub fn ended(&self, end: ProgramEnd, is_closed: bool) {
         let (code, signal) = match end {
             ProgramEnd::Status(code) => (Some(code), None),
             ProgramEnd::Signal { number, .. } => (None, Some(number)),
@@ -262,7 +343,11 @@ impl ProgramAudit {
         self.end(|mut event| {
             event.exit_status = code;
             event.signal = signal;
-            event.with_result(result)
+            let event = event.with_result(result);
+            match is_closed {
+                true => event.with_details("Its channel was closed before"),
+                false => event,
+            }
         });
     }
 

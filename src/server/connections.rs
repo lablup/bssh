@@ -210,8 +210,12 @@ impl Connections {
                 Err(error) => {
                     shortage.report(&error);
                     // The client would stay first in the queue.
-                    if !shortage.refuse_next(listener) {
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    match shortage.refuse_next(listener) {
+                        Some(peer) => {
+                            let address = peer.ip().to_canonical();
+                            connections.refusals.refused(address, NO_RESOURCES);
+                        }
+                        None => tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await,
                     }
                     continue;
                 }
@@ -224,6 +228,7 @@ impl Connections {
             }
             if let Err(error) = has_resources(&stream) {
                 shortage.report(&error);
+                connections.refusals.refused(peer.ip(), NO_RESOURCES);
                 refuse(stream, NO_RESOURCES);
                 continue;
             }
@@ -324,6 +329,9 @@ impl Connections {
         };
         tracing::info!(%peer, "Closing a connection: {end}");
         audit.end(&end.to_string());
+        if end == End::NoLogin {
+            audit.audit().no_login(&end.to_string());
+        }
         // The client may not take the message, so nothing waits for long.
         if let (Some(message), Some(client)) = (end.message(), client.get()) {
             let limit = end.message_time();
@@ -500,21 +508,20 @@ impl Shortage {
         }
     }
 
-    /// Whether a client was refused that `accept()` has failed for.
-    fn refuse_next(&mut self, listener: &TcpListener) -> bool {
+    /// Refuse the client that `accept()` has failed for. Returns its address, or
+    /// `None` if that is not possible.
+    fn refuse_next(&mut self, listener: &TcpListener) -> Option<SocketAddr> {
         // Without it, the next try can only be better.
         let had_spare = self.spare.take().is_some();
         let client = had_spare
             .then(|| listener.accept().now_or_never())
             .flatten();
-        let is_refused = if let Some(Ok((stream, _))) = client {
+        let refused = client.and_then(Result::ok).map(|(stream, peer)| {
             refuse(stream, NO_RESOURCES);
-            true
-        } else {
-            false
-        };
+            peer
+        });
         self.spare = Self::open_spare();
-        is_refused
+        refused
     }
 }
 
