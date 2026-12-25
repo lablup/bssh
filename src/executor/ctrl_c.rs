@@ -29,7 +29,7 @@ use crate::utils::diagnostics;
 use crate::utils::interruption::{INTERRUPTED, Interruption};
 
 /// A second press within this time after the first one ends all jobs.
-const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
 
 /// How long the end of the process waits for the last message. The message may go
 /// to a pipe that nobody reads, or that is full of the output of hosts.

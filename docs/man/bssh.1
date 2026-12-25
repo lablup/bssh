@@ -2928,12 +2928,18 @@ Main rank failed with this exit code
 with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
 main rank if all shells have ended, and with 255 if no host can be connected or all
 connections are lost. With one host, it ends with the exit code of the
-remote shell. SIGINT from another program ends it with 130. Ctrl+C at the terminal ends the
-commands on all active hosts (which needs OpenSSH 7.9 or later there), clears the line, and
-the session goes on. After the end of a
+remote shell. SIGINT from another program ends it with 130. After the end of a
 redirected input, it waits until the remote shells have ended, as
 .BR ssh (1)
 does, and ends with the exit code of the shell of the main rank.
+.PP
+In a session that reads whole lines, Ctrl+C removes the line that is typed. If there is none,
+a second Ctrl+C within one second ends the remote shells of all active hosts together with
+what they run, also if they only wait for input. The session goes on with the other hosts.
+This needs OpenSSH 7.9 or later on the server, and has no effect on a forced command. To keep a
+POSIX shell, type
+.B trap : INT
+in it first. It then goes on with the rest of its line after the command that was ended.
 
 .SS Largest Exit Code (--any-failure)
 With

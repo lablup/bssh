@@ -345,6 +345,78 @@ async fn ctrl_c_before_the_session_ends_with_130() {
     }
 }
 
+/// A server that takes the first input, and then none.
+#[derive(Clone)]
+struct Deaf;
+
+impl russh::server::Server for Deaf {
+    type Handler = Self;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        Self
+    }
+}
+
+impl russh::server::Handler for Deaf {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _: russh::ChannelId,
+        _: &[u8],
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
+/// The rest of the line could not be taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_leaves_a_session_whose_shell_takes_no_input() {
+    let algorithm = russh::keys::Algorithm::Ed25519;
+    let mut config = russh::server::Config::default();
+    config.keys = vec![russh::keys::PrivateKey::random(&mut rand::rng(), algorithm).unwrap()];
+    config.window_size = 1000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut server = Deaf;
+        russh::server::Server::run_on_socket(&mut server, config.into(), &listener).await
+    });
+    let hosts = [("127.0.0.1", port), ("localhost", port)];
+    let files = Files::new();
+    // As one paste, which the editor shows at once.
+    let line = format!("\x1b[200~{}\x1b[201~\n", "x".repeat(4000)).leak();
+    for (hosts, options) in [(&hosts[..1], &["-T"][..]), (&hosts, &[])] {
+        let client = interactive_with(&files, hosts, options);
+        let replies = vec![
+            type_at("\x1b[?2004h", line),
+            ("\x1b[?2004l", Reply::Until(Box::new(|| false), "\x03")),
+        ];
+        let output = at_terminal(client, replies, 130).await;
+        assert!(output.contains("does not take the line"), "{output}");
+        assert!(terminal::echoes(&output), "{output}");
+    }
+}
+
 /// The status does not depend on whether the shells end before the client has seen
 /// the end of the input.
 #[test]

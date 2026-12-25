@@ -282,7 +282,8 @@ struct NodeSession {
  - With several hosts, always the line editor, because the keys can go to one remote shell only
  - Ends with `exit`, Ctrl+D, or when no remote shell is left, with the status in [Exit Code Strategy](./exit-code-strategy.md#interactive-sessions)
  - Commands sent to all nodes
- - Ctrl+C sends the SSH `signal` request INT to all active nodes, because their shells have no terminal. `sshd` passes it to the process group of the shell. The shell has a `trap` that keeps it alive and leaves loops (`KEEP_SHELL`). SIGINT from another program still ends the session: while no line is read, Linux tells where the signal comes from, and elsewhere Ctrl+C sends SIGINFO (`commands/interactive_key.rs`)
+ - Ctrl+C removes the typed line. Otherwise the second press within a second sends the SSH `signal` request INT to all active nodes (`LineReader::handle_ctrl_c`). Their shells have no terminal, and `sshd` passes the signal to the process group, so most shells end with their command. A `trap` typed by bssh would keep them, but would also be input for forced commands, menus, `csh` and other programs, and after `a; b` a shell with a trap goes on with `b`
+ - SIGINT from another program still ends the session: while no line is read, Linux tells where the signal comes from, and elsewhere Ctrl+C sends SIGINFO (`commands/interactive_key.rs`). `ModeGuard` in `lines.rs` restores the mode of the terminal, also after `exit`
  - Synchronized output display
  - Node status tracking
 

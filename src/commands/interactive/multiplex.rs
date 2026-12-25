@@ -21,7 +21,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt, interrupt_status, interrupted, is_interrupted};
 use super::lines::{LineReader, Screen};
 use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE};
 use crate::executor::rank_detector::RankDetector;
@@ -208,22 +208,15 @@ impl InteractiveCommand {
                     // Send command to active nodes
                     let mut has_active_node = false;
                     let mut command_sent = false;
-                    let mut has_pressed_key = false;
-                    for index in 0..sessions.len() {
-                        if sessions[index].is_connected && sessions[index].is_active {
+                    for session in &mut sessions {
+                        if session.is_connected && session.is_active {
                             has_active_node = true;
-                            let sending = sessions[index].send(&command_to_execute);
-                            let mut sending = std::pin::pin!(sending);
+                            let mut sending = std::pin::pin!(session.send(&command_to_execute));
                             let mut sent = Ok(());
-                            while sessions[index].is_connected {
-                                let session = &mut sessions[index];
+                            while session.is_connected {
                                 tokio::select! {
                                     () = interrupted() => break,
-                                    // The shell takes the line when its command has ended.
-                                    () = lines.ctrl_c() => {
-                                        has_pressed_key = true;
-                                        interrupt(&sessions).await;
-                                    }
+                                    () = lines.leave() => interrupt(),
                                     result = &mut sending => {
                                         sent = result;
                                         break;
@@ -235,7 +228,6 @@ impl InteractiveCommand {
                                     }
                                 }
                             }
-                            let session = &sessions[index];
                             if let Err(e) = sent {
                                 // The end of its output tells how the shell ended.
                                 eprintln!(
@@ -273,7 +265,8 @@ impl InteractiveCommand {
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
-                    while !has_pressed_key {
+                    let mut has_pressed_key = false;
+                    loop {
                         let mut has_output = false;
                         let read = async {
                             for session in &mut sessions {
@@ -290,7 +283,7 @@ impl InteractiveCommand {
                             () = &mut output_timeout => break,
                             () = lines.ctrl_c() => {
                                 has_pressed_key = true;
-                                continue;
+                                break;
                             }
                             () = read => {}
                         }
@@ -298,19 +291,18 @@ impl InteractiveCommand {
                             break;
                         }
                     }
-                    if has_pressed_key {
-                        interrupt(&sessions).await;
-                        // The terminal has shown the key.
-                        crate::outln!("");
-                    }
                     for session in &mut sessions {
                         self.show_incomplete_line(session, &screen);
                     }
+                    if has_pressed_key {
+                        // The terminal has shown the key.
+                        crate::outln!("");
+                        lines.handle_ctrl_c(&sessions).await;
+                    }
                 }
                 Err(ReadlineError::Interrupted) => {
-                    // A command may still run. A shell without one ignores the signal.
-                    interrupt(&sessions).await;
                     crate::outln!("^C");
+                    lines.handle_ctrl_c(&sessions).await;
                 }
                 Err(ReadlineError::Eof) => {
                     crate::outln!("^D");
@@ -411,14 +403,6 @@ impl InteractiveCommand {
             screen.print(text.as_bytes());
         }
     }
-}
-
-/// End the commands on all active nodes, as Ctrl+C does at the terminal of one.
-async fn interrupt(sessions: &[NodeSession]) {
-    let active = sessions
-        .iter()
-        .filter(|session| session.is_connected && session.is_active);
-    futures::future::join_all(active.map(NodeSession::interrupt)).await;
 }
 
 /// All shells have ended, so the main rank decides, as for commands.

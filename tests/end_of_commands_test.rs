@@ -13,12 +13,14 @@
 // limitations under the License.
 
 //! End-to-end tests of commands that bssh ends: with `--fail-fast` after another
-//! host has failed, at the time limit, and with Ctrl+C in `interactive`. The real program runs against a real
-//! `sshd`, which shows whether processes stay on the hosts.
+//! host has failed, at the time limit, and with Ctrl+C in `interactive`. The real
+//! program runs against a real `sshd`, which shows whether processes stay on the
+//! hosts.
 
 #![cfg(unix)]
 
 use std::fs;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -72,6 +74,11 @@ struct Site {
 impl Site {
     /// `None` where `sshd` is not installed.
     fn new() -> Option<Self> {
+        Self::with_options(|_| String::new())
+    }
+
+    /// `options` for `sshd` can contain the directory of the test.
+    fn with_options(options: impl Fn(&Path) -> String) -> Option<Self> {
         let work = Workspace::new();
         let key = || {
             russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
@@ -82,8 +89,8 @@ impl Site {
         let public = user.public_key().to_openssh().unwrap();
         let authorized = work.write_private("authorized", &public);
         work.write_key("id", &user);
-        let options = "AcceptEnv WHO\nMaxStartups 100";
-        let server = Sshd::start(&work.root, &[&host], &authorized, options)?;
+        let options = format!("AcceptEnv WHO\nMaxStartups 100\n{}", options(&work.root));
+        let server = Sshd::start(&work.root, &[&host], &authorized, &options)?;
         fs::create_dir(work.root.join(".ssh")).unwrap();
         let mut config = String::from("Host down\n HostName 127.0.0.1\n Port 1\n");
         for name in ["good", "bad", "slow", "stubborn", "left"] {
@@ -415,108 +422,201 @@ async fn a_line_in_pdsh_mode_appears_before_the_command_ends() {
     assert!(is_running);
 }
 
-/// A session with two hosts, and what is typed at which output.
-async fn interactive(site: &Site, replies: Vec<(&'static str, Reply)>) -> String {
+/// The line editor waits for a line.
+const PROMPT: &str = "\x1b[?2004h";
+/// It has a line.
+const ENTERED: &str = "\x1b[?2004l";
+const HINT: &str = "Press Ctrl+C again within 1 second to end the remote shells";
+
+/// Sessions that read whole lines: with several hosts, and with one.
+const SESSIONS: [(usize, &[&str]); 2] = [(2, &["-H", "good,good2"]), (1, &["-T", "-H", "good"])];
+
+/// Run such a session, and check that it leaves the terminal as it was.
+async fn interactive(site: &Site, hosts: &[&str], replies: Vec<(&'static str, Reply)>) -> String {
     let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
-    client.args(["-H", "good,good2", "interactive"]);
+    client.args(hosts).arg("interactive");
     let output = site
         .work
         .run_program_in_shell(terminal::RUN_CLIENT, client, replies)
         .await;
-    assert!(output.contains("status=0\r\n"), "{output}");
     assert!(echoes(&output), "{output}");
     assert!(output.contains("intr = ^C"), "{output}");
     output
 }
 
-/// Before and while the next line is read, and at an empty prompt.
+/// Forget what an earlier session has written.
+fn remove(path: &Path) {
+    if path.exists() {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+/// The processes whose numbers are in the lines of `path`.
+fn processes(path: &Path) -> Vec<Pid> {
+    let lines = fs::read_to_string(path).unwrap_or_default();
+    let pids = lines.lines().map(|pid| Pid::from_raw(pid.parse().unwrap()));
+    pids.collect()
+}
+
+fn have_ended(processes: &[Pid]) -> bool {
+    processes.iter().all(|pid| kill(*pid, None).is_err())
+}
+
+/// While a command runs, and while a line is typed.
 #[tokio::test(flavor = "multi_thread")]
-async fn ctrl_c_in_interactive_ends_the_commands_and_not_the_session() {
+async fn one_ctrl_c_in_interactive_changes_nothing_on_the_hosts() {
     let Some(site) = Site::new() else { return };
-    let start = Instant::now();
-    let output = interactive(
-        &site,
-        vec![
+    let [started, go] = ["started", "go"].map(|name| site.work.root.join(name));
+    let line = format!(
+        "X=kept; echo $$ >> {}; until [ -e {} ]; do sleep 0.1; done; echo wh''ole line\n",
+        started.display(),
+        go.display()
+    );
+    let line: &str = line.leak();
+    for (count, hosts) in SESSIONS {
+        remove(&started);
+        remove(&go);
+        let (started, go) = (started.clone(), go.clone());
+        let have_started = move || processes(&started).len() == count;
+        let replies = vec![
+            (PROMPT, Reply::Type(line)),
+            (ENTERED, Reply::When(Box::new(have_started), "\x03")),
             (
-                "bssh> ",
-                Reply::Type("X=kept; echo st''arted; sleep 300 && echo n''ever\n"),
+                HINT,
+                Reply::Do(Box::new(move || fs::write(&go, "").unwrap())),
             ),
-            ("] started", Reply::Type("")),
-            ("] started", Reply::Type("\x03")),
-            ("bssh> ", Reply::Type("echo o''ne $X\n")),
-            ("] one kept", Reply::Type("")),
-            ("] one kept", Reply::Type("")),
-            (
-                "bssh> ",
-                Reply::Type("echo lo''op; while :; do sleep 0.2; done\n"),
-            ),
-            ("] loop", Reply::Type("")),
-            ("] loop", Reply::Type("")),
-            ("bssh> ", Reply::Type("garbage\x03")),
-            ("bssh> ", Reply::Type("\x03")),
-            ("bssh> ", Reply::Type("echo t''wo $X\n")),
-            ("] two kept", Reply::Type("")),
-            ("] two kept", Reply::Type("")),
-            ("bssh> ", Reply::Type("exit\n")),
-        ],
-    )
-    .await;
-    assert!(start.elapsed() < Duration::from_secs(60), "{output}");
-    assert!(!output.contains("] never"), "{output}");
-    assert!(!output.contains("not found"), "{output}");
+            // This only removes the line, however soon.
+            (PROMPT, Reply::Type("garbage\x03")),
+            (PROMPT, Reply::Type("\x03")),
+            (HINT, Reply::Type("\n")),
+            (PROMPT, Reply::Type("\x03")),
+            (HINT, Reply::Type("echo st''ill $X; exit 0\n")),
+        ];
+        let output = interactive(&site, hosts, replies).await;
+        assert!(output.contains("status=0\r\n"), "{output}");
+        for shown in ["whole line\r\n", "still kept\r\n"] {
+            assert_eq!(output.matches(shown).count(), count, "{output}");
+        }
+    }
+}
+
+/// What the shells still had to do does not run either. The output never pauses, so
+/// one host has no prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ctrl_c_in_interactive_ends_the_remote_shells() {
+    let Some(site) = Site::new() else { return };
+    let started = site.work.root.join("started");
+    let line = format!(
+        "echo $$ >> {}; while echo o''ut; do sleep 0.02; done; echo n''ever\n",
+        started.display()
+    );
+    let line: &str = line.leak();
+    for (count, hosts) in SESSIONS {
+        remove(&started);
+        let path = started.clone();
+        let have_started = move || processes(&path).len() == count;
+        let replies = vec![
+            (PROMPT, Reply::Type(line)),
+            (ENTERED, Reply::When(Box::new(have_started), "")),
+            ("", Reply::Until(Box::new(|| false), "\x03")),
+        ];
+        let output = interactive(&site, hosts, replies).await;
+        assert!(output.contains(HINT), "{output}");
+        assert!(output.contains("status=255\r\n"), "{output}");
+        assert!(!output.contains("never\r\n"), "{output}");
+        let processes = processes(&started);
+        let start = Instant::now();
+        while !have_ended(&processes) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{output}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// Only hosts that get the lines get the key.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_in_interactive_does_not_concern_inactive_hosts() {
     let Some(site) = Site::new() else { return };
-    let done = site.work.root.join("done");
-    let wait = format!("sleep 8 && echo done >> {}\n", done.display());
-    let is_done = {
-        let done = done.clone();
-        move || done.exists()
+    let [first, go, done] = ["first", "go", "done"].map(|name| site.work.root.join(name));
+    let on_first = format!("echo $$ > {}; sleep 300\n", first.display());
+    let on_second = format!(
+        "until [ -e {} ]; do sleep 0.1; done; echo done > {}\n",
+        go.display(),
+        done.display()
+    );
+    let has_started = {
+        let first = first.clone();
+        move || !processes(&first).is_empty()
     };
-    let output = interactive(
-        &site,
-        vec![
-            ("bssh> ", Reply::Type(wait.leak())),
-            ("bssh> ", Reply::Type("!node1\n")),
-            ("bssh> ", Reply::Type("\x03")),
-            ("bssh> ", Reply::When(Box::new(is_done), "exit\n")),
-        ],
-    )
-    .await;
-    // The first host would write it at about the same time.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(fs::read_to_string(done).unwrap(), "done\n", "{output}");
+    let has_ended = move || have_ended(&processes(&first));
+    let replies = vec![
+        (PROMPT, Reply::Type("!node2\n")),
+        (PROMPT, Reply::Type(on_second.leak())),
+        (PROMPT, Reply::Type("!node1\n")),
+        (PROMPT, Reply::Type(on_first.leak())),
+        (PROMPT, Reply::When(Box::new(has_started), "")),
+        ("", Reply::Until(Box::new(has_ended), "\x03")),
+        (
+            HINT,
+            Reply::Do(Box::new(move || fs::write(&go, "").unwrap())),
+        ),
+        (
+            PROMPT,
+            Reply::When(Box::new(move || done.exists()), "exit\n"),
+        ),
+    ];
+    let output = interactive(&site, SESSIONS[0].1, replies).await;
+    // The second host is still connected.
+    assert!(output.contains("status=0\r\n"), "{output}");
 }
 
-/// Without a remote terminal, one host gets whole lines as well. The output never
-/// pauses here, so there is no prompt.
+/// The program at the other end may be no shell, and take each line as its input.
 #[tokio::test(flavor = "multi_thread")]
-async fn ctrl_c_in_interactive_with_one_host_and_whole_lines() {
+async fn ctrl_c_in_interactive_types_nothing_into_the_remote_program() {
+    let options = |root: &Path| format!("ForceCommand cat >> {}/got.$$", root.display());
+    let Some(site) = Site::with_options(options) else {
+        return;
+    };
+    let typed = || -> Vec<String> {
+        let files = fs::read_dir(&site.work.root).unwrap();
+        files
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.file_stem().is_some_and(|name| name == "got"))
+            // The session asks for the directory at first.
+            .map(|path| fs::read_to_string(path).unwrap().replace("pwd\n", ""))
+            .collect()
+    };
+    let mut total = 0;
+    for (count, hosts) in SESSIONS {
+        let replies = [(PROMPT, "\x03"), (PROMPT, "hello\n"), (PROMPT, "\x04")];
+        let replies = replies.map(|(question, reply)| (question, Reply::Type(reply)));
+        interactive(&site, hosts, replies.into()).await;
+        total += count;
+        let start = Instant::now();
+        while typed() != vec!["hello\n"; total] {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", typed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The process ends with `exit` then. A shell would take over what it leaves behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_output_does_not_take_ctrl_c_from_the_shell() {
     let Some(site) = Site::new() else { return };
     let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
     client.args(["-T", "-H", "good", "interactive"]);
-    // The line editor starts. The prompt itself is empty.
-    const PROMPT: &str = "\x1b[?2004h";
-    let replies = [
-        ("quit.", "while echo o''ut; do sleep 0.02; done\n"),
-        ("\nout", "\x03"),
-        (PROMPT, "sleep 300 && echo n''ever\n"),
-        (PROMPT, "\x03"),
-        (PROMPT, "echo l''ast\n"),
-        ("\nlast", ""),
-        (PROMPT, "exit 3\n"),
-    ];
-    let replies = replies.map(|(question, reply)| (question, Reply::Type(reply)));
+    // Without a pause there is no prompt.
+    let line = "while echo o''ut; do sleep 0.02; done\n";
+    let replies = vec![("quit.", Reply::Type(line))];
+    let script = r#"(trap : INT; "${client[@]}" | head -n 40)"#;
     let output = site
         .work
-        .run_program_in_shell(terminal::RUN_CLIENT, client, replies.into())
+        .run_program_in_shell(script, client, replies)
         .await;
-    assert!(output.contains("status=3\r\n"), "{output}");
-    assert!(!output.contains("\nnever"), "{output}");
+    assert!(output.contains("out\r\n"), "{output}");
     assert!(output.contains("intr = ^C"), "{output}");
+    assert!(echoes(&output), "{output}");
 }
 
 /// Another program means the session, not the remote commands.

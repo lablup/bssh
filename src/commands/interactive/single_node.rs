@@ -19,7 +19,7 @@ use rustyline::error::ReadlineError;
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt, interrupt_status, interrupted, is_interrupted};
 use super::lines::LineReader;
 use super::types::{InteractiveCommand, NodeSession};
 
@@ -42,9 +42,9 @@ impl InteractiveCommand {
                 let output = tokio::select! {
                     () = interrupted() => break,
                     () = lines.ctrl_c() => {
-                        session.interrupt().await;
                         // The terminal has shown the key.
                         crate::outln!("");
+                        lines.handle_ctrl_c(std::slice::from_ref(&session)).await;
                         continue;
                     }
                     output = session.read_output() => output?,
@@ -74,9 +74,8 @@ impl InteractiveCommand {
             let line = match line {
                 Ok(line) => line,
                 Err(ReadlineError::Interrupted) => {
-                    // As with several hosts.
-                    session.interrupt().await;
                     crate::outln!("^C");
+                    lines.handle_ctrl_c(std::slice::from_ref(&session)).await;
                     continue;
                 }
                 Err(ReadlineError::Eof) => {
@@ -99,10 +98,7 @@ impl InteractiveCommand {
             while session.is_connected {
                 tokio::select! {
                     () = interrupted() => break,
-                    () = lines.ctrl_c() => {
-                        session.interrupt().await;
-                        crate::outln!("");
-                    }
+                    () = lines.leave() => interrupt(),
                     sent = &mut sending => {
                         if let Err(error) = sent {
                             // The shell has ended, which its output tells.

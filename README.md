@@ -1784,7 +1784,9 @@ With one host, `bssh interactive` is a session like that of `bssh host`: every k
 
 The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. SIGINT from another program ends the session with 130.
 
-Ctrl+C ends what the remote shells of all active hosts run, and the session goes on. At the prompt it also clears the line. The remote shells have no terminal, so bssh asks the servers to interrupt their commands (`signal` request, OpenSSH 7.9 or later on the server). Loops end as a whole, but in a line such as `a; b` the shell goes on with `b`, which the next Ctrl+C ends.
+In a session that reads whole lines, Ctrl+C removes the line that you type. The remote shells have no terminal there, so most of them cannot be interrupted without ending: `a; b` would otherwise go on with `b`. Without a line to remove, bssh therefore asks for a second press within one second. That ends the remote shells of all active hosts together with what they run, also if they only wait for input, and the session goes on with the other hosts. bssh sends the servers a `signal` request for this and types nothing into the shells. It needs OpenSSH 7.9 or later on the server, and has no effect on a forced command.
+
+To keep the shells, type `trap : INT` first, if they are POSIX shells such as bash, dash or zsh. The second press then ends only the command that runs, and the shell goes on with the rest of its line.
 
 With redirected input, for example `bssh -C production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
 

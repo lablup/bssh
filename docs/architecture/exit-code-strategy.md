@@ -261,7 +261,7 @@ The strategies are for commands. The exit code of `bssh interactive` describes t
 | Several hosts, and all remote shells have ended | That of the main rank (see [Main Rank Detection](#main-rank-detection)) among the connected hosts, 255 if a signal ended its shell or its connection was lost |
 | One host | That of the remote shell, 255 if a signal ended it. With redirected input, bssh waits for its end after the end of the input |
 | No host can be connected, or all connections are lost | 255 |
-| SIGINT from another program, or Ctrl+C at a question before the session | 130. Later, Ctrl+C at the terminal only ends the remote commands |
+| SIGINT from another program, or Ctrl+C at a question before the session | 130. Later, Ctrl+C at the terminal removes the line, or ends the remote shells at the second press |
 | SIGTERM ends the program | 143 |
 
 A host that cannot be connected at the start is reported and changes nothing, as long as there is another one.

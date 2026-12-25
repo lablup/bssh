@@ -53,6 +53,11 @@ pub async fn interrupted() {
     }
 }
 
+/// End the session as SIGINT does
+pub fn interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
 /// Reset the interrupt flag
 pub fn reset_interrupt() {
     INTERRUPTED.store(false, Ordering::Relaxed);
