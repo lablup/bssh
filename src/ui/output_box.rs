@@ -73,21 +73,9 @@ impl OutputBox {
             Cow::Owned(joined)
         };
         output.reserve(bytes.len() + bytes.len() / 8);
-        let mut rest = &bytes[..];
-        while !rest.is_empty() {
-            let error = match std::str::from_utf8(rest) {
-                Ok(text) => return self.push_text(text, output),
-                Err(error) => error,
-            };
-            let (valid, invalid) = rest.split_at(error.valid_up_to());
-            self.push_text(std::str::from_utf8(valid).unwrap_or_default(), output);
-            let Some(length) = error.error_len() else {
-                self.incomplete = invalid.to_vec();
-                return;
-            };
-            self.push_text("\u{fffd}", output);
-            rest = &invalid[length..];
-        }
+        let (bytes, incomplete) = bytes.split_at(end_of_characters(&bytes));
+        self.incomplete = incomplete.to_vec();
+        self.push_text(&String::from_utf8_lossy(bytes), output);
     }
 
     /// End the last row.
@@ -160,6 +148,17 @@ impl OutputBox {
         output.push(b'\n');
         self.columns = None;
     }
+}
+
+/// Where a character starts that is not complete at the end of `bytes`, or their end.
+fn end_of_characters(bytes: &[u8]) -> usize {
+    // The longest characters have four bytes.
+    let last = bytes.len().saturating_sub(3)..bytes.len();
+    let is_start = |start: &usize| {
+        std::str::from_utf8(&bytes[*start..])
+            .is_err_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
+    };
+    last.into_iter().find(is_start).unwrap_or(bytes.len())
 }
 
 /// How many bytes of `text` still fit into a row of `width` columns of which

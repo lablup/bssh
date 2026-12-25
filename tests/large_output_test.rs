@@ -48,6 +48,8 @@ fn is_empty(directory: &Path) -> bool {
 
 /// The most memory that a client needed until its end, in bytes, its exit code and
 /// its standard output.
+// `wait4` waits instead of the standard library.
+#[allow(clippy::zombie_processes)]
 async fn run_and_measure(work: &Workspace, args: &[&str]) -> (usize, Option<i32>, String) {
     let mut command = work.command(args);
     command.env("TMPDIR", work.root.join("tmp"));
@@ -163,6 +165,27 @@ async fn a_host_whose_output_cannot_be_stored_fails() {
     }
 }
 
+/// Whether the process has a file open that has no name any more.
+fn has_unnamed_file(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        return open
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .any(|target| target.to_string_lossy().ends_with(" (deleted)"));
+    }
+    // `-Fk` prints the number of names.
+    let args = ["-a", "-p", &pid.to_string(), "+L1", "-Fk"];
+    let open = std::process::Command::new("/usr/sbin/lsof")
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&open.stdout)
+        .lines()
+        .any(|line| line == "k0")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_temporary_file_stays_or_has_a_name() {
     use nix::sys::signal::{Signal, kill};
@@ -181,21 +204,7 @@ async fn no_temporary_file_stays_or_has_a_name() {
         let mut client = Client::spawn(command, false);
         let pid = client.child.id();
         // It is open once the output is too much for the memory.
-        if Path::new("/usr/sbin/lsof").exists() {
-            wait_until(|| {
-                let args = ["-a", "-d", "3-999", "-p", &pid.to_string(), "-s", "-F", "s"];
-                let open = std::process::Command::new("/usr/sbin/lsof")
-                    .args(args)
-                    .output();
-                let open = String::from_utf8(open.unwrap().stdout).unwrap();
-                open.lines()
-                    .filter_map(|line| line.strip_prefix('s')?.parse::<usize>().ok())
-                    .any(|size| size > MB)
-            })
-            .await;
-        } else {
-            client::pause(1000).await;
-        }
+        wait_until(|| has_unnamed_file(pid)).await;
         assert!(is_empty(&temporary), "{signal}");
         kill(Pid::from_raw(pid.try_into().unwrap()), signal).unwrap();
         let status = client.wait_and(|_| ()).await;
@@ -279,10 +288,10 @@ async fn saved_files_grow_while_the_host_runs_and_say_that_the_end_is_missing() 
     assert!(!summary.contains("has not ended"), "{summary}");
 }
 
-/// Each host used to need about 8 MB, and the hosts now have to wait earlier.
+/// Each host used to need about 8 MB. The hosts now have to wait earlier.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosts_wait_for_a_reader_that_does_not_read() {
-    const HOSTS: usize = 60;
+    const HOSTS: usize = 100;
     let server = TestServer {
         busy_with: "flood",
         ..Default::default()
@@ -295,7 +304,7 @@ async fn hosts_wait_for_a_reader_that_does_not_read() {
     let hosts: Vec<_> = names.iter().map(|name| (name.as_str(), port)).collect();
     work.config(&hosts, "    IdentityFile ~/id\n    IdentitiesOnly yes");
     let names = names.join(",");
-    let args = ["-H", &names, "--parallel", "60", "--stream", "flood"];
+    let args = ["-H", &names, "--parallel", "100", "--stream", "flood"];
     let client = Client::start(&work, &args);
     wait_until(has_received(&[log], "flood", HOSTS)).await;
     let memory = || {
@@ -316,7 +325,8 @@ async fn hosts_wait_for_a_reader_that_does_not_read() {
             most = now;
             unchanged = Instant::now();
         }
-        assert!(most < 300 * MB, "{} MB", most / MB);
+        // It was more than 800 MB, and is about 230 MB.
+        assert!(most < 450 * MB, "{} MB", most / MB);
     }
 }
 

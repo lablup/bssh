@@ -31,6 +31,7 @@ use bytes::Bytes;
 use tokio::task::JoinHandle;
 
 use crate::ssh::tokio_client::CommandOutput;
+use crate::utils::env_vars;
 
 /// The most that one stream of a host has in its buffer. The output of common
 /// commands fits, and 500 hosts with more need about 250 MB, with a second buffer
@@ -81,15 +82,7 @@ struct State {
 
 impl TempFile {
     pub(crate) fn from_environment() -> Self {
-        let limit = match std::env::var(LIMIT_VARIABLE) {
-            Err(_) => DEFAULT_LIMIT,
-            Ok(value) => value.trim().parse().unwrap_or_else(|_| {
-                tracing::warn!(
-                    "{LIMIT_VARIABLE} is not a number, so the limit is {DEFAULT_LIMIT} MB"
-                );
-                DEFAULT_LIMIT
-            }),
-        };
+        let limit = env_vars::number(LIMIT_VARIABLE, DEFAULT_LIMIT, "a number");
         Self::new(directory(), limit)
     }
 

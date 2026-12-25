@@ -375,6 +375,7 @@ async fn run_event_loop {
  - Keyboard events set flag
  - Data changes set flag
  - Rendering consumes flag
+ - After a frame, output causes the next one only after four times the time that the frame took, because one looks at up to 10 MB. Keys do not wait
 
 3. **Memory Protection:**
  - Scroll positions limited to 100 nodes (HashMap)

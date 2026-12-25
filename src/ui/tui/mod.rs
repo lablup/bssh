@@ -41,7 +41,7 @@ use std::mem::ManuallyDrop;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use terminal_guard::TerminalGuard;
 
 /// Result of TUI execution
@@ -196,6 +196,9 @@ async fn run_event_loop(
     // Force initial render
     app.mark_needs_redraw();
     let mut screen: Option<Screen> = None;
+    let mut is_changed = false;
+    let mut has_key = false;
+    let mut next_draw = Instant::now();
 
     loop {
         // Poll all node streams for new output
@@ -237,7 +240,12 @@ async fn run_event_loop(
         let size_ok = size.width >= MIN_TERMINAL_WIDTH && size.height >= MIN_TERMINAL_HEIGHT;
 
         // Only render if needed (data changed, log changed, user input, or terminal resized)
-        if app.should_redraw() || data_changed || log_changed {
+        is_changed |= app.should_redraw() || data_changed || log_changed;
+        let is_due = has_key || app.all_tasks_completed || Instant::now() >= next_draw;
+        if is_changed && is_due {
+            is_changed = false;
+            has_key = false;
+            let start = Instant::now();
             if !size_ok {
                 // Render minimal error message for small terminal
                 terminal.draw(render_size_error)?;
@@ -245,12 +253,16 @@ async fn run_event_loop(
                 // Render normal UI
                 terminal.draw(|f| render_ui(f, app, manager, cluster_name, command))?;
             }
+            // Drawing looks at up to 10 MB of a host, which must not take most of
+            // the time while the hosts wait for somebody to take their output.
+            next_draw = Instant::now() + 4 * start.elapsed();
         }
 
         // Handle keyboard input (with timeout)
         if let Some(key) = event::poll_event(Duration::from_millis(100))? {
             event::handle_key_event(app, key, manager.total_count());
             // Key events usually require redraw
+            has_key = true;
             app.mark_needs_redraw();
         }
 

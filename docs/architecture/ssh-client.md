@@ -261,7 +261,7 @@ Output directory: ./results/
  summary_20251029_143022.txt
 ```
 
-The time is local time. Each file starts with a header that contains the exit status. Hosts without an exit status have an `.error` file, in addition to the output that arrived.
+The time is local time. Each file starts with a header that contains the exit status. Hosts without an exit status have an `.error` file, in addition to the output that arrived, whose files say that the end is missing.
 
 **Backward Compatibility:**
 

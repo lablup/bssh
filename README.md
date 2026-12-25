@@ -948,7 +948,7 @@ bssh --sudo-password --cluster production "sudo apt update"
 
 bssh supports configuration via environment variables:
 
-Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any letter case. If a number or switch of `BSSH_MAX_JUMP_HOSTS`, `BSSH_TUI_LOG_MAX_ENTRIES`, `BSSH_PDSH_COMPAT`, `BSSH_CACHE_*` or `BSSH_ENV_CACHE_*` cannot be read, bssh prints one warning and uses the default.
+Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any letter case. If a number or switch of `BSSH_MAX_JUMP_HOSTS`, `BSSH_MAX_TEMP_OUTPUT_MB`, `BSSH_TUI_LOG_MAX_ENTRIES`, `BSSH_PDSH_COMPAT`, `BSSH_CACHE_*` or `BSSH_ENV_CACHE_*` cannot be read, bssh prints one warning and uses the default.
 
 ### Jump Host Configuration
 
@@ -974,6 +974,15 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 - **`NO_COLOR`**: If it is set and not empty, the output has no colors, except with `--color always`. `TERM=dumb` does the same
 - **`RUST_LOG`**: Filter for the log, for example `RUST_LOG=bssh=debug,russh=trace`. It replaces the level of `-v`
 - **`CI`**, **`GITHUB_ACTIONS`**, **`GITLAB_CI`**, **`JENKINS_URL`**, **`TRAVIS`**: If one of them is set, the TUI does not open
+
+### Large Outputs
+
+Without `--stream` and `--output-dir`, bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory. More goes to a temporary file in `TMPDIR`, or `/tmp` without it. The file has no name and nobody else can open it, and the system removes it however bssh ends. Small outputs need no file. The TUI shows the last 10 MB of each output and needs no file either.
+
+If the file cannot be written, or all hosts together print more than 10 GB, the command ends on the hosts that print more. They fail with an error, after what they have printed until then. Use `--stream` or `--output-dir` for such outputs.
+
+- **`TMPDIR`**: Directory for the temporary file. On many Linux systems, `/tmp` is in memory, so that `TMPDIR=/var/tmp` is the better place for large outputs
+- **`BSSH_MAX_TEMP_OUTPUT_MB`**: The most that the temporary file may have, in MB. Default: 10240
 
 ### Cache Variables
 
@@ -1701,7 +1710,7 @@ Options:
   -G                                      Print the ssh_config values in effect for a host and exit
   -Q, --query <QUERY>                     List supported algorithms (-Q help shows the queries)
   -E <FILE>                               Append messages and the log to a file
-  -q, --quiet                             Print only errors
+  -q, --quiet                             Print only errors and the output of the hosts
   -v, --verbose                           Increase verbosity (-v, -vv, -vvv)
   -h, --help                              Print help
   -V, --version                           Print version
@@ -1925,7 +1934,9 @@ output-dir/
 ```
 
 ### File Types
-The time in the names is local time. If several hosts have the same address, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`, and if the port is the same too, the user, as in `admin@hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that ended within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows. Each file holds the last 10 MB of an output.
+The time in the names is local time. If several hosts have the same address, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`, and if the port is the same too, the user, as in `admin@hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that started within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows.
+
+The files have the whole output, and they grow while the hosts run. The time is that of the start. The summary is complete when all hosts are done.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
@@ -1945,7 +1956,7 @@ Each output file includes metadata headers:
 [actual command output follows]
 ```
 
-The files of a host without an exit status do not contain that line.
+Until the host has ended, and for a host without an exit status, `# Incomplete: end missing` stands in the place of that line. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete. In `.error` files, the line is missing.
 
 ### Example Usage
 ```bash

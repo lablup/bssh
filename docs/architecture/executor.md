@@ -19,6 +19,7 @@ The parallel executor is organized into focused modules:
 - `executor/output_handlers.rs` - What stream, file and TUI mode do with the output, and the results of all three
 - `executor/output_writer.rs` - Thread that owns all writes of a run. At a terminal, it waits while a question is open
 - `executor/line_buffer.rs` - Lines that arrive in parts
+- `executor/host_output.rs` - Output of normal mode until it is shown, in memory and in a temporary file
 - `executor/execution_strategy.rs` - Task spawning and progress bars
 - `executor/connection_manager.rs` - SSH connection setup
 - `executor/result_types.rs` - Result types
@@ -71,10 +72,25 @@ This approach ensures:
 - Messages about failed hosts go through the same queue. A task or the loop that wrote them itself would block while nobody reads standard error. Other diagnostics may still come from a task, so `utils::diagnostics` gives them to the thread `bssh-log`, unless they go to a file on disk, which is written directly. A writer waits until its line is written, which keeps the order, also with what is printed or asked afterwards. It waits in `block_in_place`, so the other tasks of its thread go on. The program turns this on in `main`. It is off for library users, because `block_in_place` panics in a `LocalSet`. A line that waits this way needs no other limit, because its writer waits with it.
 - About 500 waiting messages take all threads of tokio, so `CtrlC` listens on the thread `bssh-signal` with a runtime of its own. A press ends all waits, and the lines stay queued, at most 16 MiB of them (`MAX_RELEASED_BYTES`). Further lines are dropped until there is room again, and then the log says how many are missing at that place. After the first press writers wait again. The second one gives the last message a fixed time and exits without the lines that are left. Any other exit writes the lines that Ctrl+C let go first, in an `atexit` handler. Lines whose tasks still wait are cut off with these tasks: they get 200 ms, because nobody may read them. When all hosts are done, `main` gives Ctrl+C its default action back, because the end of the runtime waits for such messages.
 - The loop waits for `MultiNodeStreamManager::arrival`, for at most 50 ms, and then 1 ms for more output, so that many small chunks do not cause a look and a write each. The end of a task and parts of lines that are due are noticed by the regular look.
-- Output that waits for a slow reader takes memory per host: the channel of a host holds 128 chunks of up to 32 KB, in addition to what the SSH library buffers. The TUI looks less often, so its channels hold 1000 chunks.
+- Output that waits for a slow reader takes memory per host, so the hosts that run at a time share a budget. The channels hold 2048 chunks of up to 32 KB together (`channel_capacity`), from 16 to 128 for each host. The SSH library holds up to one receive window, of which there are 64 MB together, from 256 KB to 2 MB for each host (`SshConnectionConfig::receive_window`). Both are full when nobody takes from them, and then the server has to wait. 100 hosts need about 2 MB each. The TUI looks less often, so its channels hold 1000 chunks.
 - `LineBuffer` holds the bytes after the last line break per host and stream, before decoding. It prints them when the line or the stream ends, after 200 ms without new bytes, at an age of one second, or at 1 MiB. New bytes are always added before these times are checked, so a loop that was blocked does not split a line. `RawStream` bypasses it.
 
-`host_result` turns the end of a task into the result for stream, file and TUI mode: any exit status is `Ok(CommandResult)`, and only a host without one has an error. `utils::output::save_outputs` then writes one set of files for file mode. It creates every file exclusively, so it neither replaces files nor follows links. The summary comes first and finds a number after the time that no other run uses. A file whose name is taken nevertheless gets a higher number. Text of the server only appears in the reason of a failure, which `format_connection_error` escapes for all modes and files.
+### Normal Mode
+
+Normal mode shows a host after all hosts are done, in their order. `HostOutput` keeps each stream of a host in a buffer. When it has more than 256 KB, the whole buffer goes to a temporary file (`TempFile`), and the stream remembers the place. The end always stays in memory, so small outputs need no file and no other thread.
+
+- All hosts of a run share one file, so that the number of hosts does not matter for the limit of open files. Each write reserves its part first, and only full buffers are written, so the list of parts stays short.
+- The file never has a name that stays: `O_TMPFILE` with `O_EXCL` on Linux, and a new file with a random name that is removed at once elsewhere or where the file system cannot do this. It has the mode 0600. The system frees it with the last descriptor, also after SIGKILL.
+- The file may have 10 GB (`BSSH_MAX_TEMP_OUTPUT_MB`). That is enough for 100 MB from each of 100 hosts, and a command that prints without end stops before most disks are full.
+- After an error, the buffer goes back in front of what came later, `run_until` ends the remote command, and the host has an error instead of an exit status. What arrived is still shown.
+- `HostOutput` is outside of the work that `--timeout` and `--fail-fast` end, so nothing is lost with it.
+- `exec.rs` prints it part by part. `OutputBox` indents and wraps lines that arrive in parts, so a line of any length needs no memory of its own. `OutputFormatter::format_node_output` uses it as well.
+
+The library functions `ParallelExecutor::execute` and `Client::execute` return the output in their results, so they keep all of it in memory.
+
+### File Mode
+
+`host_result` turns the end of a task into the result for stream, file and TUI mode: any exit status is `Ok(CommandResult)`, and only a host without one has an error. `utils::output::OutputFiles` writes one set of files for file mode, while the output arrives. The loop writes the output of one host before it looks at the next, so hosts wait for a slow disk. It creates every file exclusively, so it neither replaces files nor follows links. The summary comes first and finds a number after the time that no other run uses. A file whose name is taken nevertheless gets a higher number. A header starts with the line `# Incomplete: end missing`, which has the length of the longest exit status. When the host has ended with a status and everything is written, a header of the same length replaces it, with blanks after the time. Text of the server only appears in the reason of a failure, which `format_connection_error` escapes for all modes and files.
 
 ## Signal Handling
 
@@ -144,7 +160,7 @@ It works in the same way in all output modes. The tasks of the hosts share a `Fa
 - `FailFast::acquire` waits for a place of `--parallel` and looks again whether a host has failed, and `FailFast::run` stores the first failure before the task gives its place back. After a failure, no other host starts. With `--parallel 1`, exactly one host runs if the first one fails.
 - A host that is still connecting is dropped. A running command is ended by `ssh::command_stop::run_until`, which `--timeout` uses as well. A server lets a command without a terminal go on after its channel is closed, so `exchange` sends it SIGTERM, then after one second SIGKILL, and then closes the channel. Servers that do not support the `signal` request, such as sshd before OpenSSH 7.9, only get the end of the channel, and sshd refuses the request for forced commands.
 - If the exit status of a command has arrived, it counts, also if a process that the command left behind keeps the channel open. That process is left alone.
-- The other hosts have the error `Cancelled`, with what had arrived as its context `ArrivedOutput`. They are shown and counted as cancelled in the summary, the files of `--output-dir` and the TUI.
+- The other hosts have the error `Cancelled`. What had arrived is kept as for all other hosts, and `ParallelExecutor::execute` returns it as the context `ArrivedOutput`. They are shown and counted as cancelled in the summary, the files of `--output-dir` and the TUI.
 
 ### Integration with Other Flags
 
