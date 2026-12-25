@@ -15,7 +15,9 @@
 use crate::commands::error_format::format_connection_error;
 use crate::executor::ExecutionResult;
 use crate::node::Node;
+use crate::ssh::client::ArrivedOutput;
 use crate::ui::Colorize;
+use std::io::IsTerminal as _;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// `text`, cut to at most `max` bytes with an ellipsis if it is longer. Never
@@ -198,7 +200,7 @@ impl OutputFormatter {
         )
     }
 
-    pub fn format_node_output(result: &ExecutionResult, verbose: bool) -> String {
+    pub fn format_node_output(result: &ExecutionResult) -> String {
         let mut output = String::new();
 
         let node_str = result.node.to_string();
@@ -210,54 +212,52 @@ impl OutputFormatter {
 
         output.push_str(&format!("\n{} {}\n", status_symbol, node_str.bold()));
 
-        match &result.result {
-            Ok(cmd_result) => {
-                if cmd_result.is_success() {
-                    let stdout = cmd_result.stdout_string();
-                    if !stdout.is_empty() {
-                        output.push_str(&Self::format_output_box(&stdout, false));
-                    }
-
-                    if verbose {
-                        let stderr = cmd_result.stderr_string();
-                        if !stderr.is_empty() {
-                            output.push_str(&format!("\n{}\n", "stderr:".yellow()));
-                            output.push_str(&Self::format_output_box(&stderr, true));
-                        }
-                    }
-                } else {
-                    output.push_str(&format!(
-                        "{} Exit code: {}\n",
-                        "⚠".yellow(),
-                        cmd_result.exit_status.to_string().yellow()
-                    ));
-
-                    let stdout = cmd_result.stdout_string();
-                    if !stdout.is_empty() {
-                        output.push_str(&Self::format_output_box(&stdout, false));
-                    }
-
-                    let stderr = cmd_result.stderr_string();
-                    if !stderr.is_empty() {
-                        output.push_str(&format!("\n{}\n", "stderr:".red()));
-                        output.push_str(&Self::format_output_box(&stderr, true));
-                    }
-                }
+        let printed = match &result.result {
+            Ok(command) => Some((&command.output, &command.stderr)),
+            Err(error) => error
+                .downcast_ref::<ArrivedOutput>()
+                .map(|arrived| (&arrived.output, &arrived.stderr)),
+        };
+        if let Ok(command) = &result.result
+            && !command.is_success()
+        {
+            output.push_str(&format!(
+                "{} Exit code: {}\n",
+                "⚠".yellow(),
+                command.exit_status.to_string().yellow()
+            ));
+        }
+        if let Some((stdout, stderr)) = printed {
+            if !stdout.is_empty() {
+                let stdout = String::from_utf8_lossy(stdout);
+                output.push_str(&Self::format_output_box(&stdout, false));
             }
-            Err(error) => {
-                let error = format_connection_error(error);
-                output.push_str(&format!("{} Error: {}\n", "✗".red(), error.red()));
+            if !stderr.is_empty() {
+                let title = match result.is_success() {
+                    true => "stderr:".yellow(),
+                    false => "stderr:".red(),
+                };
+                output.push_str(&format!("\n{title}\n"));
+                let stderr = String::from_utf8_lossy(stderr);
+                output.push_str(&Self::format_output_box(&stderr, true));
             }
+        }
+        if let Err(error) = &result.result {
+            let error = format_connection_error(error);
+            output.push_str(&format!("{} Error: {}\n", "✗".red(), error.red()));
         }
 
         output
     }
 
+    /// Lines are only wrapped for a terminal. In a file or for another program,
+    /// that would change them.
     fn format_output_box(content: &str, is_error: bool) -> String {
-        let terminal_width = terminal_size::terminal_size()
-            .map(|(w, _)| w.0 as usize)
-            .unwrap_or(80);
-        Self::format_lines(content, is_error, terminal_width)
+        let width = match std::io::stdout().is_terminal() {
+            true => terminal_size::terminal_size().map_or(80, |(width, _)| width.0 as usize),
+            false => usize::MAX,
+        };
+        Self::format_lines(content, is_error, width)
     }
 
     fn format_lines(content: &str, is_error: bool, terminal_width: usize) -> String {
@@ -408,7 +408,7 @@ mod tests {
             result: Err(anyhow::anyhow!("\u{1b}]0;title\u{7}").context("no connection")),
             is_main_rank: false,
         };
-        let text = OutputFormatter::format_node_output(&result, false);
+        let text = OutputFormatter::format_node_output(&result);
         let expected = "no connection: \\u{1b}]0;title\\u{7}";
         assert!(text.contains(expected), "{text}");
     }

@@ -32,7 +32,6 @@ pub struct ExecuteCommandParams<'a> {
     pub command: &'a str,
     pub max_parallel: usize,
     pub key_path: Option<&'a Path>,
-    pub verbose: bool,
     pub use_agent: bool,
     pub use_password: bool,
     /// Pre-collected SSH password collected once by the dispatcher and shared
@@ -198,7 +197,7 @@ async fn execute_in_mode(
         // The other modes have printed or saved the output.
         if output_mode.is_normal() {
             for result in &results {
-                let text = OutputFormatter::format_node_output(result, params.verbose);
+                let text = OutputFormatter::format_node_output(result);
                 output.stdout(text).await?;
             }
         }

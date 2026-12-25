@@ -1738,7 +1738,6 @@ async fn handle_exec_command(
             command,
             max_parallel: ctx.max_parallel,
             key_path: key_path.as_deref(),
-            verbose: cli.verbose > 0,
             use_agent: cli.use_agent,
             use_password: cli.password,
             ssh_password,

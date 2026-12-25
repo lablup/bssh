@@ -87,6 +87,13 @@ pub const READ_REST: &str = "read the rest";
 /// A command after whose exit status the server closes the connection at once.
 pub const HANG_UP: &str = "hang up";
 
+/// A command that prints as `both` does, after which the server closes the
+/// connection without an exit status.
+pub const BREAK_OFF: &str = "both, then break off";
+
+/// A command that prints as `both` does and never ends.
+pub const GO_ON: &str = "both, then go on";
+
 /// A file as in `/proc`, which has no size and comes in small pieces.
 pub const UNSIZED: &str = "unsized.log";
 
@@ -280,7 +287,7 @@ async fn print(command: &str, handle: &server::Handle, id: ChannelId, answer: &A
     const PAUSE: Duration = Duration::from_millis(60);
 
     let send = async |data: &[u8]| handle.data(id, data.to_vec()).await.is_ok();
-    match command.split_once(' ').unwrap_or((command, "")) {
+    match command.split_once([' ', ',']).unwrap_or((command, "")) {
         ("flood", _) => while send(&[b'x'; 8000]).await {},
         ("lines", count) => {
             let lines = numbered_lines(count.parse().unwrap());
@@ -293,6 +300,9 @@ async fn print(command: &str, handle: &server::Handle, id: ChannelId, answer: &A
         ("both", _) => {
             send(b"out\n").await;
             let _ = handle.extended_data(id, 1, b"err\n".to_vec()).await;
+        }
+        ("say", text) => {
+            send(text.as_bytes()).await;
         }
         ("parts", _) => {
             // The second part starts within a character.
@@ -404,8 +414,13 @@ impl server::Handler for TestServer {
                 }
             }
             print(&command, &handle, id, &answer).await;
-            let _ = handle.exit_status_request(id, status).await;
-            if command == HANG_UP {
+            if command == GO_ON {
+                return;
+            }
+            if command != BREAK_OFF {
+                let _ = handle.exit_status_request(id, status).await;
+            }
+            if [HANG_UP, BREAK_OFF].contains(&command.as_str()) {
                 let reason = russh::Disconnect::ByApplication;
                 let _ = handle
                     .disconnect(reason, String::new(), String::new())

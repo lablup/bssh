@@ -25,6 +25,7 @@
 //! understand *which* hop failed and why. This module centralizes the fix:
 //! render the full context chain instead of just the outer layer.
 
+use crate::ssh::client::ArrivedOutput;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 
 /// Render the full context chain of a connection-related [`anyhow::Error`].
@@ -37,10 +38,11 @@ use crate::ssh::ssh_config::diagnostic::escape_field;
 ///
 /// Parts of the text may come from the server, so control characters other than
 /// line breaks are escaped. A cause that a layer already ends with is not
-/// repeated.
+/// repeated. [`ArrivedOutput`] says nothing about the reason, and is left out.
 pub fn format_connection_error(error: &anyhow::Error) -> String {
     let mut chain = String::new();
-    for (index, cause) in error.chain().enumerate() {
+    let first = usize::from(error.is::<ArrivedOutput>());
+    for (index, cause) in error.chain().skip(first).enumerate() {
         let text = cause.to_string();
         if index == 0 {
             chain = text;
