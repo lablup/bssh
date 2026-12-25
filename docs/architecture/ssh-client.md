@@ -45,6 +45,9 @@
   - `keepalive_interval`: Interval between keepalive packets (default: 30s, 0 to disable)
   - `keepalive_max`: Maximum unanswered keepalive packets before disconnect (default: 3)
   - Equivalent to OpenSSH `ServerAliveInterval` and `ServerAliveCountMax`
+  - russh sends no such packets while a write waits, so `ReadAhead` in `src/shared/read_ahead.rs` ends a write when nothing at all was written or read for the same time, `keepalive_interval` times `keepalive_max + 1`
+- `ReadAhead` also reads from the server while a write waits, up to 64 MiB, because russh does not. Otherwise two sides that both send much at once could wait for each other forever
+- Each channel has a queue for about a million messages (`CHANNEL_MESSAGES` in `src/ssh/tokio_client/connection.rs`). The window limits the data in it, but not the messages between them, and a full queue stops the whole connection
 
 **Security Implementation:**
 - Host key verification with four modes:
