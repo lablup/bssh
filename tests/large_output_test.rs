@@ -20,6 +20,7 @@
 use std::io::Read as _;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[path = "common/client.rs"]
@@ -30,7 +31,9 @@ mod ssh_server;
 mod terminal;
 
 use client::{Client, LIMIT, kinds, saved_files, two_hosts, wait_until};
-use ssh_server::{BREAK_OFF, GO_ON, TestServer, closed_port, has_received, new_key, workspace};
+use ssh_server::{
+    BREAK_OFF, GO_ON, Log, TestServer, closed_port, has_received, new_key, workspace,
+};
 use terminal::Workspace;
 
 const MB: usize = 1024 * 1024;
@@ -300,10 +303,9 @@ async fn saved_files_grow_while_the_host_runs_and_say_that_the_end_is_missing() 
     assert!(!summary.contains("has not ended"), "{summary}");
 }
 
-/// Each host used to need about 8 MB. The hosts now have to wait earlier.
-#[tokio::test(flavor = "multi_thread")]
-async fn hosts_wait_for_a_reader_that_does_not_read() {
-    const HOSTS: usize = 100;
+/// `count` hosts with one server, its log, and their names for `-H`. Only `flood`
+/// does not end.
+async fn many_hosts(count: usize) -> (Workspace, Log, String) {
     let server = TestServer {
         busy_with: "flood",
         ..Default::default()
@@ -312,10 +314,17 @@ async fn hosts_wait_for_a_reader_that_does_not_read() {
     let port = server.start().await;
     let work = Workspace::new();
     work.write_key("id", &new_key());
-    let names: Vec<_> = (0..HOSTS).map(|host| format!("h{host}")).collect();
+    let names: Vec<_> = (0..count).map(|host| format!("h{host}")).collect();
     let hosts: Vec<_> = names.iter().map(|name| (name.as_str(), port)).collect();
     work.config(&hosts, "    IdentityFile ~/id\n    IdentitiesOnly yes");
-    let names = names.join(",");
+    (work, log, names.join(","))
+}
+
+/// Each host used to need about 8 MB. The hosts now have to wait earlier.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_wait_for_a_reader_that_does_not_read() {
+    const HOSTS: usize = 100;
+    let (work, log, names) = many_hosts(HOSTS).await;
     let args = ["-H", &names, "--parallel", "100", "--stream", "flood"];
     let client = Client::start(&work, &args);
     wait_until(has_received(&[log], "flood", HOSTS)).await;
@@ -340,6 +349,43 @@ async fn hosts_wait_for_a_reader_that_does_not_read() {
         // It was more than 800 MB, and is about 230 MB.
         assert!(most < 450 * MB, "{} MB", most / MB);
     }
+}
+
+/// What waits for the reader counts for all hosts, also for those that are done. It
+/// would otherwise be the more, the more hosts there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_do_not_start_while_the_output_of_others_waits() {
+    const HOSTS: usize = 100;
+    /// 1 MB, which used to fit into the queue of a host.
+    const COMMAND: &str = "lines 100000";
+    let (work, log, names) = many_hosts(HOSTS).await;
+    let args = ["-q", "-H", &names, "--parallel", "10", "--stream", COMMAND];
+    let client = Client::start(&work, &args);
+    wait_until(has_received(&[Arc::clone(&log)], COMMAND, 10)).await;
+    let started = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|it| *it == COMMAND)
+            .count()
+    };
+    // Until no other host starts.
+    let mut most = 0;
+    let mut unchanged = Instant::now();
+    while unchanged.elapsed() < Duration::from_secs(2) {
+        client::pause(50).await;
+        if started() > most {
+            most = started();
+            unchanged = Instant::now();
+        }
+    }
+    assert!(most < HOSTS / 2, "{most} hosts have started");
+    let (code, stdout, stderr) = client.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout.iter().filter(|byte| **byte == b'\n').count(),
+        100_000 * HOSTS
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

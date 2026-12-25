@@ -52,9 +52,9 @@ const ALL_CHUNKS: usize = 2048;
 /// [`MultiNodeStreamManager::arrival`] ends the pause as soon as there is something.
 pub(crate) const CHANNEL: usize = 128;
 
-/// How many chunks may wait for each of `hosts` that run at a time. Every host needs
-/// this much memory while the reader of the output is slow. The SSH library joins
-/// what arrives meanwhile, so many small chunks become a few large ones.
+/// How many chunks may wait for each of `hosts`. Every host needs this much memory
+/// while the reader of the output is slow, also one that is done. The SSH library
+/// joins what arrives meanwhile, so many small chunks become a few large ones.
 pub(crate) fn channel_capacity(hosts: usize) -> usize {
     (ALL_CHUNKS / hosts.max(1)).clamp(16, CHANNEL)
 }

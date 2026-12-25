@@ -758,7 +758,7 @@ impl ParallelExecutor {
         let capacity = if is_tui {
             TUI_CHANNEL
         } else {
-            channel_capacity(self.hosts_at_a_time())
+            channel_capacity(self.nodes.len())
         };
         for (index, node) in self.nodes.iter().enumerate() {
             let (tx, rx) = mpsc::channel(capacity);
