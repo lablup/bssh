@@ -46,6 +46,8 @@ pub enum Fate {
     HangUpAfterBytes(usize),
     /// Forwards no more after this many bytes, and stays open.
     SilentAfterBytes(usize),
+    /// Forwards this many bytes in a second, in both directions together.
+    Slow(usize),
     /// Closed at once.
     Refuse,
     /// Never answered.
@@ -55,6 +57,8 @@ pub enum Fate {
 #[derive(Clone)]
 pub struct Door {
     pub port: u16,
+    /// The port behind the door.
+    pub target: u16,
     is_open: Arc<watch::Sender<bool>>,
     connections: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
@@ -68,6 +72,7 @@ impl Door {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let door = Self {
             port: listener.local_addr().unwrap().port(),
+            target,
             is_open: Arc::new(watch::Sender::new(false)),
             connections: Arc::default(),
             closed: Arc::default(),
@@ -135,6 +140,7 @@ impl Door {
             .unwrap();
         let (mut from_client, mut to_client) = client.into_split();
         let (mut from_server, mut to_server) = server.into_split();
+        let start = Instant::now();
         let forwarded = AtomicUsize::new(0);
         // Whether `count` more bytes may pass.
         let passes = async |count| {
@@ -142,6 +148,11 @@ impl Door {
             match fate {
                 Fate::HangUpAfterBytes(limit) => total <= limit,
                 Fate::SilentAfterBytes(limit) if total > limit => std::future::pending().await,
+                Fate::Slow(rate) => {
+                    let due = start + Duration::from_secs_f64(total as f64 / rate as f64);
+                    tokio::time::sleep_until(due.into()).await;
+                    true
+                }
                 _ => true,
             }
         };

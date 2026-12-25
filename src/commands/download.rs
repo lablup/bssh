@@ -335,6 +335,8 @@ async fn download_pattern(
     let mut session = executor.transfer_session(first_node);
     let search = tokio::spawn(async move {
         let listing = session.run(find).await;
+        // If there is no file to download, this was all.
+        session.flush().await;
         (session, listing)
     });
     let jobs = Jobs::new("downloads", std::slice::from_ref(&search));

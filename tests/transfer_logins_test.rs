@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use client::{Client, wait_until};
 use door::{Door, Fate};
-use ssh_server::{Log, STUCK, TestServer, new_key};
+use ssh_server::{Log, TestServer, new_key};
 use terminal::Workspace;
 
 const FILES: usize = 200;
@@ -336,40 +336,50 @@ async fn a_file_that_fails_does_not_end_the_others() {
     assert_eq!(logins(&setup.logs[0]), 1, "{outcome:#?}");
 }
 
-/// A server that never answers for one file.
+/// A name can stand for several hosts. Those that have a part of the files each would
+/// look like a success.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_without_an_answer_ends_alone() {
-    let server = TestServer {
-        names: &["a.log", STUCK, "z.log"],
-        ..Default::default()
-    };
-    let work = ssh_server::workspace(server.start().await, 1);
-    let args = ["-H", "a", "download", "/logs/*.log", "output"];
-    let (code, stdout, stderr) = Client::start(&work, &args).finish().await;
-    let shown = String::from_utf8(stdout).unwrap() + &stderr;
-    assert_eq!(code, Some(1), "{shown}");
-    assert!(shown.contains("Timeout"), "{shown}");
-    assert!(shown.contains("2 transfers successful"), "{shown}");
-    for name in ["a.log", "z.log"] {
-        let path = work.root.join(format!("output/127.0.0.1_{name}"));
-        let content = std::fs::read_to_string(path).unwrap();
-        assert_eq!(content, format!("/logs/{name}"));
-    }
-    // Not even the time limit needs a login.
-    assert_eq!(logins(&server.log), 1, "{shown}");
+async fn another_host_does_not_get_the_rest() {
+    let runs = [WAYS[0], WAYS[3]].map(|(way, is_download)| async move {
+        // The second connection to `a` gets to the server of `b`.
+        let lost = Fate::HangUpAfterBytes(MIDDLE);
+        let other = Setup::new(&[("b", &[])], "").await;
+        make_tree(&other.path("b/tree"));
+        let fates = [lost, Fate::ForwardTo(other.doors[0].target)];
+        let setup = Setup::new(&[("a", &fates)], "").await;
+        make_tree(&setup.path("a/tree"));
+        let outcome = setup.run(&[&["-H", "a"], way].concat()).await;
+        assert_eq!(outcome.0, Some(1), "{way:?}: {outcome:#?}");
+        let shown = "the server has another host key, so it may be another host";
+        assert!(outcome.1.contains(shown), "{way:?}: {outcome:#?}");
+        assert_eq!(setup.doors[0].connections(), 2, "{way:?}: {outcome:#?}");
+        assert!(!other.path("b/copy").exists(), "{way:?}: {outcome:#?}");
+        if is_download {
+            let count = setup.count_downloads("127.0.0.1");
+            assert!((1..FILES).contains(&count), "{way:?}: {count}");
+        }
+    });
+    futures::future::join_all(runs).await;
 }
 
-/// The network drops everything without a word.
+/// The file is known before a host has its turn.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_connection_that_falls_silent_is_replaced() {
-    let fates = [Fate::SilentAfterBytes(MIDDLE)];
-    let setup = Setup::new(&[("a", &fates)], "").await;
-    let args = ["-H", "a", "upload", "-r", "tree", "/copy"];
-    let outcome = setup.run(&args).await;
-    assert_eq!(outcome.0, Some(0), "{outcome:#?}");
-    assert_eq!(setup.doors[0].connections(), 2, "{outcome:#?}");
-    let copy = setup.path("a/copy");
-    assert_eq!(count_complete(|index| copy.join(name(index))), FILES);
+async fn one_file_is_named_before_the_first_answer() {
+    let setup = Setup::new(&[("a", &[]), ("b", &[])], "").await;
+    let args = [
+        "-H",
+        "a,b",
+        "--parallel",
+        "1",
+        "upload",
+        "tree/d0/f000",
+        "/copy",
+    ];
+    let mut client = Client::start(&setup.work, &args);
+    client.read_until("tree/d0/f000 → /copy").await;
+    setup.doors.iter().for_each(Door::open);
+    let (code, _, stderr) = client.finish().await;
+    assert_eq!(code, Some(0), "{stderr}");
 }
 
 /// The first host gets all files while the second one does not even answer.

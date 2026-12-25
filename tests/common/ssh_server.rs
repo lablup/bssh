@@ -86,8 +86,9 @@ pub const UNSIZED: &str = "unsized.log";
 /// The same, with a mode that lets nobody else read it.
 pub const PRIVATE_UNSIZED: &str = "private-unsized.log";
 
-/// A file that is never opened, while its connection stays open.
-pub const STUCK: &str = "stuck.log";
+/// A file that a busy server opens only after this time.
+pub const SLOW: &str = "slow.log";
+pub const SLOW_OPEN: Duration = Duration::from_secs(12);
 
 /// Directories with the same files, whatever names a real file system allows. A
 /// client can wait for the answer to one request until it ends.
@@ -178,8 +179,8 @@ impl russh_sftp::server::Handler for Names {
         _attributes: FileAttributes,
     ) -> Result<Handle, StatusCode> {
         self.reach(OPEN_FILE).await;
-        if path.ends_with(STUCK) {
-            std::future::pending().await
+        if path.ends_with(SLOW) {
+            tokio::time::sleep(SLOW_OPEN).await;
         }
         let handle = path.into();
         Ok(Handle { id, handle })

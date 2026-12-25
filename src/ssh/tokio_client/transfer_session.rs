@@ -27,20 +27,40 @@ use futures::future::{BoxFuture, FutureExt as _};
 use russh_sftp::client::error::Error as SftpError;
 use tokio::time::Instant;
 
-use super::connection::Client;
+use super::connection::{Client, ServerIdentity};
 use super::sftp_client::SftpClient;
 
-/// How long a step may take without anything from the server. Each request has a
-/// shorter limit of its own, so this is for all that is not a request.
-const QUIET_LIMIT: Duration = Duration::from_secs(300);
+/// How long the server may send nothing before it is asked whether it is there.
+const QUIET: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
 
-/// How long a connection that did not answer in time may take for a new session.
-const REOPEN_LIMIT: Duration = Duration::from_secs(10);
+/// How long its answer may take. On a slow connection, there is data before it.
+const ALIVE_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_secs(30)
+};
 
-/// A step was given up after [`QUIET_LIMIT`].
-#[derive(Debug, thiserror::Error)]
-#[error("The server did not answer within 5 minutes")]
-pub(crate) struct NoProgress;
+/// How long a step may take without anything for it from a server that is there. A
+/// busy disk can take minutes for one request.
+const STEP_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(5)
+} else {
+    Duration::from_secs(300)
+};
+
+/// Why a step was given up.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum NoAnswer {
+    /// Everything on the connection waits.
+    #[error("The server does not answer anymore")]
+    AtAll,
+    #[error("The server did not answer within {} minutes", STEP_LIMIT.as_secs() / 60)]
+    ToStep,
+}
 
 /// Logs in to the host.
 pub(crate) type Connect = Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<Client>> + Send + Sync>;
@@ -53,22 +73,36 @@ struct Connection {
 }
 
 impl Connection {
-    async fn open(client: Client) -> anyhow::Result<Self> {
+    async fn open(client: Client) -> anyhow::Result<Box<Self>> {
         let received = Arc::new(AtomicU64::new(0));
         let start = client.open_counted_sftp(Arc::clone(&received));
-        let sftp = while_answered(&received, start).await??;
-        Ok(Self {
+        let ask = || client.answers();
+        let sftp = while_answered(&received, ask, || STEP_LIMIT, start).await??;
+        Ok(Box::new(Self {
             client,
             sftp: Arc::new(sftp),
             received,
-        })
+        }))
+    }
+
+    /// Wait for `work` in this session as long as the server answers.
+    async fn wait_for<T>(&self, work: impl Future<Output = T>) -> Result<T, NoAnswer> {
+        let ask = || self.client.answers();
+        let limit = || STEP_LIMIT + self.sftp.patience();
+        while_answered(&self.received, ask, limit, work).await
+    }
+
+    /// Whether the server still works for this session.
+    async fn is_usable(&self) -> bool {
+        let answer = self.wait_for(self.sftp.stat(".")).await;
+        matches!(answer, Ok(Ok(_) | Err(SftpError::Status(_))))
     }
 }
 
 enum State {
     /// Before the first step.
     New,
-    Connected(Connection),
+    Connected(Box<Connection>),
     /// No step is possible any more, for this reason.
     Gone(String),
 }
@@ -78,10 +112,8 @@ enum State {
 enum Recovery {
     /// It works.
     Works,
-    /// It works with a new SFTP session.
-    NewSession,
-    /// It is a new one.
-    NewConnection,
+    /// The SFTP session is a new one, and maybe also the connection.
+    Renewed,
     Gone,
 }
 
@@ -91,6 +123,8 @@ pub(crate) struct TransferSession {
     host: String,
     connect: Connect,
     may_reconnect: bool,
+    /// The server of the first connection.
+    server: Option<ServerIdentity>,
     state: State,
 }
 
@@ -100,6 +134,7 @@ impl TransferSession {
             host,
             connect,
             may_reconnect: true,
+            server: None,
             state: State::New,
         }
     }
@@ -133,18 +168,22 @@ impl TransferSession {
             let State::Connected(connection) = &self.state else {
                 return Err(self.reason());
             };
+            connection.sftp.set_patience(Duration::ZERO);
             let work = step(Arc::clone(&connection.sftp));
-            let result = while_answered(&connection.received, work).await;
+            let result = connection.wait_for(work).await;
             let error = match result.unwrap_or_else(|error| Err(error.into())) {
                 Ok(output) => return Ok(output),
                 Err(error) => error,
             };
             match self.recover(&error).await {
                 Recovery::Works => return Err(error),
-                // The rest of the connection is fine, so the step is the reason.
-                Recovery::NewSession if is_timeout(&error) => return Err(error),
-                Recovery::NewSession | Recovery::NewConnection if is_repeated => return Err(error),
-                Recovery::NewSession | Recovery::NewConnection => is_repeated = true,
+                // If the rest of the connection was fine, the step is the reason.
+                Recovery::Renewed
+                    if is_repeated || no_answer(&error) == Some(&NoAnswer::ToStep) =>
+                {
+                    return Err(error);
+                }
+                Recovery::Renewed => is_repeated = true,
                 Recovery::Gone => {
                     let State::Gone(reason) = &self.state else {
                         return Err(error);
@@ -171,8 +210,17 @@ impl TransferSession {
         }
     }
 
-    async fn new_connection(&self) -> anyhow::Result<Connection> {
-        Connection::open((self.connect)().await?).await
+    async fn new_connection(&mut self) -> anyhow::Result<Box<Connection>> {
+        let client = (self.connect)().await?;
+        let server = client.server_identity();
+        // A name can stand for several hosts, and each would get a part of the files.
+        if let Some(first) = &self.server
+            && let Some(difference) = first.difference(&server)
+        {
+            anyhow::bail!("the server has {difference}, so it may be another host");
+        }
+        self.server.get_or_insert(server);
+        Connection::open(client).await
     }
 
     fn reason(&self) -> anyhow::Error {
@@ -187,19 +235,20 @@ impl TransferSession {
         let State::Connected(connection) = &self.state else {
             return Recovery::Gone;
         };
-        if !may_be_lost(error) || (!is_timeout(error) && answers(&connection.sftp).await) {
+        let no_answer = no_answer(error);
+        if !may_be_lost(error) || (no_answer.is_none() && connection.is_usable().await) {
             return Recovery::Works;
         }
         // The program that serves SFTP may have ended, or may be stuck.
         let client = connection.client.clone();
-        if !client.is_closed()
-            && let Ok(Ok(connection)) =
-                tokio::time::timeout(REOPEN_LIMIT, Connection::open(client)).await
+        if no_answer != Some(&NoAnswer::AtAll)
+            && !client.is_closed()
+            && let Ok(connection) = Connection::open(client).await
         {
             self.state = State::Connected(connection);
-            return Recovery::NewSession;
+            return Recovery::Renewed;
         }
-        let host = &self.host;
+        let host = self.host.clone();
         if !std::mem::take(&mut self.may_reconnect) {
             self.state = State::Gone(format!(
                 "The connection to {host} was lost, and is not opened again"
@@ -210,7 +259,7 @@ impl TransferSession {
         match self.new_connection().await {
             Ok(connection) => {
                 self.state = State::Connected(connection);
-                Recovery::NewConnection
+                Recovery::Renewed
             }
             Err(error) => {
                 self.state = State::Gone(format!(
@@ -221,9 +270,9 @@ impl TransferSession {
         }
     }
 
-    /// Finish what belongs to the connection.
-    pub(crate) async fn close(self) {
-        if let State::Connected(connection) = self.state {
+    /// Finish what belongs to the connection, which may be the last use of it.
+    pub(crate) async fn flush(&self) {
+        if let State::Connected(connection) = &self.state {
             connection.client.flush_hostkey_updates().await;
         }
     }
@@ -231,86 +280,50 @@ impl TransferSession {
 
 /// Whether `error` can mean that the connection is gone.
 fn may_be_lost(error: &anyhow::Error) -> bool {
-    error.is::<NoProgress>()
-        || sftp_error(error).is_some_and(|error| !matches!(error, SftpError::Status(_)))
+    let sftp_error = |cause: &(dyn std::error::Error + 'static)| {
+        let error = cause.downcast_ref();
+        error.is_some_and(|error| !matches!(error, SftpError::Status(_)))
+    };
+    no_answer(error).is_some() || error.chain().any(sftp_error)
 }
 
-fn is_timeout(error: &anyhow::Error) -> bool {
-    error.is::<NoProgress>() || matches!(sftp_error(error), Some(SftpError::Timeout))
+fn no_answer(error: &anyhow::Error) -> Option<&NoAnswer> {
+    error.downcast_ref()
 }
 
-fn sftp_error(error: &anyhow::Error) -> Option<&SftpError> {
-    error.chain().find_map(|cause| cause.downcast_ref())
-}
-
-async fn answers(sftp: &SftpClient) -> bool {
-    matches!(sftp.stat(".").await, Ok(_) | Err(SftpError::Status(_)))
-}
-
-/// Wait for `work` as long as `received` grows.
-async fn while_answered<T>(
+/// Wait for `work` as long as `received` grows, or `is_there` tells that the connection
+/// works. In the second case, `limit` is the longest time without a change.
+async fn while_answered<T, A: Future<Output = bool>>(
     received: &AtomicU64,
+    is_there: impl Fn() -> A,
+    limit: impl Fn() -> Duration,
     work: impl Future<Output = T>,
-) -> Result<T, NoProgress> {
+) -> Result<T, NoAnswer> {
     let mut work = std::pin::pin!(work);
     let mut seen = received.load(Ordering::Relaxed);
     let mut since = Instant::now();
     loop {
-        if let Ok(output) = tokio::time::timeout(QUIET_LIMIT / 60, &mut work).await {
+        if let Ok(output) = tokio::time::timeout(QUIET, &mut work).await {
             return Ok(output);
         }
         let now = received.load(Ordering::Relaxed);
         if now != seen {
             (seen, since) = (now, Instant::now());
-        } else if since.elapsed() >= QUIET_LIMIT {
-            return Err(NoProgress);
+            continue;
+        }
+        if since.elapsed() >= limit() {
+            return Err(NoAnswer::ToStep);
+        }
+        let is_there = tokio::select! {
+            output = &mut work => return Ok(output),
+            answer = tokio::time::timeout(ALIVE_LIMIT, is_there()) => answer.unwrap_or(false),
+        };
+        if !is_there && received.load(Ordering::Relaxed) == seen {
+            return Err(NoAnswer::AtAll);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn work_goes_on_as_long_as_the_server_answers() {
-        let received = AtomicU64::new(0);
-        let slow = async {
-            for _ in 0..10 {
-                tokio::time::sleep(QUIET_LIMIT * 9 / 10).await;
-                received.fetch_add(1, Ordering::Relaxed);
-            }
-        };
-        assert!(while_answered(&received, slow).await.is_ok());
-
-        let start = Instant::now();
-        let stuck = std::future::pending::<()>();
-        assert!(while_answered(&received, stuck).await.is_err());
-        let waited = start.elapsed();
-        assert!(
-            waited >= QUIET_LIMIT && waited < QUIET_LIMIT * 2,
-            "{waited:?}"
-        );
-    }
-
-    #[test]
-    fn only_errors_of_the_connection_ask_for_a_new_one() {
-        let status = russh_sftp::protocol::Status {
-            id: 0,
-            status_code: russh_sftp::protocol::StatusCode::Failure,
-            error_message: String::new(),
-            language_tag: String::new(),
-        };
-        let error = |error: SftpError| {
-            let error = super::super::Error::from(error);
-            anyhow::Error::from(super::super::local_files::at_path("/file")(error))
-        };
-        assert!(!may_be_lost(&error(SftpError::Status(status))));
-        assert!(!may_be_lost(&anyhow!("a local error")));
-        assert!(may_be_lost(&error(SftpError::Timeout)));
-        assert!(may_be_lost(&error(SftpError::UnexpectedBehavior(
-            String::new()
-        ))));
-        assert!(may_be_lost(&NoProgress.into()));
-    }
-}
+#[path = "transfer_session_tests.rs"]
+mod tests;

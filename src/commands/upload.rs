@@ -208,14 +208,16 @@ struct Progress {
 }
 
 impl Progress {
+    /// With `are_ready`, no host has to create directories first.
     fn new(
         nodes: Vec<Node>,
         files: Arc<Vec<(PathBuf, String)>>,
         events: UnboundedReceiver<(usize, UploadEvent)>,
+        are_ready: bool,
     ) -> Self {
         let none = || nodes.iter().map(|_| None).collect();
         Self {
-            ready: none(),
+            ready: nodes.iter().map(|_| are_ready.then_some(Ok(()))).collect(),
             results: files.iter().map(|_| none()).collect(),
             nodes,
             files,
@@ -428,21 +430,21 @@ pub async fn upload_file(
     let mut ctrl_c = CtrlC::listen(params.batch)?;
 
     // One file takes care of its directory itself.
-    let creates_directories = files.len() > 1 || !modes.is_empty();
+    let directories = if files.len() > 1 || !modes.is_empty() {
+        directories
+    } else {
+        Vec::new()
+    };
+    let are_ready = directories.is_empty();
     let files: Arc<Vec<_>> = Arc::new(files.into_iter().zip(remote_paths).collect());
     let hosts = params.executor(params.nodes.clone()).start_upload(Upload {
         files: Arc::clone(&files),
-        directories: if creates_directories {
-            directories
-        } else {
-            Vec::new()
-        },
+        directories,
         modes,
     })?;
     let show = async |events| {
-        Progress::new(params.nodes.clone(), Arc::clone(&files), events)
-            .show()
-            .await
+        let (nodes, files) = (params.nodes.clone(), Arc::clone(&files));
+        Progress::new(nodes, files, events, are_ready).show().await
     };
     let (success, failed) = hosts.finish("uploads", &mut ctrl_c, show).await;
 

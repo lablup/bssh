@@ -1930,6 +1930,27 @@ pub struct ConnectionInfo {
     pub compression_server_to_client: Option<String>,
 }
 
+/// See [`Client::server_identity`].
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ServerIdentity {
+    pub(super) address: Option<IpAddr>,
+    pub(super) host_key: Option<russh::keys::ssh_key::public::KeyData>,
+}
+
+impl ServerIdentity {
+    /// In what `other` shows that it is another server. A server has a key of each
+    /// type, and may present another one when the client knows more of them.
+    pub(super) fn difference(&self, other: &Self) -> Option<&'static str> {
+        if let (Some(ours), Some(theirs)) = (&self.host_key, &other.host_key)
+            && ours.algorithm() == theirs.algorithm()
+            && ours != theirs
+        {
+            return Some("another host key");
+        }
+        (self.address != other.address).then_some("another address")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionInfoState {
     info: Arc<Mutex<ConnectionInfo>>,
@@ -1937,6 +1958,8 @@ pub(crate) struct ConnectionInfoState {
     has_changed_key: Arc<AtomicBool>,
     /// See [`Client::server_is_openssh`].
     is_openssh: Arc<AtomicBool>,
+    /// The key that the server has proved to hold.
+    host_key: Arc<Mutex<Option<russh::keys::PublicKey>>>,
 }
 
 impl ConnectionInfoState {
@@ -1957,7 +1980,15 @@ impl ConnectionInfoState {
             info: Arc::new(Mutex::new(info)),
             has_changed_key: Arc::default(),
             is_openssh: Arc::default(),
+            host_key: Arc::default(),
         }
+    }
+
+    fn set_host_key(&self, key: Option<russh::keys::PublicKey>) {
+        *self
+            .host_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
     }
 
     /// Whether another key than that of the server is stored, which
@@ -2348,6 +2379,24 @@ impl Client {
     /// Return a snapshot of the connected transport and negotiated algorithms.
     pub fn connection_info(&self) -> ConnectionInfo {
         self.connection_info.snapshot()
+    }
+
+    /// What tells the server from another one with the same name.
+    pub(super) fn server_identity(&self) -> ServerIdentity {
+        let info = self.connection_info.snapshot();
+        let host_key = self.connection_info.host_key.lock();
+        let host_key = host_key.unwrap_or_else(std::sync::PoisonError::into_inner);
+        ServerIdentity {
+            // Only a direct connection has an address of its own.
+            address: info.local_address.map(|_| info.remote_address.ip()),
+            host_key: host_key.as_ref().map(|key| key.key_data().clone()),
+        }
+    }
+
+    /// Whether the server answers a request that concerns only the connection.
+    pub(super) async fn answers(&self) -> bool {
+        // This also ends without an error when the connection does.
+        self.connection_handle.send_ping().await.is_ok() && !self.is_closed()
     }
 
     /// Open a ssh connection to a remote host with default keepalive settings.
@@ -4464,6 +4513,8 @@ impl ClientHandler {
         }
         trust.commit().await?;
         self.limit_if_changed(&trust.changed)?;
+        self.connection_info
+            .set_host_key(trust.verified_key.clone());
         *self
             .verified_server_key
             .lock()

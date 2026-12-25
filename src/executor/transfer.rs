@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
@@ -31,10 +30,11 @@ use tokio::task::JoinHandle;
 
 use crate::node::Node;
 use crate::ssh::tokio_client::file_transfer::{
-    download_file_with, download_tree, make_directories, restrict_directories, upload_file_with,
+    Attempts, download_file_with, download_tree, make_directories, restrict_directories,
+    upload_file_with,
 };
 use crate::ssh::tokio_client::local_files::Created;
-use crate::ssh::tokio_client::transfer_session::{NoProgress, TransferSession};
+use crate::ssh::tokio_client::transfer_session::{NoAnswer, TransferSession};
 use crate::ssh::tokio_client::{Error, RemoteKind, SftpClient};
 use crate::ui::Colorize;
 use crate::utils::output::local_names;
@@ -58,7 +58,8 @@ pub(crate) struct Upload {
 }
 
 pub(crate) enum UploadEvent {
-    /// The directories are there, or there will be no files. The first event.
+    /// The directories are there, or there will be no files. The first event, if there
+    /// are directories to create.
     Ready(Result<()>),
     /// What became of the file with this index.
     File(usize, Result<()>),
@@ -241,6 +242,9 @@ impl ParallelExecutor {
         let style = create_progress_style()?;
         let (sender, events) = mpsc::unbounded_channel();
         let tasks = self.nodes.iter().enumerate().map(|(index, node)| {
+            // The first nodes come first, whatever task runs first. One of them may be
+            // logged in already.
+            let place = Arc::clone(&semaphore).try_acquire_owned().ok();
             let session = first.take().unwrap_or_else(|| self.transfer_session(node));
             let bar = setup_progress_bar(&progress, node, style.clone(), "Connecting...");
             let events = sender.clone();
@@ -257,8 +261,11 @@ impl ParallelExecutor {
             );
             let semaphore = Arc::clone(&semaphore);
             tokio::spawn(async move {
-                let _permit = semaphore.acquire().await;
-                work.await.close().await;
+                let _place = match place {
+                    Some(place) => Ok(place),
+                    None => semaphore.acquire_owned().await,
+                };
+                work.await.flush().await;
             })
         });
         Ok(Hosts {
@@ -383,7 +390,7 @@ impl ParallelExecutor {
 /// Name the file in an error of its transfer. An error of the connection itself, which
 /// is not about this file, stays as it is.
 fn describe(error: anyhow::Error, what: &str, transfer: &str) -> anyhow::Error {
-    if error.is::<NoProgress>() {
+    if error.is::<NoAnswer>() {
         error.context(format!("File {what} timeout: Transfer of {transfer}"))
     } else if error.is::<Error>() {
         error.context(format!("Failed to {what} file {transfer}"))
@@ -416,18 +423,16 @@ async fn upload_to_host(
         is_ready = made.is_ok();
         last_error = made.as_ref().err().map(short_error);
         reporter.send(UploadEvent::Ready(made));
-    } else {
-        reporter.send(UploadEvent::Ready(Ok(())));
     }
     for index in (0..count).take_while(|_| is_ready) {
         let (local_path, remote_path) = &upload.files[index];
         let transfer = format!("{local_path:?} to {}:{remote_path}", reporter.host);
-        let is_made = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(Attempts::default());
         let send = |sftp: Arc<SftpClient>| {
-            let (upload, is_made) = (Arc::clone(&upload), Arc::clone(&is_made));
+            let (upload, attempts) = (Arc::clone(&upload), Arc::clone(&attempts));
             async move {
                 let (local_path, remote_path) = &upload.files[index];
-                Ok(upload_file_with(&sftp, local_path, remote_path, &is_made).await?)
+                Ok(upload_file_with(&sftp, local_path, remote_path, &attempts).await?)
             }
         };
         let result = session.run(send).await;
@@ -583,5 +588,23 @@ mod tests {
             .map(|results| results.into_iter().map(Result::ok).collect())
             .collect();
         assert_eq!(results, [[Some(0), Some(1)], [None, Some(1)]]);
+    }
+
+    /// The first host may be logged in already, and must not wait for the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hosts_get_their_places_in_order() {
+        let nodes: Vec<_> = (0..100)
+            .map(|index| Node::new(format!("host{index}"), 22, "user".to_string()))
+            .collect();
+        for _ in 0..20 {
+            let executor = ParallelExecutor::new(nodes.clone(), 1, None);
+            let work = |session, reporter: Reporter<()>| async move {
+                reporter.send(());
+                session
+            };
+            let mut hosts = executor.start(None, work).unwrap();
+            let (first, ()) = hosts.events.recv().await.unwrap();
+            assert_eq!(first, 0);
+        }
     }
 }

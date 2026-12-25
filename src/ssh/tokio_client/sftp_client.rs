@@ -21,7 +21,9 @@
 //! a caller-chosen depth of full-size requests outstanding instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::Config;
@@ -40,6 +42,14 @@ pub(crate) const MAX_DIRECTORY_SIZE: usize = if cfg!(test) { 1 << 20 } else { 25
 /// How many parts of a file may wait for the one before them. A server that answers
 /// each request with a few bytes, but not the first one, would fill the memory.
 const MAX_WAITING_PARTS: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+/// How much of a file may be asked for before the part that is written next. All of
+/// it can be in memory if the local disk is slow. The SSH channel lets the server send
+/// half of this at a time, so more would not make a transfer faster.
+const MAX_READ_AHEAD: u64 = 4 << 20;
+/// The smallest request for data after a server gave less than it was asked for.
+const MIN_READ_LENGTH: usize = 32 << 10;
+/// How long a handle that is no longer needed may take to close.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 /// WRITE request framing without the handle bytes: packet_len(4) + type(1) +
 /// id(4) + handle_len(4) + offset(8) + data_len(4).
 const WRITE_OVERHEAD_LENGTH: u32 = 25;
@@ -57,6 +67,8 @@ struct Negotiated {
 pub struct SftpClient {
     session: Arc<RawSftpSession>,
     negotiated: Negotiated,
+    /// See [`Self::patience`].
+    extra_secs: AtomicU64,
 }
 
 /// One entry returned by [`SftpClient::read_dir`], excluding `.` and `..`. The
@@ -135,7 +147,18 @@ impl SftpClient {
         Ok(Self {
             session: Arc::new(session),
             negotiated,
+            extra_secs: AtomicU64::new(0),
         })
+    }
+
+    /// How much longer than usual the server may need for its next answer.
+    pub(super) fn patience(&self) -> Duration {
+        Duration::from_secs(self.extra_secs.load(Ordering::Relaxed))
+    }
+
+    /// Set [`Self::patience`].
+    pub(super) fn set_patience(&self, extra: Duration) {
+        self.extra_secs.store(extra.as_secs(), Ordering::Relaxed);
     }
 
     /// Set the per-request response timeout in seconds.
@@ -226,6 +249,15 @@ impl SftpClient {
     /// The attributes of `path`, or of what it links to.
     pub async fn stat(&self, path: &str) -> SftpResult<FileAttributes> {
         Ok(self.session.stat(path).await?.attrs)
+    }
+
+    /// [`Self::stat`], or nothing if the server does not tell.
+    pub(super) async fn try_stat(&self, path: &str) -> SftpResult<Option<FileAttributes>> {
+        match self.stat(path).await {
+            Ok(attrs) => Ok(Some(attrs)),
+            Err(Error::Status(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Set the mode of `path`.
@@ -596,7 +628,9 @@ impl RemoteFile {
     /// avoid speculative reads beyond EOF, and an empty reply before it is an
     /// error. Files such as those in `/proc` have a size of zero in spite of their
     /// content, so without a size the transfer goes on until EOF. A short read is
-    /// always retried for the missing range.
+    /// always retried for the missing range, and later requests are as short.
+    ///
+    /// At most [`MAX_READ_AHEAD`] bytes are asked for ahead of the writer.
     ///
     /// Returns the number of bytes streamed and advances the file position.
     pub async fn read_to_writer_pipelined<W>(
@@ -613,7 +647,7 @@ impl RemoteFile {
             ));
         }
 
-        let chunk_size = self.effective_read_len()?;
+        let mut chunk_size = self.effective_read_len()?;
         if self.attrs.is_none() {
             let _ = self.stat().await;
         }
@@ -645,6 +679,7 @@ impl RemoteFile {
         loop {
             while !eof
                 && in_flight.len() + pending.len() < window
+                && (in_flight.is_empty() || next_offset - next_to_write < MAX_READ_AHEAD)
                 && file_end.is_none_or(|end| next_offset < end)
             {
                 let session = Arc::clone(&self.session);
@@ -690,6 +725,7 @@ impl RemoteFile {
                             let session = Arc::clone(&self.session);
                             let handle = self.handle.clone();
                             in_flight.push(read_request(session, handle, got_end, missing));
+                            chunk_size = chunk_size.min(data.len().max(MIN_READ_LENGTH));
                         }
 
                         pending.insert(off, data);
@@ -750,7 +786,8 @@ impl Drop for RemoteFile {
             let session = Arc::clone(&self.session);
             let handle = std::mem::take(&mut self.handle);
             runtime.spawn(async move {
-                let _ = session.close(handle).await;
+                // Without a limit, a server that does not answer keeps the session.
+                let _ = tokio::time::timeout(CLOSE_LIMIT, session.close(handle)).await;
             });
         }
     }

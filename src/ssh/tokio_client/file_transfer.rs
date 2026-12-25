@@ -19,15 +19,19 @@
 //! - Recursive directory upload/download
 //! - Support for glob patterns
 
+use russh::ChannelMsg;
+use russh_sftp::client::Config;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
 use tokio_util::io::InspectReader;
 
 use super::connection::Client;
@@ -39,7 +43,12 @@ use super::transfer_session::TransferSession;
 /// transfer.  Mirrors OpenSSH `sftp(1)`'s default (`-R 64`) — large enough to
 /// hide per-request RTT on intra-DC and intercontinental links, small enough to
 /// keep peak buffer memory bounded (`MAX_INFLIGHT * MAX_WRITE_LENGTH ≈ 16 MiB`).
+/// A download has a lower limit in bytes.
 const MAX_INFLIGHT_REQUESTS: usize = 64;
+
+/// How many bytes in a second a server writes to its disk at least. At the end of an
+/// upload, most of the file can still be in its memory.
+const SLOWEST_DISK: u64 = 10_000_000;
 
 /// Work with `tree` where it may block.
 async fn with_tree<T: Send + 'static>(
@@ -63,12 +72,10 @@ pub(crate) async fn download_tree(
     let stat = move |sftp: Arc<SftpClient>| {
         let path = path.clone();
         async move {
-            match sftp.stat(&path).await {
-                Ok(attrs) => Ok(attrs.permissions),
-                // Reading the directory shows the reason.
-                Err(SftpError::Status(_)) => Ok(None),
-                Err(error) => Err(super::Error::from(error).into()),
-            }
+            // Without it, reading the directory shows the reason.
+            let attrs = sftp.try_stat(&path).await;
+            let attrs = attrs.map_err(super::Error::from)?;
+            Ok(attrs.and_then(|attrs| attrs.permissions))
         }
     };
     let mode = session.run(stat).await?;
@@ -178,11 +185,7 @@ pub(crate) async fn download_file_with(
 ) -> Result<(), super::Error> {
     // Some servers open a directory, and fail only after the local file exists.
     // Reading a pipe or a device may never end.
-    let attrs = match sftp.stat(remote_path).await {
-        Ok(attrs) => Some(attrs),
-        Err(SftpError::Status(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
+    let attrs = sftp.try_stat(remote_path).await?;
     match attrs.as_ref().map(RemoteKind::of) {
         Some(RemoteKind::Directory) => {
             return Err(super::Error::RemoteIsDirectory(remote_path.to_string()));
@@ -227,55 +230,130 @@ async fn open_source(
     Ok((file, mode))
 }
 
+/// How soon the end of a connection shows if the network works. After a longer time, a
+/// request may still be on its way to the server.
+const PROMPT_END: Duration = Duration::from_secs(1);
+
+/// What became of the last request to open the file of an upload.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Opening {
+    /// There was none, or the server has refused it.
+    #[default]
+    None,
+    /// There is no answer yet.
+    Asked,
+    /// The connection has ended before the answer.
+    Lost,
+    Done,
+}
+
+/// What earlier connections have done with the file of an upload.
+#[derive(Default)]
+pub(crate) struct Attempts(Mutex<Opening>);
+
+impl Attempts {
+    fn get(&self) -> Opening {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, opening: Opening) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = opening;
+    }
+
+    /// Wait for `open`, and note what became of it. If nobody waits until the end,
+    /// there is no answer.
+    async fn follow<T>(
+        &self,
+        open: impl Future<Output = Result<T, SftpError>>,
+    ) -> Result<T, SftpError> {
+        self.set(Opening::Asked);
+        let start = Instant::now();
+        let result = open.await;
+        match &result {
+            Ok(_) => self.set(Opening::Done),
+            Err(SftpError::Status(_)) => self.set(Opening::None),
+            Err(_) if start.elapsed() < PROMPT_END => self.set(Opening::Lost),
+            Err(_) => {}
+        }
+        result
+    }
+}
+
+impl Opening {
+    /// Whether the file with `attrs` is what this has left of one with `mode`, and
+    /// nobody can write to it because the source is read-only.
+    fn has_left(self, attrs: &FileAttributes, mode: u32) -> bool {
+        let Some(actual) = attrs.permissions else {
+            return false;
+        };
+        let is_new = attrs.size == Some(0) && actual & 0o777 & !mode == 0;
+        let is_own = self == Self::Done || (self == Self::Lost && is_new);
+        is_own && actual & 0o200 == 0
+    }
+}
+
 /// Upload `local_path` to `remote_path`, whose directory is created if it does not
-/// exist.
-///
-/// `is_made` is set when the server has opened the file. If it is set before, an
-/// earlier connection has made the file, and may have ended before the content.
+/// exist. This can be repeated with the same `attempts`.
 pub(crate) async fn upload_file_with(
     sftp: &SftpClient,
     local_path: &Path,
     remote_path: &str,
-    is_made: &AtomicBool,
+    attempts: &Attempts,
 ) -> Result<(), super::Error> {
-    let (mut local_file, mode) = open_local(local_path).await?;
+    let earlier = attempts.get();
+    if earlier == Opening::Asked {
+        // This can happen long after the last use of the connection, and then also
+        // after this upload.
+        let text = "the connection fell silent while the file was opened, and the server \
+                    may still get the request to empty the file";
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, text).into());
+    }
+    let (mut local_file, metadata) = open_local(local_path).await?;
+    let mode = metadata.permissions().mode() & 0o777;
     let open = || {
         let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-        sftp.open_with_mode(remote_path, flags, Some(mode))
+        attempts.follow(sftp.open_with_mode(remote_path, flags, Some(mode)))
     };
     let mut remote_file = match open().await {
         Ok(file) => file,
-        Err(error @ SftpError::Status(_)) if is_made.load(Ordering::Relaxed) => {
-            // Nobody can write to it if the source is read-only.
-            let actual = sftp.stat(remote_path).await?.permissions;
-            let Some(actual) = actual.filter(|actual| actual & 0o200 == 0) else {
-                return Err(error.into());
-            };
-            sftp.set_mode(remote_path, actual & 0o7777 | 0o200).await?;
-            let file = open().await;
-            sftp.set_mode(remote_path, actual & 0o7777).await?;
-            file?
-        }
-        // The directory is only looked at after a failure, because a server may
-        // allow the upload and not this.
         Err(error @ SftpError::Status(_)) => {
-            let parent = remote_path
-                .rsplit_once('/')
-                .map_or("", |(parent, _)| parent);
-            if parent.is_empty() || sftp.kind(parent).await.ok() == Some(RemoteKind::Directory) {
-                return Err(error.into());
+            let left = match earlier {
+                Opening::None => None,
+                _ => sftp.try_stat(remote_path).await?,
+            };
+            let left = left.filter(|attrs| earlier.has_left(attrs, mode));
+            if let Some(actual) = left.and_then(|attrs| attrs.permissions) {
+                sftp.set_mode(remote_path, actual & 0o7777 | 0o200).await?;
+                let file = open().await;
+                sftp.set_mode(remote_path, actual & 0o7777).await?;
+                file?
+            } else {
+                // The directory is only looked at after a failure, because a server may
+                // allow the upload and not this.
+                let parent = remote_path
+                    .rsplit_once('/')
+                    .map_or("", |(parent, _)| parent);
+                if parent.is_empty() || sftp.kind(parent).await.ok() == Some(RemoteKind::Directory)
+                {
+                    return Err(error.into());
+                }
+                sftp.create_directories(parent, &HashMap::new()).await?;
+                open().await?
             }
-            sftp.create_directories(parent, &HashMap::new()).await?;
-            open().await?
         }
         Err(error) => return Err(error.into()),
     };
-    is_made.store(true, Ordering::Relaxed);
     // Several requests are in flight, so that the time for each answer does not
     // add up and the file is never in memory as a whole.
-    remote_file
+    let written = remote_file
         .write_all_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
         .await?;
+    // Files such as those in `/sys` always have less content than they say.
+    if written < metadata.len() && local_file.metadata().await?.len() < metadata.len() {
+        let text = "the file became shorter while it was read";
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text).into());
+    }
+    sftp.set_patience(Duration::from_secs(written / SLOWEST_DISK));
     remote_file.sync_all().await?;
     remote_file.close().await?;
     Ok(())
@@ -319,8 +397,8 @@ pub(crate) async fn restrict_directories(
     }
 }
 
-/// Open a local file for an upload, and return it with its mode.
-async fn open_local(path: &Path) -> Result<(tokio::fs::File, u32), super::Error> {
+/// Open a local file for an upload.
+async fn open_local(path: &Path) -> Result<(tokio::fs::File, std::fs::Metadata), super::Error> {
     // Without waiting for the writer of a pipe that has taken its place.
     let file = tokio::fs::OpenOptions::new()
         .read(true)
@@ -331,38 +409,77 @@ async fn open_local(path: &Path) -> Result<(tokio::fs::File, u32), super::Error>
     if !metadata.is_file() {
         return Err(super::Error::NotRegularFile(path.display().to_string()));
     }
-    Ok((file, metadata.permissions().mode() & 0o777))
+    Ok((file, metadata))
 }
 
 /// Write all of `remote_file` to `local_file`. Several requests are in flight, and
 /// their chunks are put in order before they are written.
 async fn save(remote_file: &mut RemoteFile, local_file: std::fs::File) -> Result<(), super::Error> {
     let mut local_file = tokio::fs::File::from_std(local_file);
-    remote_file
+    let received = remote_file
         .read_to_writer_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
-        .await?;
-    local_file.flush().await?;
+        .await;
+    // Also after an error. Something that is still being written must not get into
+    // what the next connection writes.
+    let written = local_file.flush().await;
+    received?;
+    written?;
+    // A network file system may report only here that there is no space left.
+    let local_file = local_file.into_std().await;
+    let close = move || nix::unistd::close(local_file).map_err(std::io::Error::from);
+    let closed = tokio::task::spawn_blocking(close).await;
+    closed.map_err(std::io::Error::other)??;
     Ok(())
 }
 
-impl Client {
-    /// Start an SFTP session.
-    async fn open_sftp(&self) -> Result<SftpClient, super::Error> {
-        self.open_counted_sftp(Arc::default()).await
-    }
+/// The error of a step for callers of the library.
+fn into_error(error: anyhow::Error) -> super::Error {
+    let error = error.downcast::<super::Error>();
+    error.unwrap_or_else(|error| std::io::Error::other(format!("{error:#}")).into())
+}
 
+impl Client {
     /// Start an SFTP session that adds the number of bytes from the server to
-    /// `received`.
+    /// `received`. Its requests have no time limit, so all work with it has to be a
+    /// step of a [`TransferSession`].
     pub(super) async fn open_counted_sftp(
         &self,
         received: Arc<AtomicU64>,
     ) -> Result<SftpClient, super::Error> {
-        let channel = self.get_channel().await?;
+        let mut channel = self.get_channel().await?;
         channel.request_subsystem(true, "sftp").await?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) => return Err(super::Error::RequestRefused("SFTP")),
+                Some(_) => {}
+                None => {
+                    let error = "the server closed the session".to_string();
+                    return Err(SftpError::UnexpectedBehavior(error).into());
+                }
+            }
+        }
         let stream = InspectReader::new(channel.into_stream(), move |bytes: &[u8]| {
             received.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         });
-        Ok(SftpClient::new(stream).await?)
+        let config = Config {
+            // The time for the last of many requests depends on the connection.
+            request_timeout_secs: u64::MAX,
+            ..Config::default()
+        };
+        Ok(SftpClient::new_with_config(stream, config).await?)
+    }
+
+    /// Run `step` in an SFTP session as [`TransferSession::run`] does, but without
+    /// another login.
+    async fn run_sftp<T, W>(&self, step: impl Fn(Arc<SftpClient>) -> W) -> Result<T, super::Error>
+    where
+        W: Future<Output = anyhow::Result<T>>,
+    {
+        let mut session = TransferSession::of(self);
+        let result = session.run(step).await;
+        session.flush().await;
+        result.map_err(into_error)
     }
 
     /// Upload a file with sftp to the remote server.
@@ -381,15 +498,12 @@ impl Client {
         //https://github.com/AspectUnk/russh-sftp/issues/7#issuecomment-1738355245
         dest_file_path: U,
     ) -> Result<(), super::Error> {
-        let transfer = async {
-            let sftp = self.open_sftp().await?;
-            let remote_path = dest_file_path.into();
-            let is_made = AtomicBool::new(false);
-            upload_file_with(&sftp, src_file_path.as_ref(), &remote_path, &is_made).await
-        }
-        .await;
-        self.flush_hostkey_updates().await;
-        transfer
+        let (local_path, remote_path) = (src_file_path.as_ref(), dest_file_path.into());
+        let (remote_path, attempts) = (&remote_path, &Attempts::default());
+        self.run_sftp(|sftp| async move {
+            Ok(upload_file_with(&sftp, local_path, remote_path, attempts).await?)
+        })
+        .await
     }
 
     /// Download a file from the remote server using sftp.
@@ -405,15 +519,12 @@ impl Client {
         remote_file_path: U,
         local_file_path: T,
     ) -> Result<(), super::Error> {
-        let transfer = async {
-            let sftp = self.open_sftp().await?;
-            let remote_path = remote_file_path.into();
-            let created = Arc::default();
-            download_file_with(&sftp, &remote_path, local_file_path.as_ref(), created, 0).await
-        }
-        .await;
-        self.flush_hostkey_updates().await;
-        transfer
+        let (remote_path, local_path) = (remote_file_path.into(), local_file_path.as_ref());
+        let (remote_path, created) = (&remote_path, &Arc::default());
+        self.run_sftp(|sftp| async move {
+            Ok(download_file_with(&sftp, remote_path, local_path, Arc::clone(created), 0).await?)
+        })
+        .await
     }
 
     /// Upload a directory to the remote server using sftp recursively.
@@ -427,36 +538,23 @@ impl Client {
         local_dir_path: T,
         remote_dir_path: U,
     ) -> Result<(), super::Error> {
-        let transfer = async {
-            let local_dir = local_dir_path.as_ref();
-            let remote_dir = remote_dir_path.into();
-
-            // Verify local directory exists
-            if !local_dir.is_dir() {
-                return Err(super::Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("Local directory does not exist: {local_dir:?}"),
-                )));
-            }
-
-            // Start SFTP session
-            let sftp = self.open_sftp().await?;
-
-            // The directories get their modes at the end, the inner ones first.
-            let mut final_modes = Vec::new();
-            let result =
-                Self::upload_dir_recursive(&sftp, local_dir, &remote_dir, &mut final_modes).await;
-            for (directory, mode) in final_modes.into_iter().rev() {
-                let set = sftp.set_mode(&directory, mode).await;
-                if result.is_ok() {
-                    set.map_err(at_path(&directory))?;
-                }
-            }
-            result
+        let (local_dir, remote_dir) = (local_dir_path.as_ref(), remote_dir_path.into());
+        // Verify local directory exists
+        if !local_dir.is_dir() {
+            return Err(super::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Local directory does not exist: {local_dir:?}"),
+            )));
         }
-        .await;
-        self.flush_hostkey_updates().await;
-        transfer
+        let (remote_dir, restricted) = (&remote_dir, &Mutex::default());
+        self.run_sftp(|sftp| async move {
+            let sent = Self::upload_dir_recursive(&sftp, local_dir, remote_dir, restricted).await;
+            // After an error too, because the files that are there remain.
+            let finished = restrict_directories(&sftp, restricted).await;
+            sent?;
+            Ok(finished?)
+        })
+        .await
     }
 
     /// Helper function to recursively upload directory contents
@@ -464,14 +562,15 @@ impl Client {
         sftp: &'a SftpClient,
         local_dir: &'a Path,
         remote_dir: &'a str,
-        final_modes: &'a mut Vec<(String, u32)>,
+        restricted: &'a Mutex<Vec<(String, u32)>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), super::Error>> + Send + 'a>>
     {
         Box::pin(async move {
             let metadata = tokio::fs::metadata(local_dir).await?;
             let mode = metadata.permissions().mode();
             let modes = HashMap::from([(remote_dir.to_string(), mode)]);
-            final_modes.extend(sftp.create_directories(remote_dir, &modes).await?);
+            sftp.make_directories(remote_dir, &modes, restricted)
+                .await?;
 
             let mut entries = tokio::fs::read_dir(local_dir).await?;
             while let Some(entry) = entries.next_entry().await? {
@@ -481,10 +580,9 @@ impl Client {
                 // This does not follow a link.
                 let kind = entry.file_type().await?;
                 if kind.is_dir() {
-                    Self::upload_dir_recursive(sftp, &path, &remote_path, final_modes).await?;
+                    Self::upload_dir_recursive(sftp, &path, &remote_path, restricted).await?;
                 } else if kind.is_file() {
-                    let is_made = AtomicBool::new(false);
-                    upload_file_with(sftp, &path, &remote_path, &is_made).await?;
+                    upload_file_with(sftp, &path, &remote_path, &Attempts::default()).await?;
                 }
             }
 
@@ -508,10 +606,11 @@ impl Client {
         let mut session = TransferSession::of(self);
         let local_dir = local_dir_path.as_ref().to_path_buf();
         let transfer = download_tree(&mut session, remote_dir_path.into(), local_dir).await;
-        session.close().await;
-        transfer.map_err(|error| {
-            let error = error.downcast::<super::Error>();
-            error.unwrap_or_else(|error| std::io::Error::other(format!("{error:#}")).into())
-        })
+        session.flush().await;
+        transfer.map_err(into_error)
     }
 }
+
+#[cfg(test)]
+#[path = "file_transfer_tests.rs"]
+mod tests;
