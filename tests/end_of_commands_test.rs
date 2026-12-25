@@ -20,6 +20,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -68,6 +69,8 @@ esac
 struct Site {
     work: Workspace,
     _server: Sshd,
+    /// Connections to the host `silent` wait here for an answer.
+    _silent: TcpListener,
     job: String,
 }
 
@@ -92,7 +95,11 @@ impl Site {
         let options = format!("AcceptEnv WHO\nMaxStartups 100\n{}", options(&work.root));
         let server = Sshd::start(&work.root, &[&host], &authorized, &options)?;
         fs::create_dir(work.root.join(".ssh")).unwrap();
-        let mut config = String::from("Host down\n HostName 127.0.0.1\n Port 1\n");
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = format!(
+            "Host down\n HostName 127.0.0.1\n Port 1\nHost silent\n HostName 127.0.0.1\n Port {}\n",
+            silent.local_addr().unwrap().port()
+        );
         for name in ["good", "bad", "slow", "stubborn", "left"] {
             for name in [name.to_string(), format!("{name}2"), format!("{name}3")] {
                 config.push_str(&format!("Host {name}\n SetEnv WHO={name}\n"));
@@ -109,6 +116,7 @@ impl Site {
             job: format!("sh {}", job.display()),
             work,
             _server: server,
+            _silent: silent,
         })
     }
 
@@ -292,6 +300,48 @@ async fn a_failed_connection_ends_the_other_hosts() {
             site.assert_ended("slow.child").await;
         }
     }
+}
+
+/// Also if all hosts are done at the same moment, because nothing had started yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reason_for_the_end_is_always_shown() {
+    let Some(site) = Site::new() else { return };
+    for args in modes("silent,down") {
+        let args = with_fail_fast(args);
+        let start = Instant::now();
+        let (status, output) = site.run(&args).await;
+        assert!(start.elapsed() < Duration::from_secs(20), "{args:?}");
+        assert_eq!(status, 1, "{args:?}: {output}");
+        assert_eq!(
+            output.matches("xecution stopped: ").count(),
+            1,
+            "{args:?}: {output}"
+        );
+    }
+}
+
+/// Files go to all hosts, and the user has to know that.
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_fast_is_for_commands() {
+    let Some(site) = Site::with_options(|_| "Subsystem sftp internal-sftp".into()) else {
+        return;
+    };
+    let file = site.work.write_private("file", "content");
+    let copy = site.work.root.join("copy");
+    let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+    client.args([
+        "--fail-fast",
+        "--parallel",
+        "1",
+        "-H",
+        "down,good",
+        "upload",
+    ]);
+    client.arg(file).arg(&copy);
+    let (_, output) = site.work.run_without_tty(client, Stdio::null()).await;
+    assert!(copy.exists(), "{output}");
+    let warning = "--fail-fast has no effect for the `upload` subcommand";
+    assert!(output.contains(warning), "{output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

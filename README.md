@@ -397,7 +397,7 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
-After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled. The exit status is that of the host that failed.
+After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled. The exit status is that of the host that failed. The signals, also those of `--timeout`, need OpenSSH 7.9 or later on the server and have no effect on a forced command, which goes on there. `--fail-fast` is for commands: `upload`, `download`, `ping` and `interactive` ignore it with a warning.
 
 #### Lists of hosts
 

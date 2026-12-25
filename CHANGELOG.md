@@ -114,7 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - bssh does not look up the name of a host behind a jump host anymore. Names that only the jump host knows work, and the host key is checked and stored under the name (#427).
-- `--fail-fast` and `-k` work in every output mode, also with `--stream`, `--output-dir` and the TUI. After the first failure no other host starts, running commands are ended and shown as cancelled, and the exit code is that of the host that failed (#427).
+- `--fail-fast` and `-k` work in every output mode, also with `--stream`, `--output-dir` and the TUI. After the first failure no other host starts, running commands are ended and shown as cancelled, and the exit code is that of the host that failed. `upload`, `download`, `ping` and `interactive` say that they ignore it (#427).
 - A command that `--timeout` or `-u` ends has the exit code 124, as documented, and does not go on at the server (#427).
 - Ctrl+C in `interactive` with several hosts, pressed twice within a second, ends the remote shells of all active hosts together with what they run, and the session goes on with the others. It had no effect on the hosts before. After redirected input, the exit code is always that of the shell of the main rank (#427).
 - Escape characters such as `~.` have no effect in input from a pipe or a file, as documented (#427).

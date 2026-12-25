@@ -18,7 +18,6 @@ use anyhow::Result;
 use futures::future::join_all;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
@@ -410,15 +409,7 @@ impl ParallelExecutor {
             .collect();
 
         let jobs = Jobs::new("jobs", &tasks);
-        let results = async {
-            let mut tasks = pin!(join_all(tasks));
-            tokio::select! {
-                biased;
-                results = &mut tasks => return results,
-                message = fail_fast.message() => eprintln!("\n{message}"),
-            }
-            tasks.await
-        };
+        let results = fail_fast.run_all(join_all(tasks), |message| eprintln!("\n{message}"));
         let results = ctrl_c.wait_for(results, &jobs).await;
         Ok(Execution {
             results: self.collect_results(results)?,

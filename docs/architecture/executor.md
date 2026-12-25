@@ -142,7 +142,7 @@ useful for:
 It works in the same way in all output modes. The tasks of the hosts share a `FailFast` (`executor/fail_fast.rs`):
 
 - `FailFast::acquire` waits for a place of `--parallel` and looks again whether a host has failed, and `FailFast::run` stores the first failure before the task gives its place back. After a failure, no other host starts. With `--parallel 1`, exactly one host runs if the first one fails.
-- A host that is still connecting is dropped. A running command is ended by `ssh::command_stop::run_until`, which `--timeout` uses as well. A server lets a command without a terminal go on after its channel is closed, so `exchange` sends it SIGTERM, then after one second SIGKILL, and then closes the channel. Servers that do not support the `signal` request, such as sshd before OpenSSH 7.9, only get the end of the channel.
+- A host that is still connecting is dropped. A running command is ended by `ssh::command_stop::run_until`, which `--timeout` uses as well. A server lets a command without a terminal go on after its channel is closed, so `exchange` sends it SIGTERM, then after one second SIGKILL, and then closes the channel. Servers that do not support the `signal` request, such as sshd before OpenSSH 7.9, only get the end of the channel, and sshd refuses the request for forced commands.
 - If the exit status of a command has arrived, it counts, also if a process that the command left behind keeps the channel open. That process is left alone.
 - The other hosts have the error `Cancelled`. They are shown and counted as cancelled in the summary, the files of `--output-dir` and the TUI.
 

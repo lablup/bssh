@@ -1067,6 +1067,13 @@ pub async fn dispatch_command_with_background(
     }
     tell_about_missing_terminal(cli, ctx);
 
+    if cli.fail_fast && cli.command.is_some() && !is_auto_exec {
+        eprintln!(
+            "Warning: --fail-fast has no effect for the `{}` subcommand and will be ignored",
+            subcommand_name(&cli.command)
+        );
+    }
+
     // Warn if -S is passed to dispatch paths where it has no effect. We choose
     // a warning (not a hard reject) to match typical CLI UX: existing scripts
     // that happen to pass -S to `ping` or `upload` keep working, but the user

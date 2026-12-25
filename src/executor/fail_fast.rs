@@ -14,6 +14,7 @@
 
 //! The end of all hosts after the first one that fails (`--fail-fast`).
 
+use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
@@ -119,12 +120,28 @@ impl FailFast {
         result
     }
 
-    /// The message about the first failure, once there is one.
-    pub(super) async fn message(&self) -> String {
-        self.cancelled.cancelled().await;
-        self.known_message(LineStyle::Prefixed).unwrap_or_default()
+    /// Wait for all `hosts`, and `tell` the message about the first failure without
+    /// waiting for the others. The hosts may be done at the same moment.
+    pub(super) async fn run_all<T>(
+        &self,
+        hosts: impl Future<Output = T>,
+        tell: impl FnOnce(String),
+    ) -> T {
+        let mut hosts = pin!(hosts);
+        let results = tokio::select! {
+            results = &mut hosts => Some(results),
+            () = self.cancelled.cancelled() => None,
+        };
+        if let Some(message) = self.known_message(LineStyle::Prefixed) {
+            tell(message);
+        }
+        match results {
+            Some(results) => results,
+            None => hosts.await,
+        }
     }
 
+    /// The message about the first failure, if there is one yet.
     pub(super) fn known_message(&self, style: LineStyle) -> Option<String> {
         let Failure { node, reason, .. } = self.failure.get()?;
         Some(match style {
@@ -140,5 +157,30 @@ impl FailFast {
     /// The place of the first host that failed.
     pub(super) fn first_failure(&self) -> Option<usize> {
         self.failure.get().map(|failure| failure.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_message_is_told_also_if_all_hosts_are_done() {
+        // Which of two things that are ready comes first is random.
+        for _ in 0..32 {
+            let fail_fast = FailFast::new(true);
+            let node = Node::new("first".into(), 22, "tester".into());
+            let failed = fail_fast.run(0, &node, async { Ok(3) }, |status| *status);
+            failed.await.unwrap();
+            let mut message = None;
+            let hosts = std::future::ready("results");
+            let results = fail_fast.run_all(hosts, |text| message = Some(text)).await;
+            assert_eq!(results, "results");
+            let message = message.expect("no message");
+            assert!(
+                message.contains("first") && message.contains("exit code 3"),
+                "{message}"
+            );
+        }
     }
 }

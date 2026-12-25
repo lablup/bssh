@@ -727,6 +727,7 @@ Note: -p is now used for port (SSH compatibility)
 .BR \-\-timeout " " \fISECONDS\fR
 Command execution timeout in seconds. Set to 0 for unlimited execution time.
 A command that takes longer is ended on the host with SIGTERM, and one second later with SIGKILL. Its exit status is 124.
+The signals need OpenSSH 7.9 or later on the server. A forced command goes on there.
 Default is 300 seconds (5 minutes), and unlimited for a command on the local terminal or on a shared connection. A shell has no limit.
 .br
 Example: --timeout 60 (1 minute timeout)
@@ -808,10 +809,13 @@ Deployment scripts where all nodes must succeed
 Validation checks across clusters
 .RE
 .IP
-Running tasks are terminated gracefully, and the error message clearly
+Running commands are ended as with
+.BR --timeout ,
+and the error message clearly
 indicates which node caused the failure. Can be combined with
 .B --require-all-success
-for strict error handling.
+for strict error handling. The subcommands upload, download, ping and interactive ignore
+this option with a warning.
 
 .TP
 .BR \-v ", " \-\-verbose
