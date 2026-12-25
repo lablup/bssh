@@ -240,7 +240,7 @@ auth:
         shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
 
-The shell of a user holds for commands and shells, also after a login with a key. SFTP and SCP do not start it, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
+The shell of a user holds for commands and shells, also after a login with a key. Everything that this shell understands runs: the server does not filter or check commands, as OpenSSH does not. What users may do is up to this shell and to the permissions of the account that runs the server. SFTP and SCP do not start the shell, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 

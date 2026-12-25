@@ -18,7 +18,9 @@
 //! all SSH protocol events for a single connection.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::net::SocketAddr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -508,7 +510,7 @@ impl SshHandler {
     /// # Errors
     ///
     /// The message for the client, if it is an scp command that is not served.
-    fn scp_command(&self, command: &str) -> Result<Option<ScpCommand>, String> {
+    fn scp_command(&self, command: &[u8]) -> Result<Option<ScpCommand>, String> {
         if !ScpCommand::is_scp_command(command) {
             return Ok(None);
         }
@@ -884,21 +886,9 @@ impl russh::server::Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.count_request(channel_id, data.len())?;
-        // Parse command from data
-        let command = match std::str::from_utf8(data) {
-            Ok(cmd) => cmd.to_string(),
-            Err(e) => {
-                tracing::warn!(
-                    channel = ?channel_id,
-                    error = %e,
-                    "Invalid UTF-8 in exec command"
-                );
-                self.refuse(channel_id, session);
-                return Ok(());
-            }
-        };
-
-        let logged = loggable(&command);
+        // The shell gets the bytes of the client, as with OpenSSH.
+        let command = OsStr::from_bytes(data).to_os_string();
+        let logged = loggable(&command.to_string_lossy());
         tracing::debug!(
             channel = ?channel_id,
             command = %logged,
@@ -908,7 +898,7 @@ impl russh::server::Handler for SshHandler {
         // Check if this is an SCP command, which gets the input of the client.
         // It never runs the scp of the system instead, because that knows
         // neither `scp.enabled` nor `scp.root`.
-        let scp_command = match self.scp_command(&command) {
+        let scp_command = match self.scp_command(data) {
             Ok(scp_command) => scp_command,
             Err(message) => {
                 self.fail_scp(channel_id, message, session);
@@ -922,7 +912,7 @@ impl russh::server::Handler for SshHandler {
             self.refuse(channel_id, session);
             return Ok(());
         };
-        state.set_exec(command.clone());
+        state.set_exec(command.to_string_lossy());
         // A transfer has none, also if the client asked for one.
         let config = state.pty.as_ref().filter(|_| scp_command.is_none());
         let terminal = match open_terminal(channel_id, config) {

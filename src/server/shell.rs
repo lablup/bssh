@@ -38,6 +38,7 @@
 //! time, because each may have to wait for the other side.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -209,7 +210,7 @@ impl ShellSession {
         user_info: &UserInfo,
         env: &HashMap<String, String>,
         directory: &Path,
-        command: &str,
+        command: &OsStr,
     ) -> Result<()> {
         let purpose = Use::Command(command);
         let child = self.spawn_shell(user_info, env, directory, purpose).await?;

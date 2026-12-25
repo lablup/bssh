@@ -578,7 +578,7 @@ SSH server implementation using the russh library for accepting incoming connect
   - Connection limits and timeouts
   - Authentication method toggles (password, publickey)
   - Public key authentication configuration (authorized_keys location)
-  - Command execution configuration (shell, timeout, allowed/blocked commands)
+  - Command execution configuration (shell, environment, time limit)
 
 - **ServerFileConfig**: Comprehensive YAML file configuration
   - Server settings (bind address, port, host keys, keepalive)
@@ -622,7 +622,7 @@ SSH server implementation using the russh library for accepting incoming connect
   - Environment of `shell.env` and of the user (`src/server/environment.rs`)
   - Stdout/stderr streaming to SSH channel
   - Command timeout with graceful process termination
-  - Command allow/block list validation for security
+  - Commands run as the client sent them, which need not be UTF-8. Programs that use the library can set lists of allowed and blocked commands (`ExecConfig`). The server has none
   - Exit code propagation to client
 
 - **SessionManager**: Tracks active sessions with configurable capacity

@@ -276,11 +276,10 @@ and
 .BR bssh (1)
 end with 255.
 .IP
-Unlike
+As with
 .BR sshd (8),
-the server refuses commands whose text has one of ; & || < or a backquote, a line
-break, a variable, a command substitution, or > together with /dev/. Give them to a
-shell as its input instead, as in \fBssh host < script\fR.
+commands are not filtered or checked. The shell gets the exact bytes of the client,
+and what a command may do is up to the permissions of the system.
 .TP
 .B sftp
 SFTP subsystem settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR sets a chroot

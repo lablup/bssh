@@ -415,6 +415,126 @@ fn a_command_that_waits_for_input_has_a_time_limit() {
     }
 }
 
+/// The shell of the user reads the command, as with OpenSSH, whatever is in it.
+#[test]
+fn commands_may_have_all_that_a_shell_knows() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    let home = files.text("home");
+    let scratch = files.text("home/scratch");
+    for directory in ["home/scratch/below", "home/source", "home/prefix/bin"] {
+        std::fs::create_dir_all(files.path(directory)).unwrap();
+    }
+    files.write("home/source/file", "content");
+    files.script(
+        "home/prefix/bin/prted",
+        "echo \"$PATH\" | cut -d: -f1\necho \"$LD_LIBRARY_PATH\"\nfor word; do echo \"$word\"; done",
+    );
+
+    // What `ansible.builtin.command` runs before each module.
+    let ansible = "/bin/sh -c '( umask 77 && mkdir -p \"` echo ~/.ansible/tmp `\"&& \
+        mkdir \"` echo ~/.ansible/tmp/ansible-tmp-1.2-3 `\" && \
+        echo ansible-tmp-1.2-3=\"` echo ~/.ansible/tmp/ansible-tmp-1.2-3 `\" ) && sleep 0'";
+    let ansible_output = format!("ansible-tmp-1.2-3={home}/.ansible/tmp/ansible-tmp-1.2-3\n");
+    // How the launcher of Open MPI starts its daemon on each host.
+    let prefix = format!("{home}/prefix");
+    let prted = format!(
+        "PATH={prefix}/bin:$PATH ; export PATH ; \
+         LD_LIBRARY_PATH={prefix}/lib:$LD_LIBRARY_PATH ; export LD_LIBRARY_PATH ; \
+         DYLD_LIBRARY_PATH={prefix}/lib:$DYLD_LIBRARY_PATH ; export DYLD_LIBRARY_PATH ;   \
+         {prefix}/bin/prted --prtemca ess \"env\" --prtemca ess_base_vpid 1 \
+         --prtemca prte_hnp_uri \"prterun-a-1@0.0;tcp://10.0.0.1,10.0.0.2:41234:24,24\""
+    );
+    let prted_output = format!(
+        "{prefix}/bin\n{prefix}/lib:\n--prtemca\ness\nenv\n--prtemca\ness_base_vpid\n1\n\
+         --prtemca\nprte_hnp_uri\nprterun-a-1@0.0;tcp://10.0.0.1,10.0.0.2:41234:24,24\n"
+    );
+    let remove = format!("rm -rf {scratch} && test ! -e {scratch} && echo gone");
+    let logged_in = format!("{home} {USER}\n");
+    for (command, expected) in [
+        ("cd source && tar cf - file | tar tf -", "file\n"),
+        ("echo one; echo two & wait", "one\ntwo\n"),
+        ("false || echo other", "other\n"),
+        ("ls missing 2>&1 | wc -l | tr -d ' '", "1\n"),
+        ("echo lost > /dev/null", ""),
+        ("wc -c < source/file | tr -d ' '", "7\n"),
+        ("echo $HOME ${USER}", &logged_in),
+        ("echo $(echo in) `echo old` $((1 + 2))", "in old 3\n"),
+        ("echo one\necho two\r\n", "one\ntwo\r\n"),
+        ("cat << END\ntext of $USER\nEND\n", "text of tester\n"),
+        (
+            "echo 'a;b $HOME' \"c & 'd' | <e>\" \\$x",
+            "a;b $HOME c & 'd' | <e> $x\n",
+        ),
+        (
+            "sudo() { echo function \"$@\"; }; sudo su dd",
+            "function su dd\n",
+        ),
+        (ansible, &ansible_output),
+        (&prted, &prted_output),
+        (&remove, "gone\n"),
+    ] {
+        let (status, output, errors) = run(server.ssh(&["-n"], command));
+        assert_eq!(output, expected, "{command}: {errors}");
+        assert_eq!(status, Some(0), "{command}: {errors}");
+    }
+    let (status, output, errors) = run(server.ssh(&["-tt"], "test -t 0 && echo $USER; exit 3"));
+    assert_eq!((status, &*output), (Some(3), "tester\r\n"), "{errors}");
+}
+
+/// The bytes of the client and not only those that are text.
+#[test]
+fn a_command_need_not_be_text() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    let command = OsStr::from_bytes(b"printf '%s' 'caf\xe9 \xff\xfe' | od -An -tx1");
+    for option in ["-T", "-tt"] {
+        let mut ssh = server.ssh(&[option], "");
+        ssh.arg(command).stdin(Stdio::null());
+        let (status, output, errors) = run(ssh);
+        assert_eq!(status, Some(0), "{option}: {errors}");
+        let found: Vec<_> = output.split_whitespace().collect();
+        let expected = ["63", "61", "66", "e9", "20", "ff", "fe"];
+        assert_eq!(found, expected, "{option}: {errors}");
+    }
+    // The built-in `scp` still serves this one, and not that of the system.
+    let mut ssh = server.ssh(&[], "");
+    ssh.arg(OsStr::from_bytes(b"scp -f 'no-\xff'"));
+    let (status, output, errors) = run_with_input(ssh, [0]);
+    assert_eq!(status, Some(1), "{errors}");
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.starts_with("\u{1}scp: no-\u{fffd}: "), "{output:?}");
+    let log = server.log_with("Executing SCP command");
+    assert!(log.contains("path=no-\u{fffd}"), "{log}");
+}
+
+/// A command whose first word is `scp` is a transfer, or fails.
+#[test]
+fn a_longer_command_with_scp_is_no_transfer() {
+    if !has_openssh() {
+        return;
+    }
+    let server = Server::start(json!({}));
+    for command in [
+        "scp -t . && echo other",
+        "scp -f missing; echo other",
+        "scp -f a\necho other",
+    ] {
+        let (status, output, errors) = run(server.ssh(&["-n"], command));
+        assert_eq!(status, Some(1), "{command}: {output}{errors}");
+        assert!(!output.contains("other"), "{command}: {output}");
+        assert!(errors.contains("Only one path"), "{command}: {errors}");
+    }
+}
+
 /// Signals with a name in the protocol, one with the name that OpenSSH gives
 /// it, and one without a name.
 #[tokio::test(flavor = "multi_thread")]
@@ -922,6 +1042,15 @@ fn copies_keep_names_that_are_not_utf_8() {
     }
     succeed(server.copy("scp", &["-O", "-r", "from", "{host}:up"]));
     succeed(server.copy("scp", &["-O", "-r", "{host}:up", "down"]));
+    let mut one = server.copy("scp", &["-O"]);
+    let source = [
+        format!("{USER}@127.0.0.1:up/").as_bytes(),
+        b"\xb0\xa1/caf\xe9",
+    ]
+    .concat();
+    one.arg(OsStr::from_bytes(&source)).arg("one");
+    succeed(one);
+    assert_eq!(std::fs::read(files.path("one")).unwrap(), b"caf\xe9");
     for tree in ["home/up", "down"] {
         for name in names {
             let copy = files.path(tree).join(directory.file_name().unwrap());
