@@ -33,6 +33,7 @@ use std::{fmt::Debug, io};
 use super::address_family::AddressFamily;
 use super::auth_policy::SshAuthenticationPolicy;
 use super::authentication::{AuthMethod, ServerCheckMethod};
+use super::channel_output::SignalTexts;
 use super::host_certificate::CertificateVerdict;
 use super::host_key_question::{NewKey, QuestionSlot, with_answers};
 use super::host_verification::{Changed, CheckMode, HostKeyTrust, KeyCheck, Verdict};
@@ -1614,6 +1615,7 @@ impl SshConnectionConfig {
         config.keepalive_max = self.keepalive_max;
         config.inactivity_timeout = None;
         config.preferred = preferred;
+        config.channel_buffer_size = super::channel_output::CHANNEL_MESSAGES;
         config
     }
 
@@ -3767,6 +3769,7 @@ pub struct ClientHandler {
     initial_host_key_verified: bool,
     /// For the question about a new key.
     question: QuestionSlot,
+    signal_texts: SignalTexts<russh::ChannelId>,
 }
 
 impl ClientHandler {
@@ -3809,6 +3812,7 @@ impl ClientHandler {
             pending_host_key: None,
             initial_host_key_verified: false,
             question: QuestionSlot::default(),
+            signal_texts: SignalTexts::default(),
         }
     }
 
@@ -4347,14 +4351,30 @@ impl Handler for ClientHandler {
 
     async fn exit_signal(
         &mut self,
-        _channel: russh::ChannelId,
+        channel: russh::ChannelId,
         signal_name: russh::Sig,
         _core_dumped: bool,
-        _error_message: &str,
-        _lang_tag: &str,
+        error_message: &str,
+        lang_tag: &str,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         self.fatal_transport.reasons.record_signal(&signal_name);
+        let name = match &signal_name {
+            russh::Sig::Custom(name) => name.len(),
+            _ => 0,
+        };
+        let length = name + error_message.len() + lang_tag.len();
+        self.signal_texts
+            .add(channel, length)
+            .map_err(super::Error::IoError)
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.signal_texts.forget(channel);
         Ok(())
     }
 

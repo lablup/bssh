@@ -193,6 +193,7 @@ async fn run_server(cli: &Cli) -> Result<()> {
     tracing::info!("Starting bssh-server");
     bssh::server::raise_open_file_limit();
     bssh::server::protect_memory();
+    bssh::server::keep_little_free_memory();
 
     let file_config = load_settings(cli)?;
     // The server logs the warnings itself.

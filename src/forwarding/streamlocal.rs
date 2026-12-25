@@ -58,7 +58,7 @@ use super::{
     StreamListener,
 };
 use crate::ssh::tokio_client::{AddressFamily, Client};
-use crate::utils::socket_file::RemovalAtExit;
+use crate::utils::socket_file::{RemovalAtExit, SignalsHeldBack, clean_up_until_heard};
 
 /// Size of `sockaddr_un::sun_path`, including the terminating NUL.
 #[cfg(target_os = "linux")]
@@ -86,8 +86,12 @@ pub(crate) fn bind_unix_listener(path: &str) -> Result<(UnixListener, RemovalAtE
         }
     }
 
+    // A signal may come at any time.
+    let held_back = SignalsHeldBack::new(&ENDING)?;
+    clean_up_until_heard(Signal::SIGINT)?;
     let (listener, removal) = bind_owner_only(socket_path)
         .with_context(|| format!("cannot bind Unix-domain listener {path}"))?;
+    drop(held_back);
 
     // Refuse to serve anything that is not the plain socket node this call
     // created, and make sure no group or other permission bit is left.
@@ -107,7 +111,7 @@ pub(crate) fn bind_unix_listener(path: &str) -> Result<(UnixListener, RemovalAtE
 /// Let the end of the process remove the socket that all `paths` stand for.
 fn remove_at_exit(paths: &[&Path]) -> std::io::Result<RemovalAtExit> {
     let socket = std::fs::symlink_metadata(paths[0])?;
-    RemovalAtExit::new(paths, &socket, &ENDING)
+    RemovalAtExit::new(paths, &socket)
 }
 
 /// Create a listening socket at `path` whose node is created owner-only.
@@ -126,7 +130,6 @@ fn bind_owner_only(
     )
     .map_err(std::io::Error::from)?;
     socket.bind(&SockAddr::unix(path)?)?;
-    // Right away, because a signal may come at any time.
     let removal = remove_at_exit(&[path])?;
     socket.listen(nix::libc::SOMAXCONN)?;
     Ok((socket.into(), removal))
@@ -153,7 +156,6 @@ fn bind_owner_only(path: &Path) -> Result<(std::os::unix::net::UnixListener, Rem
     let listener = std::os::unix::net::UnixListener::bind(&temporary)
         .context("cannot bind the socket in its private directory")?;
     restrict_bound_socket(&temporary)?;
-    // Before anybody can see it, because a signal may come at any time.
     let removal =
         remove_at_exit(&[&temporary, path]).context("cannot prepare the removal of the socket")?;
     move_without_replacing(&temporary, path)
@@ -278,27 +280,6 @@ fn restrict_bound_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove the socket node at `path` if, and only if, it is a socket.
-///
-/// `unlink(2)` never follows symlinks, and the type check keeps a listener
-/// cleanup from removing a regular file that replaced the socket.
-pub(crate) fn remove_unix_socket(path: &str) {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            if let Err(error) = std::fs::remove_file(path) {
-                tracing::warn!("Could not remove Unix-domain listener {path}: {error}");
-            }
-        }
-        Ok(_) => {
-            tracing::warn!("Not removing {path}: it is no longer a socket");
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!("Could not inspect Unix-domain listener {path} for removal: {error}");
-        }
-    }
-}
-
 /// Open the SSH channel that reaches `endpoint` on the server side.
 pub(crate) async fn open_stream_channel(
     client: &Client,
@@ -323,15 +304,16 @@ pub(crate) async fn open_stream_channel(
 
 enum BoundListener {
     Tcp(TcpListener),
+    /// The first field is dropped first: the file goes before the socket closes.
     Unix {
+        _removal: RemovalAtExit,
         listener: UnixListener,
         path: String,
-        _removal: RemovalAtExit,
     },
 }
 
-/// Signals that end the process. SIGINT is not one of them here: whoever waits for
-/// the session handles it, and then leaves with `exit`.
+/// Signals that end the process. SIGINT is not one of them once a session handles it
+/// and then leaves with `exit`.
 const ENDING: [Signal; 3] = [Signal::SIGHUP, Signal::SIGQUIT, Signal::SIGTERM];
 
 impl BoundListener {
@@ -350,9 +332,9 @@ impl BoundListener {
             StreamListener::Unix { path } => {
                 let (listener, removal) = bind_unix_listener(path)?;
                 Ok(Self::Unix {
+                    _removal: removal,
                     listener,
                     path: path.clone(),
-                    _removal: removal,
                 })
             }
         }
@@ -368,13 +350,6 @@ impl BoundListener {
                 let (stream, _) = listener.accept().await?;
                 Ok((Either::Right(stream), format!("unix client of {path}")))
             }
-        }
-    }
-
-    fn close(self) {
-        if let Self::Unix { listener, path, .. } = self {
-            drop(listener);
-            remove_unix_socket(&path);
         }
     }
 }
@@ -459,7 +434,7 @@ impl LocalStreamForwarder {
             }
         }
 
-        listener.close();
+        drop(listener);
         tracing::info!("Local forwarding on {listen} stopped");
         send_status(ForwardingStatus::Stopped);
         Ok(())
@@ -568,12 +543,92 @@ mod tests {
         );
     }
 
+    /// Not a test of its own: binds sockets until a signal ends it.
     #[tokio::test]
-    async fn unix_listener_is_owner_only_and_removed_only_when_still_a_socket() {
+    async fn bind_until_a_signal_comes() {
+        let Some(path) = std::env::var_os("BSSH_TEST_BIND_UNTIL_SIGNAL") else {
+            return;
+        };
+        let path = path.into_string().unwrap();
+        let listen = StreamListener::Unix { path: path.clone() };
+        let control = format!("{path}-control");
+        for signal in [Signal::SIGTERM, Signal::SIGINT] {
+            // What starts the tests may ignore it.
+            // SAFETY: the default action runs no code of this process.
+            unsafe { nix::sys::signal::signal(signal, nix::sys::signal::SigHandler::SigDfl) }
+                .unwrap();
+        }
+        // Other sockets at the same time must not take a signal away.
+        std::thread::spawn(|| {
+            loop {
+                clean_up_until_heard(Signal::SIGINT).unwrap();
+            }
+        });
+        loop {
+            drop(BoundListener::bind(&listen).await.unwrap());
+            drop(crate::ssh::control::bind_control_socket(Path::new(&control)).unwrap());
+            println!("bound");
+        }
+    }
+
+    #[test]
+    fn a_signal_at_any_time_leaves_nothing_of_a_socket() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..60 {
+            let signal = [Signal::SIGTERM, Signal::SIGINT][round % 2];
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "--nocapture"])
+                .arg("forwarding::streamlocal::tests::bind_until_a_signal_comes")
+                .env("BSSH_TEST_BIND_UNTIL_SIGNAL", dir.path().join("s"))
+                .stdout(std::process::Stdio::piped());
+            let mut child = child.spawn().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|line| line.unwrap().ends_with("bound")));
+            std::thread::sleep(Duration::from_micros(rand::random_range(0..3000)));
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id() as i32), signal).unwrap();
+            // It must not wait for its output.
+            std::thread::spawn(|| lines.for_each(drop));
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(20) {
+                    child.kill().unwrap();
+                    panic!("{signal} in round {round} has no effect");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(status.signal(), Some(signal as i32));
+            let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+            assert!(left.is_empty(), "{signal} in round {round}: {left:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_is_dropped_leaves_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen").display().to_string();
+        let listen = StreamListener::Unix { path: path.clone() };
+        let listener = BoundListener::bind(&listen).await.unwrap();
+        assert!(Path::new(&path).exists());
+        drop(listener);
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn unix_listener_is_owner_only_and_removes_nothing_else() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("listen.sock");
         let path_str = path.to_str().expect("utf-8 path");
-        let (listener, _removal) = bind_unix_listener(path_str).expect("bind fresh path");
+        let listen = StreamListener::Unix {
+            path: path_str.to_string(),
+        };
+        let listener = BoundListener::bind(&listen).await.expect("bind fresh path");
         let mode = std::fs::metadata(&path)
             .expect("socket metadata")
             .permissions()
@@ -581,12 +636,22 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600, "the listener socket must be owner-only");
         drop(listener);
-        remove_unix_socket(path_str);
         assert!(!path.exists(), "a socket node is removed on cleanup");
 
-        std::fs::write(&path, b"replaced").expect("write regular file");
-        remove_unix_socket(path_str);
-        assert!(path.exists(), "a non-socket node must never be removed");
+        type Replacement = fn(&Path);
+        let replacements: [Replacement; 3] = [
+            |path| std::fs::write(path, b"replaced").expect("write regular file"),
+            |path| std::os::unix::fs::symlink("elsewhere", path).expect("symlink"),
+            |path| drop(std::os::unix::net::UnixListener::bind(path).expect("other socket")),
+        ];
+        for replace in replacements {
+            let listener = BoundListener::bind(&listen).await.expect("bind");
+            std::fs::remove_file(&path).expect("remove the socket");
+            replace(&path);
+            drop(listener);
+            std::fs::symlink_metadata(&path).expect("something else must stay");
+            std::fs::remove_file(&path).expect("remove the replacement");
+        }
     }
 
     /// On Linux the node must be born owner-only, so there is no window in
@@ -633,7 +698,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("born.sock");
-        let listener = bind_owner_only(&path).expect("bind");
+        let (listener, _removal) = bind_owner_only(&path).expect("bind");
         let bound = std::fs::symlink_metadata(&path).expect("socket");
         assert!(bound.file_type().is_socket());
         let mode = bound.permissions().mode();

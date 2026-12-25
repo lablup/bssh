@@ -3,19 +3,22 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use russh::{Channel, client::Msg};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
+use bytes::{Buf as _, Bytes};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, client::Msg};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::tunnel::Tunnel;
+use super::tunnel::{Tunnel, TunnelStats};
 use super::{
     ForwardingConfig, ForwardingMessage, ForwardingStatus, ForwardingType, StreamEndpoint,
     StreamListener,
@@ -24,6 +27,7 @@ use crate::forwarding::ForwardedConnections;
 use crate::forwarding::dynamic::socks::{
     handle_socks4_connection_with, handle_socks5_connection_with,
 };
+use crate::ssh::tokio_client::channel_output::ChannelOutput;
 use crate::ssh::tokio_client::{AddressFamily, Client};
 
 type ForwardKey = (String, u32);
@@ -119,81 +123,91 @@ impl RemoteForwardTarget {
             .ok()
     }
 
-    async fn route(self: &Arc<Self>, channel: Channel<Msg>, peer_addr: SocketAddr) {
+    /// Serve `channel`, or return `false` if it is to be refused.
+    fn route(self: &Arc<Self>, channel: Channel<Msg>, peer_addr: SocketAddr) -> bool {
         if self.closed.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(connection_permit) = self.try_acquire_connection() else {
             tracing::warn!(
                 "Rejecting remote forwarding channel because the concurrent connection limit was reached"
             );
-            return;
+            return false;
         };
         let target = Arc::clone(self);
         let cancel = self.connections.end_token();
         self.connections.spawn(async move {
             let _connection_permit = connection_permit;
-            let result = match &target.mode {
-                RemoteForwardMode::Tcp {
-                    local_host,
-                    local_port,
-                } => {
-                    let address = super::format_host_port(local_host, *local_port);
-                    let stream = tokio::select! {
-                        result = tokio::time::timeout(target.connect_timeout, TcpStream::connect(&address)) => match result {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(error)) => {
-                                tracing::warn!("Remote forward could not connect to {address}: {error}");
-                                return;
-                            }
-                            Err(_) => {
-                                tracing::warn!("Remote forward timed out connecting to {address}");
-                                return;
-                            }
-                        },
-                        _ = cancel.cancelled() => return,
-                    };
-                    Tunnel::run(stream, channel, cancel.clone())
-                        .await
-                        .map(|_| ())
-                }
-                RemoteForwardMode::Unix { path } => {
-                    let stream = tokio::select! {
-                        result = tokio::time::timeout(target.connect_timeout, UnixStream::connect(path)) => match result {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(error)) => {
-                                tracing::warn!("Remote forward could not connect to Unix socket {path}: {error}");
-                                return;
-                            }
-                            Err(_) => {
-                                tracing::warn!("Remote forward timed out connecting to Unix socket {path}");
-                                return;
-                            }
-                        },
-                        _ = cancel.cancelled() => return,
-                    };
-                    Tunnel::run(stream, channel, cancel.clone())
-                        .await
-                        .map(|_| ())
-                }
-                RemoteForwardMode::Dynamic {
-                    permitted_destinations,
-                    address_family,
-                } => handle_remote_dynamic(
-                    channel,
+            let (reader, writer) = channel.split();
+            let reader = ChannelOutput::new(reader);
+            let result = target
+                .serve(reader, &writer, peer_addr, cancel.clone())
+                .await;
+            // Otherwise the program at the other end would wait. This fails if the
+            // connection to the server is gone.
+            let _ = writer.close().await;
+            if let Err(error) = result
+                && !cancel.is_cancelled()
+            {
+                tracing::warn!("Remote forwarding failed: {error:#}");
+            }
+        });
+        true
+    }
+
+    async fn serve(
+        &self,
+        reader: ChannelOutput,
+        writer: &ChannelWriteHalf<Msg>,
+        peer_addr: SocketAddr,
+        cancel: CancellationToken,
+    ) -> Result<TunnelStats> {
+        match &self.mode {
+            RemoteForwardMode::Tcp {
+                local_host,
+                local_port,
+            } => {
+                let address = super::format_host_port(local_host, *local_port);
+                let connect = TcpStream::connect(&address);
+                let stream = self.connected(connect, &address, &cancel).await?;
+                Tunnel::relay(stream, reader, writer, cancel).await
+            }
+            RemoteForwardMode::Unix { path } => {
+                let stream = self
+                    .connected(UnixStream::connect(path), path, &cancel)
+                    .await?;
+                Tunnel::relay(stream, reader, writer, cancel).await
+            }
+            RemoteForwardMode::Dynamic {
+                permitted_destinations,
+                address_family,
+            } => {
+                handle_remote_dynamic(
+                    reader,
+                    writer,
                     peer_addr,
                     permitted_destinations,
                     *address_family,
-                    target.connect_timeout,
-                    cancel.clone(),
+                    self.connect_timeout,
+                    cancel,
                 )
                 .await
-                .map(|_| ()),
-            };
-            if let Err(error) = result {
-                tracing::warn!("Remote forwarding tunnel failed: {error}");
             }
-        });
+        }
+    }
+
+    async fn connected<Stream>(
+        &self,
+        connect: impl Future<Output = std::io::Result<Stream>>,
+        target: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Stream> {
+        tokio::select! {
+            result = tokio::time::timeout(self.connect_timeout, connect) => result
+                .with_context(|| format!("timed out connecting to {target}"))?
+                .with_context(|| format!("could not connect to {target}")),
+            () = cancel.cancelled() => anyhow::bail!("the connection to the server ends"),
+        }
     }
 
     /// Take no more connections. Those that are open go on.
@@ -202,15 +216,99 @@ impl RemoteForwardTarget {
     }
 }
 
+/// The channel of a SOCKS client as a stream, until its request is answered.
+struct SocksClient {
+    reader: ChannelOutput,
+    /// What has arrived and was not read.
+    data: Bytes,
+    writer: Pin<Box<dyn AsyncWrite + Send>>,
+}
+
+impl SocksClient {
+    fn new(reader: ChannelOutput, writer: &ChannelWriteHalf<Msg>) -> Self {
+        Self {
+            reader,
+            data: Bytes::new(),
+            writer: Box::pin(writer.make_writer()),
+        }
+    }
+
+    /// Everything after the request.
+    fn into_reader(mut self) -> ChannelOutput {
+        self.reader.put_back(self.data);
+        self.reader
+    }
+}
+
+impl AsyncBufRead for SocksClient {
+    fn poll_fill_buf(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        while this.data.is_empty() {
+            match ready!(pin!(this.reader.wait()).poll(context)) {
+                Some(ChannelMsg::Data { data }) => this.data = data,
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        Poll::Ready(Ok(&this.data))
+    }
+
+    fn consume(mut self: Pin<&mut Self>, count: usize) {
+        self.data.advance(count);
+    }
+}
+
+impl AsyncRead for SocksClient {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let data = ready!(self.as_mut().poll_fill_buf(context))?;
+        let count = data.len().min(buffer.remaining());
+        buffer.put_slice(&data[..count]);
+        self.consume(count);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for SocksClient {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.writer.as_mut().poll_write(context, data)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.writer.as_mut().poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.writer.as_mut().poll_shutdown(context)
+    }
+}
+
 async fn handle_remote_dynamic(
-    channel: Channel<Msg>,
+    reader: ChannelOutput,
+    writer: &ChannelWriteHalf<Msg>,
     peer_addr: SocketAddr,
     permitted_destinations: &[String],
     address_family: AddressFamily,
     connect_timeout: Duration,
     cancel: CancellationToken,
-) -> Result<super::tunnel::TunnelStats> {
-    let mut stream = tokio::io::BufReader::new(channel.into_stream());
+) -> Result<TunnelStats> {
+    let mut stream = SocksClient::new(reader, writer);
     let deadline = tokio::time::Instant::now() + connect_timeout;
     let version = tokio::select! {
         result = tokio::time::timeout_at(deadline, stream.fill_buf()) => result
@@ -242,9 +340,9 @@ async fn handle_remote_dynamic(
                         open_cancel,
                     )
                 },
-                move |socks, target, cancel| async move {
+                move |socks: SocksClient, target, cancel| async move {
                     let _ = ready_tx.send(());
-                    tunnel_dynamic_streams(socks, target, cancel).await
+                    Tunnel::relay(target, socks.into_reader(), writer, cancel).await
                 },
             );
             complete_remote_dynamic_handshake(handler, ready_rx, deadline, cancel).await
@@ -267,9 +365,9 @@ async fn handle_remote_dynamic(
                         open_cancel.clone(),
                     )
                 },
-                move |socks, target, cancel| async move {
+                move |socks: SocksClient, target, cancel| async move {
                     let _ = ready_tx.send(());
-                    tunnel_dynamic_streams(socks, target, cancel).await
+                    Tunnel::relay(target, socks.into_reader(), writer, cancel).await
                 },
                 handler_cancel,
             );
@@ -284,9 +382,9 @@ async fn complete_remote_dynamic_handshake<Handler>(
     ready: oneshot::Receiver<()>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
-) -> Result<super::tunnel::TunnelStats>
+) -> Result<TunnelStats>
 where
-    Handler: Future<Output = Result<super::tunnel::TunnelStats>>,
+    Handler: Future<Output = Result<TunnelStats>>,
 {
     tokio::pin!(handler);
     tokio::select! {
@@ -393,30 +491,6 @@ fn destination_is_permitted(host: &str, port: u16, rules: &[String]) -> bool {
     })
 }
 
-async fn tunnel_dynamic_streams<Stream>(
-    mut socks: Stream,
-    mut target: TcpStream,
-    cancel: CancellationToken,
-) -> Result<super::tunnel::TunnelStats>
-where
-    Stream: AsyncRead + AsyncWrite + Unpin,
-{
-    let stats = super::tunnel::TunnelStats::new();
-    let transferred = tokio::select! {
-        result = tokio::io::copy_bidirectional(&mut socks, &mut target) => Some(result?),
-        _ = cancel.cancelled() => None,
-    };
-    if let Some((socks_to_target, target_to_socks)) = transferred {
-        stats
-            .bytes_local_to_remote
-            .store(socks_to_target, Ordering::Relaxed);
-        stats
-            .bytes_remote_to_local
-            .store(target_to_socks, Ordering::Relaxed);
-    }
-    Ok(stats)
-}
-
 /// Registry shared by a russh client handler and its public Client wrapper.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RemoteForwardRegistry {
@@ -465,10 +539,7 @@ impl RemoteForwardRegistry {
         let Some(target) = target else {
             return false;
         };
-        target
-            .route(channel, SocketAddr::from(([0, 0, 0, 0], 0)))
-            .await;
-        true
+        target.route(channel, SocketAddr::from(([0, 0, 0, 0], 0)))
     }
 
     async fn register(
@@ -536,8 +607,7 @@ impl RemoteForwardRegistry {
                     .map(|address| SocketAddr::new(address, port))
             })
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-        target.route(channel, peer_addr).await;
-        true
+        target.route(channel, peer_addr)
     }
 
     pub(super) async fn unregister(&self, target: &Arc<RemoteForwardTarget>) {
@@ -766,7 +836,10 @@ impl RemoteForwarder {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+    use crate::ssh::tokio_client::channel_output::tests::start;
 
     #[test]
     fn remote_target_enforces_the_configured_connection_limit() {
@@ -817,7 +890,7 @@ mod tests {
             let _ready_tx = ready_tx;
             std::future::pending::<()>().await;
             #[allow(unreachable_code)]
-            Ok(super::super::tunnel::TunnelStats::new())
+            Ok(TunnelStats::new())
         };
         let error = complete_remote_dynamic_handshake(
             stalled,
@@ -856,5 +929,49 @@ mod tests {
         assert!(destination_is_permitted("::1", 4242, &rules));
         assert!(destination_is_permitted("LOCALHOST", 4242, &rules));
         assert!(!destination_is_permitted("127.0.0.1", 1, &rules));
+    }
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    const PART: usize = 200_000;
+    const PARTS: usize = 10;
+
+    /// The target sends all before it reads. In between, the server tells more often
+    /// than the queue has places that it has taken something.
+    #[tokio::test]
+    async fn a_socks_connection_goes_on_while_its_target_does_not_read() {
+        let (_client, channel) = start(
+            |channel, _| {
+                Box::pin(async move {
+                    let mut stream = channel.into_stream();
+                    // The version is looked at, and the rest is read later.
+                    stream.write_all(&[5; 1001]).await.unwrap();
+                    let mut part = vec![0; PART];
+                    for number in 0..PARTS {
+                        stream.read_exact(&mut part).await.unwrap();
+                        stream.write_all(&[number as u8]).await.unwrap();
+                    }
+                    stream.shutdown().await.unwrap();
+                })
+            },
+            10,
+        )
+        .await;
+        let (reader, writer) = channel.split();
+        let mut socks = SocksClient::new(ChannelOutput::new(reader), &writer);
+        assert_eq!(socks.fill_buf().await.unwrap()[0], 5);
+        assert_eq!(socks.read_u8().await.unwrap(), 5);
+        // It takes less than the first message.
+        let (mut target, near) = tokio::io::duplex(100);
+        let serve = Tunnel::relay(near, socks.into_reader(), &writer, CancellationToken::new());
+        let target = async {
+            target.write_all(&[1; PART * PARTS]).await.unwrap();
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).await.unwrap();
+            let numbers: Vec<_> = (0..PARTS).map(|number| number as u8).collect();
+            assert!(received[..1000] == [5; 1000] && received[1000..] == numbers);
+        };
+        let all = async { tokio::join!(target, serve) };
+        let ((), result) = tokio::time::timeout(LIMIT, all).await.expect("it stops");
+        result.unwrap();
     }
 }

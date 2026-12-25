@@ -2419,7 +2419,16 @@ async fn authenticate_single<H: Handler>(
         #[cfg(not(target_os = "windows"))]
         AuthMethod::AgentWithPolicy {
             accepted_algorithms,
-        } => authenticate_agent_with_policy(handle, username, &accepted_algorithms, session).await,
+        } => authenticate_agent_with_policy(handle, username, &accepted_algorithms, session)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, super::Error::AgentNoIdentities) {
+                    // OpenSSH says this with `-v` too.
+                    tracing::info!(
+                        "get_agent_identities: ssh_fetch_identitylist: agent contains no identities"
+                    );
+                }
+            }),
         #[cfg(not(target_os = "windows"))]
         AuthMethod::AgentCertificateFile {
             certificate_file_path,

@@ -462,6 +462,83 @@ async fn a_connection_is_idle_after_its_work() {
     kill(left, Signal::SIGKILL).unwrap();
 }
 
+/// The input of a client that has left is there for a program that takes it. The
+/// server does not keep it for one that goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_input_of_a_client_that_has_left_does_not_stay() {
+    const PART: usize = 10_000;
+    const PARTS: usize = 500;
+    let server = Server::start(json!({}));
+    let files = &server.files;
+    files.script("home/quick", "cat >../quick.new\nmv ../quick.new ../quick");
+    files.script(
+        "home/slow",
+        &format!(
+            "while dd bs={PART} count=1 >part 2>part.log; [ -s part ]; do \
+             cat part >>../slow.new; sleep .05; done; mv ../slow.new ../slow"
+        ),
+    );
+    for program in ["./quick", "./slow"] {
+        let client = connect(&server, USER).await;
+        let channel = client.channel_open_session().await.unwrap();
+        channel.exec(false, program).await.unwrap();
+        channel.data_bytes(vec![1; PART * PARTS]).await.unwrap();
+        channel.eof().await.unwrap();
+        channel.close().await.unwrap();
+        // The answer to this comes after the server has received everything.
+        client.channel_open_session().await.unwrap();
+        let end = client.disconnect(russh::Disconnect::ByApplication, "", "");
+        end.await.unwrap();
+    }
+    let result = async |name| {
+        let path = files.path(name);
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(start.elapsed() < LIMIT, "no {name}: {}", server.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::read(path).unwrap()
+    };
+    assert_eq!(result("quick").await.len(), PART * PARTS);
+    let slow = result("slow").await.len();
+    assert!((1..PART * PARTS).contains(&slow), "{slow}");
+}
+
+/// The memory of a client that has sent much goes back to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_does_not_keep_the_memory_of_a_connection() {
+    const WINDOW: usize = 8 << 20;
+    let mut server = Server::start(json!({}));
+    let pid = server.program.process.id();
+    // In kilobytes.
+    let memory = || -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+        let number = line.unwrap().split_whitespace().nth(1).unwrap();
+        number.parse().unwrap()
+    };
+    let client = connect(&server, USER).await;
+    for _ in 0..10 {
+        let channel = client.channel_open_session().await.unwrap();
+        channel.exec(false, "exec sleep 200").await.unwrap();
+        // The program takes some, so the window has room for all.
+        channel.data_bytes(vec![1; WINDOW]).await.unwrap();
+        channel.close().await.unwrap();
+    }
+    let used = memory();
+    let end = client.disconnect(russh::Disconnect::ByApplication, "", "");
+    end.await.unwrap();
+    let start = Instant::now();
+    while memory() > 40_000 {
+        assert!(start.elapsed() < LIMIT, "{used} kB, then {} kB", memory());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its programs end with it.
+    kill(Pid::from_raw(pid as i32), Signal::SIGTERM).unwrap();
+    server.program.process.wait().unwrap();
+}
+
 /// The end of the server is the end of all programs, and a new server can take
 /// over at once.
 #[test]

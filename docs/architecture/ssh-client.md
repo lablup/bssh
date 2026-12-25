@@ -49,6 +49,9 @@
   - Both end with `Error::ServerSilent`
   - Every message of the server starts these times again. `tokio_client/login_limit.rs` ends a login whose server keeps sending something, or asks again and again: it adds up how long bssh waits for the answers of one login, and gives up after 30 minutes with `Error::LoginTooLong`. Each request of a login goes through `answer`, and each signature through `signature`, so the time that the user needs for a question, a key or the agent does not count
 - `raise_limit` in `utils/descriptors.rs` lets bssh open as many files as the system allows. The programs that it starts get the limit that it was started with
+- `ReadAhead` also reads from the server while a write waits, up to 64 MiB, because russh does not. Otherwise two sides that both send much at once could wait for each other forever
+- russh keeps what arrives in a channel in a queue. The window limits the data in it, but not the messages between them, such as those about input that the server has taken, and a full queue stops the whole connection. So `ChannelOutput` (`src/ssh/tokio_client/channel_output.rs`) empties the queue also while the output waits for a local program. It keeps up to 256 KiB, and drops what only russh needs. The queue has 65536 places (`CHANNEL_MESSAGES`). russh joins data that follow each other, and notes each change between standard output and standard error. A server that sends single bytes for both in turns can make bssh keep about 45 MB for a channel, instead of a little more than the window of 2 MiB
+- The texts that come with signals (`exit-signal`) take no part of the window. A channel may have 1 MiB of them, then the connection ends
 
 **Security Implementation:**
 - Host key verification with four modes:
