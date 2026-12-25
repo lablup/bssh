@@ -180,10 +180,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::ready;
     use std::time::Duration;
 
     use super::*;
-    use futures::FutureExt as _;
+    use futures::{FutureExt as _, poll};
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
     use tokio::time::timeout;
 
@@ -280,6 +284,172 @@ mod tests {
         stream.read_exact(&mut [0; 300_000]).await.unwrap();
         blocked_write(&mut stream).await;
         assert!(right.write(&[1; 10]).now_or_never().is_some());
+    }
+
+    /// A stream that gives and takes less than it could, or nothing until it wakes
+    /// the task.
+    struct Moody {
+        inner: DuplexStream,
+        random: StdRng,
+        /// So many bytes can be read before the connection fails.
+        left: usize,
+    }
+
+    impl Moody {
+        /// How many of `most` bytes to pass on now.
+        fn count(&mut self, context: &Context<'_>, most: usize) -> Poll<usize> {
+            if self.random.random_ratio(1, 4) {
+                context.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(self.random.random_range(1..=most))
+        }
+    }
+
+    impl AsyncRead for Moody {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.left == 0 {
+                // A socket also wakes whoever waits to write then.
+                context.waker().wake_by_ref();
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            let most = buffer.remaining().min(self.left);
+            let mut part = vec![0; ready!(self.count(context, most))];
+            let mut part = ReadBuf::new(&mut part);
+            ready!(Pin::new(&mut self.inner).poll_read(context, &mut part))?;
+            self.left -= part.filled().len();
+            buffer.put_slice(part.filled());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Moody {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.left == 0 {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let count = ready!(self.count(context, data.len()));
+            Pin::new(&mut self.inner).poll_write(context, &data[..count])
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.count(context, 1));
+            Pin::new(&mut self.inner).poll_flush(context)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            ready!(self.count(context, 1));
+            Pin::new(&mut self.inner).poll_shutdown(context)
+        }
+    }
+
+    /// Send and receive as a russh session does: a read goes on over many turns, and
+    /// a write is waited for. Returns what has arrived and how that ended.
+    async fn session(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        data: Vec<u8>,
+        mut random: StdRng,
+    ) -> (Vec<u8>, io::Result<()>) {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut received = Vec::new();
+        let mut messages = data.chunks(random.random_range(1..20_000));
+        let mut buffer = vec![0; random.random_range(1..9000)];
+        let end = loop {
+            let mut read = pin!(reader.read(&mut buffer));
+            let result = loop {
+                if random.random()
+                    && let Poll::Ready(result) = poll!(read.as_mut())
+                {
+                    break result;
+                }
+                // It fails if the connection does.
+                if let Some(message) = messages.next() {
+                    let _ = writer.write_all(message).await;
+                    let _ = writer.flush().await;
+                } else {
+                    let _ = writer.shutdown().await;
+                    break read.await;
+                }
+            };
+            match result {
+                Ok(0) => break Ok(()),
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(error) => break Err(error),
+            }
+        };
+        for message in messages {
+            let _ = writer.write_all(message).await;
+        }
+        let _ = writer.shutdown().await;
+        (received, end)
+    }
+
+    /// Whatever the sizes and the order of all steps are, both sides get what the
+    /// other one has sent, and then its end or the error. A wakeup that got lost
+    /// would stop them.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_lost_in_any_order() {
+        for seed in 0..100 {
+            let mut random = StdRng::seed_from_u64(seed);
+            let mut data = || {
+                let mut data = vec![0; random.random_range(0..200_000)];
+                random.fill(&mut data[..]);
+                data
+            };
+            let (from_left, from_right) = (data(), data());
+            let (left, right) = tokio::io::duplex(random.random_range(1..5000));
+            let left = Moody {
+                inner: left,
+                left: match random.random_ratio(1, 4) {
+                    true => random.random_range(0..=from_right.len()),
+                    false => usize::MAX,
+                },
+                random: random.fork(),
+            };
+            let (fails, expected) = match from_right.get(..left.left) {
+                Some(expected) => (true, expected),
+                None => (false, &from_right[..]),
+            };
+            // A limit that changes is enough if the other side always reads.
+            let has_limit = random.random();
+            let limits = std::cell::RefCell::new(random.fork());
+            let left = ReadAhead::new(left, || match has_limit {
+                true => limits.borrow_mut().random_range(0..100_000),
+                false => usize::MAX,
+            });
+            let left = session(left, from_left.clone(), random.fork());
+            let right = async {
+                if !has_limit {
+                    return session(right, from_right.clone(), random.fork()).await.0;
+                }
+                let (mut reader, mut writer) = tokio::io::split(right);
+                let mut received = Vec::new();
+                let write = async {
+                    let _ = writer.write_all(&from_right).await;
+                    let _ = writer.shutdown().await;
+                };
+                let (_, _) = tokio::join!(write, reader.read_to_end(&mut received));
+                received
+            };
+            let both = async { tokio::join!(left, right) };
+            let ((at_left, end), at_right) = timeout(Duration::from_secs(60), both)
+                .await
+                .unwrap_or_else(|_| panic!("{seed} stops"));
+            assert!(at_left == expected, "{seed}: {} bytes", at_left.len());
+            assert_eq!(end.is_err(), fails, "{seed}");
+            assert!(fails || at_right == from_left, "{seed}");
+        }
     }
 
     /// Without any write that waits, nothing is held here.
