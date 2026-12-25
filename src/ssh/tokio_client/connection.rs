@@ -64,6 +64,12 @@ use crate::ssh::{SessionPurpose, SshConfig};
 /// which OpenSSH connects one.
 const JUMP_HOST_EXITS_ON_FORWARD_FAILURE: bool = true;
 
+/// The address of a host that is not connected to directly, but through
+/// `ProxyCommand` or another host. Only its port counts.
+pub(crate) fn unknown_address(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port)
+}
+
 /// Default keepalive interval in seconds.
 ///
 /// This is intentionally below common 60-second idle reapers so the client
@@ -2643,7 +2649,7 @@ impl Client {
         let required_rsa_size = policy.required_rsa_size;
         let proxy_session = spawn_proxy_command(proxy, host, port, username)?;
         let process = Arc::clone(&proxy_session.process);
-        let address = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
+        let address = unknown_address(port);
         let verification_host = proxy.host_key_alias.as_deref().unwrap_or(host);
         // OpenSSH looks up HostKeyAlias literally, without adding the target
         // port even when it is non-standard.
@@ -2652,10 +2658,7 @@ impl Client {
         } else {
             port
         };
-        let verification_address = SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            verification_port,
-        );
+        let verification_address = unknown_address(verification_port);
         let handler = ClientHandler::new_with_policy(
             verification_host.to_string(),
             verification_address,

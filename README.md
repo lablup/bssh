@@ -1363,7 +1363,7 @@ These differences from OpenSSH are intended:
 - A tab may follow a marker, also if there are spaces later in the line.
 - A hashed name may be one of several names, and a pattern may be longer than 1023 characters.
 - A host that only has keys that cannot be read is not an unknown host.
-- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`.
+- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`. As in OpenSSH, it also does nothing for a host behind a jump host or `ProxyCommand`, because only that one knows the address. The key counts for the name.
 - If no line has `[host]:port`, bssh asks the server first for the types of the keys that `host` without the port has.
 - A host certificate of an authority that no line trusts is worth as much as its key: it is refused if `[host]:port` has only other keys, also if `host` without the port has this one. A certificate that is not valid is refused if its authority is trusted, except with `StrictHostKeyChecking no`.
 

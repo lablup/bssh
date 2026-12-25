@@ -155,7 +155,11 @@ impl TransferSession {
     /// Use the connection of `client`, and no other one.
     pub(super) fn of(client: &Client) -> Self {
         let client = client.clone();
-        let host = client.address.to_string();
+        let host = if client.address.ip().is_unspecified() {
+            "the server".to_string()
+        } else {
+            client.address.to_string()
+        };
         let connect = move |_| std::future::ready(Ok(client.clone())).boxed();
         Self {
             may_reconnect: false,

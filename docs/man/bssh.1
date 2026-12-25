@@ -1604,7 +1604,8 @@ Helps detect DNS spoofing attacks by verifying the IP address matches the known_
 .br
 Default is no, as in OpenSSH since version 8.5.
 A new address is stored next to the name, but not if only the output of
-KnownHostsCommand has the name. With HostKeyAlias, this option does nothing.
+KnownHostsCommand has the name. With HostKeyAlias, or for a host behind a jump host or
+ProxyCommand, whose address bssh does not know, this option does nothing.
 .br
 Example:
 .I CheckHostIP no
@@ -2172,20 +2173,28 @@ bind address explicitly always overrides the flag.
 
 .SS Forwarding target resolution
 .IP \[bu] 2
-Forwarding targets and tunneled jump-chain targets. Without
+Forwarding targets. Without
 .B \-4
 or
 .BR \-6 ,
 bssh sends the target hostname from a
 .B \-L
-forward, SOCKS5
+forward or a SOCKS5
 .B \-D
-domain request, later jump-chain hop, or final destination behind a jump chain
-as written in the
+domain request as written in the
 .I direct-tcpip
 channel request. The remote SSH server resolves that name and performs the
 actual connection, matching OpenSSH and allowing names that exist only from the
 server's network position.
+.IP \[bu] 2
+The name of a jump host after the first one, and that of a destination behind jump
+hosts, is always sent as written and looked up by the host before it, as in OpenSSH.
+bssh does not look it up, not even for the check of the host key. The protocol cannot
+tell the jump host the family, so
+.B \-4
+and
+.B \-6
+only refuse an address of the other family that is given in place of a name.
 .IP \[bu] 2
 When a family is forced with
 .B \-4
