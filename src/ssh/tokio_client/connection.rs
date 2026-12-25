@@ -73,6 +73,21 @@ pub(crate) fn unknown_address(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port)
 }
 
+/// The places in the queue of a channel. The memory for them is taken only as
+/// messages arrive.
+///
+/// The window limits the data that wait there, but each message of the server that
+/// it has taken input lies between them and needs a place of its own. Once all are
+/// taken, the next data stop the whole connection. russh has 100 places, which a
+/// local program that sends more than some megabytes before it reads can fill.
+/// These are enough for 50 gigabytes, because servers answer each 100 kB or less
+/// often.
+const CHANNEL_MESSAGES: usize = 1 << 20;
+
+/// The most bytes that a server may send with the signals that end programs. They
+/// take no part of the window.
+const MAX_SIGNAL_TEXT: usize = 1024 * 1024;
+
 /// Default keepalive interval in seconds.
 ///
 /// This is intentionally below common 60-second idle reapers so the client
@@ -1577,6 +1592,7 @@ impl SshConnectionConfig {
         config.keepalive_max = self.keepalive_max;
         config.inactivity_timeout = None;
         config.preferred = preferred;
+        config.channel_buffer_size = CHANNEL_MESSAGES;
         config
     }
 
@@ -3660,6 +3676,8 @@ pub struct ClientHandler {
     initial_host_key_verified: bool,
     /// For the question about a new key.
     question: QuestionSlot,
+    /// The bytes that came with signals so far.
+    signal_text: usize,
 }
 
 impl ClientHandler {
@@ -3702,6 +3720,7 @@ impl ClientHandler {
             pending_host_key: None,
             initial_host_key_verified: false,
             question: QuestionSlot::default(),
+            signal_text: 0,
         }
     }
 
@@ -4249,11 +4268,20 @@ impl Handler for ClientHandler {
         _channel: russh::ChannelId,
         signal_name: russh::Sig,
         _core_dumped: bool,
-        _error_message: &str,
-        _lang_tag: &str,
+        error_message: &str,
+        lang_tag: &str,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         self.fatal_transport.reasons.record_signal(&signal_name);
+        let name = match &signal_name {
+            russh::Sig::Custom(name) => name.len(),
+            _ => 0,
+        };
+        self.signal_text += name + error_message.len() + lang_tag.len();
+        if self.signal_text > MAX_SIGNAL_TEXT {
+            let error = std::io::Error::other("the server sends too much about signals");
+            return Err(super::Error::IoError(error));
+        }
         Ok(())
     }
 
