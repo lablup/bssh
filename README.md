@@ -1938,7 +1938,7 @@ output-dir/
 ### File Types
 The time in the names is local time. If several hosts have the same address, their file names also contain the port, as in `hostname1_2222_20250821_143022.stdout`, and if the port is the same too, the user, as in `admin@hostname1_2222_20250821_143022.stdout`. Existing files are never replaced: if a name is taken, for example by another run that started within the same second, a number follows the time, as in `hostname1_20250821_143022_2.stdout`. New files have the permissions that your umask allows.
 
-The files have the whole output, and they grow while the hosts run. The time is that of the start. The summary is complete when all hosts are done.
+The files have the whole output, and they grow while the hosts run, so each running host takes up to three open files with its connection. The time is that of the start. The summary is complete when all hosts are done.
 
 - **`.stdout`**: Contains standard output, whatever the exit status of the command. If the connection breaks or the timeout ends the command, it contains what arrived until then
 - **`.stderr`**: Contains standard error output (created only if stderr is not empty)
