@@ -383,7 +383,10 @@ impl BsshServer {
         let refusals = Arc::new(Refusals::new(audit.clone()));
         let cleanup_refusals = Arc::clone(&refusals);
         // The audit log tells when a ban is over, so short ones need more visits.
-        let cleanup_secs = self.config.ban_time_secs.clamp(1, 60);
+        let cleanup_secs = match audit {
+            Some(_) => self.config.ban_time_secs.clamp(1, 60),
+            None => 60,
+        };
         let cleanup = async move {
             let mut interval = tokio::time::interval(Duration::from_secs(cleanup_secs));
             loop {
@@ -436,8 +439,9 @@ impl BsshServer {
 }
 
 /// The end of the server takes about this long at most, with its connections and
-/// its audit log. `docker stop` waits 10 seconds.
-const STOP_TIME: Duration = Duration::from_millis(9000);
+/// its audit log. `docker stop` waits 10 seconds, and the program needs the rest
+/// for its own end.
+const STOP_TIME: Duration = Duration::from_millis(8500);
 
 /// The least and the most time for the last events of the audit log.
 const AUDIT_TIME: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(5));

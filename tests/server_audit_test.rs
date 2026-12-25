@@ -120,8 +120,9 @@ fn terminate(server: Server) -> (Files, String) {
     kill(pid, Signal::SIGTERM).unwrap();
     let Server { files, program, .. } = server;
     let output = program.finish();
-    // What `docker stop` allows, and the end of the program itself.
-    assert!(begin.elapsed() < Duration::from_secs(12));
+    // What `docker stop` allows
+    let time = begin.elapsed();
+    assert!(time < Duration::from_secs(10), "{time:?}");
     (files, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
@@ -1004,6 +1005,46 @@ async fn the_end_of_the_server_writes_all_events() {
     let find = |kind: &str| records.iter().find(|it| is(it, kind)).unwrap();
     assert_eq!(find("session_end")["details"], "The server is stopping");
     assert_eq!(find("command_executed")["result"], "error");
+}
+
+/// The connection, the audit log and the program wait for an operation on a file
+/// that does not return, and all of them have one limit.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_server_does_not_wait_for_a_file() {
+    use std::os::fd::AsRawFd as _;
+
+    let server = start(json!({}));
+    server.files.write("home/leased", "x");
+    let mut options = std::fs::File::options();
+    let file = options.write(true).open(server.files.path("home/leased"));
+    let file = file.unwrap();
+    // SAFETY: these are only system calls, and the descriptor is open.
+    unsafe {
+        // Somebody wants the file. This process does not give it back.
+        libc::signal(libc::SIGIO, libc::SIG_IGN);
+        let result = libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+    let sftp = Sftp::start(&server).await;
+    let path = server.files.text("home/leased");
+    let open = tokio::spawn(async move {
+        let _ = sftp.file(&path, OpenFlags::READ).await;
+    });
+    // The lease is asked back.
+    let is_asked = async {
+        // SAFETY: as above
+        while unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) } == libc::F_WRLCK {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, is_asked).await.unwrap();
+    assert!(!open.is_finished());
+    let (files, _) = tokio::task::spawn_blocking(|| terminate(server))
+        .await
+        .unwrap();
+    let records = records(&files.path("audit.log"));
+    assert!(records.iter().any(|it| is(it, "session_end")));
 }
 
 /// What the start of a server says about a log that it cannot write.
