@@ -28,9 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The files of `--output-dir` have the whole output.** They kept only the last 10 MB of standard output and of standard error. They now grow while the hosts run, and the time in their names is that of the start. Until a host has ended, and if it has no exit status, the header has the line `# Incomplete: end missing` instead of the exit status.
-- `upload`, `download`, `ping` and `network-ping` print only errors and warnings with `-q` or `LogLevel QUIET`.
-- Library: `execute_with_streaming` returns results without the output with `OutputMode::File`, as it did with `OutputMode::Stream`, because it is in the files. `execute` still returns all of it. `FileTransferParams` has the new public field `quiet`, which code that builds the struct has to set.
+- **The files of `--output-dir` have the whole output.** They kept only the last 10 MB of standard output and of standard error. They now grow while the hosts run, and the time in their names is that of the start. Until a host has ended, and if it has no exit status, the header has the line `# Incomplete: end missing` instead of the exit status (#431).
+- `upload`, `download`, `ping` and `network-ping` print only errors and warnings with `-q` or `LogLevel QUIET` (#431).
+- Library: `execute_with_streaming` returns results without the output with `OutputMode::File`, as it did with `OutputMode::Stream`, because it is in the files. `execute` still returns all of it. `FileTransferParams` has the new public field `quiet`, which code that builds the struct has to set (#431).
 - **`-t` without a local terminal requests no remote one**, as with `ssh`, and says so. `-tt` requests one all the same (#427).
 - **pdsh mode prints as pdsh**: `host: line` as the lines arrive, or only the line with `-N`, without header, summary and TUI. Messages about hosts go to standard error in the form of pdsh, so `dshbak` can read the output (#427).
 - Ctrl+C ends a command on one host at the first press, as with `ssh` (#427).
@@ -99,8 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Improvements
 
-- **Large outputs need less memory.** Without `--stream`, up to 256 KB of standard output and of standard error of each host stay in memory until they are shown, and more goes to a temporary file without a name in `TMPDIR`. 100 MB from one host took about 320 MB of memory and now take about 45 MB. If the file cannot be written, or all hosts together print more than 10 GB, the hosts that print more fail with an error that names `--stream` and `--output-dir`. `BSSH_MAX_TEMP_OUTPUT_MB` changes the limit.
-- With `--stream` and many hosts, output that waits for a slow reader needs about a quarter of the memory.
+- **Large outputs need less memory.** Without `--stream`, up to 256 KB of standard output and of standard error of each host stay in memory until they are shown, and more goes to a temporary file without a name in `TMPDIR`. 100 MB from one host took about 320 MB of memory and now take about 45 MB. If the file cannot be written, or all hosts together print more than 10 GB, the hosts that print more fail with an error that names `--stream` and `--output-dir`. `BSSH_MAX_TEMP_OUTPUT_MB` changes the limit (#431).
+- With `--stream` and many hosts, output that waits for a slow reader needs about a quarter of the memory (#431).
 - If a server refuses one more session on a shared connection (`ControlMaster`), for example because of its `MaxSessions`, bssh says so and opens a connection of its own, as `ssh` does. It used to fail with `control socket I/O failed: early eof`, or to hang until its input ended. `LocalCommand` runs only once (#410).
 - Library: `AttachOutcome` has the variant `Refused` for this, and `prepare_attached_session` returns a `PreparedSession` (#410).
 - If a server hangs up while a host waits for its turn to ask, for example because of its `LoginGraceTime`, bssh no longer asks for a password or passphrase that it cannot use. It connects this host again once, with its jump hosts or `ProxyCommand` and a new host key check, and asks at once. After 10 seconds without a question, the other hosts go on asking. A password that the server has refused is not sent a second time. There is no second connection after a question for this host, or if the server refused the login by hanging up. If the second connection fails too, the error names the length of the wait and suggests a lower `--parallel`. For keyboard-interactive questions, security key PINs and touches, and `AddKeysToAgent ask`, russh reports the end of the connection only after the answer, so the question is still shown and the error names the wait as a possible cause (#390).
@@ -123,7 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- The TUI goes on showing new output after a host has printed 10 MB. The view stood still until a key was pressed.
+- The TUI goes on showing new output after a host has printed 10 MB. The view stood still until a key was pressed (#431).
 - `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).
