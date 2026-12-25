@@ -95,7 +95,7 @@ impl Keyboard {
     }
 
     fn tty(&mut self) -> io::Result<&mut File> {
-        // Opening it again could wait without end once it is closed.
+        // Not opened again in every round of the event loop.
         match &mut self.tty {
             Some(tty) => Ok(tty),
             tty => Ok(tty.insert(tty::open_tty()?)),
