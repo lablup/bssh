@@ -267,6 +267,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bssh goes on reading from a connection while it waits to write. Large transfers in both directions could stop for good with a server that does not read while it writes, such as one built with russh (#400).
 - bssh-server goes on reading from a connection while it waits to write, as bssh does. A connection could stop for good when both sides sent much at once and the client does not read while it writes, such as older versions of bssh and other programs that use russh (#430).
 - `-L`, `-D` and `-W` no longer stop when a program sends some megabytes before it reads the answers. All other forwarded connections stopped with it (#430).
+- The socket file of `-L SOCKET:...` is removed also if Ctrl+C or another signal ends bssh before the session starts, for example while `LocalCommand` runs. The next run could not use the path. A signal at the moment in which a control master makes its socket leaves no file behind either (#430).
+- With `-v`, bssh says when the agent has no keys, as `ssh` does (#430).
 - `bssh host command`, with input from a pipe or a file, no longer stops when the command prints a lot before it has read everything, also through jump hosts (#400).
 - Interactive sessions no longer lose input that arrives faster than the server takes it, such as a large paste, and pass on the end of redirected input (#400).
 - `--sudo-password` no longer ends with a panic when a command prints more than 64 KB of text that is not ASCII (#400).
