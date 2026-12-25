@@ -439,7 +439,10 @@ mod tests {
 
     #[test]
     fn a_terminal_is_gone_when_it_is_closed() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
         let pty = nix::pty::openpty(None, None).unwrap();
+        fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
         assert!(!is_gone(&pty.slave));
         nix::unistd::write(&pty.master, b"key\n").unwrap();
         assert!(!is_gone(&pty.slave));
@@ -448,7 +451,12 @@ mod tests {
             PollFlags::POLLIN
         );
         drop(pty.master);
-        assert!(is_gone(&pty.slave));
+        // A program that another test has just started may still have it.
+        let start = std::time::Instant::now();
+        while !is_gone(&pty.slave) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(POLL_INTERVAL);
+        }
 
         let (ended_pipe, _) = io::pipe().unwrap();
         for other in [

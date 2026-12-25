@@ -305,15 +305,22 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
-    /// The process that runs this test again stands for a TUI that hangs.
+    /// The process that runs this test again stands for a TUI that hangs, and has the
+    /// socket of a forwarding.
     #[test]
     fn what_hangs_ends_with_its_terminal() {
         const CHILD: &str = "BSSH_TEST_HANGS_ON_TERMINAL";
         const LIMIT: Duration = Duration::from_secs(30);
 
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = std::path::Path::new(&path);
+            let _socket = std::os::unix::net::UnixListener::bind(path).unwrap();
+            let status = std::fs::symlink_metadata(path).unwrap();
+            let _removal = socket_file::RemovalAtExit::new(&[path], &status).unwrap();
             SignalWatch::enforce_ending(&AtomicBool::new(false), Duration::from_millis(200));
         }
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
         let pty = nix::pty::openpty(None, None).unwrap();
         let close_on_exec = FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC);
         fcntl(&pty.master, close_on_exec).unwrap();
@@ -322,7 +329,7 @@ mod tests {
                 "--exact",
                 "utils::tty::mode::tests::what_hangs_ends_with_its_terminal",
             ])
-            .env(CHILD, "1")
+            .env(CHILD, &socket)
             .stdin(Stdio::null())
             .stdout(pty.slave)
             .stderr(Stdio::null())
@@ -342,12 +349,14 @@ mod tests {
         let mut buffer = [0; 100];
         assert_ne!(nix::unistd::read(&pty.master, &mut buffer), Ok(0));
         let before = end(Duration::from_millis(600));
+        let had_socket = socket.exists();
         drop(pty.master);
         let after = end(LIMIT);
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(before, None);
         assert_eq!(after.and_then(|status| status.signal()), Some(libc::SIGHUP));
+        assert_eq!((had_socket, socket.exists()), (true, false));
     }
 
     /// Uses SIGHUP and SIGQUIT, which no other unit test sends or handles.

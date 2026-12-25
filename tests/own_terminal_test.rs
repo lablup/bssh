@@ -256,6 +256,24 @@ async fn the_tui_is_drawn_again_when_the_size_changes() {
     }
 }
 
+/// The next run could not use the path otherwise. SIGHUP, which also removes it, does
+/// not arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_terminal_leaves_no_socket_of_a_forwarding() {
+    let clients = ENDS.into_iter().map(|how| async move {
+        let (work, logs) = two_hosts(TestServer::default()).await;
+        let socket = work.root.join("s");
+        let forward = format!("{}:127.0.0.1:1", socket.display());
+        let mut client = OnTerminal::start(&work, &["-H", "a,b", "-L", &forward, GO_ON]);
+        client.wait_for(TUI).await;
+        wait_until(|| socket.exists()).await;
+        wait_until(has_received(&logs, GO_ON, 1)).await;
+        client.end(how).await;
+        assert!(!socket.exists(), "{how:?}");
+    });
+    futures::future::join_all(clients).await;
+}
+
 /// Something may have been pasted, and each key takes a while. Alt+[ and Alt+O send the
 /// start of a sequence, to which Ctrl+C does not belong.
 #[tokio::test(flavor = "multi_thread")]
