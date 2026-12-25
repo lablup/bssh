@@ -870,6 +870,7 @@ fn options_and_environment_complete_the_configuration() {
         "Keepalive interval: 77s",
         "Max sessions per user: 41",
         "Max pending logins: 42, 39 per address",
+        "Command timeout: off",
         "Idle timeout: off",
         "Session timeout: 44s",
         "Required RSA size: 2345 bits",

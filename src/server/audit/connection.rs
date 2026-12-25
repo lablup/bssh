@@ -211,17 +211,17 @@ pub(in crate::server) struct ProgramAudit(Option<Box<Program>>);
 struct Program {
     audit: Audit,
     /// `None` for a shell.
-    command: Option<String>,
+    command: Option<Vec<u8>>,
     started: OnceLock<Instant>,
     is_done: AtomicBool,
 }
 
 impl ProgramAudit {
-    pub fn new(audit: &Audit, command: Option<&str>) -> Self {
+    pub fn new(audit: &Audit, command: Option<&[u8]>) -> Self {
         Self(audit.is_active().then(|| {
             Box::new(Program {
                 audit: audit.clone(),
-                command: command.map(str::to_string),
+                command: command.map(<[u8]>::to_vec),
                 started: OnceLock::new(),
                 is_done: AtomicBool::new(false),
             })
@@ -247,7 +247,7 @@ impl ProgramAudit {
             let command = program.command.as_deref().unwrap_or_default();
             program
                 .audit
-                .blocked(command.as_bytes(), &reason.to_string());
+                .blocked(command, &reason.to_string());
         }
     }
 
@@ -315,7 +315,7 @@ impl Program {
         };
         self.audit.write(kind, |event| {
             let event = match &self.command {
-                Some(command) => event.with_command(command.as_bytes()),
+                Some(command) => event.with_command(command),
                 None => event,
             };
             change(event)

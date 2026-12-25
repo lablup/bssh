@@ -835,6 +835,24 @@ mod tests {
         assert!(config.scp_enabled);
     }
 
+    /// As with OpenSSH, in a file, in the example of a file, and in the library.
+    #[test]
+    fn commands_have_no_time_limit_by_default() {
+        let limit = |text: &str| {
+            let config: ServerFileConfig = serde_saphyr::from_str(text).unwrap();
+            config.into_server_config().exec.timeout()
+        };
+        assert_eq!(limit("server:\n  port: 22\n"), None);
+        assert_eq!(limit("shell:\n  default: /bin/sh\n"), None);
+        assert_eq!(limit(&generate_config_template()), None);
+        assert_eq!(limit("shell:\n  command_timeout: 0\n"), None);
+        let hour = Some(Duration::from_secs(3600));
+        assert_eq!(limit("shell:\n  command_timeout: 3600\n"), hour);
+        assert_eq!(ServerFileConfig::default().shell.command_timeout, 0);
+        assert_eq!(ServerConfig::default().exec.timeout(), None);
+        assert_eq!(ServerConfig::builder().build().exec.timeout(), None);
+    }
+
     #[test]
     fn test_config_builder() {
         let config = ServerConfig::builder()

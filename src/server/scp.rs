@@ -57,9 +57,9 @@
 //! );
 //! ```
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::fd::AsFd as _;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -306,7 +306,8 @@ impl ScpCommand {
     ///
     /// # Arguments
     ///
-    /// * `command` - The full command string (e.g., "scp -t /tmp/upload")
+    /// * `command` - The full command (e.g., "scp -t /tmp/upload"), which need not
+    ///   be UTF-8
     ///
     /// # Returns
     ///
@@ -322,8 +323,8 @@ impl ScpCommand {
     /// assert_eq!(cmd.mode, ScpMode::Sink);
     /// assert!(cmd.recursive);
     /// ```
-    pub fn parse(command: &str) -> Result<Self> {
-        let words = shell_words::split(command).context("The command has an open quote")?;
+    pub fn parse(command: impl AsRef<[u8]>) -> Result<Self> {
+        let words = words(command.as_ref()).context("The command has an open quote")?;
         let mut words = words.into_iter();
         if words.next().as_deref() != Some(PROGRAM) {
             anyhow::bail!("Not an SCP command");
@@ -364,8 +365,8 @@ impl ScpCommand {
             Ok([path]) => match path.strip_prefix('~') {
                 // Relative paths start at the home of the user.
                 Some("") => ".".into(),
-                Some(rest) if rest.starts_with('/') => format!(".{rest}").into(),
-                _ => path.into(),
+                Some(rest) if rest.starts_with('/') => bytes(&format!(".{rest}")),
+                _ => bytes(&path),
             },
             Err(paths) if paths.is_empty() => anyhow::bail!("Missing path argument"),
             // Serving only the first one would look like a success.
@@ -387,13 +388,30 @@ impl ScpCommand {
     ///
     /// Everything else that starts an `scp` is an ordinary command, such as
     /// `/usr/bin/scp`, `env scp` or `sh -c scp`.
-    pub fn is_scp_command(command: &str) -> bool {
-        match shell_words::split(command) {
+    pub fn is_scp_command(command: impl AsRef<[u8]>) -> bool {
+        let command = command.as_ref();
+        match words(command) {
             Ok(words) => words.first().is_some_and(|word| word == PROGRAM),
             // The shell would complain as well, so nothing else is lost.
-            Err(_) => command.split_ascii_whitespace().next() == Some(PROGRAM),
+            Err(_) => {
+                let mut words = command.split(u8::is_ascii_whitespace);
+                words.find(|word| !word.is_empty()) == Some(PROGRAM.as_bytes())
+            }
         }
     }
+}
+
+/// The words of a command, in which each character stands for one byte. A shell
+/// gives a meaning only to ASCII.
+fn words(command: &[u8]) -> Result<Vec<String>, shell_words::ParseError> {
+    let command: String = command.iter().copied().map(char::from).collect();
+    shell_words::split(&command)
+}
+
+/// The path for one of the [`words`].
+fn bytes(word: &str) -> PathBuf {
+    let bytes = word.chars().filter_map(|char| u8::try_from(char).ok());
+    OsString::from_vec(bytes.collect()).into()
 }
 
 /// Normalize a path's `..` and `.` components without touching the filesystem.

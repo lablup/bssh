@@ -113,7 +113,7 @@ impl Files {
         self.set_mode(name, 0o600);
     }
 
-    /// Commands may not contain characters such as `;` and `$`, scripts may.
+    /// A program of the user.
     pub fn script(&self, name: &str, content: &str) {
         self.write(name, &format!("#!/bin/sh\n{content}\n"));
         self.set_mode(name, 0o700);

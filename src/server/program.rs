@@ -20,9 +20,9 @@
 //! own. So it cannot reach the terminal that the server was started from.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -40,7 +40,7 @@ pub(super) enum Use<'a> {
     /// Read commands from its input, as a login shell.
     Login,
     /// Run one command. This is no login shell.
-    Command(&'a str),
+    Command(&'a OsStr),
 }
 
 /// Why `shell` cannot be the shell of a user. OpenSSH asks the same.

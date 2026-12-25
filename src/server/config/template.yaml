@@ -60,8 +60,9 @@ shell:
   default: /bin/sh
   # Environment variables for the commands and shells of all users.
   env: {}
-  # Seconds that a command may take. 0: no limit.
-  command_timeout: 3600
+  # Seconds that a command may take. 0: no limit. Set a limit, such as 86400, on
+  # a server that several people share.
+  command_timeout: 0
 
 sftp:
   enabled: true

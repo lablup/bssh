@@ -89,7 +89,7 @@ audit:
 | `session_end` | The end of this connection, and why | `duration_ms`, `details` |
 | `command_started` | A command, or an SCP transfer, was started | `command` |
 | `command_executed` | It has ended. `failure` is an exit status other than 0, and `error` means that the server ended it or could not start it | `command`, `exit_status`, `signal`, `duration_ms`, `details` |
-| `command_blocked` | A command or a subsystem was refused | `command`, `details` |
+| `command_blocked` | SFTP, SCP or another subsystem was refused, because it is disabled or does not exist | `command`, `details` |
 | `shell_started`, `shell_ended` | The same for a shell. What is typed in it is not recorded | as for commands |
 | `file_open_read`, `file_open_write` | A file was opened, or could not be | `path`, `details` |
 | `file_uploaded`, `file_downloaded` | The end of a transfer, with its result and the bytes that were written or read | `path`, `bytes`, `details` |

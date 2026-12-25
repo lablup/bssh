@@ -307,18 +307,12 @@ fn commands_and_shells() {
         ended(&server, "command_executed", Some(&long))["exit_status"],
         0
     );
-    // The text of a refused command is one line, whatever it has.
-    let forged = "true\n{\"event_type\":\"auth_success\"}\u{202e}\\n";
+    // The text of a command is one line, whatever it has.
+    let forged = "true\n#{\"event_type\":\"auth_success\"}\u{202e}\\n";
     run(server.ssh(&[], forged));
-    let shown = r#"true\n{"event_type":"auth_success"}\u{202e}\\n"#;
-    let record = ended(&server, "command_blocked", Some(shown));
-    assert_eq!(record["result"], "denied");
-    assert!(
-        record["details"]
-            .as_str()
-            .unwrap()
-            .contains("metacharacter")
-    );
+    let shown = r#"true\n#{"event_type":"auth_success"}\u{202e}\\n"#;
+    let record = ended(&server, "command_executed", Some(shown));
+    assert_eq!(record["exit_status"], 0);
 
     assert_eq!(server.shell(&[], "exit 4\n").0, Some(4));
     assert_eq!(ended(&server, "shell_started", None)["user"], USER);
@@ -340,7 +334,14 @@ async fn requests_that_are_not_served() {
     let server = start(json!({ "sftp": { "enabled": false }, "scp": { "enabled": false } }));
     let client = connect(&server, USER).await;
     let channel = client.channel_open_session().await.unwrap();
-    channel.exec(true, &b"echo \xff\n"[..]).await.unwrap();
+    channel.exec(true, &b"exit 3 # \xff\n"[..]).await.unwrap();
+    let shown = r"exit 3 # \xff\n";
+    let run = records_until(&server, |it| is(it, "command_executed"));
+    let run = run.iter().rfind(|it| is(it, "command_executed")).unwrap();
+    assert_eq!(
+        (&run["command"], &run["exit_status"]),
+        (&json!(shown), &json!(3))
+    );
     for name in ["sftp", "netconf"] {
         let channel = client.channel_open_session().await.unwrap();
         channel.request_subsystem(true, name).await.unwrap();
@@ -356,7 +357,6 @@ async fn requests_that_are_not_served() {
     assert_eq!(
         blocked,
         [
-            [r"echo \xff\n", "ssh"],
             ["sftp", "sftp"],
             ["netconf", "ssh"],
             ["scp -t /tmp/file", "scp"],

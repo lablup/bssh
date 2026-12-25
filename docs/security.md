@@ -209,9 +209,13 @@ server:
 
   # Silent clients are asked for an answer (1 minute)
   keepalive_interval: 60
+
+shell:
+  # Longest time for a command (1 day, default: no limit)
+  command_timeout: 86400
 ```
 
-`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. Only `session_timeout` limits every connection, and it also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
+`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. `command_timeout` limits each command, and only `session_timeout` limits every connection. It also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -219,9 +223,6 @@ server:
 shell:
   # Use restricted shell if available
   default: /bin/rbash
-
-  # Command execution timeout
-  command_timeout: 3600
 
   # Minimal environment
   env:
@@ -240,7 +241,7 @@ auth:
         shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
 
-The shell of a user holds for commands and shells, also after a login with a key. SFTP and SCP do not start it, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
+The shell of a user holds for commands and shells, also after a login with a key. Everything that this shell understands runs: the server does not filter or check commands, as OpenSSH does not. What users may do is up to this shell and to the permissions of the account that runs the server. SFTP and SCP do not start the shell, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 

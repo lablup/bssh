@@ -431,7 +431,7 @@ fn commands_in_the_log_are_short() {
         ("echo done #", &rest, 0),
         ("echo done | cat #", &rest, 0),
         ("echo done > copy #", &rest, 0),
-        ("echo done", &lines, 126),
+        ("echo done", &lines, 0),
         ("scp", &lines, 1),
         ("scp -f missing", &lines, 1),
         ("scp -f", &path, 1),

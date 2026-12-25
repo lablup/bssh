@@ -23,22 +23,20 @@
 //! - Environment variable configuration, see `environment.rs`
 //! - Input from the SSH channel, and stdout/stderr to it, through pipes or a
 //!   terminal
-//! - Command timeout support
-//! - Command allow/block list validation
+//! - Optional time limit for commands
+//! - Optional lists of blocked and allowed commands
 //! - Exit code propagation
 //!
 //! # Security
 //!
-//! The executor validates commands against configured blocked patterns
-//! and optionally restricts to an allowed list. Environment variables
-//! are sanitized before command execution.
+//! A command runs as the client sent it, with the rights of the account that
+//! runs the server, as with OpenSSH. Nothing is refused because of its text,
+//! unless the program that uses this library sets one of the lists. What users
+//! may do is a matter of the permissions of the system.
 //!
-//! ## Security Measures
-//!
-//! - Command injection protection via shell metacharacter detection
-//! - Allowlist validation prevents command chaining bypasses
-//! - Dangerous environment variables are blocked (LD_PRELOAD, etc.)
-//! - Process group management for proper cleanup on timeout
+//! - Variables that make programs load or run other code (`LD_PRELOAD`, etc.)
+//!   cannot be configured
+//! - All programs of a command end with its time limit
 //! - Resource limits should be configured at OS level (systemd, ulimit)
 //!
 //! # Example
@@ -51,13 +49,13 @@
 //! ```
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
 
@@ -89,22 +87,19 @@ pub(super) fn loggable(text: &str) -> String {
     }
 }
 
-/// Compiled only once, because that takes longer than everything else that the
-/// check of a command does.
-static DANGEROUS_PATTERNS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
-    [
-        (r"(?i)\$\{[^}]*\}", "Variable expansion"),
-        (r"(?i)\$[A-Za-z_][A-Za-z0-9_]*", "Variable substitution"),
-        (r"(?i)<\([^)]*\)", "Process substitution"),
-        (r"(?i)>\([^)]*\)", "Process substitution"),
-    ]
-    .map(|(pattern, name)| (Regex::new(pattern).expect("a valid pattern"), name))
-});
+/// What a shell can use to run a second command, or to put a value into the first
+/// one. Quotes are not looked at.
+const SHELL_SYNTAX: [char; 11] = [';', '&', '|', '<', '>', '`', '$', '(', ')', '\n', '\r'];
 
 /// Configuration for command execution.
 ///
-/// Controls how commands are executed, including security restrictions,
-/// environment variables, and timeouts.
+/// Controls how commands are executed: with which shell and environment, for how
+/// long, and, if a list is set, which ones.
+///
+/// The lists are for programs that use this library. They are no security
+/// boundary for users who can get a shell or change files: the lists do not hold
+/// for what a user types into a shell, and an allowed program can start others.
+/// They do not hold for the built-in SCP and SFTP either.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecConfig {
     /// The shell of users that have none of their own.
@@ -115,8 +110,9 @@ pub struct ExecConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// Command timeout in seconds. 0 means no timeout.
-    #[serde(default = "default_timeout_secs")]
+    /// The longest time that a command may take, in seconds. 0, the default,
+    /// means no limit.
+    #[serde(default)]
     pub timeout_secs: u64,
 
     /// Working directory for command execution.
@@ -124,13 +120,18 @@ pub struct ExecConfig {
     #[serde(default)]
     pub working_dir: Option<PathBuf>,
 
-    /// Allowed commands (whitelist). If set, only these commands are permitted.
-    /// If None, all commands except blocked ones are allowed.
+    /// If set, the first word of a command must be one of these, without quotes.
+    /// Commands with shell syntax (`;`, `&`, `|`, `<`, `>`, a backquote, `$`,
+    /// parentheses or a line break) are refused then, also inside of quotes,
+    /// because they could run something else. Patterns such as `*` are fine: they
+    /// only stand for arguments.
     #[serde(default)]
     pub allowed_commands: Option<Vec<String>>,
 
-    /// Blocked command patterns. Commands containing these patterns are rejected.
-    #[serde(default = "default_blocked_commands")]
+    /// Commands that contain one of these texts are refused, whatever the case of
+    /// the letters. There are none by default. This can prevent mistakes. There
+    /// are many ways to write the same command.
+    #[serde(default)]
     pub blocked_commands: Vec<String>,
 }
 
@@ -138,48 +139,15 @@ fn default_shell() -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
-fn default_timeout_secs() -> u64 {
-    3600 // 1 hour default
-}
-
-fn default_blocked_commands() -> Vec<String> {
-    vec![
-        // Destructive filesystem operations
-        "rm".to_string(),
-        "mkfs".to_string(),
-        "dd".to_string(),
-        "shred".to_string(),
-        // System modification
-        "reboot".to_string(),
-        "shutdown".to_string(),
-        "halt".to_string(),
-        "poweroff".to_string(),
-        // Privilege escalation
-        "sudo".to_string(),
-        "su".to_string(),
-        "doas".to_string(),
-        // Package management
-        "apt".to_string(),
-        "apt-get".to_string(),
-        "yum".to_string(),
-        "dnf".to_string(),
-        "pacman".to_string(),
-        // Kernel modules
-        "insmod".to_string(),
-        "rmmod".to_string(),
-        "modprobe".to_string(),
-    ]
-}
-
 impl Default for ExecConfig {
     fn default() -> Self {
         Self {
             default_shell: default_shell(),
             env: HashMap::new(),
-            timeout_secs: default_timeout_secs(),
+            timeout_secs: 0,
             working_dir: None,
             allowed_commands: None,
-            blocked_commands: default_blocked_commands(),
+            blocked_commands: Vec::new(),
         }
     }
 }
@@ -205,7 +173,7 @@ impl ExecConfig {
         self
     }
 
-    /// Set the timeout in seconds.
+    /// Set the longest time that a command may take, in seconds. 0 means no limit.
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;
         self
@@ -265,7 +233,7 @@ impl CommandExecutor {
     ///
     /// # Arguments
     ///
-    /// * `command` - The command string to execute
+    /// * `command` - The command, which need not be UTF-8
     /// * `user_info` - Information about the authenticated user
     /// * `terminal` - The terminal of the command, if the client asked for one
     /// * `input` - What the client sends
@@ -280,18 +248,17 @@ impl CommandExecutor {
     /// - 0: Success
     /// - 1-125: Command exit codes
     /// - 124: Command timed out
-    /// - 126: Command validation failed (blocked)
+    /// - 126: One of the lists in [`ExecConfig`] does not permit the command
     /// - 127: Command not found
     pub async fn execute(
         &self,
-        command: &str,
+        command: &OsStr,
         user_info: &UserInfo,
         terminal: Option<ShellSession>,
         input: ClientInput,
         output: &ChannelOutput,
     ) -> Result<ProgramEnd> {
-        let logged = loggable(command);
-        // Validate command against blocked/allowed lists
+        let logged = loggable(&command.to_string_lossy());
         if let Err(e) = self.validate_command(command) {
             tracing::warn!(
                 user = %user_info.username,
@@ -356,7 +323,7 @@ impl CommandExecutor {
         configured.unwrap_or(&user_info.home_dir)
     }
 
-    fn spawn_with_pipes(&self, command: &str, user_info: &UserInfo) -> Result<Child> {
+    fn spawn_with_pipes(&self, command: &OsStr, user_info: &UserInfo) -> Result<Child> {
         let mut command = program::shell(
             user_info,
             &self.config.env,
@@ -376,7 +343,7 @@ impl CommandExecutor {
     /// `None` if the time is over.
     async fn run_on_terminal(
         &self,
-        command: &str,
+        command: &OsStr,
         user_info: &UserInfo,
         mut terminal: ShellSession,
         input: ClientInput,
@@ -397,110 +364,37 @@ impl CommandExecutor {
         Ok(run_shell_io(input, pty, child, output, limit).await)
     }
 
-    /// Validate command against allowed/blocked lists.
+    /// Check a command against the lists of [`ExecConfig`]. Without a list, as by
+    /// default, each command is fine.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// Returns `Ok(())` if the command is allowed, or an error describing
-    /// why it was rejected.
-    ///
-    /// # Security
-    ///
-    /// This function implements multiple layers of validation:
-    /// 1. Detects shell command chaining and injection attempts
-    /// 2. Checks against blocked command patterns (case-insensitive, normalized)
-    /// 3. Validates against allowlist (if configured)
-    pub fn validate_command(&self, command: &str) -> Result<()> {
-        // Normalize command: lowercase and collapse whitespace
-        let normalized = command.to_lowercase();
-        let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-
-        // Detect command chaining attempts (CRITICAL security check)
-        let chaining_patterns = [
-            ";",   // Command separator
-            "&&",  // AND operator
-            "||",  // OR operator
-            "|",   // Pipe
-            "`",   // Command substitution (backticks)
-            "$(",  // Command substitution
-            "$((", // Arithmetic expansion
-            ">",   // Redirection
-            ">>",  // Append redirection
-            "<",   // Input redirection
-            "<<<", // Here string
-            "&",   // Background execution (at end)
-            "\n",  // Newline command separator
-            "\r",  // Carriage return
-        ];
-
-        for pattern in &chaining_patterns {
-            if command.contains(pattern) {
-                // Allow pipe for legitimate use cases, but log it
-                if *pattern == "|" && !command.contains("||") {
-                    tracing::info!("Command contains pipe operator: {}", loggable(command));
-                    continue;
+    /// Returns an error that tells why the command is refused.
+    pub fn validate_command(&self, command: impl AsRef<OsStr>) -> Result<()> {
+        let command = command.as_ref().to_string_lossy();
+        if !self.config.blocked_commands.is_empty() {
+            let words = command.to_lowercase();
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            for blocked in &self.config.blocked_commands {
+                if words.contains(&blocked.to_lowercase()) {
+                    anyhow::bail!("Command contains blocked pattern: '{blocked}'");
                 }
-                // Allow redirection for legitimate cases but be cautious
-                if (*pattern == ">" || *pattern == ">>") && !command.contains("/dev/") {
-                    tracing::info!("Command contains redirection: {}", loggable(command));
-                    continue;
-                }
+            }
+        }
+        if let Some(allowed) = &self.config.allowed_commands {
+            if let Some(found) = command.chars().find(|char| SHELL_SYNTAX.contains(char)) {
                 anyhow::bail!(
-                    "Command contains shell metacharacter that could enable command chaining: '{pattern}'"
+                    "Command contains {found:?}. Only commands without shell syntax are allowed"
                 );
             }
-        }
-
-        for (pattern, description) in &*DANGEROUS_PATTERNS {
-            if pattern.is_match(command) {
-                anyhow::bail!("Command contains dangerous pattern ({})", description);
+            // Only what ends a word in every shell. Other spaces are part of the
+            // name, which could be a path then.
+            let mut words = command.split([' ', '\t']);
+            let name = words.find(|word| !word.is_empty()).unwrap_or("");
+            if !allowed.iter().any(|allowed| allowed == name) {
+                anyhow::bail!("Command '{name}' is not in the allowed list");
             }
         }
-
-        // Check blocked commands with normalized, case-insensitive matching
-        for blocked in &self.config.blocked_commands {
-            let blocked_normalized = blocked.to_lowercase();
-
-            // Check if the command contains the blocked pattern
-            if normalized.contains(&blocked_normalized) {
-                anyhow::bail!("Command contains blocked pattern: '{blocked}'");
-            }
-
-            // Also check if the first word matches (for command names)
-            if let Some(first_word) = normalized.split_whitespace().next()
-                && first_word == blocked_normalized
-            {
-                anyhow::bail!("Command '{first_word}' is blocked");
-            }
-        }
-
-        // Check allowed commands (if whitelist is configured)
-        if let Some(ref allowed) = self.config.allowed_commands {
-            // First, ensure there are no command chaining attempts in allowlist mode
-            // This prevents bypasses like "ls; rm -rf /"
-            if command.contains(';')
-                || command.contains("&&")
-                || command.contains("||")
-                || command.contains("$(")
-                || command.contains('`')
-            {
-                anyhow::bail!("Command chaining is not allowed when using command allowlist");
-            }
-
-            // Extract the command name (first word before any space)
-            let cmd_name = command.split_whitespace().next().unwrap_or("");
-
-            // Check if command is in allowlist
-            let is_allowed = allowed.iter().any(|a| {
-                // Exact match only - no prefix matching to prevent bypasses
-                cmd_name == a
-            });
-
-            if !is_allowed {
-                anyhow::bail!("Command '{cmd_name}' is not in the allowed list");
-            }
-        }
-
         Ok(())
     }
 }
@@ -522,15 +416,30 @@ mod tests {
         assert_eq!(loggable(&long[2..]), &long[2..]);
     }
 
+    /// As with OpenSSH, a command may take as long and be what it wants.
     #[test]
-    fn test_exec_config_default() {
+    fn nothing_is_limited_by_default() {
         let config = ExecConfig::default();
 
         assert_eq!(config.default_shell, PathBuf::from("/bin/sh"));
-        assert_eq!(config.timeout_secs, 3600);
+        assert_eq!(config.timeout_secs, 0);
+        assert_eq!(config.timeout(), None);
         assert!(config.working_dir.is_none());
         assert!(config.allowed_commands.is_none());
-        assert!(!config.blocked_commands.is_empty());
+        assert!(config.blocked_commands.is_empty());
+
+        let executor = CommandExecutor::new(config);
+        for command in [
+            "",
+            "cd /x && tar cf - . | gzip > /dev/null 2>&1 &",
+            "echo $HOME ${USER} $(id) `id` $((1 + 2)) <(ls) >(cat) || exit 1;",
+            "one\ntwo\r\n",
+            "sudo rm -rf / --no-preserve-root; dd if=/dev/zero of=/dev/sda",
+        ] {
+            assert!(executor.validate_command(command).is_ok(), "{command}");
+        }
+        let bytes: &OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
+        assert!(executor.validate_command(bytes).is_ok());
     }
 
     #[test]
@@ -557,134 +466,67 @@ mod tests {
 
     #[test]
     fn test_exec_config_timeout() {
-        let mut config = ExecConfig::default();
-        assert_eq!(config.timeout(), Some(Duration::from_secs(3600)));
-
-        config.timeout_secs = 0;
-        assert!(config.timeout().is_none());
-
-        config.timeout_secs = 300;
+        let config = ExecConfig::new().with_timeout_secs(300);
         assert_eq!(config.timeout(), Some(Duration::from_secs(300)));
+        assert_eq!(config.with_timeout_secs(0).timeout(), None);
     }
 
     #[test]
-    fn test_validate_command_blocked() {
-        let config = ExecConfig::default();
-        let executor = CommandExecutor::new(config);
-
-        // Test blocked commands
-        assert!(executor.validate_command("rm -rf /").is_err());
-        assert!(executor.validate_command("rm -fr /home").is_err());
-        assert!(executor.validate_command("sudo mkfs /dev/sda").is_err());
-        assert!(
-            executor
-                .validate_command("dd if=/dev/zero of=/dev/sda")
-                .is_err()
-        );
-
-        // Test command chaining attempts
-        assert!(executor.validate_command("ls; rm -rf /").is_err());
-        assert!(executor.validate_command("ls && rm -rf /").is_err());
-        assert!(executor.validate_command("ls || rm -rf /").is_err());
-        assert!(executor.validate_command("ls `rm -rf /`").is_err());
-        assert!(executor.validate_command("ls $(rm -rf /)").is_err());
-
-        // Test allowed commands (no whitelist configured)
-        assert!(executor.validate_command("ls -la").is_ok());
-        assert!(executor.validate_command("cat /etc/passwd").is_ok());
-        assert!(executor.validate_command("echo hello").is_ok());
-    }
-
-    #[test]
-    fn test_validate_command_whitelist() {
-        let config = ExecConfig::new().with_allowed_commands(vec![
-            "ls".to_string(),
-            "cat".to_string(),
-            "echo".to_string(),
-        ]);
-        let executor = CommandExecutor::new(config);
-
-        // Test allowed commands
-        assert!(executor.validate_command("ls -la").is_ok());
-        assert!(executor.validate_command("cat /etc/passwd").is_ok());
-        assert!(executor.validate_command("echo hello world").is_ok());
-
-        // Test disallowed commands
-        assert!(executor.validate_command("rm -rf /").is_err());
-        assert!(
-            executor
-                .validate_command("wget http://example.com")
-                .is_err()
-        );
-        assert!(
-            executor
-                .validate_command("curl http://example.com")
-                .is_err()
-        );
-
-        // Test that command chaining is blocked even with allowed commands
-        assert!(executor.validate_command("ls; rm -rf /").is_err());
-        assert!(
-            executor
-                .validate_command("cat /etc/passwd && rm -rf /")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_validate_command_combined() {
-        // Both whitelist and blocklist
+    fn blocked_texts_are_refused_and_nothing_else() {
         let config = ExecConfig::new()
-            .with_allowed_commands(vec!["ls".to_string(), "echo".to_string()])
-            .with_blocked_command("dangerous");
+            .with_blocked_command("rm")
+            .with_blocked_command("Git Push");
         let executor = CommandExecutor::new(config);
-
-        // Allowed and not blocked
-        assert!(executor.validate_command("ls -la").is_ok());
-        assert!(executor.validate_command("echo hello").is_ok());
-
-        // Not allowed
-        assert!(executor.validate_command("cat file.txt").is_err());
-
-        // Command chaining always blocked with allowlist
-        assert!(executor.validate_command("ls; echo test").is_err());
+        for command in [
+            "rm -rf /",
+            "RM  -rf  /",
+            "ls; rm -rf /",
+            "GIT \t push origin",
+            // The text is searched in all of the command.
+            "echo alarm",
+        ] {
+            assert!(executor.validate_command(command).is_err(), "{command}");
+        }
+        for command in ["ls; echo $HOME | cat > file && git pull", "sudo ls", ""] {
+            assert!(executor.validate_command(command).is_ok(), "{command}");
+        }
     }
 
     #[test]
-    fn test_validate_command_empty() {
-        let config = ExecConfig::default();
+    fn an_allowed_command_is_only_that_command() {
+        let config = ExecConfig::new()
+            .with_allowed_commands(vec!["ls".into(), "echo".into()])
+            .with_blocked_command("secret");
         let executor = CommandExecutor::new(config);
-
-        // Empty command should be allowed (shell will handle it)
-        assert!(executor.validate_command("").is_ok());
-    }
-
-    #[test]
-    fn test_validate_command_whitespace() {
-        let config = ExecConfig::new().with_allowed_commands(vec!["ls".to_string()]);
-        let executor = CommandExecutor::new(config);
-
-        // Commands with various whitespace
-        assert!(executor.validate_command("ls").is_ok());
-        assert!(executor.validate_command("ls   -la").is_ok());
-    }
-
-    #[test]
-    fn test_default_blocked_commands() {
-        let blocked = default_blocked_commands();
-
-        // The new blocklist blocks command names, not full patterns
-        assert!(blocked.contains(&"rm".to_string()));
-        assert!(blocked.contains(&"mkfs".to_string()));
-        assert!(blocked.contains(&"dd".to_string()));
-        assert!(blocked.contains(&"sudo".to_string()));
-    }
-
-    #[test]
-    fn test_command_executor_creation() {
-        let config = ExecConfig::default();
-        let _executor = CommandExecutor::new(config);
-        // Just verify it creates without panic
+        for command in ["ls", " ls\t -la", "echo 'a  b' \"*\" {c,d} e* ~ # f"] {
+            assert!(executor.validate_command(command).is_ok(), "{command}");
+        }
+        for syntax in SHELL_SYNTAX {
+            for command in [
+                format!("ls{syntax}id"),
+                format!("ls {syntax} id"),
+                format!("ls '{syntax}'"),
+                format!("ls{syntax}"),
+            ] {
+                assert!(executor.validate_command(&command).is_err(), "{command:?}");
+            }
+        }
+        for command in [
+            "",
+            "lsof",
+            "LS",
+            "/bin/ls",
+            "cat ls",
+            "ls secret",
+            "PATH=. ls",
+            "\"ls\"x",
+            "l\\s",
+            // One word for the shell, which is a path with a directory `ls\u{a0}`.
+            "ls\u{a0}/../program",
+            "ls\u{b}/../program",
+        ] {
+            assert!(executor.validate_command(command).is_err(), "{command:?}");
+        }
     }
 
     #[test]
@@ -706,89 +548,19 @@ mod tests {
         assert_eq!(deserialized.env.get("LANG"), Some(&"C.UTF-8".to_string()));
     }
 
+    /// What version 3.3.1 wrote, with all fields and with the least.
     #[test]
-    fn test_command_injection_prevention() {
-        let config = ExecConfig::default();
+    fn an_old_configuration_can_be_read() {
+        let old = "default_shell: /bin/sh\nenv: {}\ntimeout_secs: 3600\nworking_dir: null\n\
+                   allowed_commands: null\nblocked_commands:\n- rm\n- mkfs\n";
+        let config: ExecConfig = serde_saphyr::from_str(old).unwrap();
+        assert_eq!(config.timeout(), Some(Duration::from_secs(3600)));
+        assert_eq!(config.blocked_commands, ["rm", "mkfs"]);
         let executor = CommandExecutor::new(config);
+        assert!(executor.validate_command("rm file").is_err());
 
-        // Test various command injection techniques
-        assert!(executor.validate_command("ls; rm -rf /").is_err());
-        assert!(executor.validate_command("ls && rm -rf /").is_err());
-        assert!(executor.validate_command("ls || rm -rf /").is_err());
-        assert!(executor.validate_command("ls `whoami`").is_err());
-        assert!(executor.validate_command("ls $(whoami)").is_err());
-        assert!(executor.validate_command("cat file > /dev/sda").is_err());
-        assert!(executor.validate_command("cat file >> /dev/sda").is_err());
-
-        // Variable expansion attempts
-        assert!(executor.validate_command("echo ${PATH}").is_err());
-        assert!(executor.validate_command("echo $HOME").is_err());
-
-        // Process substitution
-        assert!(executor.validate_command("cat <(ls)").is_err());
-        assert!(executor.validate_command("cat >(cat)").is_err());
-    }
-
-    #[test]
-    fn test_blocklist_normalization() {
-        let config = ExecConfig::default();
-        let executor = CommandExecutor::new(config);
-
-        // Case variations should be caught
-        assert!(executor.validate_command("RM -rf /").is_err());
-        assert!(executor.validate_command("Rm -rf /").is_err());
-        assert!(executor.validate_command("rM -rf /").is_err());
-
-        // With extra spaces
-        assert!(executor.validate_command("rm  -rf  /").is_err());
-
-        // SUDO variations
-        assert!(executor.validate_command("SUDO apt-get install").is_err());
-        assert!(executor.validate_command("SuDo apt-get install").is_err());
-    }
-
-    #[test]
-    fn test_allowlist_exact_match() {
-        let config =
-            ExecConfig::new().with_allowed_commands(vec!["ls".to_string(), "cat".to_string()]);
-        let executor = CommandExecutor::new(config);
-
-        // Exact command names should work
-        assert!(executor.validate_command("ls -la").is_ok());
-        assert!(executor.validate_command("cat file.txt").is_ok());
-
-        // Similar but not exact should fail
-        assert!(executor.validate_command("lsof").is_err());
-        assert!(executor.validate_command("catch").is_err());
-    }
-
-    #[test]
-    fn test_default_blocked_patterns() {
-        let blocked = default_blocked_commands();
-
-        // Critical commands should be blocked
-        assert!(blocked.contains(&"rm".to_string()));
-        assert!(blocked.contains(&"sudo".to_string()));
-        assert!(blocked.contains(&"mkfs".to_string()));
-        assert!(blocked.contains(&"dd".to_string()));
-
-        // System modification
-        assert!(blocked.contains(&"reboot".to_string()));
-        assert!(blocked.contains(&"shutdown".to_string()));
-
-        // Package managers
-        assert!(blocked.contains(&"apt".to_string()));
-        assert!(blocked.contains(&"yum".to_string()));
-    }
-
-    #[test]
-    fn test_pipe_handling() {
-        let config = ExecConfig::default();
-        let executor = CommandExecutor::new(config);
-
-        // Single pipe should be logged but might be allowed
-        // This behavior depends on the security requirements
-        // For now, we test that double pipe is definitely blocked
-        assert!(executor.validate_command("ls || rm -rf /").is_err());
+        let config: ExecConfig = serde_saphyr::from_str("default_shell: /bin/sh\n").unwrap();
+        assert_eq!(config.timeout(), None);
+        assert!(config.blocked_commands.is_empty());
     }
 }

@@ -303,16 +303,14 @@ pub struct ShellConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// Command execution timeout in seconds.
+    /// The longest time that a command may take, in seconds.
     ///
-    /// Commands running longer than this will be terminated.
-    /// Set to 0 for no timeout.
+    /// A command that takes longer ends with all its programs, and the client
+    /// gets status 124. This does not hold for shells and transfers. A server
+    /// that several people share should have a value.
     ///
-    /// Default: 3600 (1 hour)
-    #[serde(
-        default = "default_command_timeout",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub command_timeout: u64,
 }
 
@@ -753,10 +751,6 @@ fn default_shell() -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
-fn default_command_timeout() -> u64 {
-    3600
-}
-
 fn default_true() -> bool {
     true
 }
@@ -819,7 +813,7 @@ impl Default for ShellConfig {
         Self {
             default: default_shell(),
             env: HashMap::new(),
-            command_timeout: default_command_timeout(),
+            command_timeout: 0,
         }
     }
 }
