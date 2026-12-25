@@ -1057,7 +1057,7 @@ For the order of the arguments of `symlink`, the server does as OpenSSH: the tar
 ### Security Features
 
 **Paths:**
-Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
+Rules are compared with paths on the host. With `sftp.root: /srv/data`, the file `/a.txt` of a client is `/srv/data/a.txt`. `..` and symbolic links are resolved before. If a path has links, the rules are applied to the path as given, to each step, and to the real path, and the strictest result holds: `deny`, then `log`, then `allow`. A path whose links make all of these together longer than 32 KiB is refused. So an `allow` rule with `default_action: deny` must match both the given and the real path. The links in `path_prefix` are resolved when the server starts.
 
 The file that was checked is the one that is used: no link is followed after the check. If a path cannot be checked, the operation is refused. The rename of a directory is the exception: what another program puts into it between the check and the rename is moved too.
 

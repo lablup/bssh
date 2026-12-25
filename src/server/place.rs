@@ -53,6 +53,11 @@ const MAX_LINKS: usize = 40;
 #[allow(clippy::unnecessary_cast)]
 const MAX_PATH: usize = libc::PATH_MAX as usize;
 
+/// The length of all names of one file together. Each open file keeps them, and
+/// the rules are for each of them, so many links in long paths would take much
+/// memory and time.
+const MAX_NAMES: usize = 32 * 1024;
+
 /// Opens a directory only to find something in it, which needs no right to read
 /// it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -474,6 +479,7 @@ impl Place {
             }
             let is_last = pending.is_empty();
             let directory = way.directory()?;
+        let mut length = 0;
             if has_other_names(way.path(), &name) {
                 return Err(Errno::EACCES.into());
             }
@@ -522,7 +528,8 @@ impl Place {
                 // with each link, which has no limit in the system.
                 let mut through = here;
                 through.extend(pending.iter().rev());
-                if is_too_long(&through) {
+                length += through.as_os_str().len();
+                if is_too_long(&through) || length > MAX_NAMES {
                     return Err(Errno::ENAMETOOLONG.into());
                 }
                 names.push(normalize_path(&through));
@@ -571,12 +578,12 @@ impl Place {
         })
     }
 
-    /// An entry of this directory, which is open.
-    pub(super) fn entry(&self, directory: &Arc<OwnedFd>, name: &OsStr) -> Self {
+    /// An entry of the directory with these names, which is open.
+    pub(super) fn entry(directory: OwnedFd, names: &Names, name: &OsStr) -> Self {
         Self {
-            directory: Directory::Open(Arc::clone(directory)),
+            directory: Directory::Open(Arc::new(directory)),
             name: name.to_os_string(),
-            names: self.names.join(Path::new(name)),
+            names: names.join(Path::new(name)),
         }
     }
 
@@ -888,7 +895,7 @@ mod tests {
         }
         let place = Place::find(&base.join("twice/new/file"), Last::Follow).unwrap();
         let names = ["twice/new/file", "to-b/c/new/file", "a/b/c/new/file"];
-        assert_eq!(place.names.all(), names.map(|name| base.join(name)));
+        assert!(place.names.all().eq(names.map(|name| base.join(name))));
         let root = Place::find(Path::new("/../.."), Last::Follow).unwrap();
         assert_eq!(root.names.path(), Path::new("/"));
         assert!(root.stat(Last::Follow).is_ok());
@@ -1094,7 +1101,8 @@ mod tests {
         std::fs::create_dir(base.join("data")).unwrap();
         if base.join("DATA").exists() {
             let place = Place::find(&base.join("DATA"), Last::Follow).unwrap();
-            assert_eq!(place.names.all(), [base.join("DATA"), base.join("data")]);
+            let names = [base.join("DATA"), base.join("data")];
+            assert!(place.names.all().eq(names));
         }
         let file = File::open("/etc/hosts").unwrap();
         let number = std::os::fd::AsRawFd::as_raw_fd(&file);
@@ -1171,6 +1179,29 @@ mod tests {
         for name in names {
             let next = open_at(
                 way.directory().unwrap().as_fd(),
+    /// Each link on the way to a file gives it one more name.
+    #[test]
+    fn all_names_together_have_a_limit() {
+        let (_guard, base) = directory();
+        let mut long = base.clone();
+        while long.as_os_str().len() < MAX_PATH - 300 {
+            long.push("d".repeat(200));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        for number in 1..MAX_LINKS {
+            let link = long.join(format!("link-{number}"));
+            symlink(format!("link-{}", number - 1), link).unwrap();
+        }
+        std::fs::write(long.join("link-0"), "").unwrap();
+        let find = |number| {
+            let place = Place::find(&long.join(format!("link-{number}")), Last::Follow);
+            let count = place.map(|place| place.names.all().count());
+            count.map_err(|error| error.raw_os_error())
+        };
+        assert_eq!(find(5), Ok(6));
+        assert_eq!(find(MAX_LINKS - 1), Err(Some(libc::ENAMETOOLONG)));
+    }
+
                 OsStr::new(name),
                 way.flags,
             );

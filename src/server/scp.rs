@@ -61,7 +61,6 @@ use std::ffi::OsStr;
 use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Buf as _, Bytes};
@@ -74,6 +73,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attributes::{Changed, Changes};
 use super::confine::resolve_inside;
+use super::filter::gate::Names;
 use super::filter::{Operation, TransferGate};
 use super::place::{
     Area, Entry, Last, Listing, Place, Problem, blocking, is_too_long, is_type, regular_size,
@@ -212,7 +212,7 @@ struct Entered {
 
 /// A directory that is sent to the client, and what is left of it.
 struct Sent {
-    place: Place,
+    names: Names,
     target: Target,
     /// The device and the number of the directory.
     id: (libc::dev_t, libc::ino_t),
@@ -1343,8 +1343,8 @@ impl ScpHandler {
                 continue;
             };
             let target = last.target.join(&name);
-            let directory = Arc::new(last.listing.as_fd().try_clone_to_owned()?);
-            let entry = last.place.entry(&directory, &name);
+            let directory = last.listing.as_fd().try_clone_to_owned()?;
+            let entry = Place::entry(directory, &last.names, &name);
             sent.push(last);
             let kind = match stat {
                 Ok(stat) if is_type(&stat, SFlag::S_IFLNK) => {
@@ -1421,25 +1421,26 @@ impl ScpHandler {
             gate.check(Operation::ListDir, &place.names, None)?;
             let listing = Listing::new(place.open_directory()?)?;
             let stat = fstat(&listing)?;
-            Ok((place, listing, stat))
+            // The place keeps the directory open that this one is in.
+            Ok((place.names, listing, stat))
         });
-        let (place, listing, stat) = match opened.await {
+        let (names, listing, stat) = match opened.await {
             Ok(opened) => opened,
             Err(problem) => {
                 return self.report(output, &target.shown, &problem).await;
             }
         };
-        let path = place.names.path();
+        let path = names.path();
 
         tracing::debug!(
             user = %self.user_info.username,
             path = %path.display(),
             "Sending directory"
         );
-        let names = (&*target.shown, path);
-        if self.announce(output, 'D', &stat, 0, names, input).await? {
+        let shown = (&*target.shown, path);
+        if self.announce(output, 'D', &stat, 0, shown, input).await? {
             sent.push(Sent {
-                place,
+                names,
                 target,
                 id: id(&stat),
                 listing,
