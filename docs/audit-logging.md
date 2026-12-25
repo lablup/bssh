@@ -52,7 +52,7 @@ audit:
 | `type: logstash`, `host`, `port` | A TCP input of Logstash | required |
 | `type: logstash`, `tls` | Encrypt the connection | `false` |
 
-The server does not start if a setting is wrong or if the file cannot be opened. `bssh-server check-config` finds the same problems and does not create the file.
+The server does not start if a setting is wrong or if the file cannot be opened. `bssh-server check-config` finds the same problems and does not create the file. It also shows where the events go, and so does the log of the server at the start with `-v`.
 
 ### Multiple Exporters
 
@@ -83,19 +83,19 @@ audit:
 | Event | Meaning | Fields besides the common ones |
 |-------|---------|--------------------------------|
 | `auth_success` | A login | `method`, `key` |
-| `auth_failure` | A login was refused. `denied` means for another reason than the credentials, such as a limit of connections | `method`, `key`, `details` |
+| `auth_failure` | A login was refused. `denied` means for another reason than the credentials: a limit of connections, a method that is disabled, a certificate, or no login in time. See [Refused Logins](#refused-logins) | `method`, `key`, `details` |
 | `auth_rate_limited` | A login was refused without a check, because of a ban or too many attempts | `method`, `key`, `details` |
 | `session_start` | The connection has a login | |
 | `session_end` | The end of this connection, and why | `duration_ms`, `details` |
 | `command_started` | A command, or an SCP transfer, was started | `command` |
-| `command_executed` | It has ended. `failure` is an exit status other than 0, and `error` means that the server ended it or could not start it | `command`, `exit_status`, `signal`, `duration_ms`, `details` |
+| `command_executed` | It has ended. `failure` is an exit status other than 0, and `error` means that the server ended it or could not start it. The latter has no `command_started`. `details` says if the client had left before the end | `command`, `exit_status`, `signal`, `duration_ms`, `details` |
 | `command_blocked` | SFTP, SCP or another subsystem was refused, because it is disabled or does not exist | `command`, `details` |
 | `shell_started`, `shell_ended` | The same for a shell. What is typed in it is not recorded | as for commands |
 | `file_open_read`, `file_open_write` | A file was opened, or could not be | `path`, `details` |
-| `file_uploaded`, `file_downloaded` | The end of a transfer, with its result and the bytes that were written or read | `path`, `bytes`, `details` |
+| `file_uploaded`, `file_downloaded` | The end of a transfer, with its result and the bytes that were written or read. See [Bytes and Results of Transfers](#bytes-and-results-of-transfers) | `path`, `bytes`, `details` |
 | `file_close` | The file was closed, after a transfer of any result | `path` |
 | `file_deleted`, `directory_created`, `directory_deleted`, `directory_listed` | One operation | `path`, `details` |
-| `file_renamed` | A file or directory was moved. This may replace another one (`posix-rename@openssh.com`), or fails for that reason (`rename`) | `path`, `dest_path`, `details` |
+| `file_renamed` | A file or directory was moved. This may replace another one (`posix-rename@openssh.com`), which `details` says, or fails for that reason (`rename`) | `path`, `dest_path`, `details` |
 | `link_created` | A symbolic link was created. `dest_path` is its target | `path`, `dest_path`, `details` |
 | `attributes_changed` | The size, permissions, times or owner were changed, or one of them could not be | `path`, `details` |
 | `transfer_denied` | The filter refused an operation | `path`, `dest_path`, `operation`, `rule` |
@@ -109,9 +109,25 @@ An operation has one event with its result. A transfer has three: when the file 
 
 A connection that ends before a file is closed is a failed transfer. A file that was opened for reading and writing has `file_open_write`, `file_uploaded`, and `file_downloaded` if something was read.
 
-These are not recorded: questions about attributes (`stat`), links and paths, each part of a transfer, the question of a client for login methods, connections that end without an attempt to log in, terminals and window sizes, variables that a client asks to set, and what a user does in a shell or a program does. The names `file_read` and `file_write` are reserved.
+These are not recorded: questions about attributes (`stat`), links and paths, each part of a transfer, the question of a client for login methods, connections that the client ends without an attempt to log in, the start of SFTP itself, channels that are refused because a connection has too many of them, requests to forward ports, an agent or X11 (the server refuses all of them), terminals and window sizes, variables that a client asks to set, and what a user does in a shell or a program does. The names `file_read` and `file_write` are reserved.
 
-An address that is refused again and again makes one event for its first connection, and then one per minute with the number of further ones.
+The end of a program can come after the `session_end` of its connection, because the server ends the programs of a client that has left.
+
+### Refused Logins
+
+- A public key without a valid signature is an `auth_failure` too. Clients offer their keys first and sign with one that the server accepts, so a connection has at most one event for all keys that it only offered, with the last of them in `key` and their number in `details`.
+- A connection that has no login after `server.timeout` has an event with the result `denied` and an empty `user`.
+- When the server has too many connections, each connection has one event.
+- Connections that are refused before they can log in have the event `ip_blocked`. This also happens if the system has no file descriptors or processes left for them.
+
+### Bytes and Results of Transfers
+
+- `bytes` counts what was written to or read from the file, also after an error in the middle. Parts that a client transfers twice count twice, so the number can be larger than the file.
+- A download is a success with a note in `details` if the client did not read the whole file.
+- An upload to a file that exists replaces its content, as `scp` and `sftp` do. This has no event of its own.
+- An upload is a failure if the file system reports an error for a write or when the file is closed. The server does not ask the system to write its data to the disk, so a power failure can still lose what a client has sent.
+
+An address that is refused again and again makes one event for its first connection, and then one per minute with the number of further ones. Each reason has its own events.
 
 ### Event Structure
 
@@ -146,7 +162,7 @@ The `timestamp` field is an RFC 3339 UTC string with a `Z` suffix. It carries 0,
 
 ### Names and Commands of Clients
 
-Clients choose names, paths and commands, so these are escaped before they are written as JSON: a backslash is `\\`, a line break `\n`, another control character or a byte that is not UTF-8 `\x1b`, and an invisible character or one that changes the direction of text `\u{202e}`. No text can look like the end of a record or like another text, and `jq -r` prints it on one line. SFTP paths that are not UTF-8 have the replacement character U+FFFD in place of such bytes, because the server handles them that way.
+Clients choose names, paths and commands, so these are escaped before they are written as JSON: a backslash is `\\`, a line break `\n`, another control character or a byte that is not UTF-8 `\x1b`, and an invisible character, a space other than the usual one, or a character that changes the direction of text `\u{202e}`. This includes the joiners in some emoji and in names of some languages. No text can look like the end of a record, two different texts are never written in the same way, and `jq -r` prints each on one line. Letters of different alphabets that look alike are not changed. SFTP paths that are not UTF-8 have the replacement character U+FFFD in place of such bytes, because the server handles them that way.
 
 A name is cut after 1024 bytes, a path after 4096 and a command after 8192. The end is then `\[N more bytes]`, which no client can write itself.
 
@@ -171,9 +187,11 @@ audit:
 {"id":"...","timestamp":"2026-01-24T12:00:01Z","event_type":"command_executed",...}
 ```
 
-The file is created with mode 0600, and its directory with 0700. A file that exists keeps its mode, and the start warns if other users have access. The path must not be a symbolic link or anything else than a regular file.
+The file is created with mode 0600, and its directory with 0700. A file that exists keeps its mode, and the start warns if other users have access. It also warns if the file belongs to another user, or if others can write to its directory, because they could put another file in its place. The path must not be a symbolic link or anything else than a regular file.
 
-Several servers can write to the same file on a local disk. Each record is written as a whole. If a server was killed while it wrote, or the disk was full, the next record begins on a new line.
+Several servers can write to the same file on a local disk. Each record is written as a whole. If a server was killed while it wrote, or the disk was full, the next record begins on a new line. The servers lock the file while they write. If another program keeps a lock on it for longer than a second, they write without one.
+
+The server asks the system to write the records to the disk (`fsync`) only at its end, so a power failure can lose the last seconds.
 
 **File Rotation:**
 
@@ -193,11 +211,13 @@ The server has no rotation of its own. When the file is moved or removed, the se
 }
 ```
 
+With `copytruncate`, events that are written between the copy and the end of the old content are lost. The server does not notice that.
+
 ### OpenTelemetry Exporter
 
 Sends events to an OpenTelemetry Collector via OTLP/gRPC, as log records. `event.type`, `result` and the other names have the same spelling as in a file. The attributes are `event.id`, `event.type`, `session.id`, `user.name`, `result`, `client.ip`, `file.path`, `file.dest_path`, `file.bytes`, `protocol`, `details`, `method`, `key`, `command`, `exit_status`, `signal`, `operation`, `rule` and `duration_ms`.
 
-With `https`, the certificate of the collector must be valid for the host of `endpoint` and signed by an authority that the system trusts. For an authority of your own, add it to the system, or start the server with `SSL_CERT_FILE` set to a file with its certificate. With `http` to another host, everybody on the way can read and change the events, and the start warns about it.
+With `https`, the certificate of the collector must be valid for the host of `endpoint` and signed by an authority that the system trusts. For an authority of your own, add it to the system, or start the server with `SSL_CERT_FILE` set to a file with its certificate. With `http` to another host, everybody on the way can read and change the events, and the start warns about it. The server sends only log records, no metrics and no traces.
 
 ```yaml
 audit:
@@ -222,12 +242,6 @@ processors:
     send_batch_size: 100
 
 exporters:
-  # Export to Jaeger
-  jaeger:
-    endpoint: jaeger:14250
-    tls:
-      insecure: true
-
   # Export to Elasticsearch
   elasticsearch:
     endpoints: ["https://elasticsearch:9200"]
@@ -310,7 +324,7 @@ Sessions never wait for the audit log. Each exporter has a queue of its own with
 - **At the start**, a file that cannot be opened is an error, and the server does not run. A collector that does not answer is a warning, because it may start later than the server.
 - **Later**, when a disk is full or a collector is away, the server goes on. It says so once in its own log, keeps the events in the queue, and tries again after a quarter of a second, then after longer times up to 30 seconds. When it works again, the server says that too.
 - **When the queue is full**, new events are lost and counted. The log of the server says once that this begins. After that, an event `events_lost` has the number, and so has the log of the server.
-- **At the end** of the server with SIGTERM, it writes what is waiting for up to 5 seconds, so that it still ends within about 10 seconds. The log of the server has the number of events that were not written. After a crash or SIGKILL, events that were waiting are lost without a number.
+- **At the end** of the server with SIGTERM, it writes what is waiting for up to 5 seconds, and for a shorter time if its sessions needed long for their end, so that it is gone within 10 seconds, which is what `docker stop` allows. The log of the server has the number of events that were not written. After a crash or SIGKILL, events that were waiting are lost without a number.
 
 If the server must not run without an audit log, watch its own log for `audit events` and stop it.
 
@@ -386,32 +400,50 @@ grep '"event_type":"ip_blocked"' /var/log/bssh/audit.log | \
 
 ## Integration Examples
 
-### Grafana Dashboard
+### Alerts from Metrics
 
-Create alerts for security events:
+The server has no metrics of its own. The `count` connector of the OpenTelemetry Collector (in the contrib distribution) makes them from the events:
 
 ```yaml
-# Grafana alert rule
+# otel-collector-config.yaml
+connectors:
+  count:
+    logs:
+      bssh_auth_failures:
+        description: Refused logins
+        conditions:
+          - 'attributes["event.type"] == "auth_failure"'
+      bssh_ip_blocked:
+        description: Banned and refused addresses
+        conditions:
+          - 'attributes["event.type"] == "ip_blocked"'
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [count]
+    metrics:
+      receivers: [count]
+      exporters: [prometheus]
+```
+
+An alert rule for them, with the names that the exporter for Prometheus gives to counters:
+
+```yaml
 groups:
   - name: bssh-security
     rules:
-      - alert: Highauth_failureRate
-        expr: |
-          sum(rate(bssh_auth_failures_total[5m])) > 10
-        for: 5m
+      - alert: HighAuthFailureRate
+        expr: sum(increase(bssh_auth_failures_total[5m])) > 10
         labels:
           severity: warning
         annotations:
-          summary: High authentication failure rate
-
-      - alert: IPBlocked
-        expr: |
-          increase(bssh_ip_blocked_total[1m]) > 0
-        for: 0m
-        labels:
-          severity: info
-        annotations:
-          summary: IP address blocked due to failed auth attempts
+          summary: Many refused logins
 ```
 
 ### SIEM Integration
@@ -444,10 +476,12 @@ exporters:
 
 **Automatic IP Blocking with fail2ban:**
 
+The server bans addresses itself (`security.max_auth_attempts`). With fail2ban, other services of the host can use the same bans. Only the result `failure` is about wrong credentials. `denied` also happens to users who are allowed to log in.
+
 ```ini
 # /etc/fail2ban/filter.d/bssh.conf
 [Definition]
-failregex = "event_type":"auth_failure","session_id":"[^"]*","user":"(?:[^"\\]|\\.)*","client_ip":"<HOST>"
+failregex = "event_type":"auth_failure","session_id":"[^"]*","user":"(?:[^"\\]|\\.)*","client_ip":"<HOST>",.*"result":"failure"
 ignoreregex =
 
 # /etc/fail2ban/jail.d/bssh.conf

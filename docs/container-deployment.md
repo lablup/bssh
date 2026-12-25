@@ -566,9 +566,7 @@ audit:
       endpoint: http://otel-collector:4317
 ```
 
-### Prometheus Metrics (via OTEL)
-
-Configure OpenTelemetry Collector to export metrics to Prometheus:
+The server sends log records, so the collector needs a pipeline for `logs`:
 
 ```yaml
 # otel-config.yaml
@@ -579,15 +577,17 @@ receivers:
         endpoint: 0.0.0.0:4317
 
 exporters:
-  prometheus:
-    endpoint: 0.0.0.0:8889
+  debug:
+    verbosity: detailed
 
 service:
   pipelines:
-    metrics:
+    logs:
       receivers: [otlp]
-      exporters: [prometheus]
+      exporters: [debug]
 ```
+
+The server has no metrics. The collector can count events for Prometheus, see [Alerts from Metrics](./audit-logging.md#alerts-from-metrics).
 
 ## See Also
 

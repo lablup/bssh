@@ -337,12 +337,14 @@ certificates of the system, or those in the file that the environment variable
 \fBSSL_CERT_FILE\fR names.
 .IP
 Commands are recorded as the client gave them, and can contain passwords. The
-file is created with mode 0600 and must not be a symbolic link. When it is moved, the
+file is created with mode 0600 and must not be a symbolic link. The start warns if
+other users have access to it or can write to its directory. When it is moved, the
 server creates a new one, so a program such as \fBlogrotate\fR(8) needs no signal.
 .IP
 The server does not start if it cannot open the file. If events cannot be written
 later, sessions go on, and the events wait in a queue. When that is full, further ones
 are lost, and the log of the server and an event \fBevents_lost\fR have their number.
+At its end, the server writes the events that wait for up to 5 seconds.
 On SIGTERM, the server writes the waiting events for up to 5 seconds.
 .TP
 .B security

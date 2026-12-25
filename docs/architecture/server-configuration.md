@@ -468,7 +468,7 @@ Settings that are valid and have no effect are warnings in the log. `bssh-server
 
 - A setting in the configuration file or in `users_file` that does not exist, for example because of a typing error
 - With `filter.enabled: true`, a rule without a condition, with a pattern, path, extension, directory, size or composite that is wrong or could never match, or with an unknown operation
-- With `audit.enabled: true`: no exporter, a file that cannot be opened or is a symbolic link, the same file twice, an `endpoint` that is not `http://HOST:PORT` or `https://HOST:PORT`, a `host` or `port` that cannot be right, and `tls: true` on a system without root certificates
+- With `audit.enabled: true`: no exporter, a file that cannot be opened or is a symbolic link, the same file twice, an `endpoint` that is not `http://HOST:PORT` or `https://HOST:PORT`, a `host` or `port` that cannot be right, and an `https` endpoint or `tls: true` on a system without root certificates
 - An environment variable of the server, such as `BSSH_PORT`, with a value that is wrong or not UTF-8
 
 An error in the YAML has the line, the column and the key, but not the text of the file, which may have a password hash or a token there.
@@ -496,7 +496,7 @@ Users and files:
 ### Warnings
 
 - With `filter.enabled: true`: what the filter cannot cover, a filter without rules, and the action `log` without an audit log, which writes only to the log of the server
-- An audit log that other users have access to, and events that are sent to another host without encryption
+- An audit log that other users have access to, own, or can replace, and events that are sent to another host without encryption
 - Settings of something that is disabled: `filter` rules, `audit` exporters, `auth.publickey` or passwords without their method, the roots of SFTP and SCP
 - `HOME`, `USER`, `LOGNAME` or `SHELL` in an environment
 - Channel sizes that are out of range, and a `required_rsa_size` below 1024, with the value that is used instead
