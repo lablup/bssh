@@ -32,7 +32,7 @@ use futures::task::AtomicWaker;
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg, ChannelReadHalf};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -1532,45 +1532,63 @@ async fn settled(count: impl Fn() -> usize) {
     .await;
 }
 
-/// Clients such as the one of russh do not read while they write. The server
-/// does not wait for such a client to read its output first.
-#[tokio::test(flavor = "multi_thread")]
-async fn both_sides_can_send_much_at_once() {
-    // Less than the window of the server, and in all more than the buffers of a
-    // connection hold.
-    const SENT: usize = 8_000_000;
-    // Twice the window of the client.
-    const PRINTED: usize = 4_000_000;
+/// More than the buffers of a connection hold, in four channels.
+const PRINTED: usize = 4_000_000;
+
+/// The script `print` for [`fill`].
+fn printing_files() -> Files {
     let files = Files::new();
     let print = format!("echo ready\nread line\nhead -c {PRINTED} /dev/zero");
     files.script("home/print", &print);
-    let server = Server::start_with(files, json!({}));
+    files
+}
+
+async fn connect_gated(server: &Server) -> (Client, Arc<Gate>) {
     let stream = TcpStream::connect(server.address).await.unwrap();
     let gate = Arc::new(Gate::default());
     let stream = Gated {
         stream,
         gate: Arc::clone(&gate),
     };
-    let client = connect_over(stream, &server, USER).await;
-    let (mut printers, mut counters) = (Vec::new(), Vec::new());
+    (connect_over(stream, server, USER).await, gate)
+}
+
+type Halves = (ChannelReadHalf, ChannelWriteHalf<Msg>);
+
+/// Start programs, close the gate, and let their output fill the connection.
+async fn fill(client: &Client, gate: &Gate) -> Vec<Halves> {
+    let mut printers = Vec::new();
     for _ in 0..4 {
-        let mut printer = start(&client, false, "./print").await.split();
+        let mut printer = start(client, false, "./print").await.split();
         assert_eq!(output_of(&mut printer.0).await.unwrap(), "ready\n");
         printers.push(printer);
     }
-    for _ in 0..2 {
-        let mut counter = start(&client, false, "echo ready; wc -c").await.split();
-        assert_eq!(output_of(&mut counter.0).await.unwrap(), "ready\n");
-        counters.push(counter);
-    }
-
-    // The output fills the connection.
     gate.close();
     for (_, writer) in &printers {
         writer.data_bytes(&b"\n"[..]).await.unwrap();
     }
     // Nothing tells when, and too early makes only the test weaker.
     tokio::time::sleep(Duration::from_secs(1)).await;
+    printers
+}
+
+/// Clients such as the one of russh do not read while they write. The server
+/// does not wait for such a client to read its output first.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_can_send_much_at_once() {
+    // Less than the window of the server, and twice of it is more than the
+    // buffers of a connection hold.
+    const SENT: usize = 8_000_000;
+    let server = Server::start_with(printing_files(), json!({}));
+    let (client, gate) = connect_gated(&server).await;
+    let mut counters = Vec::new();
+    for _ in 0..2 {
+        let mut counter = start(&client, false, "echo ready; wc -c").await.split();
+        assert_eq!(output_of(&mut counter.0).await.unwrap(), "ready\n");
+        counters.push(counter);
+    }
+    let printers = fill(&client, &gate).await;
+
     // The same with the input. The client is in the middle of a write then.
     let before = gate.written.load(Ordering::SeqCst);
     let mut readers = Vec::new();
@@ -1595,6 +1613,26 @@ async fn both_sides_can_send_much_at_once() {
         }
         assert_eq!(count, PRINTED);
     }
+}
+
+/// The server does not keep all that such a client sends, and ends its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_nothing_cannot_fill_the_memory() {
+    // Far more than the server keeps with these windows, and the buffers hold.
+    const MANY: usize = 60_000_000;
+    let settings = json!({ "server": { "window_size": 65536, "keepalive_interval": 1 } });
+    let server = Server::start_with(printing_files(), settings);
+    let (client, gate) = connect_gated(&server).await;
+    let _printers = fill(&client, &gate).await;
+    let before = gate.written.load(Ordering::SeqCst);
+    within("the end of the connection", async {
+        // They take no part of a window.
+        while client.send_keepalive(false).await.is_ok() {
+            let sent = gate.written.load(Ordering::SeqCst) - before;
+            assert!(sent < MANY, "the server takes everything");
+        }
+    })
+    .await;
 }
 
 /// A program in the background that goes on printing to the terminal does not keep
