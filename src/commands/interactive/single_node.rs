@@ -41,6 +41,12 @@ impl InteractiveCommand {
                 // Show what comes soon.
                 let output = tokio::select! {
                     () = interrupted() => break,
+                    () = lines.ctrl_c() => {
+                        session.interrupt().await;
+                        // The terminal has shown the key.
+                        crate::outln!("");
+                        continue;
+                    }
                     output = session.read_output() => output?,
                 };
                 if let Some(output) = output {
@@ -68,6 +74,8 @@ impl InteractiveCommand {
             let line = match line {
                 Ok(line) => line,
                 Err(ReadlineError::Interrupted) => {
+                    // As with several hosts.
+                    session.interrupt().await;
                     crate::outln!("^C");
                     continue;
                 }
@@ -91,6 +99,10 @@ impl InteractiveCommand {
             while session.is_connected {
                 tokio::select! {
                     () = interrupted() => break,
+                    () = lines.ctrl_c() => {
+                        session.interrupt().await;
+                        crate::outln!("");
+                    }
                     sent = &mut sending => {
                         if let Err(error) = sent {
                             // The shell has ended, which its output tells.

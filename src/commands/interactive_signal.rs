@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::signal;
 use tracing::{debug, info};
 
+use super::interactive_key;
 use crate::diagnosticln as eprintln;
 
 /// Global flag for interrupt signal
@@ -69,16 +70,22 @@ pub fn setup_signal_handlers() -> Result<Arc<AtomicBool>> {
     let shutdown_clone = Arc::clone(&shutdown);
 
     if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::spawn(async move {
-            match signal::ctrl_c().await {
-                Ok(()) => {
-                    info!("Received Ctrl+C signal");
-                    INTERRUPTED.store(true, Ordering::Relaxed);
-                    shutdown_clone.store(true, Ordering::Relaxed);
-                }
-                Err(e) => debug!("Failed to install Ctrl-C handler: {}", e),
+        interactive_key::prepare();
+        match signal::unix::signal(signal::unix::SignalKind::interrupt()) {
+            Ok(mut interrupts) => {
+                tokio::spawn(async move {
+                    while interrupts.recv().await.is_some() {
+                        if !interactive_key::is_key() {
+                            info!("Received SIGINT");
+                            INTERRUPTED.store(true, Ordering::Relaxed);
+                            shutdown_clone.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
             }
-        });
+            Err(error) => debug!("Failed to listen for SIGINT: {error}"),
+        }
     } else {
         debug!("No tokio runtime active; Ctrl-C handler not installed");
     }

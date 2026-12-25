@@ -295,7 +295,7 @@ impl CtrlC {
             diagnostics::hold_writers();
             return;
         }
-        if self.has_one_host {
+        if self.has_one_host && !self.batch {
             jobs.abort();
             (self.terminate)()
         }

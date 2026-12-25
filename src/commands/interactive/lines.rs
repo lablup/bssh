@@ -28,9 +28,10 @@ use nix::sys::termios::{
 use rustyline::DefaultEditor;
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use rustyline::{Cmd, KeyEvent, Modifiers};
 use tokio::sync::mpsc;
 
+use crate::commands::interactive_key::CtrlCKey;
 use crate::utils::stdout::print_bytes;
 
 /// The output of the remote shells. It waits while a user types a line at the
@@ -74,18 +75,13 @@ impl Screen {
     }
 }
 
-/// Let Ctrl+C send SIGQUIT, because SIGINT from another program ends the session.
-/// `rustyline` has a mode of its own, and returns to this one.
-fn listen_for_ctrl_c(mode: &Termios) -> Result<Signal> {
-    let keys = signal(SignalKind::quit()).context("Cannot listen for Ctrl+C")?;
+/// `rustyline` has a mode of its own, and returns to the one that this sets.
+fn listen_for_ctrl_c(mode: &Termios) -> Result<CtrlCKey> {
     let mut mode = mode.clone();
-    let [interrupt, quit] = [ControlChar::VINTR, ControlChar::VQUIT];
-    let characters = &mut mode.control_chars;
-    characters[quit as usize] = characters[interrupt as usize];
-    characters[interrupt as usize] = nix::libc::_POSIX_VDISABLE;
+    let key = CtrlCKey::listen(&mut mode)?;
     tcsetattr(std::io::stdin(), SetArg::TCSANOW, &mode)
         .context("Cannot set the mode of the terminal")?;
-    Ok(keys)
+    Ok(key)
 }
 
 enum Request {
@@ -101,7 +97,7 @@ pub(super) struct LineReader {
     lines: mpsc::UnboundedReceiver<Result<String, ReadlineError>>,
     thread: JoinHandle<()>,
     /// Ctrl+C while no line is read.
-    keys: Option<Signal>,
+    key: Option<CtrlCKey>,
     /// The thread waits for a line.
     is_reading: bool,
     /// The mode of the terminal that the lines come from.
@@ -120,7 +116,15 @@ impl LineReader {
         let input = std::io::stdin();
         let mode = input.is_terminal().then(|| tcgetattr(input)).transpose();
         let mode = mode.context("Cannot read the mode of the terminal")?;
-        let keys = mode.as_ref().map(listen_for_ctrl_c).transpose()?;
+        if let Some(mode) = &mode {
+            // `rustyline` asks the terminal for it, which may have none now.
+            let key = mode.control_chars[ControlChar::VINTR as usize];
+            if key != nix::libc::_POSIX_VDISABLE {
+                let key = KeyEvent::new(char::from(key), Modifiers::NONE);
+                editor.bind_sequence(key, Cmd::Interrupt);
+            }
+        }
+        let key = mode.as_ref().map(listen_for_ctrl_c).transpose()?;
         let (requests, waiting) = thread_mpsc::channel();
         let (found, lines) = mpsc::unbounded_channel();
         let read = move || {
@@ -143,7 +147,7 @@ impl LineReader {
             requests,
             lines,
             thread: thread.spawn(read)?,
-            keys,
+            key,
             is_reading: false,
             mode,
             screen: Screen::default(),
@@ -184,10 +188,8 @@ impl LineReader {
     /// Wait for Ctrl+C at the terminal. While a line is read, [`Self::next`] returns
     /// it as an error instead.
     pub async fn ctrl_c(&mut self) {
-        match &mut self.keys {
-            Some(keys) => {
-                keys.recv().await;
-            }
+        match &mut self.key {
+            Some(key) => key.pressed().await,
             None => std::future::pending().await,
         }
     }

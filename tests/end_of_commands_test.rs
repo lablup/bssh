@@ -490,3 +490,52 @@ async fn ctrl_c_in_interactive_does_not_concern_inactive_hosts() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(fs::read_to_string(done).unwrap(), "done\n", "{output}");
 }
+
+/// Without a remote terminal, one host gets whole lines as well. The output never
+/// pauses here, so there is no prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_with_one_host_and_whole_lines() {
+    let Some(site) = Site::new() else { return };
+    let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+    client.args(["-T", "-H", "good", "interactive"]);
+    // The line editor starts. The prompt itself is empty.
+    const PROMPT: &str = "\x1b[?2004h";
+    let replies = [
+        ("quit.", "while echo o''ut; do sleep 0.02; done\n"),
+        ("\nout", "\x03"),
+        (PROMPT, "sleep 300 && echo n''ever\n"),
+        (PROMPT, "\x03"),
+        (PROMPT, "echo l''ast\n"),
+        ("\nlast", ""),
+        (PROMPT, "exit 3\n"),
+    ];
+    let replies = replies.map(|(question, reply)| (question, Reply::Type(reply)));
+    let output = site
+        .work
+        .run_program_in_shell(terminal::RUN_CLIENT, client, replies.into())
+        .await;
+    assert!(output.contains("status=3\r\n"), "{output}");
+    assert!(!output.contains("\nnever"), "{output}");
+    assert!(output.contains("intr = ^C"), "{output}");
+}
+
+/// Another program means the session, not the remote commands.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_from_outside_ends_an_interactive_session_at_a_terminal() {
+    let Some(site) = Site::new() else { return };
+    for (hosts, options) in [("good,good2", &[][..]), ("good", &["-T"])] {
+        let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+        client.args(options).args(["-H", hosts, "interactive"]);
+        let replies = vec![
+            ("\x1b[?2004h", Reply::Type("echo st''arted; sleep 30\n")),
+            ("started", Reply::Signal(nix::sys::signal::Signal::SIGINT)),
+        ];
+        let output = site
+            .work
+            .run_program_in_shell(terminal::RUN_CLIENT, client, replies)
+            .await;
+        assert!(output.contains("status=130\r\n"), "{output}");
+        assert!(output.contains("intr = ^C"), "{output}");
+        assert!(echoes(&output), "{output}");
+    }
+}
