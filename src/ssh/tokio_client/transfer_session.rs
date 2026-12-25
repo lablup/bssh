@@ -44,6 +44,9 @@ const ALIVE_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// The largest answer. On a slow connection, its parts count as they come.
+const MAX_ANSWER: u64 = 256 << 10;
+
 /// How long a step may take without an answer for it, or [`MIN_PROGRESS`], from a server
 /// that is there. A busy disk can take minutes for one request.
 const STEP_LIMIT: Duration = if cfg!(test) {
@@ -314,19 +317,24 @@ async fn while_answered<T, A: Future<Output = bool>>(
 ) -> Result<T, NoAnswer> {
     let mut work = std::pin::pin!(work);
     let mut seen = received.load(Ordering::Relaxed);
-    let (mut done, mut since) = (progress(), Instant::now());
+    // What the complete answers have brought, and all that was there by then.
+    let mut complete = (progress(), seen);
+    let (mut done, mut since) = (complete.0, Instant::now());
     loop {
         if let Ok(output) = tokio::time::timeout(QUIET, &mut work).await {
             return Ok(output);
         }
-        let now = progress();
-        if now - done >= MIN_PROGRESS {
-            (done, since) = (now, Instant::now());
+        let now = received.load(Ordering::Relaxed);
+        if progress() != complete.0 {
+            complete = (progress(), now);
+        }
+        let part = (now - complete.1).min(MAX_ANSWER);
+        if complete.0 + part >= done + MIN_PROGRESS {
+            (done, since) = (complete.0 + part, Instant::now());
         }
         if since.elapsed() >= limit() {
             return Err(NoAnswer::ToStep);
         }
-        let now = received.load(Ordering::Relaxed);
         if now != seen {
             seen = now;
             continue;

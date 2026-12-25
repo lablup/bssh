@@ -92,7 +92,15 @@ async fn a_slow_connection_is_no_reason_to_give_up() {
         150_000,
         3_500_000,
     );
-    tokio::join!(download, upload);
+    // Many hosts may share a connection. One large request would need longer than the
+    // server has for an answer.
+    let slowest = run(
+        &["-H", "a", "upload", "large", "/copy"],
+        "remote/copy",
+        4_500,
+        240_000,
+    );
+    tokio::join!(download, upload, slowest);
 }
 
 #[tokio::test(flavor = "multi_thread")]

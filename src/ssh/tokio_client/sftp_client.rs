@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::Config;
@@ -42,12 +42,14 @@ pub(crate) const MAX_DIRECTORY_SIZE: usize = if cfg!(test) { 1 << 20 } else { 25
 /// How many parts of a file may wait for the one before them. A server that answers
 /// each request with a few bytes, but not the first one, would fill the memory.
 const MAX_WAITING_PARTS: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
-/// How much of a file may be asked for before the part that is written next. All of
-/// it can be in memory if the local disk is slow. The SSH channel lets the server send
-/// half of this at a time, so more would not make a transfer faster.
-const MAX_READ_AHEAD: u64 = 4 << 20;
+/// How much of a file may be on its way at once. All of it can be in memory if the
+/// server or the local disk is slow. The SSH channel lets a side send half of this at a
+/// time, so more would hardly make a transfer faster.
+const MAX_AHEAD: u64 = 4 << 20;
 /// The smallest request for data after a server gave less than it was asked for.
 const MIN_READ_LENGTH: usize = 32 << 10;
+/// How much of a file the first requests of an upload carry.
+const FIRST_WRITE_LENGTH: usize = 32 << 10;
 /// What a server has to do in a certain time to count as busy. This is less than one
 /// usual request for the content of a file.
 pub(super) const MIN_PROGRESS: u64 = 32 << 10;
@@ -598,10 +600,15 @@ impl RemoteFile {
     /// [`RawSftpSession::write_nowait`], so the data is copied once, into the
     /// outgoing frame. A slice longer than one request is split.
     ///
-    /// At most `max_inflight` acknowledgements are outstanding. When the window
-    /// is full the oldest one is awaited before the reader is polled again,
-    /// so a slow server throttles the upload instead of letting requests pile
-    /// up. The first failed acknowledgement, in request order, is returned.
+    /// At most `max_inflight` acknowledgements for [`MAX_AHEAD`] bytes are
+    /// outstanding. When the window is full the oldest one is awaited before the
+    /// reader is polled again, so a slow server throttles the upload instead of
+    /// letting requests pile up.
+    ///
+    /// A request holds what the server takes in about a second. The answers show
+    /// that it is there, and would be too rare on a slow connection otherwise.
+    ///
+    /// The first failed acknowledgement, in request order, is returned.
     pub async fn write_all_pipelined_buf<R>(
         &mut self,
         reader: &mut R,
@@ -616,18 +623,24 @@ impl RemoteFile {
             ));
         }
 
-        let chunk_size = self.effective_write_len()?;
+        let largest = self.effective_write_len()?;
+        let mut chunk_size = largest.min(FIRST_WRITE_LENGTH);
 
+        let start = Instant::now();
         let mut total: u64 = 0;
+        let mut acknowledged: u64 = 0;
         let mut offset = self.pos;
         let mut in_flight: VecDeque<(PendingWrite, u64)> = VecDeque::new();
 
         loop {
-            if in_flight.len() >= max_inflight
-                && let Some((oldest, count)) = in_flight.pop_front()
-            {
+            let is_full = in_flight.len() >= max_inflight
+                || total - acknowledged + chunk_size as u64 > MAX_AHEAD;
+            if is_full && let Some((oldest, count)) = in_flight.pop_front() {
                 oldest.await?;
                 self.progress.add(count);
+                acknowledged += count;
+                let in_a_second = acknowledged as f64 / start.elapsed().as_secs_f64();
+                chunk_size = largest.min(FIRST_WRITE_LENGTH.max(in_a_second as usize));
                 continue;
             }
 
@@ -667,7 +680,7 @@ impl RemoteFile {
     /// content, so without a size the transfer goes on until EOF. A short read is
     /// always retried for the missing range, and later requests are as short.
     ///
-    /// At most [`MAX_READ_AHEAD`] bytes are asked for ahead of the writer.
+    /// At most [`MAX_AHEAD`] bytes are asked for ahead of the writer.
     ///
     /// Returns the number of bytes streamed and advances the file position.
     pub async fn read_to_writer_pipelined<W>(
@@ -717,7 +730,7 @@ impl RemoteFile {
             while !eof
                 && in_flight.len() + pending.len() < window
                 && (in_flight.is_empty()
-                    || next_offset - next_to_write + chunk_size as u64 <= MAX_READ_AHEAD)
+                    || next_offset - next_to_write + chunk_size as u64 <= MAX_AHEAD)
                 && file_end.is_none_or(|end| next_offset < end)
             {
                 let session = Arc::clone(&self.session);

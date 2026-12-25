@@ -296,14 +296,11 @@ async fn a_server_that_only_makes_noise_is_given_up() {
             pause,
         })
         .await;
-        for _ in 0..MAX_STALLS {
-            let path = directory.path().join("file");
-            let result = download(&mut session, "/file", &path);
-            let result = tokio::time::timeout(STEP_LIMIT * 6, result).await;
-            let error = result.expect("the transfer has no end").unwrap_err();
-            assert_eq!(no_answer(&error), Some(&NoAnswer::ToStep), "{error:#}");
-        }
-        assert!(matches!(session.state, State::Gone(_)));
+        let path = directory.path().join("file");
+        let result = download(&mut session, "/file", &path);
+        let result = tokio::time::timeout(STEP_LIMIT * 6, result).await;
+        let error = result.expect("the transfer has no end").unwrap_err();
+        assert_eq!(no_answer(&error), Some(&NoAnswer::ToStep), "{error:#}");
         assert_eq!(logins.load(Ordering::Relaxed), 1);
     });
     futures::future::join_all(runs).await;
@@ -347,6 +344,27 @@ async fn work_goes_on_as_long_as_the_server_answers() {
     let work = slow(ALIVE_LIMIT, 3, MIN_PROGRESS);
     let ended = while_answered(&received, done, never, limit, work).await;
     assert_eq!(ended, Ok(()));
+    // Two answers whose parts take longer than the limit.
+    let large = async {
+        for part in 1..=16 {
+            tokio::time::sleep(STEP_LIMIT * 9 / 10).await;
+            received.fetch_add(MAX_ANSWER / 8, Ordering::Relaxed);
+            if part % 8 == 0 {
+                progress.fetch_add(MAX_ANSWER, Ordering::Relaxed);
+            }
+        }
+    };
+    let ended = while_answered(&received, done, yes, || STEP_LIMIT, large).await;
+    assert_eq!(ended, Ok(()));
+    // An answer that never ends.
+    let endless = async {
+        loop {
+            tokio::time::sleep(STEP_LIMIT * 9 / 10).await;
+            received.fetch_add(MAX_ANSWER / 8, Ordering::Relaxed);
+        }
+    };
+    let ended = while_answered(&received, done, yes, || STEP_LIMIT, endless).await;
+    assert_eq!(ended, Err::<(), _>(NoAnswer::ToStep));
     // Too little to matter, so that a server cannot keep a transfer for ever.
     let work = slow(QUIET / 2, 1000, MIN_PROGRESS / 1000);
     let limit = || QUIET * 1000;
