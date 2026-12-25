@@ -93,28 +93,21 @@ impl SshClient {
         ))
     }
 
+    /// Leave the server. The operation is over, so its result counts, also if the
+    /// server has closed the connection first.
     async fn finish_with_disconnect<T>(
         &self,
         client: &crate::ssh::tokio_client::Client,
         operation: Result<T>,
     ) -> Result<T> {
-        let disconnect = client.disconnect().await.with_context(|| {
-            format!(
-                "Failed to disconnect SSH connection from {}:{}",
-                self.host, self.port
-            )
-        });
-        match (operation, disconnect) {
-            (Err(operation_error), Err(disconnect_error)) => {
-                tracing::warn!(
-                    "SSH operation failed and connection teardown also failed: {disconnect_error:#}"
-                );
-                Err(operation_error)
-            }
-            (Err(operation_error), Ok(())) => Err(operation_error),
-            (Ok(_), Err(disconnect_error)) => Err(disconnect_error),
-            (Ok(value), Ok(())) => Ok(value),
+        if let Err(error) = client.disconnect().await {
+            tracing::debug!(
+                "Could not disconnect from {}:{}: {error}",
+                self.host,
+                self.port
+            );
         }
+        operation
     }
 
     /// Connect and run the session of `config` on the terminal of the user, for

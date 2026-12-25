@@ -20,14 +20,54 @@ use std::time::Duration;
 
 /// Poll for keyboard events with a timeout
 ///
-/// Returns Some(KeyEvent) if a key was pressed, None if timeout occurred
+/// Returns Some(KeyEvent) if a key was pressed, None if timeout occurred. It is an
+/// error if the terminal is gone.
 pub fn poll_event(timeout: Duration) -> anyhow::Result<Option<KeyEvent>> {
+    // crossterm would read the end of a closed terminal again and again without
+    // returning, so it only looks at what is there already.
+    #[cfg(unix)]
+    let timeout = {
+        terminal::wait_for_input(timeout)?;
+        Duration::ZERO
+    };
     if event::poll(timeout)?
         && let Event::Key(key) = event::read()?
     {
         return Ok(Some(key));
     }
     Ok(None)
+}
+
+#[cfg(unix)]
+mod terminal {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::io::{self, IsTerminal as _};
+    use std::os::fd::AsFd as _;
+    use std::time::Duration;
+
+    /// Wait for a key, or for a signal such as that of another window size.
+    ///
+    /// # Errors
+    /// The terminal has been closed.
+    pub(super) fn wait_for_input(timeout: Duration) -> anyhow::Result<()> {
+        let (stdin, stdout) = (io::stdin(), io::stdout());
+        // Without a terminal as standard input, crossterm reads `/dev/tty`. That
+        // is the one of standard output, and opening it again may block.
+        let terminal = match stdin.is_terminal() {
+            true => stdin.as_fd(),
+            false => stdout.as_fd(),
+        };
+        let mut terminal = [PollFd::new(terminal, PollFlags::POLLIN)];
+        let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::ZERO);
+        // The event loop pauses anyway if this fails.
+        let has_event = poll(&mut terminal, timeout).is_ok_and(|count| count > 0);
+        let is_closed = has_event
+            && terminal[0]
+                .revents()
+                .is_some_and(|events| events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR));
+        anyhow::ensure!(!is_closed, "The terminal has been closed");
+        Ok(())
+    }
 }
 
 /// Handle a keyboard event and update app state

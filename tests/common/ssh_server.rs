@@ -84,6 +84,9 @@ pub const OPEN_FILE: &str = "open a file";
 /// Read a file that is not at its start any more.
 pub const READ_REST: &str = "read the rest";
 
+/// A command after whose exit status the server closes the connection at once.
+pub const HANG_UP: &str = "hang up";
+
 /// A file as in `/proc`, which has no size and comes in small pieces.
 pub const UNSIZED: &str = "unsized.log";
 
@@ -402,6 +405,13 @@ impl server::Handler for TestServer {
             }
             print(&command, &handle, id, &answer).await;
             let _ = handle.exit_status_request(id, status).await;
+            if command == HANG_UP {
+                let reason = russh::Disconnect::ByApplication;
+                let _ = handle
+                    .disconnect(reason, String::new(), String::new())
+                    .await;
+                return;
+            }
             let _ = handle.eof(id).await;
             let _ = handle.close(id).await;
         });

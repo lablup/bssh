@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 use tokio::signal;
 use tracing::{debug, info};
@@ -26,15 +26,14 @@ use crate::diagnosticln as eprintln;
 /// Global flag for interrupt signal
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-/// SIGTERM has ended the session, not SIGINT
-static TERMINATED: AtomicBool = AtomicBool::new(false);
+/// The number of the signal that has ended the session, or 0 for SIGINT
+static ENDED_BY: AtomicI32 = AtomicI32::new(0);
 
 /// The exit code after an interrupt signal
 pub fn interrupt_status() -> i32 {
-    if TERMINATED.load(Ordering::Relaxed) {
-        128 + libc::SIGTERM
-    } else {
-        crate::utils::interruption::INTERRUPTED
+    match ENDED_BY.load(Ordering::Relaxed) {
+        0 => crate::utils::interruption::INTERRUPTED,
+        signal => 128 + signal,
     }
 }
 
@@ -55,7 +54,7 @@ pub async fn interrupted() {
 /// Reset the interrupt flag
 pub fn reset_interrupt() {
     INTERRUPTED.store(false, Ordering::Relaxed);
-    TERMINATED.store(false, Ordering::Relaxed);
+    ENDED_BY.store(0, Ordering::Relaxed);
 }
 
 /// Set up signal handlers for interactive mode.
@@ -86,25 +85,38 @@ pub fn setup_signal_handlers() -> Result<Arc<AtomicBool>> {
     Ok(shutdown)
 }
 
-/// Set up async signal handlers for tokio runtime
+/// Let the other signals that would end the process end the session, so that the
+/// terminal gets its mode back
 pub async fn setup_async_signal_handlers(shutdown: Arc<AtomicBool>) {
-    tokio::spawn(async move {
-        // Handle SIGTERM (Unix only)
-        #[cfg(unix)]
-        {
-            let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-                .expect("Failed to set up SIGTERM handler");
-
-            tokio::select! {
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM signal");
-                    TERMINATED.store(true, Ordering::Relaxed);
-                    INTERRUPTED.store(true, Ordering::Relaxed);
-                    shutdown.store(true, Ordering::Relaxed);
-                }
-            }
+    #[cfg(unix)]
+    for kind in [
+        signal::unix::SignalKind::terminate(),
+        signal::unix::SignalKind::hangup(),
+        signal::unix::SignalKind::quit(),
+    ] {
+        let number = kind.as_raw_value();
+        // As with `nohup`.
+        if crate::utils::interruption::is_ignored(number) {
+            continue;
         }
-    });
+        let mut arrivals = match signal::unix::signal(kind) {
+            Ok(arrivals) => arrivals,
+            Err(error) => {
+                debug!("Cannot handle signal {number}: {error}");
+                continue;
+            }
+        };
+        let shutdown = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            arrivals.recv().await;
+            info!("Received signal {number}");
+            ENDED_BY.store(number, Ordering::Relaxed);
+            INTERRUPTED.store(true, Ordering::Relaxed);
+            shutdown.store(true, Ordering::Relaxed);
+        });
+    }
+    #[cfg(not(unix))]
+    drop(shutdown);
 }
 
 /// Handle terminal resize signal (Unix only)

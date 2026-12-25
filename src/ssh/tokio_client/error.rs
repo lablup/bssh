@@ -600,6 +600,10 @@ bssh: Password and keyboard-interactive authentication are not used, because the
     SameLocalName { first: String, second: String },
     #[error("I/O operation failed: {0}")]
     IoError(#[from] io::Error),
+
+    /// For example a full disk. This is no failure of the connection.
+    #[error("Could not write to standard output: {0}")]
+    OutputWrite(#[source] io::Error),
     #[error("SSH channel open failed: {source}")]
     ChannelOpen {
         #[source]

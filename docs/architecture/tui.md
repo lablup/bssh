@@ -137,7 +137,8 @@ TerminalGuard
 - Error logging (can't panic in Drop)
 - Direct stderr writes as last resort
 - Force terminal reset on panic: `\x1b[0m\x1b[?25h`
-- SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect
+- SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect. A thread ends the process if that has not happened after three seconds, for example because nobody reads the terminal
+- `poll_event` waits for the terminal itself, because `crossterm` reads a closed one without end
 
 #### Login prompts
 

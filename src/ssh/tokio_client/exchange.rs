@@ -130,7 +130,10 @@ impl SessionOutput for OutputQueue<'_> {
 
 impl SessionOutput for LocalScreen {
     async fn deliver(&mut self, output: CommandOutput) -> Result<(), Error> {
-        self.write(&output).map_err(Error::IoError)
+        self.write(&output).map_err(|error| match error.kind() {
+            io::ErrorKind::BrokenPipe => Error::IoError(error),
+            _ => Error::OutputWrite(error),
+        })
     }
 
     async fn terminal_refused(&mut self) -> Result<(), Error> {

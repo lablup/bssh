@@ -33,7 +33,7 @@ mod terminal;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{Files, Running, Server, USER, run};
-use terminal::{RUN_CLIENT, Reply, Workspace};
+use terminal::{RUN_CLIENT, Reply, Workspace, echoes};
 
 /// `hosts` are names and ports. The files are those of the first server.
 fn interactive(files: &Files, hosts: &[(&str, u16)]) -> Command {
@@ -240,6 +240,8 @@ fn a_signal_ends_a_session_without_a_terminal() {
             (true, Signal::SIGINT, 130),
             (false, Signal::SIGINT, 130),
             (true, Signal::SIGTERM, 143),
+            (true, Signal::SIGHUP, 129),
+            (true, Signal::SIGQUIT, 131),
         ] {
             let (mut client, mut stdin) = with_pipe(&server, hosts);
             writeln!(stdin, "echo st''arted; sleep 100").unwrap();
@@ -254,6 +256,35 @@ fn a_signal_ends_a_session_without_a_terminal() {
             drop(stdin);
         }
     }
+}
+
+/// SIGHUP and SIGQUIT used to leave the terminal in the mode of the line editor,
+/// and every end moved the cursor to the top of the screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_at_the_prompt_leaves_a_usable_terminal() {
+    let server = Server::start(json!({}));
+    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+        let client = interactive(&server.files, &both_names(&server));
+        let replies = vec![("bssh> ", Reply::Signal(signal))];
+        let output = at_terminal(client, replies, 128 + signal as i32).await;
+        assert!(echoes(&output), "{signal}: {output}");
+        assert!(!output.contains("\x1b[?1049l"), "{signal}: {output:?}");
+    }
+}
+
+/// Only if a remote program has switched to the other screen, and is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_hosts_leave_the_screen_of_a_program() {
+    let server = Server::start(json!({}));
+    let client = interactive(&server.files, &both_names(&server));
+    let replies = vec![
+        type_at("bssh> ", "printf '\\033[?1049h%s' sho''wn\n"),
+        type_at("shown", ""),
+        type_at("bssh> ", "exit\n"),
+    ];
+    let output = at_terminal(client, replies, 0).await;
+    let left = output.rfind("\x1b[?1049l");
+    assert!(left > output.rfind("\x1b[?1049h"), "{output:?}");
 }
 
 /// The user has seen the failures of single commands.

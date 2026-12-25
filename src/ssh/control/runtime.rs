@@ -583,10 +583,7 @@ mod unix {
                     screen.write(&CommandOutput::StdErr(payload.into()))
                 }
                 (Self::Streams { stdout, .. }, ControlDataStream::Stdout) => {
-                    match write(stdout, &payload).await {
-                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
-                        _ => Ok(()),
-                    }
+                    write(stdout, &payload).await
                 }
                 (Self::Streams { stderr, .. }, ControlDataStream::Stderr) => {
                     if let Some(open) = stderr
@@ -624,7 +621,9 @@ mod unix {
                         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                             return Ok(None);
                         }
-                        result => result?,
+                        result => {
+                            result.map_err(crate::ssh::tokio_client::Error::OutputWrite)?;
+                        }
                     }
                 }
                 ControlMessage::Response(ControlResponse {
@@ -793,10 +792,11 @@ mod unix {
                 tracing::warn!("Control client task failed while draining: {error}");
             }
         }
-        client
-            .disconnect()
-            .await
-            .context("Could not disconnect control-master SSH transport")
+        // All sessions are over, also if the server has closed the connection first.
+        if let Err(error) = client.disconnect().await {
+            tracing::debug!("Could not disconnect control-master SSH transport: {error}");
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

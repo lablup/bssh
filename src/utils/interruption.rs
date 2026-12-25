@@ -23,6 +23,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The exit code of a process that SIGINT ended.
 pub const INTERRUPTED: i32 = 130;
 
+/// Whether `signal` is currently set to be ignored.
+#[cfg(unix)]
+pub(crate) fn is_ignored(signal: i32) -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action only queries the current disposition,
+    // which is written into `current`, a valid and writable sigaction.
+    let result = unsafe { libc::sigaction(signal, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: on success sigaction initialized `current`; on failure it
+    // stays zeroed, which is a valid sigaction value.
+    result == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
+
 type CountRunning = Box<dyn Fn() -> usize + Send>;
 
 #[derive(Default)]

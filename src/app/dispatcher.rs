@@ -549,7 +549,7 @@ async fn execute_initial_control_session(
         return Ok(TimeLimit::apply(limit, session).await??);
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel(128);
-    // Returns whether standard output is still read.
+    // Returns why standard output takes no more.
     let mut output = tokio::spawn(async move {
         use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
@@ -566,10 +566,8 @@ async fn execute_initial_control_session(
         while let Some(event) = receiver.recv().await {
             match event {
                 bssh::ssh::tokio_client::CommandOutput::StdOut(bytes) => {
-                    if let Err(error) = write(&mut stdout, &bytes).await
-                        && error.kind() == std::io::ErrorKind::BrokenPipe
-                    {
-                        return false;
+                    if let Err(error) = write(&mut stdout, &bytes).await {
+                        return Some(error);
                     }
                 }
                 bssh::ssh::tokio_client::CommandOutput::StdErr(bytes) if stderr_open => {
@@ -578,8 +576,13 @@ async fn execute_initial_control_session(
                 _ => {}
             }
         }
-        true
+        None
     });
+    // As in OpenSSH, a closed output ends the session. Others may go on.
+    let ended = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::BrokenPipe => Ok(Some(LEFT_SESSION_STATUS)),
+        _ => Err(bssh::ssh::tokio_client::Error::OutputWrite(error).into()),
+    };
     let session = async {
         if policy.stdin_null {
             client.execute_session_streaming(policy, sender).await
@@ -594,18 +597,25 @@ async fn execute_initial_control_session(
     let result = tokio::select! {
         biased;
         result = &mut session => {
-            output.await.context("Control-master output task failed")?;
+            if let Some(error) = output.await.context("Control-master output task failed")? {
+                return ended(error);
+            }
             result
         }
-        is_read = &mut output => {
-            if !is_read.context("Control-master output task failed")? {
-                // As in OpenSSH, this ends the session. Others may go on.
-                return Ok(Some(LEFT_SESSION_STATUS));
+        error = &mut output => {
+            if let Some(error) = error.context("Control-master output task failed")? {
+                return ended(error);
             }
             session.await
         }
     };
     Ok(Some(result??))
+}
+
+fn is_output_failure(error: &anyhow::Error) -> bool {
+    use bssh::ssh::tokio_client::Error::OutputWrite;
+
+    matches!(error.downcast_ref(), Some(OutputWrite(_)))
 }
 
 /// Whether this run can become the master at `path`. Removes what a master left
@@ -781,7 +791,7 @@ async fn handle_control_master(
             return Ok(SSH_CLIENT_FAILURE);
         }
         // Others that share the connection go on, as after any other end.
-        Err(error) if error.is::<Elapsed>() => {
+        Err(error) if error.is::<Elapsed>() || is_output_failure(&error) => {
             eprintln!("Error: {error:#}");
             master
                 .finish_after_initial(control.policy.persist, false)
@@ -889,16 +899,11 @@ async fn run_on_own_connection(
         status.map(|status| status.unwrap_or(LEFT_SESSION_STATUS))
     }
     .await;
-    let disconnect = client.disconnect().await;
-    match (operation, disconnect) {
-        (Ok(status), Ok(())) => Ok(i32::try_from(status).unwrap_or(255)),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(error).context("Could not disconnect SSH transport"),
-        (Err(error), Err(disconnect_error)) => {
-            tracing::warn!("SSH operation failed and disconnect also failed: {disconnect_error}");
-            Err(error)
-        }
+    // The session is over, also if the server has closed the connection first.
+    if let Err(error) = client.disconnect().await {
+        tracing::debug!("Could not disconnect SSH transport: {error}");
     }
+    operation.map(|status| i32::try_from(status).unwrap_or(255))
 }
 
 async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client) -> Result<u32> {
@@ -908,7 +913,7 @@ async fn wait_for_no_session_transport(client: &bssh::ssh::tokio_client::Client)
         tokio::select! {
             signal = &mut ctrl_c => {
                 signal.context("Could not listen for Ctrl-C while keeping the SSH transport open")?;
-                return Ok(0);
+                return Ok(bssh::utils::interruption::INTERRUPTED as u32);
             }
             () = tokio::time::sleep(Duration::from_secs(1)) => {
                 anyhow::ensure!(

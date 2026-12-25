@@ -758,8 +758,8 @@ These exit codes do not depend on the strategy:
 
 | Exit code | Meaning |
 |-----------|---------|
-| 1 | Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
-| 130 | Ctrl+C terminated the run |
+| 1 | Output could not be written, for example to a full disk, also for `bssh host`. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
+| 130 | Ctrl+C terminated the run, also with `-N` |
 | 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
 | 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, or the shell ended without an exit status |
 

@@ -41,6 +41,7 @@ pub fn install_interrupt_cleanup() -> Result<()> {
 #[cfg(unix)]
 mod unix {
     use super::super::staged::{registry, remove_all};
+    use crate::utils::interruption::is_ignored;
     use anyhow::{Context, Result};
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use signal_hook::iterator::Signals;
@@ -64,16 +65,5 @@ mod unix {
             })
             .context("Cannot start key file cleanup thread")?;
         Ok(())
-    }
-
-    /// Whether `signal` is currently set to be ignored.
-    fn is_ignored(signal: i32) -> bool {
-        let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
-        // SAFETY: a null new action only queries the current disposition,
-        // which is written into `current`, a valid and writable sigaction.
-        let result = unsafe { libc::sigaction(signal, std::ptr::null(), current.as_mut_ptr()) };
-        // SAFETY: on success sigaction initialized `current`; on failure it
-        // stays zeroed, which is a valid sigaction value.
-        result == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
     }
 }

@@ -260,7 +260,7 @@ The strategies are for commands. The exit code of `bssh interactive` describes t
 | One host | That of the remote shell, 255 if a signal ended it. With redirected input, bssh waits for its end after the end of the input |
 | No host can be connected, or all connections are lost | 255 |
 | SIGINT ends the program, also at a question before the session | 130 |
-| SIGTERM ends the program | 143 |
+| SIGTERM, SIGHUP or SIGQUIT ends the program | 143, 129 or 131 |
 
 A host that cannot be connected at the start is reported and changes nothing, as long as there is another one.
 

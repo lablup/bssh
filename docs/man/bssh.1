@@ -2913,7 +2913,8 @@ Main rank failed with this exit code
 with several hosts ends with 0 if the user leaves, with the exit code of the shell of the
 main rank if all shells have ended, and with 255 if no host can be connected or all
 connections are lost. With one host, it ends with the exit code of the
-remote shell. Ctrl+C at a running command, or SIGINT, ends it with 130. After the end of a
+remote shell. Ctrl+C at a running command, or SIGINT, ends it with 130, SIGHUP with 129,
+SIGQUIT with 131, and SIGTERM with 143. After the end of a
 redirected input, it waits until the remote shells have ended, as
 .BR ssh (1)
 does.
@@ -2933,12 +2934,15 @@ The strategies give the same result in every output mode. A host without an exit
 
 .TP
 .B 1
-Output could not be written, for example to a full disk. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for
+Output could not be written, for example to a full disk, also for
+.BR "bssh host" .
+Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for
 .B bssh host command
 
 .TP
 .B 130
-Ctrl+C terminated the run
+Ctrl+C terminated the run, also with
+.B \-N
 
 .TP
 .B 141

@@ -119,6 +119,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bssh -H host interactive` with input that is no terminal reports a shell that the server refuses, with the exit status 255. It waited without end, or ended with 0 (#NNN).
 - A `LocalCommand` that fails gives a warning, and the session goes on, as in OpenSSH. The remote command did not run (#NNN).
 - `-N` works for a host with a `RemoteCommand` in ssh_config (#NNN).
+- The exit code of a command counts also if the server closes the connection directly after it. bssh reported the failed goodbye instead, with 255 or 1, in every mode (#NNN).
+- Output that cannot be written, for example to a full disk, is an error also with a control master, whose clients ended with 0. For `bssh host`, the code is 1 as everywhere else, not 255 (#NNN).
+- `bssh -N` ends with 130 after Ctrl+C, not with 0 (#NNN).
+- The TUI ends when its terminal closes. It went on with all of a processor, and SIGTERM had no effect. If it cannot end in three seconds after a signal, for example because nobody reads its terminal, the signal ends it at once (#NNN).
+- SIGHUP and SIGQUIT leave a usable terminal after `bssh interactive` with several hosts. The codes are 129 and 131 (#NNN).
+- `bssh interactive` and lost connections do not move the cursor to the top of the screen anymore. bssh leaves the alternate screen only if a remote program has switched to it (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).
