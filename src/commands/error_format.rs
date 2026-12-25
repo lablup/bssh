@@ -62,10 +62,11 @@ mod tests {
 
     #[test]
     fn text_of_the_server_cannot_control_the_terminal() {
-        let error = anyhow!("Failure: \u{1b}]0;title\u{7}\rfine").context("line\nbreak");
+        // The last one shows the text after it from right to left.
+        let error = anyhow!("Failure: \u{1b}]0;title\u{7}\rfine\u{202e}").context("line\nbreak");
         assert_eq!(
             format_connection_error(&error),
-            "line\nbreak: Failure: \\u{1b}]0;title\\u{7}\\rfine"
+            "line\nbreak: Failure: \\u{1b}]0;title\\u{7}\\rfine\\u{202e}"
         );
     }
 

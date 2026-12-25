@@ -397,6 +397,19 @@ impl Drop for HeldFromTerminal {
     }
 }
 
+/// Wait while the user answers a question at the terminal, which the output of
+/// other hosts would hide. Not for a thread that a question needs.
+pub(crate) fn wait_for_answer() {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+    let is_open = || {
+        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref().is_some_and(|held| held.questions > 0)
+    };
+    while is_open() {
+        std::thread::sleep(INTERVAL);
+    }
+}
+
 /// Print the log that an open question kept, when the process exits without
 /// waiting for its answer. The TUI still has its own screen then, if it runs.
 fn print_held_log() {
@@ -421,6 +434,12 @@ pub fn printable(text: &str) -> String {
         printable.push_str(&part[words.len()..]);
     }
     printable
+}
+
+/// Write `text` to standard error, also if there is a log file, as OpenSSH does
+/// for the answers to its options. That nobody reads it is no error.
+pub fn write_answer(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
 }
 
 /// Write what a server says before the login. As in OpenSSH, it goes to standard

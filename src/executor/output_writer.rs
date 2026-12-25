@@ -92,8 +92,8 @@ impl OutputWriter {
     pub(crate) fn new(when_closed: WhenClosed) -> Result<Self> {
         Self::with_sinks(
             when_closed,
-            Descriptor(libc::STDOUT_FILENO),
-            Descriptor(libc::STDERR_FILENO),
+            BesideQuestions::new(libc::STDOUT_FILENO),
+            BesideQuestions::new(libc::STDERR_FILENO),
         )
     }
 
@@ -233,6 +233,35 @@ fn write_pieces(
 fn write_all(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     sink.write_all(bytes)?;
     sink.flush()
+}
+
+/// A standard stream that is silent at a terminal while a question is open there.
+struct BesideQuestions {
+    stream: Descriptor,
+    is_terminal: bool,
+}
+
+impl BesideQuestions {
+    fn new(descriptor: RawFd) -> Self {
+        Self {
+            stream: Descriptor(descriptor),
+            // SAFETY: this only asks about a number.
+            is_terminal: unsafe { libc::isatty(descriptor) } == 1,
+        }
+    }
+}
+
+impl Write for BesideQuestions {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.is_terminal {
+            crate::utils::diagnostics::wait_for_answer();
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// A standard stream without the buffer and the lock of `std`. `exit` would

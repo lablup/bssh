@@ -17,7 +17,7 @@ The parallel executor is organized into focused modules:
 
 - `executor/parallel.rs` - ParallelExecutor core logic
 - `executor/output_handlers.rs` - What stream, file and TUI mode do with the output, and the results of all three
-- `executor/output_writer.rs` - Thread that owns all writes of a run
+- `executor/output_writer.rs` - Thread that owns all writes of a run. At a terminal, it waits while a question is open
 - `executor/line_buffer.rs` - Lines that arrive in parts
 - `executor/execution_strategy.rs` - Task spawning and progress bars
 - `executor/connection_manager.rs` - SSH connection setup

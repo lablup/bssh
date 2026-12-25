@@ -368,6 +368,17 @@ async fn a_closed_pipe_causes_no_panic_in_the_other_modes() {
     }
 }
 
+/// The version goes to standard error, as with OpenSSH.
+#[test]
+fn a_closed_standard_error_is_no_reason_to_panic() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let work = Workspace::new();
+    let mut client = work.command(&["-V"]);
+    client.stderr(writer).stdout(std::process::Stdio::null());
+    assert_eq!(client.status().unwrap().code(), Some(0));
+}
+
 /// The exit code of `bssh host command` is only for output that is passed on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_pipe_leaves_the_files_of_a_single_host() {

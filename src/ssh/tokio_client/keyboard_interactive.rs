@@ -27,6 +27,7 @@ use super::auth_session::{AttemptOutcome, AuthSession};
 use super::login_prompt::{Question, ask_user, ensure_available};
 use super::login_wait::take_turn;
 use crate::ssh::ssh_config::diagnostic::escape_field;
+pub(crate) use crate::ssh::ssh_config::diagnostic::is_deceptive;
 
 /// Information requests accepted within one attempt. PAM needs a handful.
 const MAX_ROUNDS: usize = 32;
@@ -201,26 +202,6 @@ fn display_paragraph(text: &str) -> String {
     shown
 }
 
-/// Characters that are not control characters but are invisible or change the
-/// order of the text around them, so what is shown is not what was sent.
-/// Joiners are not listed, because some scripts and emoji need them.
-pub(crate) fn is_deceptive(character: char) -> bool {
-    matches!(
-        character,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
-}
-
 /// Escape every control and deceptive character except line breaks.
 pub(super) fn escape_lines(text: &str) -> String {
     let shown = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
@@ -229,13 +210,7 @@ pub(super) fn escape_lines(text: &str) -> String {
         if index > 0 {
             escaped.push('\n');
         }
-        for character in escape_field(line.strip_suffix('\r').unwrap_or(line)).chars() {
-            if is_deceptive(character) {
-                escaped.extend(character.escape_unicode());
-            } else {
-                escaped.push(character);
-            }
-        }
+        escaped.push_str(&escape_field(line.strip_suffix('\r').unwrap_or(line)));
     }
     if shown.len() < text.len() {
         let _ = write!(escaped, "[{} more bytes]", text.len() - shown.len());

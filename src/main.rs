@@ -22,12 +22,14 @@ use bssh::cli::{
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
 use bssh::config::{Config, ConfigUse};
-use bssh::utils::diagnostics::printable;
+use bssh::utils::diagnostics::{printable, write_answer};
 use bssh::utils::interruption;
 use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 
 mod app;
+
+const VERSION_LINE: &str = concat!("bssh_", env!("CARGO_PKG_VERSION"), "\n");
 
 #[cfg(unix)]
 use app::background;
@@ -118,7 +120,7 @@ async fn run() -> Result<()> {
             }
         };
         if invocation.version {
-            eprintln!("bssh_{}", env!("CARGO_PKG_VERSION"));
+            write_answer(VERSION_LINE);
             return Ok(());
         }
         if let Some(query) = invocation.query.as_deref() {
@@ -289,7 +291,7 @@ async fn run_bssh_mode(args: &[String]) -> Result<()> {
     bssh::ui::configure_color(cli.color);
 
     if cli.version {
-        eprintln!("bssh_{}", env!("CARGO_PKG_VERSION"));
+        write_answer(VERSION_LINE);
         return Ok(());
     }
 

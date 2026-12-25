@@ -259,6 +259,35 @@ async fn the_log_waits_while_a_question_is_open() {
     assert!(log.contains("beginning re-key"), "{output}");
 }
 
+/// So would their output, which used to appear in the middle of the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_waits_while_a_question_is_open() {
+    let asking = start_recording_server(Mode::Code, new_key(), None).await;
+    let work = Workspace::new();
+    work.write_key("id", &new_key());
+    let server = TestServer::default();
+    let (may_print, log) = (Arc::clone(&server.answer), Arc::clone(&server.log));
+    work.config(
+        &[("a", asking.port), ("b", server.start().await)],
+        "    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
+    // The other host prints when the question is on the screen, and is done.
+    let is_ready = move || {
+        may_print.store(true, Ordering::SeqCst);
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "disconnected")
+    };
+    let replies = vec![(QUESTION, Reply::When(Box::new(is_ready), "123456\n"))];
+    let command = work.command(&["-H", "a,b", "--stream", "ask"]);
+    let (_, output) = work.run_command_on_tty(command, replies).await;
+    let (_, after) = output.split_once(QUESTION).unwrap();
+    let (answer, rest) = after.split_once('\n').unwrap();
+    assert_eq!(answer.trim(), "", "{output}");
+    assert!(rest.contains("hello"), "{output}");
+}
+
 /// Nobody reads the output anymore, which ends the run while a question is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_log_is_complete_if_the_run_ends_with_an_open_question() {

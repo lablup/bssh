@@ -15,6 +15,7 @@
 //! Command dispatcher for routing CLI commands to their implementations
 
 use anyhow::{Context, Result};
+use bssh::utils::diagnostics::write_answer;
 use bssh::{
     cli::{Cli, Commands},
     commands::{
@@ -404,7 +405,7 @@ async fn try_existing_control_master(
             send_control_command(&control.path, command, forwards, control.address_family).await?;
         match response {
             ControlResponseKind::Alive { pid } => {
-                eprint!("Master running (pid={pid})\r\n");
+                write_answer(&format!("Master running (pid={pid})\r\n"));
             }
             ControlResponseKind::Info { message } => {
                 bssh::out!("{message}");
@@ -412,8 +413,8 @@ async fn try_existing_control_master(
             ControlResponseKind::Ok => {
                 if !control.quiet_notifications {
                     match command {
-                        ControlCommand::Exit => eprint!("Exit request sent.\r\n"),
-                        ControlCommand::Stop => eprint!("Stop listening request sent.\r\n"),
+                        ControlCommand::Exit => write_answer("Exit request sent.\r\n"),
+                        ControlCommand::Stop => write_answer("Stop listening request sent.\r\n"),
                         _ => {}
                     }
                 }
@@ -436,7 +437,7 @@ async fn try_existing_control_master(
     let refused = |refusal: Refusal| {
         anyhow::ensure!(!proxy_session, "{refusal} ('{}')", control.path.display());
         if !control.quiet_notifications {
-            eprint!("{refusal}. Opening another connection.\r\n");
+            write_answer(&format!("{refusal}. Opening another connection.\r\n"));
         }
         Ok(ExistingMaster::Refused)
     };
