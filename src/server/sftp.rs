@@ -1155,11 +1155,19 @@ impl russh_sftp::server::Handler for SftpHandler {
             let removed = handles.lock().await.remove(&handle);
             let removed = removed.ok_or_else(SftpError::invalid_handle)?;
             let OpenHandle::File {
-                file, mut audit, ..
+                file,
+                flags,
+                mut audit,
+                ..
             } = removed
             else {
                 return Ok(done(id));
             };
+            // Only written data can be lost here, so nothing else needs the time of
+            // another thread.
+            if !is_upload(flags) && !audit.is_active() {
+                return Ok(done(id));
+            }
             let file = file.into_std().await;
             let close = move || {
                 let stat = audit.is_active().then(|| fstat(&file).ok()).flatten();
