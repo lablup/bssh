@@ -38,7 +38,8 @@ impl InteractiveCommand {
         crate::outln!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
         crate::outln!("");
 
-        let start = Instant::now();
+        // When the shell was last asked for its directory.
+        let mut asked = Instant::now();
         while session.is_connected && !is_interrupted() {
             if lines.is_before_prompt() {
                 // Show what comes soon.
@@ -54,7 +55,7 @@ impl InteractiveCommand {
                     break;
                 }
                 // For the prompt.
-                if session.directory.is_awaited() && start.elapsed() < WAIT_FOR_DIRECTORY {
+                if session.directory.is_awaited() && asked.elapsed() < WAIT_FOR_DIRECTORY {
                     continue;
                 }
             }
@@ -109,6 +110,7 @@ impl InteractiveCommand {
             if is_exit {
                 break;
             }
+            asked = Instant::now();
             lines.remember(&line);
             commands_executed += 1;
         }

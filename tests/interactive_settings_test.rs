@@ -18,6 +18,7 @@
 #![cfg(unix)]
 
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -199,6 +200,57 @@ async fn one_host_shows_the_prompt_of_its_shell_or_the_format() {
     ];
     let output = at_terminal(client, replies).await;
     assert!(!output.contains(warning), "{output}");
+}
+
+/// The answer of the shell may come late, also long after the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prompt_waits_for_the_directory_and_ignores_errors() {
+    let server = Server::start(json!({}));
+    let mark = server.files.path("home").join("mark");
+    let options = ["--prompt-format", "{user} in {pwd}> "];
+    let client = interactive_with(&["-T"], &server, 1, json!({}), json!({}), &options);
+    // Longer than bssh waits for a directory.
+    let first_prompt = std::cell::OnceCell::new();
+    let is_later = move || {
+        let since = first_prompt.get_or_init(Instant::now);
+        since.elapsed() > Duration::from_millis(2200)
+    };
+    let replies = vec![
+        (
+            "> ",
+            Reply::When(Box::new(is_later), "cd /usr; sleep 0.5\n"),
+        ),
+        // This error follows the answer.
+        type_at(
+            "tester in /usr> ",
+            "cd /; (sleep 0.3; echo /wrong >&2; : > ~/mark) &\n",
+        ),
+        (
+            "tester in /> ",
+            Reply::When(Box::new(move || mark.exists()), "true\n"),
+        ),
+        type_at("> ", "exit\n"),
+    ];
+    let output = at_terminal(client, replies).await;
+    assert!(!output.contains("in /wrong"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shell_of_one_host_starts_in_the_directory() {
+    let server = Server::start(json!({}));
+    let of_file = json!({ "work_dir": "/usr" });
+    for (options, expected) in [
+        (&[][..], "in /usr-2"),
+        (&["--work-dir", "/"], "in /-2"),
+        // As with several hosts, the shell says so and goes on.
+        (&["--work-dir", "/not/there"], "/not/there"),
+    ] {
+        let client = interactive(&server, 1, of_file.clone(), json!({}), options);
+        let replies = vec![type_at("Connected to", "echo in $PWD-$((1+1)); exit 0\n")];
+        let output = at_terminal(client, replies).await;
+        assert!(output.contains(expected), "{options:?}: {output}");
+        assert!(output.contains("-2\r\n"), "{options:?}: {output}");
+    }
 }
 
 #[test]

@@ -72,6 +72,8 @@ impl InteractiveCommand {
         }
 
         let mut session_config = self.pty_config.clone();
+        // As if the user typed it, with the Enter key of a terminal.
+        session_config.first_input = self.work_dir.as_ref().map(|dir| format!("cd {dir}\r"));
         if let Some(policy) = self.session_policy.take() {
             session_config.environment = policy.environment;
             session_config.escape_char = policy.escape_char;

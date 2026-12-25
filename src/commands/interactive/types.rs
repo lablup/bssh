@@ -151,10 +151,12 @@ impl NodeSession {
         let next = async {
             loop {
                 match self.channel.wait().await {
-                    Some(
-                        russh::ChannelMsg::Data { data }
-                        | russh::ChannelMsg::ExtendedData { data, ext: 1 },
-                    ) => return Some(data),
+                    Some(russh::ChannelMsg::Data { data }) => {
+                        // Errors may start with the path of a program.
+                        self.directory.look_at(&data);
+                        return Some(data);
+                    }
+                    Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => return Some(data),
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                         self.exit_status = Some(exit_status);
                     }
@@ -170,9 +172,6 @@ impl NodeSession {
             return Ok(None);
         };
         self.is_connected = output.is_some();
-        if let Some(output) = &output {
-            self.directory.look_at(output);
-        }
         Ok(output)
     }
 
