@@ -485,6 +485,8 @@ async fn the_input_of_a_client_that_has_left_does_not_stay() {
         channel.data_bytes(vec![1; PART * PARTS]).await.unwrap();
         channel.eof().await.unwrap();
         channel.close().await.unwrap();
+        // The answer to this comes after the server has received everything.
+        client.channel_open_session().await.unwrap();
         let end = client.disconnect(russh::Disconnect::ByApplication, "", "");
         end.await.unwrap();
     }
