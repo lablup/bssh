@@ -75,10 +75,15 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// A test that failed has put `HOME` back, so the others can go on.
+fn home_env_lock() -> MutexGuard<'static, ()> {
+    HOME_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Guard for tests that read `HOME` without mutating it.
 ///
@@ -163,14 +168,14 @@ impl EnvGuard {
     #[allow(dead_code)]
     pub fn lock_home() -> HomeEnvLock {
         HomeEnvLock {
-            _guard: HOME_ENV_LOCK.lock().unwrap(),
+            _guard: home_env_lock(),
         }
     }
 }
 
 fn lock_home_if_needed(key: &OsStr) -> Option<MutexGuard<'static, ()>> {
     if key == OsStr::new("HOME") {
-        Some(HOME_ENV_LOCK.lock().unwrap())
+        Some(home_env_lock())
     } else {
         None
     }

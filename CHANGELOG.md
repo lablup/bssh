@@ -276,6 +276,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a command on bssh-server exceeds its time limit, its last output arrives before the message about the limit (#400).
 - `-L`, `-R` and `-D` pass both directions at the same time. A transfer stopped after about 2 MB if the peer sent back what it read, and the end of one direction is now passed on without ending the other. Data that a program sent before it closed its connection arrives, even if the answer can no longer be delivered (#400).
 - bssh goes on reading from a connection while it waits to write. Large transfers in both directions could stop for good with a server that does not read while it writes, such as one built with russh (#400).
+- bssh-server goes on reading from a connection while it waits to write, as bssh does. A connection could stop for good when both sides sent much at once and the client does not read while it writes, such as older versions of bssh and other programs that use russh (#430).
+- `-L`, `-R`, `-D` and `-W` no longer stop when a program sends some megabytes before it reads the answers. All other forwarded connections stopped with it (#430).
+- `-R` closes a connection whose target cannot be reached, as `ssh` does. The program at the other end waited (#430).
+- A command on bssh-server that goes on after its client has left has five seconds to take the rest of its input, and then gets the end of it. On Linux, the server gives the memory of connections that have ended back to the system (#430).
+- The socket file of `-L SOCKET:...` is removed also if Ctrl+C or another signal ends bssh before the session starts, for example while `LocalCommand` runs, or in the TUI. The next run could not use the path. Another file or socket that is at the path by then stays. A signal at the moment in which a control master makes its socket leaves no file behind either (#430).
+- With `-v`, bssh says when the agent has no keys, as `ssh` does (#430).
 - `bssh host command`, with input from a pipe or a file, no longer stops when the command prints a lot before it has read everything, also through jump hosts (#400).
 - Interactive sessions no longer lose input that arrives faster than the server takes it, such as a large paste, and pass on the end of redirected input (#400).
 - `--sudo-password` no longer ends with a panic when a command prints more than 64 KB of text that is not ASCII (#400).

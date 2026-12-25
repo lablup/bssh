@@ -121,6 +121,25 @@ pub fn protect_memory() {
     }
 }
 
+/// Let this process give free memory back to the system soon. By default, glibc comes
+/// to keep up to 64 MiB for each thread once a client has sent much.
+///
+/// This is for programs that are only a server, such as `bssh-server`. It does nothing
+/// with other C libraries.
+pub fn keep_little_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // More than the parts of a transfer, which are used again and again.
+        const LIMIT: libc::c_int = 1024 * 1024;
+        for option in [libc::M_MMAP_THRESHOLD, libc::M_TRIM_THRESHOLD] {
+            // SAFETY: both options accept this value.
+            if unsafe { libc::mallopt(option, LIMIT) } == 0 {
+                tracing::debug!("Cannot limit the free memory of the server");
+            }
+        }
+    }
+}
+
 /// The main SSH server struct.
 ///
 /// `BsshServer` manages the SSH server lifecycle, including accepting

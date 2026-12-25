@@ -34,17 +34,20 @@ use anyhow::{Context as _, Result};
 use futures::FutureExt as _;
 use russh::server::Handle;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::audit::{AuditManager, ConnectionAudit, Refusals};
 use super::auth::AuthProvider;
 use super::filter::FilterPolicy;
+use super::handler::MAX_SESSIONS;
 use super::limits::{self, Activity, ConnectionState, Watched};
+use super::program_io::INPUT_GRACE;
 use super::{
     AccessPolicy, AuthRateLimiter, ServerConfig, SessionManager, SharedIpAccessControl, SshHandler,
 };
 use crate::shared::rate_limit::RateLimiter;
+use crate::shared::read_ahead::ReadAhead;
 
 /// How long a client may take to receive why the server ends its connection.
 const LAST_MESSAGE_TIME: Duration = Duration::from_secs(5);
@@ -63,6 +66,10 @@ struct Counts {
     /// The log has told that connections are refused.
     is_reported: bool,
 }
+
+/// The most to read ahead while a write to a client without a login waits. Its
+/// requests are small, and there can be many such clients.
+const MAX_AHEAD_BEFORE_LOGIN: usize = 256 * 1024;
 
 /// The connections without a login.
 #[derive(Clone)]
@@ -165,9 +172,12 @@ impl Connections {
             stop: stop.clone(),
             programs: programs.clone(),
             running,
+            ended: Arc::default(),
         };
+        let ended = Arc::clone(&shared.ended);
         let result = tokio::select! {
             result = self.accept(&listener, shared) => result,
+            () = give_back_memory(&ended) => Ok(()),
             () = stop.cancelled() => Ok(()),
         };
         drop(listener);
@@ -239,7 +249,12 @@ impl Connections {
                 continue;
             };
             tracing::info!(%peer, "New client connection");
-            tokio::spawn(Arc::clone(&connections).run(stream, peer, login, shared.clone()));
+            let ended = Arc::clone(&shared.ended);
+            let connection = Arc::clone(&connections).run(stream, peer, login, shared.clone());
+            tokio::spawn(async move {
+                connection.await;
+                ended.notify_one();
+            });
         }
     }
 
@@ -296,6 +311,14 @@ impl Connections {
             .with_state(state.clone())
             .with_audit(handler_audit);
             let stream = Watched::new(stream, traffic.clone());
+            let (has_login, max_ahead) = (has_login.clone(), self.max_ahead());
+            let stream = ReadAhead::new(stream, move || {
+                if has_login.is_cancelled() {
+                    max_ahead
+                } else {
+                    MAX_AHEAD_BEFORE_LOGIN
+                }
+            });
             let (handle, session) =
                 russh::server::start_stream(Arc::clone(&self.russh_config), stream, handler)
                     .await?;
@@ -349,6 +372,16 @@ impl Connections {
         if end.is_of_programs() {
             state.stop.cancel();
         }
+    }
+
+    /// The most to read ahead while a write to a client with a login waits. A
+    /// client can have so much on its way, if it fills the windows of all its
+    /// channels. With less, the connection could stop.
+    fn max_ahead(&self) -> usize {
+        let window = self.config.effective_window_size() as usize;
+        window
+            .saturating_mul(MAX_SESSIONS)
+            .saturating_add(MAX_AHEAD_BEFORE_LOGIN)
     }
 
     /// Wait until a time limit of the connection is over.
@@ -405,6 +438,26 @@ struct Shared {
     programs: CancellationToken,
     /// Connections and programs keep a copy while they run.
     running: mpsc::Sender<Infallible>,
+    /// Told when a connection has ended.
+    ended: Arc<Notify>,
+}
+
+/// Give free memory back to the system some time after a connection has `ended`.
+/// Does not return.
+///
+/// glibc only does so for what is free at the end of its stores, and it has one for
+/// each thread. Clients that send as much as they may would leave some hundred
+/// megabytes there. Other C libraries need no help.
+async fn give_back_memory(ended: &Notify) {
+    loop {
+        ended.notified().await;
+        // The input of programs that go on is free by then, and many connections at
+        // once cost no more than one.
+        tokio::time::sleep(INPUT_GRACE + Duration::from_secs(1)).await;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: the function has no conditions.
+        let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
+    }
 }
 
 /// Why the server ends a connection.

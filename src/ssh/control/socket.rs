@@ -7,7 +7,7 @@
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, Metadata};
+    use std::fs;
     use std::io;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
@@ -17,16 +17,12 @@ mod unix {
     use tokio::net::{UnixListener, UnixStream};
 
     use super::super::validate_control_socket_path;
-    use crate::utils::socket_file::RemovalAtExit;
+    use crate::utils::socket_file::{RemovalAtExit, SignalsHeldBack};
     use crate::utils::tty::ENDING;
 
+    /// Removes the socket when it is dropped, unless another one has taken its path.
     #[derive(Debug)]
-    pub struct ControlSocketGuard {
-        path: PathBuf,
-        device: u64,
-        inode: u64,
-        _removal: RemovalAtExit,
-    }
+    pub struct ControlSocketGuard(#[expect(dead_code)] RemovalAtExit);
 
     struct TemporarySocketGuard(Option<PathBuf>);
 
@@ -44,39 +40,6 @@ mod unix {
         fn drop(&mut self) {
             if let Some(path) = self.0.take() {
                 let _ = fs::remove_file(path);
-            }
-        }
-    }
-
-    impl ControlSocketGuard {
-        fn published(path: PathBuf, metadata: &Metadata, removal: RemovalAtExit) -> Self {
-            Self {
-                path,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                _removal: removal,
-            }
-        }
-
-        fn still_owns_path(&self) -> bool {
-            fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-                metadata.file_type().is_socket()
-                    && metadata.dev() == self.device
-                    && metadata.ino() == self.inode
-            })
-        }
-    }
-
-    impl Drop for ControlSocketGuard {
-        fn drop(&mut self) {
-            if self.still_owns_path()
-                && let Err(error) = fs::remove_file(&self.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    "Could not remove owned control socket: {error}"
-                );
             }
         }
     }
@@ -225,6 +188,8 @@ mod unix {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        // A signal may come at any time.
+        let _held_back = SignalsHeldBack::new(&ENDING)?;
         let mut last_collision = None;
         for attempt in 0..32_u32 {
             let temporary = parent.join(format!(".bssh-mux-{}-{attempt}", std::process::id()));
@@ -249,9 +214,8 @@ mod unix {
             let mut cleanup_temporary = TemporarySocketGuard::new(temporary.clone());
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                 .context("Could not restrict control socket permissions")?;
-            // Before anybody can see it, because a signal may come at any time.
             let removal = fs::symlink_metadata(&temporary)
-                .and_then(|metadata| RemovalAtExit::new(&[path, &temporary], &metadata, &ENDING))
+                .and_then(|metadata| RemovalAtExit::new(&[path, &temporary], &metadata))
                 .context("Could not prepare the removal of the control socket")?;
             fs::hard_link(&temporary, path).with_context(|| {
                 format!(
@@ -259,8 +223,6 @@ mod unix {
                     path.display()
                 )
             })?;
-            let metadata =
-                fs::symlink_metadata(path).context("Could not inspect published control socket")?;
             fs::remove_file(&temporary)
                 .context("Could not remove temporary control socket link")?;
             cleanup_temporary.disarm();
@@ -269,10 +231,7 @@ mod unix {
                 .context("Could not make control socket nonblocking")?;
             let listener = UnixListener::from_std(listener)
                 .context("Could not register control socket with Tokio")?;
-            return Ok((
-                listener,
-                ControlSocketGuard::published(path.to_path_buf(), &metadata, removal),
-            ));
+            return Ok((listener, ControlSocketGuard(removal)));
         }
         Err(last_collision.unwrap_or_else(|| {
             io::Error::new(io::ErrorKind::AddrInUse, "temporary socket collision")
@@ -290,6 +249,7 @@ pub use unix::{
 mod tests {
     use std::fs;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
@@ -316,6 +276,13 @@ mod tests {
 
         drop(guard);
         assert!(!path.exists());
+
+        // The socket of another master at the same path stays.
+        let (_listener, guard) = bind_control_socket(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let (_other_listener, _other_guard) = bind_control_socket(&path).unwrap();
+        drop(guard);
+        assert!(path.exists());
     }
 
     #[test]
@@ -347,15 +314,23 @@ mod tests {
         let path = directory.path().join("stale");
         let probe = || probe_control_socket(&path);
         assert_eq!(probe().await.unwrap(), ControlPathState::Free);
+        // A program that another test starts has the listener too for a moment.
+        let stale = async || {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                match probe().await.unwrap() {
+                    ControlPathState::Stale { device, inode } => return (device, inode),
+                    state => assert!(Instant::now() < end, "{state:?}"),
+                }
+            }
+        };
         let bind = || std::os::unix::net::UnixListener::bind(&path).unwrap();
         let listener = bind();
         assert_eq!(probe().await.unwrap(), ControlPathState::InUse);
         // Another file, so that the next one cannot get the same number.
         fs::hard_link(&path, directory.path().join("kept")).unwrap();
         drop(listener);
-        let ControlPathState::Stale { device, inode } = probe().await.unwrap() else {
-            panic!("it is not in use");
-        };
+        let (device, inode) = stale().await;
 
         // Another client is faster and has become the master already.
         fs::remove_file(&path).unwrap();
@@ -364,9 +339,7 @@ mod tests {
         assert_eq!(probe().await.unwrap(), ControlPathState::InUse);
 
         drop(listener);
-        let ControlPathState::Stale { device, inode } = probe().await.unwrap() else {
-            panic!("it is not in use");
-        };
+        let (device, inode) = stale().await;
         assert!(remove_stale_control_socket(&path, device, inode).unwrap());
         assert!(!path.exists());
     }

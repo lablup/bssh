@@ -61,12 +61,15 @@ fn content(size: usize) -> Vec<u8> {
 }
 
 /// Knows the commands `echo`, `print`, `ignore` and `open`, a shell that is `echo`, the
-/// SFTP subsystem and connections to other hosts.
+/// SFTP subsystem and connections to other hosts. The host `signals` sends as many
+/// signals as the port says.
 #[derive(Clone, Default)]
 struct EchoServer {
     /// The bytes that `print` could send.
     printed: Arc<AtomicUsize>,
     root: PathBuf,
+    /// The window of russh, if this is `None`.
+    window: Option<u32>,
     channel: Option<Arc<std::sync::Mutex<Option<Channel<Msg>>>>>,
 }
 
@@ -83,6 +86,9 @@ impl EchoServer {
         config.keys = vec![new_key()];
         if !methods.is_empty() {
             config.preferred.kex = methods.to_vec().into();
+        }
+        if let Some(window) = self.window {
+            config.window_size = window;
         }
         config.auth_rejection_time = Duration::ZERO;
         config.auth_rejection_time_initial = Some(Duration::ZERO);
@@ -256,8 +262,24 @@ impl server::Handler for EchoServer {
         _originator: &str,
         _originator_port: u32,
         reply: server::ChannelOpenHandle,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> anyhow::Result<()> {
+        if host == "signals" {
+            let (id, handle) = (channel.id(), session.handle());
+            reply.accept().await;
+            tokio::spawn(async move {
+                for _ in 0..port {
+                    let (name, text) = (russh::Sig::TERM, "x".repeat(100_000));
+                    let _ = handle
+                        .exit_signal_request(id, name, false, text, String::new())
+                        .await;
+                }
+                let _ = handle.data(id, "sent").await;
+                // Until the client leaves.
+                let _ = channel.into_stream().read_to_end(&mut Vec::new()).await;
+            });
+            return Ok(());
+        }
         let mut target = TcpStream::connect((host, port as u16)).await?;
         reply.accept().await;
         tokio::spawn(async move {
@@ -346,6 +368,80 @@ async fn a_jump_host_passes_both_directions() {
     let (status, output) = run_with_input(&work, &["-J", "a", "b", "echo"], content(SIZE)).await;
     assert_content(&output);
     assert_eq!(status, Some(7));
+}
+
+/// A program may write everything before it reads. Answers follow then after many
+/// messages of the server that it has taken input.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_that_wait_do_not_stop_the_input() {
+    // More than the pipe of the output holds, and less than a window.
+    const FIRST: usize = 1_500_000;
+    const SENT: usize = 60_000_000;
+    // The server says more than 100 times before each answer that it has taken input.
+    // An answer right after another one needs no place in the queue of the client.
+    const STEP: usize = 20_000_000;
+    let (work, _) = echo_host().await;
+    let server = EchoServer {
+        window: Some(200_000),
+        ..Default::default()
+    };
+    work.config(
+        &[("a", server.start().await)],
+        "    IdentityFile ~/id\n    IdentitiesOnly yes",
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(&vec![b'x'; FIRST]).await.unwrap();
+        let mut part = vec![0; STEP];
+        while stream.read_exact(&mut part).await.is_ok() {
+            stream.write_all(b"x").await.unwrap();
+        }
+    });
+    let mut command = tokio::process::Command::from(work.command(&["-W", &target, "a"]));
+    let mut client = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = client.stdin.take().unwrap();
+    let written = timeout(LIMIT, stdin.write_all(&vec![b'y'; SENT])).await;
+    written.expect("the input stops").unwrap();
+    drop(stdin);
+    let output = timeout(LIMIT, client.wait_with_output()).await.unwrap();
+    assert_eq!(output.unwrap().stdout.len(), FIRST + SENT / STEP);
+}
+
+/// Signals take no part of the window, so they have a limit of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_cannot_send_signals_without_end() {
+    let (work, _server) = echo_host().await;
+    let mut command = tokio::process::Command::from(work.command(&["-W", "signals:20", "a"]));
+    let client = command.stdin(Stdio::piped()).kill_on_drop(true);
+    let mut client = client.spawn().unwrap();
+    let status = timeout(LIMIT, client.wait()).await.unwrap().unwrap();
+    assert!(!status.success());
+}
+
+/// A connection can have many sessions whose programs end by signals.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_channels_can_have_signals() {
+    let (work, _server) = echo_host().await;
+    let socket = work.root.join("forward");
+    let forward = format!("{}:signals:1", socket.display());
+    let mut client = Client::start(&work, &["-N", "-L", &forward, "a"]);
+    wait_until(|| socket.exists()).await;
+    for number in 0..20 {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut received = [0; 4];
+        let read = timeout(LIMIT, stream.read_exact(&mut received))
+            .await
+            .unwrap();
+        assert!(read.is_ok(), "{number}: {read:?}");
+    }
+    assert!(client.child.try_wait().unwrap().is_none());
 }
 
 /// The rest of the output arrives once the reader goes on.
