@@ -213,6 +213,35 @@ async fn sessions_do_not_wait_for_a_silent_logstash() {
     receive_all(&listener, &mut stream, |it| is(it, "session_end")).await;
 }
 
+/// A balancer without a Logstash takes connections and ends them. Nothing confirms
+/// events, so nobody would know that they are lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logstash_that_closes_connections_is_told() {
+    let (listener, port) = listen().await;
+    let server = Server::start(with_logstash(port, false));
+    connect(&server, USER).await;
+    // Each connection after the first one means that the end of the one before was
+    // noticed.
+    in_time(async {
+        for _ in 0..4 {
+            let accepted = async { drop(listener.accept().await.unwrap()) };
+            let events = async {
+                loop {
+                    connect(&server, USER).await;
+                }
+            };
+            tokio::select! {
+                () = accepted => {}
+                () = events => {}
+            }
+        }
+    })
+    .await;
+    let log = server.log();
+    let count = log.matches("has closed the connection").count();
+    assert_eq!(count, 1, "{log}");
+}
+
 /// The end of the server does not wait for it either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_logstash_does_not_keep_the_server() {
@@ -294,7 +323,7 @@ impl LogsService for Collector {
         let logs: Vec<_> = logs.collect();
         // The first request has no records, and only tries the connection.
         if !logs.is_empty() && one_of(&self.failures) {
-            return Err(Status::unavailable("later"));
+            return Err(Status::unavailable("later ".repeat(1000)));
         }
         let mut refused = 0;
         for log in logs {
@@ -392,7 +421,10 @@ async fn opentelemetry() {
     assert_eq!(upload["file.bytes"], 3);
     assert_eq!(upload["user.name"], USER);
     assert_eq!(upload["client.ip"], "127.0.0.1");
-    server.log_with("Audit events are written to the collector");
+    let log = server.log_with("Audit events are written to the collector");
+    // A collector cannot fill the log of the server.
+    let line = log.lines().find(|it| it.contains("later")).unwrap();
+    assert!(line.len() < 1500, "{line}");
 
     // Those that it refuses are counted.
     collector.records.lock().unwrap().clear();

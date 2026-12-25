@@ -39,8 +39,8 @@
 //! ```
 
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -60,6 +60,9 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 /// How long the end of the connection may take.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The log tells at most this often that the server has closed a connection.
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The system asks a silent server so often whether it is still there.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -95,6 +98,9 @@ pub struct LogstashExporter {
 
     connection: Mutex<Option<Box<dyn Stream>>>,
 
+    /// When the log told that the server has closed a connection.
+    reported: std::sync::Mutex<Option<Instant>>,
+
     limit: Duration,
 
     /// Encrypts the connection.
@@ -115,6 +121,7 @@ impl LogstashExporter {
             host: host.to_string(),
             port,
             connection: Mutex::default(),
+            reported: std::sync::Mutex::default(),
             limit: LIMIT,
             tls: None,
         })
@@ -190,6 +197,21 @@ impl LogstashExporter {
         true
     }
 
+    /// The server has closed the connection, perhaps before it had all events. It
+    /// tells nobody what it has, so this is all that can be known.
+    fn report_end(&self) {
+        let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        if reported.is_none_or(|time| time.elapsed() >= REPORT_INTERVAL) {
+            *reported = Some(Instant::now());
+            tracing::warn!(
+                "Logstash at {}, port {} has closed the connection. Audit events that were sent \
+                 just before can be lost",
+                self.host,
+                self.port
+            );
+        }
+    }
+
     /// Establish a connection to the Logstash server (TCP or TLS).
     async fn open(&self) -> Result<Box<dyn Stream>> {
         let connect = async {
@@ -228,8 +250,11 @@ impl AuditExporter for LogstashExporter {
         }
         let mut connection = self.connection.lock().await;
         // Without an error, it is put back.
-        let open = connection.take();
-        let open = open.and_then(|mut stream| (!is_closed(&mut *stream)).then_some(stream));
+        let mut open = connection.take();
+        if open.as_mut().is_some_and(|stream| is_closed(&mut **stream)) {
+            self.report_end();
+            open = None;
+        }
         let mut stream = match open {
             Some(stream) => stream,
             None => self.open().await?,

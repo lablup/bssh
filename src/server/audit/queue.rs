@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::event::{AuditEvent, EventResult, EventType};
+use super::event::{AuditEvent, EventResult, EventType, MAX_NAME, text};
 use super::exporter::{AuditExporter, Unsent};
 
 /// The first pause after an error. Each further one is twice as long.
@@ -200,7 +200,8 @@ impl Worker {
         let name = self.queue.name().to_string();
         if let Err(error) = self.exporter.connect().await {
             self.failures = 1;
-            tracing::warn!("Audit events have to wait, because {name} does not work: {error:#}");
+            let error = text(format!("{error:#}").as_bytes(), MAX_NAME);
+            tracing::warn!("Audit events have to wait, because {name} does not work: {error}");
         }
         while let Some(events) = self.queue.take(self.batch_size).await {
             let refused = self.write(events).await;
@@ -231,16 +232,18 @@ impl Worker {
                 }
             };
             let name = self.queue.name();
+            // A collector can say anything, and a lot of it.
+            let error = text(format!("{error:#}").as_bytes(), MAX_NAME);
             if self.failures == 0 {
-                tracing::error!("Cannot write audit events to {name}, trying again: {error:#}");
+                tracing::error!("Cannot write audit events to {name}, trying again: {error}");
             } else {
-                tracing::debug!("Still cannot write audit events to {name}: {error:#}");
+                tracing::debug!("Still cannot write audit events to {name}: {error}");
             }
             self.failures = self.failures.saturating_add(1);
             // Nobody waits for the end of this task or could tell what is lost.
             if self.queue.closed.is_cancelled() && Arc::strong_count(&self.queue) == 1 {
                 let count = self.queue.unwritten();
-                tracing::error!("{count} audit events for {name} are lost: {error:#}");
+                tracing::error!("{count} audit events for {name} are lost: {error}");
                 return 0;
             }
             self.queue.pause(self.failures).await;
