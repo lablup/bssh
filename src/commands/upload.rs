@@ -273,16 +273,8 @@ impl Progress {
         };
         for file in 0..=count {
             let quiet = self.quiet;
-            // Without all headers, a failure still tells its file.
-            let failed_file = file
-                .checked_sub(1)
-                .filter(|_| quiet && summaries.iter().any(|summary| !summary.is_success()))
-                .map(|file| self.files[file].clone());
             let next = (file < count && !quiet).then(|| self.files[file].clone());
             stdout::print_meanwhile(move || {
-                if let Some((file, remote_path)) = failed_file {
-                    print_header(&file, &remote_path);
-                }
                 for summary in summaries {
                     if !quiet || !summary.is_success() {
                         summary.print_summary();
