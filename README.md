@@ -208,7 +208,7 @@ bssh -N -L 8080:internal:80 user@gateway
 bssh -f -L 8080:internal:80 user@gateway "sleep 10"
 ```
 
-As with OpenSSH, bssh stays after the end of the command or shell for as long as a forwarded connection is open. Ctrl+C ends it. The same is true for `-O stop` and the end of `ControlPersist`, and `-O cancel` only stops new connections. With several hosts, forwarded connections end with the session. A forwarding serves up to 4096 connections at the same time.
+As with OpenSSH, bssh stays after the end of the command or shell for as long as a forwarded connection is open. Ctrl+C ends it. The same is true for `-O stop` and the end of `ControlPersist`, and `-O cancel` only stops new connections. A command with `-H` or `-C`, also for one host, and every run with several hosts end their forwarded connections with the session. A forwarding serves up to 4096 connections at the same time.
 
 ### Connection Sharing (ControlMaster)
 
