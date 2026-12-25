@@ -161,7 +161,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Stream output in real-time with [node] prefixes\nEach line of output is prefixed with the node hostname and displayed as it arrives.\nUseful for monitoring long-running commands across multiple nodes.\nAutomatically disabled when output is piped or in CI environments."
+        help = "Stream output in real-time with [node] prefixes\nEach line of output is prefixed with the node hostname and displayed as it arrives.\nUseful for monitoring long-running commands across multiple nodes.\nAlso works if the output goes to a pipe."
     )]
     pub stream: bool,
 
@@ -214,7 +214,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Command timeout in seconds (0 for unlimited, default: 300, or none with a local terminal or a shared connection)"
+        help = "Command timeout in seconds (0 for unlimited, default: 300, or none with -t at a local terminal or a shared connection)"
     )]
     pub timeout: Option<u64>,
 
@@ -1919,6 +1919,68 @@ mod tests {
                         || message.contains("requires a value")),
                 "unexpected -m error: {message}"
             );
+        }
+    }
+
+    /// Every visible option is an entry of the man page with all of its names, and
+    /// every entry is an option.
+    #[test]
+    fn the_man_page_has_all_options() {
+        use crate::test_helpers::{man_entries, man_section};
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        let names = |option: &clap::Arg| {
+            let short = option.get_short().map(|name| format!("-{name}"));
+            let long = option.get_long().map(|name| format!("--{name}"));
+            [short, long].into_iter().flatten().collect::<Vec<_>>()
+        };
+        let mut command = Cli::command();
+        command.build();
+        let mut expected: BTreeSet<_> = command
+            .get_arguments()
+            .filter(|option| !option.is_positional() && !option.is_hide_set())
+            .map(|option| names(option).join(" "))
+            .collect();
+        // This one has a parser of its own.
+        expected.insert("-G".to_string());
+
+        let options = man_section("OPTIONS");
+        let mut found: BTreeSet<_> = man_entries(&options)
+            .map(|line| {
+                let words = line.split([' ', ',', '"']);
+                let names: Vec<_> = words.filter(|word| word.starts_with('-')).collect();
+                names.join(" ")
+            })
+            .collect();
+        found.remove("");
+        let missing: Vec<_> = expected.difference(&found).collect();
+        let unknown: Vec<_> = found.difference(&expected).collect();
+        assert!(
+            missing.is_empty() && unknown.is_empty(),
+            "missing: {missing:?}, unknown: {unknown:?}"
+        );
+
+        // The options of a subcommand are in its part of the text.
+        let commands = man_section("COMMANDS");
+        for subcommand in command.get_subcommands() {
+            let name = subcommand.get_name();
+            if name == "help" || subcommand.is_hide_set() {
+                continue;
+            }
+            let start = commands
+                .find(&format!("\n.TP\n.B {name}"))
+                .unwrap_or_else(|| panic!("the man page has no command {name}"));
+            let text = &commands[start + 5..];
+            let text = &text[..text.find("\n.TP\n").unwrap_or(text.len())];
+            for option in subcommand.get_arguments() {
+                if option.is_positional() || option.get_id() == "help" || option.is_global_set() {
+                    continue;
+                }
+                for option in names(option) {
+                    assert!(text.contains(&option), "{name} {option}");
+                }
+            }
         }
     }
 }
