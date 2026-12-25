@@ -73,6 +73,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attributes::{Changed, Changes};
 use super::confine::resolve_inside;
+use super::exec::loggable;
 use super::filter::gate::Names;
 use super::filter::{Operation, TransferGate};
 use super::place::{
@@ -560,7 +561,7 @@ impl ScpHandler {
         tracing::debug!(
             user = %user_info.username,
             mode = %mode,
-            path = %target_path.display(),
+            path = %loggable(&target_path.to_string_lossy()),
             chroot = ?root_dir.as_ref().map(|p| p.display().to_string()),
             cwd = %cwd.display(),
             "Creating SCP handler"
@@ -673,7 +674,7 @@ impl ScpHandler {
         tracing::info!(
             user = %self.user_info.username,
             mode = %self.mode,
-            path = %self.target_path.display(),
+            path = %loggable(&self.target_path.to_string_lossy()),
             recursive = %self.recursive,
             "Starting SCP session"
         );
@@ -1487,7 +1488,7 @@ impl ScpHandler {
         self.has_errors = true;
         tracing::warn!(
             user = %self.user_info.username,
-            path = ?shown,
+            path = %loggable(&shown.to_string_lossy()),
             "SCP cannot transfer a file: {reason}"
         );
         let path = shown.to_string_lossy().replace('\n', "\\^J");

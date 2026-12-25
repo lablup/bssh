@@ -66,6 +66,7 @@ use tokio::sync::Mutex;
 
 use super::attributes::{Changed, Changes};
 use super::confine::resolve_inside;
+use super::exec::loggable;
 use super::filter::gate::Names;
 use super::filter::{FilterResult, Operation, TransferGate};
 use super::place::{Area, Last, Listing, Place, Problem, blocking, regular_size};
@@ -1532,8 +1533,8 @@ impl SftpHandler {
         if !is_inside || !resolved.starts_with(root) {
             tracing::warn!(
                 user = %self.user_info.username,
-                link = %link_path.display(),
-                target = %targetpath,
+                link = %loggable(&link_path.to_string_lossy()),
+                target = %loggable(targetpath),
                 "Relative symlink target escapes chroot"
             );
             return Err(SftpError::permission_denied(

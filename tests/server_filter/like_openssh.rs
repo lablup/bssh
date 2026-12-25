@@ -426,6 +426,7 @@ fn commands_in_the_log_are_short() {
     });
     let rest = format!(" \u{1b}[2J\u{7}# {}", "x".repeat(20_000));
     let lines = format!("\n# INFO forged{rest}");
+    let path = format!(" 'a{rest}'");
     for (command, rest, expected) in [
         ("echo done #", &rest, 0),
         ("echo done | cat #", &rest, 0),
@@ -433,6 +434,8 @@ fn commands_in_the_log_are_short() {
         ("echo done", &lines, 126),
         ("scp", &lines, 1),
         ("scp -f missing", &lines, 1),
+        ("scp -f", &path, 1),
+        ("scp -t", &path, 0),
     ] {
         let (status, _, errors) = run(server.ssh(&["-n"], &format!("{command}{rest}")));
         assert_eq!(status, Some(expected), "{command}: {errors}");
@@ -445,5 +448,22 @@ fn commands_in_the_log_are_short() {
         assert!(line.len() < 2_000, "{} bytes: {}", line.len(), &line[..200]);
         assert!(!line.trim_start().starts_with("# INFO"), "{line}");
         assert!(!line.contains("\u{1b}[2J"), "{line:?}");
+    }
+}
+
+/// The same for a path of `sftp` that is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_link_in_the_log_is_short() {
+    let files = files();
+    let change = change("root", &files);
+    let server = Server::start_with(files, change);
+    let sftp = Sftp::start(&server).await;
+    // The target comes first, as OpenSSH sends it.
+    let up = "../".repeat(20_000);
+    let result = sftp.symlink(up, format!("/{}", "x/".repeat(10_000))).await;
+    assert_status("link", result, StatusCode::PermissionDenied);
+    let log = server.log_until(|log| log.contains("escapes chroot"));
+    for line in log.lines() {
+        assert!(line.len() < 2_000, "{} bytes: {}", line.len(), &line[..200]);
     }
 }
