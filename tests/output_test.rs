@@ -309,6 +309,8 @@ async fn a_closed_pipe_ends_the_hosts_without_a_message() {
         let (work, logs) = two_hosts(TestServer::default()).await;
         let mut client = Client::start(&work, &[mode, &["flood"]].concat());
         client.read_until("x").await;
+        // The other host may still be connecting.
+        wait_until(has_received(&logs, "flood", hosts)).await;
         drop(client.stdout.take());
         let end = client.exit_code_and_errors().await;
         assert_eq!(end, (Some(expected), String::new()), "{mode:?}");
