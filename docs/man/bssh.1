@@ -293,7 +293,7 @@ Specifies an alternative SSH configuration file
 
 .TP
 .BR \-q ", " \-\-quiet
-Quiet mode (suppress non-error messages). For a command on several hosts, only their output and errors remain, without header and summary. upload, download, ping and network-ping print only what failed, and warnings. The same holds for
+Quiet mode (suppress non-error messages). For a command on several hosts, only their output and errors remain, without header and summary. upload, download, ping and network-ping print only what failed. The same holds for
 .I LogLevel QUIET
 of all hosts.
 .I LogLevel ERROR
@@ -3195,7 +3195,7 @@ Existing files are never replaced: if a name is taken, for example by another ru
 
 The files have the whole output, and they grow while the hosts run. The time is that of the start. Until a host has ended, and if it has no exit status, the line
 .B "# Incomplete: end missing"
-stands in the place of the exit status. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete.
+stands in the place of the exit status. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete. Blanks may follow the time, so that the header keeps its size.
 
 .SH FILES
 .TP
@@ -3374,11 +3374,11 @@ Directory for the temporary file of large outputs. The default is /tmp. Without
 .B \-\-stream
 and
 .BR \-\-output\-dir ,
-bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory, and more goes to this file. It has no name, nobody else can open it, and the system removes it however bssh ends. If it cannot be written, or if it becomes too large, the command ends on the hosts that print more, and they fail with an error. On many Linux systems, /tmp is in memory, so that /var/tmp is the better place for large outputs.
+bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory, and more goes to this file. It has no name, nobody else can open it, and the system removes it however bssh ends. If it cannot be written or has no more room, the command ends on the hosts that print more. They fail with an error, and bssh ends with 1, whatever the exit codes of the other hosts are. On many Linux systems, /tmp is in memory, so that /var/tmp is the better place for large outputs.
 
 .TP
 .B BSSH_MAX_TEMP_OUTPUT_MB
-The most that this file may have for all hosts together, in MB.
+The most that this file may have for all hosts together, in MB. None of several hosts stores more than it leaves free for the others, so one that prints without end takes at most half.
 .br
 Default: 10240
 .br

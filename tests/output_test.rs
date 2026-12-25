@@ -417,12 +417,30 @@ async fn a_closed_stderr_ends_nothing() {
 async fn another_write_error_is_reported_once_and_the_hosts_go_on() {
     let (work, logs) = two_hosts(TestServer::default()).await;
     let command = work.command(&["-H", "a,b", "--stream", "lines 100000"]);
-    let command = with_full_disk(&work, command);
+    let command = with_full_disk(&work, command, 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.contains("Could not write to standard output"));
     wait_until(has_received(&logs, "disconnected", 2)).await;
+}
+
+/// Also if the run has failed before, because the output of a host is incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_error_is_reported_after_another_failure() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let mut command = work.command(&["-H", "a,b", "lines 500000"]);
+    // Each host prints between 0.6 and 1 MB until there is no more room.
+    command.env("BSSH_MAX_TEMP_OUTPUT_MB", "1");
+    let command = with_full_disk(&work, command, 1_100_000);
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    let stdout = std::fs::read_to_string(work.root.join("full")).unwrap();
+    let errors = stdout.matches("Error: The output is too large").count();
+    assert_eq!((code, errors), (Some(1), 1), "{stderr}");
+    assert!(
+        stderr.contains("Could not write to standard output"),
+        "{stderr}"
+    );
 }
 
 /// A shared connection used to cut the output and to end with 0.
@@ -432,7 +450,7 @@ async fn a_write_error_is_reported_with_a_control_master() {
     let path = format!("ControlPath={}", work.root.join("s").display());
     let master = ["-o", &path, "-o", "ControlMaster=yes"];
     let own = [&master[..], &["a", "lines 100000"]].concat();
-    let command = with_full_disk(&work, work.command(&own));
+    let command = with_full_disk(&work, work.command(&own), 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
@@ -443,7 +461,7 @@ async fn a_write_error_is_reported_with_a_control_master() {
     let master = Client::start(&work, &[&master[..], &["-N", "a"]].concat());
     wait_until(|| work.root.join("s").exists()).await;
     let command = work.command(&["-o", &path, "a", "lines 100000"]);
-    let command = with_full_disk(&work, command);
+    let command = with_full_disk(&work, command, 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
@@ -460,8 +478,12 @@ async fn a_write_error_is_reported_with_a_control_master() {
     drop(master);
 }
 
-/// `command` with a file as standard output that takes only its first 100 kB.
-fn with_full_disk(work: &Workspace, mut command: std::process::Command) -> std::process::Command {
+/// `command` with a file as standard output that takes only its first `size` bytes.
+fn with_full_disk(
+    work: &Workspace,
+    mut command: std::process::Command,
+    size: libc::rlim_t,
+) -> std::process::Command {
     let file = std::fs::File::create(work.root.join("full")).unwrap();
     // SAFETY: all calls are async-signal-safe.
     unsafe {
@@ -469,8 +491,8 @@ fn with_full_disk(work: &Workspace, mut command: std::process::Command) -> std::
             // Writes beyond the limit then fail, as on a full disk.
             signal(Signal::SIGXFSZ, SigHandler::SigIgn)?;
             let limit = libc::rlimit {
-                rlim_cur: 100_000,
-                rlim_max: 100_000,
+                rlim_cur: size,
+                rlim_max: size,
             };
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
                 || libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), 1) < 0

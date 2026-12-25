@@ -55,7 +55,7 @@ pub struct FileTransferParams<'a> {
     pub connect_timeout: Option<u64>,
     /// `--batch`: the first Ctrl+C ends the transfer instead of reporting on it.
     pub batch: bool,
-    /// Print only errors and warnings.
+    /// Print only what failed.
     pub quiet: bool,
 }
 

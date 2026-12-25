@@ -979,10 +979,12 @@ Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no` and `off` in any lett
 
 Without `--stream` and `--output-dir`, bssh shows the output of a host when all hosts are done. Of each host, up to 256 KB of standard output and of standard error wait in memory. More goes to a temporary file in `TMPDIR`, or `/tmp` without it. The file has no name and nobody else can open it, and the system removes it however bssh ends. Small outputs need no file. The TUI shows the last 10 MB of each output and needs no file either.
 
-If the file cannot be written, or all hosts together print more than 10 GB, the command ends on the hosts that print more. They fail with an error, after what they have printed until then. Use `--stream` or `--output-dir` for such outputs.
+The file may have 10 GB for all hosts together. None of several hosts stores more than it leaves free for the others, so one that prints without end takes at most half.
+
+If the file cannot be written or has no more room, the command ends on the hosts that print more. They fail with an error, after what they have printed until then, and bssh ends with 1, whatever the exit codes of the other hosts are. Use `--stream` or `--output-dir` for such outputs.
 
 - **`TMPDIR`**: Directory for the temporary file. On many Linux systems, `/tmp` is in memory, so that `TMPDIR=/var/tmp` is the better place for large outputs
-- **`BSSH_MAX_TEMP_OUTPUT_MB`**: The most that the temporary file may have, in MB. Default: 10240
+- **`BSSH_MAX_TEMP_OUTPUT_MB`**: The most that the temporary file may have for all hosts together, in MB. Default: 10240
 
 ### Cache Variables
 
@@ -1956,7 +1958,7 @@ Each output file includes metadata headers:
 [actual command output follows]
 ```
 
-Until the host has ended, and for a host without an exit status, `# Incomplete: end missing` stands in the place of that line. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete. In `.error` files, the line is missing.
+Until the host has ended, and for a host without an exit status, `# Incomplete: end missing` stands in the place of that line. It stays if bssh is killed or the disk is full, so a file with an exit status is always complete. In `.error` files, the line is missing. The time may be followed by blanks, because the two lines differ in length and the header keeps its size.
 
 ### Example Usage
 ```bash

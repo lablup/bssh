@@ -139,7 +139,7 @@ async fn a_host_whose_output_cannot_be_stored_fails() {
         (
             "BSSH_MAX_TEMP_OUTPUT_MB",
             "1",
-            "larger than the 1 MB that a temporary file may have",
+            "which may have 1 MB for all hosts",
         ),
         ("TMPDIR", &missing, "Cannot keep the output in a temporary"),
     ] {
@@ -177,6 +177,25 @@ async fn a_host_whose_output_cannot_be_stored_fails() {
         command.env(variable, value);
         let (code, _, stderr) = Client::spawn(command, false).finish().await;
         assert_eq!(code, Some(0), "{stderr}");
+    }
+}
+
+/// Not only that of the first host, whose exit status is that of bssh otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_run_succeeds_whose_output_is_incomplete() {
+    let (work, _logs) = two_hosts(TestServer::default()).await;
+    let ssh_config = std::fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    // Without a command, each host runs its own one.
+    let commands = "Host a\n    RemoteCommand both\nHost b\n    RemoteCommand lines 500000\n";
+    work.write_private("ssh_config", &format!("{ssh_config}{commands}"));
+    for (limit, expected) in [("1", 1), ("100", 0)] {
+        let mut command = work.command(&["-H", "a,b"]);
+        command.env("BSSH_MAX_TEMP_OUTPUT_MB", limit);
+        let (code, stdout, stderr) = Client::spawn(command, false).finish().await;
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert!(stdout.contains("  out\n"), "{stderr}");
+        assert_eq!(stdout.contains("Error: "), expected == 1, "{stderr}");
+        assert_eq!(code, Some(expected), "{limit}: {stderr}");
     }
 }
 

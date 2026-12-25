@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::executor::{
     Execution, ExecutionResult, ExitCodeStrategy, HostOutput, Jobs, OutputMode, OutputWriter,
-    ParallelExecutor, RankDetector, StdoutClosed, WhenClosed, wait_for,
+    ParallelExecutor, RankDetector, StdoutClosed, StoreError, WhenClosed, wait_for,
 };
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
@@ -183,7 +183,7 @@ fn stdout_closed_exit_code(output_mode: &OutputMode) -> i32 {
 }
 
 /// [`OutputFormatter::format_node_output`] for an output that may be too large for
-/// the memory.
+/// the memory. If a part of it is missing, the run fails, whichever host it is.
 async fn print_host(
     output: &OutputWriter,
     result: &ExecutionResult,
@@ -218,6 +218,9 @@ async fn print_host(
     }
     text.extend(OutputFormatter::format_node_end(result).into_bytes());
     output.stdout(text).await?;
+    if result.result.as_ref().is_err_and(StoreError::is_cause_of) {
+        output.set_failed();
+    }
     if let Some(error) = read_error {
         output.set_failed();
         let message = format!(

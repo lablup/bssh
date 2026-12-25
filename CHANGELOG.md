@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **The files of `--output-dir` have the whole output.** They kept only the last 10 MB of standard output and of standard error. They now grow while the hosts run, and the time in their names is that of the start. Until a host has ended, and if it has no exit status, the header has the line `# Incomplete: end missing` instead of the exit status (#431).
-- `upload`, `download`, `ping` and `network-ping` print only errors and warnings with `-q` or `LogLevel QUIET` (#431).
-- Library: `execute_with_streaming` returns results without the output with `OutputMode::File`, as it did with `OutputMode::Stream`, because it is in the files. `execute` still returns all of it. `FileTransferParams` has the new public field `quiet`, which code that builds the struct has to set (#431).
+- `upload`, `download`, `ping` and `network-ping` print only what failed with `-q` or `LogLevel QUIET` (#431).
+- Library: `execute_with_streaming` returns results without the output with `OutputMode::File`, as it did with `OutputMode::Stream`, because it is in the files. Read it there, or use `execute`, which still returns all of it, and `save_outputs_to_files`. `FileTransferParams` has the new public field `quiet`, which code that builds the struct has to set, and `network_ping_nodes` and `ping_nodes_with_batch_mode` have a new last parameter `quiet` (#431).
 - **`-t` without a local terminal requests no remote one**, as with `ssh`, and says so. `-tt` requests one all the same (#427).
 - **pdsh mode prints as pdsh**: `host: line` as the lines arrive, or only the line with `-N`, without header, summary and TUI. Messages about hosts go to standard error in the form of pdsh, so `dshbak` can read the output (#427).
 - Ctrl+C ends a command on one host at the first press, as with `ssh` (#427).

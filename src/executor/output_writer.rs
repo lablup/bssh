@@ -18,6 +18,7 @@
 //! keeps neither Ctrl+C nor anything else waiting, and since nothing ever joins
 //! the thread, not even a write that never returns keeps the process alive.
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -193,9 +194,11 @@ fn write_pieces(
     mut stderr: impl Write,
 ) {
     let mut stderr_closed = false;
+    let is_reported = Cell::new(false);
     let failed = |name: &str, error: io::Error| {
+        state.failed.store(true, Ordering::Release);
         // Said once, because the cause usually stays.
-        if !state.failed.swap(true, Ordering::AcqRel) {
+        if !is_reported.replace(true) {
             diagnosticln!("Could not write to standard {name}: {error}");
         }
     };

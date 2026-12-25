@@ -720,7 +720,7 @@ impl ParallelExecutor {
         let _silent = self.silence_terminal(command, output_mode)?;
         if output_mode.is_normal() {
             let ctrl_c = ctrl_c.insert(CtrlC::listen_for_command(self.batch, self.nodes.len())?);
-            let file = Arc::new(TempFile::from_environment());
+            let file = Arc::new(TempFile::from_environment(self.nodes.len()));
             return self
                 .execute_until_interrupted(command, Some(file), ctrl_c)
                 .await;

@@ -2,9 +2,10 @@ use super::*;
 
 const PIECE: usize = 32 * 1024;
 
+/// A file for two hosts.
 fn in_directory(limit: u64) -> (tempfile::TempDir, Arc<TempFile>) {
     let directory = tempfile::tempdir().unwrap();
-    let file = Arc::new(TempFile::new(directory.path().to_path_buf(), limit));
+    let file = Arc::new(TempFile::new(directory.path().to_path_buf(), limit, 2));
     (directory, file)
 }
 
@@ -95,11 +96,11 @@ async fn an_output_that_fits_into_the_memory_needs_no_file() {
 async fn nothing_is_lost_when_the_output_cannot_be_stored() {
     let (directory, full) = in_directory(1);
     let missing = directory.path().join("missing");
-    let missing = Arc::new(TempFile::new(missing, 100));
+    let missing = Arc::new(TempFile::new(missing, 100, 1));
     for (file, reasons) in [
         (
             full,
-            ["larger than the 1 MB", "raise BSSH_MAX_TEMP_OUTPUT_MB"],
+            ["may have 1 MB for all", "raise BSSH_MAX_TEMP_OUTPUT_MB"],
         ),
         (missing, ["/missing. Use", "or set TMPDIR"]),
     ] {
@@ -120,6 +121,47 @@ async fn nothing_is_lost_when_the_output_cannot_be_stored() {
         let _ = output.finish().await;
         assert!(read(&mut output, false).await == expected);
     }
+}
+
+/// Store at most `most` bytes, and return how many could be stored.
+async fn fill(output: &mut HostOutput, most: usize) -> usize {
+    let mut length = 0;
+    while length < most {
+        let data = Bytes::from(vec![b'x'; PIECE]);
+        // Both count.
+        let part = match length / PIECE % 2 {
+            0 => CommandOutput::StdOut(data),
+            _ => CommandOutput::StdErr(data),
+        };
+        if output.add(part).await.is_err() {
+            break;
+        }
+        length += PIECE;
+    }
+    // The buffers are not in the file.
+    length
+}
+
+/// A command that prints without end on one of them must not make the others fail.
+#[tokio::test]
+async fn a_host_leaves_room_for_the_others() {
+    const MB: usize = 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let new = |hosts| Arc::new(TempFile::new(directory.path().to_path_buf(), 20, hosts));
+
+    let file = new(3);
+    let mut endless = HostOutput::new(Some(Arc::clone(&file)));
+    let length = fill(&mut endless, 100 * MB).await;
+    assert!((9 * MB..=11 * MB).contains(&length), "{length}");
+    let mut others = [(); 2].map(|()| HostOutput::new(Some(Arc::clone(&file))));
+    for other in &mut others {
+        assert_eq!(fill(other, 3 * MB).await, 3 * MB);
+        other.finish().await.unwrap();
+    }
+
+    let mut only_one = HostOutput::new(Some(new(1)));
+    let length = fill(&mut only_one, 100 * MB).await;
+    assert!((19 * MB..=21 * MB).contains(&length), "{length}");
 }
 
 /// The user or a time limit may end it at any time.

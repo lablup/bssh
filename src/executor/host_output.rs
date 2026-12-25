@@ -59,10 +59,17 @@ pub(crate) enum StoreError {
         source: io::Error,
     },
     #[error(
-        "The output of all hosts is larger than the {limit} MB that a temporary file may have. \
+        "The output is too large for the temporary file, which may have {limit} MB for all hosts. \
          Use --stream or --output-dir, or raise {LIMIT_VARIABLE}"
     )]
     Limit { limit: u64 },
+}
+
+impl StoreError {
+    /// Whether the output of the host with this `error` is incomplete for this reason.
+    pub(crate) fn is_cause_of(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
 }
 
 /// The temporary file of a run, which exists from the first write on.
@@ -70,6 +77,8 @@ pub(crate) struct TempFile {
     directory: PathBuf,
     /// In MB.
     limit: u64,
+    /// There are other hosts that may need a part of it.
+    is_shared: bool,
     state: Mutex<State>,
 }
 
@@ -81,27 +90,33 @@ struct State {
 }
 
 impl TempFile {
-    pub(crate) fn from_environment() -> Self {
+    /// For the output of a number of `hosts`.
+    pub(crate) fn from_environment(hosts: usize) -> Self {
         let limit = env_vars::number(LIMIT_VARIABLE, DEFAULT_LIMIT, "a number");
-        Self::new(directory(), limit)
+        Self::new(directory(), limit, hosts)
     }
 
-    fn new(directory: PathBuf, limit: u64) -> Self {
+    fn new(directory: PathBuf, limit: u64, hosts: usize) -> Self {
         Self {
             directory,
             limit,
+            is_shared: hosts > 1,
             state: Mutex::default(),
         }
     }
 
-    /// Write `bytes` and return where they are.
-    fn append(&self, bytes: &[u8]) -> Result<u64, StoreError> {
+    /// Write `bytes` and return where they are. With them, the file has `stored` bytes
+    /// of their host.
+    fn append(&self, bytes: &[u8], stored: u64) -> Result<u64, StoreError> {
         let limit = self.limit.saturating_mul(1024 * 1024);
         let (file, start) = {
             let mut state = self.state();
             let start = state.end;
             let end = start.saturating_add(bytes.len() as u64);
-            if end > limit {
+            // One of several hosts gets no more than it leaves for the others, so a
+            // command that prints without end on one of them takes at most half.
+            let has_room = |left| !self.is_shared || stored <= left;
+            if !limit.checked_sub(end).is_some_and(has_room) {
                 return Err(StoreError::Limit { limit: self.limit });
             }
             let file = match &state.file {
@@ -188,6 +203,8 @@ struct Stream {
     parts: VecDeque<(u64, usize)>,
     writing: Option<JoinHandle<Written>>,
     held: Vec<u8>,
+    /// How much was given to the file.
+    stored: u64,
 }
 
 impl Stream {
@@ -195,8 +212,14 @@ impl Stream {
         self.parts.is_empty() && self.writing.is_none() && self.held.is_empty()
     }
 
-    /// Add `data`, also if this fails or is dropped.
-    async fn add(&mut self, file: Option<&Arc<TempFile>>, data: &[u8]) -> Result<(), StoreError> {
+    /// Add `data`, also if this fails or is dropped. The other stream of the host has
+    /// `stored` bytes in the file.
+    async fn add(
+        &mut self,
+        file: Option<&Arc<TempFile>>,
+        data: &[u8],
+        stored: u64,
+    ) -> Result<(), StoreError> {
         let Some(file) = file else {
             self.held.extend_from_slice(data);
             return Ok(());
@@ -213,9 +236,11 @@ impl Stream {
         }
         let free = self.settle().await?;
         let buffer = std::mem::replace(&mut self.held, free);
+        self.stored += buffer.len() as u64;
+        let stored = self.stored + stored;
         let file = Arc::clone(file);
         self.writing = Some(tokio::task::spawn_blocking(move || Written {
-            result: file.append(&buffer),
+            result: file.append(&buffer, stored),
             buffer,
         }));
         Ok(())
@@ -269,8 +294,8 @@ impl HostOutput {
     pub(super) async fn add(&mut self, output: CommandOutput) -> Result<(), StoreError> {
         let file = self.file.as_ref();
         match output {
-            CommandOutput::StdOut(data) => self.stdout.add(file, &data).await,
-            CommandOutput::StdErr(data) => self.stderr.add(file, &data).await,
+            CommandOutput::StdOut(data) => self.stdout.add(file, &data, self.stderr.stored).await,
+            CommandOutput::StdErr(data) => self.stderr.add(file, &data, self.stdout.stored).await,
             // The execution returns it.
             CommandOutput::ExitCode(_) => Ok(()),
         }
