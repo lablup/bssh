@@ -14,6 +14,7 @@
 
 //! The prompt of `--prompt-format`, and the colors of the nodes.
 
+use std::io::IsTerminal as _;
 use std::time::Duration;
 
 use crate::node::Node;
@@ -72,11 +73,14 @@ impl Place {
 
 type Value = fn(&Place) -> &str;
 
+/// The variable for the directory of the remote shell.
+const DIRECTORY: &str = "{pwd}";
+
 const VARIABLES: [(&str, Value); 4] = [
     ("{node}", |place| &place.node),
     ("{user}", |place| &place.user),
     ("{host}", |place| &place.host),
-    ("{pwd}", |place| &place.directory),
+    (DIRECTORY, |place| &place.directory),
 ];
 
 /// `format` with its colors and line breaks. Everything else that changes the
@@ -151,16 +155,27 @@ fn join<'a>(values: impl Iterator<Item = &'a str>) -> String {
 }
 
 impl InteractiveCommand {
+    /// The format of the prompt, unless it shows the states of several nodes.
+    fn format(&self) -> Option<&str> {
+        match self.prompt_format.as_str() {
+            "" => self.single_node.then_some(DEFAULT_FORMAT),
+            format => Some(format),
+        }
+    }
+
+    /// Whether the user sees the directories of the shells. Only then bssh may ask
+    /// for them, because what reads the question may be a program that is no shell.
+    pub(super) fn shows_directory(&self) -> bool {
+        let shows_it = |format: &str| format.contains(DIRECTORY);
+        std::io::stdin().is_terminal() && self.format().is_some_and(shows_it)
+    }
+
     /// The prompt for lines that go to `sessions`.
     pub(super) fn prompt_of<'a>(
         &self,
         sessions: impl IntoIterator<Item = &'a NodeSession>,
     ) -> String {
-        let format = match self.prompt_format.as_str() {
-            "" => DEFAULT_FORMAT,
-            format => format,
-        };
-        let format = shown_format(format);
+        let format = shown_format(self.format().unwrap_or(DEFAULT_FORMAT));
         let places: Vec<_> = sessions
             .into_iter()
             .map(|session| Place::new(&session.node, session.directory.name()))
@@ -205,8 +220,10 @@ fn color_code(name: &str) -> Option<&'static str> {
 }
 
 /// The working directory of a remote shell. Only the shell knows it, so the output
-/// of the `pwd` that bssh sends at the start and after a `cd` is read.
+/// of the `pwd` that bssh sends at the start and after a `cd` is read. If no prompt
+/// shows it, bssh sends none.
 pub(super) struct Directory {
+    is_shown: bool,
     name: Option<String>,
     /// The shell has not answered yet.
     is_awaited: bool,
@@ -216,18 +233,29 @@ pub(super) struct Directory {
     line: Vec<u8>,
 }
 
-impl Default for Directory {
-    fn default() -> Self {
+impl Directory {
+    /// `is_shown` is [`InteractiveCommand::shows_directory`].
+    pub fn new(is_shown: bool) -> Self {
         Self {
+            is_shown,
             name: None,
-            is_awaited: true,
-            is_followed: true,
+            is_awaited: is_shown,
+            is_followed: is_shown,
             line: Vec::new(),
         }
     }
-}
 
-impl Directory {
+    /// What to send at first, if anything. `cd` is the command that changes to the
+    /// directory of `--work-dir`.
+    pub fn first_line(&self, cd: Option<String>) -> Option<String> {
+        match (cd, self.is_shown) {
+            (Some(cd), true) => Some(format!("{cd} && pwd\n")),
+            (Some(cd), false) => Some(cd + "\n"),
+            (None, true) => Some("pwd\n".to_string()),
+            (None, false) => None,
+        }
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or("~")
     }
@@ -238,6 +266,9 @@ impl Directory {
 
     /// What to send for the line `command`: also a `pwd` if it is a `cd`.
     pub fn follow(&mut self, command: &str) -> String {
+        if !self.is_shown {
+            return command.to_string();
+        }
         let first = command.split_whitespace().next();
         let is_cd = first == Some("cd");
         self.is_followed = is_cd;
@@ -345,7 +376,7 @@ mod tests {
 
     #[test]
     fn the_directory_is_the_answer_to_the_last_cd() {
-        let mut directory = Directory::default();
+        let mut directory = Directory::new(true);
         assert_eq!(directory.name(), "~");
         directory.look_at(b"Welcome\n/home/al");
         assert!(directory.is_awaited());
@@ -365,6 +396,17 @@ mod tests {
         directory.look_at(b"/tmp\n/etc\n/tmp\n");
         assert_eq!(directory.name(), "/tmp");
         assert_eq!(directory.follow("cdrecord"), "cdrecord");
+    }
+
+    #[test]
+    fn nothing_asks_for_a_directory_that_is_not_shown() {
+        let mut directory = Directory::new(false);
+        assert!(!directory.is_awaited());
+        assert_eq!(directory.first_line(None), None);
+        let cd = Some("cd /tmp".to_string());
+        assert_eq!(directory.first_line(cd).unwrap(), "cd /tmp\n");
+        assert_eq!(directory.follow("cd /etc"), "cd /etc");
+        assert!(!directory.is_awaited());
     }
 
     #[test]

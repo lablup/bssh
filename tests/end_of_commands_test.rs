@@ -503,8 +503,18 @@ const SESSIONS: [(usize, &[&str]); 2] = [(2, &["-H", "good,good2"]), (1, &["-T",
 
 /// Run such a session, and check that it leaves the terminal as it was.
 async fn interactive(site: &Site, hosts: &[&str], replies: Vec<(&'static str, Reply)>) -> String {
+    interactive_with(site, hosts, &[], replies).await
+}
+
+/// The same, with options of the subcommand.
+async fn interactive_with(
+    site: &Site,
+    hosts: &[&str],
+    options: &[&str],
+    replies: Vec<(&'static str, Reply)>,
+) -> String {
     let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
-    client.args(hosts).arg("interactive");
+    client.args(hosts).arg("interactive").args(options);
     let output = site
         .work
         .run_program_in_shell(terminal::RUN_CLIENT, client, replies)
@@ -640,32 +650,104 @@ async fn ctrl_c_in_interactive_does_not_concern_inactive_hosts() {
     assert!(output.contains("status=0\r\n"), "{output}");
 }
 
-/// The program at the other end may be no shell, and take each line as its input.
-#[tokio::test(flavor = "multi_thread")]
-async fn ctrl_c_in_interactive_types_nothing_into_the_remote_program() {
-    let options = |root: &Path| format!("ForceCommand cat >> {}/got.$$", root.display());
-    let Some(site) = Site::with_options(options) else {
-        return;
-    };
-    let typed = || -> Vec<String> {
+/// A site on which every login only gets what the client sends, as a program does
+/// that is no shell. Each writes it to a file.
+fn site_without_shell() -> Option<Site> {
+    Site::with_options(|root| format!("ForceCommand cat >> {}/got.$$", root.display()))
+}
+
+/// Wait until `count` programs have received `expected` each, and forget it.
+async fn assert_received(site: &Site, count: usize, expected: &str) {
+    let files = || {
         let files = fs::read_dir(&site.work.root).unwrap();
         files
             .map(|file| file.unwrap().path())
             .filter(|path| path.file_stem().is_some_and(|name| name == "got"))
-            // The session asks for the directory at first.
-            .map(|path| fs::read_to_string(path).unwrap().replace("pwd\n", ""))
+    };
+    let received = || -> Vec<String> {
+        files()
+            .map(|path| fs::read_to_string(path).unwrap())
             .collect()
     };
-    let mut total = 0;
+    let start = Instant::now();
+    while received() != vec![expected; count] {
+        let received = received();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{received:?} instead of {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    files().for_each(|path| remove(&path));
+}
+
+/// The program at the other end may be no shell, and take each line as its input.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_types_nothing_into_the_remote_program() {
+    let Some(site) = site_without_shell() else {
+        return;
+    };
     for (count, hosts) in SESSIONS {
         let replies = [(PROMPT, "\x03"), (PROMPT, "hello\n"), (PROMPT, "\x04")];
         let replies = replies.map(|(question, reply)| (question, Reply::Type(reply)));
-        interactive(&site, hosts, replies.into()).await;
-        total += count;
-        let start = Instant::now();
-        while typed() != vec!["hello\n"; total] {
-            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", typed());
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let options = ["--prompt-format", "{host}> "];
+        interactive_with(&site, hosts, &options, replies.into()).await;
+        assert_received(&site, count, "hello\n").await;
+    }
+}
+
+/// bssh asks for the directory only for a prompt that shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_program_gets_pwd_only_for_a_prompt_with_the_directory() {
+    const FORMAT: &str = "--prompt-format";
+    const DIRECTORY: [&str; 2] = ["--work-dir", "/tmp"];
+    let [several, one] = SESSIONS;
+    let Some(site) = site_without_shell() else {
+        return;
+    };
+    for ((count, hosts), format, expected) in [
+        // The prompt that one host has without a format shows it.
+        (one, None, ["pwd\n", " && pwd\n", "cd /\npwd\n"]),
+        (one, Some("{host}> "), ["", "\n", "cd /\n"]),
+        (several, None, ["", "\n", "cd /\n"]),
+        (several, Some("{host}> "), ["", "\n", "cd /\n"]),
+        (
+            several,
+            Some("{pwd}> "),
+            ["pwd\n", " && pwd\n", "cd /\npwd\n"],
+        ),
+    ] {
+        let [first, after_cd, line] = expected;
+        let format = format.map_or(vec![], |format| vec![FORMAT, format]);
+        for (options, expected) in [
+            (format.clone(), format!("{first}{line}")),
+            (
+                [&format[..], &DIRECTORY].concat(),
+                format!("cd /tmp{after_cd}{line}"),
+            ),
+        ] {
+            let replies = vec![
+                (PROMPT, Reply::Type("cd /\n")),
+                (PROMPT, Reply::Type("\x04")),
+            ];
+            interactive_with(&site, hosts, &options, replies).await;
+            assert_received(&site, count, &expected).await;
+        }
+    }
+
+    // Without a terminal, there is no prompt.
+    let input = site.work.write_private("input", "cd /\nhello\n");
+    for (count, hosts) in SESSIONS {
+        for (options, first) in [
+            (&[][..], ""),
+            (&[FORMAT, "{pwd}> "], ""),
+            (&DIRECTORY, "cd /tmp\n"),
+        ] {
+            let mut client = site.work.program(env!("CARGO_BIN_EXE_bssh"));
+            client.args(hosts).arg("interactive").args(options);
+            let input = Stdio::from(fs::File::open(&input).unwrap());
+            site.work.run_without_tty(client, input).await;
+            assert_received(&site, count, &format!("{first}cd /\nhello\n")).await;
         }
     }
 }

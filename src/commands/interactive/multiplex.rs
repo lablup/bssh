@@ -47,8 +47,7 @@ impl InteractiveCommand {
         crate::outln!("");
 
         let has_custom_prompt = !self.prompt_format.is_empty();
-        let shows_directory =
-            lines.is_at_terminal() && has_custom_prompt && self.prompt_format.contains("{pwd}");
+        let shows_directory = self.shows_directory();
         if shows_directory
             && self
                 .await_directories(&mut sessions, &mut lines, &screen)
@@ -222,11 +221,7 @@ impl InteractiveCommand {
                     for session in &mut sessions {
                         if session.is_connected && session.is_active {
                             has_active_node = true;
-                            let command = if shows_directory {
-                                session.directory.follow(&command_to_execute)
-                            } else {
-                                command_to_execute.clone()
-                            };
+                            let command = session.directory.follow(&command_to_execute);
                             let mut sending = std::pin::pin!(session.send(&command));
                             let mut sent = Ok(());
                             while session.is_connected {

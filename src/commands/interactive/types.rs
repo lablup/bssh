@@ -116,6 +116,7 @@ impl NodeSession {
         node: Node,
         client: Client,
         channel: Channel<Msg>,
+        directory: Directory,
         agent_forwarding_lease: Option<AgentForwardingLease>,
     ) -> Self {
         Self {
@@ -123,7 +124,7 @@ impl NodeSession {
             client,
             channel,
             _agent_forwarding_lease: agent_forwarding_lease,
-            directory: Directory::default(),
+            directory,
             is_connected: true,
             is_active: true,
             lines: LineBuffer::new(String::new(), Instant::now()),
