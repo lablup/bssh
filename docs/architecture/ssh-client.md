@@ -45,7 +45,7 @@
   - `keepalive_interval`: Interval between keepalive packets (default: 30s, 0 to disable)
   - `keepalive_max`: Maximum unanswered keepalive packets before disconnect (default: 3)
   - Equivalent to OpenSSH `ServerAliveInterval` and `ServerAliveCountMax`
-  - russh sends these packets only after the login, and not while it waits for a write. `ServerAlive` in `tokio_client/server_alive.rs`, around the stream of each connection, covers the rest: it fails a write that does not go on, and a read after something was sent that the server does not react to, after the same time. It starts after the key exchange, for which `ConnectTimeout` counts, and does not count while the user is asked something
+  - russh sends these packets only after the login, and not while it waits for a write. `ServerAlive` in `tokio_client/server_alive.rs`, around the stream of each connection, covers the rest: it fails a write that does not go on, and a read after something was sent that the server does not react to, after the same time. With the default values, the limit of such a read is 10 minutes, because a server may wait for a person during the login, and OpenSSH sets no limit without `ServerAliveInterval`. It starts after the key exchange, for which `ConnectTimeout` counts, and does not count while the user is asked something
   - Both end with `Error::ServerSilent`
 - `raise_limit` in `utils/descriptors.rs` lets bssh open as many files as the system allows. The programs that it starts get the limit that it was started with
 

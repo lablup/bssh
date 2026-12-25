@@ -3000,7 +3000,7 @@ impl Client {
         let connection_info = handler.connection_info_state();
         // The connect time is deducted from the banner and key exchange
         // budget, as kex_exchange_identification does with the remainder
-        // ssh_connect_direct leaves behind. Authentication below is unbounded.
+        // ssh_connect_direct leaves behind. `ServerAlive` limits the login.
         let mut handle = super::connect_timeout::bounded_handshake(
             config,
             stream,

@@ -406,7 +406,7 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
-A server that does not answer anymore is given up after three intervals of 30 seconds, as `--server-alive-interval` and `--server-alive-count-max` say. This also counts during the login and while bssh sends data to it, but not while bssh asks you something.
+A server that does not answer anymore is given up after three intervals of 30 seconds, as `--server-alive-interval` and `--server-alive-count-max` say. This also counts during the login and while bssh sends data to it, but not while bssh asks you something. With the default values, a server has 10 minutes for each answer during the login, because it may itself wait for a person, such as for a confirmation on a telephone.
 
 #### Lists of hosts
 

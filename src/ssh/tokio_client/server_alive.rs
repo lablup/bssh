@@ -23,7 +23,10 @@
 //! requests that are not answered.
 //!
 //! A server owes nothing while bssh asks the user or signs, because the last
-//! thing that happened is then what the server has sent.
+//! thing that happened is then what the server has sent. A server may itself wait
+//! for a person during the login, such as for a confirmation on a telephone.
+//! OpenSSH waits for it as long as the server does unless `ServerAliveInterval`
+//! is set, so [`DEFAULT_ANSWER_TIME`] applies with the default values of bssh.
 
 use std::io;
 use std::pin::Pin;
@@ -36,6 +39,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
 use super::connect_timeout::HandshakeProgress;
+use super::connection::{DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX};
+
+/// How long a server may take for an answer if nobody has set a time. After the
+/// login, russh notices a silent server earlier.
+const DEFAULT_ANSWER_TIME: Duration = Duration::from_secs(600);
 
 /// Goes around the stream of one connection, whose session reads and writes in
 /// one task.
@@ -46,8 +54,10 @@ pub(crate) struct ServerAlive<S> {
     is_handshake_over: bool,
     /// `None` without a limit.
     interval: Option<Duration>,
-    /// So many intervals may pass.
-    limit: usize,
+    /// So many intervals may pass during a write.
+    write_limit: usize,
+    /// So many intervals may pass until an answer.
+    answer_limit: usize,
     /// How many have passed since something has happened.
     passed: usize,
     timer: Option<Pin<Box<Sleep>>>,
@@ -60,14 +70,21 @@ pub(crate) struct ServerAlive<S> {
 
 impl<S> ServerAlive<S> {
     pub(crate) fn new(inner: S, config: &Config, handshake: Arc<HandshakeProgress>) -> Self {
+        let write_limit = config.keepalive_max;
+        let interval = config.keepalive_interval.filter(|_| write_limit > 0);
+        let default_interval = Duration::from_secs(DEFAULT_KEEPALIVE_INTERVAL);
+        let is_default = interval == Some(default_interval) && write_limit == DEFAULT_KEEPALIVE_MAX;
+        let answer_limit = match is_default {
+            true => (DEFAULT_ANSWER_TIME.as_secs() / DEFAULT_KEEPALIVE_INTERVAL) as usize - 1,
+            false => write_limit,
+        };
         Self {
             inner,
             handshake,
             is_handshake_over: false,
-            interval: config
-                .keepalive_interval
-                .filter(|_| config.keepalive_max > 0),
-            limit: config.keepalive_max,
+            interval,
+            write_limit,
+            answer_limit,
             passed: 0,
             timer: None,
             is_counting: false,
@@ -91,9 +108,9 @@ impl<S> ServerAlive<S> {
         self.passed = 0;
     }
 
-    /// Fail if nothing has happened for too long. Otherwise the task is woken to
-    /// look again.
-    fn check(&mut self, context: &mut Context<'_>) -> io::Result<()> {
+    /// Fail if nothing has happened for more than `limit` intervals. Otherwise the
+    /// task is woken to look again.
+    fn check(&mut self, limit: usize, context: &mut Context<'_>) -> io::Result<()> {
         let Some(interval) = self.interval.filter(|_| self.is_handshake_over) else {
             return Ok(());
         };
@@ -108,7 +125,7 @@ impl<S> ServerAlive<S> {
         // what has arrived meanwhile before it gives up.
         while timer.as_mut().poll(context).is_ready() {
             self.passed += 1;
-            if self.passed > self.limit {
+            if self.passed > limit {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the server does not respond",
@@ -126,7 +143,7 @@ impl<S> ServerAlive<S> {
     ) -> Poll<io::Result<T>> {
         if result.is_pending() {
             self.is_write_blocked = true;
-            if let Err(error) = self.check(context) {
+            if let Err(error) = self.check(self.write_limit, context) {
                 return Poll::Ready(Err(error));
             }
         } else if self.is_write_blocked {
@@ -159,7 +176,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ServerAlive<S> {
             this.is_owed = false;
             this.note_progress();
         } else if this.is_owed {
-            this.check(context)?;
+            this.check(this.answer_limit, context)?;
         }
         result
     }
@@ -214,8 +231,16 @@ mod tests {
     const INTERVAL: Duration = Duration::from_secs(10);
 
     fn alive(stream: DuplexStream, limit: usize) -> ServerAlive<DuplexStream> {
+        alive_with(stream, INTERVAL, limit)
+    }
+
+    fn alive_with(
+        stream: DuplexStream,
+        interval: Duration,
+        limit: usize,
+    ) -> ServerAlive<DuplexStream> {
         let mut config = Config::default();
-        config.keepalive_interval = Some(INTERVAL);
+        config.keepalive_interval = Some(interval);
         config.keepalive_max = limit;
         let handshake = Arc::new(HandshakeProgress::default());
         handshake.disarm();
@@ -271,6 +296,28 @@ mod tests {
         let _server = slow_reader.await.unwrap();
         let time = gives_up(client.write_all(b"more")).await.unwrap();
         assert!(time >= INTERVAL * 3, "{time:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_waits_for_a_person_has_more_time_by_default() {
+        let interval = Duration::from_secs(DEFAULT_KEEPALIVE_INTERVAL);
+        let (client, mut server) = tokio::io::duplex(100);
+        let mut client = alive_with(client, interval, DEFAULT_KEEPALIVE_MAX);
+        client.write_all(b"question").await.unwrap();
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(590)).await;
+            server.write_all(b"answer").await.unwrap();
+            server
+        });
+        assert_eq!(client.read(&mut [0; 10]).await.unwrap(), 6);
+        let _server = answer.await.unwrap();
+
+        client.write_all(b"question").await.unwrap();
+        let time = gives_up(client.read(&mut [0; 10])).await.unwrap();
+        assert_eq!(time.as_secs(), 600);
+        // A connection that takes no more data does not wait for a person.
+        let time = gives_up(client.write_all(&[0; 1000])).await.unwrap();
+        assert!(time <= interval * 5, "{time:?}");
     }
 
     #[tokio::test(start_paused = true)]
