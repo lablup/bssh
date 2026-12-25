@@ -332,10 +332,13 @@ fn a_process_left_behind_neither_delays_the_answer_nor_survives() {
 
 #[test]
 fn the_question_is_one_argument_and_nothing_else_is_passed() {
-    // Inherited by every child unless something is done about it.
-    let leaked = std::fs::File::open("/dev/null").unwrap();
-    fcntl(&leaked, FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty())).unwrap();
-    let descriptor = std::os::fd::AsRawFd::as_raw_fd(&leaked);
+    // Inherited by every child unless something is done about it. The number is above
+    // those of a shell, which has its script open as 10 or 255.
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let descriptor = fcntl(&file, FcntlArg::F_DUPFD(100)).unwrap();
+    // SAFETY: nothing else has this new descriptor.
+    let _leaked =
+        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(descriptor) };
     let script = Script::new(&format!(
         "printf '%s|' \"$#\" \"$@\" > \"$dir/arguments\"\n\
          [ -e /dev/fd/{descriptor} ] && echo open > \"$dir/descriptor\"\n\
