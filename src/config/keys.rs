@@ -248,10 +248,10 @@ impl Unknown {
                 if !INTERACTIVE.contains(&key.name.as_str()) {
                     self.add(path, key, INTERACTIVE.iter());
                 }
-            } else if !matches!(value, Structure::Null) {
-                if let Some(listed) = self.without_effect.add(key) {
-                    listed.push(describe_key(path, key));
-                }
+            } else if !matches!(value, Structure::Null)
+                && let Some(listed) = self.without_effect.add(key)
+            {
+                listed.push(describe_key(path, key));
             }
         }
     }
