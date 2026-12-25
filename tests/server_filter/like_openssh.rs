@@ -22,7 +22,7 @@ use russh_sftp::protocol::{Packet, StatusCode};
 use serde_json::json;
 
 use super::bssh_server::{Files, Running, Server, has_openssh, run};
-use super::robustness::{KINDS, assert_status, change, files, remote};
+use super::robustness::{KINDS, assert_status, change, files, remote, words_of};
 use super::{Sftp, content, directory, exists, filter, refused, works};
 
 /// With the directories that it is in.
@@ -98,7 +98,7 @@ fn a_recursive_download_follows_links() {
         for name in ["self", "sub/up", "to-other/back"] {
             assert!(!server.files.path("tree").join(name).exists(), "{name}");
         }
-        let loops = "Too many levels of symbolic links";
+        let loops = &*words_of(nix::libc::ELOOP);
         let mut expected = vec![
             ("self", loops),
             ("sub/up", loops),
