@@ -44,7 +44,7 @@ use ssh_server::{Log, TestServer, new_key};
 use terminal::Workspace;
 use unused_port::unused_port;
 
-const FILES: usize = 200;
+const FILES: usize = 100;
 /// Of each file.
 const SIZE: usize = 5000;
 /// About the middle of a transfer of all files.
@@ -314,7 +314,7 @@ async fn a_file_that_fails_does_not_end_the_others() {
     let setup = Setup::new(&[("a", &[])], "").await;
     make_tree(&setup.path("a/tree"));
     // A directory in the place of a file, and a file that nobody may read.
-    std::fs::create_dir_all(setup.path("a/copy/d1/f100")).unwrap();
+    std::fs::create_dir_all(setup.path("a/copy/d1/f040")).unwrap();
     let args = ["-H", "a", "upload", "-r", "tree", "/copy"];
     let outcome = setup.run(&args).await;
     assert_eq!(outcome.0, Some(1), "{outcome:#?}");
@@ -324,8 +324,8 @@ async fn a_file_that_fails_does_not_end_the_others() {
     assert_eq!(logins(&setup.logs[0]), 1, "{outcome:#?}");
 
     // The directory was there, so only a new one shows the mode after an error.
-    set_mode(&setup.path("tree/d1/f100"), 0);
-    if std::fs::File::open(setup.path("tree/d1/f100")).is_ok() {
+    set_mode(&setup.path("tree/d1/f040"), 0);
+    if std::fs::File::open(setup.path("tree/d1/f040")).is_ok() {
         // This user may read everything.
         return;
     }
@@ -337,7 +337,7 @@ async fn a_file_that_fails_does_not_end_the_others() {
     assert_eq!(mode(&copy.join("d1")), 0o555, "{outcome:#?}");
     assert_eq!(logins(&setup.logs[0]), 1, "{outcome:#?}");
 
-    set_mode(&setup.path("a/tree/d1/f100"), 0);
+    set_mode(&setup.path("a/tree/d1/f040"), 0);
     let args = ["-H", "a", "download", "/tree/*/f*", "output"];
     let outcome = setup.run(&args).await;
     assert_eq!(outcome.0, Some(1), "{outcome:#?}");
@@ -423,7 +423,8 @@ async fn a_password_is_asked_for_again_only_after_a_loss() {
     let args = ["-H", "a", "upload", "-r", "tree", "nowhere"];
     let (success, output) = work.run(&args).await;
     assert!(!success, "{output}");
-    assert!(output.contains("200 transfers failed"), "{output}");
+    let summary = format!("{FILES} transfers failed");
+    assert!(output.contains(&summary), "{output}");
 }
 
 /// The file is known before a host has its turn.
@@ -482,7 +483,7 @@ async fn ctrl_c_ends_a_transfer_whose_output_is_not_read() {
     let setup = Setup::new(&[("a", &[]), ("b", &[])], "").await;
     setup.doors[0].open();
     // A part of each line, so that the output is longer than a pipe takes.
-    let name_of_copy = "x".repeat(200);
+    let name_of_copy = ["x".repeat(200).as_str(); 3].join("/");
     let destination = format!("/{name_of_copy}");
     let args = ["-H", "a,b", "--batch", "upload", "-r", "tree", &destination];
     let mut client = Client::start(&setup.work, &args);

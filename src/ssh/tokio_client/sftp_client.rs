@@ -679,7 +679,8 @@ impl RemoteFile {
         loop {
             while !eof
                 && in_flight.len() + pending.len() < window
-                && (in_flight.is_empty() || next_offset - next_to_write < MAX_READ_AHEAD)
+                && (in_flight.is_empty()
+                    || next_offset - next_to_write + chunk_size as u64 <= MAX_READ_AHEAD)
                 && file_end.is_none_or(|end| next_offset < end)
             {
                 let session = Arc::clone(&self.session);
