@@ -270,6 +270,10 @@ async fn output_waits_while_a_question_is_open() {
         &[("a", asking.port), ("b", server.start().await)],
         "    IdentityFile ~/id\n    IdentitiesOnly yes",
     );
+    // The message about a new host key does not wait, so the key is known before.
+    let (succeeded, output) = work.run(&["-H", "b", "--stream", "both"]).await;
+    assert!(succeeded, "{output}");
+    log.lock().unwrap().clear();
     // The other host prints when the question is on the screen, and is done.
     let is_ready = move || {
         may_print.store(true, Ordering::SeqCst);
@@ -279,8 +283,7 @@ async fn output_waits_while_a_question_is_open() {
             .any(|event| event == "disconnected")
     };
     let replies = vec![(QUESTION, Reply::When(Box::new(is_ready), "123456\n"))];
-    // The message about a new host key does not wait.
-    let command = work.command(&["-o", "LogLevel=ERROR", "-H", "a,b", "--stream", "ask"]);
+    let command = work.command(&["-H", "a,b", "--stream", "ask"]);
     let (_, output) = work.run_command_on_tty(command, replies).await;
     let (_, after) = output.split_once(QUESTION).unwrap();
     let (answer, rest) = after.split_once('\n').unwrap();
