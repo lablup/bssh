@@ -91,7 +91,7 @@ audit:
 | `command_executed` | It has ended. `failure` is an exit status other than 0, and `error` means that the server ended it or could not start it. The latter has no `command_started`. `details` says if the client had left before the end | `command`, `exit_status`, `signal`, `duration_ms`, `details` |
 | `command_blocked` | SFTP, SCP or another subsystem was refused, because it is disabled or does not exist | `command`, `details` |
 | `shell_started`, `shell_ended` | The same for a shell. What is typed in it is not recorded | as for commands |
-| `file_open_read`, `file_open_write` | A file was opened, or could not be | `path`, `details` |
+| `file_open_read`, `file_open_write` | A file was opened, or could not be. If the path has symbolic links, `dest_path` is the file that was opened | `path`, `dest_path`, `details` |
 | `file_uploaded`, `file_downloaded` | The end of a transfer, with its result and the bytes that were written or read. See [Bytes and Results of Transfers](#bytes-and-results-of-transfers) | `path`, `bytes`, `details` |
 | `file_close` | The file was closed, after a transfer of any result | `path` |
 | `file_deleted`, `directory_created`, `directory_deleted`, `directory_listed` | One operation | `path`, `details` |
@@ -109,7 +109,7 @@ An operation has one event with its result. A transfer has three: when the file 
 
 A connection that ends before a file is closed is a failed transfer. A file that was opened for reading and writing has `file_open_write`, `file_uploaded`, and `file_downloaded` if something was read.
 
-These are not recorded: questions about attributes (`stat`), links and paths, each part of a transfer, the question of a client for login methods, connections that the client ends without an attempt to log in, the start of SFTP itself, channels that are refused because a connection has too many of them, requests to forward ports, an agent or X11 (the server refuses all of them), terminals and window sizes, variables that a client asks to set, and what a user does in a shell or a program does. The names `file_read` and `file_write` are reserved.
+These are not recorded: questions about attributes (`stat`), links and paths, each part of a transfer, the question of a client for login methods, connections that the client ends without an attempt to log in, the start of SFTP itself, channels that are refused because a connection has too many of them, requests to forward ports, an agent or X11 (the server refuses all of them), terminals and window sizes, variables that a client asks to set, and what a user does in a shell or a program does. Attempts to log in that the SSH protocol library refuses before the server sees them have no event either: certificates that are expired, damaged or meant for hosts, methods that the server does not know, and requests to change a password. None of them can become a login. The names `file_read` and `file_write` are reserved.
 
 The end of a program can come after the `session_end` of its connection, because the server ends the programs of a client that has left.
 
@@ -154,7 +154,7 @@ Each event has these fields, which are `null` or empty if there is nothing for t
 - `result` is `success`, `failure`, `denied`, `allowed` or `error`.
 - `protocol` is `ssh`, `sftp` or `scp`.
 - `user` is what the client gave. In events of a failed login, no such user has to exist.
-- `path` is the path on the host as the client asked for it, with symbolic links as they are. Events of the filter have the path after links were followed.
+- `path` is the path on the host as the client asked for it, with symbolic links as they are. A user can give a link any name, so look at `dest_path` of `file_open_read` and `file_open_write` for the file that was really read or written. It is `null` if it is the same as `path`. Events of the filter have the path after links were followed.
 - `key` is the SHA256 fingerprint of a public key, and `rule` is the name of a rule of the filter.
 - The fields `method`, `key`, `command`, `exit_status`, `signal`, `operation`, `rule` and `duration_ms` are left out if there is nothing for them.
 
@@ -164,9 +164,9 @@ The `timestamp` field is an RFC 3339 UTC string with a `Z` suffix. It carries 0,
 
 Clients choose names, paths and commands, so these are escaped before they are written as JSON: a backslash is `\\`, a line break `\n`, another control character or a byte that is not UTF-8 `\x1b`, and an invisible character, a space other than the usual one, or a character that changes the direction of text `\u{202e}`. This includes the joiners in some emoji and in names of some languages. No text can look like the end of a record, two different texts are never written in the same way, and `jq -r` prints each on one line. Letters of different alphabets that look alike are not changed. SFTP paths that are not UTF-8 have the replacement character U+FFFD in place of such bytes, because the server handles them that way.
 
-A name is cut after 1024 bytes, a path after 4096 and a command after 8192. The end is then `\[N more bytes]`, which no client can write itself.
+A name is cut after 1024 bytes, a path after 4096 and a command after 8192, all counted with their escapes. The missing part is then `\[N more bytes]`, which no client can write itself. In a name, this is the end. A path and a command keep their first and their last half, because the end tells which file it is and can be what matters in a command. The middle is still unknown, so treat a command that was cut as unusual. `grep -F ' more bytes]' audit.log` finds the records with such a mark, and those where a client wrote the same words.
 
-**Commands are recorded as the client gave them, and can contain passwords and tokens.** Protect the log as you would protect these. The log never has passwords of a login, private keys, or the values of environment variables.
+**Commands are recorded as the client gave them, and can contain passwords and tokens.** Protect the log as you would protect these. A user who types a password where a user name belongs leaves it in the log too. The log never has other passwords of a login, private keys, or the values of environment variables.
 
 ## Exporters
 
@@ -217,7 +217,7 @@ With `copytruncate`, events that are written between the copy and the end of the
 
 Sends events to an OpenTelemetry Collector via OTLP/gRPC, as log records. `event.type`, `result` and the other names have the same spelling as in a file. The attributes are `event.id`, `event.type`, `session.id`, `user.name`, `result`, `client.ip`, `file.path`, `file.dest_path`, `file.bytes`, `protocol`, `details`, `method`, `key`, `command`, `exit_status`, `signal`, `operation`, `rule` and `duration_ms`.
 
-With `https`, the certificate of the collector must be valid for the host of `endpoint` and signed by an authority that the system trusts. For an authority of your own, add it to the system, or start the server with `SSL_CERT_FILE` set to a file with its certificate. With `http` to another host, everybody on the way can read and change the events, and the start warns about it. The server sends only log records, no metrics and no traces.
+With `https`, the certificate of the collector must be valid for the host of `endpoint` and signed by an authority that the system trusts. For an authority of your own, add it to the system, or start the server with `SSL_CERT_FILE` set to a file with its certificate. With `http` to another host, everybody on the way can read and change the events, and the start warns about it. The server sends only log records, no metrics and no traces. It has no certificate or token of its own for a collector, so let only the hosts of your servers connect to the collector.
 
 ```yaml
 audit:
@@ -261,7 +261,7 @@ service:
 
 ### Logstash Exporter
 
-Sends events directly to Logstash over TCP, as lines of JSON. `tls: true` encrypts the connection and checks the certificate as for OpenTelemetry. Without it, everybody on the way can read and change the events, and the start warns about it unless the host is this one.
+Sends events directly to Logstash over TCP, as lines of JSON. `tls: true` encrypts the connection and checks the certificate as for OpenTelemetry. Without it, everybody on the way can read and change the events, and the start warns about it unless the host is this one. As for OpenTelemetry, the server does not prove to Logstash who it is.
 
 ```yaml
 audit:
@@ -328,11 +328,22 @@ Sessions never wait for the audit log. Each exporter has a queue of its own with
 
 If the server must not run without an audit log, watch its own log for `audit events` and stop it.
 
-A collector can get an event twice, with the same `id`, if the connection breaks before it answers. Logstash sends no answers, so events that were on the way when a connection breaks can be lost without being counted. OpenTelemetry has answers, and a file has none of these problems.
+A collector can get an event twice, with the same `id`, if the connection breaks before it answers. Logstash sends no answers, so events that were on the way when a connection breaks can be lost without being counted. If Logstash closes the connection, the log of the server says at most once per minute that this can have happened. A load balancer without a running Logstash behind it does that all the time. OpenTelemetry has answers, and a file has none of these problems.
 
 ### What the Audit Log Cannot Do
 
 The programs of users run with the account of the server. If the server runs as an ordinary user, everybody with a shell, with commands or with SFTP outside a root can also read, change and delete the file, and the filter does not hold for commands. Send the events to a collector on another host if the log must be safe from the users.
+
+A user with a login can cause many events. One connection can make more than 10,000 per second with small SFTP requests, and with long names several hundred megabytes per second. A local file usually keeps up with that. A collector may not, and then the queue fills and the events after that are lost, with those of all other users. They are counted, so a user cannot do this unnoticed, but nothing tells what the lost events were. Therefore:
+
+- Use a file on this host in addition to a collector. Each has its own queue, so the file still has what the collector did not get.
+- Set an alert for `events_lost`, and for `Audit events are lost` and `Cannot write audit events` in the log of the server. Treat them as an incident unless you know the reason. The events shortly before show who was active.
+- Put the file on a file system of its own and watch its free space. The log then cannot fill the disk of other programs, and users who fill their own disk cannot stop the log.
+- Let logrotate look at the size too: `maxsize 1G` in its configuration, and a timer that runs it every hour instead of every day.
+- Limit the connections of a user with `security.max_sessions_per_user`.
+- For what happens inside of shells and programs, use the audit system of the operating system, such as `auditd`.
+
+A client without a login cannot do this. Each refused attempt costs it some seconds, the number of connections without a login is limited, and an address that is refused again and again has one event per minute.
 
 ## Log Analysis
 
@@ -542,6 +553,7 @@ Configure retention based on compliance requirements:
 ### 5. Monitor Security Events
 
 Set up alerts for:
+- Lost events (`events_lost`), see [What the Audit Log Cannot Do](#what-the-audit-log-cannot-do)
 - High authentication failure rates
 - IP blocks
 - Unusual session patterns

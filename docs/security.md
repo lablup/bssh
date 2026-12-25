@@ -419,7 +419,7 @@ audit:
       tls: true
 ```
 
-The server does not start if it cannot open the file. If a disk is full or a collector is away later, sessions go on, and the events wait in a queue. When that is full, further events are lost and counted, and the log of the server and an event `events_lost` have the number. See [Audit Logging](./audit-logging.md#when-events-cannot-be-written).
+The server does not start if it cannot open the file. If a disk is full or a collector is away later, sessions go on, and the events wait in a queue. When that is full, further events are lost and counted, and the log of the server and an event `events_lost` have the number. See [Audit Logging](./audit-logging.md#when-events-cannot-be-written). A user with a login can cause this with very many requests. Use a file on a file system of its own in addition to a collector, and set an alert for lost events, as [What the Audit Log Cannot Do](./audit-logging.md#what-the-audit-log-cannot-do) describes.
 
 ### Audit Events
 
@@ -483,7 +483,7 @@ The programs of users have the account of the server. If that is an ordinary use
 
 - [ ] Enable audit logging
 - [ ] Configure log shipping to SIEM
-- [ ] Set up alerts for security events
+- [ ] Set up alerts for security events and for lost audit events
 - [ ] Regularly review access logs
 
 ### File Security
