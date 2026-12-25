@@ -95,22 +95,6 @@ impl InteractiveCommand {
                 Ok(true)
             }
             _ => {
-                // Check for broadcast command
-                let broadcast_prefix = self
-                    .interactive_config
-                    .broadcast_prefix
-                    .as_deref()
-                    .unwrap_or("!broadcast ");
-                let broadcast_cmd = format!("{prefix}broadcast ");
-
-                if let Some(rest) = command.strip_prefix(&broadcast_cmd) {
-                    if rest.trim().is_empty() {
-                        crate::outln!("Usage: {broadcast_prefix}<command>");
-                        return Ok(true);
-                    }
-                    // Return false with the broadcast command to signal it should be executed
-                    return Ok(false);
-                }
                 // Check for node selection commands
                 if let Some(node_num) = cmd.strip_prefix("node") {
                     Self::switch_to_node(node_num, sessions)

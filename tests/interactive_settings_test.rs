@@ -44,6 +44,18 @@ fn interactive(
     of_cluster: Value,
     options: &[&str],
 ) -> Command {
+    interactive_with(&[], server, count, of_file, of_cluster, options)
+}
+
+/// The same, with options before the name of the subcommand.
+fn interactive_with(
+    general: &[&str],
+    server: &Server,
+    count: usize,
+    of_file: Value,
+    of_cluster: Value,
+    options: &[&str],
+) -> Command {
     let port = server.address.port();
     let nodes: Vec<_> = ["127.0.0.1", "localhost"][..count]
         .iter()
@@ -63,7 +75,9 @@ fn interactive(
         .arg(server.files.path("bssh.yaml"))
         .args(["-o", "StrictHostKeyChecking=no", "-i"])
         .arg(server.files.path("id"))
-        .args(["--cluster", "web", "interactive"])
+        .args(["--cluster", "web"])
+        .args(general)
+        .arg("interactive")
         .args(options);
     bssh
 }
@@ -178,8 +192,7 @@ async fn one_host_shows_the_prompt_of_its_shell_or_the_format() {
     assert!(output.contains(warning), "{output}");
 
     // Without a remote terminal, bssh reads the lines.
-    let mut client = interactive(&server, 1, json!({}), json!({}), &options);
-    client.arg("-T");
+    let client = interactive_with(&["-T"], &server, 1, json!({}), json!({}), &options);
     let replies = vec![
         type_at("> ", "cd /usr\n"),
         type_at("tester in /usr> ", "exit\n"),
@@ -215,8 +228,14 @@ fn the_history_is_in_the_file_of_the_option() {
 fn nodes_have_the_colors_of_the_file() {
     let server = Server::start(json!({}));
     let of_file = json!({ "colors": { "127.0.0.1": "red", "localhost": "blurple" } });
-    let mut client = interactive(&server, 2, of_file.clone(), json!({}), &[]);
-    client.args(["--color", "always"]);
+    let client = interactive_with(
+        &["--color=always"],
+        &server,
+        2,
+        of_file.clone(),
+        json!({}),
+        &[],
+    );
     let (_, stdout, stderr) = run(client);
     assert!(
         stdout.contains("[\x1b[31mtester@127.0.0.1\x1b[0m] /"),
@@ -230,12 +249,36 @@ fn nodes_have_the_colors_of_the_file() {
     assert!(stderr.contains(warning), "{stderr}");
     // The other commands do not use them.
     let of_cluster = json!({ "colors": { "localhost": "bright_blue" } });
-    let mut client = interactive(&server, 2, of_file, of_cluster, &[]);
-    client.args(["--color", "always"]);
+    let client = interactive_with(&["--color=always"], &server, 2, of_file, of_cluster, &[]);
     let (_, stdout, stderr) = run(client);
     assert!(
         stdout.contains("[\x1b[94mtester@localhost\x1b[0m] /"),
         "{stdout}"
     );
     assert!(!stderr.contains("Warning"), "{stderr}");
+}
+
+#[test]
+fn the_command_for_all_nodes_works_with_every_prefix() {
+    let server = Server::start(json!({}));
+    for (of_file, command) in [
+        (json!({}), "!broadcast"),
+        (json!({ "broadcast_prefix": "!all " }), "!all"),
+        (json!({ "broadcast_prefix": "!all " }), "!broadcast"),
+        (json!({ "node_switch_prefix": "@" }), "!broadcast"),
+        (json!({ "node_switch_prefix": "@" }), "@broadcast"),
+    ] {
+        let switch = if command.starts_with('@') || of_file["node_switch_prefix"] == "@" {
+            "@node1"
+        } else {
+            "!node1"
+        };
+        let lines = format!("{switch}\n{command} echo to-$((40+2))\n");
+        server.files.write("lines", &lines);
+        let mut client = interactive(&server, 2, of_file.clone(), json!({}), &[]);
+        client.stdin(std::fs::File::open(server.files.path("lines")).unwrap());
+        let (_, stdout, stderr) = run(client);
+        let shown = format!("{of_file} {command}: {stdout}{stderr}");
+        assert_eq!(stdout.matches("] to-42").count(), 2, "{shown}");
+    }
 }

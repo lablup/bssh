@@ -167,23 +167,21 @@ impl InteractiveCommand {
                         .broadcast_prefix
                         .as_deref()
                         .unwrap_or("!broadcast ");
-                    let is_broadcast = line.trim().starts_with(broadcast_prefix);
-                    let command_to_execute = if is_broadcast {
-                        // Extract the actual command from the broadcast prefix
-                        line.trim()
-                            .strip_prefix(broadcast_prefix)
-                            .unwrap_or("")
-                            .to_string()
-                    } else {
-                        line.clone()
-                    };
-
-                    // Check for special commands first (non-broadcast)
                     let special_prefix = self
                         .interactive_config
                         .node_switch_prefix
                         .as_deref()
                         .unwrap_or("!");
+                    // The special command stays next to a prefix of the user, and
+                    // never goes to a shell.
+                    let special_command = format!("{special_prefix}broadcast ");
+                    let broadcast = [broadcast_prefix, &special_command]
+                        .iter()
+                        .find_map(|prefix| line.trim().strip_prefix(prefix));
+                    let is_broadcast = broadcast.is_some();
+                    let command_to_execute = broadcast.unwrap_or(&line).to_string();
+
+                    // Check for special commands first (non-broadcast)
                     if !is_broadcast
                         && line.trim().starts_with(special_prefix)
                         && self.handle_special_command(&line, &mut sessions, special_prefix)?
