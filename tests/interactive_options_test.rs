@@ -19,18 +19,14 @@
 
 use std::path::Path;
 
-#[allow(dead_code)]
 #[path = "common/client.rs"]
 mod client;
 #[path = "common/control_master.rs"]
 mod control_master;
-#[allow(dead_code)]
 #[path = "common/openssh.rs"]
 mod openssh;
-#[allow(dead_code)]
 #[path = "common/ssh_server.rs"]
 mod ssh_server;
-#[allow(dead_code)]
 #[path = "common/terminal.rs"]
 mod terminal;
 #[allow(dead_code)]

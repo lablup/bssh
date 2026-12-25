@@ -651,10 +651,8 @@ async fn can_become_master(path: &Path) -> Result<bool> {
     if remove_stale_control_socket(path, device, inode)? {
         return Ok(true);
     }
-    match probe().await? {
-        // Another run was faster, or this is no socket of the user.
-        state => Ok(state == ControlPathState::Free),
-    }
+    // Another run may have been faster.
+    Ok(probe().await? == ControlPathState::Free)
 }
 
 fn report_existing_master(control: &ResolvedControlInvocation) {
