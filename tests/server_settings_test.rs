@@ -575,6 +575,8 @@ fn settings_without_an_effect_end_the_start() {
                 { "type": "otel", "endpoint": "localhost:4317" },
                 { "type": "logstash", "host": "a host", "port": 5044 },
                 { "type": "logstash", "host": "localhost", "port": 0 },
+                { "type": "file", "path": files.text("home/../audit.log") },
+                { "type": "file", "path": "audit.log" },
             ] } }),
             &[
                 "audit.exporters[1]: path",
@@ -584,6 +586,8 @@ fn settings_without_an_effect_end_the_start() {
                 "audit.exporters[4]: endpoint must begin with http",
                 "audit.exporters[5]",
                 "audit.exporters[6]: port cannot be 0",
+                "audit.exporters[7]: path",
+                "audit.exporters[8]: path",
             ],
         ),
         // All of them at once.
@@ -737,6 +741,8 @@ fn settings_that_are_not_used_are_reported() {
         user
     };
     let files = Files::new();
+    std::fs::create_dir(files.path("shared")).unwrap();
+    files.set_mode("shared", 0o777);
     let directory = files.text("home");
     let nowhere = files.text("nowhere");
     let [homeless, shellless] = ["home", "shell"].map(|key| {
@@ -774,6 +780,12 @@ fn settings_that_are_not_used_are_reported() {
                 { "type": "otel", "endpoint": "http://192.0.2.1:4317" },
             ] } }),
             "audit.exporters[0]: events are sent to 192.0.2.1 without encryption",
+        ),
+        (
+            json!({ "audit": { "enabled": true, "exporters": [
+                { "type": "file", "path": files.text("shared/audit.log") },
+            ] } }),
+            "audit.exporters[0]: other users can replace the file",
         ),
         (
             json!({ "auth": { "methods": ["publickey"] } }),
@@ -833,6 +845,64 @@ fn settings_that_are_not_used_are_reported() {
     files.configure(json!({ "sftp": { "root": directory }, "scp": { "enabled": false } }));
     let (status, _, errors) = run(files.program(&["check-config", "-c", "config"]));
     assert_eq!((status, &*errors), (Some(0), ""));
+}
+
+/// The check finds everything that keeps a server from its start.
+#[test]
+fn certificates_need_an_authority() {
+    let files = Files::new();
+    files.write("empty", "");
+    std::fs::create_dir(files.path("none")).unwrap();
+    for exporter in [
+        json!({ "type": "otel", "endpoint": "https://127.0.0.1:4317" }),
+        json!({ "type": "logstash", "host": "127.0.0.1", "port": 5044, "tls": true }),
+    ] {
+        files.configure(json!({ "audit": { "enabled": true, "exporters": [exporter] } }));
+        let port = unused_port::unused_port().to_string();
+        for arguments in [
+            &["check-config", "-c", "config"][..],
+            &["-c", "config", "-p", &port],
+        ] {
+            let mut program = files.program(arguments);
+            program.env("SSL_CERT_FILE", files.path("empty"));
+            program.env("SSL_CERT_DIR", files.path("none"));
+            let (status, _, errors) = run(program);
+            assert_eq!(status, Some(1), "{exporter}: {errors}");
+            let expected = "audit.exporters[0]: The system has no root certificates";
+            assert!(errors.contains(expected), "{exporter}: {errors}");
+        }
+    }
+}
+
+/// Where the events go
+#[test]
+fn the_audit_log_is_shown() {
+    let files = Files::new();
+    let path = files.text("audit.log");
+    files.configure(json!({ "audit": { "enabled": true, "exporters": [
+        { "type": "file", "path": path },
+        { "type": "otel", "endpoint": "http://127.0.0.1:4317" },
+        { "type": "logstash", "host": "127.0.0.1", "port": 5044 },
+    ] } }));
+    let (status, output, errors) = run(files.program(&["check-config", "-c", "config"]));
+    assert_eq!(status, Some(0), "{errors}");
+    let line = output.lines().find(|line| line.contains("Audit log"));
+    let line = line.unwrap();
+    let names = [
+        &*format!("the file {path}"),
+        "the collector http://127.0.0.1:4317",
+        "Logstash at 127.0.0.1, port 5044",
+    ];
+    for name in names {
+        assert!(line.contains(name), "{line}");
+    }
+    let port = unused_port::unused_port().to_string();
+    let mut server = Running::start(files.program(&["-v", "-c", "config", "-p", &port]));
+    server.wait_for("the exporters", |server| {
+        let log = server.stderr.text();
+        let is_there = |name| log.contains(&format!("Audit events go to {name}"));
+        names.into_iter().all(is_there)
+    });
 }
 
 /// The options and the environment are part of the configuration that is

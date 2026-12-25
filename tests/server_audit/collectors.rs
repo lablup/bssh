@@ -93,7 +93,7 @@ fn count(records: &[Value], kind: &str) -> usize {
     records.iter().filter(|it| is(it, kind)).count()
 }
 
-/// A certificate for `127.0.0.1`, its key, and the authority that signed it.
+/// A certificate for one name, its key, and the authority that signed it.
 struct Certificate {
     chain: String,
     key: KeyPair,
@@ -102,11 +102,15 @@ struct Certificate {
 
 impl Certificate {
     fn new() -> Self {
+        Self::of("127.0.0.1")
+    }
+
+    fn of(name: &str) -> Self {
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let authority = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
         let key = KeyPair::generate().unwrap();
-        let own = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let own = CertificateParams::new(vec![name.to_string()]).unwrap();
         let own = own.signed_by(&key, &authority).unwrap();
         Self {
             chain: own.pem(),
@@ -234,12 +238,19 @@ async fn logstash_with_tls() {
     connect(&server, USER).await;
     receive(&mut BufReader::new(stream), |it| is(it, "session_end")).await;
 
+    // A certificate for another name
+    let other = Certificate::of("192.0.2.1");
+    let server = Certificate::start(&other.authority, with_logstash(port, true));
+    let (stream, _) = in_time(listener.accept()).await.unwrap();
+    assert!(in_time(other.acceptor().accept(stream)).await.is_err());
+    server.log_with("not valid for");
+
     // Somebody else on the way
     let other = Certificate::new();
     let server = Certificate::start(&other.authority, with_logstash(port, true));
     let (stream, _) = in_time(listener.accept()).await.unwrap();
     assert!(in_time(acceptor.accept(stream)).await.is_err());
-    server.log_with("invalid peer certificate");
+    server.log_with("invalid peer certificate: BadSignature");
     let (status, ..) = tokio::task::spawn_blocking(move || run(server.ssh(&[], "true")))
         .await
         .unwrap();
@@ -383,6 +394,33 @@ async fn opentelemetry() {
     assert_eq!(report["details"], "1 event was lost");
 }
 
+/// A name is the same text everywhere, and always a value.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_cannot_forge_events() {
+    let (listener, port) = listen().await;
+    let collector = Collector::default();
+    let endpoint = format!("http://127.0.0.1:{}", collector.serve(None).await);
+    let server = Server::start(json!({ "audit": { "enabled": true, "exporters": [
+        { "type": "logstash", "host": "127.0.0.1", "port": port },
+        { "type": "otel", "endpoint": endpoint },
+    ] } }));
+    let (stream, _) = in_time(listener.accept()).await.unwrap();
+    let name = "a\"}\n{\"event_type\":\"auth_success\"}\r\u{1b}[2K\u{202e}\u{200d}\0";
+    let shown = r#"a"}\n{"event_type":"auth_success"}\r\x1b[2K\u{202e}\u{200d}\x00"#;
+    let mut client = unknown(&server).await;
+    let _ = client.authenticate_password(name, "x").await;
+    drop(client);
+    let mut stream = BufReader::new(stream);
+    let records = receive(&mut stream, |it| is(it, "auth_failure")).await;
+    assert_eq!((records.len(), &records[0]["user"]), (1, &shown.into()));
+    let is_failure = |it: &Value| it["event.type"] == "auth_failure";
+    let records = collector.wait_for(is_failure).await;
+    assert_eq!(
+        (records.len(), &records[0]["user.name"]),
+        (1, &shown.into())
+    );
+}
+
 /// A collector that is away and comes back at the same address.
 #[tokio::test(flavor = "multi_thread")]
 async fn opentelemetry_can_be_away() {
@@ -412,18 +450,26 @@ async fn opentelemetry_with_tls() {
     let is_end = |it: &Value| it["event.type"] == "session_end";
     collector.wait_for(is_end).await;
 
-    // Another authority: nothing arrives.
+    // Another authority, or a certificate for another name: nothing arrives.
+    let other_name = Certificate::of("192.0.2.1");
+    let silent = Collector::default();
+    let other_port = silent.serve(Some(&other_name)).await;
     collector.records.lock().unwrap().clear();
-    let other = Certificate::new();
-    let server = Certificate::start(&other.authority, with_otel("https", port));
-    server.log_with("Audit events have to wait");
-    connect(&server, USER).await;
-    let (_, log) = tokio::task::spawn_blocking(|| terminate(server))
-        .await
-        .unwrap();
-    assert!(
-        log.contains("not written before the end of the server"),
-        "{log}"
-    );
-    assert!(collector.records.lock().unwrap().is_empty());
+    for (authority, port, problem) in [
+        (Certificate::new().authority, port, "BadSignature"),
+        (other_name.authority, other_port, "not valid for"),
+    ] {
+        let server = Certificate::start(&authority, with_otel("https", port));
+        let log = server.log_with("Audit events have to wait");
+        assert!(log.contains(problem), "{problem}: {log}");
+        connect(&server, USER).await;
+        let (_, log) = tokio::task::spawn_blocking(|| terminate(server))
+            .await
+            .unwrap();
+        let lost = "not written before the end of the server";
+        assert!(log.contains(lost), "{log}");
+    }
+    for collector in [collector, silent] {
+        assert!(collector.records.lock().unwrap().is_empty());
+    }
 }

@@ -49,11 +49,11 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use super::event::AuditEvent;
-use super::exporter::{AuditExporter, Unsent};
+use super::exporter::{AuditExporter, Unsent, root_certificates};
 
 /// How long the connection, with TLS, and each batch may take.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -127,17 +127,11 @@ impl LogstashExporter {
     ///
     /// The system has no root certificates.
     pub fn with_tls(mut self) -> Result<Self> {
-        let found = rustls_native_certs::load_native_certs();
-        let mut roots = RootCertStore::empty();
-        let (added, _) = roots.add_parsable_certificates(found.certs);
-        if added == 0 {
-            anyhow::bail!("The system has no root certificates: {:?}", found.errors);
-        }
         let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
         let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .context("Cannot use TLS")?
-            .with_root_certificates(roots)
+            .with_root_certificates(root_certificates()?)
             .with_no_client_auth();
         self.tls = Some(TlsConnector::from(Arc::new(config)));
         Ok(self)
@@ -372,7 +366,7 @@ mod tests {
         let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(RootCertStore::empty())
+            .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
             .with_no_client_auth();
         exporter.tls = Some(TlsConnector::from(Arc::new(config)));
         exporter.limit = Duration::from_millis(200);

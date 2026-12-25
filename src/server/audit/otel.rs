@@ -32,7 +32,7 @@ use tonic::Code;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use super::event::{AuditEvent, EventResult, EventType};
-use super::exporter::{AuditExporter, Unsent};
+use super::exporter::{AuditExporter, Unsent, root_certificates};
 
 /// How long the connection and each request may take.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -82,6 +82,37 @@ pub struct OtelExporter {
     client: LogsServiceClient<Channel>,
 }
 
+/// How to connect to a collector. This needs no runtime.
+///
+/// # Errors
+///
+/// The endpoint is not valid, or the system has no root certificates for it.
+fn channel(endpoint: &str) -> Result<Endpoint> {
+    let url =
+        check_endpoint(endpoint).map_err(|problem| anyhow::anyhow!("The endpoint {problem}"))?;
+    let channel = Endpoint::from_shared(url.to_string())
+        .context("Invalid endpoint")?
+        .connect_timeout(LIMIT)
+        .timeout(LIMIT)
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(LIMIT);
+    if url.scheme() == "http" {
+        return Ok(channel);
+    }
+    let tls = ClientTlsConfig::new().trust_anchors(root_certificates()?.roots);
+    channel.tls_config(tls).context("Cannot use TLS")
+}
+
+/// What keeps an exporter for `endpoint`, which [`check_endpoint`] accepts, from
+/// its start.
+///
+/// # Errors
+///
+/// See [`OtelExporter::new`].
+pub(in crate::server) fn check_channel(endpoint: &str) -> Result<()> {
+    channel(endpoint).map(drop)
+}
+
 impl OtelExporter {
     /// Create a new OpenTelemetry exporter. It connects for the first event, and
     /// again after an error.
@@ -90,20 +121,7 @@ impl OtelExporter {
     ///
     /// The endpoint is invalid, or the system has no root certificates for it.
     pub fn new(endpoint: &str) -> Result<Self> {
-        let url = check_endpoint(endpoint)
-            .map_err(|problem| anyhow::anyhow!("The endpoint {problem}"))?;
-        let mut channel = Endpoint::from_shared(url.to_string())
-            .context("Invalid endpoint")?
-            .connect_timeout(LIMIT)
-            .timeout(LIMIT)
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(LIMIT);
-        if url.scheme() == "https" {
-            channel = channel
-                .tls_config(ClientTlsConfig::new().with_native_roots())
-                .context("Cannot use TLS")?;
-        }
-        let client = LogsServiceClient::new(channel.connect_lazy());
+        let client = LogsServiceClient::new(channel(endpoint)?.connect_lazy());
         Ok(Self { client })
     }
 

@@ -72,6 +72,49 @@ pub fn problem(path: &Path) -> Option<String> {
     error.map(|error| format!("cannot be opened: {error}"))
 }
 
+/// Where a file is, however its path is written. The file itself may be missing.
+pub fn location(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (parent.canonicalize(), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// How users without the rights of this program can change the log at `path`, or
+/// put another one in its place.
+#[cfg(unix)]
+pub fn exposure(path: &Path) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let own = nix::unistd::geteuid().as_raw();
+    let is_other = |owner: u32| owner != own && owner != 0;
+    if let Ok(metadata) = path.symlink_metadata()
+        && is_other(metadata.uid())
+    {
+        return Some(format!("{} belongs to another user", path.display()));
+    }
+    let location = location(path);
+    let directory = location.parent()?;
+    let metadata = directory.metadata().ok()?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    (is_other(metadata.uid()) || mode & 0o022 != 0).then(|| {
+        format!(
+            "other users can replace the file, because they can write to {} (mode {mode:o}); use \
+             a directory of the server alone",
+            directory.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub fn exposure(_path: &Path) -> Option<String> {
+    None
+}
+
 /// Whether this program can write to a file, or create one in a directory.
 #[cfg(unix)]
 fn access(path: &Path, is_file: bool) -> io::Result<()> {
@@ -431,6 +474,38 @@ mod tests {
             }
         }
         assert!(problem(Path::new("")).is_some());
+    }
+
+    #[test]
+    fn directories_of_others_are_an_exposure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("audit.log");
+        for (mode, is_exposed) in [
+            (0o700, false),
+            (0o755, false),
+            (0o770, true),
+            (0o1777, true),
+        ] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(directory.path(), mode.clone()).unwrap();
+            assert_eq!(exposure(&path).is_some(), is_exposed, "{mode:?}");
+        }
+        assert_eq!(exposure(&directory.path().join("none/audit.log")), None);
+    }
+
+    /// The same file, in other words
+    #[test]
+    fn a_file_has_one_location() {
+        let directory = TempDir::new().unwrap();
+        std::fs::create_dir(directory.path().join("other")).unwrap();
+        let plain = location(&directory.path().join("audit.log"));
+        assert_eq!(
+            location(&directory.path().join("other/../audit.log")),
+            plain
+        );
+        assert_ne!(location(&directory.path().join("other/audit.log")), plain);
+        assert_eq!(location(Path::new("/none/a")), Path::new("/none/a"));
     }
 
     /// What is left of a server that was killed.

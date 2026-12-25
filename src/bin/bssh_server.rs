@@ -18,6 +18,7 @@
 
 use anyhow::{Context, Result};
 use bssh::server::BsshServer;
+use bssh::server::audit::AuditConfig;
 use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
 use bssh::server::filter::FilterResult;
 use bssh::ssh::tokio_client::MIN_RSA_BITS;
@@ -394,9 +395,11 @@ fn describe(config: &ServerFileConfig) -> String {
             FilterResult::from(&action.clone().unwrap_or_default())
         ),
     };
-    let audit = match (config.audit.enabled, config.audit.exporters.len()) {
-        (false, _) => state(false).to_string(),
-        (true, count) => format!("enabled, {count} exporters"),
+    let audit = AuditConfig::from(&config.audit);
+    let exporters: Vec<_> = audit.exporters.iter().map(ToString::to_string).collect();
+    let audit = match audit.enabled {
+        false => state(false).to_string(),
+        true => list(&exporters),
     };
 
     let sections = [

@@ -120,31 +120,34 @@ pub enum AuditExporterConfig {
     },
 }
 
+/// The name of the destination, for the log of the server.
+impl std::fmt::Display for AuditExporterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => write!(f, "nothing"),
+            Self::File { path } => write!(f, "the file {}", path.display()),
+            Self::Otel { endpoint } => write!(f, "the collector {endpoint}"),
+            Self::Logstash { host, port, .. } => write!(f, "Logstash at {host}, port {port}"),
+        }
+    }
+}
+
 impl AuditExporterConfig {
-    /// Create the exporter, and its name for the log of the server.
+    /// Create the exporter, and its name.
     fn build(&self) -> Result<(String, Box<dyn AuditExporter>)> {
-        Ok(match self {
-            Self::Null => ("nothing".into(), Box::new(NullExporter::new())),
-            Self::File { path } => (
-                format!("the file {}", path.display()),
-                Box::new(FileExporter::new(path)?),
-            ),
-            Self::Otel { endpoint } => (
-                format!("the collector {endpoint}"),
-                Box::new(OtelExporter::new(endpoint)?),
-            ),
+        let exporter: Box<dyn AuditExporter> = match self {
+            Self::Null => Box::new(NullExporter::new()),
+            Self::File { path } => Box::new(FileExporter::new(path)?),
+            Self::Otel { endpoint } => Box::new(OtelExporter::new(endpoint)?),
             Self::Logstash { host, port, tls } => {
                 let exporter = LogstashExporter::new(host, *port)?;
-                let exporter = match tls {
+                Box::new(match tls {
                     true => exporter.with_tls()?,
                     false => exporter,
-                };
-                (
-                    format!("Logstash at {host}, port {port}"),
-                    Box::new(exporter),
-                )
+                })
             }
-        })
+        };
+        Ok((self.to_string(), exporter))
     }
 }
 
@@ -244,7 +247,7 @@ impl AuditManager {
         let mut queues = Vec::new();
         let mut workers = Vec::new();
         for (name, exporter) in exporters {
-            tracing::info!("Audit events are written to {name}");
+            tracing::info!("Audit events go to {name}");
             let queue = Queue::new(name, config.buffer_size, config.buffer_bytes);
             let queue = Arc::new(queue);
             let worker = Worker::new(Arc::clone(&queue), exporter, config.batch_size);

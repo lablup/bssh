@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use super::{AuditExporterConfig, FilterAction, ServerConfig, ServerFileConfig};
-use crate::server::audit::otel::check_endpoint;
+use crate::server::audit::otel::{check_channel, check_endpoint};
 use crate::server::audit::{LogstashExporter, file};
 use crate::server::auth::password::{is_supported_hash_format, load_users};
 use crate::server::environment;
@@ -380,19 +380,25 @@ impl ServerConfig {
                 AuditExporterConfig::File { path } => {
                     if let Some(problem) = file::problem(path) {
                         report.error(format!("{name}: path {path:?} {problem}"));
-                    } else if files.contains(&path) {
+                    } else if files.contains(&file::location(path)) {
                         report.error(format!("{name}: path {path:?} is there twice"));
                     }
-                    files.push(path);
+                    files.push(file::location(path));
                     report.secret_file(&name, path);
+                    if let Some(problem) = file::exposure(path) {
+                        report.warn(format!("{name}: {problem}"));
+                    }
                 }
                 AuditExporterConfig::Otel { endpoint } => match check_endpoint(endpoint) {
                     // It is not shown, because it can have a password.
                     Err(problem) => report.error(format!("{name}: endpoint {problem}")),
-                    Ok(url) if url.scheme() == "http" => {
-                        report.unencrypted(&name, url.host_str().unwrap_or_default(), "https");
+                    Ok(url) => {
+                        if let Err(error) = check_channel(endpoint) {
+                            report.error(format!("{name}: {error:#}"));
+                        } else if url.scheme() == "http" {
+                            report.unencrypted(&name, url.host_str().unwrap_or_default(), "https");
+                        }
                     }
-                    Ok(_) => {}
                 },
                 AuditExporterConfig::Logstash { host, port, tls } => {
                     let exporter = LogstashExporter::new(host, *port);

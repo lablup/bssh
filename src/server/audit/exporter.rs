@@ -20,6 +20,26 @@
 use super::event::AuditEvent;
 use anyhow::Result;
 use async_trait::async_trait;
+use tokio_rustls::rustls::RootCertStore;
+
+/// The authorities that the system trusts, for the certificate of a collector.
+///
+/// # Errors
+///
+/// There are none, so no certificate would be valid.
+pub(super) fn root_certificates() -> Result<RootCertStore> {
+    let found = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(found.certs);
+    if added > 0 {
+        return Ok(roots);
+    }
+    let errors: Vec<_> = found.errors.iter().map(ToString::to_string).collect();
+    match &*errors {
+        [] => anyhow::bail!("The system has no root certificates"),
+        errors => anyhow::bail!("The system has no root certificates: {}", errors.join(", ")),
+    }
+}
 
 /// A batch that was not written, or not all of it.
 #[derive(Debug, thiserror::Error)]
