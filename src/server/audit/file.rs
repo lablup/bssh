@@ -97,16 +97,28 @@ pub fn exposure(path: &Path) -> Option<String> {
     {
         return Some(format!("{} belongs to another user", path.display()));
     }
-    let location = location(path);
-    let directory = location.parent()?;
-    let metadata = directory.metadata().ok()?;
-    let mode = metadata.permissions().mode() & 0o7777;
-    (is_other(metadata.uid()) || mode & 0o022 != 0).then(|| {
-        format!(
-            "other users can replace the file, because they can write to {} (mode {mode:o}); use \
-             a directory of the server alone",
-            directory.display()
-        )
+    // Missing directories belong to the server later.
+    let is_there = |directory: &&Path| directory.symlink_metadata().is_ok();
+    let absolute = std::path::absolute(path).ok()?;
+    let existing = absolute.ancestors().skip(1).find(is_there)?;
+    let is_own = Some(existing) == absolute.parent();
+    let real = existing.canonicalize().ok()?;
+    real.ancestors().enumerate().find_map(|(depth, directory)| {
+        let metadata = directory.metadata().ok()?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        // Further up, only somebody who can move directories of others matters, and
+        // groups there are those of the system.
+        let is_open = match is_own && depth == 0 {
+            true => mode & 0o022 != 0,
+            false => mode & 0o1002 == 0o002,
+        };
+        (is_other(metadata.uid()) || is_open).then(|| {
+            format!(
+                "other users can replace the file, because they can write to {} (mode {mode:o}); \
+                 use a directory of the server alone",
+                directory.display()
+            )
+        })
     })
 }
 
@@ -492,6 +504,29 @@ mod tests {
             assert_eq!(exposure(&path).is_some(), is_exposed, "{mode:?}");
         }
         assert_eq!(exposure(&directory.path().join("none/audit.log")), None);
+    }
+
+    /// Who can move a directory can put another one in its place.
+    #[test]
+    fn directories_above_are_an_exposure_too() {
+        let directory = TempDir::new().unwrap();
+        let parent = directory.path().join("parent");
+        std::fs::create_dir_all(parent.join("logs")).unwrap();
+        for (mode, is_exposed) in [
+            (0o755, false),
+            // As `/var/log` of some systems, which belongs to a group of the system
+            (0o775, false),
+            (0o777, true),
+            // There, nobody can move what belongs to others.
+            (0o1777, false),
+        ] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&parent, mode.clone()).unwrap();
+            for log in ["logs/audit.log", "logs/new/audit.log"] {
+                let exposure = exposure(&parent.join(log));
+                assert_eq!(exposure.is_some(), is_exposed, "{mode:?} {exposure:?}");
+            }
+        }
     }
 
     /// The same file, in other words

@@ -187,7 +187,7 @@ audit:
 {"id":"...","timestamp":"2026-01-24T12:00:01Z","event_type":"command_executed",...}
 ```
 
-The file is created with mode 0600, and its directory with 0700. A file that exists keeps its mode, and the start warns if other users have access. It also warns if the file belongs to another user, or if others can write to its directory, because they could put another file in its place. The path must not be a symbolic link or anything else than a regular file.
+The file is created with mode 0600, and its directory with 0700. A file that exists keeps its mode, and the start warns if other users have access. It also warns if the file belongs to another user, or if others can write to its directory or move one above it, because they could put another file in its place. The path must not be a symbolic link or anything else than a regular file.
 
 Several servers can write to the same file on a local disk. Each record is written as a whole. If a server was killed while it wrote, or the disk was full, the next record begins on a new line. The servers lock the file while they write. If another program keeps a lock on it for longer than a second, they write without one.
 
