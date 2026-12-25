@@ -18,8 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 
-/// Generous for a loaded machine. Every script ends by itself within a minute.
-const LIMIT: Duration = Duration::from_secs(20);
+/// Generous for a loaded machine, because it can include the questions of all other
+/// tests. Every script ends by itself within ten minutes.
+const LIMIT: Duration = Duration::from_secs(120);
 
 fn never() -> bool {
     false
@@ -183,7 +184,7 @@ fn a_confirmation_needs_success_and_no_other_answer_than_yes() {
         assert_eq!(confirmed, expected, "{body}");
         assert_eq!(script.file("hint"), "confirm\n");
     }
-    let script = Script::new("exec sleep 60");
+    let script = Script::new("exec sleep 600");
     let limit = Duration::from_millis(100);
     assert!(!confirm(script.path.as_os_str(), "Go on?", limit, &never).unwrap());
 }
@@ -201,7 +202,7 @@ fn an_answer_may_come_from_a_process_that_outlives_the_program() {
     }
     // Half of an answer is none either.
     for body in ["", "printf s3;"] {
-        let script = Script::new(&format!("{body} sleep 60 & echo $! > \"$dir/pids\""));
+        let script = Script::new(&format!("{body} sleep 600 & echo $! > \"$dir/pids\""));
         let limit = Duration::from_secs(2);
         let error = script.answer(Some(limit)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{body}");
@@ -214,7 +215,7 @@ fn an_answer_may_come_from_a_process_that_outlives_the_program() {
 #[test]
 fn a_failure_does_not_wait_for_a_process_left_behind() {
     for end in ["exit 3", "kill -KILL $$"] {
-        let script = Script::new(&format!("sleep 60 & echo $! > \"$dir/pids\"; {end}"));
+        let script = Script::new(&format!("sleep 600 & echo $! > \"$dir/pids\"; {end}"));
         let started = Instant::now();
         assert!(script.answer(None).is_err(), "{end}");
         assert!(!confirm(script.path.as_os_str(), "Go on?", LIMIT, &never).unwrap());
@@ -249,7 +250,7 @@ fn a_text_that_no_screen_holds_is_cut_and_keeps_its_start() {
 #[test]
 fn a_process_that_is_no_child_is_neither_ended_nor_waited_for() {
     let output = std::process::Command::new("/bin/bash")
-        .args(["-c", "set -m; sleep 60 > /dev/null 2>&1 & echo $!"])
+        .args(["-c", "set -m; sleep 600 > /dev/null 2>&1 & echo $!"])
         .output()
         .unwrap();
     let pid: i32 = String::from_utf8(output.stdout)
@@ -268,10 +269,10 @@ fn a_process_that_is_no_child_is_neither_ended_nor_waited_for() {
 }
 
 const STUBBORN: [(&str, usize); 4] = [
-    ("echo $$ > \"$dir/pids\"; exec sleep 60", 1),
-    ("trap '' TERM; echo $$ > \"$dir/pids\"; exec sleep 60", 1),
+    ("echo $$ > \"$dir/pids\"; exec sleep 600", 1),
+    ("trap '' TERM; echo $$ > \"$dir/pids\"; exec sleep 600", 1),
     (
-        "trap '' TERM; sleep 60 & printf '%s\\n' $$ $! > \"$dir/pids\"; wait",
+        "trap '' TERM; sleep 600 & printf '%s\\n' $$ $! > \"$dir/pids\"; wait",
         2,
     ),
     // Stopped, as after reading a terminal it does not have.
@@ -323,7 +324,7 @@ fn a_program_without_a_limit_is_ended_when_it_is_cancelled() {
 /// It holds the output open, which OpenSSH would wait for.
 #[test]
 fn a_process_left_behind_neither_delays_the_answer_nor_survives() {
-    let script = Script::new("trap '' TERM; sleep 60 & echo $! > \"$dir/pids\"; echo s3cret");
+    let script = Script::new("trap '' TERM; sleep 600 & echo $! > \"$dir/pids\"; echo s3cret");
     let started = Instant::now();
     assert_eq!(script.answer(None).unwrap(), "s3cret");
     assert!(started.elapsed() < LIMIT);
@@ -363,7 +364,7 @@ fn the_question_is_one_argument_and_nothing_else_is_passed() {
 #[test]
 fn a_notice_is_shown_until_it_is_cancelled() {
     let script = Script::new(
-        "echo $SSH_ASKPASS_PROMPT \"$1\" > \"$dir/notice\"; echo ignored; echo $$ > \"$dir/pids\"; exec sleep 60",
+        "echo $SSH_ASKPASS_PROMPT \"$1\" > \"$dir/notice\"; echo ignored; echo $$ > \"$dir/pids\"; exec sleep 600",
     );
     let cancelled = Arc::new(AtomicBool::new(false));
     let (cancel, program) = (Arc::clone(&cancelled), script.path.clone());
@@ -409,7 +410,7 @@ fn an_init_process_keeps_no_zombies() {
             0
         );
     };
-    let script = Script::new("sleep 60 & sleep 60 & jobs -p > \"$dir/pids\"; echo s3cret");
+    let script = Script::new("sleep 600 & sleep 600 & jobs -p > \"$dir/pids\"; echo s3cret");
     set_subreaper(1);
     let answer = script.answer(Some(LIMIT));
     set_subreaper(0);

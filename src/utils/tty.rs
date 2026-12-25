@@ -14,11 +14,12 @@
 
 //! Questions on the controlling terminal.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, raise};
@@ -126,20 +127,64 @@ pub(super) fn confirm(
 
 /// The right to ask. The terminal mode and the signal actions belong to the whole
 /// process.
-pub(super) type Turn = MutexGuard<'static, ()>;
+pub(super) struct Turn(&'static Line);
+
+/// Those who want to ask, in the order in which they came. The first one has its turn.
+struct Line {
+    waiting: Mutex<Waiting>,
+    moved: Condvar,
+}
+
+struct Waiting {
+    numbers: VecDeque<u64>,
+    next: u64,
+}
+
+impl Line {
+    const fn new() -> Self {
+        let waiting = Waiting {
+            numbers: VecDeque::new(),
+            next: 0,
+        };
+        Self {
+            waiting: Mutex::new(waiting),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn turn(&'static self, is_cancelled: &impl Fn() -> bool) -> Option<Turn> {
+        let mut waiting = self.waiting();
+        let number = waiting.next;
+        waiting.next += 1;
+        waiting.numbers.push_back(number);
+        while waiting.numbers.front() != Some(&number) {
+            if is_cancelled() {
+                waiting.numbers.retain(|other| *other != number);
+                return None;
+            }
+            let result = self.moved.wait_timeout(waiting, POLL_INTERVAL);
+            (waiting, _) = result.unwrap_or_else(PoisonError::into_inner);
+        }
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.waiting().numbers.pop_front();
+        self.0.moved.notify_all();
+    }
+}
 
 /// Wait for the end of the other questions, which may have no limit, or until
 /// `is_cancelled` holds.
 pub(super) fn prompt_turn(is_cancelled: &impl Fn() -> bool) -> Option<Turn> {
-    static TURN: Mutex<()> = Mutex::new(());
-    loop {
-        match TURN.try_lock() {
-            Ok(turn) => return Some(turn),
-            Err(TryLockError::Poisoned(turn)) => return Some(turn.into_inner()),
-            Err(TryLockError::WouldBlock) if is_cancelled() => return None,
-            Err(TryLockError::WouldBlock) => std::thread::sleep(POLL_INTERVAL),
-        }
-    }
+    static LINE: Line = Line::new();
+    LINE.turn(is_cancelled)
 }
 
 /// Print `prompt` on `tty` and read the line typed in reply, without its line
@@ -673,6 +718,30 @@ mod tests {
             assert_eq!(result, expected);
         }
         drop(turn);
+    }
+
+    /// One that asks again and again must not keep the others from it.
+    #[test]
+    fn questions_come_in_the_order_of_their_callers() {
+        static LINE: Line = Line::new();
+        let first = LINE.turn(&|| false);
+        let (ask, asked) = std::sync::mpsc::channel();
+        for number in 1..=5 {
+            let ask = ask.clone();
+            std::thread::spawn(move || {
+                let turn = LINE.turn(&|| number == 3);
+                ask.send((number, turn.is_some())).unwrap();
+            });
+            // The third one leaves again.
+            let length = [1, 2, 3, 3, 4, 5][number];
+            while LINE.waiting().next <= number as u64 || LINE.waiting().numbers.len() != length {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(first);
+        let order: Vec<_> = asked.iter().take(5).collect();
+        let expected = [(3, false), (1, true), (2, true), (4, true), (5, true)];
+        assert_eq!(order, expected);
     }
 
     #[test]
