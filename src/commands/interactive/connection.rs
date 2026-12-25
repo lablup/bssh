@@ -382,7 +382,7 @@ impl InteractiveCommand {
         }
         let resolver = self.ssh_connection_config_resolver.as_ref();
         resolver
-            .map(|resolver| resolver.interactive_policy(node, target_config))
+            .map(|resolver| resolver.policy_without_session_options(node, target_config))
             .transpose()
     }
 

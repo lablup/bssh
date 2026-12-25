@@ -48,7 +48,7 @@ Interactive mode provides persistent shell sessions with single-node or multiple
 
 ### Options of ssh_config
 
-`bssh host` passes its resolved `SessionPolicy`. For `bssh interactive`, `connect_to_node` and `connect_to_node_pty` ask `SshConnectionConfigResolver::interactive_policy` for the one of each node, without the options that would start something other than a shell. `LocalCommand` runs after the login, agent forwarding is requested before the shell, and the environment is sent before the shell starts. The initial directory is a `cd` that the shell gets before the first key of the user.
+`bssh host` passes its resolved `SessionPolicy`. For `bssh interactive`, `connect_to_node` and `connect_to_node_pty` ask `SshConnectionConfigResolver::policy_without_session_options` for the one of each node, without the options that would start something other than a shell. `LocalCommand` runs after the login, agent forwarding is requested before the shell, and the environment is sent before the shell starts. The initial directory is a `cd` that the shell gets before the first key of the user.
 
 ### Sessions That Read Lines
 

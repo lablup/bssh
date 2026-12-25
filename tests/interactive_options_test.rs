@@ -123,6 +123,27 @@ async fn a_remote_command_is_not_for_interactive_shells() {
     assert!(stdout(&output).contains("\nshell\n"), "{output:?}");
 }
 
+/// As in OpenSSH, and before the data of the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_forwarding_runs_the_local_command() {
+    let Some(mut setup) = Setup::without_master() else {
+        return;
+    };
+    let target = format!("127.0.0.1:{}", setup.start_server("target"));
+    for permit in ["yes", "no"] {
+        let permitted = format!("PermitLocalCommand={permit}");
+        let mut client = setup.work.command(&["-o", &permitted]);
+        client.args(["-o", "LocalCommand=echo local:%n", "-W", &target, "here"]);
+        let output = run(client, "").await;
+        let shown = stdout(&output);
+        let expected = match permit {
+            "yes" => "local:here\nSSH-2.0-",
+            _ => "SSH-2.0-",
+        };
+        assert!(shown.starts_with(expected), "{output:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_with_the_password_of_sudo_gets_the_agent_if_asked() {
     let Some(setup) = Setup::without_master() else {

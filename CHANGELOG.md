@@ -114,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--work-dir` and `work_dir` also hold for `bssh interactive` with one host at a terminal, where they had no effect (#NNN).
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#NNN).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#NNN).
+- `LocalCommand` also runs with `-W`, as in OpenSSH (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).

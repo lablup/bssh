@@ -906,10 +906,10 @@ impl SshConnectionConfigResolver {
             .with_rekey_limit(rekey_limit)
     }
 
-    /// The policy for a shell on `node` that `bssh interactive` asks for. The
-    /// options that would start something else, or no session, do not apply to
-    /// it. `connection` has the settings of the node from this resolver.
-    pub(crate) fn interactive_policy(
+    /// The policy for `node` where the options that choose a session do not
+    /// count: for the shells of `bssh interactive`, and for `-W`, which has
+    /// none. `connection` has the settings of the node from this resolver.
+    pub fn policy_without_session_options(
         &self,
         node: &Node,
         connection: &SshConnectionConfig,

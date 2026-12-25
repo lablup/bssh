@@ -184,10 +184,16 @@ impl SshClient {
             .map_or(crate::ssh::tokio_client::AddressFamily::Any, |value| {
                 value.address_family
             });
-        let operation = client
-            .forward_stdio(target, address_family)
-            .await
-            .context("Failed to forward standard I/O over SSH");
+        let operation = async {
+            if let Some(policy) = config.session_policy {
+                policy.run_local_command().await?;
+            }
+            client
+                .forward_stdio(target, address_family)
+                .await
+                .context("Failed to forward standard I/O over SSH")
+        }
+        .await;
         self.finish_with_disconnect(&client, operation).await
     }
 

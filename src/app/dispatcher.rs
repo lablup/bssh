@@ -1552,6 +1552,7 @@ async fn handle_exec_command(
         let effective_cluster_name = ctx.cluster_name.as_deref().or(cli.cluster.as_deref());
         let resolver = build_ssh_connection_config_resolver(cli, ctx, effective_cluster_name);
         let resolved = resolver.resolve_for_node(node);
+        let policy = resolver.policy_without_session_options(node, &resolved)?;
         let key_path = determine_ssh_key_path(
             cli,
             &ctx.config,
@@ -1573,7 +1574,7 @@ async fn handle_exec_command(
             jump_hosts_spec: cli.jump_hosts.as_deref(),
             ssh_connection_config: Some(&resolved),
             ssh_connection_config_resolver: Some(&resolver),
-            session_policy: None,
+            session_policy: Some(&policy),
             ssh_password,
         };
         let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
