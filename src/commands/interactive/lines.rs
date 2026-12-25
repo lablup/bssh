@@ -100,6 +100,13 @@ fn listen_for_ctrl_c(mode: &Termios) -> Result<CtrlCKey> {
     Ok(key)
 }
 
+async fn pressed(key: &mut Option<CtrlCKey>) {
+    match key {
+        Some(key) => key.pressed().await,
+        None => std::future::pending().await,
+    }
+}
+
 enum Request {
     /// Show this prompt and read a line.
     Read(String),
@@ -213,7 +220,13 @@ impl LineReader {
             let _ = self.requests.send(Request::Read(prompt.to_string()));
             self.is_reading = true;
         }
-        let line = self.lines.recv().await;
+        let line = tokio::select! {
+            biased;
+            line = self.lines.recv() => line,
+            // The terminal sends a signal for the key until `rustyline` has set its
+            // mode. The next call goes on with the same line.
+            () = pressed(&mut self.key) => return Err(ReadlineError::Interrupted),
+        };
         self.is_reading = false;
         self.screen.release();
         if matches!(line, Some(Ok(_))) {
@@ -225,10 +238,12 @@ impl LineReader {
     /// Wait for Ctrl+C at the terminal. While a line is read, [`Self::next`] returns
     /// it as an error instead.
     pub async fn ctrl_c(&mut self) {
-        match &mut self.key {
-            Some(key) if !self.is_reading => key.pressed().await,
-            _ => std::future::pending().await,
+        if let Some(key) = &self.key
+            && !self.is_reading
+        {
+            key.keep_mode();
         }
+        pressed(&mut self.key).await;
     }
 
     /// What Ctrl+C does. The shells have no terminal, so most of them end together

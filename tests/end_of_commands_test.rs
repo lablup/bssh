@@ -826,6 +826,32 @@ async fn ctrl_c_in_interactive_keeps_its_meaning_after_ctrl_z() {
     assert!(echoes(&output), "{output}");
 }
 
+/// The terminal still sends the signal when the prompt of a new line appears, until the
+/// line editor has set its mode. Two presses count as such, and none counts later.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_in_interactive_counts_before_the_line_editor_is_ready() {
+    use nix::sys::signal::Signal::SIGINFO;
+
+    let Some(site) = Site::new() else { return };
+    for (_, hosts) in SESSIONS {
+        let replies = vec![
+            (PROMPT, Reply::Signal(SIGINFO)),
+            (HINT, Reply::Type("echo o''ne\n")),
+            ("one", Reply::Type("exit\n")),
+        ];
+        let output = interactive(&site, hosts, replies).await;
+        assert_eq!(output.matches(HINT).count(), 1, "{output}");
+        assert!(output.contains("status=0\r\n"), "{output}");
+        let replies = vec![
+            (PROMPT, Reply::Signal(SIGINFO)),
+            (HINT, Reply::Until(Box::new(|| false), "\x03")),
+        ];
+        let output = interactive(&site, hosts, replies).await;
+        assert!(output.contains("status=255\r\n"), "{output}");
+    }
+}
+
 /// Before the prompt with `{pwd}`, bssh waits a moment for the shells to tell it.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_counts_while_the_directory_is_unknown() {

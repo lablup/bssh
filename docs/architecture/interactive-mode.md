@@ -285,7 +285,7 @@ struct NodeSession {
  - Ends with `exit`, Ctrl+D, or when no remote shell is left, with the status in [Exit Code Strategy](./exit-code-strategy.md#interactive-sessions)
  - Commands sent to all nodes
  - Ctrl+C removes the typed line. Otherwise the second press within a second sends the SSH `signal` request INT to all active nodes (`LineReader::handle_ctrl_c`). Their shells have no terminal, and `sshd` passes the signal to the process group, so most shells end with their command. A `trap` typed by bssh would keep them, but would also be input for forced commands, menus, `csh` and other programs, and after `a; b` a shell with a trap goes on with `b`
- - SIGINT from another program still ends the session: while no line is read, Linux tells where the signal comes from, and elsewhere Ctrl+C sends SIGINFO (`commands/interactive_key.rs`). `utils/tty/regular_mode.rs` restores the mode of the terminal, also after `exit`, SIGHUP and SIGQUIT. A shell gives the terminal its own mode after Ctrl+Z, so `CtrlCKey::pressed` sets that for SIGINFO again. A shell that does not, such as `dash` on macOS, has no Ctrl+C until `fg` and the end of the session, or `stty sane`
+ - SIGINT from another program still ends the session: while no line is read, Linux tells where the signal comes from, and elsewhere Ctrl+C sends SIGINFO (`commands/interactive_key.rs`). `utils/tty/regular_mode.rs` restores the mode of the terminal, also after `exit`, SIGHUP and SIGQUIT. A shell gives the terminal its own mode after Ctrl+Z, so `CtrlCKey::keep_mode` sets that for SIGINFO again. A shell that does not, such as `dash` on macOS, has no Ctrl+C until `fg` and the end of the session, or `stty sane`
  - Synchronized output display
  - Node status tracking
 

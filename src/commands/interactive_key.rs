@@ -72,6 +72,10 @@ mod system {
             Ok(Self(key))
         }
 
+        /// The key sends SIGINT in every mode.
+        #[allow(clippy::unused_self)]
+        pub fn keep_mode(&self) {}
+
         pub async fn pressed(&mut self) {
             while self.0.recv().await.is_some() {
                 if is_key() {
@@ -111,9 +115,20 @@ mod system {
             Ok(Self(key))
         }
 
-        /// Must not be called while `rustyline` has its own mode.
+        /// Set the mode for [`Self::listen`] again. The key would end the session in
+        /// the one that a shell sets when this process was stopped or in the
+        /// background. Must not be called while `rustyline` has its own mode.
+        pub fn keep_mode(&self) {
+            if is_in_foreground()
+                && let Ok(mut mode) = tcgetattr(std::io::stdin())
+                && mode.control_chars[Characters::VINTR as usize] != libc::_POSIX_VDISABLE
+            {
+                let_key_send_siginfo(&mut mode);
+                let _ = set_mode(&mode);
+            }
+        }
+
         pub async fn pressed(&mut self) {
-            keep_mode();
             if self.0.recv().await.is_none() {
                 std::future::pending().await
             }
@@ -127,18 +142,6 @@ mod system {
         characters[interrupt as usize] = libc::_POSIX_VDISABLE;
         // Else the system prints a line of its own.
         mode.local_flags.insert(LocalFlags::NOKERNINFO);
-    }
-
-    /// The key would end the session in the mode that a shell sets when this process
-    /// was stopped or in the background.
-    fn keep_mode() {
-        if is_in_foreground()
-            && let Ok(mut mode) = tcgetattr(std::io::stdin())
-            && mode.control_chars[Characters::VINTR as usize] != libc::_POSIX_VDISABLE
-        {
-            let_key_send_siginfo(&mut mode);
-            let _ = set_mode(&mode);
-        }
     }
 }
 
