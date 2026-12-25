@@ -143,8 +143,8 @@ shell:
   # Shell of users without one of their own, for commands and shells
   default: /bin/sh             # Default: /bin/sh
 
-  # Command execution timeout in seconds (0 for no timeout)
-  command_timeout: 3600        # Default: 3600 (1 hour)
+  # Seconds that a command may take. Set it if several people share the server
+  command_timeout: 86400       # Default: 0 (no limit)
 
   # Environment variables for the commands and shells of all users
   env:
@@ -343,7 +343,7 @@ Failed logins from one address are limited to 100 at once and then 10 per second
 
 ### Limits of the Number of Connections
 
-After the login, there is no limit by default, neither of all connections nor of those of one user, and nobody is disconnected for being idle. OpenSSH does the same. If several people share a server, set `server.max_connections`, `security.max_sessions_per_user` and `security.idle_timeout`, so that nobody can take all its processes and memory, not even by mistake. [Session Limits](../security.md#session-limits) has an example.
+After the login, there is no limit by default, neither of all connections nor of those of one user, and nobody is disconnected for being idle. OpenSSH does the same. If several people share a server, set `server.max_connections`, `security.max_sessions_per_user`, `security.idle_timeout` and `shell.command_timeout`, so that nobody can take all its processes and memory, not even by mistake. [Session Limits](../security.md#session-limits) has an example.
 
 One connection can have at most 10 sessions at a time, that is shells, commands and subsystems, as with the default of `MaxSessions` of OpenSSH. This is fixed. A further one is refused, and the connection and its other sessions go on. This matters only for clients that share a connection (`ControlMaster`). `ssh` and `bssh` then open another connection by themselves.
 
@@ -389,7 +389,7 @@ A connection is not idle while it works for the client, even if that is silent f
 
 An open SFTP session counts as work also between two files, because programs prepare the next one meanwhile. That includes an `sftp` prompt that somebody has left open. `session_timeout` is the hard limit: it ends everything, and is off by default. Set it if no connection may stay for longer than some time. A client that is gone is found by `keepalive_interval`, whatever its connection does.
 
-A command has a limit of its own, `shell.command_timeout`, which is 3600 seconds by default, whether it prints or not. The client then gets the message `Command timed out after 3600 seconds` and status 124. Set it to 0 or a higher value for long jobs. It does not hold for shells, SFTP and SCP.
+A command has no time limit by default, as with OpenSSH. `shell.command_timeout` sets one, whether the command prints or not. After `command_timeout: 86400`, for example, the client gets the message `Command timed out after 86400 seconds` and status 124. It does not hold for shells, SFTP and SCP. Set it on a server that several people share, so that forgotten commands do not stay forever.
 
 A client that does not take output for `keepalive_interval` seconds is asked as well, and is disconnected if it stays that way. The server asks nothing before the login, so that a user has all of `server.timeout` to type a password.
 
@@ -444,7 +444,7 @@ The following environment variables can override configuration file settings:
 | `BSSH_AUTHORIZED_KEYS_DIR` | Directory for authorized_keys | `/etc/bssh/keys` |
 | `BSSH_AUTHORIZED_KEYS_PATTERN` | Pattern for authorized_keys paths | `/home/{user}/.ssh/authorized_keys` |
 | `BSSH_SHELL` | Default shell path | `/bin/bash` |
-| `BSSH_COMMAND_TIMEOUT` | Command timeout in seconds | `3600` |
+| `BSSH_COMMAND_TIMEOUT` | Longest time for a command in seconds, 0 for no limit | `86400` |
 | `BSSH_MAX_SESSIONS_PER_USER` | Maximum connections with a login of one user, 0 for no limit | `10` |
 | `BSSH_MAX_PENDING_LOGINS` | Maximum connections without a login | `100` |
 | `BSSH_MAX_PENDING_LOGINS_PER_ADDRESS` | The same for one address | `50` |

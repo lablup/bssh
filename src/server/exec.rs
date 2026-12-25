@@ -23,7 +23,7 @@
 //! - Environment variable configuration, see `environment.rs`
 //! - Input from the SSH channel, and stdout/stderr to it, through pipes or a
 //!   terminal
-//! - Command timeout support
+//! - Optional time limit for commands
 //! - Optional lists of blocked and allowed commands
 //! - Exit code propagation
 //!
@@ -109,8 +109,9 @@ pub struct ExecConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// Command timeout in seconds. 0 means no timeout.
-    #[serde(default = "default_timeout_secs")]
+    /// The longest time that a command may take, in seconds. 0, the default,
+    /// means no limit.
+    #[serde(default)]
     pub timeout_secs: u64,
 
     /// Working directory for command execution.
@@ -137,16 +138,12 @@ fn default_shell() -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
-fn default_timeout_secs() -> u64 {
-    3600 // 1 hour default
-}
-
 impl Default for ExecConfig {
     fn default() -> Self {
         Self {
             default_shell: default_shell(),
             env: HashMap::new(),
-            timeout_secs: default_timeout_secs(),
+            timeout_secs: 0,
             working_dir: None,
             allowed_commands: None,
             blocked_commands: Vec::new(),
@@ -175,7 +172,7 @@ impl ExecConfig {
         self
     }
 
-    /// Set the timeout in seconds.
+    /// Set the longest time that a command may take, in seconds. 0 means no limit.
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;
         self
@@ -400,13 +397,14 @@ mod tests {
         assert_eq!(loggable(&long[2..]), &long[2..]);
     }
 
-    /// As with OpenSSH.
+    /// As with OpenSSH, a command may take as long and be what it wants.
     #[test]
-    fn no_command_is_refused_by_default() {
+    fn nothing_is_limited_by_default() {
         let config = ExecConfig::default();
 
         assert_eq!(config.default_shell, PathBuf::from("/bin/sh"));
-        assert_eq!(config.timeout_secs, 3600);
+        assert_eq!(config.timeout_secs, 0);
+        assert_eq!(config.timeout(), None);
         assert!(config.working_dir.is_none());
         assert!(config.allowed_commands.is_none());
         assert!(config.blocked_commands.is_empty());
@@ -543,6 +541,7 @@ mod tests {
         assert!(executor.validate_command("rm file").is_err());
 
         let config: ExecConfig = serde_saphyr::from_str("default_shell: /bin/sh\n").unwrap();
+        assert_eq!(config.timeout(), None);
         assert!(config.blocked_commands.is_empty());
     }
 }

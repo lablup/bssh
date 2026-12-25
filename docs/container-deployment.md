@@ -76,7 +76,6 @@ auth:
 
 shell:
   default: /bin/bash
-  command_timeout: 3600
 
 sftp:
   enabled: true
@@ -89,7 +88,7 @@ security:
   ban_time: 300
 ```
 
-The number of connections after the login has no limit then, and nobody is disconnected for being idle. If several people use the container, set `max_connections`, `max_sessions_per_user` and `idle_timeout`, see [Session Limits](./security.md#session-limits).
+The number of connections after the login has no limit then, and nobody is disconnected for being idle. If several people use the container, set `max_connections`, `max_sessions_per_user`, `idle_timeout` and `command_timeout`, see [Session Limits](./security.md#session-limits).
 
 ### Build and Run
 
@@ -169,7 +168,7 @@ auth:
 
 shell:
   default: /bin/bash
-  command_timeout: 0    # Jobs may take longer than an hour
+  command_timeout: 0    # Jobs have no time limit (default)
 
 security:
   # A launcher opens many connections at once from one address

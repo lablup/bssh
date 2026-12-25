@@ -621,7 +621,7 @@ SSH server implementation using the russh library for accepting incoming connect
   - Command execution with the shell of the user and the `-c` flag
   - Environment of `shell.env` and of the user (`src/server/environment.rs`)
   - Stdout/stderr streaming to SSH channel
-  - Command timeout with graceful process termination
+  - Optional time limit, which ends all programs of a command
   - Commands run as the client sent them, which need not be UTF-8. Programs that use the library can set lists of allowed and blocked commands (`ExecConfig`). The server has none
   - Exit code propagation to client
 

@@ -209,9 +209,13 @@ server:
 
   # Silent clients are asked for an answer (1 minute)
   keepalive_interval: 60
+
+shell:
+  # Longest time for a command (1 day, default: no limit)
+  command_timeout: 86400
 ```
 
-`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. Only `session_timeout` limits every connection, and it also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
+`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. `command_timeout` limits each command, and only `session_timeout` limits every connection. It also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -219,9 +223,6 @@ server:
 shell:
   # Use restricted shell if available
   default: /bin/rbash
-
-  # Command execution timeout
-  command_timeout: 3600
 
   # Minimal environment
   env:

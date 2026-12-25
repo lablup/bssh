@@ -200,7 +200,7 @@ Pattern for authorized_keys file paths ({user} placeholder)
 Shell of users without one of their own (default: /bin/sh)
 .TP
 .B BSSH_COMMAND_TIMEOUT
-Command timeout in seconds (default: 3600)
+Longest time for a command in seconds (default: 0, no limit)
 .TP
 .B BSSH_MAX_SESSIONS_PER_USER
 Maximum connections with a login of one user (default: 0, no limit)
@@ -280,6 +280,8 @@ As with
 .BR sshd (8),
 commands are not filtered or checked. The shell gets the exact bytes of the client,
 and what a command may do is up to the permissions of the system.
+\fBcommand_timeout\fR is the longest time for a command in seconds. The default is 0,
+which means no limit. Set it on a server that several people share.
 .TP
 .B sftp
 SFTP subsystem settings (\fBenabled\fR, \fBroot\fR). \fBroot\fR sets a chroot
