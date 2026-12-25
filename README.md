@@ -781,11 +781,12 @@ These exit codes do not depend on the strategy:
 | Exit code | Meaning |
 |-----------|---------|
 | 1 | Output could not be written, for example to a full disk, also for `bssh host`. Also for a remote exit status that is a multiple of 256, which would otherwise look like success, except for `bssh host command` |
+| 129 | The terminal was closed while the TUI ran, or bssh got SIGHUP |
 | 130 | Ctrl+C terminated the run, also with `-N` |
-| 141 | Standard output was closed, as by `\| head`. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
-| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, or the shell ended without an exit status |
+| 141 | Standard output was closed, as by `\| head` or with the terminal. The hosts are disconnected. With `--output-dir`, also for a single host, all files are written first, and `upload` and `download` finish their transfers |
+| 255 | `bssh host command`, as in OpenSSH: the connection failed, also with `--output-dir`, the server refused the command, or standard output was closed. `bssh host`: the connection failed, the shell ended without an exit status, or the terminal was closed |
 
-A closed pipe is noticed when the next output is written.
+A closed pipe is noticed when the next output is written, and so is a closed terminal without the TUI or a session. With `nohup`, a run that prints nothing goes on until its hosts are done.
 
 See [examples/mpi_exit_code.sh](examples/mpi_exit_code.sh) and [examples/health_check.sh](examples/health_check.sh) for detailed examples.
 

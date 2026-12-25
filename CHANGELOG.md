@@ -124,6 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - The TUI goes on showing new output after a host has printed 10 MB. The view stood still until a key was pressed (#431).
+- bssh ends when the terminal that it needs is closed, also with `nohup` and if no SIGHUP arrives: the TUI with 129, even while a question is open, and a session on one host with 255. If a terminal closes to which bssh prints the output of commands, the run ends at the next output, as with a pipe that nobody reads. The TUI could go on with all of a processor or wait for the hosts, and a session without an end (#431).
+- The TUI is drawn again when the size of the terminal changes, not only with the next output (#431).
+- The TUI does not stand still after Alt+[ and Alt+O until another key is pressed, and it takes keys also if standard input is not the terminal, on macOS too (#431).
 - `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
 - `ForwardAgent` and `-A` also apply to a command with `--sudo-password` (#429).
 - An argument that is not valid UTF-8 gives an error and the exit status 255. bssh crashed (#429).

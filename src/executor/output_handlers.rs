@@ -388,6 +388,11 @@ impl ParallelExecutor {
 
         // Returns when the user quits, also after all hosts are done.
         let exit = tui::run_tui(manager, cluster_name, shown_command(command), self.batch).await;
+        #[cfg(unix)]
+        if exit.is_err() && crate::utils::tty::is_gone(std::io::stdout()) {
+            // Nobody can answer a question or end the run anymore.
+            crate::utils::tty::session::end_with_terminal();
+        }
         let listen = || CtrlC::listen_for_command(self.batch, self.nodes.len());
         self.finish_tui_mode(exit, manager, tasks, fail_fast, output, ctrl_c, listen)
             .await

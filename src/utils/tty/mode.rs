@@ -203,14 +203,21 @@ impl SignalWatch {
         Self { previous }
     }
 
-    /// Wait until `is_over`, and end the process if a signal that ends it has not
-    /// taken effect after `limit`. What holds the signals may hang meanwhile, for
-    /// example in a terminal that nobody reads.
+    /// Wait until `is_over`, and end the process if a signal that ends it, or the end
+    /// of the terminal, has not taken effect after `limit`. What holds the signals may
+    /// hang meanwhile, for example in a terminal that nobody reads.
     pub(crate) fn enforce_ending(is_over: &AtomicBool, limit: Duration) {
         const PAUSE: Duration = Duration::from_millis(100);
 
         let mut since: Option<Instant> = None;
+        let mut gone_since: Option<Instant> = None;
         while !is_over.load(Ordering::SeqCst) {
+            // First, as restoring the modes of such a terminal may hang as well.
+            if !super::is_gone(io::stdout()) {
+                gone_since = None;
+            } else if gone_since.get_or_insert_with(Instant::now).elapsed() > limit {
+                super::session::end_with_terminal();
+            }
             let caught = WATCHED
                 .iter()
                 .zip(&CAUGHT)
@@ -305,6 +312,54 @@ impl Drop for SignalWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+
+    /// The process that runs this test again stands for a TUI that hangs.
+    #[test]
+    fn what_hangs_ends_with_its_terminal() {
+        const CHILD: &str = "BSSH_TEST_HANGS_ON_TERMINAL";
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        if std::env::var_os(CHILD).is_some() {
+            SignalWatch::enforce_ending(&AtomicBool::new(false), Duration::from_millis(200));
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let close_on_exec = FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC);
+        fcntl(&pty.master, close_on_exec).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "utils::tty::mode::tests::what_hangs_ends_with_its_terminal",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(pty.slave)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut end = |limit| {
+            let start = Instant::now();
+            while start.elapsed() < limit {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None
+        };
+        // It has printed the name of the test.
+        let mut buffer = [0; 100];
+        assert_ne!(nix::unistd::read(&pty.master, &mut buffer), Ok(0));
+        let before = end(Duration::from_millis(600));
+        drop(pty.master);
+        let after = end(LIMIT);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(before, None);
+        assert_eq!(after.and_then(|status| status.signal()), Some(libc::SIGHUP));
+    }
 
     /// Uses SIGHUP and SIGQUIT, which no other unit test sends or handles.
     #[test]

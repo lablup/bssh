@@ -15,6 +15,7 @@ src/ui/tui/
 ├── mod.rs # Public API: run_tui, TuiExitReason
 ├── app.rs # TuiApp state machine, ViewMode enum
 ├── event.rs # Keyboard input handling
+├── keyboard.rs # Reads the keys from the terminal
 ├── progress.rs # Output parsing for progress indicators
 ├── terminal_guard.rs # RAII cleanup on exit/panic
 ├── log_buffer.rs # In-memory log buffer for TUI mode
@@ -138,7 +139,8 @@ TerminalGuard
 - Direct stderr writes as last resort
 - Force terminal reset on panic: `\x1b[0m\x1b[?25h`
 - SIGHUP, SIGINT, SIGQUIT and SIGTERM are held back while the TUI has the screen (`EndingSignals`). The event loop looks for them at least every 150 ms, restores the terminal and lets them take effect. A thread ends the process if that has not happened after three seconds, for example because nobody reads the terminal
-- `poll_event` waits for the terminal itself, because `crossterm` reads a closed one without end
+- The event loop looks in every round whether the terminal is gone (`tty::is_gone`), also while a question has it, because SIGHUP may be ignored or not arrive. `run_tui` then returns an error, and `handle_tui_mode` ends the process as SIGHUP does. The thread does the same after three seconds, because each call that uses the terminal may hang: macOS waits without end when `/dev/tty` of a closed terminal is opened, as `crossterm` does for the size
+- `poll_event` reads the keys itself (`keyboard.rs`), once and only what is there. `crossterm` waits for the rest of a sequence, such as `ESC [` after Alt+[, and reads a closed terminal without end. The rest of a sequence has until the next round to arrive, then `ESC` alone is Esc, and any other start is dropped. Keys that the TUI does not use give no event
 
 #### Login prompts
 

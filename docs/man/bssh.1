@@ -3092,6 +3092,10 @@ Also for a remote exit status that is a multiple of 256, which would otherwise l
 .B bssh host command
 
 .TP
+.B 129
+The terminal was closed while the TUI ran, or bssh got SIGHUP
+
+.TP
 .B 130
 Ctrl+C terminated the run, also with
 .B \-N
@@ -3099,8 +3103,11 @@ Ctrl+C terminated the run, also with
 .TP
 .B 141
 Standard output was closed, as by a pipe to
-.BR head .
+.BR head ,
+or with the terminal.
 This is noticed when the next output is written. The hosts are then disconnected. With
+.BR nohup (1),
+a run that prints nothing goes on until its hosts are done. With
 .BR --output-dir ,
 also for a single host, all files are written first, and
 .BR upload " and " download
@@ -3114,7 +3121,7 @@ as in OpenSSH: the connection failed, also with
 .BR --output-dir ,
 the server refused the command, or standard output was closed. For
 .BR "bssh host" :
-the connection failed, or the shell ended without an exit status
+the connection failed, the shell ended without an exit status, or the terminal was closed
 
 .SS ping Subcommand
 The

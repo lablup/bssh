@@ -421,6 +421,11 @@ fn is_ready(
     }
 }
 
+/// End the process as the loss of its terminal does, also if SIGHUP is ignored.
+pub(crate) fn end_with_terminal() -> ! {
+    end_by(Signal::SIGHUP)
+}
+
 /// End the process as `number` would have done without a session.
 fn end_by(number: Signal) -> ! {
     crate::utils::socket_file::remove_sockets();
