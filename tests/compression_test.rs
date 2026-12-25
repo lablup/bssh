@@ -29,10 +29,8 @@ use serde_json::json;
 #[allow(dead_code)]
 mod bssh_server;
 #[path = "common/control_master.rs"]
-#[allow(dead_code)]
 mod control_master;
 #[path = "common/terminal.rs"]
-#[allow(dead_code)]
 mod terminal;
 #[path = "common/unused_port.rs"]
 #[allow(dead_code)]

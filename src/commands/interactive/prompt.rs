@@ -69,6 +69,15 @@ impl Place {
     }
 }
 
+type Value = fn(&Place) -> &str;
+
+const VARIABLES: [(&str, Value); 4] = [
+    ("{node}", |place| &place.node),
+    ("{user}", |place| &place.user),
+    ("{host}", |place| &place.host),
+    ("{pwd}", |place| &place.directory),
+];
+
 /// Fill in `format`. Text in the values is not looked at again.
 fn format_prompt(format: &str, places: &[Place]) -> String {
     let mut prompt = String::new();
@@ -76,13 +85,7 @@ fn format_prompt(format: &str, places: &[Place]) -> String {
     while let Some(start) = rest.find('{') {
         prompt += &rest[..start];
         rest = &rest[start..];
-        let variables: [(&str, fn(&Place) -> &str); 4] = [
-            ("{node}", |place| &place.node),
-            ("{user}", |place| &place.user),
-            ("{host}", |place| &place.host),
-            ("{pwd}", |place| &place.directory),
-        ];
-        let variable = variables.iter().find(|(name, _)| rest.starts_with(name));
+        let variable = VARIABLES.iter().find(|(name, _)| rest.starts_with(name));
         if let Some((name, value)) = variable {
             prompt += &join(places.iter().map(value));
             rest = &rest[name.len()..];
