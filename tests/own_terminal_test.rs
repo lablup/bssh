@@ -256,6 +256,24 @@ async fn the_tui_is_drawn_again_when_the_size_changes() {
     }
 }
 
+/// Something may have been pasted, and each key takes a while. Alt+[ and Alt+O send the
+/// start of a sequence, to which Ctrl+C does not belong.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_the_tui_also_behind_other_keys() {
+    let pasted = "x".repeat(900);
+    for keys in [&pasted, "\x1b[", "\x1bO"] {
+        let (work, logs) = two_hosts(TestServer::default()).await;
+        let mut client = OnTerminal::start(&work, &["-H", "a,b", GO_ON]);
+        client.wait_for(TUI).await;
+        wait_until(has_received(&logs, GO_ON, 2)).await;
+        client.type_keys(format!("{keys}\x03").as_bytes());
+        let start = Instant::now();
+        client.wait_for_end("does not take the key").await;
+        // A pause after each key would take 45 seconds.
+        assert!(start.elapsed() < LIMIT / 2, "{:?}", start.elapsed());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tui_ends_with_its_terminal() {
     let mut runs = Vec::new();

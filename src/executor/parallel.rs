@@ -749,7 +749,9 @@ impl ParallelExecutor {
             None => None,
         };
 
-        use super::stream_manager::{MultiNodeStreamManager, TUI_CHANNEL, channel_capacity};
+        use super::stream_manager::{
+            MultiNodeStreamManager, channel_capacity, tui_channel_capacity,
+        };
         use crate::ssh::SshClient;
         use crate::ssh::client::ConnectionConfig;
         use tokio::sync::mpsc;
@@ -768,7 +770,7 @@ impl ParallelExecutor {
 
         // Spawn tasks for each node with streaming
         let capacity = if is_tui {
-            TUI_CHANNEL
+            tui_channel_capacity(self.nodes.len())
         } else {
             channel_capacity(self.nodes.len())
         };
@@ -887,6 +889,10 @@ impl ParallelExecutor {
             });
 
             handles.push(handle);
+        }
+
+        if is_tui {
+            manager.share_buffers();
         }
 
         let _abort = AbortOnDrop::new(&handles);

@@ -292,9 +292,14 @@ async fn run_event_loop(
             return Ok(exit_reason);
         }
 
-        // Small delay to prevent CPU spinning
-        // This is our main loop interval
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if event::has_keys() {
+            // A key that is held down would otherwise go on after its release.
+            tokio::task::yield_now().await;
+        } else {
+            // Small delay to prevent CPU spinning
+            // This is our main loop interval
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

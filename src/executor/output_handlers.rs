@@ -414,6 +414,7 @@ impl ParallelExecutor {
         if let Err(error) = exit {
             // The hosts go on. Somebody has to take their output, or they wait
             // without end once the channels are full, and to show it.
+            manager.unshare_buffers();
             let ctrl_c = ctrl_c.insert(listen()?);
             let message = format!("The terminal UI failed, continuing as with --stream: {error:#}");
             let jobs = Jobs::new("jobs", &tasks);

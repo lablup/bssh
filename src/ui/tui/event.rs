@@ -24,12 +24,27 @@ use std::time::Duration;
 /// error if the terminal is gone.
 #[cfg(unix)]
 pub fn poll_event(timeout: Duration) -> anyhow::Result<Option<KeyEvent>> {
+    keyboard().next(timeout)
+}
+
+/// Whether [`poll_event`] returns a key at once.
+#[cfg(unix)]
+pub(super) fn has_keys() -> bool {
+    keyboard().has_keys()
+}
+
+#[cfg(not(unix))]
+pub(super) fn has_keys() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn keyboard() -> std::sync::MutexGuard<'static, super::keyboard::Keyboard> {
     use super::keyboard::Keyboard;
     use std::sync::{Mutex, PoisonError};
 
     static KEYBOARD: Mutex<Keyboard> = Mutex::new(Keyboard::new());
-    let mut keyboard = KEYBOARD.lock().unwrap_or_else(PoisonError::into_inner);
-    keyboard.next(timeout)
+    KEYBOARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Other systems report the end of a terminal.
