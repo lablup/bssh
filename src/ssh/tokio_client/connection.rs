@@ -48,7 +48,9 @@ use super::proxy_command::{
 use super::rsa_size::MIN_RSA_BITS;
 use super::session_end::SessionEnd;
 use crate::forwarding::remote::RemoteForwardRegistry;
-use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
+use crate::forwarding::{
+    ForwardedConnections, ForwardingDirective, ForwardingPlan, ForwardingRuntime,
+};
 use crate::jump::JumpHost;
 use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
@@ -1967,6 +1969,7 @@ pub struct Client {
     fatal_transport: FatalTransportState,
     hostkey_rotation: HostkeyRotationTasks,
     forwarding_runtime: Arc<ForwardingRuntime>,
+    forwarded_connections: ForwardedConnections,
     remote_forward_registry: RemoteForwardRegistry,
     agent_forwarding: AgentForwardingState,
     connection_info: ConnectionInfoState,
@@ -2780,6 +2783,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -3034,6 +3038,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -3149,6 +3154,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation: HostkeyRotationTasks::new(false),
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info: ConnectionInfoState::new(address),
@@ -3175,6 +3181,7 @@ impl Client {
             fatal_transport,
             hostkey_rotation,
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
+            forwarded_connections: ForwardedConnections::default(),
             remote_forward_registry,
             agent_forwarding,
             connection_info,
@@ -3187,6 +3194,23 @@ impl Client {
         Self {
             forwarding_runtime: Arc::new(ForwardingRuntime::default()),
             ..self.clone()
+        }
+    }
+
+    pub(crate) fn forwarded_connections(&self) -> &ForwardedConnections {
+        &self.forwarded_connections
+    }
+
+    /// Wait until all forwarded connections have ended, as OpenSSH does after the
+    /// last session. New ones are taken meanwhile.
+    ///
+    /// Signals get their default action back, because nothing listens for them
+    /// anymore.
+    pub async fn wait_for_forwarded_connections(&self) {
+        if self.forwarded_connections.are_open() {
+            #[cfg(unix)]
+            crate::utils::diagnostics::restore_ending_signals();
+            self.forwarded_connections.wait_for_end().await;
         }
     }
 
@@ -3215,10 +3239,11 @@ impl Client {
         result
     }
 
+    /// Returns the ports that the server chose, with the target of each.
     pub(crate) async fn add_control_forwardings(
         &self,
         plan: &ForwardingPlan,
-    ) -> Result<(), super::Error> {
+    ) -> Result<Vec<(u32, String)>, super::Error> {
         if self.connection_info.has_changed_key() {
             return Err(super::Error::PortForwardRequestFailed(
                 PORT_FORWARDING_DISABLED.to_string(),
@@ -3286,6 +3311,7 @@ impl Client {
             .shutdown()
             .await
             .map_err(|error| super::Error::PortForwardRequestFailed(format!("{error:#}")));
+        self.forwarded_connections.end().await;
         self.flush_hostkey_updates().await;
         let disconnect_result = self
             .connection_handle

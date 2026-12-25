@@ -52,6 +52,7 @@ mod unix {
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::AbortOnDropHandle;
 
+    use crate::forwarding::ForwardedConnections;
     use crate::forwarding::{ForwardingDirective, ForwardingPlan};
     use crate::pty::{LocalScreen, LocalTerminal, PtyMessage, SessionInput};
     use crate::ssh::ssh_config::diagnostic::escape_field;
@@ -116,6 +117,7 @@ mod unix {
 
     pub struct RunningControlMaster {
         signal: mpsc::Sender<MasterSignal>,
+        forwarded: ForwardedConnections,
         active_sessions: watch::Receiver<usize>,
         task: JoinHandle<Result<()>>,
     }
@@ -151,7 +153,7 @@ mod unix {
                     }
                     continue;
                 }
-                let idle = tokio::time::sleep(timeout);
+                let idle = self.forwarded.wait_for_pause(timeout);
                 tokio::pin!(idle);
                 tokio::select! {
                     result = &mut self.task => return flatten_master_join(result),
@@ -219,6 +221,7 @@ mod unix {
         let (signal_tx, signal_rx) = mpsc::channel(8);
         let (active_tx, active_rx) = watch::channel(0usize);
         let task_signal = signal_tx.clone();
+        let forwarded = client.forwarded_connections().clone();
         let task = tokio::spawn(async move {
             serve_control_master(
                 listener,
@@ -235,6 +238,7 @@ mod unix {
         });
         Ok(RunningControlMaster {
             signal: signal_tx,
+            forwarded,
             active_sessions: active_rx,
             task,
         })
@@ -684,7 +688,7 @@ mod unix {
         )
         .await?;
         match read_response(stream, HELLO_REQUEST_ID).await? {
-            ControlResponseKind::Ok => Ok(()),
+            ControlResponseKind::Ok { .. } => Ok(()),
             ControlResponseKind::Error { code, message } => {
                 anyhow::bail!("control protocol handshake failed ({code}): {message}")
             }
@@ -821,6 +825,9 @@ mod unix {
                 tracing::warn!("Control client task failed while draining: {error}");
             }
         }
+        if !immediate {
+            client.wait_for_forwarded_connections().await;
+        }
         // All sessions are over, also if the server has closed the connection first.
         if let Err(error) = client.disconnect().await {
             tracing::debug!("Could not disconnect control-master SSH transport: {error}");
@@ -850,7 +857,7 @@ mod unix {
             }) if version == CONTROL_PROTOCOL_VERSION => request_id,
             message => anyhow::bail!("expected protocol hello, received {message:?}"),
         };
-        send_response(&mut stream, request_id, ControlResponseKind::Ok).await?;
+        send_response(&mut stream, request_id, ControlResponseKind::OK).await?;
         let request = match read_initial_control_message(&mut stream, "request").await? {
             ControlMessage::Request(request) => request,
             message => anyhow::bail!("expected control request, received {message:?}"),
@@ -911,6 +918,7 @@ mod unix {
                     lock_approved(&approved_forwards).retain(|known| !forwards.contains(known));
                 }
                 let plan = control_forwarding_plan(forwards, address_family, &permit_remote_open);
+                let mut allocated_ports = Vec::new();
                 let result = match command {
                     ControlCommand::Check => {
                         return send_response(
@@ -931,7 +939,10 @@ mod unix {
                         )
                         .await;
                     }
-                    ControlCommand::Forward => client.add_control_forwardings(&plan).await,
+                    ControlCommand::Forward => client
+                        .add_control_forwardings(&plan)
+                        .await
+                        .map(|ports| allocated_ports = ports),
                     ControlCommand::Cancel => client.cancel_control_forwardings(&plan).await,
                     ControlCommand::Exit | ControlCommand::Stop => Ok(()),
                     ControlCommand::ConnectionInfo => {
@@ -962,7 +973,8 @@ mod unix {
                     )
                     .await;
                 }
-                send_response(&mut stream, request.request_id, ControlResponseKind::Ok).await?;
+                let answer = ControlResponseKind::Ok { allocated_ports };
+                send_response(&mut stream, request.request_id, answer).await?;
                 match command {
                     ControlCommand::Exit => {
                         let _ = signal.send(MasterSignal::Exit).await;

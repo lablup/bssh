@@ -100,6 +100,11 @@ The port forwarding functionality is organized into the following modules:
  - DNS resolution support
  - IPv4/IPv6 and domain name handling
 
+9. **`src/forwarding/connections.rs`**: The open connections of all forwardings
+ - `ForwardedConnections` belongs to the `Client`, not to a forwarding, and counts the connections. A forwarding that stops only takes no more of them
+ - `Client::wait_for_forwarded_connections` waits for their end after the only session of a run, and a control master before it ends for `-O stop`. `ControlPersist` counts from the last session and the last connection
+ - `Client::disconnect` ends them all
+
 ### Design Decisions
 
 #### 1. Async-First Architecture
@@ -269,7 +274,7 @@ forwarding:
  - "9000:localhost:9000"
  dynamic:
  - "1080"
- max_connections: 100
+ max_connections: 4096
  retry_attempts: 3
  buffer_size: 65536
 ```

@@ -41,7 +41,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
@@ -269,7 +268,6 @@ impl LocalForwarder {
 
         // Create semaphore to limit concurrent connections
         let connection_semaphore = Arc::new(Semaphore::new(self.config.max_connections));
-        let mut connections = JoinSet::new();
 
         loop {
             tokio::select! {
@@ -296,7 +294,6 @@ impl LocalForwarder {
                                 stream,
                                 peer_addr,
                                 connection_permit,
-                                &mut connections,
                             );
                         }
                         Err(e) => {
@@ -308,7 +305,6 @@ impl LocalForwarder {
                         }
                     }
                 }
-                _ = connections.join_next(), if !connections.is_empty() => {}
                 // Handle cancellation
                 _ = self.cancel_token.cancelled() => {
                     info!("Local forwarding cancelled, stopping listener");
@@ -316,9 +312,6 @@ impl LocalForwarder {
                 }
             }
         }
-
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
 
         info!("Local forwarding stopped");
         Ok(())
@@ -330,14 +323,14 @@ impl LocalForwarder {
         tcp_stream: TcpStream,
         peer_addr: SocketAddr,
         connection_permit: OwnedSemaphorePermit,
-        connections: &mut JoinSet<()>,
     ) {
         let _session_id = self.session_id;
         let remote_host = self.remote_host.clone();
         let remote_port = self.remote_port;
         let ssh_client = Arc::clone(&self.ssh_client);
         let stats = Arc::clone(&self.stats);
-        let cancel_token = self.cancel_token.clone();
+        let connections = ssh_client.forwarded_connections().clone();
+        let cancel_token = connections.end_token();
         let buffer_size = self.config.buffer_size;
         let address_family = self.config.address_family;
 

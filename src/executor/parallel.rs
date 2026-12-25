@@ -896,7 +896,8 @@ impl ParallelExecutor {
                     node_clone.host.clone(),
                     node_clone.port,
                     node_clone.username.clone(),
-                );
+                )
+                .for_only_destination(owns_stdin);
 
                 let session_policy = match session_policy {
                     Ok(policy) => policy,

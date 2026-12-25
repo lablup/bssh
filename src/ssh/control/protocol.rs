@@ -173,7 +173,12 @@ pub struct ControlResponse {
 #[non_exhaustive]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ControlResponseKind {
-    Ok,
+    Ok {
+        /// The ports that the server chose for this request to forward some, with
+        /// the target of each.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allocated_ports: Vec<(u32, String)>,
+    },
     Alive {
         pid: u32,
     },
@@ -197,6 +202,12 @@ pub enum ControlResponseKind {
         code: String,
         message: String,
     },
+}
+
+impl ControlResponseKind {
+    pub(super) const OK: Self = Self::Ok {
+        allocated_ports: Vec::new(),
+    };
 }
 
 /// Byte stream represented by a data message.

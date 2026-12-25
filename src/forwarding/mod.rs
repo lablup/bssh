@@ -20,6 +20,7 @@
 //! - **Resilient**: Automatic reconnection with exponential backoff
 //! - **Observable**: Comprehensive status reporting and monitoring
 
+mod connections;
 pub mod dynamic;
 pub mod local;
 pub mod manager;
@@ -29,6 +30,7 @@ pub mod spec;
 pub mod streamlocal;
 pub mod tunnel;
 
+pub(crate) use connections::ForwardedConnections;
 // Re-export key types for convenience
 pub use manager::{ForwardingId, ForwardingManager, ForwardingMessage};
 pub use runtime::ForwardingRuntime;
@@ -290,7 +292,7 @@ pub struct ForwardingConfig {
 impl Default for ForwardingConfig {
     fn default() -> Self {
         Self {
-            max_connections: 100,
+            max_connections: 4096,
             connect_timeout_secs: 30,
             auto_reconnect: true,
             max_reconnect_attempts: 10,

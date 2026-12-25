@@ -459,6 +459,14 @@ Local port forwarding. Binds a local port to forward connections to a remote des
 Multiple -L options can be specified for multiple forwards.
 Example: -L 8080:example.com:80 (localhost:8080 → example.com:80)
 .br
+After the end of the command or shell, bssh stays as long as a connection forwarded with -L, -R or -D is open, as OpenSSH does. Ctrl+C ends it.
+.B \-O stop
+and the end of
+.B ControlPersist
+wait in the same way, and
+.B \-O cancel
+only stops new connections. With several hosts, forwarded connections end with the session. A forwarding serves up to 4096 connections at the same time.
+.br
 With
 .BR bssh-server (8)
 as the destination, each connection fails, because that server does not forward.

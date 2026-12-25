@@ -410,7 +410,11 @@ async fn try_existing_control_master(
             ControlResponseKind::Info { message } => {
                 bssh::out!("{message}");
             }
-            ControlResponseKind::Ok => {
+            ControlResponseKind::Ok { allocated_ports } => {
+                // A script reads it, as with OpenSSH.
+                for (port, _) in allocated_ports {
+                    bssh::outln!("{port}");
+                }
                 if !control.quiet_notifications {
                     match command {
                         ControlCommand::Exit => write_answer("Exit request sent.\r\n"),
@@ -516,15 +520,25 @@ async fn prepare_existing_master(
     if holds_connection {
         return Ok(Some(ExistingMaster::Unsuitable));
     }
-    if !forwards.is_empty()
-        && let Err(error) = ask(ControlCommand::Forward, forwards.clone()).await
-    {
-        let error = error.context("The control master did not set up the forwardings");
-        if proxy_session {
-            return Err(error);
+    if !forwards.is_empty() {
+        match ask(ControlCommand::Forward, forwards.clone()).await {
+            Ok(ControlResponseKind::Ok { allocated_ports }) => {
+                for (port, target) in allocated_ports {
+                    write_answer(&format!(
+                        "Allocated port {port} for remote forward to {target}\r\n"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let error = error.context("The control master did not set up the forwardings");
+                if proxy_session {
+                    return Err(error);
+                }
+                eprintln!("Warning: {error:#}; using a connection of its own");
+                return Ok(Some(ExistingMaster::Unsuitable));
+            }
         }
-        eprintln!("Warning: {error:#}; using a connection of its own");
-        return Ok(Some(ExistingMaster::Unsuitable));
     }
     if cli.password && !control.quiet_notifications {
         eprintln!(
@@ -896,6 +910,9 @@ async fn run_on_own_connection(
         let status = execute_initial_control_session(&client, &remote_policy, limit).await;
         if let Some(kept) = kept {
             kept.end_of_command()?;
+        }
+        if let Ok(Some(_)) = status {
+            client.wait_for_forwarded_connections().await;
         }
         status.map(|status| status.unwrap_or(LEFT_SESSION_STATUS))
     }

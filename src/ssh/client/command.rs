@@ -100,6 +100,9 @@ impl SshClient {
         client: &crate::ssh::tokio_client::Client,
         operation: Result<T>,
     ) -> Result<T> {
+        if self.is_only_one && operation.is_ok() {
+            client.wait_for_forwarded_connections().await;
+        }
         if let Err(error) = client.disconnect().await {
             tracing::debug!(
                 "Could not disconnect from {}:{}: {error}",
@@ -131,9 +134,14 @@ impl SshClient {
             let status = TimeLimit::apply(limit.as_ref(), session).await?;
             let status = status
                 .with_context(|| format!("The session on {}:{} failed", self.host, self.port))?;
-            Ok(status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS))
+            Ok(status)
         }
         .await;
+        if let Ok(None) = operation {
+            // The user has left all of it.
+            self.is_only_one = false;
+        }
+        let operation = operation.map(|status| status.unwrap_or(crate::ssh::LEFT_SESSION_STATUS));
         self.finish_with_disconnect(&client, operation).await
     }
 

@@ -96,12 +96,15 @@ impl InteractiveCommand {
         }
         .await;
         drop(agent_forwarding_lease);
-        let disconnect_result = client.disconnect().await;
-
         if requested_remote_pty {
             crate::pty::terminal::force_terminal_cleanup();
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
+        // The user has left a session without a status.
+        if let Ok(Some(_)) = session_result {
+            client.wait_for_forwarded_connections().await;
+        }
+        let disconnect_result = client.disconnect().await;
 
         let exit_status = match (session_result, disconnect_result) {
             (Err(session_error), Err(disconnect_error)) => {

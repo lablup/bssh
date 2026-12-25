@@ -143,6 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bssh raises the limit of open files for itself, so that `--parallel` can be high. The programs that it starts get the limit that it was started with (#NNN).
 - Large values of `ServerAliveInterval` and `ServerAliveCountMax` do not make every connection fail anymore (#NNN).
 - A server that opens a channel of a type that bssh does not know gets one refusal. It got two, and ended the connection (#NNN).
+- Forwarded connections (`-L`, `-R`, `-D`) stay open after the end of the command or shell, after `-O stop`, `-O cancel` and the time of `ControlPersist`, as with OpenSSH. bssh cut them, so that `bssh -f -L ... host "sleep 10"` was of no use (#NNN).
+- A forwarding serves up to 4096 connections at the same time. The limit was 100 (#NNN).
+- `-O forward -R 0:...` prints the port that the server has chosen, and so does a session on a control master with such a `-R` (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).
