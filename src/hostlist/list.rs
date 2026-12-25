@@ -276,6 +276,13 @@ mod tests {
     }
 
     #[test]
+    fn hosts_are_named_as_in_ssh_config() {
+        let expected = ["web_1", "web_3", "u@db_x:22", "xn--bcher-kva.example"];
+        let list = hosts(&["web_[1,3],u@db_x:22,xn--bcher-kva.example"]).unwrap();
+        assert_eq!(list, expected);
+    }
+
+    #[test]
     fn what_is_no_host_is_an_error() {
         for (value, message) in [
             ("-", "^/dev/stdin"),

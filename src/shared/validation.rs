@@ -307,18 +307,19 @@ pub fn validate_hostname(hostname: &str) -> Result<String> {
     }
 
     // Validate hostname format (RFC 1123)
-    // Allow alphanumeric, dots, hyphens, and colons (for IPv6)
+    // Allow alphanumeric, dots, hyphens, and colons (for IPv6). Names in ssh_config
+    // and in some networks also have underscores.
     let valid_chars = is_ipv6_address(hostname)
-        || hostname.chars().all(|c| {
-            c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '[' || c == ']'
-        });
+        || hostname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'));
 
     if !valid_chars {
         anyhow::bail!("Hostname contains invalid characters");
     }
 
-    // Check for suspicious patterns
-    if hostname.contains("..") || hostname.contains("--") {
+    // Two hyphens are usual: international names start with `xn--`.
+    if hostname.contains("..") {
         anyhow::bail!("Hostname contains suspicious repeated characters");
     }
 
