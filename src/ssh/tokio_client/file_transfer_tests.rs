@@ -18,7 +18,6 @@ use super::*;
 use crate::server::sftp::SftpHandler;
 use crate::server::sftp_loop;
 use crate::shared::auth_types::UserInfo;
-use tokio::io::AsyncReadExt as _;
 
 use russh_sftp::protocol::{Attrs, Handle, SftpHandle, Status, StatusCode, Version};
 
@@ -210,4 +209,33 @@ async fn a_source_that_becomes_shorter_is_no_success() {
     let upload = upload_file_with(&sftp, &source, "/copy", &attempts).await;
     let error = upload.unwrap_err().to_string();
     assert!(error.contains("became shorter"), "{error}");
+}
+
+/// As a log that is emptied and written again.
+#[tokio::test]
+async fn a_source_that_was_shorter_for_a_time_is_no_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    std::fs::write(&path, "one two").unwrap();
+    let mut file = tokio::fs::File::open(&path).await.unwrap();
+    let mut text = String::new();
+    std::fs::write(&path, "one").unwrap();
+    let count = file.read_to_string(&mut text).await.unwrap() as u64;
+    assert!(became_shorter(&mut file, count, 7).await.unwrap());
+    // The size that a file of `/sys` could have.
+    assert!(!became_shorter(&mut file, count, 3).await.unwrap());
+    std::fs::write(&path, "one two three").unwrap();
+    assert!(became_shorter(&mut file, count, 7).await.unwrap());
+}
+
+/// Has less content than its size.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_source_that_never_has_its_size_is_a_success() {
+    let mut file = tokio::fs::File::open("/sys/kernel/mm/transparent_hugepage/enabled").await;
+    let Ok(file) = &mut file else { return };
+    let length = file.metadata().await.unwrap().len();
+    let count = file.read_to_string(&mut String::new()).await.unwrap() as u64;
+    assert!(count < length);
+    assert!(!became_shorter(file, count, length).await.unwrap());
 }

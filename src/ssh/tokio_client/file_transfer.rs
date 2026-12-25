@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::io::InspectReader;
 
@@ -349,8 +349,7 @@ pub(crate) async fn upload_file_with(
     let written = remote_file
         .write_all_pipelined(&mut local_file, MAX_INFLIGHT_REQUESTS)
         .await?;
-    // Files such as those in `/sys` always have less content than they say.
-    if written < metadata.len() && local_file.metadata().await?.len() < metadata.len() {
+    if became_shorter(&mut local_file, written, metadata.len()).await? {
         let text = "the file became shorter while it was read";
         return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text).into());
     }
@@ -358,6 +357,20 @@ pub(crate) async fn upload_file_with(
     remote_file.sync_all().await?;
     remote_file.close().await?;
     Ok(())
+}
+
+/// Whether `file` was cut while its first `length` bytes were read, of which only
+/// `count` were there. Files such as those in `/sys` always have less content than
+/// they say.
+async fn became_shorter(
+    file: &mut tokio::fs::File,
+    count: u64,
+    length: u64,
+) -> std::io::Result<bool> {
+    Ok(count < length
+        && (file.metadata().await?.len() < length
+            // It has grown again since its end was read.
+            || file.read(&mut [0]).await? > 0))
 }
 
 /// Create the directories for an upload. Those that get their modes at the end are
