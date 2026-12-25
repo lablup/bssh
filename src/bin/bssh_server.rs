@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use bssh::server::BsshServer;
 use bssh::server::config::{ServerFileConfig, generate_config_template, read_config};
 use bssh::server::filter::FilterResult;
+use bssh::ssh::tokio_client::MIN_RSA_BITS;
 use bssh::utils::logging;
 use clap::{ArgAction, Parser, Subcommand};
 use std::fs;
@@ -126,19 +127,24 @@ impl From<&Cli> for CliArgs {
     }
 }
 
-/// How long the program waits at its end for requests to the disk.
-const LAST_REQUESTS: Duration = Duration::from_secs(2);
+/// How long the end of the program waits for operations on files.
+const FILE_GRACE: Duration = Duration::from_secs(3);
 
 fn main() -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new().context("Failed to start the runtime")?;
-    let result = runtime.block_on(run());
-    // Without a limit, a disk that does not answer would keep the program from
-    // ending.
-    runtime.shutdown_timeout(LAST_REQUESTS);
+    run_to_end(execute())
+}
+
+/// Run `work` to its end. An operation on a file that does not return, for
+/// example because the server of a network file system is gone, does not keep the
+/// program from ending.
+fn run_to_end<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Runtime::new().context("Cannot start the runtime")?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(FILE_GRACE);
     result
 }
 
-async fn run() -> Result<()> {
+async fn execute() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging based on verbosity
@@ -452,6 +458,10 @@ fn describe(config: &ServerFileConfig) -> String {
                         "{}, {} per address",
                         security.max_pending_logins, security.max_pending_logins_per_address
                     ),
+                ),
+                (
+                    "Required RSA size",
+                    format!("{} bits", security.required_rsa_size.max(MIN_RSA_BITS)),
                 ),
                 ("Idle timeout", limit(security.idle_timeout)),
                 ("Session timeout", limit(security.session_timeout)),
@@ -1123,5 +1133,27 @@ mod tests {
         let args = Cli::try_parse_from(["bssh-server"]).unwrap();
         assert!(args.command.is_none());
         // In main(), None is treated the same as Some(Commands::Run)
+    }
+
+    #[test]
+    fn an_operation_that_does_not_return_does_not_keep_the_program() {
+        use std::sync::mpsc;
+        let (release, wait) = mpsc::channel::<()>();
+        let (end, has_ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (start, has_started) = tokio::sync::oneshot::channel();
+            let result = run_to_end(async {
+                tokio::task::spawn_blocking(move || {
+                    start.send(()).unwrap();
+                    wait.recv()
+                });
+                has_started.await?;
+                Ok(1)
+            });
+            end.send(result).unwrap();
+        });
+        let result = has_ended.recv_timeout(Duration::from_secs(60));
+        assert_eq!(result.expect("the program does not end").unwrap(), 1);
+        drop(release);
     }
 }

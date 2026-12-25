@@ -36,7 +36,7 @@ use client::{Client, LIMIT, pause};
 use russh::keys::PrivateKey;
 use ssh_server::{Log, TestServer, new_key};
 use terminal::{Reply, Workspace};
-use unused_port::unused_port;
+use unused_port::{is_taken, unused_port};
 
 /// Hosts `a` and `b`, which have the directories `a` and `b` as SFTP root.
 struct Setup {
@@ -597,33 +597,35 @@ impl Drop for Server {
 }
 
 impl Server {
-    /// Start the program that `command` returns for a port, and return the port. It has
-    /// to write `listening` to standard error when it is ready.
+    /// `command` makes the program for a port, and `listening` is what it says when
+    /// it has the port.
     async fn start(command: impl Fn(u16) -> Command, listening: &str) -> (Self, u16) {
-        // Another process can take the port before the server does.
         for _ in 0..5 {
             let port = unused_port();
-            let log = tempfile::NamedTempFile::new().unwrap();
-            let mut command = command(port);
-            command.stdin(Stdio::null()).stdout(Stdio::null());
-            command.stderr(log.reopen().unwrap());
-            let mut server = Self(command.spawn().unwrap());
-            let read = || std::fs::read_to_string(log.path()).unwrap();
-            let start = Instant::now();
-            loop {
-                let has_ended = server.0.try_wait().unwrap().is_some();
-                let log = read();
-                if log.contains(listening) {
-                    return (server, port);
-                }
-                if has_ended && log.contains("Address already in use") {
-                    break;
-                }
-                assert!(!has_ended && start.elapsed() < LIMIT, "{log}");
-                pause(20).await;
+            if let Some(server) = Self::start_on(command(port), listening).await {
+                return (server, port);
             }
         }
         panic!("the server found no free port");
+    }
+
+    /// `None` if another process has taken the port.
+    async fn start_on(mut command: Command, listening: &str) -> Option<Self> {
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        command.stderr(log.reopen().unwrap());
+        let mut server = Self(command.spawn().unwrap());
+        let start = Instant::now();
+        let log = || std::fs::read_to_string(log.path()).unwrap();
+        while !log().contains(listening) {
+            let is_running = server.0.try_wait().unwrap().is_none();
+            if is_taken(&log()) {
+                return None;
+            }
+            assert!(is_running && start.elapsed() < LIMIT, "{}", log());
+            pause(20).await;
+        }
+        Some(server)
     }
 }
 
@@ -787,8 +789,8 @@ async fn transfers_work_with_openssh() {
     }
     let command = |port: u16| {
         let mut command = work.program("/usr/sbin/sshd");
-        command.args(["-D", "-e", "-f"]).arg(&config);
-        command.args(["-p", &port.to_string()]);
+        command.args(["-D", "-e", "-p", &port.to_string(), "-f"]);
+        command.arg(&config);
         command
     };
     let (_server, port) = Server::start(command, "Server listening on").await;

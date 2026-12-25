@@ -24,10 +24,7 @@ use signal_hook::{consts::SIGWINCH, iterator::Signals};
 use smallvec::SmallVec;
 use std::io::IsTerminal;
 use terminal_size::{Height, Width, terminal_size};
-use tokio::sync::{mpsc, watch};
 use tokio::time::Duration;
-
-use crate::diagnosticln as eprintln;
 
 pub mod session;
 pub mod terminal;
@@ -42,12 +39,6 @@ pub(crate) use session::{
     LocalScreen, LocalTerminal, SessionInput, SilentTerminal, configure_terminal_modes,
 };
 pub use terminal::{TerminalState, TerminalStateGuard, force_terminal_cleanup};
-
-/// Session processing interval for multiplex mode
-/// - 100ms provides reasonable time-slicing for multiplex mode
-/// - Allows other async tasks to run without starving
-/// - Not critical for responsiveness as actual I/O is event-driven
-const SESSION_PROCESSING_INTERVAL_MS: u64 = 100;
 
 /// PTY session configuration
 #[derive(Debug, Clone)]
@@ -126,18 +117,13 @@ pub enum PtyMessage {
 /// PTY manager for handling multiple PTY sessions
 pub struct PtyManager {
     active_sessions: Vec<PtySession>,
-    cancel_tx: watch::Sender<bool>,
-    cancel_rx: watch::Receiver<bool>,
 }
 
 impl PtyManager {
     /// Create a new PTY manager
     pub fn new() -> Self {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
         Self {
             active_sessions: Vec::new(),
-            cancel_tx,
-            cancel_rx,
         }
     }
 
@@ -151,20 +137,6 @@ impl PtyManager {
         let session = PtySession::new(session_id, channel, config).await?;
         self.active_sessions.push(session);
         Ok(session_id)
-    }
-
-    /// Create PTY sessions for multiple nodes with multiplexing
-    pub async fn create_multiplex_sessions(
-        &mut self,
-        channels: Vec<Channel<Msg>>,
-        config: PtyConfig,
-    ) -> Result<Vec<usize>> {
-        let mut session_ids = Vec::new();
-        for channel in channels {
-            let session_id = self.create_single_session(channel, config.clone()).await?;
-            session_ids.push(session_id);
-        }
-        Ok(session_ids)
     }
 
     /// Run a single PTY session and return its exit status, if it has one
@@ -187,77 +159,8 @@ impl PtyManager {
         result
     }
 
-    /// Run multiple PTY sessions with session switching
-    pub async fn run_multiplex_sessions(&mut self, session_ids: Vec<usize>) -> Result<()> {
-        if session_ids.is_empty() {
-            anyhow::bail!("No PTY sessions to run");
-        }
-
-        // Start with the first session active
-        let mut active_session = session_ids[0];
-
-        // Set up bounded channels for communication between sessions
-        // Session switching channel sizing:
-        // - 32 capacity handles burst session switches without blocking
-        // - Session switches are infrequent user actions, small buffer sufficient
-        // - Prevents memory exhaustion from accumulated switch commands
-        const SESSION_SWITCH_CHANNEL_SIZE: usize = 32;
-        let (_switch_tx, mut _switch_rx) = mpsc::channel::<usize>(SESSION_SWITCH_CHANNEL_SIZE);
-
-        // Run the multiplexed session loop using select! for efficient event handling
-        let mut cancel_rx = self.cancel_rx.clone();
-
-        loop {
-            tokio::select! {
-                // Check for cancellation signal
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        tracing::debug!("PTY multiplex received cancellation signal");
-                        break;
-                    }
-                }
-
-                // Check for session switch commands
-                new_session = _switch_rx.recv() => {
-                    match new_session {
-                        Some(session_id) => {
-                            if session_ids.contains(&session_id) {
-                                active_session = session_id;
-                                println!("Switched to PTY session {session_id}");
-                            } else {
-                                eprintln!("Invalid PTY session: {session_id}");
-                            }
-                        }
-                        None => {
-                            // Switch channel closed
-                            break;
-                        }
-                    }
-                }
-
-                // Run active session processing
-                // Session processing interval design:
-                // - 100ms provides reasonable time-slicing for multiplex mode
-                // - Allows other async tasks to run without starving
-                // - Not critical for responsiveness as actual I/O is event-driven
-                _ = tokio::time::sleep(Duration::from_millis(SESSION_PROCESSING_INTERVAL_MS)) => {
-                    // TODO: Implement session time-slicing for multiplex mode
-                    // For now, just continue the loop
-                    if let Some(_session) = self.active_sessions.get_mut(active_session) {
-                        // Session processing would go here
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Shutdown all PTY sessions with proper select!-based cleanup
     pub async fn shutdown(&mut self) -> Result<()> {
-        // Signal cancellation to all operations
-        let _ = self.cancel_tx.send(true);
-
         // Use select! to handle concurrent shutdown of multiple sessions
         let shutdown_futures: Vec<_> = self
             .active_sessions

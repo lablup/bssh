@@ -303,16 +303,14 @@ pub struct ShellConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// Command execution timeout in seconds.
+    /// The longest time that a command may take, in seconds.
     ///
-    /// Commands running longer than this will be terminated.
-    /// Set to 0 for no timeout.
+    /// A command that takes longer ends with all its programs, and the client
+    /// gets status 124. This does not hold for shells and transfers. A server
+    /// that several people share should have a value.
     ///
-    /// Default: 3600 (1 hour)
-    #[serde(
-        default = "default_command_timeout",
-        deserialize_with = "crate::utils::yaml_scalar::lenient"
-    )]
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "crate::utils::yaml_scalar::lenient")]
     pub command_timeout: u64,
 }
 
@@ -660,6 +658,15 @@ pub struct SecurityConfig {
     )]
     pub max_pending_logins_per_address: usize,
 
+    /// The fewest bits of an RSA key of a user or of the server.
+    ///
+    /// Default: 1024, which is also the least that applies
+    #[serde(
+        default = "default_required_rsa_size",
+        deserialize_with = "crate::utils::yaml_scalar::lenient"
+    )]
+    pub required_rsa_size: u32,
+
     /// Idle session timeout in seconds.
     ///
     /// A connection with a login ends after this time without a request, input
@@ -738,10 +745,6 @@ fn default_shell() -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
-fn default_command_timeout() -> u64 {
-    3600
-}
-
 fn default_true() -> bool {
     true
 }
@@ -765,6 +768,10 @@ pub(super) fn default_max_pending_logins() -> usize {
 /// One address cannot keep all others out.
 pub(super) fn default_max_pending_logins_per_address() -> usize {
     50
+}
+
+pub(super) fn default_required_rsa_size() -> u32 {
+    crate::ssh::tokio_client::MIN_RSA_BITS
 }
 
 // Default implementations
@@ -800,7 +807,7 @@ impl Default for ShellConfig {
         Self {
             default: default_shell(),
             env: HashMap::new(),
-            command_timeout: default_command_timeout(),
+            command_timeout: 0,
         }
     }
 }
@@ -833,6 +840,7 @@ impl Default for SecurityConfig {
             max_sessions_per_user: 0,
             max_pending_logins: default_max_pending_logins(),
             max_pending_logins_per_address: default_max_pending_logins_per_address(),
+            required_rsa_size: default_required_rsa_size(),
             idle_timeout: 0,
             session_timeout: 0,
             allowed_ips: Vec::new(),

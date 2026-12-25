@@ -26,6 +26,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 use crate::utils::diagnostics;
+use crate::utils::interruption::{INTERRUPTED, Interruption};
 
 /// A second press within this time after the first one ends all jobs.
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(1);
@@ -37,8 +38,8 @@ const MESSAGE_LIMIT: Duration = Duration::from_millis(200);
 /// Messages that wait while standard error is blocked. Later ones are dropped.
 const MAX_MESSAGES: usize = 16;
 
-/// The usual exit code of a process that SIGINT ended.
-const INTERRUPTED: i32 = 130;
+/// How long to wait for a press that ended a question. It is on its way.
+const PRESS_LIMIT: Duration = Duration::from_secs(1);
 
 /// What Ctrl+C reports on and ends.
 pub(crate) struct Jobs {
@@ -69,6 +70,12 @@ impl Jobs {
             running,
             completed,
         }
+    }
+
+    /// Counts the hosts that are not done.
+    fn count_running(&self) -> impl Fn() -> usize + Send + 'static {
+        let (running, tasks) = (self.running, self.tasks.clone());
+        move || running + tasks.iter().filter(|task| !task.is_finished()).count()
     }
 
     /// The numbers of running and completed hosts.
@@ -198,6 +205,7 @@ pub(crate) struct CtrlC {
     batch: bool,
     first_press: Option<Instant>,
     messages: Messages,
+    questions: Interruption,
     terminate: fn() -> !,
 }
 
@@ -207,7 +215,8 @@ impl CtrlC {
     pub(crate) fn listen(batch: bool) -> Result<Self> {
         let mut presses = Presses::listen().context("Could not listen for Ctrl+C")?;
         let presses = futures::stream::poll_fn(move |context| presses.poll_next(context));
-        Ok(Self::with_source(presses.boxed(), batch, || {
+        let questions = Interruption::of_process();
+        Ok(Self::with_source(presses.boxed(), batch, questions, || {
             // The last message had its time, and it is behind all lines.
             diagnostics::abandon_rest();
             std::process::exit(INTERRUPTED)
@@ -217,6 +226,7 @@ impl CtrlC {
     pub(super) fn with_source(
         presses: BoxStream<'static, ()>,
         batch: bool,
+        questions: Interruption,
         terminate: fn() -> !,
     ) -> Self {
         Self {
@@ -224,6 +234,7 @@ impl CtrlC {
             batch,
             first_press: None,
             messages: Messages::default(),
+            questions,
             terminate,
         }
     }
@@ -231,6 +242,12 @@ impl CtrlC {
     /// Wait for `work` and handle Ctrl+C meanwhile, which either reports on
     /// `jobs` or ends them and the process. `work` is never restarted.
     pub(crate) async fn wait_for<F: Future>(&mut self, work: F, jobs: &Jobs) -> F::Output {
+        let is_work = jobs.count().0 > 0;
+        if is_work && self.questions.is_over() {
+            // Only what is printed remains of a run that the user has ended.
+            (self.terminate)()
+        }
+        self.questions.watch(jobs.count_running());
         let mut work = pin!(work);
         loop {
             tokio::select! {
@@ -239,13 +256,34 @@ impl CtrlC {
                 // At the end of the source this branch is out for this turn, and
                 // only the work wakes the loop.
                 Some(()) = self.presses.next() => self.handle_press(jobs),
-                output = &mut work => return output,
+                output = &mut work => {
+                    self.wait_for_press(jobs).await;
+                    return output;
+                }
             }
+        }
+    }
+
+    /// Handle the press that has ended a question, before anybody else does.
+    async fn wait_for_press(&mut self, jobs: &Jobs) {
+        if !self.questions.is_unheard() {
+            return;
+        }
+        match tokio::time::timeout(PRESS_LIMIT, self.presses.next()).await {
+            Ok(Some(())) => self.handle_press(jobs),
+            _ => drop(self.questions.hear()),
         }
     }
 
     fn handle_press(&mut self, jobs: &Jobs) {
         let what = jobs.what;
+        let has_ended_question = self.questions.hear();
+        if has_ended_question && self.questions.is_over() && !self.batch {
+            // No host is left to confirm for. The results are still printed.
+            self.first_press = Some(Instant::now());
+            diagnostics::hold_writers();
+            return;
+        }
         let message = if self.batch {
             format!("\nReceived Ctrl+C (batch mode). Terminating all {what}...")
         } else if self

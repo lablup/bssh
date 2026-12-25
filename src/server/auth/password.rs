@@ -66,6 +66,7 @@ use serde::Deserialize;
 use tokio::sync::{RwLock, Semaphore};
 use zeroize::Zeroizing;
 
+use super::home::with_home;
 use super::provider::AuthProvider;
 use crate::server::config::{UserDefinition, yaml};
 use crate::server::environment;
@@ -262,20 +263,12 @@ impl PasswordVerifier {
     ///
     /// User information if the user exists, None otherwise.
     pub async fn get_user(&self, username: &str) -> Option<UserInfo> {
-        let users: tokio::sync::RwLockReadGuard<'_, HashMap<String, UserDefinition>> =
-            self.users.read().await;
-        users.get(username).map(|u| {
-            let mut info = UserInfo::new(&u.name).with_env(u.env.clone());
-
-            if let Some(home) = &u.home {
-                info = info.with_home_dir(home.clone());
-            }
-            if let Some(shell) = u.shell.as_ref().or(self.default_shell.as_ref()) {
-                info = info.with_shell(shell.clone());
-            }
-
-            info
-        })
+        let user = self.users.read().await.get(username).cloned()?;
+        let mut info = UserInfo::new(&user.name).with_env(user.env);
+        if let Some(shell) = user.shell.as_ref().or(self.default_shell.as_ref()) {
+            info = info.with_shell(shell.clone());
+        }
+        Some(with_home(info, user.home).await)
     }
 
     /// Check if a user exists (for user enumeration, use with caution).

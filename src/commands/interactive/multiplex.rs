@@ -16,32 +16,27 @@
 
 use crate::ui::Colorize;
 use anyhow::Result;
-use rustyline::DefaultEditor;
-use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::is_interrupted;
-use super::types::{
-    InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_OUTPUT_POLL_INTERVAL_MS,
-};
+use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::lines::{LineReader, Screen};
+use super::types::{InteractiveCommand, NODES_TO_SHOW_IN_COMPACT, NodeSession, SSH_FAILURE};
+use crate::executor::rank_detector::RankDetector;
 
 impl InteractiveCommand {
     /// Run interactive mode with multiple nodes (multiplex)
-    pub(super) async fn run_multiplex_mode(&self, mut sessions: Vec<NodeSession>) -> Result<usize> {
+    pub(super) async fn run_multiplex_mode(
+        &self,
+        mut sessions: Vec<NodeSession>,
+    ) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
+        let mut status = None;
 
-        // Set up rustyline editor
-        let history_path = self.expand_path(&self.history_file)?;
-        let mut rl = DefaultEditor::new()?;
-        rl.set_max_history_size(1000)?;
-
-        // Load history if it exists
-        if history_path.exists() {
-            let _ = rl.load_history(&history_path);
-        }
+        let mut lines = LineReader::start(self.expand_path(&self.history_file)?)?;
+        let screen = lines.screen();
 
         crate::outln!(
             "Interactive multiplex mode started. Commands will be sent to all {} nodes.",
@@ -55,6 +50,7 @@ impl InteractiveCommand {
             // Check for interrupt signal
             if is_interrupted() {
                 crate::outln!("\nInterrupted by user. Exiting...");
+                status = Some(interrupt_status());
                 break;
             }
             // Build prompt with node status
@@ -143,8 +139,12 @@ impl InteractiveCommand {
                 status
             };
 
-            // Read input
-            match rl.readline(&prompt) {
+            let line = tokio::select! {
+                () = interrupted() => continue,
+                () = self.show_all(&mut sessions, &screen) => break,
+                line = lines.next(&prompt) => line,
+            };
+            match line {
                 Ok(line) => {
                     if line.trim() == "exit" {
                         break;
@@ -186,7 +186,7 @@ impl InteractiveCommand {
                         continue;
                     }
 
-                    rl.add_history_entry(&line)?;
+                    lines.remember(&line);
 
                     // Save current active states if broadcasting
                     let saved_states: Vec<bool> = if is_broadcast {
@@ -206,16 +206,34 @@ impl InteractiveCommand {
                     }
 
                     // Send command to active nodes
+                    let mut has_active_node = false;
                     let mut command_sent = false;
                     for session in &mut sessions {
                         if session.is_connected && session.is_active {
-                            if let Err(e) = session.send_command(&command_to_execute).await {
+                            has_active_node = true;
+                            let mut sending = std::pin::pin!(session.send(&command_to_execute));
+                            let mut sent = Ok(());
+                            while session.is_connected {
+                                tokio::select! {
+                                    () = interrupted() => break,
+                                    result = &mut sending => {
+                                        sent = result;
+                                        break;
+                                    }
+                                    output = session.read_output() => {
+                                        if let Some(output) = output? {
+                                            self.show(session, &output, &screen);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Err(e) = sent {
+                                // The end of its output tells how the shell ended.
                                 eprintln!(
                                     "Failed to send command to {}: {}",
                                     session.node.to_string().red_stderr(),
                                     e
                                 );
-                                session.is_connected = false;
                             } else {
                                 command_sent = true;
                             }
@@ -231,68 +249,44 @@ impl InteractiveCommand {
 
                     if command_sent {
                         commands_executed += 1;
-                    } else {
+                    } else if !has_active_node
+                        && sessions.iter().any(|session| session.is_connected)
+                    {
                         eprintln!(
                             "No active nodes to send command to. Use !list to see nodes or !all to activate all."
                         );
                         continue;
                     }
 
-                    // Use select! to efficiently collect output from all active nodes
+                    if !lines.is_at_terminal() {
+                        continue;
+                    }
+                    // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
-
-                    // Collect output with timeout using select!
                     loop {
                         let mut has_output = false;
-
+                        let read = async {
+                            for session in &mut sessions {
+                                if session.is_connected
+                                    && session.is_active
+                                    && let Ok(Some(output)) = session.read_output().await
+                                {
+                                    has_output = true;
+                                    self.show(session, &output, &screen);
+                                }
+                            }
+                        };
                         tokio::select! {
-                            // Timeout reached, stop collecting output
-                            _ = &mut output_timeout => {
-                                break;
-                            }
-
-                            // Try to read output from each active session
-                            _ = async {
-                                for session in &mut sessions {
-                                    if session.is_connected && session.is_active
-                                        && let Ok(Some(output)) = session.read_output().await {
-                                            has_output = true;
-                                            // Print output with node prefix and optional timestamp
-                                            for line in output.lines() {
-                                                if self.interactive_config.show_timestamps {
-                                                    let timestamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
-                                                    crate::outln!(
-                                                        "[{} {}] {}",
-                                                        timestamp.to_string().dimmed(),
-                                                        session.node.label_with_user().cyan(),
-                                                        line
-                                                    );
-                                                } else {
-                                                    crate::outln!(
-                                                        "[{}] {}",
-                                                        session.node.label_with_user().cyan(),
-                                                        line
-                                                    );
-                                                }
-                                            }
-                                        }
-                                }
-
-                                // If no output was found, sleep briefly to avoid busy waiting
-                                if !has_output {
-                                    // Output polling interval in multiplex mode:
-                                    // - 10ms provides responsive output collection
-                                    // - Prevents busy waiting when no output available
-                                    // - Short enough to maintain interactive feel
-                                    tokio::time::sleep(Duration::from_millis(SSH_OUTPUT_POLL_INTERVAL_MS)).await;
-                                }
-                            } => {
-                                if !has_output {
-                                    break; // No more output available
-                                }
-                            }
+                            () = &mut output_timeout => break,
+                            () = read => {}
                         }
+                        if !has_output {
+                            break;
+                        }
+                    }
+                    for session in &mut sessions {
+                        self.show_incomplete_line(session, &screen);
                     }
                 }
                 Err(ReadlineError::Interrupted) => {
@@ -304,20 +298,104 @@ impl InteractiveCommand {
                 }
                 Err(err) => {
                     eprintln!("Error: {err}");
+                    status = Some(1);
                     break;
                 }
             }
 
             // Check if all nodes are disconnected
             if sessions.iter().all(|s| !s.is_connected) {
-                eprintln!("All nodes disconnected. Exiting.");
                 break;
             }
         }
 
-        // Clean up
-        let _ = rl.save_history(&history_path);
-
-        Ok(commands_executed)
+        let mut status = status.unwrap_or_else(|| {
+            if sessions.iter().any(NodeSession::is_usable) {
+                // The user has left, and has seen how each command ended.
+                0
+            } else {
+                status_of_main_rank(&sessions)
+            }
+        });
+        let is_at_terminal = lines.is_at_terminal();
+        lines.finish();
+        if sessions.iter().all(|session| !session.is_connected) {
+            eprintln!("All nodes disconnected. Exiting.");
+        }
+        if !is_at_terminal && !is_interrupted() {
+            // Nobody has seen yet how the last commands end.
+            for session in &sessions {
+                session.end_input().await;
+            }
+            tokio::select! {
+                () = interrupted() => status = interrupt_status(),
+                () = self.show_all(&mut sessions, &screen) => {
+                    if sessions.iter().all(NodeSession::has_lost_connection) {
+                        status = SSH_FAILURE;
+                    }
+                }
+            }
+        }
+        Ok((commands_executed, status))
     }
+
+    /// Show what the shells print, until all of them have ended.
+    async fn show_all(&self, sessions: &mut [NodeSession], screen: &Screen) {
+        let shells = sessions.iter_mut().map(|session| async move {
+            while session.is_connected {
+                screen.has_room().await;
+                match session.read_output().await {
+                    Ok(Some(output)) => self.show(session, &output, screen),
+                    _ if session.is_connected => {
+                        let mut due = Vec::new();
+                        session.lines.print_due(Instant::now(), &mut due);
+                        self.print_lines(session, &due, screen);
+                    }
+                    _ => self.show_incomplete_line(session, screen),
+                }
+            }
+        });
+        futures::future::join_all(shells).await;
+    }
+
+    /// Show the lines that `output` of this node completes.
+    fn show(&self, session: &mut NodeSession, output: &[u8], screen: &Screen) {
+        let mut lines = Vec::new();
+        session.lines.push(output, Instant::now(), &mut lines);
+        self.print_lines(session, &lines, screen);
+    }
+
+    /// Show the start of a line whose end did not come.
+    fn show_incomplete_line(&self, session: &mut NodeSession, screen: &Screen) {
+        let mut line = Vec::new();
+        session.lines.finish(&mut line);
+        self.print_lines(session, &line, screen);
+    }
+
+    /// Print whole lines with the name of the node, and optionally with the time.
+    fn print_lines(&self, session: &NodeSession, lines: &[u8], screen: &Screen) {
+        let label = session.node.label_with_user().cyan();
+        let prefix = if self.interactive_config.show_timestamps {
+            let timestamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
+            format!("[{} {label}]", timestamp.to_string().dimmed())
+        } else {
+            format!("[{label}]")
+        };
+        let mut text = String::new();
+        for line in String::from_utf8_lossy(lines).lines() {
+            text += &format!("{prefix} {line}\n");
+        }
+        if !text.is_empty() {
+            screen.print(text.as_bytes());
+        }
+    }
+}
+
+/// All shells have ended, so the main rank decides, as for commands.
+fn status_of_main_rank(sessions: &[NodeSession]) -> i32 {
+    let nodes: Vec<_> = sessions
+        .iter()
+        .map(|session| session.node.clone())
+        .collect();
+    RankDetector::identify_main_rank(&nodes).map_or(SSH_FAILURE, |main| sessions[main].status())
 }

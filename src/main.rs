@@ -22,6 +22,7 @@ use bssh::cli::{
 };
 use bssh::commands::ping::PING_SSH_LEVEL_FAILURE;
 use bssh::utils::diagnostics::printable;
+use bssh::utils::interruption;
 use bssh::utils::logging::init_logging_console_only;
 use clap::Parser;
 
@@ -59,7 +60,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&error);
-            ExitCode::FAILURE
+            u8::try_from(interruption::exit_code(1)).map_or(ExitCode::FAILURE, ExitCode::from)
         }
     }
 }
@@ -136,7 +137,7 @@ async fn dispatch_and_exit(
     match dispatch_command_with_background(cli, ctx, background_worker).await {
         // Returning would wait for the thread that reads standard input, until a
         // key is pressed.
-        Ok(exit_code) => std::process::exit(exit_code),
+        Ok(exit_code) => std::process::exit(interruption::exit_code(exit_code)),
         Err(e) => Err(map_hard_failure(&cli.command, cli.is_ssh_mode(), e)),
     }
 }
@@ -166,12 +167,13 @@ fn map_hard_failure(
 ) -> anyhow::Error {
     if matches!(command, Some(Commands::Ping | Commands::NetworkPing { .. })) {
         report(&error);
-        std::process::exit(PING_SSH_LEVEL_FAILURE);
+        std::process::exit(interruption::exit_code(PING_SSH_LEVEL_FAILURE));
     }
 
-    if ssh_mode && is_ssh_client_failure(&error) {
+    let is_session = ssh_mode || matches!(command, Some(Commands::Interactive { .. }));
+    if is_session && is_ssh_client_failure(&error) {
         bssh::diagnosticln!("{}", printable(&format!("{error:#}")));
-        std::process::exit(255);
+        std::process::exit(interruption::exit_code(255));
     }
 
     error

@@ -46,6 +46,7 @@ use super::proxy_command::{
     spawn_proxy_command,
 };
 use super::rsa_size::MIN_RSA_BITS;
+use super::session_end::SessionEnd;
 use crate::forwarding::remote::RemoteForwardRegistry;
 use crate::forwarding::{ForwardingDirective, ForwardingPlan, ForwardingRuntime};
 use crate::jump::JumpHost;
@@ -2303,6 +2304,7 @@ impl HostkeyRotationTasks {
 pub(crate) struct FatalTransportState {
     cause: Arc<Mutex<Option<super::TransportIntegrityCause>>>,
     end: ConnectionEnd,
+    reasons: SessionEnd,
 }
 
 impl FatalTransportState {
@@ -2972,7 +2974,9 @@ impl Client {
     }
 
     pub(super) fn session_error_or(&self, fallback: super::Error) -> super::Error {
-        self.fatal_transport.take_error().unwrap_or(fallback)
+        self.fatal_transport
+            .take_error()
+            .unwrap_or_else(|| self.fatal_transport.reasons.explain(fallback))
     }
 
     /// Never forward the agent on this connection, whatever a session asks for.
@@ -4195,12 +4199,26 @@ impl Handler for ClientHandler {
         Ok(())
     }
 
+    async fn exit_signal(
+        &mut self,
+        _channel: russh::ChannelId,
+        signal_name: russh::Sig,
+        _core_dumped: bool,
+        _error_message: &str,
+        _lang_tag: &str,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        self.fatal_transport.reasons.record_signal(&signal_name);
+        Ok(())
+    }
+
     async fn disconnected(
         &mut self,
         reason: DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
         match reason {
-            DisconnectReason::ReceivedDisconnect(_) => {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                self.fatal_transport.reasons.record_message(&info.message);
                 self.fatal_transport.end.record_message();
                 Ok(())
             }

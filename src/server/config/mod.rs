@@ -240,6 +240,13 @@ pub struct ServerConfig {
     #[serde(default = "types::default_max_pending_logins_per_address")]
     pub max_pending_logins_per_address: usize,
 
+    /// The fewest bits of an RSA key of a user or of the server, like
+    /// `RequiredRSASize` of `sshd`.
+    ///
+    /// Default: 1024, which is also the least that applies
+    #[serde(default = "types::default_required_rsa_size")]
+    pub required_rsa_size: u32,
+
     /// Maximum session duration in seconds (optional).
     ///
     /// If set to 0, sessions have no maximum duration.
@@ -395,6 +402,7 @@ impl Default for ServerConfig {
             max_sessions_per_user: 0,
             max_pending_logins: types::default_max_pending_logins(),
             max_pending_logins_per_address: types::default_max_pending_logins_per_address(),
+            required_rsa_size: types::default_required_rsa_size(),
             session_timeout_secs: 0,
             compression: false,
             maximum_packet_size: default_maximum_packet_size(),
@@ -684,6 +692,13 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Set the fewest bits of an RSA key of a user or of the server. Values
+    /// below 1024 have no effect.
+    pub fn required_rsa_size(mut self, bits: u32) -> Self {
+        self.config.required_rsa_size = bits;
+        self
+    }
+
     /// Set the time after its login that a connection may take, in seconds.
     /// 0 means no limit.
     pub fn session_timeout_secs(mut self, secs: u64) -> Self {
@@ -791,6 +806,7 @@ impl ServerFileConfig {
             max_sessions_per_user: self.security.max_sessions_per_user,
             max_pending_logins: self.security.max_pending_logins,
             max_pending_logins_per_address: self.security.max_pending_logins_per_address,
+            required_rsa_size: self.security.required_rsa_size,
             session_timeout_secs: self.security.session_timeout,
             compression: self.server.compression,
             maximum_packet_size: self.server.maximum_packet_size,
@@ -817,6 +833,24 @@ mod tests {
         assert!(!config.allow_password_auth);
         assert!(config.allow_publickey_auth);
         assert!(config.scp_enabled);
+    }
+
+    /// As with OpenSSH, in a file, in the example of a file, and in the library.
+    #[test]
+    fn commands_have_no_time_limit_by_default() {
+        let limit = |text: &str| {
+            let config: ServerFileConfig = serde_saphyr::from_str(text).unwrap();
+            config.into_server_config().exec.timeout()
+        };
+        assert_eq!(limit("server:\n  port: 22\n"), None);
+        assert_eq!(limit("shell:\n  default: /bin/sh\n"), None);
+        assert_eq!(limit(&generate_config_template()), None);
+        assert_eq!(limit("shell:\n  command_timeout: 0\n"), None);
+        let hour = Some(Duration::from_secs(3600));
+        assert_eq!(limit("shell:\n  command_timeout: 3600\n"), hour);
+        assert_eq!(ServerFileConfig::default().shell.command_timeout, 0);
+        assert_eq!(ServerConfig::default().exec.timeout(), None);
+        assert_eq!(ServerConfig::builder().build().exec.timeout(), None);
     }
 
     #[test]
