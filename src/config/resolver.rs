@@ -151,7 +151,7 @@ impl Config {
                 "Cluster '{cluster_name}' not found in configuration{}.\n{}Available clusters: {}\nPlease check your configuration file or use 'bssh list' to see available clusters.",
                 self.source(),
                 self.hint_at_skipped_file(cluster_name),
-                names.join(", ")
+                escape_field(&names.join(", "))
             )
         })?;
 

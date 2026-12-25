@@ -15,6 +15,7 @@
 //! Configuration utility functions.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Expand tilde (~) in path to home directory.
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -94,7 +95,10 @@ fn variable_at_start(text: &str) -> (&str, usize) {
 /// Containers may run with a user ID that has no account, for which OpenSSH ends.
 /// Only then the environment counts.
 pub fn get_current_username() -> String {
-    whoami::username().unwrap_or_else(|_| {
+    // Every host asks for it, and a directory service may be slow.
+    static ACCOUNT: OnceLock<Option<String>> = OnceLock::new();
+    let account = ACCOUNT.get_or_init(|| whoami::username().ok());
+    account.clone().unwrap_or_else(|| {
         ["USER", "USERNAME", "LOGNAME"]
             .iter()
             .filter_map(|name| std::env::var(name).ok())

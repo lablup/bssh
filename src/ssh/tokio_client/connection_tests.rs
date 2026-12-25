@@ -77,6 +77,17 @@ fn test_compression_yes_advertises_delayed_zlib_then_none() {
     );
 }
 
+/// The configuration file and `--server-alive-interval` accept every number.
+#[tokio::test]
+async fn the_largest_keepalive_interval_can_be_added_to_the_time() {
+    let config = SshConnectionConfig::new().with_keepalive_interval(Some(u64::MAX));
+    let interval = config.to_russh_config().keepalive_interval.unwrap();
+    assert!(
+        tokio::time::Instant::now().checked_add(interval).is_some(),
+        "{interval:?}"
+    );
+}
+
 #[test]
 fn test_with_compression_is_chainable_with_keepalive_settings() {
     let config = SshConnectionConfig::new()

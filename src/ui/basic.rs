@@ -263,7 +263,6 @@ impl OutputFormatter {
     fn format_lines(content: &str, is_error: bool, terminal_width: usize) -> String {
         let mut output = String::new();
         let indent = "  ";
-        // At least the widest character, or nothing would ever fit.
         let max_width = terminal_width.saturating_sub(4).max(2);
 
         for line in content.lines() {
@@ -293,7 +292,8 @@ impl OutputFormatter {
 
         for (i, ch) in s.char_indices() {
             let ch_width = ch.width().unwrap_or(0);
-            if width + ch_width > max_width {
+            // At least one character, or a line would never end.
+            if width + ch_width > max_width && split_pos > 0 {
                 break;
             }
             width += ch_width;
@@ -413,6 +413,15 @@ mod tests {
         assert_eq!(text.lines().count(), 4_000_000_usize.div_ceil(76));
         assert_eq!(text.matches('x').count(), line.len());
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_character_that_is_too_wide_has_a_line_of_its_own() {
+        // Three columns, and the only one with more than two.
+        for text in ["\u{17d8}", "\u{17d8}a", "a\u{17d8}"] {
+            let (part, _) = OutputFormatter::split_at_width(text, 2);
+            assert_eq!(part.chars().count(), 1, "{text}");
+        }
     }
 
     #[test]

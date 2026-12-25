@@ -1584,7 +1584,11 @@ impl SshConnectionConfig {
 
         let mut config = Config::default();
         config.limits = self.rekey_limit.to_russh_limits();
-        config.keepalive_interval = self.keepalive_interval.map(Duration::from_secs);
+        // The largest one of OpenSSH. russh adds it to the time, which has an end.
+        const MAX_KEEPALIVE_INTERVAL: u64 = i32::MAX as u64;
+        config.keepalive_interval = self
+            .keepalive_interval
+            .map(|seconds| Duration::from_secs(seconds.min(MAX_KEEPALIVE_INTERVAL)));
         config.keepalive_max = self.keepalive_max;
         config.inactivity_timeout = None;
         config.preferred = preferred;

@@ -1176,6 +1176,18 @@ async fn a_file_in_the_current_directory_counts_only_for_its_own_clusters() {
     assert_eq!(connections(), [0, 0], "{outcome}");
 }
 
+/// The file may come from somebody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_names_of_clusters_stay_on_their_line() {
+    let setup = Setup::new().await;
+    let names = "clusters:\n  \"a\\nSummary\": { nodes: [host] }\n";
+    write(&setup.path("config.yaml"), names);
+    let outcome = setup.run_with(&[], &["--cluster", "b", "true"]).await;
+    assert_eq!(outcome.code, Some(1), "{outcome}");
+    let expected = "Available clusters: a\\nSummary\n";
+    assert!(outcome.stderr.contains(expected), "{outcome}");
+}
+
 /// Both names lead to one file there.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_directory_of_the_file_of_the_user_gives_no_warning() {
