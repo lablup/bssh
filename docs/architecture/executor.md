@@ -118,11 +118,14 @@ The `--batch` flag reaches the executor through `ExecuteCommandParams.batch`, `F
 `executor/transfer.rs` starts one task for each host, which holds one place of `--parallel` and one `TransferSession` (`ssh/tokio_client/transfer_session.rs`) until all files of the host are through.
 
 - `TransferSession` logs in before its first step. A step is a closure that works in the SFTP session and does no harm if it runs twice: creating the directories, one file, reading one remote directory, or setting the final modes.
-- An answer of the server with an error, or a local error, concerns only this step. For other errors, the session looks whether the server still answers. If not, it opens a new SFTP session on the same connection within 10 seconds, or else logs in again, once for each host and command. The interrupted step runs again, except after a time limit on a connection that works.
-- A step has no time limit as long as the server sends something. It ends after 5 minutes without that. Each SFTP request has a limit of 10 seconds of its own.
+- An answer of the server with an error, or a local error, concerns only this step. For other errors, the session looks whether the server still answers. If not, it opens a new SFTP session on the same connection, or else logs in again, once for each host and command. The interrupted step runs again, except after a time limit on a connection that works.
+- The second connection must reach the same server: `ServerIdentity` has the address of a direct connection and the host key. Otherwise the files of one host could end up on two.
+- The SFTP requests have no time limit, because the last of 64 requests can take long on a slow connection. Instead, `while_answered` watches the bytes from the server for each step. After 10 seconds without any, it sends a request on the SSH level. Without an answer within 30 seconds, the connection is lost (`NoAnswer::AtAll`). Otherwise the step may go on until 5 minutes have passed without a byte for it (`NoAnswer::ToStep`). `SftpClient::patience` adds the time that a disk with 10 MB/s needs for the whole file when `fsync` and `close` follow an upload.
+- `Attempts` tells a repeated upload what became of the first request to open the file. If it got no answer before the connection fell silent, the upload is not repeated: TCP or a jump host may still deliver the request, which would empty the file after the second upload. All other requests do no harm if they are late.
+- The tasks get their places of `--parallel` in the order of the hosts. The first host of a download with a pattern is logged in already, and waits for nobody.
 - The tasks send their results through a channel. `upload` and `download` in `src/commands/` show them in the order of the files or hosts, from a blocking thread, so that hosts go on and Ctrl+C works while nobody reads the output.
 - All files that a command saves are in one `Created` list, with the number of the step that made them. A step that runs again may write its file again, and another step with the same file is an error.
-- One file per host is in transfer at a time, with up to 64 requests in flight.
+- One file per host is in transfer at a time, with up to 64 requests in flight. An upload can have 16 MB in memory for each host. A download asks for at most 4 MB more than it has written, which is enough for the 2 MB window of the SSH channel.
 
 ## Fail-Fast Mode
 

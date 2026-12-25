@@ -3245,9 +3245,11 @@ If
 .B upload
 or
 .B download
-loses the connection to a host, bssh connects again once, with a warning, and goes on with the file that was interrupted, which it transfers from its start. This is a new login, which can ask for a password or a code again. If it fails, or if the connection is lost again, the rest of the files from this host are errors.
+loses the connection to a host, bssh connects again once, with a warning, and goes on with the file that was interrupted, which it transfers from its start. This is a new login, which can ask for a password or a code again. If it fails, if it reaches a server with another address or host key, or if the connection is lost again, the rest of the files from this host are errors. An upload is an error as well, and not repeated, if the connection fell silent before the server had opened the file, because the request that empties the file could still arrive.
 .PP
-A file for which the server does not answer for 10 seconds is an error, and the others follow. There is no limit for the whole transfer. An incomplete file can remain after an error, so look at the exit status before you use the files.
+Slow connections and servers have as much time as they need, and there is no limit for the whole transfer. After 10 seconds without data, bssh asks the server whether it is there. If it does not answer within 30 seconds, the connection is lost. If it does, but does nothing for the file for 5 minutes, this file is an error, and the others follow. At the end of a large upload, there is more time to write it to the disk.
+.PP
+A transfer is an error if the file becomes shorter while it is read. An incomplete file can remain after an error, so look at the exit status before you use the files.
 
 .SS SFTP Requirements
 The upload and download commands require SFTP subsystem to be enabled on the remote SSH servers.
