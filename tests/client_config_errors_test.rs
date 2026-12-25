@@ -802,6 +802,32 @@ async fn unknown_options_of_pdsh_stop_before_a_connection() {
     assert_eq!(setup.connections(), 0);
 }
 
+/// Unix allows any bytes there.
+#[tokio::test(flavor = "multi_thread")]
+async fn arguments_that_are_not_utf8_give_an_error() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let setup = Setup::new().await;
+    for args in [
+        &["a"][..],
+        &["-H", "a"],
+        &["-G"],
+        &["--pdsh-compat", "-w", "a"],
+    ] {
+        let mut command = setup.work.program(env!("CARGO_BIN_EXE_bssh"));
+        command
+            .args(args)
+            .arg(std::ffi::OsStr::from_bytes(b"echo \xff"));
+        let (code, _, stderr) = Client::spawn(command, false).finish().await;
+        assert_eq!(code, Some(255), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr, "Error: The argument \"echo \\xFF\" is not valid UTF-8, which bssh needs\n",
+            "{args:?}"
+        );
+    }
+    assert_eq!(setup.connections(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_of_pdsh_keep_their_options() {
     let setup = Setup::new().await;

@@ -72,8 +72,25 @@ fn report(error: &anyhow::Error) {
     bssh::diagnosticln!("Error: {}", printable(&format!("{error:?}")));
 }
 
+/// The arguments, which can be any bytes on Unix.
+fn arguments() -> Result<Vec<String>> {
+    std::env::args_os()
+        .map(|argument| {
+            argument.into_string().map_err(|argument| {
+                anyhow::anyhow!("The argument {argument:?} is not valid UTF-8, which bssh needs")
+            })
+        })
+        .collect()
+}
+
 async fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match arguments() {
+        Ok(args) => args,
+        Err(error) => {
+            report(&error);
+            std::process::exit(255);
+        }
+    };
 
     // Check for pdsh compatibility mode
     // Priority: env var / binary name > --pdsh-compat flag
