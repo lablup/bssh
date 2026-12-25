@@ -375,13 +375,16 @@ async fn a_session_without_an_exit_status_ends_with_255() {
         run(client, "")
     };
     let socket = setup.socket();
-    for command in ["kill -TERM $$", "kill -9 $PPID; sleep 9"] {
+    for (command, reason) in [
+        ("kill -TERM $$", "ended by signal TERM"),
+        ("kill -9 $PPID; sleep 9", "exit status"),
+    ] {
         setup.start_master(&["-M"], &[]).await;
         for options in [&["-S", &*socket][..], &persist, &[]] {
             let output = ssh(options, command).await;
             assert_eq!(output.status.code(), Some(255), "{options:?}: {output:?}");
             assert!(!stderr(&output).contains("early eof"), "{output:?}");
-            assert!(stderr(&output).contains("exit status"), "{output:?}");
+            assert!(stderr(&output).contains(reason), "{output:?}");
         }
         wait_until(|| UnixStream::connect(&new).is_err());
         // Whether or not the master is still there.
@@ -592,4 +595,22 @@ async fn a_refused_request_does_not_leave_the_session_waiting() {
     for host in ["here", "plain"] {
         run(setup.work.command(&["-S", &socket, "-O", "exit", host]), "").await;
     }
+}
+
+/// The tests take another port then, and do not talk to the other server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_on_a_port_in_use_is_not_the_one_that_answers() {
+    let Some(mut setup) = Setup::without_master() else {
+        return;
+    };
+    let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = other.local_addr().unwrap().port();
+    let running = setup.servers.len();
+    assert_eq!(setup.start_server_on(port, "third", ""), None);
+    assert_eq!(setup.servers.len(), running);
+    assert!(
+        setup
+            .start_server_on(unused_port::unused_port(), "third", "")
+            .is_some()
+    );
 }

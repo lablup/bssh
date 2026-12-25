@@ -28,7 +28,7 @@ use russh::keys::{Algorithm, PrivateKey};
 
 #[path = "common/unused_port.rs"]
 mod unused_port;
-use unused_port::unused_port;
+use unused_port::{is_taken, unused_port};
 
 /// Far more than everything here takes, for busy machines.
 const LIMIT: Duration = Duration::from_secs(120);
@@ -158,9 +158,15 @@ impl Server {
     }
 
     fn start_on(bind_address: &str, security: &str) -> Self {
+        let start = |_| Self::start_on_port(unused_port(), bind_address, security);
+        (0..5).find_map(start).expect("no free port")
+    }
+
+    /// `None` if another process has taken the port.
+    fn start_on_port(port: u16, bind_address: &str, security: &str) -> Option<Self> {
         let files = Files::new();
         files.write("config", &files.config("publickey, password", security));
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let port = address.port().to_string();
         let arguments = ["-v", "-c", "config", "-b", bind_address, "-p", &port];
         let mut process = files.server(&arguments).spawn().unwrap();
@@ -181,10 +187,11 @@ impl Server {
             address,
             log,
         };
+        let is_listening = |server: &Self| server.log().contains("SSH server listening");
         server.wait_for("the start", |server| {
-            server.log().contains("SSH server listening")
+            is_listening(server) || is_taken(&server.log())
         });
-        server
+        is_listening(&server).then_some(server)
     }
 
     fn log(&self) -> String {

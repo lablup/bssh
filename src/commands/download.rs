@@ -24,6 +24,7 @@ use crate::node::Node;
 use crate::ssh::ssh_config::diagnostic::escape_field;
 use crate::ssh::tokio_client::{RemoteKind, SftpClient};
 use crate::ui::OutputFormatter;
+use crate::utils::interruption;
 use crate::utils::output::local_directories;
 use crate::utils::stdout;
 
@@ -98,7 +99,7 @@ pub async fn download_file(
     };
     stdout::finish();
     if failed > 0 {
-        std::process::exit(1);
+        std::process::exit(interruption::exit_code(1));
     }
     Ok(())
 }

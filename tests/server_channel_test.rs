@@ -29,7 +29,7 @@ use std::time::Duration;
 use bssh::server::auth::hash_password;
 use bssh::server::config::UserDefinition;
 use bssh::server::exec::ExecConfig;
-use bssh::server::{BsshServer, ServerConfig, ServerConfigBuilder};
+use bssh::server::{ServerConfig, ServerConfigBuilder};
 use russh::client::{self, AuthResult, Msg};
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, MethodKind};
@@ -39,6 +39,8 @@ use tokio::time::timeout;
 
 #[path = "common/always_reading.rs"]
 mod always_reading;
+#[path = "common/own_server.rs"]
+mod own_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use always_reading::always_reading;
@@ -89,7 +91,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 struct TestServer {
     directory: tempfile::TempDir,
     address: SocketAddr,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 impl Drop for TestServer {
@@ -141,16 +143,7 @@ impl TestServer {
                 env: Default::default(),
             }]);
         let config = change(config).build();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, unused_port()));
-        let task = tokio::spawn(async move {
-            BsshServer::new(config).run_at(address).await.unwrap();
-        });
-        within("the start of the server", async {
-            while TcpStream::connect(address).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        let (address, task) = own_server::start(config).await;
         Self {
             directory,
             address,
@@ -637,10 +630,10 @@ async fn a_shell_delivers_its_last_output() {
     }
 }
 
-/// A command gets no input. What a client sends to it anyway is dropped, and
-/// neither blocks the client nor another channel.
+/// The input of a command that does not read waits in the client. It blocks no
+/// other channel, and the command can end.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
+async fn a_command_that_reads_nothing_blocks_no_other_channel() {
     let server = TestServer::start().await;
     server.script(
         "wait.sh",
@@ -651,13 +644,10 @@ async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
     writer.exec(true, "./wait.sh").await.unwrap();
     read_until(&mut reader, "started").await;
 
-    within(
-        "the unused input",
-        writer.data_bytes(vec![b'x'; 2 * MORE_THAN_A_WINDOW]),
-    )
-    .await
-    .unwrap();
+    let input = vec![b'x'; 2 * MORE_THAN_A_WINDOW];
+    let sent = tokio::spawn(async move { writer.data_bytes(input).await });
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
+    assert!(!sent.is_finished());
 
     std::fs::write(server.home().join("go"), "").unwrap();
     let status = within("the command", async {
@@ -671,6 +661,8 @@ async fn a_running_command_blocks_neither_its_input_nor_another_channel() {
     })
     .await;
     assert_eq!(status, Some(3));
+    // This client goes on waiting for the window of the closed channel.
+    sent.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -729,8 +721,14 @@ async fn a_refused_request_blocks_no_input() {
     .unwrap();
     assert_eq!(run(&handle, "echo hello").await, (Some(0), 6));
 
-    // The channel can still run a program that needs no input.
-    writer.exec(true, "echo hello").await.unwrap();
+    // The channel can still run a program, which gets the input from then on.
+    writer.exec(true, "cat").await.unwrap();
+    within("the start", async {
+        while !matches!(reader.wait().await.unwrap(), ChannelMsg::Success) {}
+    })
+    .await;
+    writer.data_bytes(&b"hello\n"[..]).await.unwrap();
+    writer.eof().await.unwrap();
     let mut output = Vec::new();
     within("the command after the refusal", async {
         while let Some(message) = reader.wait().await {
@@ -1203,7 +1201,9 @@ async fn the_server_survives_a_lack_of_file_descriptors() {
         .arg(env!("CARGO_BIN_EXE_bssh-server"))
         .arg("-c")
         .arg(&config)
-        .args(["-b", "127.0.0.1", "-p", &address.port().to_string(), "-k"])
+        .args(["-v", "-b", "127.0.0.1", "-p"])
+        .arg(address.port().to_string())
+        .arg("-k")
         .arg(&key)
         .env_clear()
         .env("HOME", directory.path())
@@ -1239,7 +1239,9 @@ async fn the_server_survives_a_lack_of_file_descriptors() {
     let first = within("the start of the server", async {
         loop {
             assert!(server.try_wait().unwrap().is_none(), "{}", shown());
-            if let Some(stream) = greets(address, LIMIT).await {
+            if shown().contains("SSH server listening")
+                && let Some(stream) = greets(address, LIMIT).await
+            {
                 break stream;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1270,4 +1272,20 @@ async fn the_server_survives_a_lack_of_file_descriptors() {
     })
     .await;
     server.kill().await.unwrap();
+}
+
+/// The tests take another port then, and do not talk to the other server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_on_a_port_in_use_is_not_the_one_that_answers() {
+    let first = TestServer::start().await;
+    let host_key = first.directory.path().join("other");
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let key = key.to_openssh(Default::default()).unwrap();
+    write_private(&host_key, key.as_bytes());
+    let config = ServerConfig::builder()
+        .host_key(host_key)
+        .authorized_keys_dir(first.directory.path().join("keys"))
+        .build();
+    let port = first.address.port();
+    assert!(own_server::start_on(port, config).await.is_none());
 }

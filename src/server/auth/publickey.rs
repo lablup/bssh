@@ -49,6 +49,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use russh::keys::ssh_key::PublicKey;
 
+use super::home::with_home;
 use super::provider::AuthProvider;
 use crate::shared::auth_types::{AuthResult, UserInfo};
 use crate::shared::validation::validate_username;
@@ -620,7 +621,9 @@ impl AuthProvider for PublicKeyVerifier {
         // to avoid following symlinks (security)
         let path = self.config.get_authorized_keys_path(&username);
         match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => Ok(Some(UserInfo::new(username))),
+            Ok(metadata) if metadata.is_file() => {
+                Ok(Some(with_home(UserInfo::new(username), None).await))
+            }
             Ok(_) => Ok(None), // Exists but not a regular file (e.g., symlink, directory)
             Err(_) => Ok(None), // Doesn't exist or can't access
         }

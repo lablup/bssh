@@ -76,7 +76,6 @@ auth:
 
 shell:
   default: /bin/bash
-  command_timeout: 3600
 
 sftp:
   enabled: true
@@ -89,7 +88,7 @@ security:
   ban_time: 300
 ```
 
-The number of connections after the login has no limit then, and nobody is disconnected for being idle. If several people use the container, set `max_connections`, `max_sessions_per_user` and `idle_timeout`, see [Session Limits](./security.md#session-limits).
+The number of connections after the login has no limit then, and nobody is disconnected for being idle. If several people use the container, set `max_connections`, `max_sessions_per_user`, `idle_timeout` and `command_timeout`, see [Session Limits](./security.md#session-limits).
 
 ### Build and Run
 
@@ -169,7 +168,7 @@ auth:
 
 shell:
   default: /bin/bash
-  command_timeout: 0    # Jobs may take longer than an hour
+  command_timeout: 0    # Jobs have no time limit (default)
 
 security:
   # A launcher opens many connections at once from one address
@@ -191,6 +190,8 @@ export BSSH_MAX_PENDING_LOGINS=1000 BSSH_MAX_PENDING_LOGINS_PER_ADDRESS=500
 ```
 
 The limits of open files and processes of the container still hold, see [Limits of the System](./architecture/server-configuration.md#limits-of-the-system).
+
+Launchers and tools such as `rsync` and `git` can send input to a command and read its output at the same time. The server does not forward connections, so `-L`, `-R`, `-D`, `-W` and `-J` through it do not work, see [What the Server Does Not Do](./architecture/server-configuration.md#what-the-server-does-not-do). Containers have to reach each other directly.
 
 If a connection is refused, see [Limits of the Number of Connections](./architecture/server-configuration.md#limits-of-the-number-of-connections) for the message of each limit. If the server does not take a key, its log names the reason, for example that `authorized_keys` or its directory belongs to somebody else, or that others can write to it.
 

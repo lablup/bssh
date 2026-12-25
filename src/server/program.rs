@@ -20,7 +20,11 @@
 //! own. So it cannot reach the terminal that the server was started from.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use anyhow::Result;
@@ -36,7 +40,7 @@ pub(super) enum Use<'a> {
     /// Read commands from its input, as a login shell.
     Login,
     /// Run one command. This is no login shell.
-    Command(&'a str),
+    Command(&'a OsStr),
 }
 
 /// Why `shell` cannot be the shell of a user. OpenSSH asks the same.
@@ -58,6 +62,61 @@ fn is_program(metadata: &std::fs::Metadata) -> bool {
     metadata.is_file()
 }
 
+/// Where a program starts.
+///
+/// A user may have no home, or may not enter it. The program then starts in
+/// `/`, after a message on its standard error in the words of OpenSSH.
+#[cfg(unix)]
+pub(super) struct StartDirectory {
+    path: CString,
+    message: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl StartDirectory {
+    pub fn new(directory: &Path) -> std::io::Result<Self> {
+        let path = directory.as_os_str().as_bytes();
+        let name = String::from_utf8_lossy(path).replace(char::is_control, "?");
+        Ok(Self {
+            path: CString::new(path)?,
+            message: format!("Could not chdir to home directory {name}: ").into(),
+        })
+    }
+
+    /// Enter it. This runs in the process of the program, with the account and
+    /// the standard error of the program, and only makes system calls.
+    pub fn enter(&self) -> std::io::Result<()> {
+        use nix::libc;
+
+        let change = |path: &CStr| {
+            // SAFETY: the path ends with a null character.
+            match unsafe { libc::chdir(path.as_ptr()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        };
+        let Err(error) = change(&self.path) else {
+            return Ok(());
+        };
+        // `strerror` may allocate, which is not safe here.
+        let reason: &[u8] = match error.raw_os_error() {
+            Some(libc::ENOENT) => b"No such file or directory",
+            Some(libc::EACCES) => b"Permission denied",
+            Some(libc::ENOTDIR) => b"Not a directory",
+            Some(libc::ELOOP) => b"Too many levels of symbolic links",
+            Some(libc::EIO) => b"Input/output error",
+            Some(libc::ESTALE) => b"Stale file handle",
+            _ => b"The directory cannot be entered",
+        };
+        for part in [&self.message, reason, b"\n"] {
+            // SAFETY: the pointer and the length are those of a slice. Nobody
+            // can be told that this fails.
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, part.as_ptr().cast(), part.len()) };
+        }
+        change(c"/")
+    }
+}
+
 /// The shell of `user` in `directory`, without its standard streams. `env` is
 /// the environment of all users, `term` the type of the terminal.
 pub(super) fn shell(
@@ -70,9 +129,6 @@ pub(super) fn shell(
     // The error of the start names neither.
     if let Some(problem) = shell_problem(&user.shell) {
         anyhow::bail!("The shell {problem}: {}", user.shell.display());
-    }
-    if !directory.is_dir() {
-        anyhow::bail!("There is no directory {}", directory.display());
     }
     let mut command = Command::new(&user.shell);
     // As with OpenSSH, so that each kind of shell understands it.
@@ -87,12 +143,18 @@ pub(super) fn shell(
         command.arg("-c").arg(text);
     }
     environment::set(&mut command, user, env, term);
-    command.current_dir(directory).kill_on_drop(true);
+    command.kill_on_drop(true);
     #[cfg(unix)]
-    // SAFETY: the function only makes system calls.
-    unsafe {
-        command.pre_exec(lead_session);
+    {
+        let directory = StartDirectory::new(directory)?;
+        // SAFETY: both functions only make system calls.
+        unsafe {
+            command.pre_exec(lead_session);
+            command.pre_exec(move || directory.enter());
+        }
     }
+    #[cfg(not(unix))]
+    command.current_dir(directory);
     Ok(command)
 }
 

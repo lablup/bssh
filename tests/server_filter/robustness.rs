@@ -26,9 +26,9 @@ use super::bssh_server::{self, Files, Running, Server, has_openssh, run};
 use super::{Sftp, filter};
 
 /// Ways to find a file: by the system, below a root, and with a filter.
-const KINDS: [&str; 3] = ["plain", "root", "filter"];
+pub(super) const KINDS: [&str; 3] = ["plain", "root", "filter"];
 
-fn change(kind: &str, files: &Files) -> Value {
+pub(super) fn change(kind: &str, files: &Files) -> Value {
     let top = files.text("home/data");
     match kind {
         "root" => json!({ "sftp": { "root": top }, "scp": { "root": top } }),
@@ -38,7 +38,7 @@ fn change(kind: &str, files: &Files) -> Value {
 }
 
 /// The path of something in `home/data` for `scp`.
-fn remote(kind: &str, name: &str) -> String {
+pub(super) fn remote(kind: &str, name: &str) -> String {
     match kind {
         "root" => format!("/{name}"),
         _ => format!("data/{name}"),
@@ -46,14 +46,24 @@ fn remote(kind: &str, name: &str) -> String {
 }
 
 /// Files with the directory `home/data`.
-fn files() -> Files {
+pub(super) fn files() -> Files {
     let files = Files::new();
     std::fs::create_dir(files.path("home/data")).unwrap();
     files
 }
 
+/// The words of the system for an error, which are not the same everywhere.
+pub(super) fn words_of(code: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(code).to_string();
+    text.split(" (os error").next().unwrap().to_string()
+}
+
 #[track_caller]
-fn assert_status(what: &str, result: Result<impl std::fmt::Debug, Error>, expected: StatusCode) {
+pub(super) fn assert_status(
+    what: &str,
+    result: Result<impl std::fmt::Debug, Error>,
+    expected: StatusCode,
+) {
     match result {
         Err(Error::Status(status)) if status.status_code == expected => {}
         other => panic!("{what}: {other:?}"),
@@ -130,7 +140,8 @@ async fn a_deep_tree_is_copied_as_far_as_paths_go() {
         assert_eq!(lines('E').len(), entered, "{kind}");
         let warnings = lines('\u{1}');
         assert_eq!(warnings.len(), 1, "{kind}: {warnings:?}");
-        assert!(warnings[0].ends_with(": File name too long"), "{kind}");
+        let expected = format!(": {}", words_of(libc::ENAMETOOLONG));
+        assert!(warnings[0].ends_with(&expected), "{kind}: {warnings:?}");
 
         // Rules for paths that nobody can use would take long.
         let sftp = Sftp::start(&server).await;
@@ -147,6 +158,88 @@ async fn a_deep_tree_is_copied_as_far_as_paths_go() {
     }
 }
 
+/// Give a server only so many descriptors.
+fn limit_descriptors(command: &mut std::process::Command, count: libc::rlim_t) {
+    use std::os::unix::process::CommandExt as _;
+    let limit = libc::rlimit {
+        rlim_cur: count,
+        rlim_max: count,
+    };
+    // SAFETY: the call is async-signal-safe, and only reads the structure.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+}
+
+/// Each directory that is being sent needs one descriptor, and not another one
+/// for the directory that it is in.
+#[test]
+fn a_recursive_download_needs_few_descriptors() {
+    const DEPTH: usize = 75;
+    if !has_openssh() {
+        return;
+    }
+    for kind in KINDS {
+        let files = files();
+        let deep: std::path::PathBuf = std::iter::repeat_n("d", DEPTH).collect();
+        std::fs::create_dir_all(files.path("home/data").join(deep)).unwrap();
+        let change = change(kind, &files);
+        let server = Server::start_prepared(files, change, |command| {
+            limit_descriptors(command, 120);
+        });
+        let source = format!("-r -f {}", remote(kind, "d"));
+        let (status, output) = scp(&server, &source, &[0; 3 * DEPTH]);
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(status, Some(0), "{kind}: {output}{}", server.log());
+        assert_eq!(output.matches("D0").count(), DEPTH, "{kind}: {output}");
+    }
+}
+
+/// The root belongs to whoever set it up, and is a directory also if its path is a
+/// link.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_root_itself_stays() {
+    for link in [false, true] {
+        for has_filter in [false, true] {
+            let what = format!("link: {link}, filter: {has_filter}");
+            let files = files();
+            let data = files.path("home/data");
+            let root = match link {
+                true => files.path("home/link"),
+                false => data.clone(),
+            };
+            if link {
+                std::os::unix::fs::symlink("data", &root).unwrap();
+            }
+            let mut change = match has_filter {
+                true => filter(json!([{ "pattern": "*.key", "action": "deny" }])),
+                false => json!({}),
+            };
+            change["sftp"] = json!({ "root": root });
+            let server = Server::start_with(files, change);
+            let sftp = Sftp::start(&server).await;
+
+            let found = sftp.lstat("/").await.expect(&what);
+            assert!(found.attrs.is_dir(), "{what}");
+            // It is empty, so the system would remove it.
+            assert_status(&what, sftp.rmdir("/").await, StatusCode::Failure);
+            assert_status(&what, sftp.remove("/").await, StatusCode::Failure);
+            let moved = sftp.rename("/", "/new").await;
+            assert_status(&what, moved, StatusCode::Failure);
+            assert!(data.is_dir(), "{what}");
+            assert_eq!(root.is_symlink(), link, "{what}");
+
+            sftp.mkdir("/below", Default::default()).await.expect(&what);
+            let moved = sftp.rename("/below", "/").await;
+            assert_status(&what, moved, StatusCode::Failure);
+            sftp.rmdir("/below").await.expect(&what);
+        }
+    }
+}
+
 /// The directories on the way to a file do not all stay open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_path_needs_few_descriptors() {
@@ -158,18 +251,7 @@ async fn a_long_path_needs_few_descriptors() {
         let files = files();
         let change = change(kind, &files);
         let server = Server::start_prepared(files, change, |command| {
-            use std::os::unix::process::CommandExt as _;
-            let limit = libc::rlimit {
-                rlim_cur: 100,
-                rlim_max: 100,
-            };
-            // SAFETY: the call is async-signal-safe, and only reads the structure.
-            unsafe {
-                command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-                    0 => Ok(()),
-                    _ => Err(std::io::Error::last_os_error()),
-                });
-            }
+            limit_descriptors(command, 100);
         });
         let upload = |name: &str| {
             let mut input = format!("D0755 0 {name}\n");
@@ -240,6 +322,57 @@ async fn a_long_list_comes_in_parts() {
     }
 }
 
+/// A number of kilobytes that the system knows about the server.
+#[cfg(target_os = "linux")]
+fn kilobytes(server: &Server, name: &str) -> u64 {
+    let status = format!("/proc/{}/status", server.program.process.id());
+    let status = std::fs::read_to_string(status).unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix(name));
+    let number = line.unwrap().trim_start_matches(':').trim();
+    number.trim_end_matches(" kB").parse().unwrap()
+}
+
+/// Each link on the way gives one more name to everything in the tree, and each
+/// name of the lowest directories is long.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deep_tree_behind_links_takes_little_memory() {
+    const LINKS: usize = 38;
+    const DEPTH: usize = 1800;
+    if !has_openssh() {
+        return;
+    }
+    for kind in ["root", "filter"] {
+        let files = files();
+        let change = change(kind, &files);
+        let server = Server::start_with(files, change);
+        let _tree = DeepTree::new(server.files.path("home/data/deep"), DEPTH);
+        let long: std::path::PathBuf = std::iter::repeat_n("l".repeat(200), 3).collect();
+        let long = Path::new("home/data").join(long);
+        std::fs::create_dir_all(server.files.path("").join(&long)).unwrap();
+        for number in 1..=LINKS {
+            let link = server.files.path("").join(&long).join(format!("{number}"));
+            let target = match number {
+                1 => "../../../deep".to_string(),
+                _ => format!("{}", number - 1),
+            };
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let before = kilobytes(&server, "VmHWM");
+        let name = long
+            .strip_prefix("home/data")
+            .unwrap()
+            .join(LINKS.to_string());
+        let source = format!("-r -f {}", remote(kind, name.to_str().unwrap()));
+        let (status, output) = scp(&server, &source, &vec![0; 3 * DEPTH]);
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(status, Some(0), "{kind}: {output}{}", server.log());
+        assert_eq!(output.matches("D0").count(), DEPTH, "{kind}");
+        let used = kilobytes(&server, "VmHWM") - before;
+        assert!(used < 80_000, "{kind}: {used} kB");
+    }
+}
+
 /// Only what is sent is in the memory of the server, not the list of each
 /// directory that is open.
 #[cfg(target_os = "linux")]
@@ -251,19 +384,12 @@ async fn open_directories_take_little_memory() {
     }
     let server = Server::start_with(files, json!({}));
     let sftp = Sftp::start(&server).await;
-    let kilobytes = || {
-        let status = format!("/proc/{}/status", server.program.process.id());
-        let status = std::fs::read_to_string(status).unwrap();
-        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-        let number = line.unwrap().trim().trim_end_matches(" kB");
-        number.parse::<u64>().unwrap()
-    };
-    let before = kilobytes();
+    let before = kilobytes(&server, "VmRSS");
     for _ in 0..100 {
         let handle = sftp.opendir(server.files.text("home/data")).await.unwrap();
         sftp.readdir(handle.handle).await.unwrap();
     }
-    let used = kilobytes().saturating_sub(before);
+    let used = kilobytes(&server, "VmRSS").saturating_sub(before);
     assert!(used < 50_000, "{used} kB");
 }
 
@@ -299,13 +425,7 @@ fn an_empty_name_is_refused() {
         let data = server.files.path("home/data");
         let modified = || data.metadata().unwrap().mtime();
         let before = modified();
-        for line in [
-            "C0600 1 ",
-            "C0600 1  ",
-            "D0700 0 ",
-            "D0700 0  ",
-            "D0700 0 .",
-        ] {
+        for line in ["C0600 1 ", "D0700 0 ", "D0700 0 ."] {
             let input = format!("T1 0 1 0\n{line}\nE\n");
             let target = format!("-r -p -t {}", remote(kind, ""));
             let (status, output) = scp(&server, &target, input.as_bytes());

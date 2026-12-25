@@ -419,9 +419,8 @@ async fn a_signal_at_a_prompt_ends_the_client_and_restores_the_terminal() {
             ctrl_c(),
             128 + libc::SIGINT,
         ),
-        // While commands run, the client handles Ctrl+C itself. The prompt
-        // still ends, and with it the login.
-        (&["a", "true"], "", PROMPT, ctrl_c(), 255),
+        // While commands run, the client handles Ctrl+C itself.
+        (&["a", "true"], "", PROMPT, ctrl_c(), 128 + libc::SIGINT),
         (
             &["a", "true"],
             "",
@@ -521,6 +520,42 @@ async fn the_existing_handling_of_ctrl_c_follows_the_prompt() {
         for after in output.split(PROMPT).skip(1) {
             let line = after.split("\r\n").next().unwrap();
             assert!(!line.contains("SFTP"), "{output}");
+        }
+    }
+}
+
+/// No host is left to confirm for when the last question ends, however long the
+/// user takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_last_question_ends_with_130() {
+    for command in [&["--stream", "true"][..], &["ping"], &["upload"]] {
+        for hosts in ["a", "a,b"] {
+            let work = Workspace::new();
+            let (first, _first_log) = start_server(Mode::Code).await;
+            let (second, second_log) = start_server(Mode::Code).await;
+            work.config(&[("a", first), ("b", second)], "");
+            let local = work.write_private("payload", "data");
+            let mut args = [&["-H", hosts], command].concat();
+            if command == ["upload"] {
+                args.extend([local.to_str().unwrap(), "/unused"]);
+            }
+            let mut replies = vec![(PROMPT, Reply::Type("\x03"))];
+            if hosts == "a,b" {
+                let shown = std::sync::OnceLock::new();
+                let is_late = move || {
+                    shown.get_or_init(std::time::Instant::now).elapsed()
+                        > Duration::from_millis(1300)
+                };
+                replies.push((PROMPT, Reply::When(Box::new(is_late), "\x03")));
+            }
+            let output = work.run_in_shell(RUN_CLIENT, &args, replies).await;
+            let what = format!("{command:?} {hosts}: {output}");
+            assert!(output.contains("status=130\r\n"), "{what}");
+            assert!(echoes(&output), "{what}");
+            let messages = output.matches("Press Ctrl+C again").count();
+            assert_eq!(messages, usize::from(hosts == "a,b"), "{what}");
+            assert!(!output.contains("0 running"), "{what}");
+            assert!(!events(&second_log).contains(&"exec".to_string()), "{what}");
         }
     }
 }

@@ -578,7 +578,7 @@ SSH server implementation using the russh library for accepting incoming connect
   - Connection limits and timeouts
   - Authentication method toggles (password, publickey)
   - Public key authentication configuration (authorized_keys location)
-  - Command execution configuration (shell, timeout, allowed/blocked commands)
+  - Command execution configuration (shell, environment, time limit)
 
 - **ServerFileConfig**: Comprehensive YAML file configuration
   - Server settings (bind address, port, host keys, keepalive)
@@ -614,15 +614,15 @@ SSH server implementation using the russh library for accepting incoming connect
 
 - **Program I/O Module** (`src/server/program_io.rs`): Input and output of shells, commands and SCP on their channel
   - `ChannelOutput` waits for the window of the client, so that a client that does not read holds up only its own channel
-  - `ClientInput` reads the channel as fast as the program takes its input
+  - `ClientInput` (`src/server/input.rs`) reads the channel as fast as the program takes its input, and limits what waits for it
   - `run_with_pipes` runs commands, and shells for which the client requested no terminal
 
 - **CommandExecutor**: Executes commands requested by SSH clients
   - Command execution with the shell of the user and the `-c` flag
   - Environment of `shell.env` and of the user (`src/server/environment.rs`)
   - Stdout/stderr streaming to SSH channel
-  - Command timeout with graceful process termination
-  - Command allow/block list validation for security
+  - Optional time limit, which ends all programs of a command
+  - Commands run as the client sent them, which need not be UTF-8. Programs that use the library can set lists of allowed and blocked commands (`ExecConfig`). The server has none
   - Exit code propagation to client
 
 - **SessionManager**: Tracks active sessions with configurable capacity
@@ -632,7 +632,7 @@ SSH server implementation using the russh library for accepting incoming connect
 
 - **SftpHandler**: SFTP subsystem handler (`src/server/sftp.rs`)
   - Implements `russh_sftp::server::Handler` trait for file transfer operations
-  - Advertises and serves `limits@openssh.com` so clients negotiate the server's packet, read, write, and handle ceilings before bulk transfers
+  - Advertises and serves `limits@openssh.com` so clients negotiate the server's packet, read, write, and handle ceilings before bulk transfers, and `posix-rename@openssh.com`, the only way to replace a file by a rename
   - Path traversal prevention with chroot-like isolation
   - File operations: open, read, write, close
   - Directory operations: opendir, readdir, mkdir, rmdir

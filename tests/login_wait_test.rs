@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bssh::server::BsshServer;
 use bssh::server::auth::hash_password;
 use bssh::server::config::{ServerConfig, UserDefinition};
 use russh::keys::PrivateKey;
@@ -37,12 +36,14 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{KeypairData, SkEd25519};
 use russh::keys::ssh_key::public::{Ed25519PublicKey, SkEd25519 as SkEd25519Public};
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 #[path = "common/door.rs"]
 mod door;
 #[path = "common/login_server.rs"]
 mod login_server;
+#[path = "common/own_server.rs"]
+mod own_server;
 #[path = "common/terminal.rs"]
 mod terminal;
 #[path = "common/unused_port.rs"]
@@ -186,18 +187,9 @@ async fn the_second_connection_to_bssh_server_exchanges_keys_again() {
         .allow_password_auth(true)
         .password_users(vec![user])
         .build();
-    let port = unused_port();
-    let address = (Ipv4Addr::LOCALHOST, port);
-    tokio::spawn(async move { BsshServer::new(config).run_at(address).await });
-    let start = async {
-        while TcpStream::connect(address).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let limit = Duration::from_secs(60);
-    tokio::time::timeout(limit, start).await.expect("no server");
+    let (address, _server) = own_server::start(config).await;
 
-    let door = Door::new(port, &[Fate::HangUpWhenQuiet]).await;
+    let door = Door::new(address.port(), &[Fate::HangUpWhenQuiet]).await;
     let extra = format!("{ONLY_PASSWORD}\n    RekeyLimit 16K 1");
     let hosts = Hosts::with(work, door, Log::default(), &extra).await;
     let replies = vec![

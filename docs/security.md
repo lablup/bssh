@@ -209,9 +209,13 @@ server:
 
   # Silent clients are asked for an answer (1 minute)
   keepalive_interval: 60
+
+shell:
+  # Longest time for a command (1 day, default: no limit)
+  command_timeout: 86400
 ```
 
-`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. Only `session_timeout` limits every connection, and it also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
+`idle_timeout` ends forgotten shells and unused connections, but not silent work: a command without a terminal, or an open SFTP session, keeps its connection for as long as it takes. `command_timeout` limits each command, and only `session_timeout` limits every connection. It also ends the programs of the connection. See [Limits after the Login](./architecture/server-configuration.md#limits-after-the-login).
 
 ### Shell Security
 
@@ -219,9 +223,6 @@ server:
 shell:
   # Use restricted shell if available
   default: /bin/rbash
-
-  # Command execution timeout
-  command_timeout: 3600
 
   # Minimal environment
   env:
@@ -240,7 +241,7 @@ auth:
         shell: /usr/sbin/nologin  # Neither commands nor a shell
 ```
 
-The shell of a user holds for commands and shells, also after a login with a key. SFTP and SCP do not start it, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
+The shell of a user holds for commands and shells, also after a login with a key. Everything that this shell understands runs: the server does not filter or check commands, as OpenSSH does not. What users may do is up to this shell and to the permissions of the account that runs the server. SFTP and SCP do not start the shell, but a user whose shell does not exist or is not an executable file cannot log in at all, as with OpenSSH. Check where `nologin` is on your system, for example `/usr/sbin/nologin` or `/sbin/nologin`. The variables of `shell.env` and of the `env` of a user hold for both as well.
 
 ## File Transfer Security
 
@@ -360,6 +361,19 @@ bssh-server gen-host-key -t ed25519 -o /etc/bssh/ssh_host_ed25519_key
 # Generate RSA key (for compatibility)
 bssh-server gen-host-key -t rsa -o /etc/bssh/ssh_host_rsa_key --bits 4096
 ```
+
+### Size of RSA Keys
+
+`security.required_rsa_size` is the fewest bits of an RSA key, as `RequiredRSASize` of `sshd`. The default is 1024, and a lower value has no effect. Set 2048 if no old client needs less:
+
+```yaml
+security:
+  required_rsa_size: 2048
+```
+
+- A user cannot log in with a smaller key. The client gets `Permission denied`, and the log has the reason: `Refusing an RSA key with 1024 bits, and at least 2048 are needed (security.required_rsa_size)`. The next key of the user is tried as usual.
+- The server does not start with a smaller host key, and `bssh-server check-config` names it. `sshd` leaves out such a key and starts if it has another one.
+- RSA keys of users with more than 8192 bits are refused as well, because the server cannot verify their signatures. OpenSSH accepts up to 16384.
 
 ### Key Permissions
 

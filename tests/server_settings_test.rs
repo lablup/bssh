@@ -19,7 +19,7 @@
 use std::io::Read as _;
 use std::net::TcpStream;
 use std::os::unix::ffi::OsStrExt as _;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 #[allow(dead_code)]
 #[path = "common/bssh_server.rs"]
 mod bssh_server;
+#[path = "common/own_server.rs"]
+mod own_server;
 #[path = "common/unused_port.rs"]
 mod unused_port;
 use bssh_server::{AnyKey, Files, LIMIT, Running, Server, USER, connect, has_openssh, run};
@@ -145,7 +147,7 @@ fn an_idle_session_ends() {
     let options = ["-tt", "-o", "ServerAliveInterval=1"];
     let (status, output, errors) = run(server.ssh(&options, "./idle"));
     let _ = kill(pid(files, "pid"), Signal::SIGKILL);
-    assert_eq!((status, &*output), (Some(255), "in\n"), "{errors}");
+    assert_eq!((status, &*output), (Some(255), "in\r\n"), "{errors}");
     assert!(errors.contains("Idle time limit reached"), "{errors}");
     assert!(start.elapsed() > Duration::from_secs(8));
 
@@ -373,6 +375,62 @@ fn start_and_check(files: &Files, arguments: &[&str]) -> [(Option<i32>, String, 
         let common = [command, "-p", &port];
         run(files.program(&[&common, arguments].concat()))
     })
+}
+
+/// As with `RequiredRSASize` of `sshd`, for the keys of users and of the server.
+#[test]
+fn small_rsa_keys_are_refused() {
+    if !has_openssh() {
+        return;
+    }
+    let with_small_key = || {
+        let files = Files::new();
+        std::fs::rename(files.path("id"), files.path("other")).unwrap();
+        let mut keygen = Command::new("/usr/bin/ssh-keygen");
+        files.isolate(&mut keygen);
+        keygen.args(["-q", "-t", "rsa", "-b", "1024", "-N", "", "-f", "id"]);
+        let (status, _, errors) = run(keygen);
+        assert_eq!(status, Some(0), "{errors}");
+        let keys = ["keys/tester/authorized_keys", "id.pub"];
+        let keys = keys.map(|name| std::fs::read_to_string(files.path(name)).unwrap());
+        files.write("keys/tester/authorized_keys", &keys.join("\n"));
+        files
+    };
+    let server = Server::start_with(with_small_key(), json!({}));
+    let (status, _, errors) = run(server.ssh(&[], "true"));
+    assert_eq!(status, Some(0), "{errors}");
+
+    let limit = json!({ "security": { "required_rsa_size": 2048 } });
+    let server = Server::start_with(with_small_key(), limit);
+    // Without passwords, whose failures would end with a ban.
+    let only_keys = ["-o", "PreferredAuthentications=publickey"];
+    let (status, _, errors) = run(server.ssh(&only_keys, "true"));
+    assert_eq!(status, Some(255), "{errors}");
+    assert!(errors.contains("Permission denied"), "{errors}");
+    let log = server.log();
+    let reason = "an RSA key with 1024 bits, and at least 2048 are needed \
+                  (security.required_rsa_size)";
+    assert!(log.contains(reason), "{log}");
+    // The next key of the client counts.
+    let other = server.files.text("other");
+    let (status, _, errors) = run(server.ssh(&["-i", &other], "true"));
+    assert_eq!(status, Some(0), "{errors}");
+
+    let files = with_small_key();
+    let host_keys = ["host", "id"].map(|name| files.text(name));
+    for (required, status) in [(1024, Some(0)), (2048, Some(1))] {
+        files.configure(json!({
+            "server": { "host_keys": host_keys },
+            "security": { "required_rsa_size": required },
+        }));
+        let (real, output, errors) = run(files.program(&["check-config", "-c", "config"]));
+        assert_eq!(real, status, "{output}{errors}");
+    }
+    for (status, _, errors) in start_and_check(&files, &["-c", "config"]) {
+        assert_eq!(status, Some(1), "{errors}");
+        let problem = format!("server.host_keys: {} is {reason}", host_keys[1]);
+        assert!(errors.contains(&problem), "{errors}");
+    }
 }
 
 /// What cannot take effect ends the start, and the message names the key.
@@ -714,7 +772,7 @@ fn settings_that_are_not_used_are_reported() {
         ),
         (
             json!({ "auth": { "password": { "users": [homeless] } } }),
-            "home is not a directory",
+            "home is not a directory, so programs start in /",
         ),
         (
             json!({ "auth": { "password": { "users": [shellless] } } }),
@@ -728,6 +786,10 @@ fn settings_that_are_not_used_are_reported() {
             json!({ "server": { "window_size": 100 } }),
             "server.window_size",
         ),
+        (
+            json!({ "security": { "required_rsa_size": 512 } }),
+            "security.required_rsa_size: 1024 is used instead of 512",
+        ),
     ] {
         files.configure(change.clone());
         let (status, _, errors) = run(files.program(&["check-config", "-c", "config"]));
@@ -735,13 +797,11 @@ fn settings_that_are_not_used_are_reported() {
         assert!(errors.contains(key), "{change}: no {key} in {errors}");
 
         let port = unused_port::unused_port().to_string();
-        let mut server = Running::start(files.program(&["-c", "config", "-p", &port]));
-        server.wait_for(key, |server| server.stderr.text().contains(key));
-        let end = Instant::now() + LIMIT;
-        while TcpStream::connect(("127.0.0.1", port.parse().unwrap())).is_err() {
-            assert!(Instant::now() < end, "{}", server.shown());
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let mut server = Running::start(files.program(&["-v", "-c", "config", "-p", &port]));
+        server.wait_for(key, |server| {
+            let log = server.stderr.text();
+            log.contains(key) && log.contains("SSH server listening")
+        });
     }
 
     files.configure(json!({ "sftp": { "root": directory }, "scp": { "enabled": false } }));
@@ -769,6 +829,7 @@ fn options_and_environment_complete_the_configuration() {
         ("BSSH_MAX_PENDING_LOGINS_PER_ADDRESS", "39"),
         ("BSSH_IDLE_TIMEOUT", "0"),
         ("BSSH_SESSION_TIMEOUT", "44"),
+        ("BSSH_REQUIRED_RSA_SIZE", "2345"),
     ];
     let mut check = files.program(&["check-config", "-k", &key]);
     check.envs(variables);
@@ -783,8 +844,10 @@ fn options_and_environment_complete_the_configuration() {
         "Keepalive interval: 77s",
         "Max sessions per user: 41",
         "Max pending logins: 42, 39 per address",
+        "Command timeout: off",
         "Idle timeout: off",
         "Session timeout: 44s",
+        "Required RSA size: 2345 bits",
     ] {
         assert!(output.contains(text), "no {text} in {output}");
     }
@@ -945,7 +1008,7 @@ fn the_other_settings_take_effect() {
     let (status, output, errors) = run(server.ssh(&[], "echo in"));
     assert_eq!((status, &*output), (Some(255), ""), "{errors}");
     assert!(
-        errors.contains("Too many connections of this user"),
+        errors.contains("Too many sessions for user tester (limit 1)"),
         "{errors}"
     );
     server.log_with("Per-user session limit reached");
@@ -984,17 +1047,10 @@ async fn the_builder_has_no_setting_without_an_effect() {
         return;
     }
     let config = builder().banner("Only for tests\n").build();
-    let port = unused_port::unused_port();
-    let server =
-        tokio::spawn(async move { BsshServer::new(config).run_at(("127.0.0.1", port)).await });
-    let mut ssh = files.client("ssh", port);
+    let (address, server) = own_server::start(config).await;
+    let mut ssh = files.client("ssh", address.port());
     ssh.arg(format!("{USER}@127.0.0.1")).args(["-s", "none"]);
-    let shown = tokio::task::spawn_blocking(move || {
-        wait_until("no server", || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
-        run(ssh).2
-    });
+    let shown = tokio::task::spawn_blocking(move || run(ssh).2);
     let shown = shown.await.unwrap();
     assert!(shown.contains("Only for tests"), "{shown}");
     server.abort();

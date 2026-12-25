@@ -15,213 +15,124 @@
 //! Single node interactive session handling
 
 use anyhow::Result;
-use rustyline::DefaultEditor;
-use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
-use tokio::sync::mpsc;
-use tokio::time::Duration;
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::is_interrupted;
-use super::types::{InteractiveCommand, NodeSession, SSH_OUTPUT_POLL_INTERVAL_MS};
+use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::lines::LineReader;
+use super::types::{InteractiveCommand, NodeSession};
 
 impl InteractiveCommand {
     /// Run interactive mode with a single node
-    pub(super) async fn run_single_node_mode(&self, session: NodeSession) -> Result<usize> {
+    pub(super) async fn run_single_node_mode(
+        &self,
+        mut session: NodeSession,
+    ) -> Result<(usize, i32)> {
         let mut commands_executed = 0;
-
-        // Set up rustyline editor
-        let history_path = self.expand_path(&self.history_file)?;
-        let mut rl = DefaultEditor::new()?;
-        rl.set_max_history_size(1000)?;
-
-        // Load history if it exists
-        if history_path.exists() {
-            let _ = rl.load_history(&history_path);
-        }
-
-        // Create shared state for the session
-        let session_arc = Arc::new(Mutex::new(session));
-        let session_clone = Arc::clone(&session_arc);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = Arc::clone(&shutdown);
-
-        // Create a bounded channel for receiving output from the SSH session
-        // SSH output channel sizing:
-        // - 128 capacity handles burst terminal output without blocking SSH reader
-        // - Each message is variable size (terminal output lines/chunks)
-        // - Bounded to prevent memory exhaustion from high-volume output
-        // - Large enough to smooth out bursty shell command output
-        const SSH_OUTPUT_CHANNEL_SIZE: usize = 128;
-        let (output_tx, mut output_rx) = mpsc::channel::<String>(SSH_OUTPUT_CHANNEL_SIZE);
-
-        // Spawn a task to read output from the SSH channel using select! for efficiency
-        let output_reader = tokio::spawn(async move {
-            let mut shutdown_watch = {
-                let shutdown_clone_for_watch = Arc::clone(&shutdown_clone);
-                tokio::spawn(async move {
-                    loop {
-                        if shutdown_clone_for_watch.load(Ordering::Relaxed) || is_interrupted() {
-                            break;
-                        }
-                        // Shutdown polling interval:
-                        // - 50ms provides responsive shutdown detection
-                        // - Prevents tight spin loop during shutdown
-                        // - Fast enough that users won't notice delay on Ctrl+C
-                        const SHUTDOWN_POLL_INTERVAL_MS: u64 = 50;
-                        tokio::time::sleep(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)).await;
-                    }
-                })
-            };
-
-            loop {
-                tokio::select! {
-                    // Check for output from SSH session
-                    // SSH output polling interval:
-                    // - 10ms provides very responsive output display
-                    // - Short enough to appear instantaneous to users
-                    // - Balances CPU usage with terminal responsiveness
-                    _ = tokio::time::sleep(Duration::from_millis(SSH_OUTPUT_POLL_INTERVAL_MS)) => {
-                        let mut session_guard = session_clone.lock().await;
-                        if !session_guard.is_connected {
-                            break;
-                        }
-                        if let Ok(Some(output)) = session_guard.read_output().await {
-                            // Use try_send to avoid blocking; drop output if buffer is full
-                            // This prevents memory exhaustion but may lose some output under extreme load
-                            if output_tx.try_send(output).is_err() {
-                                // Channel closed or full, exit gracefully
-                                break;
-                            }
-                        }
-                        drop(session_guard);
-                    }
-
-                    // Check for shutdown signal
-                    _ = &mut shutdown_watch => {
-                        break;
-                    }
-                }
-            }
-        });
+        let mut lines = LineReader::start(self.expand_path(&self.history_file)?)?;
+        let screen = lines.screen();
 
         crate::outln!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
         crate::outln!("");
 
-        // Main interactive loop using tokio::select! for efficient event multiplexing
-        loop {
-            // Check for interrupt signal
-            if is_interrupted() {
-                crate::outln!("\nInterrupted by user. Exiting...");
-                shutdown.store(true, Ordering::Relaxed);
+        while session.is_connected && !is_interrupted() {
+            if lines.is_before_prompt() {
+                // Show what comes soon.
+                let output = tokio::select! {
+                    () = interrupted() => break,
+                    output = session.read_output() => output?,
+                };
+                if let Some(output) = output {
+                    screen.print(&output);
+                    continue;
+                }
+                if !session.is_connected {
+                    break;
+                }
+            }
+            let prompt = self.format_prompt(&session.node, &session.working_dir);
+            let line = tokio::select! {
+                () = interrupted() => break,
+                output = async {
+                    screen.has_room().await;
+                    session.read_output().await
+                } => {
+                    if let Some(output) = output? {
+                        screen.print(&output);
+                    }
+                    continue;
+                }
+                line = lines.next(&prompt) => line,
+            };
+            let line = match line {
+                Ok(line) => line,
+                Err(ReadlineError::Interrupted) => {
+                    crate::outln!("^C");
+                    continue;
+                }
+                Err(ReadlineError::Eof) => {
+                    crate::outln!("^D");
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    break;
+                }
+            };
+            let is_exit = line.trim() == "exit";
+            let command = if line.trim().starts_with("cd ") {
+                // Show where that has led to.
+                format!("{line}\npwd")
+            } else {
+                line.clone()
+            };
+            let mut sending = std::pin::pin!(session.send(&command));
+            while session.is_connected {
+                tokio::select! {
+                    () = interrupted() => break,
+                    sent = &mut sending => {
+                        if let Err(error) = sent {
+                            // The shell has ended, which its output tells.
+                            tracing::debug!("Cannot send to {}: {error:#}", session.node);
+                        }
+                        break;
+                    }
+                    output = session.read_output() => if let Some(output) = output? {
+                        screen.print(&output);
+                    }
+                }
+            }
+            if is_exit {
                 break;
             }
+            lines.remember(&line);
+            commands_executed += 1;
+        }
 
-            // Print any pending output first
-            while let Ok(output) = output_rx.try_recv() {
-                crate::out!("{output}");
-            }
+        lines.finish();
 
-            // Get current session state for prompt
-            let session_guard = session_arc.lock().await;
-            let prompt = self.format_prompt(&session_guard.node, &session_guard.working_dir);
-            let is_connected = session_guard.is_connected;
-            drop(session_guard);
-
-            if !is_connected {
-                eprintln!("Connection lost. Exiting.");
-                break;
-            }
-
-            // Use select! to handle multiple events efficiently
+        // As with `ssh`, the shell may take its time to end.
+        session.end_input().await;
+        while session.is_connected && !is_interrupted() {
             tokio::select! {
-                // Handle new output from SSH session
-                output = output_rx.recv() => {
-                    match output {
-                        Some(output) => {
-                            crate::out!("{output}");
-                            continue; // Continue without reading input to process more output
-                        }
-                        None => {
-                            // Output channel closed, session likely ended
-                            eprintln!("Session output channel closed. Exiting.");
-                            break;
-                        }
-                    }
-                }
-
-                // Handle user input (this runs in a separate task since readline is blocking)
-                // User input processing interval:
-                // - 10ms keeps UI responsive during input processing
-                // - Allows other events to be processed (output, signals)
-                // - Short interval since readline() might block briefly
-                _ = tokio::time::sleep(Duration::from_millis(SSH_OUTPUT_POLL_INTERVAL_MS)) => {
-                    // Read input using rustyline (this needs to remain synchronous)
-                    match rl.readline(&prompt) {
-                        Ok(line) => {
-                            if line.trim() == "exit" {
-                                // Send exit command to remote server before breaking
-                                let mut session_guard = session_arc.lock().await;
-                                session_guard.send_command("exit").await?;
-                                drop(session_guard);
-                                // Give the SSH session a moment to process the exit
-                                // SSH exit command processing delay:
-                                // - 100ms allows remote shell to process exit command
-                                // - Prevents premature connection termination
-                                // - Ensures clean session shutdown
-                                const SSH_EXIT_DELAY_MS: u64 = 100;
-                                tokio::time::sleep(Duration::from_millis(SSH_EXIT_DELAY_MS)).await;
-                                break;
-                            }
-
-                            rl.add_history_entry(&line)?;
-
-                            // Send command to remote
-                            let mut session_guard = session_arc.lock().await;
-                            session_guard.send_command(&line).await?;
-                            commands_executed += 1;
-
-                            // Track directory changes
-                            if line.trim().starts_with("cd ") {
-                                // Update working directory
-                                session_guard.send_command("pwd").await?;
-                            }
-                        }
-                        Err(ReadlineError::Interrupted) => {
-                            crate::outln!("^C");
-                        }
-                        Err(ReadlineError::Eof) => {
-                            crate::outln!("^D");
-                            break;
-                        }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            break;
-                        }
-                    }
+                () = interrupted() => {}
+                output = session.read_output() => if let Some(output) = output? {
+                    screen.print(&output);
                 }
             }
         }
-
-        // Clean up
-        shutdown.store(true, Ordering::Relaxed);
-        output_reader.abort();
-
-        // Properly close the SSH session
-        let mut session_guard = session_arc.lock().await;
-        if session_guard.is_connected {
-            // Close the SSH channel properly
-            let _ = session_guard.channel.close().await;
-            session_guard.is_connected = false;
+        let status = if session.is_connected {
+            crate::outln!("\nInterrupted by user. Exiting...");
+            let _ = session.channel.close().await;
+            interrupt_status()
+        } else {
+            session.status()
+        };
+        if session.has_lost_connection() {
+            eprintln!("Connection lost.");
         }
-        drop(session_guard);
 
-        let _ = rl.save_history(&history_path);
-
-        Ok(commands_executed)
+        Ok((commands_executed, status))
     }
 }

@@ -15,7 +15,7 @@
 //! Main execution logic for interactive sessions
 
 use crate::ui::Colorize;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::sync::Arc;
 
 use crate::commands::error_format::format_connection_error;
@@ -28,14 +28,22 @@ use super::super::interactive_signal::{
 };
 use super::types::{InteractiveCommand, InteractiveResult};
 
+/// The first error has the type and the reason, all have been shown.
+fn no_connection(first_error: Option<anyhow::Error>) -> anyhow::Error {
+    let message = "Failed to connect to any nodes";
+    first_error.map_or_else(|| anyhow::anyhow!(message), |error| error.context(message))
+}
+
 impl InteractiveCommand {
     /// Main entry point for interactive session execution
-    pub async fn execute(self) -> Result<InteractiveResult> {
-        let use_raw_session = self.should_use_raw_session()?;
-
+    pub async fn execute(mut self) -> Result<InteractiveResult> {
         // SSH-compatible shells always use the raw byte-stream runner. Regular
         // bssh interactive sessions retain their traditional line UI fallback.
-        if use_raw_session {
+        // The keys can go to one remote shell only, so several hosts always get
+        // whole lines.
+        let has_one_host = self.single_node || self.nodes.len() == 1;
+        self.single_node = has_one_host;
+        if has_one_host && self.should_use_raw_session()? {
             self.execute_with_pty().await
         } else {
             // Use traditional rustyline-based interactive mode (existing implementation)
@@ -43,7 +51,8 @@ impl InteractiveCommand {
         }
     }
 
-    /// Execute interactive session with full PTY support
+    /// A session with one host, whose bytes go to the remote terminal and back
+    /// unchanged.
     pub(super) async fn execute_with_pty(mut self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
         let ssh_compatible = self.session_policy.is_some();
@@ -52,44 +61,15 @@ impl InteractiveCommand {
             crate::outln!("Starting interactive SSH byte-stream session...");
         }
 
-        // Determine which nodes to connect to
-        let nodes_to_connect = self.select_nodes_to_connect()?;
-
-        // Connect to all selected nodes and get SSH channels
-        let mut channels = Vec::new();
-        let mut clients = Vec::new();
-        let mut agent_forwarding_leases = Vec::new();
-        let mut connected_nodes = Vec::new();
-
-        for node in nodes_to_connect {
-            match self.connect_to_node_pty(node.clone()).await {
-                Ok((client, channel, agent_forwarding_lease)) => {
-                    if !ssh_compatible {
-                        crate::outln!("✓ Connected to {}", node.to_string().green());
-                    }
-                    channels.push(channel);
-                    clients.push(client);
-                    agent_forwarding_leases.extend(agent_forwarding_lease);
-                    connected_nodes.push(node);
-                }
-                // As for a command, the exit status tells it from the end of a
-                // remote shell.
-                Err(error) if ssh_compatible => return Err(error),
-                Err(e) => {
-                    eprintln!(
-                        "✗ Failed to connect to {}: {}",
-                        node.to_string().red_stderr(),
-                        format_connection_error(&e)
-                    );
-                }
-            }
+        // The caller reports an error. As for a command, the exit status tells it
+        // from the end of a remote shell.
+        let node = self.select_nodes_to_connect()?.into_iter().next();
+        let node = node.context("No host to connect to")?;
+        let (client, channel, agent_forwarding_lease) =
+            self.connect_to_node_pty(node.clone()).await?;
+        if !ssh_compatible {
+            crate::outln!("✓ Connected to {}", node.to_string().green());
         }
-
-        if channels.is_empty() {
-            anyhow::bail!("Failed to connect to any nodes");
-        }
-
-        let nodes_connected = channels.len();
 
         let mut session_config = self.pty_config.clone();
         if let Some(policy) = self.session_policy.take() {
@@ -103,29 +83,14 @@ impl InteractiveCommand {
         let mut pty_manager = PtyManager::new();
 
         let session_result: Result<Option<u32>> = async {
-            if self.single_node && channels.len() == 1 {
-                // Single PTY session
-                let session_id = pty_manager
-                    .create_single_session(
-                        channels.into_iter().next().unwrap(),
-                        session_config.clone(),
-                    )
-                    .await?;
-
-                pty_manager.run_single_session(session_id).await
-            } else {
-                // Multiple PTY sessions with multiplexing
-                let session_ids = pty_manager
-                    .create_multiplex_sessions(channels, session_config)
-                    .await?;
-
-                pty_manager.run_multiplex_sessions(session_ids).await?;
-                Ok(None)
-            }
+            let session_id = pty_manager
+                .create_single_session(channel, session_config)
+                .await?;
+            pty_manager.run_single_session(session_id).await
         }
         .await;
-        drop(agent_forwarding_leases);
-        let disconnect_result = Self::disconnect_clients(&clients).await;
+        drop(agent_forwarding_lease);
+        let disconnect_result = client.disconnect().await;
 
         if requested_remote_pty {
             crate::pty::terminal::force_terminal_cleanup();
@@ -152,35 +117,14 @@ impl InteractiveCommand {
         Ok(InteractiveResult {
             duration: start_time.elapsed(),
             commands_executed: 0, // PTY mode doesn't count discrete commands
-            nodes_connected,
+            nodes_connected: 1,
             exit_status,
         })
-    }
-
-    async fn disconnect_clients(clients: &[crate::ssh::tokio_client::Client]) -> Result<()> {
-        let mut first_error = None;
-        for client in clients {
-            if let Err(error) = client.disconnect().await {
-                let error = anyhow::Error::new(error).context("Failed to disconnect SSH session");
-                if first_error.is_none() {
-                    first_error = Some(error);
-                } else {
-                    tracing::warn!("Additional SSH teardown failure: {error:#}");
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
     }
 
     /// Execute traditional interactive session (existing implementation)
     pub(super) async fn execute_traditional(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
-
-        // Set up signal handlers and terminal guard
-        let _terminal_guard = TerminalGuard::new();
-        let shutdown = setup_signal_handlers()?;
-        setup_async_signal_handlers(Arc::clone(&shutdown)).await;
-        reset_interrupt();
 
         // Determine which nodes to connect to
         let mut nodes_to_connect = self.select_nodes_to_connect()?;
@@ -190,30 +134,42 @@ impl InteractiveCommand {
         crate::outln!("Connecting to {} node(s)...", nodes_to_connect.len());
         let mut sessions = Vec::new();
 
+        let is_only_node = nodes_to_connect.len() == 1;
+        let mut first_error = None;
         for node in nodes_to_connect {
             match self.connect_to_node(node.clone()).await {
                 Ok(session) => {
                     crate::outln!("✓ Connected to {}", session.node.to_string().green());
                     sessions.push(session);
                 }
+                // The caller reports it.
+                Err(e) if is_only_node => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "✗ Failed to connect to {}: {}",
                         node.to_string().red_stderr(),
                         format_connection_error(&e)
                     );
+                    first_error.get_or_insert(e);
                 }
             }
         }
 
         if sessions.is_empty() {
-            anyhow::bail!("Failed to connect to any nodes");
+            return Err(no_connection(first_error));
         }
 
         let nodes_connected = sessions.len();
 
+        // Until here, Ctrl+C ends the process, also at a question and while a
+        // host does not answer.
+        let _terminal_guard = TerminalGuard::new();
+        let shutdown = setup_signal_handlers()?;
+        setup_async_signal_handlers(Arc::clone(&shutdown)).await;
+        reset_interrupt();
+
         // Enter interactive mode
-        let commands_executed = if self.single_node {
+        let (commands_executed, status) = if self.single_node {
             self.run_single_node_mode(sessions.into_iter().next().unwrap())
                 .await?
         } else {
@@ -224,7 +180,7 @@ impl InteractiveCommand {
             duration: start_time.elapsed(),
             commands_executed,
             nodes_connected,
-            exit_status: None,
+            exit_status: u32::try_from(status).ok(),
         })
     }
 }
