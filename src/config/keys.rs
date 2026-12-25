@@ -120,29 +120,14 @@ impl Structure {
         names.map(|(name, _)| name.name.clone()).collect()
     }
 
-    /// A list of all unknown keys with their paths and lines, if there are any.
-    pub(super) fn describe_unknown_keys(&self) -> Option<String> {
-        let mut unknown = Unknown::default();
-        unknown.check_top_level(self);
-        let count = unknown.found.len();
-        let mut listed = unknown.listed;
-        if count > MAX_LISTED {
-            listed.push(format!("and {} more", count - MAX_LISTED));
+    /// Look for keys that bssh does not use.
+    pub(super) fn unused_keys(&self) -> UnusedKeys {
+        let mut found = Unknown::default();
+        found.check_top_level(self);
+        UnusedKeys {
+            unknown: found.unknown.describe(),
+            without_effect: found.without_effect.describe(),
         }
-        (count > 0).then(|| listed.join("; "))
-    }
-
-    /// A list of all keys that bssh knows and does not use.
-    pub(super) fn describe_keys_without_effect(&self) -> Option<String> {
-        let mut unknown = Unknown::default();
-        unknown.check_top_level(self);
-        let mut listed = unknown.without_effect;
-        let count = listed.len();
-        listed.truncate(MAX_LISTED);
-        if count > MAX_LISTED {
-            listed.push(format!("and {} more", count - MAX_LISTED));
-        }
-        (count > 0).then(|| listed.join("; "))
     }
 
     fn entries(&self) -> &[(Key, Structure)] {
@@ -153,14 +138,51 @@ impl Structure {
     }
 }
 
+/// Descriptions of keys with their paths and lines, where there are any.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnusedKeys {
+    pub unknown: Option<String>,
+    /// Keys that bssh knows, but does not use.
+    pub without_effect: Option<String>,
+}
+
 #[derive(Default)]
 struct Unknown {
-    /// The names and lines of all unknown keys.
+    unknown: KeyList,
+    /// The known keys that do nothing.
+    without_effect: KeyList,
+}
+
+#[derive(Default)]
+struct KeyList {
+    /// The names and lines of all keys.
     found: HashSet<(String, u64)>,
     /// Descriptions of the first ones.
     listed: Vec<String>,
-    /// Descriptions of the known keys that do nothing.
-    without_effect: Vec<String>,
+}
+
+impl KeyList {
+    /// Add `key`, and return the list if a description is needed.
+    fn add(&mut self, key: &Key) -> Option<&mut Vec<String>> {
+        // An anchor that several clusters use would repeat its keys.
+        let is_new = self.found.insert((key.name.clone(), key.line));
+        (is_new && self.listed.len() < MAX_LISTED).then_some(&mut self.listed)
+    }
+
+    fn describe(mut self) -> Option<String> {
+        let count = self.found.len();
+        if count > MAX_LISTED {
+            self.listed.push(format!("and {} more", count - MAX_LISTED));
+        }
+        (count > 0).then(|| self.listed.join("; "))
+    }
+}
+
+/// `key` in `path`, as a message shows it.
+fn describe_key(path: &str, key: &Key) -> String {
+    let separator = if path.is_empty() { "" } else { "." };
+    let place = format!("{path}{separator}{}", key.name);
+    format!("{} (line {})", escape_field(&place), key.line)
 }
 
 impl Unknown {
@@ -227,11 +249,9 @@ impl Unknown {
                     self.add(path, key, INTERACTIVE.iter());
                 }
             } else if !matches!(value, Structure::Null) {
-                self.without_effect.push(format!(
-                    "{} (line {})",
-                    escape_field(&format!("{path}.{}", key.name)),
-                    key.line
-                ));
+                if let Some(listed) = self.without_effect.add(key) {
+                    listed.push(describe_key(path, key));
+                }
             }
         }
     }
@@ -246,18 +266,14 @@ impl Unknown {
     }
 
     fn add<'a>(&mut self, path: &str, key: &Key, known: impl Iterator<Item = &'a &'static str>) {
-        // An anchor that several clusters use would repeat its keys.
-        let is_new = self.found.insert((key.name.clone(), key.line));
-        if !is_new || self.listed.len() == MAX_LISTED {
+        let Some(listed) = self.unknown.add(key) else {
             return;
-        }
-        let separator = if path.is_empty() { "" } else { "." };
-        let place = format!("{path}{separator}{}", key.name);
-        let mut text = format!("{} (line {})", escape_field(&place), key.line);
+        };
+        let mut text = describe_key(path, key);
         if let Some(similar) = most_similar(&key.name, known) {
             text.push_str(&format!(", did you mean '{similar}'?"));
         }
-        self.listed.push(text);
+        listed.push(text);
     }
 }
 
@@ -457,7 +473,7 @@ mod tests {
     }
 
     fn describe(text: &str) -> Option<String> {
-        Structure::parse(text).unwrap().describe_unknown_keys()
+        Structure::parse(text).unwrap().unused_keys().unknown
     }
 
     #[test]
@@ -488,6 +504,15 @@ mod tests {
         assert_eq!(
             describe(text).unwrap(),
             "clusters.one.prot (line 2), did you mean 'port'?"
+        );
+
+        let text = "x-a: &a\n  keybindings: {}\nclusters:\n  one:\n    interactive:\n      <<: *a\n  two:\n    interactive:\n      <<: *a\n";
+        assert_eq!(
+            Structure::parse(text).unwrap().unused_keys(),
+            UnusedKeys {
+                unknown: None,
+                without_effect: Some("clusters.one.interactive.keybindings (line 2)".to_string()),
+            }
         );
     }
 }

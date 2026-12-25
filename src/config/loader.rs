@@ -75,11 +75,14 @@ impl Config {
         config.path = Some(path.to_path_buf());
 
         if let Some(structure) = structure {
-            if let Some(unknown) = structure.describe_unknown_keys() {
-                crate::warningln!("Unknown keys in {}: {unknown}", escape_path(path));
-            }
-            if let Some(unused) = structure.describe_keys_without_effect() {
-                crate::warningln!("Keys without effect in {}: {unused}", escape_path(path));
+            let unused = structure.unused_keys();
+            for (what, keys) in [
+                ("Unknown keys", unused.unknown),
+                ("Keys without effect", unused.without_effect),
+            ] {
+                if let Some(keys) = keys {
+                    crate::warningln!("{what} in {}: {keys}", escape_path(path));
+                }
             }
         }
         Ok(config)
