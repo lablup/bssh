@@ -203,6 +203,8 @@ pub(crate) struct CtrlC {
     presses: BoxStream<'static, ()>,
     /// The first press already ends all jobs.
     batch: bool,
+    /// As with `ssh`, there is nothing to report on.
+    has_one_host: bool,
     first_press: Option<Instant>,
     messages: Messages,
     questions: Interruption,
@@ -223,6 +225,14 @@ impl CtrlC {
         }))
     }
 
+    /// For a command on `hosts` hosts. With one, the first press ends the run without
+    /// a message.
+    pub(crate) fn listen_for_command(batch: bool, hosts: usize) -> Result<Self> {
+        let mut listener = Self::listen(batch)?;
+        listener.has_one_host = hosts == 1;
+        Ok(listener)
+    }
+
     pub(super) fn with_source(
         presses: BoxStream<'static, ()>,
         batch: bool,
@@ -232,6 +242,7 @@ impl CtrlC {
         Self {
             presses: presses.fuse().boxed(),
             batch,
+            has_one_host: false,
             first_press: None,
             messages: Messages::default(),
             questions,
@@ -283,6 +294,10 @@ impl CtrlC {
             self.first_press = Some(Instant::now());
             diagnostics::hold_writers();
             return;
+        }
+        if self.has_one_host {
+            jobs.abort();
+            (self.terminate)()
         }
         let message = if self.batch {
             format!("\nReceived Ctrl+C (batch mode). Terminating all {what}...")

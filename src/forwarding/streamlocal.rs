@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::sys::signal::Signal;
 use russh::{Channel, client::Msg};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -58,6 +59,7 @@ use super::{
     StreamListener,
 };
 use crate::ssh::tokio_client::{AddressFamily, Client};
+use crate::utils::socket_file::RemovalAtExit;
 
 /// Size of `sockaddr_un::sun_path`, including the terminating NUL.
 #[cfg(target_os = "linux")]
@@ -311,8 +313,13 @@ enum BoundListener {
     Unix {
         listener: UnixListener,
         path: String,
+        _removal: RemovalAtExit,
     },
 }
+
+/// Signals that end the process. SIGINT is not one of them here: whoever waits for
+/// the session handles it, and then leaves with `exit`.
+const ENDING: [Signal; 3] = [Signal::SIGHUP, Signal::SIGQUIT, Signal::SIGTERM];
 
 impl BoundListener {
     async fn bind(listen: &StreamListener) -> Result<Self> {
@@ -327,10 +334,17 @@ impl BoundListener {
                     .map(Self::Tcp)
                     .with_context(|| format!("Failed to bind to {address}"))
             }
-            StreamListener::Unix { path } => Ok(Self::Unix {
-                listener: bind_unix_listener(path)?,
-                path: path.clone(),
-            }),
+            StreamListener::Unix { path } => {
+                let listener = bind_unix_listener(path)?;
+                let removal = std::fs::symlink_metadata(path)
+                    .and_then(|socket| RemovalAtExit::new(&[Path::new(path)], &socket, &ENDING))
+                    .with_context(|| format!("Cannot prepare the removal of {path}"))?;
+                Ok(Self::Unix {
+                    listener,
+                    path: path.clone(),
+                    _removal: removal,
+                })
+            }
         }
     }
 
@@ -340,7 +354,7 @@ impl BoundListener {
                 let (stream, peer) = listener.accept().await?;
                 Ok((Either::Left(stream), peer.to_string()))
             }
-            Self::Unix { listener, path } => {
+            Self::Unix { listener, path, .. } => {
                 let (stream, _) = listener.accept().await?;
                 Ok((Either::Right(stream), format!("unix client of {path}")))
             }
@@ -348,7 +362,7 @@ impl BoundListener {
     }
 
     fn close(self) {
-        if let Self::Unix { listener, path } = self {
+        if let Self::Unix { listener, path, .. } = self {
             drop(listener);
             remove_unix_socket(&path);
         }

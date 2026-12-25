@@ -90,7 +90,7 @@ async fn a_line_is_not_printed_in_parts() {
     let answer = server.answer.clone();
     let work = site(server.clone()).await;
     let client = pdsh(&work, &["-w", "a", "ask"]);
-    wait_until(has_received(&[server.log.clone()], "ask", 1)).await;
+    wait_until(has_received(std::slice::from_ref(&server.log), "ask", 1)).await;
     // Longer than another mode waits for the rest.
     pause(1500).await;
     answer.store(true, Ordering::SeqCst);

@@ -80,6 +80,8 @@ pub struct ParallelExecutor {
     pub(crate) batch: bool,
     pub(crate) fail_fast: bool,
     pub(crate) ssh_config: Option<SshConfig>,
+    /// Leave out what is neither output of the hosts nor an error.
+    pub(crate) quiet: bool,
     pub(crate) tty_mode: CliTtyMode,
     /// Per-host SSH connection configuration resolver.
     pub(crate) ssh_connection_config_resolver: SshConnectionConfigResolver,
@@ -126,6 +128,7 @@ impl ParallelExecutor {
             batch: false,
             fail_fast: false,
             ssh_config: None,
+            quiet: false,
             tty_mode: CliTtyMode::Default,
             ssh_connection_config_resolver: SshConnectionConfigResolver::default(),
         }
@@ -157,6 +160,7 @@ impl ParallelExecutor {
             batch: false,
             fail_fast: false,
             ssh_config: None,
+            quiet: false,
             tty_mode: CliTtyMode::Default,
             ssh_connection_config_resolver: SshConnectionConfigResolver::default(),
         }
@@ -189,6 +193,7 @@ impl ParallelExecutor {
             batch: false,
             fail_fast: false,
             ssh_config: None,
+            quiet: false,
             tty_mode: CliTtyMode::Default,
             ssh_connection_config_resolver: SshConnectionConfigResolver::default(),
         }
@@ -219,6 +224,13 @@ impl ParallelExecutor {
     /// come only from [`Self::with_ssh_connection_config_resolver`].
     pub fn with_ssh_config(mut self, ssh_config: Option<SshConfig>) -> Self {
         self.ssh_config = ssh_config;
+        self
+    }
+
+    /// Leave out what is neither output of the hosts nor an error.
+    #[must_use]
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
         self
     }
 
@@ -330,7 +342,7 @@ impl ParallelExecutor {
 
     /// Execute a command on all nodes in parallel.
     pub async fn execute(&self, command: &str) -> Result<Vec<ExecutionResult>> {
-        let mut ctrl_c = CtrlC::listen(self.batch)?;
+        let mut ctrl_c = CtrlC::listen_for_command(self.batch, self.nodes.len())?;
         let execution = self.execute_until_interrupted(command, &mut ctrl_c).await?;
         Ok(execution.results)
     }
@@ -640,7 +652,7 @@ impl ParallelExecutor {
     ) -> Result<Execution> {
         let _silent = self.silence_terminal(command, output_mode)?;
         if output_mode.is_normal() {
-            let ctrl_c = ctrl_c.insert(CtrlC::listen(self.batch)?);
+            let ctrl_c = ctrl_c.insert(CtrlC::listen_for_command(self.batch, self.nodes.len())?);
             return self.execute_until_interrupted(command, ctrl_c).await;
         }
         // Without a stream, the modes below would wait for the end of one forever.
@@ -665,7 +677,7 @@ impl ParallelExecutor {
         // The TUI reads Ctrl+C as a key and leaves the signal alone.
         let is_tui = output_mode.is_tui();
         if !is_tui {
-            *ctrl_c = Some(CtrlC::listen(self.batch)?);
+            *ctrl_c = Some(CtrlC::listen_for_command(self.batch, self.nodes.len())?);
         }
 
         // Spawn tasks for each node with streaming

@@ -154,7 +154,7 @@ bssh -Q cipher
 
 With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command, or with 255 if there is none, for example because the connection is lost. `--timeout` and the timeout of the configuration file limit a command, but not a shell. Without them, a command on the local terminal has no time limit.
 
-If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
+If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. If standard input is no terminal, `-t` requests none and says so, and `-tt` or `RequestTTY force` requests one all the same. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
 
 The escape character, `~` by default, starts these commands at the beginning of a line (after pressing Enter):
 
@@ -195,7 +195,7 @@ bssh -N -D 1080/4 user@host                       # SOCKS4
 bssh -N -D *:1080/5 user@host                     # SOCKS5 on all interfaces
 
 # Unix-domain socket forwarding (any field containing a slash is a socket path)
-bssh -N -L /tmp/db.sock:db:3306 user@host              # local socket → remote TCP
+bssh -N -L /tmp/db.sock:db:3306 user@host              # local socket → remote TCP, removed at the end
 bssh -N -R /var/run/app.sock:/var/run/local.sock user@host   # remote socket → local socket
 
 # Port forwarding with command execution
@@ -554,6 +554,7 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 **Default (Two-Stage)**:
 - First Ctrl+C: Shows status (running/completed counts)
 - Second Ctrl+C (within 1 second): Terminates all jobs
+- With one host, the first Ctrl+C ends a command without a message, as with `ssh`
 - Ctrl+C at a question, such as one for a password: ends the question. If no other host is left, it also ends the run, without a second press
 
 **Batch Mode (`--batch`)**:
@@ -1232,7 +1233,7 @@ These options enable powerful automation workflows and command execution feature
 |--------|-------------|---------|
 | **PermitLocalCommand** | Allow local command execution after connection (yes/no, default: no) | `PermitLocalCommand yes` |
 | **LocalCommand** | Execute local command after successful connection (supports tokens: %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
-| **RemoteCommand** | Execute command on remote host instead of shell | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
+| **RemoteCommand** | Execute command on remote host instead of shell. With `-H` or `-C` and no command, each host runs its own one, and all hosts need one | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
 | **KnownHostsCommand** | Command to fetch host keys dynamically (supports tokens) | `KnownHostsCommand /usr/local/bin/fetch-host-key %H` |
 | **ForkAfterAuthentication** | Fork to background after authentication (yes/no) | `ForkAfterAuthentication yes` |
 | **SessionType** | Session type: none/subsystem/default | `SessionType none` |

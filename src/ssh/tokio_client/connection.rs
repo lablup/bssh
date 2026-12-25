@@ -175,6 +175,10 @@ pub struct SshConnectionConfig {
     /// `LogLevel QUIET`.
     pub suppress_auth_banner: bool,
 
+    /// Hide messages that are no errors, as requested by `-q` or `LogLevel QUIET`,
+    /// `FATAL` or `ERROR`.
+    pub hides_info: bool,
+
     /// Emit OpenSSH-compatible key-exchange diagnostics requested by a
     /// `LogLevel DEBUG*` ssh_config value even when CLI verbosity did not
     /// globally enable debug tracing.
@@ -270,6 +274,7 @@ impl Default for SshConnectionConfig {
             bind_interface: None,
             forward_agent_socket_path: None,
             suppress_auth_banner: false,
+            hides_info: false,
             emit_kex_diagnostics: false,
             ip_qos: IpQosPolicy::default(),
             session_purpose: SessionPurpose::Bulk,
@@ -412,6 +417,7 @@ impl SshConnectionConfigResolver {
     pub fn with_cli_quiet(mut self, quiet: bool) -> Self {
         if let Some(config) = self.fixed_config.as_mut() {
             config.suppress_auth_banner = quiet;
+            config.hides_info = quiet;
         }
         self.cli_quiet = quiet;
         self
@@ -650,6 +656,8 @@ impl SshConnectionConfigResolver {
                 .as_ref()
                 .and_then(|config| config.log_level.as_deref())
                 .is_some_and(|level| level.eq_ignore_ascii_case("quiet"));
+        let hides_info =
+            self.cli_quiet || host_config.as_ref().is_some_and(SshHostConfig::hides_info);
         let emit_kex_diagnostics = !self.cli_quiet
             && host_config
                 .as_ref()
@@ -879,6 +887,7 @@ impl SshConnectionConfigResolver {
             .with_source_binding(bind_address, bind_interface)
             .with_forward_agent_socket_path(forward_agent_socket_path)
             .with_suppress_auth_banner(suppress_auth_banner)
+            .with_hidden_info(hides_info)
             .with_kex_diagnostics(emit_kex_diagnostics)
             .with_ip_qos(ip_qos)
             .with_strict_host_key_checking(strict_host_key_checking)
@@ -1259,6 +1268,13 @@ impl SshConnectionConfig {
     #[must_use]
     pub fn with_keepalive_interval(mut self, interval: Option<u64>) -> Self {
         self.keepalive_interval = interval.filter(|seconds| *seconds > 0);
+        self
+    }
+
+    /// See [`Self::hides_info`].
+    #[must_use]
+    pub fn with_hidden_info(mut self, hides_info: bool) -> Self {
+        self.hides_info = hides_info;
         self
     }
 
@@ -3366,6 +3382,7 @@ impl UpdateHostKeysPolicy {
 #[derive(Debug, Clone)]
 pub(crate) struct KnownHostRuntimePolicy {
     hash_known_hosts: bool,
+    hides_info: bool,
     check_host_ip: bool,
     known_hosts_command: Option<String>,
     verify_host_key_dns: super::sshfp::VerifyHostKeyDnsPolicy,
@@ -3467,6 +3484,7 @@ impl RevokedHostKeysPolicy {
 impl KnownHostRuntimePolicy {
     fn unconfigured(username: &str, target_host: &str, port: u16) -> Self {
         Self {
+            hides_info: false,
             hash_known_hosts: false,
             check_host_ip: false,
             known_hosts_command: None,
@@ -3534,6 +3552,7 @@ impl KnownHostRuntimePolicy {
             );
         Self {
             hash_known_hosts: config.hash_known_hosts,
+            hides_info: config.hides_info,
             check_host_ip: config.check_host_ip,
             known_hosts_command: config.known_hosts_command.clone(),
             verify_host_key_dns: super::sshfp::VerifyHostKeyDnsPolicy::parse(
@@ -3891,6 +3910,7 @@ impl ClientHandler {
                 &identities,
                 write_path.map(String::as_str),
                 self.policy.hash_known_hosts,
+                self.policy.hides_info,
                 super::host_verification::lock_limit(self.policy.connect_timeout),
             )
             .await?;

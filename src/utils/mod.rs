@@ -27,6 +27,8 @@ pub mod logging;
 pub mod output;
 pub(crate) mod progress;
 pub mod sanitize;
+#[cfg(unix)]
+pub(crate) mod socket_file;
 pub mod stdout;
 #[cfg(unix)]
 pub(crate) mod tty;

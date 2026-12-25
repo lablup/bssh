@@ -1050,12 +1050,22 @@ pub async fn dispatch_command_with_background(
     let is_auto_exec = cli.should_auto_exec();
     let needs_command = (cli.command.is_none() || is_auto_exec) && !cli.is_ssh_mode();
 
-    if command.is_empty() && needs_command && !cli.force_tty {
-        anyhow::bail!(
-            "No command specified. Please provide a command to execute.\n\
-            Example: bssh -H host1,host2 'ls -la'"
-        );
+    if command.is_empty() && needs_command && cli.tty_requests == 0 {
+        let has_command = |node: &Node| ctx.ssh_config.find_node_config(node).has_remote_command();
+        let missing = ctx.nodes.iter().find(|node| !has_command(node));
+        match missing {
+            Some(node) if ctx.nodes.iter().any(has_command) => anyhow::bail!(
+                "No command specified, and ssh_config has no RemoteCommand for {}",
+                node.original_host
+            ),
+            None if !ctx.nodes.is_empty() => {}
+            _ => anyhow::bail!(
+                "No command specified. Please provide a command to execute.\n\
+                Example: bssh -H host1,host2 'ls -la'"
+            ),
+        }
     }
+    tell_about_missing_terminal(cli, ctx);
 
     // Warn if -S is passed to dispatch paths where it has no effect. We choose
     // a warning (not a hard reject) to match typical CLI UX: existing scripts
@@ -1422,15 +1432,21 @@ async fn handle_interactive_command(
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
 
+    let forces_pty = match cli_tty_mode(cli) {
+        CliTtyMode::Force => true,
+        CliTtyMode::Request => std::io::stdin().is_terminal(),
+        CliTtyMode::Default | CliTtyMode::Disable => false,
+    };
+
     // Create PTY configuration
     let pty_config = PtyConfig {
-        force_pty: cli.force_tty,
+        force_pty: forces_pty,
         disable_pty: cli.no_tty,
         term_type: terminal_name(),
         ..Default::default()
     };
 
-    let use_pty = if cli.force_tty {
+    let use_pty = if forces_pty {
         Some(true)
     } else if cli.no_tty {
         Some(false)
@@ -1502,12 +1518,51 @@ fn terminal_name() -> String {
 }
 
 fn cli_tty_mode(cli: &Cli) -> CliTtyMode {
-    if cli.force_tty {
-        CliTtyMode::Force
-    } else if cli.no_tty {
-        CliTtyMode::Disable
-    } else {
-        CliTtyMode::Default
+    match cli.tty_requests {
+        _ if cli.no_tty => CliTtyMode::Disable,
+        0 => CliTtyMode::Default,
+        1 => CliTtyMode::Request,
+        _ => CliTtyMode::Force,
+    }
+}
+
+/// Whether nothing but errors and the output of the hosts is wanted.
+fn is_quiet(cli: &Cli, ctx: &AppContext) -> bool {
+    cli.quiet
+        || (!ctx.nodes.is_empty()
+            && ctx
+                .nodes
+                .iter()
+                .all(|node| ctx.ssh_config.find_node_config(node).is_quiet()))
+}
+
+/// Say once that the terminal that the user asked for needs one here, as `ssh` does.
+fn tell_about_missing_terminal(cli: &Cli, ctx: &AppContext) {
+    let runs_session = matches!(cli.command, None | Some(Commands::Interactive { .. }))
+        && !cli.no_remote_command
+        && cli.stdio_forward.is_none()
+        // sudo gets one all the same.
+        && !cli.sudo_password;
+    if !runs_session || cli.quiet {
+        return;
+    }
+    let tty_mode = cli_tty_mode(cli);
+    let is_terminal = std::io::stdin().is_terminal();
+    let lacks_terminal = ctx.nodes.iter().any(|node| {
+        let config = ctx.ssh_config.find_node_config(node);
+        let is_asked = match tty_mode {
+            CliTtyMode::Request => true,
+            CliTtyMode::Default => config
+                .request_tty
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("yes")),
+            CliTtyMode::Force | CliTtyMode::Disable => false,
+        };
+        let has_input = is_terminal && !config.stdin_null.unwrap_or(false);
+        is_asked && !has_input && !config.hides_info()
+    });
+    if lacks_terminal {
+        eprintln!("Pseudo-terminal will not be allocated because stdin is not a terminal.");
     }
 }
 
@@ -1737,6 +1792,7 @@ async fn handle_exec_command(
             output_dir: cli.output_dir.as_deref(),
             stream: cli.stream,
             no_prefix: cli.no_prefix,
+            quiet: is_quiet(cli, ctx),
             pdsh: cli.pdsh_compat,
             byte_transparent: cli.is_ssh_mode(),
             timeout,

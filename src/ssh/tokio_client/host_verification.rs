@@ -608,6 +608,8 @@ struct HostKeyUpdate {
     is_new_host: bool,
     write_path: Option<String>,
     hash: bool,
+    /// See `SshConnectionConfig::hides_info`.
+    hides_info: bool,
     mode: CheckMode,
     /// See [`lock_limit`].
     lock_limit: Duration,
@@ -643,6 +645,7 @@ impl HostKeyTrust {
         identities: &[(&str, u16, Verdict)],
         write_path: Option<&str>,
         hash: bool,
+        hides_info: bool,
         lock_limit: Duration,
     ) -> Result<(), Error> {
         let mut update = HostKeyUpdate {
@@ -652,6 +655,7 @@ impl HostKeyTrust {
             is_new_host: matches!(identities, [(_, _, Verdict::New), ..]),
             write_path: write_path.map(str::to_owned),
             hash,
+            hides_info,
             mode: check.mode,
             lock_limit,
         };
@@ -758,6 +762,11 @@ impl HostKeyUpdate {
                 Ok(before) => {
                     let before = before.flatten();
                     record_host_identities(&new, &self.key, path, before.as_ref(), self.hash)
+                        .inspect(|is_recorded| {
+                            if *is_recorded && !self.hides_info {
+                                tell_about_new_identities(&new, &self.key);
+                            }
+                        })
                 }
                 Err(error) => {
                     let path = escape_path(Path::new(path));
@@ -851,14 +860,17 @@ fn record_host_identities(
     if !append_lines(known_hosts_path, lines.as_bytes(), since)? {
         return Ok(false);
     }
-    for name in &names {
+    Ok(true)
+}
+
+fn tell_about_new_identities(identities: &[(&str, u16)], server_public_key: &PublicKey) {
+    for (hostname, port) in identities {
         eprintln!(
             "Permanently added '{}' ({}) to the list of known hosts.",
-            name.as_str(),
+            HostName::new(hostname, Some(*port)).as_str(),
             algorithm_display_name(server_public_key)
         );
     }
-    Ok(true)
 }
 
 /// OpenSSH-style short algorithm name for user-facing messages
@@ -974,7 +986,7 @@ pub(super) mod test_support {
         }
         let mut trust = HostKeyTrust::default();
         trust
-            .stage(check, &identities, write_path, hash, LOCK_LIMIT)
+            .stage(check, &identities, write_path, hash, false, LOCK_LIMIT)
             .await?;
         trust.commit().await?;
         Ok(true)

@@ -156,7 +156,7 @@ impl Site {
 const PDSH: &str = "--pdsh-compat";
 
 /// The arguments before the command for each mode without a terminal.
-fn modes<'a>(hosts: &'a str) -> [Vec<&'a str>; 4] {
+fn modes(hosts: &str) -> [Vec<&str>; 4] {
     [
         vec!["-H", hosts],
         vec!["-H", hosts, "--stream"],

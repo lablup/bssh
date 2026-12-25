@@ -22,6 +22,7 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::commands::error_format::format_connection_error;
+use crate::commands::exec::shown_command;
 use crate::node::Node;
 use crate::ssh::TimedOut;
 use crate::ssh::client::CommandResult;
@@ -386,8 +387,8 @@ impl ParallelExecutor {
             .unwrap_or("cluster");
 
         // Returns when the user quits, also after all hosts are done.
-        let exit = tui::run_tui(manager, cluster_name, command, self.batch).await;
-        let listen = || CtrlC::listen(self.batch);
+        let exit = tui::run_tui(manager, cluster_name, shown_command(command), self.batch).await;
+        let listen = || CtrlC::listen_for_command(self.batch, self.nodes.len());
         self.finish_tui_mode(exit, manager, tasks, fail_fast, output, ctrl_c, listen)
             .await
     }
@@ -492,10 +493,15 @@ impl ParallelExecutor {
             .collect();
         let results = hosts.into_results(manager);
         let saved = ctrl_c
-            .wait_for(save_outputs(&results, &partial, output_dir, command), &jobs)
+            .wait_for(
+                save_outputs(&results, &partial, output_dir, shown_command(command)),
+                &jobs,
+            )
             .await;
         let report = async {
-            output.stdout(saved.report).await?;
+            if !self.quiet {
+                output.stdout(saved.report).await?;
+            }
             for error in saved.errors {
                 output.set_failed();
                 output.diagnostic(format!("Error: {error:#}")).await?;

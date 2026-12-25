@@ -44,6 +44,8 @@ pub struct ExecuteCommandParams<'a> {
     pub output_dir: Option<&'a Path>,
     pub stream: bool,
     pub no_prefix: bool,
+    /// Print only what the hosts print, and errors.
+    pub quiet: bool,
     /// Print as pdsh does.
     pub pdsh: bool,
     pub byte_transparent: bool,
@@ -63,6 +65,15 @@ pub struct ExecuteCommandParams<'a> {
     pub tty_mode: CliTtyMode,
     /// Per-host SSH connection configuration resolver.
     pub ssh_connection_config_resolver: SshConnectionConfigResolver,
+}
+
+/// Without a command, each host has its own one.
+pub(crate) fn shown_command(command: &str) -> &str {
+    if command.is_empty() {
+        "RemoteCommand of ssh_config"
+    } else {
+        command
+    }
 }
 
 const SSH_CLIENT_FAILURE_EXIT_CODE: i32 = 255;
@@ -173,9 +184,12 @@ async fn execute_in_mode(
     output_mode: &OutputMode,
 ) -> Result<i32> {
     let output = OutputWriter::new(WhenClosed::of(output_mode))?;
-    let has_summary = !params.byte_transparent && !output_mode.is_pdsh();
+    let has_summary = !params.byte_transparent && !params.quiet && !output_mode.is_pdsh();
     if has_summary {
-        let header = OutputFormatter::format_command_header(params.command, params.nodes.len());
+        let header = OutputFormatter::format_command_header(
+            shown_command(params.command),
+            params.nodes.len(),
+        );
         output.stdout(format!("{header}\n")).await?;
         // Ctrl+C still has its default action here.
         match output.finish().await {
@@ -204,6 +218,7 @@ async fn execute_in_mode(
     .with_ssh_password(params.ssh_password)
     .with_batch_mode(params.batch)
     .with_fail_fast(params.fail_fast)
+    .with_quiet(params.quiet)
     .with_ssh_config(params.ssh_config.cloned())
     .with_tty_mode(params.tty_mode)
     .with_ssh_connection_config_resolver(params.ssh_connection_config_resolver);

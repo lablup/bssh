@@ -196,11 +196,19 @@ Specifies an alternative SSH configuration file
 
 .TP
 .BR \-q
-Quiet mode (suppress non-error messages)
+Quiet mode (suppress non-error messages). For a command on several hosts, only their output and errors remain, without header and summary. The same holds for
+.I LogLevel QUIET
+of all hosts.
+.I LogLevel ERROR
+and
+.I FATAL
+hide the message about a new host key.
 
 .TP
 .BR \-t
-Force pseudo-terminal allocation. With one destination, the local terminal is in raw mode during the session, and the remote one has its size and type. With several hosts or
+Request a pseudo-terminal. If standard input is no terminal, there is none, and a message says so;
+.B \-tt
+requests one all the same. With one destination, the local terminal is in raw mode during the session, and the remote one has its size and type. With several hosts or
 .BR \-\-output\-dir ,
 what is typed is neither shown nor passed on. If the server refuses to provide a terminal, the session ends with status 255. A shell without this option goes on without a remote terminal.
 .IP
@@ -468,7 +476,7 @@ A Unix-domain socket path (any field containing a slash) may replace either side
 .I local_socket:remote_socket ,
 or
 .I [bind_address:]port:remote_socket .
-A local socket path must not already exist; bssh never unlinks an existing path before binding and never follows a symbolic link at the path. The socket is owner-only (mode 0600) from the moment it appears at the path, its mode is never changed through a path that could have been replaced by a symbolic link, and it is removed when the forwarding stops. On macOS and the BSDs the socket is first bound in a private directory created next to the path and then moved into place, so the directory part of the path plus 14 bytes must stay under the 104-byte socket path limit.
+A local socket path must not already exist; bssh never unlinks an existing path before binding and never follows a symbolic link at the path. The socket is removed at the end, also after SIGTERM and SIGHUP. It is owner-only (mode 0600) from the moment it appears at the path, its mode is never changed through a path that could have been replaced by a symbolic link, and it is removed when the forwarding stops. On macOS and the BSDs the socket is first bound in a private directory created next to the path and then moved into place, so the directory part of the path plus 14 bytes must stay under the 104-byte socket path limit.
 
 .TP
 .BR \-R " " \fI[bind_address:]port:host:hostport\fR
@@ -778,7 +786,8 @@ Example: bssh -H host1,host2 --stream --no-prefix "uname -a"
 Use single-stage interrupt handling: the first Ctrl+C terminates all jobs.
 The default multi-server behavior reports status on the first Ctrl+C and
 terminates on a second Ctrl+C within one second. Ctrl+C at the question of the last
-host that is not done ends the run without a second one. This covers commands,
+host that is not done ends the run without a second one, and so does the first Ctrl+C at a
+command on one host. This covers commands,
 .BR upload ,
 .B download
 and
@@ -1381,7 +1390,7 @@ Example:
 .TP
 .B RemoteCommand
 Specifies a command to execute on the remote host instead of starting an interactive shell.
-Alternative to providing command on the command line.
+Alternative to providing command on the command line. With several hosts and no command, each host runs its own one, and all hosts need one.
 .br
 Example:
 .I RemoteCommand tmux attach -t dev || tmux new -s dev
