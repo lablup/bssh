@@ -45,5 +45,6 @@ pub fn unused_port() -> u16 {
 /// Whether a server says that something else has its port.
 #[allow(dead_code)]
 pub fn is_taken(log: &str) -> bool {
-    log.contains("Address already in use")
+    // The second text is that of musl.
+    log.contains("Address already in use") || log.contains("Address in use")
 }
