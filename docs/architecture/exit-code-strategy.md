@@ -226,6 +226,8 @@ ExitCodeStrategy::LargestExitCode => {
 
 **Bold** values show where strategies differ.
 
+A command that `--timeout` ended has the status 124, and a host that could not be reached has 1. If `--fail-fast` ended the run, the host that failed first takes the place of the main rank, and cancelled hosts do not count.
+
 ## The ping Contract
 
 `bssh ping` does not use `ExitCodeStrategy` directly, because it runs no user command whose status could be forwarded. `MainRank` is therefore meaningless for it. Instead it reuses the `RequireAllSuccess` semantics for the 0/1 boundary (a health check is green only when every host is green) and adds one value it generates itself as a bssh-level signal: 255. The exec path can still report 255, but only when the default `MainRank` strategy forwards that exact status from a remote command.
@@ -265,11 +267,11 @@ The strategies are for commands. The exit code of `bssh interactive` describes t
 
 | Session | Exit code |
 |---------|-----------|
-| Several hosts, and the user leaves with `exit` or Ctrl+D | 0. The user has seen how each command ended. Without a terminal, bssh first waits for the end of the remote shells. If all connections are lost meanwhile, it is 255 |
+| Several hosts, and the user leaves with `exit` or Ctrl+D | 0. The user has seen how each command ended. Without a terminal, bssh first waits for the end of the remote shells, and their status counts as in the next row |
 | Several hosts, and all remote shells have ended | That of the main rank (see [Main Rank Detection](#main-rank-detection)) among the connected hosts, 255 if a signal ended its shell or its connection was lost |
 | One host | That of the remote shell, 255 if a signal ended it. With redirected input, bssh waits for its end after the end of the input |
 | No host can be connected, or all connections are lost | 255 |
-| SIGINT ends the program, also at a question before the session | 130 |
+| SIGINT from another program, or Ctrl+C at a question before the session | 130. Later, Ctrl+C at the terminal removes the line, or ends the remote shells at the second press |
 | SIGTERM ends the program | 143 |
 
 A host that cannot be connected at the start is reported and changes nothing, as long as there is another one.

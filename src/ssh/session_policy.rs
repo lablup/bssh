@@ -36,6 +36,9 @@ const MAX_EXPANDED_COMMAND_BYTES: usize = 16 * 1024;
 pub enum CliTtyMode {
     #[default]
     Default,
+    /// `-t`: only if standard input is a terminal.
+    Request,
+    /// `-tt`
     Force,
     Disable,
 }
@@ -327,11 +330,15 @@ impl SessionPolicy {
     /// The policy for a command that gets the password of sudo, which asks for it
     /// only on a terminal. `config` and `cli_tty` tell whether the user wants one.
     pub(crate) fn for_sudo(mut self, config: &SshHostConfig, cli_tty: CliTtyMode) -> Self {
-        let configured = config.request_tty.as_deref().unwrap_or("auto");
-        if cli_tty == CliTtyMode::Default
-            && configured.eq_ignore_ascii_case("auto")
-            && matches!(self.request, SessionRequest::Exec(_))
-        {
+        let is_allowed = match cli_tty {
+            CliTtyMode::Disable => false,
+            CliTtyMode::Request | CliTtyMode::Force => true,
+            CliTtyMode::Default => !config
+                .request_tty
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("no")),
+        };
+        if is_allowed && matches!(self.request, SessionRequest::Exec(_)) {
             self.request_pty = true;
         }
         self
@@ -575,6 +582,7 @@ fn resolve_request_pty(
     match cli {
         CliTtyMode::Force => return Ok((true, true)),
         CliTtyMode::Disable => return Ok((false, false)),
+        CliTtyMode::Request => return Ok((stdin_is_terminal, true)),
         CliTtyMode::Default => {}
     }
     match configured.unwrap_or("auto").to_ascii_lowercase().as_str() {

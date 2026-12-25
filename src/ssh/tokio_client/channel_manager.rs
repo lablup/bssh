@@ -32,7 +32,9 @@ use tokio::task::JoinHandle;
 use super::ToSocketAddrsWithHostname;
 use super::address_family::AddressFamily;
 use super::connection::Client;
-use super::exchange::{Ended, NoInput, OutputQueue, exchange, exchange_with_command};
+use super::exchange::{
+    Ended, NoInput, OutputQueue, Requested, RequestedSession, exchange, exchange_with_command,
+};
 use super::session::TerminalRequest;
 use super::sudo_answers::Sudo;
 use crate::security::SudoPassword;
@@ -468,7 +470,9 @@ impl Client {
                 .channel_open_session()
                 .await
                 .map_err(|source| self.session_error_or(super::Error::ChannelOpen { source }))?;
-            channel
+            let session = RequestedSession::new(channel, vec![Requested::Program("exec")]);
+            session
+                .channel
                 .exec(true, sanitized_command.as_str())
                 .await
                 .map_err(|source| {
@@ -478,7 +482,7 @@ impl Client {
                     })
                 })?;
 
-            let result = exchange_with_command(channel, &sender, input).await?;
+            let result = exchange_with_command(session, &sender, input).await?;
 
             // Dropping the sender signals the output collector after the SSH channel is drained.
             drop(sender);

@@ -154,7 +154,7 @@ bssh -Q cipher
 
 With `ssh`-like usage, a shell and a command with `-t` or `RequestTTY` behave as in OpenSSH, also over a control master and with `--sudo-password`: the local terminal is in raw mode, so every key goes to the remote terminal, which has the size and `TERM` of the local one. bssh ends with the exit status of the remote shell or command, or with 255 if there is none, for example because the connection is lost. `--timeout` and the timeout of the configuration file limit a command, but not a shell. Without them, a command on the local terminal has no time limit.
 
-If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
+If the server refuses to provide a terminal, a shell goes on without one, and the local terminal shows what is typed. With `-t` or `RequestTTY yes`, this ends the session with 255. If standard input is no terminal, `-t` requests none and says so, and `-tt` or `RequestTTY force` requests one all the same. With `bssh -t host command &`, the session waits until `fg`, as with `ssh`.
 
 The escape character, `~` by default, starts these commands at the beginning of a line (after pressing Enter):
 
@@ -195,7 +195,7 @@ bssh -N -D 1080/4 user@host                       # SOCKS4
 bssh -N -D *:1080/5 user@host                     # SOCKS5 on all interfaces
 
 # Unix-domain socket forwarding (any field containing a slash is a socket path)
-bssh -N -L /tmp/db.sock:db:3306 user@host              # local socket → remote TCP
+bssh -N -L /tmp/db.sock:db:3306 user@host              # local socket → remote TCP, removed at the end
 bssh -N -R /var/run/app.sock:/var/run/local.sock user@host   # remote socket → local socket
 
 # Port forwarding with command execution
@@ -397,6 +397,8 @@ bssh --fail-fast --cluster production "critical-script.sh"
 bssh --fail-fast --require-all-success --cluster production "service-restart.sh"
 ```
 
+After the first host that cannot be reached or whose command fails, `--fail-fast` starts no other host and ends the running commands, in every output mode. The remote commands get SIGTERM and, if they do not end within a second, SIGKILL. Their hosts are shown as cancelled. The exit status is that of the host that failed. The signals, also those of `--timeout`, need OpenSSH 7.9 or later on the server and have no effect on a forced command, which goes on there. `--fail-fast` is for commands: `upload`, `download`, `ping` and `interactive` ignore it with a warning.
+
 #### Lists of hosts
 
 Items of a list are separated by commas, and an option can be repeated. A host that is in the list twice, written in the same way, is used once. `-`, `/regex/` and `-host` of pdsh are errors.
@@ -552,6 +554,7 @@ bssh provides two modes for handling Ctrl+C during parallel execution:
 **Default (Two-Stage)**:
 - First Ctrl+C: Shows status (running/completed counts)
 - Second Ctrl+C (within 1 second): Terminates all jobs
+- With one host, the first Ctrl+C ends a command without a message, as with `ssh`
 - Ctrl+C at a question, such as one for a password: ends the question. If no other host is left, it also ends the run, without a second press
 
 **Batch Mode (`--batch`)**:
@@ -650,7 +653,12 @@ pdsh -w servers -f 20 -l admin -t 30 -N "systemctl status nginx"
 
 # Fail fast mode
 pdsh -w nodes -k "critical-operation.sh"
+
+# Collect equal output of several hosts
+pdsh -w nodes "uname -r" | dshbak -c
 ```
+
+The output is that of pdsh: each line as it arrives with the name of its host, as in `node1: line`, or without it with `-N`. There is no TUI, header or summary, and messages about hosts go to standard error, as in `pdsh@localhost: node1: ssh exited with exit code 1`.
 
 #### Query Mode with Glob Patterns
 
@@ -753,7 +761,7 @@ bssh -H "node[1-8]" "mpirun ./simulation"
 bssh --require-all-success -H "node[1-8]" "health-check"
 ```
 
-The strategies give the same result in every output mode. A host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1.
+The strategies give the same result in every output mode. A command that `--timeout` ended has the status 124. Another host without an exit status, such as one that could not be reached or still ran when the TUI was left, counts as failed with 1. With `--fail-fast`, the host that failed first counts in place of the main rank, and cancelled hosts do not count.
 
 These exit codes do not depend on the strategy:
 
@@ -1230,8 +1238,8 @@ These options enable powerful automation workflows and command execution feature
 | Option | Description | Example |
 |--------|-------------|---------|
 | **PermitLocalCommand** | Allow local command execution after connection (yes/no, default: no) | `PermitLocalCommand yes` |
-| **LocalCommand** | Execute local command after successful connection (supports tokens such as %h, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
-| **RemoteCommand** | Execute command on remote host instead of shell | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
+| **LocalCommand** | Execute local command after successful connection (supports tokens such as %h, %H, %n, %p, %r, %u) | `LocalCommand rsync -av ~/project/ %h:~/project/` |
+| **RemoteCommand** | Execute command on remote host instead of shell. With `-H` or `--cluster` and no command, each host runs its own one, and all hosts need one | `RemoteCommand tmux attach -t dev \|\| tmux new -s dev` |
 | **KnownHostsCommand** | Command to fetch host keys dynamically (supports tokens) | `KnownHostsCommand /usr/local/bin/fetch-host-key %H` |
 | **ForkAfterAuthentication** | Fork to background after authentication (yes/no) | `ForkAfterAuthentication yes` |
 | **SessionType** | Session type: none/subsystem/default | `SessionType none` |
@@ -1369,7 +1377,7 @@ These differences from OpenSSH are intended:
 - A tab may follow a marker, also if there are spaces later in the line.
 - A hashed name may be one of several names, and a pattern may be longer than 1023 characters.
 - A host that only has keys that cannot be read is not an unknown host.
-- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`.
+- `CheckHostIP` also applies to loopback addresses, but does nothing with `HostKeyAlias`. As in OpenSSH, it also does nothing for a host behind a jump host or `ProxyCommand`, because only that one knows the address. The key counts for the name.
 - If no line has `[host]:port`, bssh asks the server first for the types of the keys that `host` without the port has.
 - A host certificate of an authority that no line trusts is worth as much as its key: it is refused if `[host]:port` has only other keys, also if `host` without the port has this one. A certificate that is not valid is refused if its authority is trusted, except with `StrictHostKeyChecking no`.
 
@@ -1780,13 +1788,19 @@ A cluster only overrides the settings that its `interactive` block has.
 
 The prompt format is for the lines that bssh reads. `{node}` is the user and the host, and `{pwd}` is the directory of the remote shell, also after `cd`. With several hosts, a variable shows the different values of the active ones, at most three of them, and the prompt replaces the indicators of the nodes. Control characters and invisible characters in the values are escaped. The format can have colors, such as `"\e[32m{host}\e[0m> "` in `config.yaml`, and line breaks, and its other control characters are escaped. With one host at a terminal, the remote shell shows its own prompt.
 
+Only the remote shell knows its directory. For a prompt with `{pwd}`, bssh therefore sends `pwd` to each shell at the start and after each line that starts with `cd`. Without `{pwd}` in the prompt, and with redirected input, it sends only your lines. The built-in prompt has `{pwd}` for one host and not for several. If a menu or another program that is no shell reads the lines of one host, as with a forced command, give a format without it, such as `bssh -T -H host interactive --prompt-format "{host}> "`.
+
 For `work_dir` and `--work-dir`, bssh sends a `cd` to each shell as its first line. The shell replaces `~` at the start and variables such as `$USER`, and every other character is a part of the name, also spaces and quotes. A name with control characters is an error. A program that runs instead of a shell, or a login script that reads input, gets the line as if it was typed.
 
 With one host, `bssh interactive` is a session like that of `bssh host`: every key goes to the remote shell, and the session ends with it. With several hosts, also at a terminal, bssh reads whole lines and sends each one to all active hosts. `exit` or Ctrl+D ends the session, and so does the end of all remote shells.
 
-The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. Ctrl+C at a running command, or SIGINT, ends the session with 130.
+The exit code of a session with several hosts is 0 if the user leaves, that of the shell of the main rank if all shells have ended, and 255 if no host can be connected or all connections are lost. With one host, it is that of the remote shell, or 255 if a signal ended it. SIGINT from another program ends the session with 130.
 
-With redirected input, for example `bssh --cluster production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does.
+In a session that reads whole lines, Ctrl+C removes the line that you type. The remote shells have no terminal there, so most of them cannot be interrupted without ending: `a; b` would otherwise go on with `b`. Without a line to remove, bssh therefore asks for a second press within one second. That ends the remote shells of all active hosts together with what they run, also if they only wait for input, and the session goes on with the other hosts. bssh sends the servers a `signal` request for this and types nothing into the shells. It needs OpenSSH 7.9 or later on the server, and has no effect on a forced command.
+
+To keep the shells, type `trap : INT` first, if they are POSIX shells such as bash, dash or zsh. The second press then ends only the command that runs, and the shell goes on with the rest of its line.
+
+With redirected input, for example `bssh --cluster production interactive < commands.txt`, the output appears as it arrives. After the end of the input, bssh waits until the remote shells have ended, however long their last commands take, as `ssh` does, and ends with the exit code of the shell of the main rank.
 
 In multiplex mode, commands are sent to active nodes with visual indicators:
 

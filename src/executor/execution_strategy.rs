@@ -27,6 +27,7 @@ use crate::ssh::tokio_client::{SshConnectionConfig, SshConnectionConfigResolver}
 use crate::ui::truncate;
 
 use super::connection_manager::{ExecutionConfig, execute_on_node_with_jump_hosts, upload_to_node};
+use super::fail_fast::{Cancelled, FailFast};
 use super::result_types::{ExecutionResult, UploadResult};
 
 /// Progress bar tick rate configuration.
@@ -58,23 +59,18 @@ pub(crate) async fn execute_command_task(
     command: String,
     config: ExecutionConfig<'_>,
     semaphore: Arc<Semaphore>,
+    (index, fail_fast): (usize, FailFast),
     pb: ProgressBar,
 ) -> ExecutionResult {
-    let _permit = match semaphore.acquire().await {
-        Ok(permit) => permit,
-        Err(e) => {
-            pb.finish_with_message(format!("{} {}", "●".red(), "Semaphore closed".red()));
-            return ExecutionResult {
-                node,
-                result: Err(anyhow::anyhow!("Semaphore acquisition failed: {e}")),
-                is_main_rank: false, // Will be updated by caller
-            };
-        }
-    };
-
-    pb.set_message(format!("{}", "Executing...".blue()));
-
-    let result = execute_on_node_with_jump_hosts(node.clone(), &command, &config).await;
+    let result = async {
+        let _permit = fail_fast.acquire(&semaphore).await?;
+        pb.set_message(format!("{}", "Executing...".blue()));
+        let work = execute_on_node_with_jump_hosts(node.clone(), &command, &config);
+        fail_fast
+            .run(index, &node, work, |result| result.exit_status)
+            .await
+    }
+    .await;
 
     match &result {
         Ok(cmd_result) => {
@@ -87,6 +83,9 @@ pub(crate) async fn execute_command_task(
                     cmd_result.exit_status.to_string().red()
                 ));
             }
+        }
+        Err(e) if Cancelled::is_cause_of(e) => {
+            pb.finish_with_message(format!("{} {}", "○".yellow(), "Cancelled".yellow()));
         }
         Err(e) => {
             pb.finish_with_message(format!("{} {}", "●".red(), short_error(e).red()));

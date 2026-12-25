@@ -86,7 +86,8 @@ impl LocalTerminal {
         } else {
             TerminalStateGuard::new_raw_mode_only()?
         };
-        let escape = has_remote_terminal.then_some(escape);
+        // Input that is no terminal is passed on unchanged.
+        let escape = is_raw.then_some(escape);
         let input = LocalInput::start(events, guard.take_pending_input(), escape)?;
         Ok(Self {
             input,

@@ -22,7 +22,10 @@ use std::path::PathBuf;
 use crate::commands::error_format::format_connection_error;
 use crate::node::Node;
 use crate::ssh::client::CommandResult;
+use crate::ssh::{TIMED_OUT_STATUS, TimedOut};
 use crate::ui::OutputFormatter;
+
+use super::fail_fast::Cancelled;
 
 /// Result of executing a command on a single node.
 #[derive(Debug)]
@@ -41,9 +44,16 @@ impl ExecutionResult {
         matches!(&self.result, Ok(cmd_result) if cmd_result.is_success())
     }
 
+    /// Whether the host was not started, or its command ended early, because
+    /// another host had failed.
+    pub fn is_cancelled(&self) -> bool {
+        self.result.as_ref().is_err_and(Cancelled::is_cause_of)
+    }
+
     /// Get the exit code for this result.
     ///
-    /// Returns the actual exit code from the command, or 1 if there was a connection error.
+    /// Returns the actual exit code from the command, 124 if the time limit ended
+    /// it, or 1 if there was a connection error.
     ///
     /// Note: Exit codes are clamped to valid i32 range. On Unix systems, exit codes
     /// are typically 0-255, but we handle larger values defensively.
@@ -63,6 +73,7 @@ impl ExecutionResult {
                     cmd_result.exit_status as i32
                 }
             }
+            Err(error) if TimedOut::is_cause_of(error) => TIMED_OUT_STATUS.into(),
             Err(_) => 1, // Connection/execution error treated as exit code 1
         }
     }

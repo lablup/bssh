@@ -203,7 +203,7 @@ source ~/.bashrc  # or ~/.zshrc
 | pdsh Command | bssh Equivalent | Notes |
 |--------------|-----------------|-------|
 | `pdsh -w hosts -N "cmd"` | Same | Disable hostname prefix |
-| `pdsh -w hosts "cmd" \| dshbak` | Use `--stream` or TUI | bssh has built-in formatting |
+| `pdsh -w hosts "cmd" \| dshbak` | Same | The output has the form `host: line` |
 
 ### Query Mode
 
@@ -268,7 +268,7 @@ source ~/.bashrc  # or ~/.zshrc
 |---------|---------------------|
 | RCMD modules (rsh, ssh, mrsh) | bssh uses SSH only (more secure) |
 | GENDERS integration | Use YAML config files |
-| dshbak output collation | Use `--stream` mode or built-in TUI |
+| `dshbak` itself | `dshbak` of pdsh reads the output of pdsh mode |
 | SLURM/TORQUE integration | Use host lists or config files |
 
 ## Known Differences
@@ -283,19 +283,14 @@ source ~/.bashrc  # or ~/.zshrc
 ### 2. Output Formatting
 
 - **pdsh**: Plain text with optional dshbak post-processing
-- **bssh**: Advanced TUI with real-time updates (when running in terminal)
+- **bssh in pdsh mode**: The same, `host: line` as it arrives, and messages in the form `pdsh@localhost: host: message` on standard error
+- **Native bssh**: TUI with real-time updates on a terminal, and a header, the output by host and a summary otherwise
 
-**Migration**:
-- Use native bssh with `--stream` for pdsh-like plain output
-- Use `-N` for no hostname prefix (matches pdsh behavior)
-- Pipe to file/command to disable TUI auto-detection
+**Migration**: Nothing to do. Scripts that read the output of pdsh, also with `dshbak`, work with pdsh mode. Earlier versions of bssh printed the native output in pdsh mode.
 
 ```bash
-# Plain output like pdsh
-bssh -H hosts --stream "cmd"
-
-# Or disable TUI by piping
-pdsh -w hosts "cmd" | cat
+# Collect equal output of several hosts
+pdsh -w hosts "uname -r" | dshbak -c
 ```
 
 ### 3. RCMD Modules
@@ -380,7 +375,7 @@ pdsh -w web[1-3].example.com "uptime"
 
 - [ ] Audit all scripts for pdsh usage
 - [ ] Test scripts with pdsh symlink (should work unchanged)
-- [ ] Update scripts using dshbak to use `--stream` or TUI
+- [ ] Test scripts that use dshbak (they should work unchanged)
 - [ ] Add `-S` where the exit code must show any failure
 - [ ] Update documentation and comments
 
@@ -438,16 +433,11 @@ BSSH_PDSH_COMPAT=1 bssh -w hosts "cmd"
 
 **Problem**: Output looks different from pdsh
 
-**Solution**:
+**Solution**: Check that bssh runs in pdsh mode. Only native bssh has a TUI, headers and a summary.
 ```bash
-# Use stream mode for plain output
-bssh -H hosts --stream "cmd"
-
-# Disable hostname prefix
-pdsh -w hosts -N "cmd"
-
-# Pipe to disable TUI
-pdsh -w hosts "cmd" | cat
+# These two print "host: line"
+pdsh -w hosts "cmd"
+bssh --pdsh-compat -w hosts "cmd"
 ```
 
 ### Hostlist expressions not working
@@ -501,9 +491,6 @@ bssh -vv -H hosts "cmd"
 ```bash
 # Increase parallel connections
 pdsh -w hosts -f 50 "cmd"
-
-# Use stream mode instead of TUI
-bssh -H hosts --stream "cmd"
 
 # Check connection timeout
 pdsh -w hosts -t 10 "cmd"

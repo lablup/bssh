@@ -135,6 +135,7 @@ impl ExitCodeStrategy {
 
             Self::LargestExitCode => results
                 .iter()
+                .filter(|result| !result.is_cancelled())
                 .map(ExecutionResult::get_exit_code)
                 .max_by_key(|code| match code {
                     0 => 0,

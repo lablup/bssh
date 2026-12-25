@@ -444,17 +444,24 @@ async fn a_line_that_arrives_in_parts_is_printed_once() {
     ] {
         let args = [options, &["--stream", "parts"]].concat();
         let line = format!("{end}par\u{20ac}tial\n");
-        let has_line = |stdout: &str| stdout.contains(start) && stdout.contains(&line);
+        // The last line is no text and stays as it is.
+        let last = [end.as_bytes(), b"\0\xff\n"].concat();
+        let has = |stdout: &[u8], part: &[u8]| stdout.windows(part.len()).any(|seen| seen == part);
+        let is_whole = |stdout: &[u8]| {
+            [start.as_bytes(), line.as_bytes(), &last]
+                .iter()
+                .all(|part| has(stdout, part))
+        };
         // On a very busy machine the parts may arrive too far apart.
-        let mut stdout = String::new();
+        let mut stdout = Vec::new();
         for _ in 0..5 {
-            let output = Client::start(&work, &args).finish().await;
-            stdout = String::from_utf8(output.1).unwrap();
-            if has_line(&stdout) {
+            stdout = Client::start(&work, &args).finish().await.1;
+            if is_whole(&stdout) {
                 break;
             }
         }
-        assert!(has_line(&stdout), "{args:?}: {stdout}");
+        let shown = String::from_utf8_lossy(&stdout);
+        assert!(is_whole(&stdout), "{args:?}: {shown}");
     }
 }
 

@@ -16,13 +16,13 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg, ChannelWriteHalf};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc::{self, Sender};
 use tokio::time::Instant;
@@ -33,6 +33,7 @@ use super::channel_manager::{CommandOutput, forward_command_output};
 use super::connection::AgentForwardingLease;
 use super::sudo_answers::{Reply, Sudo};
 use crate::pty::{LocalScreen, PtyMessage, SessionInput};
+use crate::ssh::command_stop::Stop;
 
 /// Input that waits for the server to read it. No more is taken meanwhile. This
 /// is far more than anyone types, so `~.` still works then.
@@ -41,6 +42,9 @@ const MAX_UNSENT_INPUT: usize = 256 * 1024;
 /// How long a server that may not answer anymore has to take the end of a
 /// channel.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long a command that is asked to end may take for it.
+const END_LIMIT: Duration = Duration::from_secs(1);
 
 /// How a session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +73,8 @@ pub(crate) struct RequestedSession {
     pub(super) requested: Vec<Requested>,
     /// The agent is only forwarded as long as this exists.
     pub(super) agent_forwarding: Option<AgentForwardingLease>,
+    /// From the request on, nobody else can end the command.
+    stop: Stop,
 }
 
 impl RequestedSession {
@@ -77,6 +83,7 @@ impl RequestedSession {
             channel,
             requested,
             agent_forwarding: None,
+            stop: Stop::hear(),
         }
     }
 }
@@ -184,14 +191,13 @@ impl SessionInput for NoInput {
 /// [`exchange`] for a command whose input is a stream. Returns the exit status,
 /// if there was one.
 pub(super) async fn exchange_with_command<R>(
-    channel: Channel<Msg>,
+    session: RequestedSession,
     sender: &Sender<CommandOutput>,
     input: R,
 ) -> Result<Option<u32>, Error>
 where
     R: AsyncRead + Unpin + Send,
 {
-    let session = RequestedSession::new(channel, vec![Requested::Program("exec")]);
     let mut output = OutputQueue::new(sender);
     let mut input = StreamInput::new(input);
     match exchange(session, &mut input, &mut output, None).await? {
@@ -215,7 +221,9 @@ pub(crate) async fn exchange(
         channel,
         requested,
         agent_forwarding: _agent_forwarding,
+        stop,
     } = session;
+    let is_command = requested.contains(&Requested::Program("exec"));
     let mut requested = requested.into_iter();
     let (mut reader, writer) = channel.split();
     let writer = Arc::new(writer);
@@ -224,9 +232,10 @@ pub(crate) async fn exchange(
         is_closed: false,
     };
     let (answer, answers) = mpsc::unbounded_channel();
+    // The status that the server has sent.
+    let known_status = OnceLock::new();
     let result = {
         let download = async {
-            let mut status = None;
             loop {
                 let question = sudo.as_ref().and_then(Sudo::question_since);
                 let message = tokio::select! {
@@ -251,7 +260,7 @@ pub(crate) async fn exchange(
                     ChannelMsg::ExtendedData { data, ext: 1 } => CommandOutput::StdErr(data),
                     // It does not imply that all data has arrived.
                     ChannelMsg::ExitStatus { exit_status } => {
-                        status = Some(exit_status);
+                        let _ = known_status.set(exit_status);
                         continue;
                     }
                     ChannelMsg::Success => {
@@ -293,7 +302,7 @@ pub(crate) async fn exchange(
                     return Ok((Some(1), true));
                 }
             }
-            Ok::<_, Error>((status, false))
+            Ok::<_, Error>((known_status.get().copied(), false))
         };
         let upload = upload(&writer, input, answers);
         tokio::pin!(download, upload);
@@ -312,10 +321,42 @@ pub(crate) async fn exchange(
                 Err(error) => Err(error),
             },
             result = &mut upload => result.map(|()| Ended::Locally),
+            () = stop.requested() => match known_status.get() {
+                // Only what the command has left behind keeps the channel open. The
+                // last output may be on its way.
+                Some(status) => {
+                    let _ = tokio::time::timeout(CLOSE_LIMIT, &mut download).await;
+                    Ok(Ended::Remotely(Some(*status)))
+                }
+                None => Err(Error::CommandStopped),
+            },
         }
     };
+    if is_command && matches!(result, Err(Error::CommandStopped)) {
+        end.is_closed = end_command(&writer, &mut reader).await;
+        if end.is_closed {
+            return result;
+        }
+    }
     end.close().await;
     result
+}
+
+/// End the command of a session, which the end of its channel does not do unless it
+/// has a terminal. Returns whether the channel is closed.
+async fn end_command(writer: &ChannelWriteHalf<Msg>, reader: &mut ChannelReadHalf) -> bool {
+    for signal in [Sig::TERM, Sig::KILL] {
+        let end = async {
+            // It fails if the connection has ended.
+            if writer.signal(signal).await.is_ok() {
+                while reader.wait().await.is_some() {}
+            }
+        };
+        if tokio::time::timeout(END_LIMIT, end).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 async fn wait_until(moment: Option<Instant>) {

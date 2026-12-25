@@ -519,6 +519,7 @@ dependencies = [
  "sha2 0.11.3",
  "shell-words",
  "signal-hook 0.4.6",
+ "signal-hook-registry",
  "smallvec",
  "socket2",
  "ssh-key",

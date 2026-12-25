@@ -764,7 +764,7 @@ pub const SUDO_FAILURE_PATTERNS: &[&str] = &[
 ```
 
 **SSH Channel Integration (`tokio_client/exchange.rs`):**
-- Executes command with PTY allocation (required for sudo to send prompts), unless `-t`, `-T` or `RequestTTY` decide otherwise (`SessionPolicy::for_sudo`)
+- Executes command with PTY allocation (required for sudo to send prompts), unless `-T` or `RequestTTY no` decide otherwise (`SessionPolicy::for_sudo`)
 - Monitors both stdout and stderr for sudo prompts
 - Sends the password in turn with the other input of the session
 - Password sent once per question, and at most ten times per execution. A refused password ends the command

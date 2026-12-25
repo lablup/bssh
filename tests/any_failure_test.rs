@@ -31,6 +31,15 @@ use terminal::Workspace;
 /// The exit code of a run on one host per entry of `statuses`. A host without a
 /// status cannot be reached.
 async fn exit_code(statuses: &[Option<u32>], options: &[&str]) -> Option<i32> {
+    exit_code_of("true", statuses, options).await
+}
+
+/// The same for another command or a subcommand.
+async fn exit_code_of(
+    command_line: &str,
+    statuses: &[Option<u32>],
+    options: &[&str],
+) -> Option<i32> {
     let mut names = Vec::new();
     let mut hosts = Vec::new();
     for (index, status) in statuses.iter().enumerate() {
@@ -62,7 +71,7 @@ async fn exit_code(statuses: &[Option<u32>], options: &[&str]) -> Option<i32> {
     } else {
         work.command(&[])
     };
-    command.args(options).args([target, &names, "true"]);
+    command.args(options).args([target, &names, command_line]);
     Client::spawn(command, false).finish().await.0
 }
 
@@ -127,4 +136,15 @@ fn only_one_exit_code_rule_can_be_given() {
             }
         }
     }
+}
+
+/// The system keeps only the lowest 8 bits of an exit code.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shells_of_interactive_do_not_turn_a_failure_into_a_success() {
+    for statuses in [&[Some(256)][..], &[Some(256), Some(0)]] {
+        let status = exit_code_of("interactive", statuses, &[]).await;
+        assert_eq!(status, Some(1), "{statuses:?}");
+    }
+    let status = exit_code_of("interactive", &[Some(7), Some(0)], &[]).await;
+    assert_eq!(status, Some(7));
 }

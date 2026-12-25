@@ -204,6 +204,8 @@ impl OutputFormatter {
         let node_str = result.node.to_string();
         let status_symbol = if result.is_success() {
             "✓".green().to_string()
+        } else if result.is_cancelled() {
+            "○".yellow().to_string()
         } else {
             "✗".red().to_string()
         };
@@ -243,6 +245,9 @@ impl OutputFormatter {
                         output.push_str(&Self::format_output_box(&stderr, true));
                     }
                 }
+            }
+            Err(error) if result.is_cancelled() => {
+                output.push_str(&format!("{}\n", error.to_string().yellow()));
             }
             Err(error) => {
                 let error = format_connection_error(error);
@@ -313,8 +318,18 @@ impl OutputFormatter {
     }
 
     pub fn format_summary(total: usize, success: usize, failed: usize) -> String {
+        Self::format_run_summary(total, success, failed, 0)
+    }
+
+    /// [`Self::format_summary`] with the hosts that `--fail-fast` cancelled.
+    pub(crate) fn format_run_summary(
+        total: usize,
+        success: usize,
+        failed: usize,
+        cancelled: usize,
+    ) -> String {
         let total = vec![format!("{} nodes", total.to_string().bold())];
-        Self::format_counts(total, "", success, failed)
+        Self::format_counts(total, "", success, failed, cancelled)
     }
 
     /// [`Self::format_summary`] for `files` that are copied to or from `nodes`.
@@ -330,11 +345,17 @@ impl OutputFormatter {
         }
         let total = [(nodes, "nodes"), (files, "files")]
             .map(|(count, what)| format!("{} {what}", count.to_string().bold()));
-        Self::format_counts(total.into(), "transfers ", success, failed)
+        Self::format_counts(total.into(), "transfers ", success, failed, 0)
     }
 
     /// `what` stands before the words for success and failure.
-    fn format_counts(mut parts: Vec<String>, what: &str, success: usize, failed: usize) -> String {
+    fn format_counts(
+        mut parts: Vec<String>,
+        what: &str,
+        success: usize,
+        failed: usize,
+        cancelled: usize,
+    ) -> String {
         if success > 0 {
             parts.push(format!(
                 "{} {what}{}",
@@ -348,6 +369,14 @@ impl OutputFormatter {
                 "{} {what}{}",
                 failed.to_string().red().bold(),
                 "failed".red()
+            ));
+        }
+
+        if cancelled > 0 {
+            parts.push(format!(
+                "{} {}",
+                cancelled.to_string().yellow().bold(),
+                "cancelled".yellow()
             ));
         }
 

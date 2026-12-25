@@ -136,7 +136,7 @@ impl LineBuffer {
 
     fn print(&self, line: &[u8], output: &mut Vec<u8>) {
         output.extend_from_slice(self.prefix.as_bytes());
-        output.extend_from_slice(String::from_utf8_lossy(line).as_bytes());
+        output.extend_from_slice(line);
         output.push(b'\n');
     }
 }

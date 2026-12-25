@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::diagnosticln as eprintln;
 
-use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
+use super::super::interactive_signal::{interrupt, interrupt_status, interrupted, is_interrupted};
 use super::lines::LineReader;
 use super::prompt::WAIT_FOR_DIRECTORY;
 use super::types::{InteractiveCommand, NodeSession};
@@ -45,6 +45,12 @@ impl InteractiveCommand {
                 // Show what comes soon.
                 let output = tokio::select! {
                     () = interrupted() => break,
+                    () = lines.ctrl_c() => {
+                        // The terminal has shown the key.
+                        crate::outln!("");
+                        lines.handle_ctrl_c(std::slice::from_ref(&session)).await;
+                        continue;
+                    }
                     output = session.read_output() => output?,
                 };
                 if let Some(output) = output {
@@ -77,6 +83,7 @@ impl InteractiveCommand {
                 Ok(line) => line,
                 Err(ReadlineError::Interrupted) => {
                     crate::outln!("^C");
+                    lines.handle_ctrl_c(std::slice::from_ref(&session)).await;
                     continue;
                 }
                 Err(ReadlineError::Eof) => {
@@ -95,6 +102,7 @@ impl InteractiveCommand {
             while session.is_connected {
                 tokio::select! {
                     () = interrupted() => break,
+                    () = lines.leave() => interrupt(),
                     sent = &mut sending => {
                         if let Err(error) = sent {
                             // The shell has ended, which its output tells.

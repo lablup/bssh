@@ -162,7 +162,7 @@ fn with_pipe(server: &Server, hosts: &[(&str, u16)]) -> (Running, ChildStdin) {
 fn a_busy_shell_ends_after_its_input() {
     let server = Server::start(json!({}));
     let hosts = both_names(&server);
-    for (hosts, status) in [(&hosts[..1], 7), (&hosts, 0)] {
+    for hosts in [&hosts[..1], &hosts] {
         for leave in ["", "exit\n"] {
             let (client, mut stdin) = with_pipe(&server, hosts);
             let input = format!("sleep 6; echo d''one; test -n '{leave}' || exit 7\n{leave}");
@@ -171,7 +171,7 @@ fn a_busy_shell_ends_after_its_input() {
             let output = client.finish();
             let shown = String::from_utf8_lossy(&output.stdout);
             assert_eq!(shown.matches("done\n").count(), hosts.len(), "{shown}");
-            let status = if leave.is_empty() { status } else { 0 };
+            let status = if leave.is_empty() { 7 } else { 0 };
             assert_eq!(output.status.code(), Some(status), "{shown}");
         }
     }
@@ -342,6 +342,94 @@ async fn ctrl_c_before_the_session_ends_with_130() {
         let client = interactive_with(&strange, hosts, &options);
         let output = at_terminal(client, vec![type_at("password: ", "\x03")], 130).await;
         assert_eq!(output.matches("password: ").count(), 1, "{output}");
+    }
+}
+
+/// A server that takes the first input, and then none.
+#[derive(Clone)]
+struct Deaf;
+
+impl russh::server::Server for Deaf {
+    type Handler = Self;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        Self
+    }
+}
+
+impl russh::server::Handler for Deaf {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _: russh::ChannelId,
+        _: &[u8],
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
+/// The rest of the line could not be taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_leaves_a_session_whose_shell_takes_no_input() {
+    let algorithm = russh::keys::Algorithm::Ed25519;
+    let mut config = russh::server::Config::default();
+    config.keys = vec![russh::keys::PrivateKey::random(&mut rand::rng(), algorithm).unwrap()];
+    config.window_size = 1000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut server = Deaf;
+        russh::server::Server::run_on_socket(&mut server, config.into(), &listener).await
+    });
+    let hosts = [("127.0.0.1", port), ("localhost", port)];
+    let files = Files::new();
+    // As one paste, which the editor shows at once.
+    let line = format!("\x1b[200~{}\x1b[201~\n", "x".repeat(4000)).leak();
+    for (hosts, options) in [(&hosts[..1], &["-T"][..]), (&hosts, &[])] {
+        let client = interactive_with(&files, hosts, options);
+        let replies = vec![
+            type_at("\x1b[?2004h", line),
+            ("\x1b[?2004l", Reply::Until(Box::new(|| false), "\x03")),
+        ];
+        let output = at_terminal(client, replies, 130).await;
+        assert!(output.contains("does not take the line"), "{output}");
+        assert!(terminal::echoes(&output), "{output}");
+    }
+}
+
+/// The status does not depend on whether the shells end before the client has seen
+/// the end of the input.
+#[test]
+fn a_redirected_input_ends_with_the_status_of_the_first_shell() {
+    let server = Server::start(json!({}));
+    let hosts = both_names(&server);
+    for (input, status) in [("exit 6\n", 6), ("sleep 1; exit 6\n", 6), ("false\n", 1)] {
+        for _ in 0..5 {
+            let (client, mut stdin) = with_pipe(&server, &hosts);
+            stdin.write_all(input.as_bytes()).unwrap();
+            drop(stdin);
+            assert_eq!(client.finish().status.code(), Some(status), "{input}");
+        }
     }
 }
 

@@ -19,58 +19,50 @@ use crate::security::Password;
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::ssh::tokio_client::connect_timeout::{HandshakeLimit, bounded_handshake, bounded_step};
 use crate::ssh::tokio_client::connection::{
-    KnownHostRuntimePolicy, apply_known_hosts_command_order,
+    KnownHostRuntimePolicy, apply_known_hosts_command_order, unknown_address,
 };
 use crate::ssh::tokio_client::host_key_question::{QuestionSlot, with_answers};
 use crate::ssh::tokio_client::{
-    AddressFamily, AuthMethod, Client, ClientHandler, SshConnectionConfig,
+    AddressFamily, AuthMethod, Client, ClientHandler, Error, SshConnectionConfig,
 };
 use anyhow::{Context, Result};
-use std::net::{SocketAddr, ToSocketAddrs};
+use russh::Channel;
+use russh::client::Msg;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::OnceCell;
 use tracing::debug;
 
-/// Resolve `host:port` to the `SocketAddr` handed to [`ClientHandler`].
+/// Open a channel to a host behind `previous`, which looks up its name.
 ///
-/// Hops past the first one connect over an already-open channel, so this
-/// particular address is never dialed: it only supplies host key verification
-/// context and display text. The channel itself is still opened locally
-/// through `open_direct_tcpip_channel_with_family` on the previous hop. When a
-/// family is forced, this function mirrors that preference for the address
-/// recorded in known_hosts diagnostics. If no candidate matches, fall back to
-/// the first resolved address rather than failing here; the channel-open path
-/// is the authoritative family filter for the real connection attempt.
-// `host:port` is deliberately left out of the messages below: every caller
-// already wraps this function with a `.with_context()` that names the host
-// and port, and repeating it here would print the same wording twice in the
-// rendered chain (see issue #238).
-fn resolve_handler_address(
+/// The name is never looked up here, not even for messages or for the check of
+/// the host key: the resolver of this machine may not know it, may give the
+/// address of another host, or tell others that it was asked. So nothing knows the
+/// address, as with `ProxyCommand`. A forced address family only excludes an
+/// address that is given as such, because the request has no field for it.
+async fn open_channel_behind(
+    previous: &Client,
     host: &str,
     port: u16,
     address_family: AddressFamily,
-) -> Result<SocketAddr> {
-    let candidates: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
-
-    if address_family.is_forced()
-        && let Some(addr) = address_family.first_match(&candidates)
-    {
-        return Ok(addr);
+) -> Result<Channel<Msg>, Error> {
+    if address_family.is_forced() {
+        match host.parse().map(|address| SocketAddr::new(address, port)) {
+            Ok(address) if !address_family.matches(&address) => {
+                return Err(Error::NoAddressForFamily {
+                    host: host.to_string(),
+                    family: address_family,
+                });
+            }
+            Ok(_) => {}
+            Err(_) => debug!(
+                "The host before {host} looks up its address, which may not be an {address_family} one"
+            ),
+        }
     }
-
-    if address_family.is_forced() && !candidates.is_empty() {
-        debug!(
-            "No {address_family} address resolved for {host}:{port}; using {} for host key context",
-            candidates[0]
-        );
-    }
-
-    candidates
-        .into_iter()
-        .next()
-        .context("No addresses resolved")
+    previous.open_direct_tcpip_channel((host, port), None).await
 }
 
 /// Connect to a jump host through a previous SSH connection
@@ -144,9 +136,10 @@ async fn open_jump_host(
         &jump_host.host,
         jump_host.effective_port(),
         "jump-host channel open",
-        previous_client.open_direct_tcpip_channel_with_family(
-            (jump_host.host.as_str(), jump_host.effective_port()),
-            None,
+        open_channel_behind(
+            previous_client,
+            &jump_host.host,
+            jump_host.effective_port(),
             ssh_connection_config.address_family,
         ),
     )
@@ -199,24 +192,7 @@ async fn open_jump_host(
     }
     let config = Arc::new(config);
 
-    // Create a simple handler for the connection. The address is used for
-    // host key verification context and display, not to open a socket: this
-    // hop rides the direct-tcpip channel opened above. Picking a candidate of
-    // the forced family keeps known_hosts diagnostics consistent with the
-    // family the user asked for.
-    let socket_addr = resolve_handler_address(
-        &jump_host.host,
-        jump_host.effective_port(),
-        ssh_connection_config.address_family,
-    )
-    .with_context(|| {
-        format!(
-            "Failed to resolve jump host address: {}:{}",
-            jump_host.host,
-            jump_host.effective_port()
-        )
-    })?;
-
+    let socket_addr = unknown_address(jump_host.effective_port());
     let handler =
         ClientHandler::new_with_policy(jump_host.host.clone(), socket_addr, check_method, policy)
             .with_question_slot(question)
@@ -353,9 +329,10 @@ async fn open_destination(
         destination_host,
         destination_port,
         "destination channel open",
-        jump_client.open_direct_tcpip_channel_with_family(
-            (destination_host, destination_port),
-            None,
+        open_channel_behind(
+            jump_client,
+            destination_host,
+            destination_port,
             ssh_connection_config.address_family,
         ),
     )
@@ -399,18 +376,7 @@ async fn open_destination(
     }
     let config = Arc::new(config);
 
-    // As in `connect_through_tunnel`, this address only supplies host key
-    // verification context and display text for a connection that rides an
-    // existing channel.
-    let socket_addr = resolve_handler_address(
-        destination_host,
-        destination_port,
-        ssh_connection_config.address_family,
-    )
-    .with_context(|| {
-        format!("Failed to resolve destination address: {destination_host}:{destination_port}")
-    })?;
-
+    let socket_addr = unknown_address(destination_port);
     let handler = ClientHandler::new_with_policy(
         destination_host.to_string(),
         socket_addr,
@@ -485,65 +451,4 @@ async fn open_destination(
         .await?;
 
     Ok(client)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A forced family that matches a candidate must be the one recorded for
-    /// host key verification, instead of an unconditional first-resolved pick.
-    #[test]
-    fn handler_address_prefers_the_forced_family() {
-        let addr =
-            resolve_handler_address("::1", 2222, AddressFamily::V6).expect("IPv6 literal resolves");
-        assert!(addr.is_ipv6());
-        assert_eq!(addr.port(), 2222);
-
-        let addr = resolve_handler_address("127.0.0.1", 2222, AddressFamily::V4)
-            .expect("IPv4 literal resolves");
-        assert!(addr.is_ipv4());
-    }
-
-    /// A hop with no candidate of the forced family must still produce an
-    /// address (these hops never dial it), not panic and not fail the
-    /// connection that the remote sshd is going to make anyway.
-    #[test]
-    fn handler_address_falls_back_when_no_candidate_matches() {
-        let addr = resolve_handler_address("127.0.0.1", 22, AddressFamily::V6)
-            .expect("must fall back rather than fail");
-        assert!(addr.is_ipv4(), "expected the IPv4 fallback, got {addr}");
-
-        let addr = resolve_handler_address("::1", 22, AddressFamily::V4)
-            .expect("must fall back rather than fail");
-        assert!(addr.is_ipv6(), "expected the IPv6 fallback, got {addr}");
-    }
-
-    #[test]
-    fn handler_address_is_unchanged_when_no_family_is_forced() {
-        let addr = resolve_handler_address("127.0.0.1", 22, AddressFamily::Any)
-            .expect("IPv4 literal resolves");
-        assert_eq!(addr.to_string(), "127.0.0.1:22");
-    }
-
-    /// Regression coverage ensures that `resolve_handler_address`'s own error does not
-    /// restate `host:port`, since every call site already wraps it with a
-    /// `.with_context()` that names the host and port.
-    #[test]
-    fn handler_address_failure_does_not_duplicate_host_port_in_the_chain() {
-        let host = "no-such-host.bssh-test.invalid";
-        let port = 22;
-
-        let err = resolve_handler_address(host, port, AddressFamily::Any)
-            .with_context(|| format!("Failed to resolve jump host address: {host}:{port}"))
-            .expect_err("a reserved .invalid hostname must not resolve");
-
-        let rendered = format!("{err:#}");
-        let needle = format!("{host}:{port}");
-        assert_eq!(
-            rendered.matches(needle.as_str()).count(),
-            1,
-            "host:port should appear exactly once in the rendered chain, got: {rendered}"
-        );
-    }
 }

@@ -33,6 +33,7 @@ pub(crate) use mode::{ENDING, SignalWatch};
 use session::InputPause;
 
 mod mode;
+pub(crate) mod regular_mode;
 pub(crate) mod session;
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);

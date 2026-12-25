@@ -1131,6 +1131,8 @@ mod unix {
         )];
         if let Some(local_address) = info.local_address {
             lines.push(format!("  tcp {local_address} -> {}", info.remote_address));
+        } else if info.remote_address.ip().is_unspecified() {
+            lines.push("  through ProxyCommand or a jump host".to_string());
         } else {
             lines.push(format!("  tcp -> {}", info.remote_address));
         }

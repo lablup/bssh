@@ -7,22 +7,17 @@
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::CString;
     use std::fs::{self, Metadata};
     use std::io;
-    use std::mem::MaybeUninit;
-    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
-    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
     use tokio::net::{UnixListener, UnixStream};
 
     use super::super::validate_control_socket_path;
+    use crate::utils::socket_file::RemovalAtExit;
     use crate::utils::tty::ENDING;
 
     #[derive(Debug)]
@@ -69,112 +64,6 @@ mod unix {
                     && metadata.dev() == self.device
                     && metadata.ino() == self.inode
             })
-        }
-    }
-
-    /// Removes a socket also when `exit` or a signal ends the process, which drops
-    /// nothing. Works for one socket at a time, until this is dropped.
-    #[derive(Debug)]
-    struct RemovalAtExit(&'static LastSocket);
-
-    impl RemovalAtExit {
-        fn new(paths: [&Path; 2], socket: &Metadata) -> io::Result<Self> {
-            static REGISTER: Once = Once::new();
-
-            let [first, second] = paths.map(|path| CString::new(path.as_os_str().as_bytes()));
-            // It is never freed, because a signal may come while it is in use.
-            let last: &'static LastSocket = Box::leak(Box::new(LastSocket {
-                paths: [first?, second?],
-                device: socket.dev(),
-                inode: socket.ino(),
-                process: std::process::id(),
-            }));
-            LAST_SOCKET.store(std::ptr::from_ref(last).cast_mut(), Ordering::SeqCst);
-            let removal = Self(last);
-            // SAFETY: the callback is a plain function that does not unwind.
-            // Without it a failed registration only leaves the socket behind.
-            REGISTER.call_once(|| unsafe {
-                libc::atexit(remove_last_socket);
-            });
-            for signal in ENDING {
-                let action = SigAction::new(
-                    SigHandler::Handler(end_without_socket),
-                    SaFlags::empty(),
-                    SigSet::empty(),
-                );
-                // What a session or a prompt installs comes before this and goes
-                // away again. What was ignored stays ignored.
-                // SAFETY: the handler is async-signal-safe.
-                unsafe {
-                    let previous = sigaction(signal, &action)?;
-                    if !matches!(previous.handler(), SigHandler::SigDfl) {
-                        sigaction(signal, &previous)?;
-                    }
-                }
-            }
-            Ok(removal)
-        }
-    }
-
-    impl Drop for RemovalAtExit {
-        fn drop(&mut self) {
-            // Another socket may get the number of this one.
-            let _ = LAST_SOCKET.compare_exchange(
-                std::ptr::from_ref(self.0).cast_mut(),
-                std::ptr::null_mut(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-        }
-    }
-
-    /// What [`RemovalAtExit`] removes, for a signal handler.
-    #[derive(Debug)]
-    struct LastSocket {
-        /// The control path, and the name that the socket has before.
-        paths: [CString; 2],
-        device: u64,
-        inode: u64,
-        /// A new child process has the handlers of its parent for a moment.
-        process: u32,
-    }
-
-    static LAST_SOCKET: AtomicPtr<LastSocket> = AtomicPtr::new(std::ptr::null_mut());
-
-    /// Removes what [`RemovalAtExit`] stands for, if this process has a socket. For
-    /// code that ends the process with the default action of a signal. Only uses
-    /// calls that a signal handler may use.
-    #[allow(clippy::unnecessary_cast)]
-    pub(crate) extern "C" fn remove_last_socket() {
-        // SAFETY: the pointer is null or stays valid for the whole process.
-        // lstat(2) fills `status` if it succeeds, and the paths end with a null.
-        unsafe {
-            let Some(socket) = LAST_SOCKET.load(Ordering::SeqCst).as_ref() else {
-                return;
-            };
-            if libc::getpid() as u32 != socket.process {
-                return;
-            }
-            for path in &socket.paths {
-                let mut status = MaybeUninit::<libc::stat>::uninit();
-                if libc::lstat(path.as_ptr(), status.as_mut_ptr()) != 0 {
-                    continue;
-                }
-                let status = status.assume_init();
-                if status.st_dev as u64 == socket.device && status.st_ino as u64 == socket.inode {
-                    libc::unlink(path.as_ptr());
-                }
-            }
-        }
-    }
-
-    extern "C" fn end_without_socket(number: libc::c_int) {
-        remove_last_socket();
-        // SAFETY: both calls may be used here. The signal takes effect when this
-        // handler returns.
-        unsafe {
-            libc::signal(number, libc::SIG_DFL);
-            libc::raise(number);
         }
     }
 
@@ -349,7 +238,7 @@ mod unix {
                 .context("Could not restrict control socket permissions")?;
             // Before anybody can see it, because a signal may come at any time.
             let removal = fs::symlink_metadata(&temporary)
-                .and_then(|metadata| RemovalAtExit::new([path, &temporary], &metadata))
+                .and_then(|metadata| RemovalAtExit::new(&[path, &temporary], &metadata, &ENDING))
                 .context("Could not prepare the removal of the control socket")?;
             fs::hard_link(&temporary, path).with_context(|| {
                 format!(
@@ -378,9 +267,6 @@ mod unix {
         .context("Could not allocate a temporary control socket")
     }
 }
-
-#[cfg(unix)]
-pub(crate) use unix::remove_last_socket;
 #[cfg(unix)]
 pub use unix::{
     ControlPathState, ControlSocketGuard, bind_control_socket, connect_control_socket,

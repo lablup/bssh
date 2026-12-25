@@ -116,6 +116,7 @@ impl NodeSession {
         node: Node,
         client: Client,
         channel: Channel<Msg>,
+        directory: Directory,
         agent_forwarding_lease: Option<AgentForwardingLease>,
     ) -> Self {
         Self {
@@ -123,7 +124,7 @@ impl NodeSession {
             client,
             channel,
             _agent_forwarding_lease: agent_forwarding_lease,
-            directory: Directory::default(),
+            directory,
             is_connected: true,
             is_active: true,
             lines: LineBuffer::new(String::new(), Instant::now()),
@@ -190,6 +191,19 @@ impl NodeSession {
         self.exit_status.map_or(SSH_FAILURE, |status| {
             i32::try_from(status).unwrap_or(SSH_FAILURE)
         })
+    }
+
+    /// End what the remote shell runs. The signal goes to its process group, so the
+    /// shell ends as well, unless it handles the signal.
+    ///
+    /// Nothing is typed to prevent that: what reads the input may be a program that
+    /// is no shell. A shell that goes on would also run the rest of the line.
+    pub async fn interrupt(&self) {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let signal = self.channel.signal(russh::Sig::INT);
+        if !matches!(tokio::time::timeout(LIMIT, signal).await, Ok(Ok(()))) {
+            tracing::debug!("Cannot interrupt {}", self.node);
+        }
     }
 
     /// The user sends no more. The remote shell has no terminal in this mode, so

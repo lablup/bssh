@@ -19,7 +19,7 @@ use bssh::{
     cli::{Cli, Commands},
     commands::{
         download::download_file,
-        exec::{ExecuteCommandParams, execute_command},
+        exec::{ExecuteCommandParams, execute_command, keep_failure},
         interactive::InteractiveCommand,
         list::list_clusters,
         network_ping::network_ping_nodes,
@@ -32,7 +32,8 @@ use bssh::{
     pty::PtyConfig,
     security::{Password, get_password, get_sudo_password},
     ssh::{
-        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient, TimeLimit,
+        CliTtyMode, LEFT_SESSION_STATUS, SessionPolicy, SessionRequest, SshClient,
+        TIMED_OUT_STATUS, TimeLimit, TimedOut,
         client::ConnectionConfig,
         control::{
             AttachOutcome, ControlCommand, ControlPathContext, ControlPathState, ControlPolicy,
@@ -51,8 +52,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::error::Elapsed;
-
 use super::background::{BackgroundEvent, BackgroundWorker, KeptOutput};
 #[cfg(target_os = "macos")]
 use super::initialization::determine_use_keychain;
@@ -66,9 +65,6 @@ const EXIT_SUCCESS: i32 = 0;
 /// What OpenSSH ends with after an error of its own, and if the user left the
 /// session or lost the connection.
 const SSH_CLIENT_FAILURE: i32 = 255;
-
-/// For a command that has reached its time limit.
-const EXIT_FAILURE: i32 = 1;
 
 /// Build an SSH connection config resolver with keepalive, compression, and
 /// address family settings.
@@ -535,7 +531,7 @@ async fn prepare_existing_master(
 }
 
 /// Returns the exit status, or `None` if the user left the session. The error is
-/// [`Elapsed`] if it took longer than `limit`.
+/// [`TimedOut`] if it took longer than `limit`.
 async fn execute_initial_control_session(
     client: &bssh::ssh::tokio_client::Client,
     policy: &SessionPolicy,
@@ -782,12 +778,12 @@ async fn handle_control_master(
             return Ok(SSH_CLIENT_FAILURE);
         }
         // Others that share the connection go on, as after any other end.
-        Err(error) if error.is::<Elapsed>() => {
+        Err(error) if TimedOut::is_cause_of(&error) => {
             eprintln!("Error: {error:#}");
             master
                 .finish_after_initial(control.policy.persist, false)
                 .await?;
-            return Ok(EXIT_FAILURE);
+            return Ok(TIMED_OUT_STATUS.into());
         }
         Err(error) => {
             if let Err(shutdown_error) = master.shutdown_immediately().await {
@@ -1055,10 +1051,27 @@ pub async fn dispatch_command_with_background(
     let is_auto_exec = cli.should_auto_exec();
     let needs_command = (cli.command.is_none() || is_auto_exec) && !cli.is_ssh_mode();
 
-    if command.is_empty() && needs_command && !cli.force_tty {
-        anyhow::bail!(
-            "No command specified. Please provide a command to execute.\n\
-            Example: bssh -H host1,host2 'ls -la'"
+    if command.is_empty() && needs_command && cli.tty_requests == 0 {
+        let has_command = |node: &Node| ctx.ssh_config.find_node_config(node).has_remote_command();
+        let missing = ctx.nodes.iter().find(|node| !has_command(node));
+        match missing {
+            Some(node) if ctx.nodes.iter().any(has_command) => anyhow::bail!(
+                "No command specified, and ssh_config has no RemoteCommand for {}",
+                node.original_host
+            ),
+            None if !ctx.nodes.is_empty() => {}
+            _ => anyhow::bail!(
+                "No command specified. Please provide a command to execute.\n\
+                Example: bssh -H host1,host2 'ls -la'"
+            ),
+        }
+    }
+    tell_about_missing_terminal(cli, ctx);
+
+    if cli.fail_fast && cli.command.is_some() && !is_auto_exec {
+        eprintln!(
+            "Warning: --fail-fast has no effect for the `{}` subcommand and will be ignored",
+            subcommand_name(&cli.command)
         );
     }
 
@@ -1423,15 +1436,21 @@ async fn handle_interactive_command(
         ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
     );
 
+    let forces_pty = match cli_tty_mode(cli) {
+        CliTtyMode::Force => true,
+        CliTtyMode::Request => std::io::stdin().is_terminal(),
+        CliTtyMode::Default | CliTtyMode::Disable => false,
+    };
+
     // Create PTY configuration
     let pty_config = PtyConfig {
-        force_pty: cli.force_tty,
+        force_pty: forces_pty,
         disable_pty: cli.no_tty,
         term_type: terminal_name(),
         ..Default::default()
     };
 
-    let use_pty = if cli.force_tty {
+    let use_pty = if forces_pty {
         Some(true)
     } else if cli.no_tty {
         Some(false)
@@ -1496,7 +1515,7 @@ async fn handle_interactive_command(
     bssh::outln!("Duration: {}", format_duration(result.duration));
     bssh::outln!("Commands executed: {}", result.commands_executed);
     bssh::outln!("Nodes connected: {}", result.nodes_connected);
-    Ok(shell_exit_code(result.exit_status))
+    Ok(keep_failure(shell_exit_code(result.exit_status)))
 }
 
 /// The exit code for a remote shell. One without a status has lost its connection,
@@ -1516,12 +1535,51 @@ fn terminal_name() -> String {
 }
 
 fn cli_tty_mode(cli: &Cli) -> CliTtyMode {
-    if cli.force_tty {
-        CliTtyMode::Force
-    } else if cli.no_tty {
-        CliTtyMode::Disable
-    } else {
-        CliTtyMode::Default
+    match cli.tty_requests {
+        _ if cli.no_tty => CliTtyMode::Disable,
+        0 => CliTtyMode::Default,
+        1 => CliTtyMode::Request,
+        _ => CliTtyMode::Force,
+    }
+}
+
+/// Whether nothing but errors and the output of the hosts is wanted.
+fn is_quiet(cli: &Cli, ctx: &AppContext) -> bool {
+    cli.quiet
+        || (!ctx.nodes.is_empty()
+            && ctx
+                .nodes
+                .iter()
+                .all(|node| ctx.ssh_config.find_node_config(node).is_quiet()))
+}
+
+/// Say once that the terminal that the user asked for needs one here, as `ssh` does.
+fn tell_about_missing_terminal(cli: &Cli, ctx: &AppContext) {
+    let runs_session = matches!(cli.command, None | Some(Commands::Interactive { .. }))
+        && !cli.no_remote_command
+        && cli.stdio_forward.is_none()
+        // sudo gets one all the same.
+        && !cli.sudo_password;
+    if !runs_session || cli.quiet {
+        return;
+    }
+    let tty_mode = cli_tty_mode(cli);
+    let is_terminal = std::io::stdin().is_terminal();
+    let lacks_terminal = ctx.nodes.iter().any(|node| {
+        let config = ctx.ssh_config.find_node_config(node);
+        let is_asked = match tty_mode {
+            CliTtyMode::Request => true,
+            CliTtyMode::Default => config
+                .request_tty
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("yes")),
+            CliTtyMode::Force | CliTtyMode::Disable => false,
+        };
+        let has_input = is_terminal && !config.stdin_null.unwrap_or(false);
+        is_asked && !has_input && !config.hides_info()
+    });
+    if lacks_terminal {
+        eprintln!("Pseudo-terminal will not be allocated because stdin is not a terminal.");
     }
 }
 
@@ -1751,6 +1809,8 @@ async fn handle_exec_command(
             output_dir: cli.output_dir.as_deref(),
             stream: cli.stream,
             no_prefix: cli.no_prefix,
+            quiet: is_quiet(cli, ctx),
+            pdsh: cli.pdsh_compat,
             byte_transparent: cli.is_ssh_mode(),
             timeout,
             connect_timeout: cli.connect_timeout,

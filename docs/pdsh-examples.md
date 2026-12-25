@@ -27,9 +27,9 @@ selection.
 pdsh -w host1,host2,host3 "uptime"
 
 # Output:
-# [host1]  10:30:45 up 5 days,  2:14,  1 user,  load average: 0.15, 0.12, 0.09
-# [host2]  10:30:45 up 3 days,  4:22,  2 users,  load average: 0.23, 0.19, 0.17
-# [host3]  10:30:45 up 7 days,  1:45,  1 user,  load average: 0.08, 0.11, 0.10
+# host1:  10:30:45 up 5 days,  2:14,  1 user,  load average: 0.15, 0.12, 0.09
+# host2:  10:30:45 up 3 days,  4:22,  2 users,  load average: 0.23, 0.19, 0.17
+# host3:  10:30:45 up 7 days,  1:45,  1 user,  load average: 0.08, 0.11, 0.10
 ```
 
 ### Using Hostlist Expressions
@@ -39,11 +39,11 @@ pdsh -w host1,host2,host3 "uptime"
 pdsh -w node[1-5] "hostname"
 
 # Output:
-# [node1] node1
-# [node2] node2
-# [node3] node3
-# [node4] node4
-# [node5] node5
+# node1: node1
+# node2: node2
+# node3: node3
+# node4: node4
+# node5: node5
 
 # Zero-padded ranges
 pdsh -w server[01-10] "hostname"
