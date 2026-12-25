@@ -3934,6 +3934,7 @@ impl ClientHandler {
             fingerprint: &presented.fingerprint,
             key_base64: &presented.key_base64,
             key_type: &presented.key_type,
+            agent: &self.policy.identity_agent,
         };
         super::known_hosts_command::run_known_hosts_command(command, &context)
             .await
@@ -4124,6 +4125,7 @@ pub(crate) async fn apply_known_hosts_command_order(
             fingerprint: "NONE",
             key_base64: "NONE",
             key_type: "NONE",
+            agent: &policy.identity_agent,
         };
         command_output =
             Some(super::known_hosts_command::run_known_hosts_command(command, &context).await?);

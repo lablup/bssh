@@ -19,6 +19,7 @@ use std::{io, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
 use super::Error;
+use crate::ssh::ssh_config::IdentityAgent;
 use crate::ssh::tokens::{canonical_host, connection_hash};
 use crate::utils::descriptors::only_standard_streams;
 
@@ -46,6 +47,8 @@ pub(crate) struct KnownHostsCommandContext<'a> {
     pub fingerprint: &'a str,
     pub key_base64: &'a str,
     pub key_type: &'a str,
+    /// The command gets the agent of the login, as in OpenSSH.
+    pub agent: &'a IdentityAgent,
 }
 
 fn expand_arguments(
@@ -172,6 +175,7 @@ pub(crate) async fn run_known_hosts_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    context.agent.set_for(&mut command);
     only_standard_streams(command.as_std_mut());
     let mut child = command
         .spawn()
@@ -298,6 +302,7 @@ mod tests {
             fingerprint: "SHA256:abc",
             key_base64: "AAAAkey",
             key_type: "ssh-ed25519",
+            agent: &IdentityAgent::Environment,
         }
     }
 
