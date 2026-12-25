@@ -98,9 +98,11 @@ async fn runs_without_the_tui_show_the_log_on_a_terminal() {
 /// These end only with a signal.
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_until_a_signal_show_the_log_on_a_terminal() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = listener.local_addr().unwrap().to_string();
     for args in [
         &["-vv", "-N", "a"][..],
-        &["-vv", "-W", "localhost:1", "a"],
+        &["-vv", "-W", &silent, "a"],
         &["-vv", "-H", "a", "interactive"],
     ] {
         let (work, logs) = two_hosts(TestServer::default()).await;
