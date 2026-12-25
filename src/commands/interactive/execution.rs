@@ -41,9 +41,9 @@ impl InteractiveCommand {
         // bssh interactive sessions retain their traditional line UI fallback.
         // The keys can go to one remote shell only, so several hosts always get
         // whole lines.
-        let has_one_host = self.single_node || self.nodes.len() == 1;
-        self.single_node = has_one_host;
-        if has_one_host && self.should_use_raw_session()? {
+        let has_remote_prompt = self.has_remote_prompt()?;
+        self.single_node |= self.nodes.len() == 1;
+        if has_remote_prompt {
             self.execute_with_pty().await
         } else {
             // Use traditional rustyline-based interactive mode (existing implementation)
@@ -125,6 +125,7 @@ impl InteractiveCommand {
     /// Execute traditional interactive session (existing implementation)
     pub(super) async fn execute_traditional(self) -> Result<InteractiveResult> {
         let start_time = std::time::Instant::now();
+        self.warn_unknown_colors();
 
         // Determine which nodes to connect to
         let mut nodes_to_connect = self.select_nodes_to_connect()?;

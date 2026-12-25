@@ -585,24 +585,21 @@ pub enum Commands {
 
         #[arg(
             long,
-            default_value = "true",
             help = "Multiplex input across all nodes (default behavior, overrides config)"
         )]
         multiplex: bool,
 
         #[arg(
             long,
-            default_value = "[{node}:{user}@{host}:{pwd}]$ ",
-            help = "Custom prompt format with variables: {node}, {user}, {host}, {pwd} (overrides config)"
+            help = "Custom prompt format with variables: {node}, {user}, {host}, {pwd} (overrides config)\nWith one host at a terminal, the remote shell shows its own prompt"
         )]
-        prompt_format: String,
+        prompt_format: Option<String>,
 
         #[arg(
             long,
-            default_value = "~/.bssh_history",
-            help = "History file path for command history (overrides config)"
+            help = "History file path for command history (overrides config) [default: ~/.bssh_history]"
         )]
-        history_file: PathBuf,
+        history_file: Option<PathBuf>,
 
         #[arg(
             long,

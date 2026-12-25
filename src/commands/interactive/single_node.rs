@@ -16,11 +16,13 @@
 
 use anyhow::Result;
 use rustyline::error::ReadlineError;
+use tokio::time::Instant;
 
 use crate::diagnosticln as eprintln;
 
 use super::super::interactive_signal::{interrupt_status, interrupted, is_interrupted};
 use super::lines::LineReader;
+use super::prompt::WAIT_FOR_DIRECTORY;
 use super::types::{InteractiveCommand, NodeSession};
 
 impl InteractiveCommand {
@@ -36,6 +38,7 @@ impl InteractiveCommand {
         crate::outln!("Interactive session started. Type 'exit' or press Ctrl+D to quit.");
         crate::outln!("");
 
+        let start = Instant::now();
         while session.is_connected && !is_interrupted() {
             if lines.is_before_prompt() {
                 // Show what comes soon.
@@ -50,8 +53,12 @@ impl InteractiveCommand {
                 if !session.is_connected {
                     break;
                 }
+                // For the prompt.
+                if session.directory.is_awaited() && start.elapsed() < WAIT_FOR_DIRECTORY {
+                    continue;
+                }
             }
-            let prompt = self.format_prompt(&session.node, &session.working_dir);
+            let prompt = self.prompt_of([&session]);
             let line = tokio::select! {
                 () = interrupted() => break,
                 output = async {
@@ -81,12 +88,8 @@ impl InteractiveCommand {
                 }
             };
             let is_exit = line.trim() == "exit";
-            let command = if line.trim().starts_with("cd ") {
-                // Show where that has led to.
-                format!("{line}\npwd")
-            } else {
-                line.clone()
-            };
+            // Show where a `cd` has led to.
+            let command = session.directory.follow(&line);
             let mut sending = std::pin::pin!(session.send(&command));
             while session.is_connected {
                 tokio::select! {

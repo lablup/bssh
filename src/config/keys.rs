@@ -54,14 +54,14 @@ const INTERACTIVE: &[&str] = &[
     "prompt_format",
     "history_file",
     "colors",
-    "keybindings",
     "broadcast_prefix",
     "node_switch_prefix",
     "show_timestamps",
     "work_dir",
 ];
 
-const KEYBINDINGS: &[&str] = &["switch_node", "broadcast_toggle", "quit", "clear_screen"];
+/// Keys of [`INTERACTIVE`] in files for older versions, which never used them.
+const WITHOUT_EFFECT: &[&str] = &["keybindings"];
 
 /// The structure of a YAML document, without its scalars.
 pub(super) enum Structure {
@@ -132,6 +132,19 @@ impl Structure {
         (count > 0).then(|| listed.join("; "))
     }
 
+    /// A list of all keys that bssh knows and does not use.
+    pub(super) fn describe_keys_without_effect(&self) -> Option<String> {
+        let mut unknown = Unknown::default();
+        unknown.check_top_level(self);
+        let mut listed = unknown.without_effect;
+        let count = listed.len();
+        listed.truncate(MAX_LISTED);
+        if count > MAX_LISTED {
+            listed.push(format!("and {} more", count - MAX_LISTED));
+        }
+        (count > 0).then(|| listed.join("; "))
+    }
+
     fn entries(&self) -> &[(Key, Structure)] {
         match self {
             Self::Map(entries) => entries,
@@ -146,6 +159,8 @@ struct Unknown {
     found: HashSet<(String, u64)>,
     /// Descriptions of the first ones.
     listed: Vec<String>,
+    /// Descriptions of the known keys that do nothing.
+    without_effect: Vec<String>,
 }
 
 impl Unknown {
@@ -206,10 +221,17 @@ impl Unknown {
     }
 
     fn check_interactive(&mut self, path: &str, value: &Structure) {
-        self.check_plain(path, value, INTERACTIVE);
         for (key, value) in value.entries() {
-            if key.name == "keybindings" {
-                self.check_plain(&format!("{path}.keybindings"), value, KEYBINDINGS);
+            if !WITHOUT_EFFECT.contains(&key.name.as_str()) {
+                if !INTERACTIVE.contains(&key.name.as_str()) {
+                    self.add(path, key, INTERACTIVE.iter());
+                }
+            } else if !matches!(value, Structure::Null) {
+                self.without_effect.push(format!(
+                    "{} (line {})",
+                    escape_field(&format!("{path}.{}", key.name)),
+                    key.line
+                ));
             }
         }
     }
@@ -376,8 +398,7 @@ impl<'de> Visitor<'de> for KeyVisitor {
 mod tests {
     use super::*;
     use crate::config::{
-        Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, JumpHostConfig, KeyBindings,
-        NodeConfig,
+        Cluster, ClusterDefaults, Config, Defaults, InteractiveConfig, JumpHostConfig, NodeConfig,
     };
     use std::collections::BTreeSet;
 
@@ -399,7 +420,6 @@ mod tests {
         assert_eq!(keys_of(Config::default()), set(&[TOP_LEVEL]));
         assert_eq!(keys_of(Defaults::default()), set(&[DEFAULTS]));
         assert_eq!(keys_of(InteractiveConfig::default()), set(&[INTERACTIVE]));
-        assert_eq!(keys_of(KeyBindings::default()), set(&[KEYBINDINGS]));
         let cluster = Cluster {
             nodes: Vec::new(),
             defaults: ClusterDefaults::default(),

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Duration, Instant};
 
+use super::prompt::Directory;
 use crate::config::{Config, InteractiveConfig};
 use crate::executor::LineBuffer;
 use crate::node::Node;
@@ -43,6 +44,7 @@ pub const NODES_TO_SHOW_IN_COMPACT: usize = 3;
 pub struct InteractiveCommand {
     pub single_node: bool,
     pub multiplex: bool,
+    /// Empty for the built-in prompt.
     pub prompt_format: String,
     pub history_file: PathBuf,
     pub work_dir: Option<String>,
@@ -98,7 +100,8 @@ pub(super) struct NodeSession {
     pub client: Client,
     pub channel: Channel<Msg>,
     _agent_forwarding_lease: Option<AgentForwardingLease>,
-    pub working_dir: String,
+    /// The directory of the shell, as far as it has told it.
+    pub directory: Directory,
     pub is_connected: bool,
     pub is_active: bool, // Whether this node is currently active for commands
     /// Puts the lines of the output together.
@@ -113,7 +116,6 @@ impl NodeSession {
         node: Node,
         client: Client,
         channel: Channel<Msg>,
-        working_dir: String,
         agent_forwarding_lease: Option<AgentForwardingLease>,
     ) -> Self {
         Self {
@@ -121,7 +123,7 @@ impl NodeSession {
             client,
             channel,
             _agent_forwarding_lease: agent_forwarding_lease,
-            working_dir,
+            directory: Directory::default(),
             is_connected: true,
             is_active: true,
             lines: LineBuffer::new(String::new(), Instant::now()),
@@ -168,6 +170,9 @@ impl NodeSession {
             return Ok(None);
         };
         self.is_connected = output.is_some();
+        if let Some(output) = &output {
+            self.directory.look_at(output);
+        }
         Ok(output)
     }
 

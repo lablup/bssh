@@ -59,6 +59,7 @@ pub mod connection;
 mod execution;
 mod lines;
 mod multiplex;
+mod prompt;
 mod single_node;
 mod types;
 mod utils;

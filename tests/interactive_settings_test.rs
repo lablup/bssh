@@ -1,0 +1,241 @@
+// Copyright 2025 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The settings of `bssh interactive`: options, the file, and the block of a
+//! cluster in it, in this order.
+
+#![cfg(unix)]
+
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+#[allow(dead_code)]
+#[path = "common/bssh_server.rs"]
+mod bssh_server;
+#[path = "common/terminal.rs"]
+mod terminal;
+#[path = "common/unused_port.rs"]
+mod unused_port;
+
+use bssh_server::{Server, USER, run};
+use terminal::{RUN_CLIENT, Reply, Workspace};
+
+/// The values of `--help`, which are not in effect if the file has others.
+const BUILT_IN_PROMPT: &str = "[{node}:{user}@{host}:{pwd}]$ ";
+
+/// `bssh interactive` with the cluster `web`, which is `count` names of the
+/// server.
+fn interactive(
+    server: &Server,
+    count: usize,
+    of_file: Value,
+    of_cluster: Value,
+    options: &[&str],
+) -> Command {
+    let port = server.address.port();
+    let nodes: Vec<_> = ["127.0.0.1", "localhost"][..count]
+        .iter()
+        .map(|host| format!("{USER}@{host}:{port}"))
+        .collect();
+    let config = json!({
+        "interactive": of_file,
+        "clusters": { "web": { "nodes": nodes, "interactive": of_cluster } },
+    });
+    server.files.write("bssh.yaml", &config.to_string());
+    let known_hosts = format!("UserKnownHostsFile={}", server.files.text("known_hosts"));
+    let mut bssh = Command::new(env!("CARGO_BIN_EXE_bssh"));
+    server.files.isolate(&mut bssh);
+    bssh.env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .args(["-F", "/dev/null", "-o", &known_hosts, "--config"])
+        .arg(server.files.path("bssh.yaml"))
+        .args(["-o", "StrictHostKeyChecking=no", "-i"])
+        .arg(server.files.path("id"))
+        .args(["--cluster", "web", "interactive"])
+        .args(options);
+    bssh
+}
+
+/// Run at a terminal, and return everything shown.
+async fn at_terminal(client: Command, replies: Vec<(&'static str, Reply)>) -> String {
+    let output = Workspace::new()
+        .run_program_in_shell(RUN_CLIENT, client, replies)
+        .await;
+    assert!(output.contains("status=0\r\n"), "{output}");
+    output
+}
+
+fn type_at(question: &'static str, reply: &'static str) -> (&'static str, Reply) {
+    (question, Reply::Type(reply))
+}
+
+#[test]
+fn the_default_mode_is_that_of_the_file_until_an_option_names_one() {
+    let server = Server::start(json!({}));
+    let single = json!({ "default_mode": "single_node" });
+    let multiplex = json!({ "default_mode": "multiplex" });
+    for (of_file, of_cluster, options, is_single) in [
+        (json!({}), json!({}), &[][..], false),
+        (single.clone(), json!({}), &[], true),
+        (json!({}), single.clone(), &[], true),
+        (single.clone(), json!({ "work_dir": "/" }), &[], true),
+        (single.clone(), multiplex.clone(), &[], false),
+        (single, json!({}), &["--multiplex"], false),
+        (multiplex, json!({}), &["--single-node"], true),
+    ] {
+        let description = format!("{of_file} {of_cluster} {options:?}");
+        let client = interactive(&server, 2, of_file, of_cluster, options);
+        let (_, stdout, stderr) = run(client);
+        let shown = format!("{description}: {stdout}{stderr}");
+        assert_eq!(stdout.contains("Select node (1-2)"), is_single, "{shown}");
+        assert_eq!(
+            stdout.contains("multiplex mode started"),
+            !is_single,
+            "{shown}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prompt_has_the_format_of_the_option_or_the_file() {
+    let server = Server::start(json!({}));
+    let home = server.files.path("home").canonicalize().unwrap();
+    let home = home.display();
+    let of_file = json!({ "prompt_format": "global {host}> ", "work_dir": "/" });
+    for (of_cluster, options, expected) in [
+        (json!({}), &[][..], "global 127.0.0.1,localhost> "),
+        (
+            json!({ "prompt_format": "of {user}> " }),
+            &[],
+            "of tester> ",
+        ),
+        (
+            json!({}),
+            &["--prompt-format", "{node} in {pwd}> "],
+            "tester@127.0.0.1,tester@localhost in /> ",
+        ),
+        // Also if this is the built-in one.
+        (
+            json!({}),
+            &["--prompt-format", BUILT_IN_PROMPT],
+            "[tester@127.0.0.1,tester@localhost:tester@127.0.0.1,localhost:/]$ ",
+        ),
+    ] {
+        let client = interactive(&server, 2, of_file.clone(), of_cluster, options);
+        let end = if options.contains(&BUILT_IN_PROMPT) {
+            "]$ "
+        } else {
+            "> "
+        };
+        let output = at_terminal(client, vec![type_at(end, "exit\n")]).await;
+        assert!(output.contains(expected), "{expected:?}: {output}");
+        assert!(!output.contains("bssh> "), "{output}");
+    }
+
+    // It follows a `cd`, and shows which hosts get the next line.
+    let options = ["--prompt-format", "{host} {pwd}> "];
+    let client = interactive(&server, 2, json!({}), json!({}), &options);
+    let output = at_terminal(
+        client,
+        vec![
+            type_at("> ", "!node2\n"),
+            type_at("> ", "cd /usr\n"),
+            type_at("localhost /usr> ", "!all\n"),
+            type_at("localhost ", "exit\n"),
+        ],
+    )
+    .await;
+    for expected in [
+        format!("127.0.0.1,localhost {home}> "),
+        format!("localhost {home}> "),
+        "localhost /usr> ".to_string(),
+        format!("127.0.0.1,localhost {home},/usr> "),
+    ] {
+        assert!(output.contains(&expected), "{expected:?}: {output}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_host_shows_the_prompt_of_its_shell_or_the_format() {
+    let server = Server::start(json!({}));
+    let warning = "--prompt-format has no effect here";
+    let options = ["--prompt-format", "{user} in {pwd}> "];
+
+    let client = interactive(&server, 1, json!({}), json!({}), &options);
+    let output = at_terminal(client, vec![type_at("Connected to", "exit 0\n")]).await;
+    assert!(output.contains(warning), "{output}");
+
+    // Without a remote terminal, bssh reads the lines.
+    let mut client = interactive(&server, 1, json!({}), json!({}), &options);
+    client.arg("-T");
+    let replies = vec![
+        type_at("> ", "cd /usr\n"),
+        type_at("tester in /usr> ", "exit\n"),
+    ];
+    let output = at_terminal(client, replies).await;
+    assert!(!output.contains(warning), "{output}");
+}
+
+#[test]
+fn the_history_is_in_the_file_of_the_option() {
+    let server = Server::start(json!({}));
+    let home = server.files.path("home");
+    server.files.write("lines", "true\n");
+    let of_file = json!({ "history_file": "~/of_file" });
+    for (options, expected) in [
+        (&[][..], "of_file"),
+        (&["--history-file", "~/.bssh_history"], ".bssh_history"),
+        (&["--history-file", "~/of_option"], "of_option"),
+    ] {
+        let mut client = interactive(&server, 2, of_file.clone(), json!({}), options);
+        client.stdin(std::fs::File::open(server.files.path("lines")).unwrap());
+        let (code, stdout, stderr) = run(client);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        for name in ["of_file", ".bssh_history", "of_option"] {
+            let exists = home.join(name).exists();
+            assert_eq!(exists, name == expected, "{options:?}: {name}");
+            let _ = std::fs::remove_file(home.join(name));
+        }
+    }
+}
+
+#[test]
+fn nodes_have_the_colors_of_the_file() {
+    let server = Server::start(json!({}));
+    let of_file = json!({ "colors": { "127.0.0.1": "red", "localhost": "blurple" } });
+    let mut client = interactive(&server, 2, of_file.clone(), json!({}), &[]);
+    client.args(["--color", "always"]);
+    let (_, stdout, stderr) = run(client);
+    assert!(
+        stdout.contains("[\x1b[31mtester@127.0.0.1\x1b[0m] /"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[\x1b[36mtester@localhost\x1b[0m] /"),
+        "{stdout}"
+    );
+    let warning = "Warning: interactive.colors.localhost: 'blurple' is no color; use black, red, green, yellow, blue, magenta, cyan, white, or one of them after 'bright_'\n";
+    assert!(stderr.contains(warning), "{stderr}");
+    // The other commands do not use them.
+    let of_cluster = json!({ "colors": { "localhost": "bright_blue" } });
+    let mut client = interactive(&server, 2, of_file, of_cluster, &[]);
+    client.args(["--color", "always"]);
+    let (_, stdout, stderr) = run(client);
+    assert!(
+        stdout.contains("[\x1b[94mtester@localhost\x1b[0m] /"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("Warning"), "{stderr}");
+}
