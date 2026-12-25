@@ -17,7 +17,6 @@ use std::fs::File;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -27,6 +26,9 @@ use crate::executor::{ExecutionResult, StdoutClosed};
 use crate::node::Node;
 use crate::ssh::client::{ArrivedOutput, CommandResult};
 use crate::ui::Colorize;
+
+use super::descriptors;
+use super::open_files::{GrowingFile, OpenFiles};
 
 /// The longest start of a file name. With a number, the time and the kind, the
 /// name stays below the 255 bytes that file systems allow.
@@ -84,7 +86,9 @@ async fn save_outputs_at(
         };
     }
     let nodes: Vec<_> = results.iter().map(|result| result.node.clone()).collect();
-    let mut files = OutputFiles::create_at(timestamp, output_dir, command, &nodes).await;
+    // One after the other is written.
+    let open = OpenFiles::new(1);
+    let mut files = OutputFiles::create_at(timestamp, output_dir, command, &nodes, open).await;
     for (host, result) in results.iter().enumerate() {
         let (status, stdout, stderr) = match &result.result {
             Ok(command) => (
@@ -230,7 +234,8 @@ pub(crate) struct OutputFiles {
     /// Follows the time in the file names unless it is 1. Another run may have
     /// started within the same second.
     number: usize,
-    summary: Option<(PathBuf, Arc<File>)>,
+    summary: Option<GrowingFile>,
+    open: OpenFiles,
     hosts: Vec<HostFiles>,
     errors: Vec<anyhow::Error>,
 }
@@ -250,9 +255,8 @@ struct HostFiles {
 
 /// A file to which more may be added.
 struct Growing {
-    path: PathBuf,
     /// `None` after an error, which is reported only once.
-    file: Option<Arc<File>>,
+    file: Option<GrowingFile>,
     /// The header says that the end is missing.
     is_incomplete: bool,
 }
@@ -274,12 +278,25 @@ impl HostFiles {
 
 impl OutputFiles {
     /// Create the summary in `output_dir`, which has to exist. The other files
-    /// follow when there is something for them.
-    pub(crate) async fn create(output_dir: &Path, command: &str, nodes: &[Node]) -> Self {
-        Self::create_at(&now(), output_dir, command, nodes).await
+    /// follow when there is something for them. At most `parallel` nodes are connected
+    /// at a time.
+    pub(crate) async fn create(
+        output_dir: &Path,
+        command: &str,
+        nodes: &[Node],
+        parallel: usize,
+    ) -> Self {
+        let open = OpenFiles::new(descriptors::beside_connections(parallel));
+        Self::create_at(&now(), output_dir, command, nodes, open).await
     }
 
-    async fn create_at(timestamp: &str, output_dir: &Path, command: &str, nodes: &[Node]) -> Self {
+    async fn create_at(
+        timestamp: &str,
+        output_dir: &Path,
+        command: &str,
+        nodes: &[Node],
+        open: OpenFiles,
+    ) -> Self {
         let names = local_names(nodes, &[""]).into_iter().flatten();
         let hosts = nodes.iter().zip(names).map(|(node, name)| HostFiles {
             node: node.clone(),
@@ -296,14 +313,15 @@ impl OutputFiles {
             timestamp: timestamp.to_string(),
             number: 1,
             summary: None,
+            open,
             hosts: hosts.collect(),
             errors: Vec::new(),
         };
         // This comes first, because it also finds a number that no other run uses.
         let text = format!("{}The run has not ended.\n", files.summary_title());
-        if let Some((path, file, number)) = files.create_file("summary", "txt", text.into()).await {
+        if let Some((file, number)) = files.create_file("summary", "txt", text.into()).await {
             files.number = number;
-            files.summary = Some((path, file));
+            files.summary = Some(file);
         }
         files
     }
@@ -321,12 +339,13 @@ impl OutputFiles {
             }
             match self.hosts[host].slot(kind) {
                 Some(growing) => {
-                    let Some(file) = growing.file.clone() else {
+                    let Some(file) = &mut growing.file else {
                         continue;
                     };
-                    if let Err(error) = blocking(move || (&*file).write_all(&bytes)).await {
+                    if let Err(error) = self.open.append(file, bytes).await {
+                        self.errors.push(not_written(&file.path, error));
+                        let _ = self.open.close(file).await;
                         growing.file = None;
-                        self.errors.push(not_written(&growing.path, error));
                     }
                 }
                 None => {
@@ -341,10 +360,8 @@ impl OutputFiles {
                         Kind::Stderr => "stderr",
                     };
                     let new = self.create_file(&name, extension, content).await;
-                    let (path, file) = new.map(|(path, file, _)| (path, file)).unzip();
                     *self.hosts[host].slot(kind) = Some(Growing {
-                        path: path.unwrap_or_default(),
-                        file,
+                        file: new.map(|(file, _)| file),
                         is_incomplete: status.is_none(),
                     });
                 }
@@ -369,7 +386,6 @@ impl OutputFiles {
             (Kind::Stdout, "stdout", "●".green()),
             (Kind::Stderr, "stderr", "●".yellow()),
         ] {
-            // Closes the file as well.
             let Some(growing) = self.hosts[host].slot(kind).take() else {
                 continue;
             };
@@ -378,23 +394,22 @@ impl OutputFiles {
                 self.hosts[host].has_lost_output = true;
                 continue;
             };
-            if let (Ok(command), true) = (result, growing.is_incomplete) {
-                let header = self.header(host, &status_line(command.exit_status));
-                let write = move || file.write_all_at(header.as_bytes(), 0);
-                if let Err(error) = blocking(write).await {
-                    self.errors.push(not_written(&growing.path, error));
-                    self.hosts[host].has_lost_output = true;
-                    continue;
-                }
+            let status = match result {
+                Ok(command) if growing.is_incomplete => Some(command.exit_status),
+                _ => None,
+            };
+            if !self.complete(host, &file, status).await {
+                self.hosts[host].has_lost_output = true;
+                continue;
             }
-            let path = growing.path;
+            let path = file.path;
             report.push_str(&format!("  {mark} Saved {text} for {bold} to {path:?}\n"));
         }
 
         if let Err(error) = result {
             let reason = format_connection_error(error);
             let content = format!("{}Error: {reason}\n", self.final_header(host, ""));
-            if let Some((path, ..)) = self.create_file(&name, "error", content.into()).await {
+            if let Some(path) = self.create_whole(&name, "error", content.into()).await {
                 let mark = "●".red();
                 report.push_str(&format!("  {mark} Saved error for {bold} to {path:?}\n"));
             }
@@ -404,7 +419,7 @@ impl OutputFiles {
             // Without output, a marker file shows that the command ended.
             let header = self.final_header(host, &status_line(command.exit_status));
             let content = format!("{header}Command produced no output.\n");
-            let new = self.create_file(&name, "empty", content.into()).await;
+            let new = self.create_whole(&name, "empty", content.into()).await;
             if new.is_some() {
                 report.push_str(&format!(
                     "  ✓ Command produced no output for {node} (created marker file)\n"
@@ -413,6 +428,31 @@ impl OutputFiles {
         }
         self.hosts[host].report = report;
         self.hosts[host].has_ended = true;
+    }
+
+    /// Close a file of a host, whose header gets the exit status if there is one.
+    /// Returns whether everything was written.
+    async fn complete(&mut self, host: usize, file: &GrowingFile, status: Option<u32>) -> bool {
+        let start = |header: String| move |file: &File| file.write_all_at(header.as_bytes(), 0);
+        let mut result = Ok(());
+        if let Some(status) = status {
+            let header = self.header(host, &status_line(status));
+            result = self.open.change(file, start(header)).await;
+        }
+        if result.is_ok() {
+            result = self.open.close(file).await;
+        }
+        let Err(error) = result else {
+            return true;
+        };
+        if status.is_some() {
+            // The exit status stands for a complete file.
+            let header = self.header(host, INCOMPLETE);
+            let _ = self.open.change(file, start(header)).await;
+        }
+        let _ = self.open.close(file).await;
+        self.errors.push(not_written(&file.path, error));
+        false
     }
 
     /// The errors since the last call.
@@ -424,13 +464,18 @@ impl OutputFiles {
     pub(crate) async fn finish(mut self, results: &[ExecutionResult]) -> SavedOutputs {
         let mut report = report_title(&self.output_dir);
         report.extend(self.hosts.iter().map(|host| host.report.as_str()));
-        if let Some((path, file)) = self.summary.take() {
+        if let Some(file) = self.summary.take() {
             let text = self.summary_of(results);
-            let write = move || {
+            let write = move |file: &File| {
                 file.write_all_at(text.as_bytes(), 0)?;
                 file.set_len(text.len() as u64)
             };
-            match blocking(write).await {
+            let mut result = self.open.change(&file, write).await;
+            if result.is_ok() {
+                result = self.open.close(&file).await;
+            }
+            let path = file.path;
+            match result {
                 Ok(()) => report.push_str(&format!(
                     "\n  {} {} {path:?}\n\n",
                     "●".blue(),
@@ -526,15 +571,30 @@ impl OutputFiles {
         )
     }
 
-    /// Create a file with `content`, and return its path and its number, which is
-    /// higher than that of the run if the name is taken. An error does not keep the
-    /// other files from being written.
+    /// [`Self::create_file`] with everything that the file gets. Returns its path.
+    async fn create_whole(
+        &mut self,
+        name: &str,
+        extension: &str,
+        content: Vec<u8>,
+    ) -> Option<PathBuf> {
+        let (file, _) = self.create_file(name, extension, content).await?;
+        if let Err(error) = self.open.close(&file).await {
+            self.errors.push(not_written(&file.path, error));
+            return None;
+        }
+        Some(file.path)
+    }
+
+    /// Create a file with `content`, and return it and its number, which is higher
+    /// than that of the run if the name is taken. An error does not keep the other
+    /// files from being written.
     async fn create_file(
         &mut self,
         name: &str,
         extension: &str,
         content: Vec<u8>,
-    ) -> Option<(PathBuf, Arc<File>, usize)> {
+    ) -> Option<(GrowingFile, usize)> {
         let content = Bytes::from(content);
         let mut number = self.number;
         loop {
@@ -543,8 +603,8 @@ impl OutputFiles {
                 _ => format!("{}_{number}", self.timestamp),
             };
             let path = self.output_dir.join(format!("{name}_{time}.{extension}"));
-            match write_new(&path, content.clone()).await {
-                Ok(file) => return Some((path, Arc::new(file), number)),
+            match self.open.create(path.clone(), content.clone()).await {
+                Ok(file) => return Some((file, number)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_NUMBER => {
                     number += 1;
                 }
@@ -563,25 +623,6 @@ fn status_line(status: u32) -> String {
 
 fn not_written(path: &Path, error: std::io::Error) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("Failed to write {}", path.display()))
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> std::io::Result<T> {
-    let task = tokio::task::spawn_blocking(work);
-    task.await.map_err(std::io::Error::other)?
-}
-
-/// Write a file that must not exist yet, and return it for more. This neither
-/// replaces a file nor follows a link that somebody else has put there.
-pub(crate) async fn write_new(path: &Path, content: Bytes) -> std::io::Result<File> {
-    let path = path.to_path_buf();
-    blocking(move || {
-        let mut file = File::create_new(path)?;
-        file.write_all(&content)?;
-        Ok(file)
-    })
-    .await
 }
 
 #[cfg(test)]

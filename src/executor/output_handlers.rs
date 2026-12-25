@@ -27,7 +27,8 @@ use crate::node::Node;
 use crate::ssh::TimedOut;
 use crate::ssh::client::CommandResult;
 use crate::ui::tui::{self, TuiExitReason};
-use crate::utils::output::{OutputFiles, write_new};
+use crate::utils::open_files::blocking;
+use crate::utils::output::OutputFiles;
 
 use super::ctrl_c::{CtrlC, Jobs};
 use super::fail_fast::{Cancelled, FailFast};
@@ -538,7 +539,8 @@ pub(super) async fn prepare_output_dir(output_dir: &Path) -> Result<()> {
     // Not a fixed name, which could be a file of the user or of another run.
     let name = format!(".bssh_test_write_{:032x}", rand::random::<u128>());
     let test_file = output_dir.join(name);
-    let test = write_new(&test_file, bytes::Bytes::new());
+    let new = test_file.clone();
+    let test = blocking(move || std::fs::File::create_new(new));
     test.await.with_context(|| {
         format!(
             "Output directory '{}' is not writable",

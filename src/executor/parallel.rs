@@ -743,7 +743,8 @@ impl ParallelExecutor {
         let files = match output_mode.output_dir() {
             Some(output_dir) => {
                 prepare_output_dir(output_dir).await?;
-                Some(OutputFiles::create(output_dir, shown_command(command), &self.nodes).await)
+                let (command, parallel) = (shown_command(command), self.hosts_at_a_time());
+                Some(OutputFiles::create(output_dir, command, &self.nodes, parallel).await)
             }
             None => None,
         };

@@ -128,7 +128,7 @@ async fn ctrl_c_is_heard_in_stream_and_file_mode_at_any_time() {
                     mut manager,
                     tasks,
                 } = hosts;
-                let files = OutputFiles::create(&output_dir, "true", &executor.nodes).await;
+                let files = OutputFiles::create(&output_dir, "true", &executor.nodes, 2).await;
                 let _ = executor
                     .handle_file_mode(
                         &mut manager,
@@ -333,7 +333,7 @@ async fn file_mode_keeps_the_output_of_a_host_that_failed() {
     let directory = tempfile::tempdir().unwrap();
     let (output, _) = recorded();
     let (mut ctrl_c, _key) = injected(false);
-    let files = OutputFiles::create(directory.path(), "true", &hosts.executor.nodes).await;
+    let files = OutputFiles::create(directory.path(), "true", &hosts.executor.nodes, 2).await;
     let results = hosts
         .executor
         .handle_file_mode(
@@ -403,7 +403,8 @@ async fn all_modes_have_the_same_exit_codes() {
 
             let directory = tempfile::tempdir().unwrap();
             let mut hosts = hosts_that([first, second]);
-            let files = OutputFiles::create(directory.path(), "true", &hosts.executor.nodes).await;
+            let files =
+                OutputFiles::create(directory.path(), "true", &hosts.executor.nodes, 2).await;
             let file = hosts
                 .executor
                 .handle_file_mode(
