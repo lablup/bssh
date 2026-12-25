@@ -140,11 +140,15 @@ impl RemoteForwardTarget {
             let _connection_permit = connection_permit;
             let (reader, writer) = channel.split();
             let reader = ChannelOutput::new(reader);
-            let result = target.serve(reader, &writer, peer_addr, cancel).await;
+            let result = target
+                .serve(reader, &writer, peer_addr, cancel.clone())
+                .await;
             // Otherwise the program at the other end would wait. This fails if the
             // connection to the server is gone.
             let _ = writer.close().await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !cancel.is_cancelled()
+            {
                 tracing::warn!("Remote forwarding failed: {error:#}");
             }
         });
