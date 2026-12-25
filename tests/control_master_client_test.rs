@@ -504,6 +504,27 @@ fn fake_master(socket: &str, answers: &[Value]) -> std::thread::JoinHandle<()> {
     })
 }
 
+/// The master gives a client a few seconds for its request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_local_command_keeps_the_shared_connection() {
+    let Some(setup) = Setup::new().await else {
+        return;
+    };
+    let before = setup.logins("here");
+    for options in [&[][..], &["-f"]] {
+        let mut client = setup.work.command(&["-S", &setup.socket()]);
+        client.args(["-o", "PermitLocalCommand=yes"]).args(options);
+        client.args(["-o", "LocalCommand=echo local; sleep 4"]);
+        client.args(["here", "echo remote; exit 3"]);
+        let output = run(client, "").await;
+        let status = if options.is_empty() { 3 } else { 0 };
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert_eq!(stdout(&output), "local\nremote\n", "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    assert_eq!(setup.logins("here"), before);
+}
+
 /// A command runs on another connection if the master ends before it can have
 /// started, and never twice.
 #[tokio::test(flavor = "multi_thread")]

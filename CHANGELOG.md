@@ -133,6 +133,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If a server closes the connection during the login, the error names that and shows the text that the server gave as the reason, also for jump hosts. It was `Could not reach the event loop` if that happened while bssh asked for a passphrase (#NNN).
 - What a `ProxyCommand` writes to standard error appears while it runs, as with OpenSSH, for example the address where to log in. bssh showed it only if the command failed (#NNN).
 - The log panel of the TUI shows messages for the user that bssh prints when the TUI ends, such as the request to touch a security key (#NNN).
+- Ctrl+C, `~.` and everything else that is typed reach a shell whose program prints without a pause. bssh read the input only when the output stopped (#NNN).
+- `bssh interactive` with several hosts shows its prompt while a program prints without a pause, so `exit` and Ctrl+D work (#NNN).
+- A `LocalCommand` that takes longer than three seconds keeps the shared connection of a control master. The session failed or got a connection of its own (#NNN).
+- A line of a megabyte in the output of a host takes no minute anymore to be wrapped for the terminal (#NNN).
 - `UseKeychain` holds for its host in every mode. It had an effect only for `bssh host`, and none with `-H` or `--cluster`, for transfers, and for jump hosts (#NNN).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).

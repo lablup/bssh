@@ -103,6 +103,8 @@ pub(super) struct NodeSession {
     pub is_active: bool, // Whether this node is currently active for commands
     /// Puts the lines of the output together.
     pub lines: LineBuffer,
+    /// What has arrived and was not read yet.
+    unread: Bytes,
     /// What the remote shell ended with. A signal or a lost connection leaves none.
     exit_status: Option<u32>,
 }
@@ -125,6 +127,7 @@ impl NodeSession {
             is_connected: true,
             is_active: true,
             lines: LineBuffer::new(String::new(), Instant::now()),
+            unread: Bytes::new(),
             exit_status: None,
         }
     }
@@ -146,6 +149,14 @@ impl NodeSession {
         // - Short enough to maintain interactive responsiveness
         // - Allows polling loop to check for other events (shutdown, input)
         const SSH_OUTPUT_READ_TIMEOUT_MS: u64 = 100;
+        // One message can have megabytes of short lines, of which each gets a
+        // prefix. To show them all at once takes seconds, in which nothing hears
+        // the user.
+        const MAX_PART: usize = 16 * 1024;
+        if !self.unread.is_empty() {
+            let part = self.unread.len().min(MAX_PART);
+            return Ok(Some(self.unread.split_to(part)));
+        }
         let next = async {
             loop {
                 match self.channel.wait().await {
@@ -174,7 +185,10 @@ impl NodeSession {
             return Ok(None);
         };
         self.is_connected = output.is_some();
-        Ok(output)
+        Ok(output.map(|mut output| {
+            self.unread = output.split_off(output.len().min(MAX_PART));
+            output
+        }))
     }
 
     /// Whether the user can go on with this node.

@@ -258,6 +258,57 @@ fn a_signal_ends_a_session_without_a_terminal() {
     }
 }
 
+/// What the user types has to arrive while a program prints without a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_prints_without_end_can_be_stopped() {
+    let server = Server::start(json!({}));
+    let port = server.address.port().to_string();
+    let endless = "yes endl''ess\n";
+    // The first line of the program follows the one that is typed.
+    let line = "\nendless";
+    for (args, stop, status) in [
+        (&["-p", &port, "127.0.0.1"][..], "\x03", 7),
+        (&["-p", &port, "127.0.0.1"], "\r~.", 255),
+        (&["-p", &port, "-H", "127.0.0.1", "interactive"], "\x03", 7),
+        (&["-p", &port, "-M", "-S", "s", "127.0.0.1"], "\x03", 7),
+    ] {
+        let known_hosts = format!("UserKnownHostsFile={}", server.files.text("known_hosts"));
+        let mut client = Command::new(env!("CARGO_BIN_EXE_bssh"));
+        server.files.isolate(&mut client);
+        client
+            .env("TERM", "xterm")
+            .args(["-F", "/dev/null", "-o", &known_hosts, "-l", USER])
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-i",
+                &server.files.text("id"),
+            ])
+            .args(args);
+        let mut replies = vec![
+            type_at("", "echo re''ady\n"),
+            type_at("\nready", endless),
+            type_at(line, stop),
+        ];
+        if status == 7 {
+            replies.push(type_at("^C", "echo stop''ped; exit 7\n"));
+        }
+        let output = at_terminal(client, replies, status).await;
+        assert_eq!(output.contains("\nstopped"), status == 7, "{args:?}");
+    }
+}
+
+/// The prompt comes back, and what the user types counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_hosts_can_be_left_while_they_print_without_end() {
+    let server = Server::start(json!({}));
+    for leave in ["exit\n", "\x04"] {
+        let client = interactive(&server.files, &both_names(&server));
+        let replies = vec![type_at("bssh> ", "yes\n"), type_at("bssh> ", leave)];
+        at_terminal(client, replies, 0).await;
+    }
+}
+
 /// SIGHUP and SIGQUIT used to leave the terminal in the mode of the line editor,
 /// and every end moved the cursor to the top of the screen.
 #[tokio::test(flavor = "multi_thread")]

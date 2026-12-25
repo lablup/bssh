@@ -267,29 +267,20 @@ impl OutputFormatter {
         let max_width = terminal_width.saturating_sub(4).max(2);
 
         for line in content.lines() {
-            if line.width() > max_width {
-                // Wrap long lines
-                let mut remaining = line;
-                while remaining.width() > max_width {
-                    let (chunk, rest) = Self::split_at_width(remaining, max_width);
-                    if is_error {
-                        output.push_str(&format!("{}{}\n", indent, chunk.dimmed()));
-                    } else {
-                        output.push_str(&format!("{indent}{chunk}\n"));
-                    }
-                    remaining = rest;
+            // An empty line is shown as well.
+            let mut rest = line;
+            loop {
+                let (part, next) = Self::split_at_width(rest, max_width);
+                output.push_str(indent);
+                match is_error {
+                    true => output.push_str(&part.dimmed().to_string()),
+                    false => output.push_str(part),
                 }
-                if !remaining.is_empty() {
-                    if is_error {
-                        output.push_str(&format!("{}{}\n", indent, remaining.dimmed()));
-                    } else {
-                        output.push_str(&format!("{indent}{remaining}\n"));
-                    }
+                output.push('\n');
+                if next.is_empty() {
+                    break;
                 }
-            } else if is_error {
-                output.push_str(&format!("{}{}\n", indent, line.dimmed()));
-            } else {
-                output.push_str(&format!("{indent}{line}\n"));
+                rest = next;
             }
         }
 
@@ -411,6 +402,17 @@ mod tests {
         let text = OutputFormatter::format_node_output(&result);
         let expected = "no connection: \\u{1b}]0;title\\u{7}";
         assert!(text.contains(expected), "{text}");
+    }
+
+    /// The time used to grow with the square of the length, to minutes.
+    #[test]
+    fn a_long_line_is_wrapped_at_once() {
+        let line = "x".repeat(4_000_000);
+        let start = std::time::Instant::now();
+        let text = OutputFormatter::format_lines(&line, false, 80);
+        assert_eq!(text.lines().count(), 4_000_000_usize.div_ceil(76));
+        assert_eq!(text.matches('x').count(), line.len());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

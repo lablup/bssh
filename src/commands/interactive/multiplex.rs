@@ -264,7 +264,10 @@ impl InteractiveCommand {
                     // Show what comes soon, before the next prompt.
                     let output_timeout = tokio::time::sleep(Duration::from_millis(500));
                     tokio::pin!(output_timeout);
-                    loop {
+                    // The timer alone may not be noticed while output comes without
+                    // a pause.
+                    let deadline = output_timeout.deadline();
+                    while tokio::time::Instant::now() < deadline {
                         let mut has_output = false;
                         let read = async {
                             for session in &mut sessions {
@@ -353,6 +356,8 @@ impl InteractiveCommand {
                     }
                     _ => self.show_incomplete_line(session, screen),
                 }
+                // Shells that print without a pause must not keep the input waiting.
+                tokio::task::yield_now().await;
             }
         });
         futures::future::join_all(shells).await;

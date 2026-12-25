@@ -231,6 +231,9 @@ pub(crate) async fn exchange(
         let download = async {
             let mut status = None;
             loop {
+                // A program that prints without a pause would otherwise use up what
+                // tokio lets a task do at once, and nothing would read the input.
+                tokio::task::yield_now().await;
                 let question = sudo.as_ref().and_then(Sudo::question_since);
                 let message = tokio::select! {
                     biased;

@@ -256,12 +256,13 @@ mod unix {
         invoking_policy: &crate::ssh::SessionPolicy,
         limit: Option<&TimeLimit>,
     ) -> Result<AttachOutcome> {
-        let Some(stream) = greet_master(path).await? else {
-            return Ok(AttachOutcome::NoMaster);
+        let prepare = async |stream| match stream {
+            Ok(stream) => AttachedSession::open(stream, session).await,
+            Err(prepared) => Ok(prepared),
         };
-        invoking_policy.run_local_command().await;
+        let stream = greet_and_run_local_command(path, invoking_policy).await?;
         let session = async {
-            match AttachedSession::open(stream, session).await? {
+            match prepare(stream).await? {
                 PreparedSession::NoMaster => Ok(AttachOutcome::NoMaster),
                 PreparedSession::Refused(refusal) => Ok(AttachOutcome::Refused(refusal)),
                 PreparedSession::Opened(attached) => {
@@ -280,11 +281,31 @@ mod unix {
         session: SessionOpenRequest,
         invoking_policy: &crate::ssh::SessionPolicy,
     ) -> Result<PreparedSession> {
+        match greet_and_run_local_command(path, invoking_policy).await? {
+            Ok(stream) => AttachedSession::open(stream, session).await,
+            Err(prepared) => Ok(prepared),
+        }
+    }
+
+    /// Connect to the master at `path` and run LocalCommand, which only counts if
+    /// there is a master. The inner error is the result without a connection.
+    async fn greet_and_run_local_command(
+        path: &Path,
+        policy: &SessionPolicy,
+    ) -> Result<Result<UnixStream, PreparedSession>> {
         let Some(stream) = greet_master(path).await? else {
-            return Ok(PreparedSession::NoMaster);
+            return Ok(Err(PreparedSession::NoMaster));
         };
-        invoking_policy.run_local_command().await;
-        AttachedSession::open(stream, session).await
+        let start = Instant::now();
+        policy.run_local_command().await;
+        if start.elapsed() < CONTROL_HANDSHAKE_TIMEOUT / 3 {
+            return Ok(Ok(stream));
+        }
+        // The master does not wait for the request that long.
+        drop(stream);
+        Ok(greet_master(path)
+            .await?
+            .ok_or(PreparedSession::Refused(Refusal::ByEndOfMaster)))
     }
 
     /// Connect to the master at `path`. `None` if nothing usable answers there.
@@ -731,9 +752,17 @@ mod unix {
                             continue;
                         }
                     };
-                    if let Err(error) = verify_same_user(&stream) {
-                        tracing::warn!("Rejected control client: {error}");
-                        continue;
+                    match verify_same_user(&stream) {
+                        Ok(()) => {}
+                        // It has asked only whether there is a master, and is gone.
+                        Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                            tracing::debug!("A control client is gone: {error}");
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!("Rejected control client: {error}");
+                            continue;
+                        }
                     }
                     let Ok(handler_slot) = Arc::clone(&handler_slots).try_acquire_owned() else {
                         tracing::warn!("Rejected control client: {MAX_CONTROL_CLIENTS} handlers are already active");
