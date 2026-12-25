@@ -24,7 +24,6 @@ use russh_sftp::client::Config;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,9 +91,12 @@ pub(crate) async fn download_tree(
 }
 
 /// A file in the current directory of a [`LocalTree`].
+///
+/// A server can send a million of them, so all share the path of the directory, which
+/// can be long.
 struct TreeFile {
-    remote_path: String,
-    name: OsString,
+    remote_dir: Arc<str>,
+    name: String,
     mode: Option<u32>,
     step: usize,
 }
@@ -110,11 +112,12 @@ async fn fill_tree(
     let mut steps = 0;
     let mut directories = vec![(remote_dir, PathBuf::new())];
     while let Some((remote_dir, local_dir)) = directories.pop() {
-        let path = remote_dir.clone();
+        let remote_dir: Arc<str> = remote_dir.into();
+        let path = Arc::clone(&remote_dir);
         let read = move |sftp: Arc<SftpClient>| {
-            let path = path.clone();
+            let path = Arc::clone(&path);
             async move {
-                let entries = sftp.read_dir(&path).await;
+                let entries = sftp.read_dir(&*path).await;
                 Ok(entries.map_err(at_path(&path))?)
             }
         };
@@ -122,22 +125,23 @@ async fn fill_tree(
         with_tree(tree, move |tree| tree.enter(&local_dir)).await?;
         let mut files = Vec::new();
         for entry in entries {
-            let remote_path = format!("{remote_dir}/{}", entry.name);
-            let name = OsString::from(entry.name);
+            let name = entry.name;
             let mode = entry.attrs.permissions;
             match RemoteKind::of(&entry.attrs) {
                 RemoteKind::Directory => {
                     steps += 1;
+                    let remote_path = format!("{remote_dir}/{name}");
                     let (path, step) = (remote_path.clone(), steps);
-                    let create =
-                        move |tree: &mut LocalTree| tree.create_directory(&name, mode, &path, step);
+                    let create = move |tree: &mut LocalTree| {
+                        tree.create_directory(name.as_ref(), mode, &path, step)
+                    };
                     directories.push((remote_path, with_tree(tree, create).await?));
                 }
                 RemoteKind::File => {
                     steps += 1;
                     let step = steps;
                     files.push(Arc::new(TreeFile {
-                        remote_path,
+                        remote_dir: Arc::clone(&remote_dir),
                         name,
                         mode,
                         step,
@@ -159,12 +163,12 @@ async fn save_in_tree(
     tree: Arc<Mutex<LocalTree>>,
     file: Arc<TreeFile>,
 ) -> anyhow::Result<()> {
-    let path = &file.remote_path;
+    let path = &format!("{}/{}", file.remote_dir, file.name);
     let source = open_source(&sftp, path, file.mode).await;
     let (mut remote_file, mode) = source.map_err(at_path(path))?;
-    let entry = Arc::clone(&file);
+    let (entry, remote_path) = (Arc::clone(&file), path.clone());
     let create = move |tree: &mut LocalTree| {
-        tree.create_file(&entry.name, mode, &entry.remote_path, entry.step)
+        tree.create_file(entry.name.as_ref(), mode, &remote_path, entry.step)
     };
     let local_file = with_tree(&tree, create).await?;
     save(&mut remote_file, local_file)
