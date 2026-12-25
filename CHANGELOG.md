@@ -124,7 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - bssh does not ask for the passphrase of a key that the agent holds, also without `AddKeysToAgent`. The public key comes from the file or from `KEY.pub` (#432).
 - `~user` is expanded in `UserKnownHostsFile`, `ControlPath` and `IdentityAgent`. A user that does not exist is an error (#432).
-- `ForwardAgent PATH` also forwards this agent behind a jump host and through a `ProxyCommand`. There, bssh forwarded the agent of `SSH_AUTH_SOCK` (#432).
+- `ForwardAgent` with a path or variable works the same with and without a jump host or `ProxyCommand` (#432).
 - With `--sudo-password`, bssh also offers `SUDO_PROMPT` to bssh-server. It only did so with OpenSSH (#432).
 - `bssh-keygen` ends without a panic if nobody reads its output (#432).
 - `bssh interactive` uses `SendEnv`, `SetEnv`, `ForwardAgent`, `LocalCommand` and `EscapeChar` of each host, as `bssh host` does, with one host and with several. It ignored them without a message. `-A` and `-o` have an effect there too (#429).
