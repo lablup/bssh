@@ -351,7 +351,7 @@ pdsh -w hosts -t 10 -u 600 "deploy-application.sh"
 **Behavior**:
 - **Without `-N`**: `hostname: output line` in pdsh mode, as pdsh prints it, and `[hostname] output line` with `bssh --stream`
 - **With `-N`**: `output line` (no prefix)
-- In pdsh mode, each line appears as it arrives, also on a terminal, and there is no header or summary. The name is that of `-w`, without the user and the port, unless two hosts have the same name
+- In pdsh mode, each line appears as it arrives, also on a terminal, and there is no header or summary. The name is that of `-w`, without the user and the port, unless two hosts have the same name. The bytes of a line stay as they are, and each line ends with a line feed, also a last one that had none
 - Messages about hosts go to standard error, as in `pdsh@localhost: web1: ssh exited with exit code 1`
 - No effect with `--output-dir`, whose files have no prefixes
 

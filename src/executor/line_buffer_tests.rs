@@ -64,15 +64,22 @@ fn a_split_character_is_put_together() {
 }
 
 #[test]
-fn bytes_that_are_no_text_are_replaced_and_not_held_back() {
+fn bytes_that_are_no_text_stay_as_they_are_and_are_not_held_back() {
     let mut host = Fixture::new();
-    assert_eq!(host.look(0, b"a\xff\n"), "[h] a\u{fffd}\n");
-    assert_eq!(host.look(0, b"b\xff"), "");
-    assert_eq!(host.look(200, ""), "[h] b\u{fffd}\n");
+    let mut look = |millis, bytes: &[u8]| {
+        let now = host.at(millis);
+        host.lines.push(bytes, now, &mut host.output);
+        host.lines.print_due(now, &mut host.output);
+        std::mem::take(&mut host.output)
+    };
+    assert_eq!(look(0, b"a\xff\0\n"), b"[h] a\xff\0\n");
+    assert_eq!(look(0, b"b\xff"), b"");
+    assert_eq!(look(200, b""), b"[h] b\xff\n");
     // The first two bytes of a character that never comes.
-    assert_eq!(host.look(300, b"\xe2\x82"), "");
-    assert_eq!(host.look(5000, ""), "");
-    assert_eq!(host.end(), "[h] \u{fffd}\n");
+    assert_eq!(look(300, b"\xe2\x82"), b"");
+    assert_eq!(look(5000, b""), b"");
+    host.lines.finish(&mut host.output);
+    assert_eq!(host.output, b"[h] \xe2\x82\n");
 }
 
 #[test]

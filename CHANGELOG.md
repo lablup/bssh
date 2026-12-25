@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Escape characters such as `~.` have no effect in input from a pipe or a file, as documented (#427).
 - `-q` and `LogLevel QUIET`, `FATAL` or `ERROR` hide the message about a new host key. `-q` and `QUIET` also hide the header and the summary of a run (#427).
 - The local socket of `-L` is removed also after SIGTERM and SIGHUP (#427).
+- `--stream` and pdsh mode print bytes that are no UTF-8 as they are, for example of a log in another encoding. They were replaced (#427).
 - `ln -s` in OpenSSH's `sftp` works with bssh-server. Clients made for OpenSSH send the target first, which bssh-server took as the name of the link. A client that sends the link first, as the draft of the protocol has it, gets the opposite now, as with the server of OpenSSH. WinSCP and programs that use libssh do so, and WinSCP has a setting for it, which the configuration guide names (#410).
 - bssh-server applies sizes and times that SFTP clients set, and the times of `scp -p`. It reported success without a change. Requests for an open file use that file, also if it was renamed in the meantime. If one attribute cannot be set, the others are still set, as with OpenSSH (#410).
 - `scp -O` downloads a symbolic link from bssh-server by its own name. The client refused it with `filename does not match request` (#410).
