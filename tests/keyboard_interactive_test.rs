@@ -166,6 +166,8 @@ async fn a_jump_host_and_the_destination_each_ask() {
     }
 }
 
+const EXPIRED: &str = "If the password has expired";
+
 /// Some servers ask for a new password instead, which bssh cannot see.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_password_without_an_answer_may_have_expired() {
@@ -176,8 +178,23 @@ async fn a_password_without_an_answer_may_have_expired() {
     let (success, terminal) = work.run_on_tty(&["a", "true"], &replies).await;
     assert!(!success, "{terminal}");
     assert_eq!(events(&log), ["password secret"], "{terminal}");
-    let hint = "If the password has expired";
-    assert_eq!(terminal.matches(hint).count(), 1, "{terminal}");
+    assert_eq!(terminal.matches(EXPIRED).count(), 1, "{terminal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_after_too_many_others_has_not_expired() {
+    let work = Workspace::new();
+    let (port, log) = start_server(Mode::NoAttemptLeft).await;
+    work.config(&[("a", port)], "");
+    let replies = [("'s password: ", "secret\n")];
+    let (success, terminal) = work.run_on_tty(&["a", "true"], &replies).await;
+    assert!(!success, "{terminal}");
+    assert_eq!(events(&log), [""; 0], "{terminal}");
+    assert!(
+        terminal.contains("Too many authentication attempts"),
+        "{terminal}"
+    );
+    assert!(!terminal.contains(EXPIRED), "{terminal}");
 }
 
 /// Also while the TUI runs, which reads keys from the same terminal: digits and

@@ -665,13 +665,18 @@ async fn a_server_that_hangs_up_during_a_question_is_named_as_the_reason() {
             "The server closed the connection during the login: Too slow\\u{1b}[2J",
         ),
     ] {
-        for hop in [false, true] {
+        for (hop, method, question) in [
+            (false, "publickey", "Enter passphrase for key "),
+            (true, "publickey", "Enter passphrase for key "),
+            (false, "password", "'s password: "),
+            (true, "password", "'s password: "),
+        ] {
             let (port, goodbye) = start_server_that_leaves(message).await;
             let work = Workspace::new();
             write_encrypted_key(&work, &new_key());
             work.config(
                 &[("a", port), ("b", unused_port())],
-                "    IdentityFile ~/id\n    IdentitiesOnly yes\n    PreferredAuthentications publickey",
+                &format!("    IdentityFile ~/id\n    IdentitiesOnly yes\n    PreferredAuthentications {method}"),
             );
             let is_ready = move || {
                 goodbye.is_due.store(true, Ordering::SeqCst);
@@ -682,12 +687,15 @@ async fn a_server_that_hangs_up_during_a_question_is_named_as_the_reason() {
                 true => &["-J", "a", "b", "true"][..],
                 false => &["a", "true"],
             };
-            let replies = vec![("Enter passphrase for key ", answer)];
+            let replies = vec![(question, answer)];
             let command = work.command(args);
             let (success, terminal) = work.run_command_on_tty(command, replies).await;
             assert!(!success, "{terminal}");
-            assert!(terminal.contains(expected), "{hop}: {terminal}");
-            assert!(!terminal.contains("event loop"), "{hop}: {terminal}");
+            let case = format!("{hop} {method}: {terminal}");
+            assert!(terminal.contains(expected), "{case}");
+            for wrong in ["event loop", "send error", "password has expired"] {
+                assert!(!terminal.contains(wrong), "{case}");
+            }
         }
     }
 }

@@ -49,6 +49,9 @@ pub enum Mode {
     HangUpOnKey,
     /// Closes the connection when it receives a password, the only method.
     HangUpOnPassword,
+    /// Hangs up with a reason when it receives a password: the question for the
+    /// methods was the only attempt that it allows.
+    NoAttemptLeft,
     /// Accepts any password and then requires a public key.
     PasswordThenKey,
     /// Never answers when a key is offered.
@@ -384,7 +387,7 @@ async fn start_recording_server_with_keys(
     };
     let methods: &[MethodKind] = match mode {
         Mode::HangUpOnKey => &[MethodKind::PublicKey, MethodKind::Password],
-        Mode::HangUpOnPassword => &[MethodKind::Password],
+        Mode::HangUpOnPassword | Mode::NoAttemptLeft => &[MethodKind::Password],
         _ => &[
             MethodKind::PublicKey,
             MethodKind::KeyboardInteractive,
@@ -397,6 +400,9 @@ async fn start_recording_server_with_keys(
     config.methods = MethodSet::from(methods);
     config.auth_rejection_time = Duration::ZERO;
     config.auth_rejection_time_initial = Some(Duration::ZERO);
+    if mode == Mode::NoAttemptLeft {
+        config.max_auth_attempts = 1;
+    }
     let config = Arc::new(config);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await });
     RunningServer {

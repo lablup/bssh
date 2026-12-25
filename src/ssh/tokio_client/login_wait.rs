@@ -384,6 +384,14 @@ pub(super) async fn take_turn_between_connections() -> PromptTurn {
     }
 }
 
+/// Whether the server gave no reason for closing the current connection.
+pub(super) async fn has_ended_without_reason() -> bool {
+    match current() {
+        Some(login) => login.end().await.how != How::WithMessage,
+        None => true,
+    }
+}
+
 /// Add the wait to `error`, with which the login on a lost connection ended.
 pub(super) async fn explain_lost_connection(error: super::Error) -> super::Error {
     if matches!(error, super::Error::DisconnectedWhileWaiting { .. }) {

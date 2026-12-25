@@ -767,18 +767,20 @@ impl Error {
                 reason,
             },
             Self::SshError(russh::Error::SendError | russh::Error::RecvError)
-            | Self::SendError(_) => Self::ClosedDuringLogin {
+            | Self::SendError(_)
+            | Self::DisconnectedAfterPrompt { .. } => Self::ClosedDuringLogin {
                 failure: Box::new(self),
                 message: message.unwrap_or_default().to_string(),
             },
-            Self::SshError(russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_))
-            | Self::DisconnectedAfterPrompt { .. } => match message {
-                Some(message) => Self::ClosedDuringLogin {
-                    failure: Box::new(self),
-                    message: message.to_string(),
-                },
-                None => self,
-            },
+            Self::SshError(russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_)) => {
+                match message {
+                    Some(message) => Self::ClosedDuringLogin {
+                        failure: Box::new(self),
+                        message: message.to_string(),
+                    },
+                    None => self,
+                }
+            }
             error => error,
         }
     }

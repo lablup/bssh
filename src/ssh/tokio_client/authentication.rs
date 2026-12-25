@@ -1493,9 +1493,15 @@ async fn send_password<H: Handler>(
 ) -> Result<russh::client::AuthResult, super::Error> {
     use russh::client::AuthResult::Success;
 
+    // The question may have taken longer than the server allows.
+    let was_open = !handle.is_closed();
     let result = handle.authenticate_password(username, password).await;
     // russh also calls the end of the connection a refusal.
-    if !matches!(result, Ok(Success)) && handle.is_closed() {
+    if was_open
+        && !matches!(result, Ok(Success))
+        && handle.is_closed()
+        && super::login_wait::has_ended_without_reason().await
+    {
         // A server may ask for a new password instead, which russh ignores.
         log_warning_once!(
             "The connection has ended before the server answered the password. If the password has expired, change it with ssh first"
