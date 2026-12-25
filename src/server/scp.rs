@@ -1122,13 +1122,22 @@ impl ScpHandler {
             true => Operation::SetStat,
             false => Operation::CreateDir,
         };
-        blocking(move || {
+        let (audit, asked) = (area.audit.clone(), path.clone());
+        let leave = move || {
             let place = area.find(operation, &path, Last::Follow)?;
             // This was reported at the begin of the directory.
             if !area.gate.would_allow(operation, &place.names, None) {
                 return Err(Problem::Refused);
             }
             Ok(Self::changes(mode, times).apply(&Changed::Place(&place))?)
+        };
+        blocking(move || {
+            let result = leave();
+            // Without `-p`, the mode is a part of the creation.
+            if operation == Operation::SetStat || result.is_err() {
+                audit.done(EventType::AttributesChanged, &asked, None, &result);
+            }
+            result
         })
         .await
     }

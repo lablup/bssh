@@ -560,6 +560,28 @@ fn operations_of_scp() {
     }
 }
 
+/// With `-p`, a directory gets its mode and times after its content.
+#[test]
+fn a_tree_with_its_times() {
+    if !has_openssh() {
+        return;
+    }
+    let server = start(json!({}));
+    std::fs::create_dir(server.files.path("tree")).unwrap();
+    server.files.write("tree/a", "12345");
+    let (status, _, errors) = run(server.copy("scp", &["-O", "-rp", "tree", "{host}:new"]));
+    assert_eq!(status, Some(0), "{errors}");
+    let records = records_until(&server, |it| is(it, "command_executed"));
+    let expected = [
+        "directory_created success new",
+        "file_open_write success a",
+        "file_uploaded success a 5",
+        "file_close success a",
+        "attributes_changed success new",
+    ];
+    assert_eq!(operations(&records), expected);
+}
+
 /// Links are followed, and what cannot be sent has an event too.
 #[test]
 fn a_tree_with_links_and_other_things() {
