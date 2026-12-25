@@ -659,13 +659,23 @@ fn lines_are_added_to_the_same_file() {
 #[test]
 fn a_line_is_not_read_while_it_is_written() {
     let folder = Folder::new();
-    let path = folder.write("known_hosts", "node.exa");
+    let path = folder.write("known_hosts", "");
+    // The time is one that a file system without fractions of a second has. It is
+    // recent for seconds, however busy the machine is.
+    let write = |content: &str| {
+        std::fs::write(&path, content).unwrap();
+        let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let next_second = Duration::from_secs(since_epoch.unwrap().as_secs() + 1);
+        let file = File::options().append(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + next_second)
+            .unwrap();
+    };
     let read = |changes: &[Option<&str>]| {
         let changes = std::cell::RefCell::new(changes.iter());
         let first = open(Path::new(&path)).unwrap().unwrap();
         let result = read_whole_lines(first, || {
             match changes.borrow_mut().next() {
-                Some(Some(content)) => std::fs::write(&path, content).unwrap(),
+                Some(Some(content)) => write(content),
                 Some(None) => std::fs::remove_file(&path).unwrap(),
                 None => {}
             }
@@ -676,10 +686,11 @@ fn a_line_is_not_read_while_it_is_written() {
             .map(|(bytes, _)| String::from_utf8(bytes).unwrap())
     };
     let whole = "node.example KEY\n";
+    write("node.exa");
     let read_later = read(&[Some("node.example K"), Some(whole)]);
     assert_eq!(read_later.as_deref(), Some(whole));
     // A file can also end like this, which only costs a moment.
-    std::fs::write(&path, "node.example KEY").unwrap();
+    write("node.example KEY");
     assert_eq!(read(&[]).as_deref(), Some("node.example KEY"));
     assert_eq!(read(&[None]), None);
 }
