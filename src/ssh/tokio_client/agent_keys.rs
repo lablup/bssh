@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use russh::client::{Handle, Handler};
 use russh::keys::PrivateKey;
 use russh::keys::agent::{AgentIdentity, AgentSessionBinding};
-use russh::keys::ssh_encoding::Encode as _;
+use russh::keys::ssh_encoding::{Decode as _, Decoder, Encode as _};
 use russh::keys::ssh_key::HashAlg;
 use russh::keys::ssh_key::public::KeyData;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -67,7 +67,7 @@ fn claim_attempt(agent: &IdentityAgent, key: &KeyData) -> bool {
 static HELD: KeysOfAgents = LazyLock::new(Mutex::default);
 
 /// Remember the plain keys of one agent listing.
-fn remember_listed(agent: &IdentityAgent, identities: &[AgentIdentity]) {
+pub(super) fn remember_listed(agent: &IdentityAgent, identities: &[AgentIdentity]) {
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     let held = held.entry(agent.socket()).or_default();
     held.extend(identities.iter().filter_map(plain_key).cloned());
@@ -243,8 +243,61 @@ where
     }
 }
 
+/// Ask the agent for its identities.
+///
+/// `AgentClient::request_identities` gives up the whole list if it cannot read one entry,
+/// for example because a comment is not UTF-8, and takes a refusal for an empty list. Here
+/// the other entries stay usable. The limits are those of OpenSSH.
+async fn list_identities<S>(stream: &mut S) -> Result<Vec<AgentIdentity>, russh::keys::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // draft-miller-ssh-agent, section 3.5.
+    const REQUEST: [u8; 5] = [0, 0, 0, 1, 11];
+    const ANSWER: u8 = 12;
+    const MAX_LENGTH: u32 = 256 * 1024;
+    const MAX_IDENTITIES: u32 = 2048;
+
+    stream.write_all(&REQUEST).await?;
+    stream.flush().await?;
+    let length = stream.read_u32().await?;
+    if length > MAX_LENGTH {
+        return Err(russh::keys::Error::AgentProtocolError);
+    }
+    let mut answer = vec![0; length as usize];
+    stream.read_exact(&mut answer).await?;
+    let Some((&ANSWER, entries)) = answer.split_first() else {
+        return Err(russh::keys::Error::AgentFailure);
+    };
+    let mut entries = Decoder::new(entries)?;
+    let count = u32::decode(&mut entries)?;
+    if count > MAX_IDENTITIES {
+        return Err(russh::keys::Error::AgentProtocolError);
+    }
+    let mut identities = Vec::new();
+    for _ in 0..count {
+        let key = Vec::<u8>::decode(&mut entries)?;
+        let comment = Vec::<u8>::decode(&mut entries)?;
+        // This also limits how deep certificates are nested.
+        match russh::keys::key::parse_public_key(&key) {
+            Ok(key) => {
+                let comment = String::from_utf8_lossy(&comment).into_owned();
+                identities.push(match key.key_data() {
+                    KeyData::Certificate(certificate) => AgentIdentity::Certificate {
+                        certificate: certificate.as_ref().clone(),
+                        comment,
+                    },
+                    _ => AgentIdentity::PublicKey { key, comment },
+                });
+            }
+            Err(error) => tracing::debug!("Skipping a key of the agent: {error}"),
+        }
+    }
+    Ok(identities)
+}
+
 /// The identities that the agent lists, in its order. As in OpenSSH, a login asks for
-/// them once. After that, [`AgentHistory`] knows them, or that there is no answer.
+/// them once. After that, [`AgentHistory`] knows them, or that there is no list.
 ///
 /// `ssh-agent` serves nobody while it shows a `confirm` question, so during a question
 /// raised by one parallel connection the others get no list. Taking that for a missing
@@ -260,22 +313,25 @@ pub(super) async fn agent_identities<H: Handler>(
     if history.unreachable {
         return Err(super::Error::AgentConnectionFailed);
     }
+    if history.lists_nothing {
+        return Err(super::Error::AgentRequestIdentitiesFailed);
+    }
     if history.unresponsive {
         return Err(super::Error::AgentOperationTimeout {
             action,
             seconds: AGENT_OPERATION_TIMEOUT.as_secs(),
         });
     }
-    let listing = async {
-        let mut agent = connect_bound_agent(&history.agent, handle.agent_session_binding()).await?;
-        bounded_agent_operation(&history.agent, action, async {
-            agent
-                .request_identities()
-                .await
-                .map_err(|_| super::Error::AgentRequestIdentitiesFailed)
-        })
-        .await
-    };
+    // One limit for all steps.
+    let listing = bounded_agent_operation(&history.agent, action, async {
+        let agent = connect_bound_agent(&history.agent, handle.agent_session_binding()).await?;
+        list_identities(&mut agent.into_inner())
+            .await
+            .map_err(|error| {
+                tracing::debug!("The agent does not list its keys: {error}");
+                super::Error::AgentRequestIdentitiesFailed
+            })
+    });
     match listing.await {
         Ok(identities) => {
             remember_listed(&history.agent, &identities);
@@ -286,6 +342,7 @@ pub(super) async fn agent_identities<H: Handler>(
         Err(error) => {
             tracing::debug!("The keys of the agent are not known: {error}");
             history.unreachable = matches!(error, super::Error::AgentConnectionFailed);
+            history.lists_nothing = matches!(error, super::Error::AgentRequestIdentitiesFailed);
             history.unresponsive = matches!(error, super::Error::AgentOperationTimeout { .. });
             Err(error)
         }
@@ -293,6 +350,7 @@ pub(super) async fn agent_identities<H: Handler>(
 }
 
 /// Result of looking for a configured identity in the agent.
+#[derive(Debug)]
 pub(super) enum AgentCopy {
     /// The agent holds the private key, as this identity.
     Held(Box<AgentIdentity>),

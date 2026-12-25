@@ -901,15 +901,15 @@ where
 }
 
 /// Connect to the agent and bind it for direct authentication, which the agent
-/// requires before it lists or uses destination-constrained keys.
+/// requires before it lists or uses destination-constrained keys. The caller bounds the
+/// wait.
 #[cfg(not(target_os = "windows"))]
 pub(super) async fn connect_bound_agent(
     agent: &IdentityAgent,
     binding: Option<&russh::keys::agent::AgentSessionBinding>,
 ) -> Result<russh::keys::agent::client::AgentClient<tokio::net::UnixStream>, super::Error> {
-    let mut client = bounded_agent_operation(agent, "connect", connect_to_socket(agent)).await?;
-    let binding = bind_session(&mut client, binding, false);
-    bounded_agent_operation(agent, "bind session", binding).await?;
+    let mut client = connect_to_socket(agent).await?;
+    bind_session(&mut client, binding, false).await?;
     Ok(client)
 }
 
@@ -1147,16 +1147,17 @@ impl Offer<'_> {
         Err(super::Error::KeyAuthFailed)
     }
 
-    /// Whether the agent has the key by now.
+    /// Whether the agent has got the key by now, so that it decides about its use, also
+    /// if it does not answer.
     #[cfg(not(target_os = "windows"))]
-    async fn is_in_agent_now<H: Handler>(
+    async fn is_for_agent_now<H: Handler>(
         &self,
         handle: &Handle<H>,
         session: &mut AuthSession,
     ) -> bool {
         session.agent.identities = None;
         let copy = find_agent_copy(handle, self, &mut session.agent).await;
-        matches!(copy, AgentCopy::Held(_))
+        matches!(copy, AgentCopy::Held(_) | AgentCopy::Busy)
     }
 
     /// The signature algorithms to offer it with, one after the other.
@@ -1372,7 +1373,7 @@ async fn authenticate_key_file<H: Handler>(
             #[cfg(not(target_os = "windows"))]
             let own_turn = match &known {
                 Some(offer)
-                    if setting.is_enabled() && offer.is_in_agent_now(handle, session).await =>
+                    if setting.is_enabled() && offer.is_for_agent_now(handle, session).await =>
                 {
                     drop(own_turn);
                     let copy = authenticate_with_agent_copy(
@@ -1446,6 +1447,9 @@ pub(super) struct AgentHistory {
     /// There is no agent, or nothing answers there.
     #[cfg(not(target_os = "windows"))]
     pub(super) unreachable: bool,
+    /// It has refused to list its keys, or the list cannot be read.
+    #[cfg(not(target_os = "windows"))]
+    pub(super) lists_nothing: bool,
     /// What it has listed.
     #[cfg(not(target_os = "windows"))]
     pub(super) identities: Option<Arc<[russh::keys::agent::AgentIdentity]>>,
@@ -1482,8 +1486,20 @@ impl AgentHistory {
             if self.unresponsive {
                 return format!("the one at '{}' does not answer", escape_path(&socket));
             }
+            if self.lists_nothing {
+                return format!(
+                    "the one at '{}' does not list its keys",
+                    escape_path(&socket)
+                );
+            }
             if self.identities.as_ref().is_some_and(|keys| keys.is_empty()) {
                 return format!("the one at '{}' has no keys", escape_path(&socket));
+            }
+            if !self.declined.is_empty() {
+                return format!(
+                    "the one at '{}' refused to sign with a key",
+                    escape_path(&socket)
+                );
             }
         }
         "attempted only identities allowed by ssh_config".to_string()
@@ -2096,32 +2112,34 @@ async fn order_keys<H: Handler>(
 ) -> AuthMethod {
     use russh::keys::agent::AgentIdentity;
 
-    /// Whether `identity` is what `method` reads from its file.
-    fn is_held(method: &AuthMethod, identity: &AgentIdentity) -> bool {
-        match (method, identity) {
-            (
-                AuthMethod::PrivateKeyFileWithPolicy { public_key, .. },
-                AgentIdentity::PublicKey { key, .. },
-            ) => public_key.as_ref() == Some(key.key_data()),
-            (
-                AuthMethod::AgentPublicKeyFile { key_file_path, .. },
-                AgentIdentity::PublicKey { key, .. },
-            ) => russh::keys::load_public_key(key_file_path)
-                .is_ok_and(|public_key| public_key.key_data() == key.key_data()),
-            (
-                AuthMethod::OpenSshCertificateFile {
-                    certificate_file_path,
-                    ..
-                }
-                | AuthMethod::AgentCertificateFile {
-                    certificate_file_path,
-                    ..
-                },
-                AgentIdentity::Certificate { certificate, .. },
-            ) => russh::keys::load_openssh_certificate(certificate_file_path)
-                .is_ok_and(|named| is_same_certificate(&named, certificate)),
-            _ => false,
-        }
+    /// Where the agent has what `method` reads from its file. An agent can hold many
+    /// keys, so the file is only read once.
+    fn place_in(identities: &[AgentIdentity], method: &AuthMethod) -> Option<usize> {
+        let key = match method {
+            AuthMethod::PrivateKeyFileWithPolicy { public_key, .. } => public_key.clone()?,
+            AuthMethod::AgentPublicKeyFile { key_file_path, .. } => {
+                let key = russh::keys::load_public_key(key_file_path).ok()?;
+                key.key_data().clone()
+            }
+            AuthMethod::OpenSshCertificateFile {
+                certificate_file_path: path,
+                ..
+            }
+            | AuthMethod::AgentCertificateFile {
+                certificate_file_path: path,
+                ..
+            } => {
+                let named = russh::keys::load_openssh_certificate(path).ok()?;
+                return identities.iter().position(|identity| {
+                    matches!(identity, AgentIdentity::Certificate { certificate, .. }
+                        if is_same_certificate(&named, certificate))
+                });
+            }
+            _ => return None,
+        };
+        identities.iter().position(|identity| {
+            matches!(identity, AgentIdentity::PublicKey { key: held, .. } if *held.key_data() == key)
+        })
     }
 
     let AuthMethod::Methods(mut plan) = auth else {
@@ -2141,13 +2159,10 @@ async fn order_keys<H: Handler>(
     let Ok(identities) = agent_identities(handle, &mut session.agent).await else {
         return AuthMethod::Methods(plan);
     };
-    keys.sort_by_cached_key(|method| {
-        let mut identities = identities.iter();
-        match identities.position(|identity| is_held(method, identity)) {
-            Some(place) => (0, place),
-            None if method.tries_all_agent_keys() => (1, 0),
-            None => (2, 0),
-        }
+    keys.sort_by_cached_key(|method| match place_in(&identities, method) {
+        Some(place) => (0, place),
+        None if method.tries_all_agent_keys() => (1, 0),
+        None => (2, 0),
     });
     AuthMethod::Methods(plan)
 }
@@ -3186,6 +3201,43 @@ mod policy_execution_tests {
                 }
             }
         })
+    }
+
+    /// While a host waited for its turn to ask, the agent has got the key and is busy now.
+    /// Then the agent decides, and the user is not asked for the passphrase of the file.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_agent_with_the_key_keeps_its_decision_after_the_wait_for_a_turn() {
+        let (address, task) = start_server(ScriptedAuthServer {
+            attempts: Arc::default(),
+            key_names: HashMap::new(),
+            accepted_key: None,
+            accepted_certificate: None,
+        })
+        .await;
+        let handle = connect(address).await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let socket = directory.path().join("agent");
+        // Nobody answers.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let agent = IdentityAgent::Socket(socket);
+        let [held, unknown] = ["held", "unknown"]
+            .map(|name| write_key(&directory.path().join(name)).public_key().clone());
+        super::super::agent_keys::remember_listed(
+            &agent,
+            &[russh::keys::agent::AgentIdentity::PublicKey {
+                key: held.clone(),
+                comment: String::new(),
+            }],
+        );
+        for (key, expected) in [(&held, true), (&unknown, false)] {
+            let prompter = Arc::new(UserPrompter);
+            let mut session = AuthSession::new(prompter, 0, agent.clone());
+            let offer = Offer::Key(key);
+            let decides = offer.is_for_agent_now(&handle, &mut session).await;
+            assert_eq!(decides, expected);
+        }
+        task.abort();
     }
 
     /// Every method that has a key checks its size before the server sees it.

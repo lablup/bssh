@@ -17,10 +17,17 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use russh::keys::signature::Signer as _;
+use russh::keys::ssh_key::Signature;
 use russh::keys::{Algorithm, PrivateKey};
 use serde_json::json;
 
@@ -742,6 +749,201 @@ async fn parallel_hosts_ask_once_for_a_key_that_is_added_to_the_agent() {
     assert_eq!(code, Some(0), "{shown}");
     assert_eq!(client.questions(), 1, "{shown}");
     assert_eq!(server.users.lock().unwrap().len(), 4, "{shown}");
+}
+
+/// An agent that answers as a test wants.
+struct ScriptedAgent {
+    socket: PathBuf,
+    /// How often it was asked for its keys.
+    listings: Arc<AtomicUsize>,
+}
+
+impl ScriptedAgent {
+    /// It answers the request for its keys with `listing`, signs with `signer`, and
+    /// `pause` comes before each answer.
+    fn start(
+        directory: &Path,
+        listing: Vec<u8>,
+        signer: Option<&PrivateKey>,
+        pause: Duration,
+    ) -> Self {
+        let socket = directory.join("scripted.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let listings = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&listings);
+        let signer = signer.cloned();
+        // It ends with the test, which waits for every program that could use it.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (listing, signer) = (listing.clone(), signer.clone());
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let mut length = [0; 4];
+                    while stream.read_exact(&mut length).is_ok() {
+                        let mut request = vec![0; u32::from_be_bytes(length) as usize];
+                        stream.read_exact(&mut request).unwrap();
+                        let answer = match request[0] {
+                            11 => {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                listing.clone()
+                            }
+                            13 => signer.as_ref().map_or(vec![5], |key| sign(key, &request)),
+                            _ => vec![5],
+                        };
+                        std::thread::sleep(pause);
+                        if stream.write_all(&string(&answer)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { socket, listings }
+    }
+}
+
+/// `text` with its length in front, as in every message of SSH.
+fn string(text: &[u8]) -> Vec<u8> {
+    [&(text.len() as u32).to_be_bytes(), text].concat()
+}
+
+/// The answer to a `request` for a signature with `key`.
+fn sign(key: &PrivateKey, request: &[u8]) -> Vec<u8> {
+    let take = |text: &[u8]| {
+        let (length, rest) = text.split_first_chunk().unwrap();
+        let (text, rest) = rest.split_at(u32::from_be_bytes(*length) as usize);
+        (text.to_vec(), rest.to_vec())
+    };
+    let (_, rest) = take(&request[1..]);
+    let (data, _) = take(&rest);
+    let signature: Signature = key.try_sign(&data).unwrap();
+    [vec![14], string(&Vec::try_from(signature).unwrap())].concat()
+}
+
+/// The answer of an agent with these keys and comments.
+fn listing(keys: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut answer = vec![12];
+    answer.extend((keys.len() as u32).to_be_bytes());
+    for (key, comment) in keys {
+        answer.extend([string(key), string(comment)].concat());
+    }
+    answer
+}
+
+fn public_key(path: &Path) -> Vec<u8> {
+    let public = russh::keys::load_public_key(path.with_extension("pub")).unwrap();
+    public.to_bytes().unwrap()
+}
+
+/// The comment of a key is often a path or a name in the encoding of the system that made
+/// it. Neither that nor a key that bssh cannot read hides the other keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_entry_of_an_agent_does_not_hide_the_others() {
+    let client = Client::new();
+    let key = client.files.path("named");
+    let server = client.own_server(&key).await;
+    client.configure_ports(&[("here", server.port)], "");
+    let public = public_key(&key);
+    let private = russh::keys::load_secret_key(&key, None).unwrap();
+    let half = &public[..public.len() / 2];
+    for keys in [
+        &[(public.as_slice(), &b"J\xf6rg"[..])][..],
+        &[(half, b""), (&public, b"")],
+        &[(b"", b""), (&public, b"")],
+        &[(&string(b"ssh-new@example.com"), b""), (&public, b"")],
+    ] {
+        let directory = client.files.path("home");
+        let agent = ScriptedAgent::start(&directory, listing(keys), Some(&private), Duration::ZERO);
+        let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+        let (code, shown) = client.run_with(&["here", "true"], &environment);
+        assert_eq!(code, Some(0), "{keys:?}: {shown}");
+    }
+}
+
+/// An agent that does not list its keys is asked once in a login, as with ssh, and does
+/// not keep bssh from the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_lists_no_keys_is_asked_once() {
+    let client = Client::new();
+    client.new_key("third", new_key());
+    let server = client.own_server(&client.files.path("named")).await;
+    client.configure_ports(&[("here", server.port)], "");
+    let public = public_key(&client.files.path("named"));
+    let too_many = listing(&vec![(public.as_slice(), &b""[..]); 2049]);
+    let mut cut = listing(&[(&public, b"")]);
+    cut.truncate(40);
+    for answer in [vec![5], vec![], vec![12], cut, too_many] {
+        let directory = client.files.path("home");
+        let agent = ScriptedAgent::start(&directory, answer.clone(), None, Duration::ZERO);
+        let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+        let options = ["-i", "other", "-i", "third", "-i", "named"];
+        let arguments = [&options[..], &["here", "true"]].concat();
+        let (code, shown) = client.run_with(&arguments, &environment);
+        let start = &answer[..answer.len().min(9)];
+        assert_eq!(code, Some(0), "{start:?}: {shown}");
+        assert_eq!(agent.listings.swap(0, Ordering::SeqCst), 1, "{start:?}");
+        let (code, shown) = client.run_with(&["-i", "other", "here", "true"], &environment);
+        assert_eq!(code, Some(255), "{shown}");
+        assert!(shown.contains("does not list its keys"), "{shown}");
+    }
+}
+
+/// The limit is for all steps up to the list of the keys, not for each of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_agent_has_one_limit_for_all_its_answers() {
+    let client = Client::new();
+    let key = client.files.path("named");
+    let server = client.own_server(&key).await;
+    client.configure_ports(&[("here", server.port)], "");
+    let listing = listing(&[(&public_key(&key), b"")]);
+    let directory = client.files.path("home");
+    // Two answers, each within the 5 seconds for an agent that is not known yet.
+    let agent = ScriptedAgent::start(&directory, listing, None, Duration::from_secs(3));
+    let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+    let (code, shown) = client.run_with(&["here", "true"], &environment);
+    assert_eq!(code, Some(255), "{shown}");
+    assert!(shown.contains("does not answer"), "{shown}");
+}
+
+/// A key that the agent refuses to sign with is not taken from its file either, so a login
+/// that fails for this reason has to say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_login_names_an_agent_that_refused_to_sign() {
+    let client = Client::new();
+    let key = client.files.path("named");
+    let server = client.own_server(&key).await;
+    client.configure_ports(&[("here", server.port)], "");
+    let listing = listing(&[(&public_key(&key), b"")]);
+    let directory = client.files.path("home");
+    let agent = ScriptedAgent::start(&directory, listing, None, Duration::ZERO);
+    let environment = [("SSH_AUTH_SOCK", agent.socket.as_path())];
+    let (code, shown) = client.run_with(&["-i", "named", "here", "true"], &environment);
+    assert_eq!(code, Some(255), "{shown}");
+    let socket = agent.socket.to_str().unwrap();
+    let expected = format!("the one at '{socket}' refused to sign with a key");
+    assert!(shown.contains(&expected), "{shown}");
+}
+
+/// A file that is named by mistake, such as an image of a disk, is not read into memory
+/// for every host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_too_large_for_a_key_is_left_out() {
+    let client = Client::new();
+    let server = client.own_server(&client.files.path("named")).await;
+    client.configure_ports(&[("here", server.port)], "");
+    client.files.write("image", "");
+    client.files.set_mode("image", 0o600);
+    let image = fs::File::options()
+        .write(true)
+        .open(client.files.path("image"))
+        .unwrap();
+    // It takes no space on most systems.
+    image.set_len(20 << 20).unwrap();
+    let (code, shown) = client.run(&["-i", "image", "-i", "named", "here", "true"]);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("too large for a key"), "{shown}");
 }
 
 /// The home directory of any user, as the shell expands it.

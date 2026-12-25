@@ -92,6 +92,10 @@ pub(super) struct AuthSession {
 
 /// Without the comment, which an agent keeps apart from the certificate.
 pub(super) fn is_same_certificate(left: &Certificate, right: &Certificate) -> bool {
+    // Most differ here, and the copies below cost time.
+    if left.public_key() != right.public_key() || left.serial() != right.serial() {
+        return false;
+    }
     let [left, right] = [left, right].map(|certificate| {
         let mut certificate = certificate.clone();
         certificate.set_comment("");

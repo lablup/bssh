@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+use super::private_key;
 use super::tokio_client::authentication::{KeyFiles, UnusedDefaults};
 use super::tokio_client::{AuthMethod, Error as SshError, SshAuthenticationPolicy};
 use crate::security::Password;
@@ -498,7 +499,9 @@ impl AuthContext {
             }
         };
 
-        if let Ok(public_key) = russh::keys::load_public_key(&canonical_path) {
+        let metadata = canonical_path.metadata();
+        let is_too_large = metadata.is_ok_and(|metadata| private_key::is_too_large(&metadata));
+        if !is_too_large && let Ok(public_key) = russh::keys::load_public_key(&canonical_path) {
             return Some(PreparedIdentity {
                 agent_public_path: Some(canonical_path.clone()),
                 path: canonical_path,
@@ -514,13 +517,18 @@ impl AuthContext {
                 Err(_) => (None, None),
             }
         };
-        let (algorithm, public_key) = match tokio::fs::read_to_string(&canonical_path).await {
-            Ok(contents) => {
+        let contents = if is_too_large {
+            None
+        } else {
+            tokio::fs::read_to_string(&canonical_path).await.ok()
+        };
+        let (algorithm, public_key) = match contents {
+            Some(contents) => {
                 let contents = Zeroizing::new(contents);
                 // Only the OpenSSH format shows the public half of an encrypted key.
                 let key = match russh::keys::PrivateKey::from_openssh(contents.as_bytes()) {
                     Ok(key) => Ok(key),
-                    Err(_) => super::private_key::decode(contents, None).await,
+                    Err(_) => private_key::decode(contents, None).await,
                 };
                 match key {
                     Ok(key) => (
@@ -531,7 +539,7 @@ impl AuthContext {
                 }
             }
             // The login says why the file cannot be read, if it needs it.
-            Err(_) => companion_key(),
+            None => companion_key(),
         };
         Some(PreparedIdentity {
             algorithm,
