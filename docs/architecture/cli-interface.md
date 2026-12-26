@@ -32,102 +32,38 @@ The CLI system is organized into focused modules:
 
 ### Backend.AI Auto-detection
 
-The initialization flow (`app/initialization.rs`) performs early detection of Backend.AI environments with improved host specification heuristics.
+In a session of Backend.AI (`BACKENDAI_CLUSTER_HOSTS` and `BACKENDAI_CLUSTER_HOST`), `initialize_app` sets `cli.cluster` to `bai_auto` if the command line has neither `--cluster` nor `-H`, and the first word is no destination. This happens before `is_ssh_mode` is asked.
 
-Backend.AI environment auto-detection now works correctly when executing commands.
+`names_one_destination` decides about the first word. It is the only destination if one of these is true:
 
-```rust
-// looks_like_host_specification function detects:
-// 1. Special hostnames (localhost, localhost.localdomain)
-// 2. IPv4 addresses (e.g., 127.0.0.1, 192.168.1.1)
-// 3. user@host format (contains '@')
-// 4. host:port format (contains ':')
-// 5. SSH URI format (starts with 'ssh://')
-// 6. FQDN format (multiple dots, no spaces)
-// 7. IPv6 format (starts with '[')
+1. `Config::is_backendai_node`: it is exactly the name of a node of the session
+2. An option is given that bssh only has for one destination: `-W`, `-N`, `-O`, `-M`, `-S PATH`, or `-s` with more than one word
+3. `looks_like_host_specification`: it has the form of a host
 
-// Early Backend.AI environment detection in initialize_app
-// Skip auto-detection if destination looks like a host specification
-let destination_looks_like_host = cli
- .destination
- .as_ref
- .is_some_and(|dest| looks_like_host_specification(dest));
+Everything else is a command for all nodes, without a guess. `-l`, `-p`, `-t` and `-o` are possible with a cluster and decide nothing.
 
-if Config::from_backendai_env.is_some
- && cli.cluster.is_none
- && cli.hosts.is_none
- && !destination_looks_like_host
-{
- cli.cluster = Some("bai_auto".to_string);
- tracing::debug!("Auto-detected Backend.AI environment, setting cluster to 'bai_auto'");
-}
-```
+### Host Forms
 
-### Host Detection Heuristics
+`looks_like_host_specification` accepts:
 
-The `looks_like_host_specification` function uses the following detection patterns (in order):
+- `localhost` and `localhost.localdomain`
+- IPv4 addresses with four numbers from 0 to 255, and `[IPv6]` with an optional port
+- `ssh://...`
+- `user@host` and `host:port`
+- names with a dot that do not start or end with one
 
-1. **Special hostnames** (checked first for performance):
- - `localhost`
- - `localhost.localdomain`
+A text with a space or a tab is always a command, and so is one with `/`, except for `ssh://`.
 
-2. **IPv4 addresses** (validated format):
- - Must have exactly 4 octets separated by dots
- - Each octet must be 0-255 (valid u8)
- - Examples: `127.0.0.1`, `192.168.1.1`, `10.0.0.1`
+### One Node of the Session
 
-3. **Early return patterns** (performance optimization):
- - `user@host` format (contains `@`)
- - IPv6 format (starts with `[`)
- - SSH URI format (starts with `ssh://`)
- - `host:port` format (contains `:`)
-
-4. **FQDN format** (last check):
- - Multiple dots and no spaces
- - Valid domain structure (not empty parts, no leading/trailing dots)
-
-### Key Points
-
-- Detection happens BEFORE mode determination (`is_ssh_mode`)
-- Auto-sets `cli.cluster` to `"bai_auto"` when Backend.AI environment variables are present
-- Only activates when no explicit cluster (`--cluster`) or hosts (`-H`) specified
-- Skips auto-detection if destination contains host indicators
-- Prevents commands from being misinterpreted as hostnames in SSH mode
-- Respects explicit user configuration over auto-detection
-
-### Using SSH Single-Host Mode in Backend.AI Environments
-
-When Backend.AI environment variables are set but you want to use bssh as a regular SSH client:
+The tools that start a remote program, such as `mpirun`, `rsync -e`, `scp -S` and `GIT_SSH_COMMAND`, pass the name of the host as the first word. `resolve_nodes` treats a node of the session as any other destination, and completes what the command line and ssh_config leave open with the settings of the cluster: port 2200, and the key `/home/config/ssh/id_cluster` if it exists.
 
 ```bash
-# Method 1: localhost (now works directly!)
-bssh localhost "whoami"
-bssh localhost.localdomain "whoami"
-
-# Method 2: IPv4 address (now works directly!)
-bssh 127.0.0.1 "whoami"
-bssh 192.168.1.100 "whoami"
-
-# Method 3: user@host format
-bssh user@localhost "whoami"
-bssh user@192.168.1.1 "whoami"
-
-# Method 4: host:port format
-bssh localhost:22 "whoami"
-bssh 192.168.1.1:2222 "whoami"
-
-# Method 5: FQDN format
-bssh server.example.com "whoami"
-
-# Method 6: -H flag (explicit host specification)
-bssh -H myserver "whoami"
-
-# Method 7: Temporarily unset environment variables
-unset BACKENDAI_CLUSTER_HOSTS
-bssh myserver "whoami"
+bssh sub1 hostname        # one node
+bssh "hostname"           # all nodes
+bssh user@server uptime   # another host
+bssh -H myserver uptime   # another host with a simple name
 ```
-
-**Note:** With the improved heuristics, `localhost` and IPv4 addresses are now automatically recognized as host specifications, making SSH single-host mode more intuitive in Backend.AI environments. Simple hostnames without indicators (like `myserver`) should use `-H` flag or other methods above.
 
 ### Implementation
 

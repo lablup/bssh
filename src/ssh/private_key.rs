@@ -113,10 +113,9 @@ fn check_permissions(_metadata: &std::fs::Metadata) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Whether [`load`] refuses the file `path` because of its permissions. The agent
-/// may still have the key, as in OpenSSH.
-pub(crate) fn is_too_open(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| check_permissions(&metadata).is_err())
+/// Whether a file is too large for a key, which a login would read for every host.
+pub(crate) fn is_too_large(metadata: &std::fs::Metadata) -> bool {
+    metadata.len() > 1024 * 1024
 }
 
 /// Read the private key in the file `path`. An encrypted key without a
@@ -131,7 +130,11 @@ pub(crate) async fn load(
     // The passphrase of a file may be made slow to check.
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(file)?;
-        check_permissions(&file.metadata()?)?;
+        let metadata = file.metadata()?;
+        check_permissions(&metadata)?;
+        if is_too_large(&metadata) {
+            return Err(std::io::Error::other("the file is too large for a key").into());
+        }
         let text = Zeroizing::new(std::io::read_to_string(file)?);
         read(
             &text,

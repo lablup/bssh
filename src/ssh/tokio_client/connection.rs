@@ -60,8 +60,8 @@ use crate::jump::parser::parse_jump_hosts_with_key;
 use crate::node::Node;
 use crate::ssh::known_hosts::{StrictHostKeyChecking, check_configured_file, configured_files};
 use crate::ssh::ssh_config::{
-    AddKeysToAgent, DestinationHostKeyOptions, Hop, HostToEvaluate, IpQosPolicy, IpQosValue,
-    RekeyLimit, SshHostConfig,
+    DestinationHostKeyOptions, Hop, HostToEvaluate, IdentityAgent, IpQosPolicy, IpQosValue,
+    RekeyLimit, SshHostConfig, system_message,
 };
 use crate::ssh::tokens::last_jump_host;
 use crate::ssh::{CliTtyMode, SessionPolicy, SessionPurpose, SshConfig};
@@ -174,7 +174,7 @@ pub struct SshConnectionConfig {
     pub bind_interface: Option<String>,
 
     /// Optional explicit socket path or `$ENVIRONMENT_VARIABLE` selected by
-    /// `ForwardAgent`. `None` forwards the current `SSH_AUTH_SOCK`.
+    /// `ForwardAgent`. `None` forwards the agent of `IdentityAgent`.
     pub forward_agent_socket_path: Option<String>,
 
     /// Suppress authentication banners, as requested by `-q` or
@@ -342,6 +342,7 @@ pub struct SshConnectionConfigResolver {
     cli_strict_host_key_checking: Option<StrictHostKeyChecking>,
     cli_proxy_jump: Option<String>,
     cli_identity_files: Vec<PathBuf>,
+    cli_identity_positions: Vec<usize>,
     cli_local_forwards: Vec<String>,
     cli_remote_forwards: Vec<String>,
     cli_dynamic_forwards: Vec<String>,
@@ -384,6 +385,13 @@ impl SshConnectionConfigResolver {
     #[must_use]
     pub fn with_cli_identity_files(mut self, identity_files: Vec<PathBuf>) -> Self {
         self.cli_identity_files = identity_files;
+        self
+    }
+
+    /// For each file, how many `IdentityFile` options of the command line are before it.
+    #[must_use]
+    pub fn with_cli_identity_positions(mut self, positions: Vec<usize>) -> Self {
+        self.cli_identity_positions = positions;
         self
     }
 
@@ -775,18 +783,23 @@ impl SshConnectionConfigResolver {
                 } else {
                     config.preferred_authentications.clone()
                 };
-                let identity_file_none = config
-                    .identity_files
-                    .iter()
-                    .any(|path| path.to_string_lossy().eq_ignore_ascii_case("none"));
+                let is_none = |path: &PathBuf| path.as_os_str().eq_ignore_ascii_case("none");
+                let count = config
+                    .passed_on_identity_files
+                    .min(config.identity_files.len());
+                let (passed_on, own) = config.identity_files.split_at(count);
+                let identity_file_none = own.iter().any(is_none);
+                let passed_on_identity_files =
+                    passed_on.iter().filter(|path| !is_none(path)).count();
                 let identity_files = config
                     .identity_files
                     .iter()
-                    .filter(|path| !path.to_string_lossy().eq_ignore_ascii_case("none"))
+                    .filter(|path| !is_none(path))
                     .cloned()
                     .collect();
                 SshAuthenticationPolicy {
                     cli_identity_files: Vec::new(),
+                    cli_identity_positions: Vec::new(),
                     identity_files,
                     identity_file_none,
                     certificate_files: config.certificate_files.clone(),
@@ -804,17 +817,13 @@ impl SshConnectionConfigResolver {
                         .clone()
                         .or_else(|| SshAuthenticationPolicy::default().pubkey_accepted_algorithms),
                     security_key_provider: config.security_key_provider.clone(),
-                    // `IdentityAgent` is not implemented, but a private key must
-                    // not go to an agent the configuration did not choose.
-                    add_keys_to_agent: if config
+                    add_keys_to_agent: config.add_keys_to_agent.unwrap_or_default(),
+                    identity_agent: config
                         .identity_agent
                         .as_deref()
-                        .is_none_or(names_environment_agent)
-                    {
-                        config.add_keys_to_agent.unwrap_or_default()
-                    } else {
-                        AddKeysToAgent::default()
-                    },
+                        .map(IdentityAgent::from_value)
+                        .unwrap_or_default(),
+                    passed_on_identity_files,
                     #[cfg(target_os = "macos")]
                     use_keychain: config.use_keychain.unwrap_or(false),
                     host_key_alias: None,
@@ -826,6 +835,9 @@ impl SshConnectionConfigResolver {
         auth_policy
             .cli_identity_files
             .clone_from(&self.cli_identity_files);
+        auth_policy
+            .cli_identity_positions
+            .clone_from(&self.cli_identity_positions);
         let mut local_forwards = Vec::new();
         let mut remote_forwards = Vec::new();
         for directive in self.cli_forwardings() {
@@ -1116,17 +1128,6 @@ impl SshConnectionConfigResolver {
 
         None
     }
-}
-
-/// Whether an `IdentityAgent` value selects the agent bssh uses anyway, the
-/// one at `SSH_AUTH_SOCK`.
-fn names_environment_agent(identity_agent: &str) -> bool {
-    if identity_agent == "SSH_AUTH_SOCK" {
-        return true;
-    }
-    let expanded = crate::config::expand_env_vars(identity_agent);
-    let path = crate::config::expand_tilde(std::path::Path::new(&expanded));
-    std::env::var_os("SSH_AUTH_SOCK").is_some_and(|socket| path.as_os_str() == socket)
 }
 
 /// The `ProxyCommand` of a host. An alias of the command line wins over the one
@@ -2051,8 +2052,10 @@ pub(crate) struct ConnectionInfoState {
     info: Arc<Mutex<ConnectionInfo>>,
     /// See [`Self::has_changed_key`].
     has_changed_key: Arc<AtomicBool>,
-    /// See [`Client::server_is_openssh`].
+    /// The server says that it is OpenSSH.
     is_openssh: Arc<AtomicBool>,
+    /// It has the version line of bssh-server, or of another one with russh.
+    is_russh: Arc<AtomicBool>,
     /// The key that the server has proved to hold.
     host_key: Arc<Mutex<Option<russh::keys::PublicKey>>>,
 }
@@ -2075,6 +2078,7 @@ impl ConnectionInfoState {
             info: Arc::new(Mutex::new(info)),
             has_changed_key: Arc::default(),
             is_openssh: Arc::default(),
+            is_russh: Arc::default(),
             host_key: Arc::default(),
         }
     }
@@ -2137,11 +2141,22 @@ pub(crate) struct AgentForwardingState {
     active_leases: Arc<AtomicUsize>,
     /// No session may have the agent.
     is_denied: Arc<AtomicBool>,
-    socket_path: Arc<Mutex<Option<String>>>,
+    /// The agent of `IdentityAgent`. Without it, nothing is forwarded.
+    identity_agent: IdentityAgent,
+    /// The path or `$NAME` of `ForwardAgent`.
+    socket_path: Option<String>,
     session_binding: Arc<Mutex<Option<russh::keys::agent::AgentSessionBinding>>>,
 }
 
 impl AgentForwardingState {
+    fn new(identity_agent: IdentityAgent, socket_path: Option<String>) -> Self {
+        Self {
+            identity_agent,
+            socket_path,
+            ..Self::default()
+        }
+    }
+
     fn acquire(&self) -> AgentForwardingLease {
         self.active_leases.fetch_add(1, Ordering::AcqRel);
         AgentForwardingLease {
@@ -2168,29 +2183,39 @@ impl AgentForwardingState {
             .clone()
     }
 
-    fn set_socket_path(&self, socket_path: Option<String>) {
-        *self
-            .socket_path
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = socket_path;
+    #[cfg(unix)]
+    fn socket_path(&self) -> Option<PathBuf> {
+        match self.socket_path.as_deref() {
+            // OpenSSH has put the agent of `IdentityAgent` into this variable.
+            None | Some("$SSH_AUTH_SOCK") => self.identity_agent.socket(),
+            Some(value) if value.starts_with('$') => std::env::var_os(&value[1..])
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            Some(value) => Some(crate::ssh::ssh_config::expand_home(value)),
+        }
     }
 
+    /// Whether the agent of `IdentityAgent` answers. As in OpenSSH, this also
+    /// decides about another agent that `ForwardAgent` names.
     #[cfg(unix)]
-    fn socket_path(&self) -> Option<std::ffi::OsString> {
-        let configured = self
-            .socket_path
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match configured.as_deref() {
-            None => std::env::var_os("SSH_AUTH_SOCK"),
-            Some(value) if value.starts_with('$') => std::env::var_os(&value[1..]),
-            Some("~") => dirs::home_dir().map(std::path::PathBuf::into_os_string),
-            Some(value) if value.starts_with("~/") => {
-                dirs::home_dir().map(|home| home.join(&value[2..]).into_os_string())
+    async fn has_agent(&self) -> bool {
+        let Some(socket) = self.identity_agent.socket() else {
+            return false;
+        };
+        match tokio::net::UnixStream::connect(&socket).await {
+            Ok(_) => true,
+            // It is there, but busy.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+            Err(error) => {
+                tracing::info!("ssh_get_authentication_socket: {}", system_message(&error));
+                false
             }
-            Some(value) => Some(std::ffi::OsString::from(value)),
         }
+    }
+
+    #[cfg(not(unix))]
+    async fn has_agent(&self) -> bool {
+        false
     }
 }
 
@@ -2488,9 +2513,14 @@ impl Client {
         Ok(())
     }
 
-    /// Whether the server says that it is OpenSSH, which answers every request.
-    pub(super) fn server_is_openssh(&self) -> bool {
-        self.connection_info.is_openssh.load(Ordering::Acquire)
+    /// Whether to offer the server a variable for sudo, and whether it answers that.
+    pub(super) fn answers_offered_variable(&self) -> Option<bool> {
+        if self.connection_info.is_openssh.load(Ordering::Acquire) {
+            return Some(true);
+        }
+        // Older versions of bssh-server ignore it without an answer.
+        let is_russh = self.connection_info.is_russh.load(Ordering::Acquire);
+        is_russh.then_some(false)
     }
 
     /// Return a snapshot of the connected transport and negotiated algorithms.
@@ -2646,9 +2676,6 @@ impl Client {
                 match result {
                     Ok(client) => {
                         client
-                            .agent_forwarding
-                            .set_socket_path(ssh_config.forward_agent_socket_path.clone());
-                        client
                             .initialize_forwarding(&ssh_config.forwarding_plan)
                             .await?;
                         return Ok(client);
@@ -2714,9 +2741,6 @@ impl Client {
         )
         .await?;
         client
-            .agent_forwarding
-            .set_socket_path(ssh_config.forward_agent_socket_path.clone());
-        client
             .initialize_forwarding(&ssh_config.forwarding_plan)
             .await?;
         Ok(client)
@@ -2738,6 +2762,7 @@ impl Client {
         emit_kex_diagnostics: KexDiagnostics,
     ) -> Result<Self, super::Error> {
         let required_rsa_size = policy.required_rsa_size;
+        let identity_agent = policy.identity_agent.clone();
         let proxy_session = spawn_proxy_command(proxy, host, port, username)?;
         let process = Arc::clone(&proxy_session.process);
         let address = unknown_address(port);
@@ -2807,6 +2832,7 @@ impl Client {
             end,
             has_changed_key,
             required_rsa_size,
+            &identity_agent,
         )
         .await
         {
@@ -2911,6 +2937,7 @@ impl Client {
             emit_kex_diagnostics,
         } = carrier;
         let required_rsa_size = policy.required_rsa_size;
+        let identity_agent = policy.identity_agent.clone();
         let connection_attempts = connection_attempts.max(1);
         let target_host = addr.hostname();
         let (_, target_port) = addr.host_port().map_err(super::Error::AddressInvalid)?;
@@ -3061,6 +3088,7 @@ impl Client {
             end,
             has_changed_key,
             required_rsa_size,
+            &identity_agent,
         )
         .await
         {
@@ -3128,8 +3156,8 @@ impl Client {
     /// before the request is sent, so a server response cannot race the opt-in.
     /// The returned lease revokes that session's permission when dropped.
     ///
-    /// `None` if the host key has changed or [`Self::deny_agent_forwarding`] was
-    /// called. The session goes on without the agent.
+    /// `None` if the host key has changed, [`Self::deny_agent_forwarding`] was
+    /// called, or there is no agent. The session goes on without the agent.
     pub(crate) async fn request_agent_forwarding(
         &self,
         channel: &russh::Channel<russh::client::Msg>,
@@ -3140,7 +3168,7 @@ impl Client {
             );
             return Ok(None);
         }
-        if !self.may_forward_agent() {
+        if !self.may_forward_agent() || !self.agent_forwarding.has_agent().await {
             return Ok(None);
         }
         self.agent_forwarding
@@ -3534,6 +3562,9 @@ pub(crate) struct KnownHostRuntimePolicy {
     jump_host_name: Option<String>,
     /// `RequiredRSASize`
     pub(crate) required_rsa_size: u32,
+    pub(crate) identity_agent: IdentityAgent,
+    /// The path or `$NAME` of `ForwardAgent`.
+    forward_agent_socket_path: Option<String>,
     /// The key of the server that an earlier connection has reached.
     same_host_key: Option<russh::keys::ssh_key::public::KeyData>,
 }
@@ -3630,6 +3661,8 @@ impl KnownHostRuntimePolicy {
             fails_without_forwarding: false,
             jump_host_name: None,
             required_rsa_size: MIN_RSA_BITS,
+            identity_agent: IdentityAgent::default(),
+            forward_agent_socket_path: None,
             same_host_key: None,
         }
     }
@@ -3689,6 +3722,8 @@ impl KnownHostRuntimePolicy {
             connect_timeout: config.effective_connect_timeout(None),
             fails_without_forwarding: config.forwarding_plan.exit_on_failure,
             required_rsa_size: config.required_rsa_size,
+            identity_agent: config.auth_policy.identity_agent.clone(),
+            forward_agent_socket_path: config.forward_agent_socket_path.clone(),
             same_host_key: config
                 .same_server
                 .as_ref()
@@ -3796,6 +3831,10 @@ impl ClientHandler {
     ) -> Self {
         let hostkey_rotation =
             HostkeyRotationTasks::new(policy.update_host_keys == UpdateHostKeysPolicy::Yes);
+        let agent_forwarding = AgentForwardingState::new(
+            policy.identity_agent.clone(),
+            policy.forward_agent_socket_path.clone(),
+        );
         let fatal_transport = FatalTransportState::default();
         Self {
             hostname,
@@ -3809,7 +3848,7 @@ impl ClientHandler {
             _end_on_drop: EndOnDrop::new(fatal_transport.connection_end()),
             fatal_transport,
             remote_forward_registry: RemoteForwardRegistry::default(),
-            agent_forwarding: AgentForwardingState::default(),
+            agent_forwarding,
             suppress_auth_banner: false,
             shown_banners: ShownBanners::current(),
             emit_kex_diagnostics: KexDiagnostics::default(),
@@ -3916,6 +3955,7 @@ impl ClientHandler {
             fingerprint: &presented.fingerprint,
             key_base64: &presented.key_base64,
             key_type: &presented.key_type,
+            agent: &self.policy.identity_agent,
         };
         super::known_hosts_command::run_known_hosts_command(command, &context)
             .await
@@ -4106,6 +4146,7 @@ pub(crate) async fn apply_known_hosts_command_order(
             fingerprint: "NONE",
             key_base64: "NONE",
             key_type: "NONE",
+            agent: &policy.identity_agent,
         };
         command_output =
             Some(super::known_hosts_command::run_known_hosts_command(command, &context).await?);
@@ -4321,10 +4362,13 @@ impl Handler for ClientHandler {
         let is_first = !self.initial_host_key_verified;
         self.finish_host_key_verification(&names.key).await?;
         self.connection_info.update_names(names);
-        let is_openssh = session.remote_sshid().starts_with(b"SSH-2.0-OpenSSH_");
-        self.connection_info
-            .is_openssh
-            .store(is_openssh, Ordering::Release);
+        let version = session.remote_sshid();
+        let is_openssh = version.starts_with(b"SSH-2.0-OpenSSH_");
+        let is_russh =
+            version.starts_with(b"SSH-2.0-russh_") || version.starts_with(b"SSH-2.0-bssh");
+        let info = &self.connection_info;
+        info.is_openssh.store(is_openssh, Ordering::Release);
+        info.is_russh.store(is_russh, Ordering::Release);
         if self.emit_kex_diagnostics.lines || tracing::enabled!(tracing::Level::DEBUG) {
             for line in kex_diagnostic_lines(names) {
                 crate::diagnosticln!("{line}");
@@ -4513,7 +4557,7 @@ impl Handler for ClientHandler {
                     Ok(agent) => agent,
                     Err(error) => {
                         tracing::warn!(
-                            path = %std::path::Path::new(&socket_path).display(),
+                            path = %socket_path.display(),
                             %error,
                             "Could not connect to the local SSH agent for forwarding"
                         );
@@ -5153,19 +5197,37 @@ mod fatal_transport_tests {
     #[test]
     #[serial_test::serial]
     fn agent_socket_selection_supports_explicit_paths_and_environment_names() {
-        let state = AgentForwardingState::default();
-        state.set_socket_path(Some("/tmp/explicit-agent.sock".to_string()));
-        assert_eq!(
-            state.socket_path().as_deref(),
-            Some(std::ffi::OsStr::new("/tmp/explicit-agent.sock"))
-        );
-
-        let _socket = EnvGuard::set("BSSH_TEST_FORWARD_AGENT_SOCK", "/tmp/env-agent.sock");
-        state.set_socket_path(Some("$BSSH_TEST_FORWARD_AGENT_SOCK".to_string()));
-        assert_eq!(
-            state.socket_path().as_deref(),
-            Some(std::ffi::OsStr::new("/tmp/env-agent.sock"))
-        );
+        let _variable = EnvGuard::set("BSSH_TEST_FORWARD_AGENT_SOCK", "/tmp/env-agent.sock");
+        let _socket = EnvGuard::set("SSH_AUTH_SOCK", "/tmp/environment.sock");
+        let own = IdentityAgent::Socket("/tmp/identity-agent.sock".into());
+        for (agent, path, expected) in [
+            (
+                &own,
+                Some("/tmp/explicit-agent.sock"),
+                Some("/tmp/explicit-agent.sock"),
+            ),
+            (
+                &own,
+                Some("$BSSH_TEST_FORWARD_AGENT_SOCK"),
+                Some("/tmp/env-agent.sock"),
+            ),
+            (&own, Some("$BSSH_TEST_NEVER_SET"), None),
+            (
+                &own,
+                Some("$SSH_AUTH_SOCK"),
+                Some("/tmp/identity-agent.sock"),
+            ),
+            (&own, None, Some("/tmp/identity-agent.sock")),
+            (
+                &IdentityAgent::Environment,
+                None,
+                Some("/tmp/environment.sock"),
+            ),
+            (&IdentityAgent::Disabled, None, None),
+        ] {
+            let state = AgentForwardingState::new(agent.clone(), path.map(str::to_string));
+            assert_eq!(state.socket_path(), expected.map(PathBuf::from), "{path:?}");
+        }
     }
 }
 

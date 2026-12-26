@@ -81,6 +81,7 @@ fn build_ssh_connection_config_resolver(
     SshConnectionConfigResolver::new()
         .with_ssh_config(Some(ctx.ssh_config.clone()))
         .with_cli_identity_files(cli.identity.clone())
+        .with_cli_identity_positions(cli.identity_positions.clone())
         .with_cli_keepalive_interval(cli.server_alive_interval)
         .with_cli_keepalive_max(cli.server_alive_count_max)
         .with_yaml_keepalive_interval(ctx.config.get_server_alive_interval(cluster_name))

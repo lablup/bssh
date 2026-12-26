@@ -64,7 +64,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     let forward_agent = config
         .forward_agent_socket_path
         .as_deref()
-        .map(|value| tokens.expand_home_for_dump(value))
+        .map(str::to_string)
         .unwrap_or_else(|| yes_no(config.forward_agent.unwrap_or(false)).to_string());
     output.line("forwardagent", forward_agent)?;
     output.line(
@@ -232,7 +232,7 @@ pub fn render_resolved_config(original_host: &str, config: &SshHostConfig) -> Re
     output.line("kexalgorithms", kex_names(config))?;
     output.line("macs", mac_names(config))?;
     if let Some(value) = config.identity_agent.as_deref() {
-        output.line("identityagent", tokens.expand_path_for_dump(value)?)?;
+        output.line("identityagent", value)?;
     }
     output.line(
         "securitykeyprovider",
@@ -447,7 +447,6 @@ const EMITTED_UNIMPLEMENTED: &[&str] = &[
     "gssapiauthentication",
     "hostbasedacceptedalgorithms",
     "hostbasedauthentication",
-    "identityagent",
     "loglevel",
     "nohostauthenticationforlocalhost",
     "permitremoteopen",

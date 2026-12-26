@@ -631,6 +631,8 @@ pub fn is_auth_error_for_password_fallback(error: &SshError) -> bool {
         | SshError::CertificateUnusable(_)
         | SshError::AgentAuthenticationFailed
         | SshError::AgentNoIdentities
+        | SshError::AgentLacksKey(_)
+        | SshError::NothingToOffer { .. }
         | SshError::AgentConnectionFailed
         | SshError::AgentRequestIdentitiesFailed => true,
 
@@ -821,6 +823,7 @@ Host beta
         let policy = SessionPolicy {
             environment: Vec::new(),
             local_command: None,
+            identity_agent: Default::default(),
             forward_agent: false,
             request_pty: false,
             pty_required: false,

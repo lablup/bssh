@@ -1033,7 +1033,7 @@ async fn a_path_without_a_meaning_ends_the_run_before_any_connection() {
             ("ROOT/${not-set}", "'not-set' is no name of a variable"),
             ("ROOT/%Z", "%Z is not supported"),
             ("ROOT/keys%", "incomplete token"),
-            ("~nobody/keys", "use the full path"),
+            ("~no-such-user-1/keys", "No such user 'no-such-user-1'"),
         ] {
             let given = format!("{option}={path}");
             let args = ["-o", &given, "target", "true"];

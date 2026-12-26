@@ -35,6 +35,7 @@ pub(crate) mod env_cache;
 mod evaluation;
 #[cfg(test)]
 mod evaluation_tests;
+mod identity_agent;
 mod include;
 #[cfg(test)]
 mod integration_tests;
@@ -134,10 +135,13 @@ pub(crate) fn validate_trusted_shell_remote_user(user: &str) -> Result<()> {
 pub use add_keys_to_agent::{AddKeysMode, AddKeysToAgent};
 pub use dump::render_resolved_config;
 pub use evaluation::SessionContext;
+pub use identity_agent::IdentityAgent;
+pub(crate) use identity_agent::system_message;
 pub use ip_qos::{IpQosParseError, IpQosPolicy, IpQosValue};
 pub use jump_host::DestinationHostKeyOptions;
 pub(crate) use jump_host::Hop;
-pub(crate) use path::expand_home;
+pub use path::NoSuchUser;
+pub(crate) use path::{expand_home, split_home};
 pub use rekey::{
     RUSSH_REKEY_BYTE_CEILING, RekeyDataLimit, RekeyLimit, RekeyLimitParseError, RekeyTimeLimit,
 };

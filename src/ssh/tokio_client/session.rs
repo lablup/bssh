@@ -220,17 +220,17 @@ impl Client {
                 })?;
         }
 
-        // Other servers may not answer this request at all, which would make the
-        // answers to the others ambiguous.
+        // A server that may not answer is not asked for one, which would make the
+        // answers to the other requests ambiguous.
         if let Some(sudo) = sudo
-            && self.server_is_openssh()
+            && let Some(answers) = self.answers_offered_variable()
             && !policy
                 .environment
                 .iter()
                 .any(|(name, _)| name == PROMPT_VARIABLE)
         {
             channel
-                .set_env(true, PROMPT_VARIABLE, sudo.prompt())
+                .set_env(answers, PROMPT_VARIABLE, sudo.prompt())
                 .await
                 .map_err(|source| {
                     self.session_error_or(super::Error::CommandExecution {
@@ -238,7 +238,9 @@ impl Client {
                         source,
                     })
                 })?;
-            requested.push(Requested::SudoPrompt);
+            if answers {
+                requested.push(Requested::SudoPrompt);
+            }
         }
 
         let (name, result) = match &policy.request {

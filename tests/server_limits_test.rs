@@ -433,6 +433,7 @@ async fn ask_for_session(socket: &Path, command: &str) -> UnixStream {
     let policy = SessionPolicy {
         environment: Vec::new(),
         local_command: None,
+        identity_agent: Default::default(),
         forward_agent: false,
         request_pty: false,
         pty_required: false,

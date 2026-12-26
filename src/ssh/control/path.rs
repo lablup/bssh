@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::ssh::ssh_config::{NoSuchUser, split_home};
 use crate::ssh::tokens::{canonical_host, connection_hash};
 
 /// Deterministic values used to expand an OpenSSH `ControlPath` template.
@@ -148,20 +149,13 @@ pub fn expand_control_path(
         return Err(ControlPathError::ContainsNul);
     }
 
-    let expanded_home = if template == "~" {
-        context.home_dir.to_string_lossy().into_owned()
-    } else if let Some(suffix) = template.strip_prefix("~/") {
-        context.home_dir.join(suffix).to_string_lossy().into_owned()
-    } else if template.starts_with('~') {
-        return Err(ControlPathError::UnsupportedTilde(template.to_string()));
-    } else {
-        template.to_string()
-    };
+    let home_dir = Some(context.home_dir.as_path());
+    // It has a value, because there is a home directory.
+    let (mut output, rest) = split_home(template, home_dir)?.unwrap_or_default();
 
     let connection_hash = context.connection_hash();
     let port = context.remote_port.to_string();
-    let mut output = String::with_capacity(expanded_home.len() + connection_hash.len());
-    let mut characters = expanded_home.chars().peekable();
+    let mut characters = rest.chars().peekable();
     while let Some(character) = characters.next() {
         if character == '$' && characters.peek() == Some(&'{') {
             characters.next();
@@ -282,10 +276,8 @@ pub enum ControlPathError {
     EmptyEnvironmentVariable,
     #[error("ControlPath environment variable '${{{0}}}' is not set")]
     EnvironmentVariableNotSet(String),
-    #[error(
-        "ControlPath '{0}' uses unsupported '~user' expansion; use '~/' for the current user's home"
-    )]
-    UnsupportedTilde(String),
+    #[error("ControlPath cannot be used: {0}")]
+    NoSuchUser(#[from] NoSuchUser),
     #[error(
         "ControlPath '{}' is {length} bytes, but this platform permits at most {maximum}; shorten the directory or use %C",
         path.display()

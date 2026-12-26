@@ -236,7 +236,7 @@ async fn open_jump_host(
         &host_desc,
         fatal_transport.connection_end(),
         connection_info.has_changed_key(),
-        ssh_connection_config.required_rsa_size,
+        ssh_connection_config,
     )
     .await;
     match login {
@@ -416,7 +416,7 @@ async fn open_destination(
         &dest_desc,
         fatal_transport.connection_end(),
         connection_info.has_changed_key(),
-        ssh_connection_config.required_rsa_size,
+        ssh_connection_config,
     )
     .await;
     match login {

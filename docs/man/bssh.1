@@ -267,6 +267,7 @@ and
 .B ~user
 at the start of the path, also if the shell did not because of quotes.
 As in OpenSSH, a file of yours that other users can read or change is not used.
+With this option, the default keys are not used. Name them as well if you need them. If the file does not exist, bssh gives a warning and goes on without the option.
 
 .TP
 .BR \-l ", " \-\-login " " \fIlogin_name\fR
@@ -1424,9 +1425,6 @@ ForwardX11, ForwardX11Timeout, ForwardX11Trusted, XAuthLocation
 .B Host-based and GSSAPI authentication
 HostbasedAuthentication, HostbasedAcceptedAlgorithms (also HostbasedKeyTypes), EnableSSHKeysign, GSSAPIAuthentication, GSSAPIDelegateCredentials, GSSAPIKeyExchange, GSSAPIKexAlgorithms, GSSAPIClientIdentity, GSSAPIServerIdentity, GSSAPIRenewalForcesRekey, GSSAPITrustDns. GSSAPIDelegateCredentials no is always true.
 .TP
-.B Agent
-IdentityAgent. The agent is that of the environment variable SSH_AUTH_SOCK.
-.TP
 .B Host keys and names
 NoHostAuthenticationForLocalhost, VisualHostKey, FingerprintHash (fingerprints are SHA256), WarnWeakCrypto, GlobalKnownHostsFile2, UserKnownHostsFile2, UseBlacklistedKeys, CanonicalizeHostname, CanonicalDomains, CanonicalizeFallbackLocal, CanonicalizeMaxDots, CanonicalizePermittedCNAMEs
 .TP
@@ -1911,7 +1909,7 @@ Example:
 .TP
 .B NumberOfPasswordPrompts
 Specifies the number of attempts before giving up, counted separately for password and
-keyboard-interactive authentication.
+keyboard-interactive authentication and for the passphrase of each key.
 Valid range is 1-10. Default is 3 in OpenSSH.
 Setting this to 1 is useful for automated scripts to fail quickly.
 .br
@@ -1998,34 +1996,51 @@ These options provide essential authentication management, security enforcement,
 .TP
 .B IdentitiesOnly
 Specifies that SSH should only use identity files explicitly configured in the SSH config.
-When enabled, SSH agent keys are ignored, preventing authentication conflicts in multi-account setups.
-Without an IdentityFile, the default files are used.
+When enabled, the keys of the agent that are not named in this way are not offered, preventing authentication conflicts in multi-account setups.
+Without an IdentityFile, the default files are used, and with one they are not, whatever the value of this option is.
 Default is no.
 .br
 Example:
 .I IdentitiesOnly yes
 
 .TP
+.B IdentityAgent
+Selects the agent with the keys of the user: the path of its socket, a variable that has the path, such as
+.BR $VAR ,
+or
+.B SSH_AUTH_SOCK
+for that variable, which is the default. The value
+.B none
+means no agent. A path can have
+.BR ~ ,
+.BR ~user ,
+.B ${VAR}
+and the tokens of ssh_config. The agent is used for the login,
+.BR AddKeysToAgent ,
+.B ForwardAgent yes
+and as
+.B SSH_AUTH_SOCK
+in
+.B KnownHostsCommand
+and
+.BR LocalCommand .
+If it cannot be reached, there is no agent, and no other one is used instead.
+.B \-v
+says so. A jump host uses the value that ssh_config gives it, and not the one of the command line.
+.br
+Example:
+.I IdentityAgent ~/.agents/work.sock
+
+.TP
 .B AddKeysToAgent
-Specifies whether a private key read from a file is added to the agent at
-.BR SSH_AUTH_SOCK .
+Specifies whether a private key read from a file is added to the agent of
+.BR IdentityAgent .
 The key is added after the server accepts it and before it signs, at most once per bssh run. Each target or jump host uses its own setting; when several of them share a key, the first one that tries to add it decides the lifetime and confirmation.
-With any value other than
-.BR no ,
-a configured key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
-This is also done, whatever the value is, if the file is not used because other users can read or change it.
+Whatever the value is, a key that the agent already holds is signed by the agent and its file is not read, so no passphrase is asked for.
 The key file is used when the agent is unreachable, does not list the key, or closes the connection before it answers, and a problem with adding a key never fails the connection.
 When the agent holds the key but refuses to sign, for example because its
 .B confirm
-question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys when the option is
-.BR no .
-The option has no effect when
-.B IdentityAgent
-is
-.B none
-or names another socket than
-.BR SSH_AUTH_SOCK ,
-because bssh cannot use that agent yet.
+question is declined, or does not answer within 30 seconds, bssh does not use that key's file and continues with the next identity or method. This also applies to default keys.
 Use
 .B -vvv
 to see why a key was not added. FIDO security keys
@@ -2464,7 +2479,17 @@ Current node's role (main or sub)
 .PP
 The cluster has the name bai_auto. It is used without \-\-cluster and \-H, and has all nodes, whatever the role of the current one is.
 
-Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured.
+If the first word after the options is exactly the name of a node of this cluster, bssh connects to this node only, as ssh does, so that mpirun, rsync, scp and git can start it. The same applies to a word with the form of a host, such as user@host, and with
+.BR \-W ,
+.BR \-N ,
+.BR \-O ,
+.BR \-M ,
+.BR \-S ,
+or
+.B \-s
+with a destination and a subsystem. Everything else is a command for all nodes.
+
+Note: Backend.AI multi-node clusters use SSH port 2200 by default, which is automatically configured. A connection to one node takes the port of the command line or of ssh_config first.
 
 .SH HOSTLIST EXPRESSIONS
 Hostlist expressions provide a compact way to specify multiple hosts using range notation,
@@ -2699,6 +2724,10 @@ Files are saved as hostname_passwd (e.g., web1_passwd, web2_passwd)
 .TP
 Backend.AI multi-node session (automatic):
 .B bssh "nvidia-smi"
+
+.TP
+One node of this session:
+.B bssh sub1 nvidia-smi
 
 .TP
 Increase verbosity for debugging:
@@ -3223,9 +3252,23 @@ Configuration file when XDG_CONFIG_HOME is set
 Files with the keys of known hosts. New keys go to the first one.
 
 .TP
-.I ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_dsa, ~/.ssh/id_mldsa44_ed25519
-Default SSH private keys (checked in order of preference). If a key is
-encrypted, bssh will prompt for the passphrase.
+.I ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ecdsa_sk, ~/.ssh/id_ed25519, ~/.ssh/id_ed25519_sk, ~/.ssh/id_mldsa44_ed25519, ~/.ssh/id_dsa
+Default SSH private keys, in the order in which they are offered. They are only used if no key is named with
+.BR \-i ,
+.B IdentityFile
+or ssh_key in config.yaml.
+.IP
+As with OpenSSH, bssh offers the certificates of
+.BR CertificateFile ,
+the named keys or default keys that the agent holds in the order of the agent, the other keys of the agent, and then the files that the agent does not hold in the order in which they are named. A certificate FILE\-cert.pub comes after its key, and only counts if no
+.B CertificateFile
+is given. A server ends the login after a number of keys (MaxAuthTries, 6 by default in OpenSSH). If the agent holds many keys,
+.B IdentitiesOnly yes
+leaves out those that are not named.
+.IP
+If a key is encrypted and the agent does not hold it, bssh asks for the passphrase after the server has accepted the public key. After a wrong passphrase it asks again, up to
+.B NumberOfPasswordPrompts
+times in all, and an empty answer goes on with the next key. A key in a PEM file needs KEY.pub for that, otherwise bssh asks first.
 .IP
 PKCS#8 files
 .RB ( "BEGIN ENCRYPTED PRIVATE KEY" )
@@ -3237,7 +3280,9 @@ converts it to the OpenSSH format.
 
 .TP
 .I $SSH_AUTH_SOCK
-SSH agent socket for agent-based authentication
+SSH agent socket for agent-based authentication, unless
+.B IdentityAgent
+names another one
 
 .SH ENVIRONMENT
 Switches take 1, true, yes, on, 0, false, no and off in any letter case. If a number

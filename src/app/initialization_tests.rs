@@ -161,7 +161,7 @@ mod tests {
         assert!(!looks_like_host_specification("."));
 
         // @ alone
-        assert!(looks_like_host_specification("@")); // Contains @, so considered host
+        assert!(!looks_like_host_specification("@")); // Neither a user nor a host
 
         // : alone
         assert!(looks_like_host_specification(":")); // Contains :, so considered host
