@@ -42,7 +42,7 @@
 //! ```
 
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,6 +102,16 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// How many buckets there are at most.
+const MAX_BUCKETS: usize = 65_536;
+
+/// How many buckets one attempt drops at most because they are not needed anymore. It
+/// adds at most one, so they get fewer.
+const DROPS_PER_ATTEMPT: usize = 2;
+
+/// Longer than any bucket is kept, and short enough for every clock.
+const MAX_WAIT_SECS: f64 = 1e9;
+
 /// Token bucket for a single key.
 #[derive(Debug)]
 struct TokenBucket {
@@ -109,8 +119,111 @@ struct TokenBucket {
     tokens: f64,
     /// Last refill timestamp
     last_refill: Instant,
-    /// Last access timestamp (for cleanup)
-    last_access: Instant,
+    /// Its place in [`Buckets::by_full`].
+    place: Place,
+}
+
+/// When a bucket is full again, and a number that no other bucket has.
+type Place = (Instant, u64);
+
+#[derive(Debug)]
+struct Buckets<K> {
+    of_keys: HashMap<K, TokenBucket>,
+    /// The first one is the first to be full again.
+    by_full: BTreeMap<Place, K>,
+    last_number: u64,
+}
+
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self {
+            of_keys: HashMap::new(),
+            by_full: BTreeMap::new(),
+            last_number: 0,
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> Buckets<K> {
+    fn remove(&mut self, key: &K) {
+        if let Some(bucket) = self.of_keys.remove(key) {
+            self.by_full.remove(&bucket.place);
+        }
+    }
+
+    fn drop_first(&mut self) {
+        if let Some((_, key)) = self.by_full.pop_first() {
+            self.of_keys.remove(&key);
+        }
+    }
+
+    /// Drop some buckets that say no more than a new one.
+    fn drop_unneeded(&mut self, now: Instant, config: &RateLimitConfig) {
+        for _ in 0..DROPS_PER_ATTEMPT {
+            let first = self.by_full.first_key_value();
+            let bucket = first.and_then(|(_, key)| self.of_keys.get(key));
+            if bucket.is_none_or(|bucket| bucket.tokens_at(now, config) < maximum(config)) {
+                return;
+            }
+            self.drop_first();
+        }
+    }
+
+    /// Change the tokens of `key`, which starts with a full bucket, and return them.
+    fn update(
+        &mut self,
+        key: &K,
+        config: &RateLimitConfig,
+        now: Instant,
+        change: impl FnOnce(&mut f64),
+    ) -> f64 {
+        let maximum = maximum(config);
+        let old = self.of_keys.remove(key);
+        let mut tokens = maximum;
+        let number = if let Some(bucket) = old {
+            self.by_full.remove(&bucket.place);
+            tokens = bucket.tokens_at(now, config);
+            bucket.place.1
+        } else {
+            // The bucket that is full first has the least to lose. One of a key at its
+            // limit is the last one.
+            if self.of_keys.len() >= MAX_BUCKETS {
+                self.drop_first();
+            }
+            self.last_number += 1;
+            self.last_number
+        };
+        change(&mut tokens);
+        let tokens = tokens.min(maximum);
+        // Also without a refill, the emptiest is the last one.
+        let until_full = (maximum - tokens) / config.refill_rate.max(1e-6);
+        let place = (
+            now + Duration::from_secs_f64(until_full.min(MAX_WAIT_SECS)),
+            number,
+        );
+        self.by_full.insert(place, key.clone());
+        let bucket = TokenBucket {
+            tokens,
+            last_refill: now,
+            place,
+        };
+        self.of_keys.insert(key.clone(), bucket);
+        tokens
+    }
+}
+
+fn maximum(config: &RateLimitConfig) -> f64 {
+    f64::from(config.max_tokens)
+}
+
+impl TokenBucket {
+    fn tokens_at(&self, now: Instant, config: &RateLimitConfig) -> f64 {
+        let elapsed = now.duration_since(self.last_refill);
+        if elapsed >= config.cleanup_after {
+            return maximum(config);
+        }
+        (self.tokens + elapsed.as_secs_f64() * config.refill_rate).min(maximum(config))
+    }
 }
 
 /// Generic token bucket rate limiter.
@@ -129,6 +242,13 @@ struct TokenBucket {
 /// # Thread Safety
 ///
 /// The rate limiter is thread-safe and can be shared across async tasks.
+///
+/// # Number of keys
+///
+/// A bucket is dropped some time after it is full again or was not used for
+/// `cleanup_after`. There are at most 65,536. A further one takes the place of the one
+/// that is full first, so a key at its limit keeps it, and no new key is refused. An
+/// attempt takes about the same time for any number of keys.
 ///
 /// # Examples
 ///
@@ -154,7 +274,7 @@ where
     K: Hash + Eq + Clone + Send + Sync,
 {
     /// Token buckets per key
-    buckets: Arc<RwLock<HashMap<K, TokenBucket>>>,
+    buckets: Arc<RwLock<Buckets<K>>>,
     /// Rate limit configuration
     config: RateLimitConfig,
 }
@@ -169,7 +289,7 @@ where
     /// cleanup after 5 minutes of inactivity.
     pub fn new() -> Self {
         Self {
-            buckets: Arc::new(RwLock::new(HashMap::new())),
+            buckets: Arc::new(RwLock::new(Buckets::default())),
             config: RateLimitConfig::default(),
         }
     }
@@ -191,7 +311,7 @@ where
     /// ```
     pub fn with_config(config: RateLimitConfig) -> Self {
         Self {
-            buckets: Arc::new(RwLock::new(HashMap::new())),
+            buckets: Arc::new(RwLock::new(Buckets::default())),
             config,
         }
     }
@@ -213,7 +333,7 @@ where
     /// ```
     pub fn with_simple_config(max_tokens: u32, refill_rate: f64) -> Self {
         Self {
-            buckets: Arc::new(RwLock::new(HashMap::new())),
+            buckets: Arc::new(RwLock::new(Buckets::default())),
             config: RateLimitConfig {
                 max_tokens,
                 refill_rate,
@@ -253,32 +373,19 @@ where
     pub async fn try_acquire(&self, key: &K) -> Result<()> {
         let mut buckets = self.buckets.write().await;
         let now = Instant::now();
-
-        // Clean up old buckets periodically to prevent unbounded memory growth
-        // Use a lower threshold to trigger cleanup more frequently
-        if buckets.len() > 10 {
-            self.cleanup_old_buckets(&mut buckets, now);
-        }
-
-        let bucket = buckets.entry(key.clone()).or_insert_with(|| TokenBucket {
-            tokens: self.config.max_tokens as f64,
-            last_refill: now,
-            last_access: now,
+        buckets.drop_unneeded(now, &self.config);
+        let mut is_allowed = false;
+        let tokens = buckets.update(key, &self.config, now, |tokens| {
+            is_allowed = *tokens >= 1.0;
+            if is_allowed {
+                *tokens -= 1.0;
+            }
         });
-
-        // Refill tokens based on time elapsed
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        let tokens_to_add = elapsed * self.config.refill_rate;
-        bucket.tokens = (bucket.tokens + tokens_to_add).min(self.config.max_tokens as f64);
-        bucket.last_refill = now;
-        bucket.last_access = now;
-
-        // Try to consume a token
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        drop(buckets);
+        if is_allowed {
             Ok(())
         } else {
-            let wait_time = (1.0 - bucket.tokens) / self.config.refill_rate;
+            let wait_time = (1.0 - tokens) / self.config.refill_rate;
             // Log without exposing the key to prevent information disclosure
             warn!("Rate limit exceeded: wait {:.1}s before retry", wait_time);
             bail!("Rate limit exceeded. Please wait {wait_time:.1} seconds before retrying.")
@@ -288,8 +395,10 @@ where
     /// Give back a token that [`Self::try_acquire`] took, for an operation that
     /// does not count in the end.
     pub async fn give_back(&self, key: &K) {
-        if let Some(bucket) = self.buckets.write().await.get_mut(key) {
-            bucket.tokens = (bucket.tokens + 1.0).min(self.config.max_tokens as f64);
+        let mut buckets = self.buckets.write().await;
+        // Without a bucket, the key has all its tokens.
+        if buckets.of_keys.contains_key(key) {
+            buckets.update(key, &self.config, Instant::now(), |tokens| *tokens += 1.0);
         }
     }
 
@@ -306,20 +415,15 @@ where
     /// `true` if the key is rate limited, `false` otherwise.
     pub async fn is_rate_limited(&self, key: &K) -> bool {
         let buckets = self.buckets.read().await;
-        if let Some(bucket) = buckets.get(key) {
-            let now = Instant::now();
-            let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-            let tokens_available = (bucket.tokens + elapsed * self.config.refill_rate)
-                .min(self.config.max_tokens as f64);
-            tokens_available < 1.0
-        } else {
-            false
-        }
+        buckets
+            .of_keys
+            .get(key)
+            .is_some_and(|bucket| bucket.tokens_at(Instant::now(), &self.config) < 1.0)
     }
 
     /// Get the current token count for a key.
     ///
-    /// Returns `None` if the key has no bucket (never been rate limited).
+    /// Returns `None` if the key has no bucket, because it was not used or is full again.
     ///
     /// # Arguments
     ///
@@ -330,18 +434,10 @@ where
     /// The current (estimated) token count, or `None` if no bucket exists.
     pub async fn get_tokens(&self, key: &K) -> Option<f64> {
         let buckets = self.buckets.read().await;
-        buckets.get(key).map(|bucket| {
-            let now = Instant::now();
-            let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-            (bucket.tokens + elapsed * self.config.refill_rate).min(self.config.max_tokens as f64)
-        })
-    }
-
-    /// Clean up old token buckets that haven't been used recently.
-    fn cleanup_old_buckets(&self, buckets: &mut HashMap<K, TokenBucket>, now: Instant) {
-        buckets.retain(|_key, bucket| {
-            now.duration_since(bucket.last_access) < self.config.cleanup_after
-        });
+        buckets
+            .of_keys
+            .get(key)
+            .map(|bucket| bucket.tokens_at(Instant::now(), &self.config))
     }
 
     /// Reset rate limit for a specific key.
@@ -362,7 +458,7 @@ where
     /// This removes all buckets, resetting the rate limiter to initial state.
     pub async fn clear_all(&self) {
         let mut buckets = self.buckets.write().await;
-        buckets.clear();
+        *buckets = Buckets::default();
     }
 
     /// Get the number of tracked keys.
@@ -370,7 +466,7 @@ where
     /// Returns the number of keys currently being rate limited.
     pub async fn tracked_key_count(&self) -> usize {
         let buckets = self.buckets.read().await;
-        buckets.len()
+        buckets.of_keys.len()
     }
 
     /// Get the rate limit configuration.
@@ -520,5 +616,46 @@ mod tests {
         // All should work again
         assert!(limiter.try_acquire(&"host1".to_string()).await.is_ok());
         assert!(limiter.try_acquire(&"host2".to_string()).await.is_ok());
+    }
+
+    /// A bucket that is full again says no more than none.
+    #[tokio::test]
+    async fn full_buckets_are_dropped() {
+        let limiter: RateLimiter<u32> = RateLimiter::with_simple_config(2, 1000.0);
+        for key in 0..1000 {
+            limiter.try_acquire(&key).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for _ in 0..1000 {
+            let _ = limiter.try_acquire(&1000).await;
+        }
+        assert_eq!(limiter.tracked_key_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn unused_buckets_are_dropped_before_they_are_full() {
+        let unused = Duration::from_millis(5);
+        let limiter = RateLimiter::with_config(RateLimitConfig::new(1, 0.0, unused));
+        limiter.try_acquire(&1).await.unwrap();
+        tokio::time::sleep(unused).await;
+        limiter.try_acquire(&1).await.unwrap();
+        tokio::time::sleep(unused).await;
+        limiter.try_acquire(&2).await.unwrap();
+        assert_eq!(limiter.tracked_key_count().await, 1);
+    }
+
+    /// Many other keys neither reset a limit nor are refused themselves.
+    #[tokio::test]
+    async fn many_keys_have_no_effect_on_a_limited_one() {
+        // So slow that no bucket gets full during the test.
+        let limiter: RateLimiter<u32> = RateLimiter::with_simple_config(2, 0.0);
+        for _ in 0..2 {
+            limiter.try_acquire(&0).await.unwrap();
+        }
+        for key in 1..70_000 {
+            limiter.try_acquire(&key).await.unwrap();
+        }
+        limiter.try_acquire(&0).await.unwrap_err();
+        assert_eq!(limiter.tracked_key_count().await, MAX_BUCKETS);
     }
 }

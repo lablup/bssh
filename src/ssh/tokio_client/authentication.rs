@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 #[cfg(not(target_os = "windows"))]
 use super::agent_keys::{
     AddToAgent, AgentCopy, AgentSigner, agent_identities, find_agent_copy, has_answered,
-    is_agent_transport_failure,
+    is_agent_transport_failure, is_silent, note_silent,
 };
 use super::auth_session::{AttemptOutcome, AuthSession, is_same_certificate};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
@@ -772,9 +772,20 @@ where
         })?
 }
 
+/// How long a login waits for an agent that has not answered this process before.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn agent_limit(agent: &IdentityAgent) -> std::time::Duration {
+    if is_silent(agent) {
+        std::time::Duration::from_secs(1)
+    } else {
+        AGENT_OPERATION_TIMEOUT
+    }
+}
+
 /// [`bounded_agent_setup_operation`] for a login. An agent that has answered this
 /// process before is only busy, for example with a `confirm` question for another
-/// host, and gets as long as that may take.
+/// host, and gets as long as that may take. One that has only been silent gets a short
+/// time, so that it does not hold up every login of the run.
 #[cfg(not(target_os = "windows"))]
 pub(super) async fn bounded_agent_operation<T, F>(
     agent: &IdentityAgent,
@@ -785,17 +796,20 @@ where
     F: std::future::Future<Output = Result<T, super::Error>>,
 {
     let mut operation = std::pin::pin!(operation);
-    if let Ok(result) = tokio::time::timeout(AGENT_OPERATION_TIMEOUT, &mut operation).await {
+    let mut limit = agent_limit(agent);
+    let mut result = tokio::time::timeout(limit, &mut operation).await;
+    if result.is_err() && has_answered(agent) {
+        let rest = AUTH_PROMPT_TIMEOUT - limit;
+        limit = AUTH_PROMPT_TIMEOUT;
+        result = tokio::time::timeout(rest, operation).await;
+    }
+    if let Ok(result) = result {
+        if !matches!(result, Err(super::Error::AgentConnectionFailed)) {
+            note_silent(agent, false);
+        }
         return result;
     }
-    let mut limit = AGENT_OPERATION_TIMEOUT;
-    if has_answered(agent) {
-        let rest = AUTH_PROMPT_TIMEOUT - limit;
-        if let Ok(result) = tokio::time::timeout(rest, operation).await {
-            return result;
-        }
-        limit = AUTH_PROMPT_TIMEOUT;
-    }
+    note_silent(agent, !has_answered(agent));
     Err(super::Error::AgentOperationTimeout {
         action,
         seconds: limit.as_secs(),

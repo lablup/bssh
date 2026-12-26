@@ -124,6 +124,9 @@ async fn run() -> Result<()> {
             write_answer(VERSION_LINE);
             return Ok(());
         }
+        if let Some(help) = invocation.help.as_deref() {
+            Cli::parse_from(["bssh", help]);
+        }
         if let Some(query) = invocation.query.as_deref() {
             if !is_supported_query(query) {
                 bssh::diagnosticln!("Unsupported query \"{query}\"");

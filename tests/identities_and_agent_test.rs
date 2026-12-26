@@ -907,6 +907,28 @@ async fn a_slow_agent_has_one_limit_for_all_its_answers() {
     assert!(shown.contains("does not answer"), "{shown}");
 }
 
+/// Only the first logins of a run wait the whole time for an agent that does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_agent_does_not_hold_up_every_host() {
+    let client = Client::new();
+    let server = client.own_server(&client.files.path("named")).await;
+    let names = ["a", "b", "c", "d", "e", "f"];
+    client.configure_ports(&names.map(|name| (name, server.port)), "");
+    let socket = client.files.path("home/silent.sock");
+    // Nobody accepts the connections.
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let environment = [("SSH_AUTH_SOCK", socket.as_path())];
+    let hosts = names.join(",");
+    let start = std::time::Instant::now();
+    let arguments = ["--parallel", "1", "-i", "named", "-H", &hosts, "true"];
+    let (code, shown) = client.run_with(&arguments, &environment);
+    let time = start.elapsed();
+    assert_eq!(code, Some(0), "{shown}");
+    // 5 seconds, and five times 1 second. Without the short limit, it takes 30.
+    assert!(time > Duration::from_secs(5), "{time:?}: {shown}");
+    assert!(time < Duration::from_secs(25), "{time:?}: {shown}");
+}
+
 /// A key that the agent refuses to sign with is not taken from its file either, so a login
 /// that fails for this reason has to say so.
 #[tokio::test(flavor = "multi_thread")]

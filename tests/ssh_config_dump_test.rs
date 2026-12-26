@@ -1065,6 +1065,102 @@ fn long_names_mean_the_same_as_short_ones() {
     assert!(shown("-q").contains("loglevel QUIET\n"));
 }
 
+/// A command line for a run needs no changes to see the settings of it.
+#[test]
+fn long_options_of_bssh_are_taken() {
+    let shown = |options: &[&str]| {
+        let output = run(&[&["-F", "/dev/null", "-G"], options, &["target"]].concat());
+        assert!(output.status.success(), "{options:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{options:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let usual = shown(&[]);
+    for (options, expected) in [
+        (
+            &["--strict-host-key-checking", "yes"][..],
+            "stricthostkeychecking yes\n",
+        ),
+        (
+            &["--strict-host-key-checking=yes", "--timeout", "5"],
+            "stricthostkeychecking yes\n",
+        ),
+        (&["--connect-timeout", "7"], "connecttimeout 7\n"),
+        (&["--server-alive-interval=9"], "serveraliveinterval 9\n"),
+        (&["--server-alive-count-max=2"], "serveralivecountmax 2\n"),
+    ] {
+        assert!(shown(options).contains(expected), "{options:?}");
+    }
+    // These have no counterpart in ssh_config.
+    for options in [
+        &["--timeout", "5"][..],
+        &["--timeout=0", "--parallel", "20", "--color=never"],
+        &["--output-dir", "somewhere"],
+        &["--use-agent", "--password", "--sudo-password", "--batch"],
+        &["--stream", "--no-prefix", "--fail-fast", "--any-failure"],
+        &["--check-all-nodes"],
+        &["--require-all-success"],
+    ] {
+        assert_eq!(shown(options), usual, "{options:?}");
+    }
+    let output = run(&["-F", "/dev/null", "target", "--timeout", "5", "-G"]);
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), usual);
+
+    for (options, expected) in [
+        (&["-H", "a,b"][..], "Option '-H' cannot be combined with -G"),
+        (&["--hosts=a"], "Option '--hosts' cannot be combined"),
+        (&["--cluster", "a"], "Option '--cluster' cannot be combined"),
+        (&["--filter", "a"], "Option '--filter' cannot be combined"),
+        (&["--exclude", "a"], "Option '--exclude' cannot be combined"),
+        (&["--config", "a"], "Option '--config' cannot be combined"),
+        (
+            &["--timeout", "soon"],
+            "invalid value 'soon' for '--timeout",
+        ),
+        (&["--parallel=0"], "invalid value '0' for '--parallel"),
+        (&["--color=red"], "[possible values: auto, always, never]"),
+        (&["--batch=yes"], "unexpected value 'yes' for '--batch'"),
+        (&["--quiet=yes"], "Option '--quiet' takes no value"),
+        (
+            &["--any-failure", "--check-all-nodes"],
+            "cannot be used with",
+        ),
+        (&["--nonsense"], "Unknown option '--nonsense'"),
+    ] {
+        let output = run(&[&["-F", "/dev/null", "-G"], options, &["target"]].concat());
+        assert_eq!(output.status.code(), Some(255), "{options:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{options:?}: {output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{options:?}: {error}");
+        assert!(!error.contains("Usage"), "{options:?}: {error}");
+    }
+
+    let version = run(&["-V"]);
+    let output = run(&["-G", "--version", "target"]);
+    assert_eq!(output, version);
+    for help in ["-h", "--help"] {
+        assert_eq!(run(&["-G", help]), run(&[help]));
+    }
+}
+
+/// `-G` of the command that runs on hosts belongs to that.
+#[test]
+fn a_command_keeps_its_own_g() {
+    for hosts in [
+        &["-H", "127.0.0.1:1"][..],
+        &["-H127.0.0.1:1"],
+        &["--hosts=127.0.0.1:1"],
+        &["--timeout", "5", "-H", "127.0.0.1:1"],
+        &["--timeout", "5", "127.0.0.1:1"],
+    ] {
+        let output = run(&[hosts, &["grep", "-G", "pattern"]].concat());
+        let shown = [output.stdout, output.stderr].concat();
+        let shown = String::from_utf8(shown).unwrap();
+        // The login fails, and not the check of the options.
+        assert!(!output.status.success(), "{hosts:?}: {shown}");
+        assert!(!shown.contains("ption '-"), "{hosts:?}: {shown}");
+    }
+}
+
 /// Files of Linux distributions and of users have these to be explicit.
 #[test]
 fn values_that_change_nothing_are_not_reported() {

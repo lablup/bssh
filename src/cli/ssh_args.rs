@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
+use clap::Parser as _;
 
 use crate::ssh::known_hosts::StrictHostKeyChecking;
 use crate::utils::sanitize::is_ipv6_address;
@@ -146,6 +147,8 @@ pub struct SshDumpInvocation {
     /// Terminal SSH options take priority over `-G` after raw argv parsing.
     pub version: bool,
     pub query: Option<String>,
+    /// `-h` or `--help`, as it is given.
+    pub help: Option<String>,
 }
 
 impl SshDumpInvocation {
@@ -177,6 +180,8 @@ impl SshDumpInvocation {
         let mut saw_dump = false;
         let mut version = false;
         let mut query = None;
+        let mut help = None;
+        let mut run_options = Vec::new();
 
         'arguments: while index < args.len() {
             let argument = &args[index];
@@ -208,7 +213,15 @@ impl SshDumpInvocation {
                 let (name, attached) = long
                     .split_once('=')
                     .map_or((long, None), |(name, value)| (name, Some(value)));
-                if let Some(value_name) = long_value_name(name) {
+                if SELECTS_HOSTS.contains(&name) {
+                    anyhow::bail!(
+                        "Option '--{name}' cannot be combined with -G, which needs one destination"
+                    );
+                } else if RUN_VALUES.contains(&name) {
+                    let (value, consumed) = value_for(args, index, attached, name)?;
+                    run_options.push(format!("--{name}={value}"));
+                    index += consumed;
+                } else if let Some(value_name) = long_value_name(name) {
                     let (value, consumed) = value_for(args, index, attached, value_name)?;
                     apply_value(
                         value_name,
@@ -226,7 +239,20 @@ impl SshDumpInvocation {
                     has_empty_tag |= value_name == "tag" && value.is_empty();
                     index += consumed;
                 } else {
+                    let is_flag = attached.is_none();
                     match name {
+                        name if RUN_FLAGS.contains(&name) => run_options.push(argument.clone()),
+                        "config" => anyhow::bail!(
+                            "Option '--config' cannot be combined with -G, which does not show the settings of config.yaml"
+                        ),
+                        "help" if is_flag => {
+                            help = Some(argument.clone());
+                            break 'arguments;
+                        }
+                        "version" if is_flag => {
+                            version = true;
+                            break 'arguments;
+                        }
                         "print-config" => saw_dump = true,
                         "ipv4" => set_priority(
                             &mut priority_overrides,
@@ -265,6 +291,9 @@ impl SshDumpInvocation {
                         }
                         "verbose" => {}
                         _ => anyhow::bail!("Unknown option '--{name}'"),
+                    }
+                    if !is_flag && !RUN_FLAGS.contains(&name) {
+                        anyhow::bail!("Option '--{name}' takes no value");
                     }
                 }
                 index += 1;
@@ -400,6 +429,13 @@ impl SshDumpInvocation {
                             break 'arguments;
                         }
                         'q' => set_priority(&mut priority_overrides, "loglevel", "LogLevel=QUIET"),
+                        'h' => {
+                            help = Some("-h".to_string());
+                            break 'arguments;
+                        }
+                        'H' => anyhow::bail!(
+                            "Option '-H' cannot be combined with -G, which needs one destination"
+                        ),
                         '2' | 'v' | 'y' => {}
                         _ => anyhow::bail!("Unknown option '-{short}'"),
                     }
@@ -411,7 +447,8 @@ impl SshDumpInvocation {
         if !saw_dump && !dump_requested {
             anyhow::bail!("Resolved configuration invocation is missing -G");
         }
-        let terminal = version || query.is_some();
+        let terminal = version || query.is_some() || help.is_some();
+        check_run_options(run_options)?;
         let destination = if terminal {
             destination.unwrap_or_default()
         } else {
@@ -440,8 +477,43 @@ impl SshDumpInvocation {
             command: args.get(index..).unwrap_or_default().join(" "),
             version,
             query,
+            help,
         })
     }
+}
+
+/// Long options that name the hosts of a run.
+const SELECTS_HOSTS: &[&str] = &["hosts", "cluster", "filter", "exclude"];
+
+/// Long options with a value that change how bssh runs or prints, and nothing that `-G`
+/// shows.
+const RUN_VALUES: &[&str] = &["parallel", "timeout", "color", "output-dir"];
+
+/// The same without a value.
+const RUN_FLAGS: &[&str] = &[
+    "use-agent",
+    "password",
+    "sudo-password",
+    "batch",
+    "stream",
+    "no-prefix",
+    "fail-fast",
+    "any-failure",
+    "require-all-success",
+    "check-all-nodes",
+];
+
+/// Refuse what a run would refuse.
+fn check_run_options(options: Vec<String>) -> Result<()> {
+    let arguments = [vec!["bssh".to_string()], options, vec!["host".to_string()]].concat();
+    if let Err(error) = super::Cli::try_parse_from(arguments) {
+        let error = error.to_string();
+        let error = error.strip_prefix("error: ").unwrap_or(&error);
+        let problem = error.split("\n\nUsage:").next().unwrap_or(error);
+        let problem = problem.split("\n\nFor more").next().unwrap_or(problem);
+        anyhow::bail!("{problem}");
+    }
+    Ok(())
 }
 
 fn add_destination_overrides(destination: &str, overrides: &mut Vec<String>) -> Result<()> {
@@ -657,6 +729,7 @@ fn service_port(_name: &str) -> Option<u16> {
 
 fn scan_for_dump_flag(args: &[String]) -> bool {
     let mut index = 1usize;
+    // With an option that names the hosts, the first word is the command.
     let mut destination_seen = false;
     let mut saw_dump = false;
     while index < args.len() {
@@ -679,6 +752,7 @@ fn scan_for_dump_flag(args: &[String]) -> bool {
             if name == "print-config" {
                 saw_dump = true;
             }
+            destination_seen |= matches!(name, "hosts" | "cluster");
             if long_takes_value(name) && !attached {
                 index += 1;
             }
@@ -687,6 +761,7 @@ fn scan_for_dump_flag(args: &[String]) -> bool {
                 if short == 'G' {
                     saw_dump = true;
                 }
+                destination_seen |= short == 'H';
                 if short_takes_value(short) {
                     if position + short.len_utf8() == shorts.len() {
                         index += 1;
@@ -766,6 +841,7 @@ fn short_takes_value(short: char) -> bool {
             | 'E'
             | 'e'
             | 'F'
+            | 'H'
             | 'I'
             | 'i'
             | 'J'
@@ -786,6 +862,9 @@ fn short_takes_value(short: char) -> bool {
 
 fn long_takes_value(name: &str) -> bool {
     long_value_name(name).is_some()
+        || RUN_VALUES.contains(&name)
+        || SELECTS_HOSTS.contains(&name)
+        || name == "config"
 }
 
 fn long_value_name(name: &str) -> Option<&str> {
