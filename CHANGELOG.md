@@ -124,6 +124,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `bssh -G` takes the long options of bssh, such as `--timeout` and `--parallel`, so the command line of a run needs no changes to see its settings. `--strict-host-key-checking`, `--connect-timeout`, `--server-alive-interval` and `--server-alive-count-max` show in the output, and options without a counterpart in ssh_config do not. `-H`, `--cluster`, `--filter`, `--exclude` and `--config` are an error that says why. `-h` and `--help` print the help (#433).
+- `bssh -Hhost1,host2 grep -G pattern` and `bssh --cluster=NAME grep -G pattern` run the command. The `-G` was taken as the option of bssh (#433).
+- If an SSH agent does not answer, only the first logins of a run wait 5 seconds for it. Later ones wait 1 second, until it answers again. An agent that has listed its keys before in the run still has 30 seconds, for example for a `confirm` question (#433).
+- The limits for attempts per host and per address keep up to 65,536 of them. When there are more, the one that is nearest to its full number of attempts gives up its place (#433).
 - bssh does not ask for the passphrase of a key that the agent holds, also without `AddKeysToAgent`. The public key comes from the file or from `KEY.pub` (#432).
 - An RSA key takes one of the attempts that a server allows. bssh offered it with SHA-512 and SHA-256 (#432).
 - With `AddKeysToAgent`, bssh asks for the passphrase once for many hosts. It asked for each host that had started before the first answer (#432).

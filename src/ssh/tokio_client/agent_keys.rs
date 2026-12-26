@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use super::authentication::{
-    AGENT_OPERATION_TIMEOUT, AgentHistory, Offer, bind_agent_session, bounded_agent_operation,
+    AgentHistory, Offer, agent_limit, bind_agent_session, bounded_agent_operation,
     bounded_agent_setup_operation, connect_agent, connect_bound_agent,
 };
 use super::login_limit::signature;
@@ -93,6 +93,23 @@ fn was_listed(agent: &IdentityAgent, key: &KeyData) -> bool {
 pub(super) fn has_answered(agent: &IdentityAgent) -> bool {
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     held.contains_key(&agent.socket())
+}
+
+/// The agents that let a login wait in vain and have not answered since.
+static SILENT: LazyLock<Mutex<HashSet<Option<PathBuf>>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn is_silent(agent: &IdentityAgent) -> bool {
+    let silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+    silent.contains(&agent.socket())
+}
+
+pub(super) fn note_silent(agent: &IdentityAgent, is_silent: bool) {
+    let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_silent {
+        silent.insert(agent.socket());
+    } else {
+        silent.remove(&agent.socket());
+    }
 }
 
 /// The key of an identity that is no certificate.
@@ -319,7 +336,7 @@ pub(super) async fn agent_identities<H: Handler>(
     if history.unresponsive {
         return Err(super::Error::AgentOperationTimeout {
             action,
-            seconds: AGENT_OPERATION_TIMEOUT.as_secs(),
+            seconds: agent_limit(&history.agent).as_secs(),
         });
     }
     // One limit for all steps.
@@ -495,6 +512,12 @@ mod tests {
             (&known, 31, Some(30)),
             (&unknown, 4, None),
             (&unknown, 6, Some(5)),
+            // It was silent once, until it answers again.
+            (&unknown, 2, Some(1)),
+            (&unknown, 0, None),
+            (&unknown, 4, None),
+            // Its answer comes after the first limit.
+            (&known, 29, None),
         ] {
             let work = async {
                 tokio::time::sleep(Duration::from_secs(needed)).await;

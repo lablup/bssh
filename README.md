@@ -808,7 +808,7 @@ bssh supports multiple authentication methods:
 
 ### SSH Agent
 - **Auto-detection**: Automatically uses SSH agent if `SSH_AUTH_SOCK` is set
-- **Another agent**: `IdentityAgent` in ssh_config or `-o IdentityAgent=...` selects the agent of a host: the path of a socket with `~`, `~user`, `${VAR}` and the tokens of ssh_config, a variable that has the path as in `$VAR`, `SSH_AUTH_SOCK`, or `none`. It holds for the login, `AddKeysToAgent`, `ForwardAgent yes` and `SSH_AUTH_SOCK` in `KnownHostsCommand` and `LocalCommand`. A jump host uses the one that ssh_config gives it. If the agent cannot be reached, there is none, and no other one takes its place. `-v` says so
+- **Another agent**: `IdentityAgent` in ssh_config or `-o IdentityAgent=...` selects the agent of a host: the path of a socket with `~`, `~user`, `${VAR}` and the tokens of ssh_config, a variable that has the path as in `$VAR`, `SSH_AUTH_SOCK`, or `none`. It holds for the login, `AddKeysToAgent`, `ForwardAgent yes` and `SSH_AUTH_SOCK` in `KnownHostsCommand` and `LocalCommand`. A jump host uses the one that ssh_config gives it. If the agent cannot be reached, there is none, and no other one takes its place. `-v` says so. A login waits 5 seconds for an agent that does not answer, and later logins of the run 1 second each, until it answers again. One that has listed its keys before in the run has 30 seconds, because it may be asking its user
 - **Encrypted keys**: The agent is asked first for the named keys and the default keys. bssh does not ask for the passphrase of a key that the agent holds. For a key in a PEM file, it needs `KEY.pub` to know that
 - **Explicit**: Use `--use-agent` to force SSH agent authentication
 
@@ -1647,7 +1647,7 @@ Host web.secure.prod.example.com
 
 A line or a `-o` option with more values than OpenSSH allows is an error that names the keyword and the place, for example `HostName a b`. A value with spaces needs quotes, and the entries of a list such as `Ciphers` are separated by commas without spaces. An empty value such as `User ""` is an error too, except for keywords where OpenSSH allows it. `LocalForward` and `RemoteForward` take the listener and the target as two words, as in `LocalForward 8080 internal-server:80`. Only `RemoteForward` may leave out the target, which makes it a dynamic forward.
 
-`bssh -G host` prints the values in effect for a host. What is not set has the value that bssh uses, for example `connecttimeout 30`. The settings of `config.yaml` are not included.
+`bssh -G host` prints the values in effect for a host. What is not set has the value that bssh uses, for example `connecttimeout 30`. The settings of `config.yaml` are not included. `-G` can be added to the command line of a run on one host: options such as `--connect-timeout` show in the output, and those without a counterpart in ssh_config, such as `--timeout`, change nothing there. `-H`, `--cluster`, `--filter`, `--exclude` and `--config` cannot be combined with it.
 
 ```bash
 # Use default SSH config (~/.ssh/config)
