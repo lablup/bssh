@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use crate::ssh::ssh_config::AddKeysToAgent;
+use crate::ssh::ssh_config::{AddKeysToAgent, IdentityAgent};
 
 /// OpenSSH's default number of interactive password prompts.
 pub const DEFAULT_PASSWORD_PROMPTS: u32 = 3;
@@ -25,6 +25,9 @@ pub const DEFAULT_PASSWORD_PROMPTS: u32 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshAuthenticationPolicy {
     pub cli_identity_files: Vec<PathBuf>,
+    /// For each of `cli_identity_files`, how many of the first `identity_files` come
+    /// before it. None do if this is shorter.
+    pub cli_identity_positions: Vec<usize>,
     pub identity_files: Vec<PathBuf>,
     pub certificate_files: Vec<PathBuf>,
     /// `IdentityFile none` suppresses implicit default identity files.
@@ -43,6 +46,11 @@ pub struct SshAuthenticationPolicy {
     /// Raw `SecurityKeyProvider` value (`$VAR` unexpanded); `None` is the
     /// OpenSSH default (`internal`).
     pub security_key_provider: Option<String>,
+    /// How many of the first `identity_files` are options of the command line that
+    /// a jump host only gets passed on. `cli_identity_files` are another kind.
+    pub passed_on_identity_files: usize,
+    /// `IdentityAgent`: which agent has the keys of the user.
+    pub identity_agent: IdentityAgent,
     /// `AddKeysToAgent`: whether keys read from files go to the agent.
     pub add_keys_to_agent: AddKeysToAgent,
     /// `UseKeychain`: whether the macOS Keychain has the passphrases of keys.
@@ -59,6 +67,7 @@ impl Default for SshAuthenticationPolicy {
     fn default() -> Self {
         Self {
             cli_identity_files: Vec::new(),
+            cli_identity_positions: Vec::new(),
             identity_file_none: false,
             identity_files: Vec::new(),
             certificate_files: Vec::new(),
@@ -75,6 +84,8 @@ impl Default for SshAuthenticationPolicy {
             batch_mode: false,
             pubkey_accepted_algorithms: Some(super::algorithms::default_pubkey_algorithms()),
             security_key_provider: None,
+            passed_on_identity_files: 0,
+            identity_agent: IdentityAgent::default(),
             add_keys_to_agent: AddKeysToAgent::default(),
             #[cfg(target_os = "macos")]
             use_keychain: false,

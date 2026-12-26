@@ -32,6 +32,12 @@ pub(super) const CURRENT_DIRECTORY_FILE: &str = "./config.yaml";
 /// The cluster that the environment variables of Backend.AI describe.
 pub const BACKENDAI_CLUSTER: &str = "bai_auto";
 
+/// The port of the SSH servers in a session of Backend.AI.
+pub const BACKENDAI_PORT: u16 = 2200;
+
+/// The key that the containers of a session of Backend.AI share.
+pub const BACKENDAI_KEY: &str = "/home/config/ssh/id_cluster";
+
 /// What a run takes from the configuration. This decides whether
 /// `./config.yaml` counts, a file that nobody has asked for: it came with the
 /// directory, which can be the copy of a foreign repository.
@@ -106,32 +112,38 @@ impl Config {
     /// Create a cluster configuration from Backend.AI environment variables. It has
     /// all nodes of the session, whatever the role of this one is.
     pub fn from_backendai_env() -> Option<Cluster> {
-        let cluster_hosts = env::var("BACKENDAI_CLUSTER_HOSTS").ok()?;
-        let _current_host = env::var("BACKENDAI_CLUSTER_HOST").ok()?;
-
-        // Parse the hosts into nodes
-        let mut nodes = Vec::new();
-        for host in cluster_hosts.split(',') {
-            let host = host.trim();
-            if !host.is_empty() {
-                let default_user = get_current_username();
-                // Backend.AI multi-node clusters use port 2200 by default
-                nodes.push(NodeConfig::Simple(format!("{default_user}@{host}:2200")));
-            }
-        }
-
-        if nodes.is_empty() {
-            return None;
-        }
+        let default_user = get_current_username();
+        let nodes: Vec<_> = Self::backendai_hosts()?
+            .iter()
+            .map(|host| NodeConfig::Simple(format!("{default_user}@{host}:{BACKENDAI_PORT}")))
+            .collect();
 
         Some(Cluster {
             nodes,
             defaults: ClusterDefaults {
-                ssh_key: Some("/home/config/ssh/id_cluster".to_string()),
+                ssh_key: Some(BACKENDAI_KEY.to_string()),
                 ..ClusterDefaults::default()
             },
             interactive: None,
         })
+    }
+
+    /// The names of the nodes of the session of Backend.AI that bssh runs in.
+    fn backendai_hosts() -> Option<Vec<String>> {
+        let cluster_hosts = env::var("BACKENDAI_CLUSTER_HOSTS").ok()?;
+        let _current_host = env::var("BACKENDAI_CLUSTER_HOST").ok()?;
+        let hosts: Vec<_> = cluster_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!hosts.is_empty()).then_some(hosts)
+    }
+
+    /// Whether `host` is exactly the name of a node of this session of Backend.AI.
+    pub fn is_backendai_node(host: &str) -> bool {
+        Self::backendai_hosts().is_some_and(|hosts| hosts.iter().any(|name| name == host))
     }
 
     /// Load the configuration for `purpose`.

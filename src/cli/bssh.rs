@@ -496,6 +496,9 @@ pub struct Cli {
     /// Dedicated -L/-R/-D options in argv order (filled during initialization).
     #[arg(skip)]
     pub forwarding_order: Vec<crate::forwarding::ForwardingDirective>,
+    /// For each `-i`, how many `-o IdentityFile` are before it (filled during initialization).
+    #[arg(skip)]
+    pub identity_positions: Vec<usize>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1036,6 +1039,30 @@ impl Cli {
         (!value.is_empty()).then(|| directive(value.to_string()))
     }
 
+    /// Keep the order of `-i` and `-o IdentityFile`, in which their keys count.
+    pub fn record_identity_order(&mut self, args: &[String]) {
+        let is_identity_file = |option: &String| {
+            let (keyword, value) = crate::ssh::ssh_config::split_keyword(option);
+            keyword == "identityfile" && !value.eq_ignore_ascii_case("none")
+        };
+        self.identity_positions.clear();
+        if self.identity.is_empty() || !self.ssh_options.iter().any(is_identity_file) {
+            return;
+        }
+        let Ok(matches) = <Self as clap::CommandFactory>::command().try_get_matches_from(args)
+        else {
+            return;
+        };
+        let indices = |name| matches.indices_of(name).into_iter().flatten();
+        let files: Vec<_> = indices("ssh_options")
+            .zip(&self.ssh_options)
+            .filter_map(|(index, option)| is_identity_file(option).then_some(index))
+            .collect();
+        self.identity_positions = indices("identity")
+            .map(|index| files.iter().filter(|file| **file < index).count())
+            .collect();
+    }
+
     /// Preserve the order in which dedicated flags and generic `-o`
     /// forwarding options were obtained.
     pub fn record_forwarding_order(&mut self, args: &[String]) {
@@ -1379,6 +1406,35 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn the_order_of_both_kinds_of_identity_options_is_kept() {
+        for (line, expected) in [
+            ("-i a host", &[][..]),
+            ("-i a -oUser=u host", &[]),
+            ("-i a -o IdentityFile=none host", &[]),
+            ("-i a -o IdentityFile=x host", &[0]),
+            ("-oIdentityFile=x -i a host", &[1]),
+            ("-vo identityfile=x -ia -p 22 -o User=u -i b host", &[1, 1]),
+            ("--identity=a -o IdentityFile=x -i b host -i c", &[0, 1, 1]),
+            (
+                "-o IdentityFile=none -i a -o IdentityFile=x -i b host",
+                &[0, 1],
+            ),
+        ] {
+            let args: Vec<String> = std::iter::once("bssh")
+                .chain(line.split(' '))
+                .map(str::to_string)
+                .collect();
+            let mut cli = Cli::try_parse_from(&args).unwrap();
+            cli.record_identity_order(&args);
+            assert_eq!(cli.identity_positions, expected, "{line}");
+        }
+        let args = ["bssh", "-o", "IdentityFile x", "-i", "a", "host"].map(str::to_string);
+        let mut cli = Cli::try_parse_from(&args).unwrap();
+        cli.record_identity_order(&args);
+        assert_eq!(cli.identity_positions, [1]);
+    }
+
     #[test]
     fn identity_flag_expands_the_home_directory() {
         let _home = crate::test_helpers::EnvGuard::lock_home();

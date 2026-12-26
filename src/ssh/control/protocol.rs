@@ -332,6 +332,7 @@ mod tests {
         SessionPolicy {
             environment: vec![("LANG".into(), "C.UTF-8".into())],
             local_command: None,
+            identity_agent: Default::default(),
             forward_agent: true,
             request_pty: false,
             pty_required: false,

@@ -71,6 +71,17 @@ pub fn write_as_pkcs8(path: &Path, passphrase: &str) {
     write_again(path, passphrase, &["-m", "PKCS8"]);
 }
 
+/// Write `PATH-cert.pub`, a certificate of the authority in the file `authority`.
+pub fn certify(path: &Path, authority: &Path) {
+    let output = program("ssh-keygen")
+        .args(["-q", "-I", "test", "-n", "nobody", "-s"])
+        .arg(authority)
+        .arg(path.with_extension("pub"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 fn write_again(path: &Path, passphrase: &str, options: &[&str]) {
     let output = program("ssh-keygen")
         .args(["-q", "-p", "-P", "", "-N", passphrase])

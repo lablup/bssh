@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::ssh_config::diagnostic::escape_field;
+use super::ssh_config::{diagnostic::escape_field, split_home};
 use super::tokens::{canonical_host, connection_hash};
 use super::tokio_client::host_verification::ensure_readable;
 use super::tokio_client::{ServerCheckMethod, SshConnectionConfig};
 use anyhow::{Context as _, Result, bail};
 use std::collections::HashSet;
 use std::env::VarError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -285,8 +285,15 @@ pub(crate) fn expand_known_hosts_path(
         remote_username,
         &jump_host,
     );
-    let mut expanded = String::with_capacity(template.len());
-    let mut chars = template.chars().peekable();
+    // As in OpenSSH, only a `~` of the template itself counts.
+    let Some((mut expanded, rest)) = split_home(template, home.as_deref().map(Path::new))? else {
+        tracing::warn!(
+            "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {}",
+            escape_field(template)
+        );
+        return Ok(None);
+    };
+    let mut chars = rest.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if ch == '$' && chars.peek() == Some(&'$') {
@@ -345,21 +352,6 @@ pub(crate) fn expand_known_hosts_path(
             'u' => expanded.push_str(&local_username),
             other => bail!("%{} is not supported", other.escape_debug()),
         }
-    }
-
-    if let Some(rest) = expanded.strip_prefix('~') {
-        let suffix = rest.trim_start_matches('/');
-        if !rest.is_empty() && suffix.len() == rest.len() {
-            bail!("bssh finds only your own home directory, so use the full path");
-        }
-        let Some(home) = home else {
-            tracing::warn!(
-                "Ignoring known_hosts path requiring tilde expansion because no home directory is available: {template}"
-            );
-            return Ok(None);
-        };
-        let path = PathBuf::from(home).join(suffix);
-        return Ok(Some(path.to_string_lossy().into_owned()));
     }
 
     if expanded.eq_ignore_ascii_case("none") || expanded == "/dev/null" {

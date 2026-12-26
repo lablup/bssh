@@ -1566,6 +1566,7 @@ mod unix {
                 SessionPolicy {
                     environment: Vec::new(),
                     local_command: None,
+                    identity_agent: Default::default(),
                     forward_agent: false,
                     request_pty: false,
                     pty_required: false,

@@ -21,7 +21,8 @@
 //! another host. The text of the question is all that tells them apart:
 //!
 //! - bssh asks the server to set `SUDO_PROMPT` to a text with a random mark. If
-//!   it does (`AcceptEnv`), only a question with the mark is one of sudo.
+//!   it does (`AcceptEnv`), only a question with the mark is one of sudo. A server
+//!   that does not say whether it has done it shows that with the first question.
 //! - Otherwise, a question has to have the text that sudo uses by itself. Any
 //!   other gets no answer, and the user is told.
 
@@ -56,7 +57,8 @@ pub(crate) struct Sudo<'a> {
     password: &'a SudoPassword,
     /// Part of [`Self::prompt`], and unknown to everybody else.
     mark: String,
-    /// The server has set [`PROMPT_VARIABLE`].
+    /// The server has set [`PROMPT_VARIABLE`]. It has said so, or the mark was in
+    /// the output.
     is_marked: bool,
     /// Has asked with [`Text::Sudo`], as it then always does.
     asks_in_brackets: bool,
@@ -237,16 +239,17 @@ impl<'a> Sudo<'a> {
 
     /// The mark would make the output of every run and every host different.
     /// sudo writes its question at once, so it is usually in one piece.
-    fn without_mark(&self, data: Bytes) -> Bytes {
+    fn without_mark(&mut self, data: Bytes) -> Bytes {
         let mark = format!(" {}", self.mark);
         let is_mark = |window: &[u8]| window == mark.as_bytes();
         match data.windows(mark.len()).position(is_mark) {
-            Some(start) if self.is_marked => {
+            Some(start) => {
+                self.is_marked = true;
                 let mut shown = BytesMut::from(&data[..start]);
                 shown.extend_from_slice(&data[start + mark.len()..]);
                 shown.freeze()
             }
-            _ => data,
+            None => data,
         }
     }
 }
@@ -523,6 +526,13 @@ mod tests {
                 [question, "\r\n", question].concat().replace(" MARK", "")
             );
         }
+        // The server has not said it, but the first question shows it.
+        let first = "[sudo MARK] password for me: ";
+        let parts = [first, "", "\r\n", "[sudo] password for me: ", "", ""];
+        let seen = run_with("sudo id", false, &parts).await;
+        assert_eq!((seen.answers, seen.told), (1, 1));
+        assert!(!seen.shown.contains("MARK"), "{}", seen.shown);
+
         for question in [
             "[sudo] password for me: ",
             "[sudo 0123456789abcdef0123456789abcdef] password for me: ",

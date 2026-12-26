@@ -189,7 +189,9 @@ fn only_the_listed_options_reach_a_jump_host() {
         for (keyword, value) in options {
             let option = format!("{keyword} {value}");
             let given = with_options(&[&option]);
-            let hop = given.find_jump_host_config("host", None);
+            let mut hop = given.find_jump_host_config("host", None);
+            // Only jump hosts count what the command line gives them.
+            hop.passed_on_identity_files = 0;
             let destination = given.find_host_config("host");
             if reaches {
                 assert_eq!(hop, destination, "{option}");

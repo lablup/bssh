@@ -1499,14 +1499,15 @@ async fn batch_mode_and_identities_only_limit_what_a_jump_host_gets() {
     network.work.write_key(".ssh/id_ed25519", &new_key());
     for way in WAYS {
         for (option, own, expected) in [
-            // The key of the configuration and the default one, then the password.
+            // The key that ssh_config names for it, and not the default one, then the
+            // password.
             (
                 "Compression=no",
                 "",
-                &["key", "key", "password fallback", "jump"][..],
+                &["key", "password fallback", "jump"][..],
             ),
-            ("BatchMode=yes", "", &["key", "key"]),
-            ("BatchMode=yes", "BatchMode no", &["key", "key"]),
+            ("BatchMode=yes", "", &["key"]),
+            ("BatchMode=yes", "BatchMode no", &["key"]),
             (
                 "IdentitiesOnly=yes",
                 "",

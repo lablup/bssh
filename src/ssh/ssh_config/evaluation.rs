@@ -28,11 +28,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic};
 use anyhow::{Context, Result};
 
 use super::diagnostic::{escape_field, invalid_line};
+use super::identity_agent;
 use super::include::{FileStore, IncludeSource, resolve_include_pattern};
 use super::jump_host::Hop;
 use super::match_directive::{MatchContext, execute_match_command, matches_all};
 use super::once_map::{OnceMap, SharedError};
 use super::parser::{IncludePerHost, Item, ParsedFile, Parser, check_include_limits};
+use super::path::split_own_home;
 use super::pattern::{Case, matches_pattern_list};
 use super::resolver::{canonicalization_requested, effective_hostname, merge_host_config};
 use super::tokens::{HostTokens, UnsetVariable, expand_user, expand_with_variables, local_user};
@@ -464,8 +466,12 @@ impl Evaluation<'_> {
         if let Some(socket) = &mut config.forward_agent_socket_path
             && (!socket.starts_with('$') || socket.starts_with("${"))
         {
-            *socket =
-                expand_with_variables(socket, &tokens).context("Invalid value of ForwardAgent")?;
+            *socket = expand_path(socket, &tokens).context("Invalid value of ForwardAgent")?;
+        }
+        if let Some(agent) = &mut config.identity_agent
+            && !identity_agent::is_no_path(agent)
+        {
+            *agent = expand_path(agent, &tokens).context("Invalid value of IdentityAgent")?;
         }
         let expand = |value: &str| tokens.expand(value);
         let forwards = config.local_forward.iter_mut();
@@ -478,6 +484,12 @@ impl Evaluation<'_> {
         config.tokens = Some(Arc::new(tokens));
         Ok(())
     }
+}
+
+/// Replace `~`, `~user`, the tokens and `${NAME}`.
+fn expand_path(path: &str, tokens: &HostTokens) -> Result<String> {
+    let (home, rest) = split_own_home(path)?;
+    Ok(home + &expand_with_variables(rest, tokens)?)
 }
 
 /// The path was checked without the values of the tokens and of most variables.

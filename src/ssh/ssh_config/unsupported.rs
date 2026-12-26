@@ -126,7 +126,6 @@ fn builtin_values(keyword: &str) -> &'static [&'static str] {
             &["none"]
         }
         "fingerprinthash" => &["sha256"],
-        "identityagent" => &["ssh_auth_sock", "$ssh_auth_sock"],
         "protocol" => &["2", "2,1", "1,2"],
         "streamlocalbindmask" => &["0177", "177"],
         "syslogfacility" => &["user"],
@@ -297,7 +296,6 @@ Match host other.example
             "SyslogFacility USER",
             "UseRoaming no",
             "UseBlacklistedKeys no",
-            "IdentityAgent SSH_AUTH_SOCK",
             "EnableSSHKeysign no",
             "ObscureKeystrokeTiming no",
         ] {
@@ -313,7 +311,6 @@ Match host other.example
             "FingerprintHash md5",
             "SyslogFacility AUTH",
             "UseBlacklistedKeys yes",
-            "IdentityAgent none",
             "ObscureKeystrokeTiming yes",
         ] {
             assert_eq!(of(line), 1, "{line}");

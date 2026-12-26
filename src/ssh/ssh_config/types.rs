@@ -54,6 +54,9 @@ pub struct SshHostConfig {
     pub identity_files: Vec<PathBuf>,
     /// Original IdentityFile arguments retained for OpenSSH-shaped `-G` output.
     pub(crate) identity_file_args: Vec<String>,
+    /// For a jump host, how many of the first `identity_files` come from the
+    /// command line.
+    pub(crate) passed_on_identity_files: usize,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
     /// ProxyUseFdpass option - specifies whether ProxyCommand will pass a file descriptor
@@ -169,7 +172,8 @@ pub struct SshHostConfig {
     // Authentication & agent management
     pub identities_only: Option<bool>,
     pub add_keys_to_agent: Option<AddKeysToAgent>,
-    pub identity_agent: Option<String>, // socket path or "none"
+    /// `IdentityAgent`: the path of a socket, `none`, `SSH_AUTH_SOCK` or `$NAME`.
+    pub identity_agent: Option<String>,
     /// `SecurityKeyProvider`: sk-api library path, `internal`, `none`, or a
     /// `$VAR` reference expanded at authentication time.
     pub security_key_provider: Option<String>,

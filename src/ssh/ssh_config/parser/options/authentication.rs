@@ -18,6 +18,7 @@
 //! identity files, authentication methods, and algorithm preferences.
 
 use crate::ssh::ssh_config::AddKeysToAgent;
+use crate::ssh::ssh_config::identity_agent;
 use crate::ssh::ssh_config::parser::helpers::{algorithm_names, parse_yes_no};
 use crate::ssh::ssh_config::security::secure_validate_path;
 use crate::ssh::ssh_config::types::SshHostConfig;
@@ -64,44 +65,9 @@ pub(super) fn parse_authentication_option(
             host.security_key_provider = Some(args[0].clone());
         }
         "identityagent" => {
-            if args.is_empty() {
-                anyhow::bail!("IdentityAgent requires a value at line {line_number}");
-            }
-            // IdentityAgent can be a socket path or special value "none" or "SSH_AUTH_SOCK"
-            let value = &args[0];
-
-            // Security: Validate special values first
-            if value.to_lowercase() == "none" || value == "SSH_AUTH_SOCK" {
-                host.identity_agent = Some(value.to_string());
-            } else {
-                // Security: Check for path traversal attempts without expanding the path
-                if value.contains("../") || value.contains("..\\") {
-                    anyhow::bail!(
-                        "Security violation: IdentityAgent path contains directory traversal sequence '..' at line {line_number}. \
-                         Path traversal attacks are not allowed."
-                    );
-                }
-
-                // Check for null bytes and other dangerous characters
-                if value.contains('\0') {
-                    anyhow::bail!(
-                        "Security violation: IdentityAgent path contains null byte at line {line_number}. \
-                         This could be used for path truncation attacks."
-                    );
-                }
-
-                // Validate it looks like a path (contains / or starts with ~)
-                if !value.contains('/') && !value.starts_with('~') {
-                    tracing::warn!(
-                        "IdentityAgent '{}' at line {} does not look like a valid socket path",
-                        value,
-                        line_number
-                    );
-                }
-
-                // Store the original path format (validation happens at usage time)
-                host.identity_agent = Some(value.to_string());
-            }
+            let value = args.first().map_or("", String::as_str);
+            identity_agent::check(value).with_context(|| format!("at line {line_number}"))?;
+            host.identity_agent = Some(value.to_string());
         }
         "pubkeyacceptedalgorithms" | "pubkeyacceptedkeytypes" => {
             if args.is_empty() {

@@ -24,8 +24,8 @@ use tokio::process::Command;
 use crate::node::Node;
 use crate::utils::diagnostics::log_warning_once;
 
-use super::ssh_config::SshHostConfig;
 use super::ssh_config::diagnostic::escape_field;
+use super::ssh_config::{IdentityAgent, SshHostConfig};
 use super::tokens::{canonical_host, connection_hash, last_jump_host};
 
 pub const MAX_ENVIRONMENT_NAME_BYTES: usize = 256;
@@ -110,6 +110,9 @@ impl std::fmt::Display for EscapeChar {
 pub struct SessionPolicy {
     pub environment: Vec<(String, String)>,
     pub local_command: Option<String>,
+    /// The agent that `SSH_AUTH_SOCK` names for `local_command`, as in OpenSSH.
+    #[serde(default)]
+    pub identity_agent: IdentityAgent,
     /// Request forwarding of the local authentication agent on session channels.
     ///
     /// This is deliberately independent from using an agent to authenticate the
@@ -319,6 +322,11 @@ impl SessionPolicy {
         Ok(Self {
             environment,
             local_command,
+            identity_agent: config
+                .identity_agent
+                .as_deref()
+                .map(IdentityAgent::from_value)
+                .unwrap_or_default(),
             forward_agent: config.forward_agent.unwrap_or(false),
             request_pty,
             pty_required,
@@ -351,7 +359,9 @@ impl SessionPolicy {
         let Some(command) = self.local_command.as_deref() else {
             return;
         };
-        match local_shell(command).status().await {
+        let mut shell = local_shell(command);
+        self.identity_agent.set_for(&mut shell);
+        match shell.status().await {
             Ok(status) if status.success() => {}
             Ok(status) => crate::diagnosticln!("Warning: LocalCommand failed ({status})"),
             Err(error) => crate::diagnosticln!("Warning: cannot run LocalCommand: {error}"),

@@ -417,9 +417,13 @@ async fn a_master_that_asks_also_asks_about_forwardings() {
 /// As in OpenSSH, both the client and the master have to want it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agent_is_only_forwarded_if_the_master_allows_it() {
-    let Some(setup) = Setup::without_master() else {
+    let Some(mut setup) = Setup::without_master() else {
         return;
     };
+    // Without an agent, there is nothing to forward.
+    let socket = setup.work.root.join("agent.sock");
+    let _agent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    setup.work.agent = Some(socket);
     let print = "echo \"agent=${SSH_AUTH_SOCK:+yes}\"";
     let new = setup.path("new");
     for (master, expected) in [

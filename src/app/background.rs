@@ -643,6 +643,7 @@ mod tests {
                     SessionPolicy {
                         environment: vec![("LANG".into(), "C".into())],
                         local_command: None,
+                        identity_agent: Default::default(),
                         forward_agent: false,
                         request_pty: false,
                         pty_required: false,
@@ -657,6 +658,7 @@ mod tests {
             invoking_policy: SessionPolicy {
                 environment: Vec::new(),
                 local_command: Some("true".into()),
+                identity_agent: Default::default(),
                 forward_agent: false,
                 request_pty: false,
                 pty_required: false,

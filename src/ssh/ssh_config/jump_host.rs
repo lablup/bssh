@@ -152,6 +152,7 @@ fn options_for_jump_host(options: &SshHostConfig) -> SshHostConfig {
 pub(super) fn find_config(config: &SshConfig, target: &Target) -> Result<SshHostConfig> {
     let options: Vec<_> = config.command_line().map(options_for_jump_host).collect();
     let mut found = config.evaluate_with(target, &options)?;
+    found.passed_on_identity_files = options.iter().map(|block| block.identity_files.len()).sum();
     let given = command_line(config, |block| {
         Some(&block.revoked_host_keys).filter(|files| !files.is_empty())
     });

@@ -1011,7 +1011,8 @@ fn the_values_in_effect_are_shown() {
     }
 }
 
-/// The files and the order of a login without a setting.
+/// The files and the order of a login without a setting, which are those of OpenSSH
+/// and `id_dsa`.
 #[test]
 fn the_default_keys_are_shown_as_they_are_tried() {
     let output = run(&["-G", "-F", "/dev/null", "target"]);
@@ -1021,13 +1022,13 @@ fn the_default_keys_are_shown_as_they_are_tried() {
         .filter_map(|line| line.strip_prefix("identityfile ~/.ssh/"))
         .collect();
     let expected = [
-        "id_ed25519",
-        "id_ed25519_sk",
         "id_rsa",
         "id_ecdsa",
         "id_ecdsa_sk",
-        "id_dsa",
+        "id_ed25519",
+        "id_ed25519_sk",
         "id_mldsa44_ed25519",
+        "id_dsa",
     ];
     assert_eq!(keys, expected);
 }

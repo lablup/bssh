@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 
 use super::super::SshHostConfig;
+use super::super::path::split_own_home;
 use crate::ssh::tokens::{connection_hash, last_jump_host};
 
 pub(super) struct TokenContext {
@@ -153,23 +154,9 @@ impl TokenContext {
         Ok(output)
     }
 
-    fn expand_home(&self, value: &str) -> String {
-        if value == "~" {
-            format!("{}/", self.local_home)
-        } else if let Some(suffix) = value.strip_prefix("~/") {
-            format!("{}/{suffix}", self.local_home)
-        } else {
-            value.to_string()
-        }
-    }
-
     pub(super) fn expand_path(&self, value: &str) -> Result<String> {
-        self.expand(&self.expand_home(value))
-    }
-
-    /// For a value whose tokens are already replaced.
-    pub(super) fn expand_home_for_dump(&self, value: &str) -> String {
-        Self::escape_for_dump(&self.expand_home(value))
+        let (home, rest) = split_own_home(value)?;
+        Ok(home + &self.expand(rest)?)
     }
 
     pub(super) fn expand_for_dump(&self, value: &str) -> Result<String> {

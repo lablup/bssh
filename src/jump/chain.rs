@@ -1030,7 +1030,9 @@ Host effective-target
             for own in [String::new(), format!("    {keyword} {own}\n")] {
                 let without = format!("Host bastion\n{own}");
                 let with = format!("Host bastion\n    {keyword} {value}\n{own}");
-                let settings = hop_settings(&without, &[&option]);
+                // Only this tells the keys of the two places apart.
+                let settings = hop_settings(&without, &[&option])
+                    .replace("passed_on_identity_files: 1", "passed_on_identity_files: 0");
                 assert_eq!(settings, hop_settings(&with, &[]), "{option} {own}");
                 if !own.is_empty() {
                     assert_ne!(settings, hop_settings(&without, &[]), "{option} {own}");

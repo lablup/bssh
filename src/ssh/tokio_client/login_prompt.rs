@@ -279,9 +279,10 @@ async fn ask_secret_with(
     run_prompt(Arc::clone(turn), kind, ask).await
 }
 
-/// Ask a yes-or-no question for at most `limit`. See [`crate::utils::ask::confirm`].
+/// Ask a yes-or-no question for at most `limit`, during `turn`, which can be shared.
+/// See [`crate::utils::ask::confirm`].
 pub(crate) async fn confirm(
-    turn: PromptTurn,
+    turn: impl Send + 'static,
     question: String,
     limit: Duration,
 ) -> io::Result<bool> {
