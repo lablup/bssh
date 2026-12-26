@@ -28,6 +28,7 @@ use crate::ui::truncate;
 
 use super::connection_manager::{ExecutionConfig, execute_on_node_with_jump_hosts, upload_to_node};
 use super::fail_fast::{Cancelled, FailFast};
+use super::host_output::HostOutput;
 use super::result_types::{ExecutionResult, UploadResult};
 
 /// Progress bar tick rate configuration.
@@ -53,7 +54,8 @@ pub(crate) fn short_error(error: &anyhow::Error) -> String {
     truncate(text.lines().next().unwrap_or("Unknown error"), 50)
 }
 
-/// Execute a command task on a single node with progress tracking.
+/// Execute a command task on a single node with progress tracking. Everything that
+/// the host prints is added to `output`, and is not in the result.
 pub(crate) async fn execute_command_task(
     node: Node,
     command: String,
@@ -61,16 +63,19 @@ pub(crate) async fn execute_command_task(
     semaphore: Arc<Semaphore>,
     (index, fail_fast): (usize, FailFast),
     pb: ProgressBar,
-) -> ExecutionResult {
+    mut output: HostOutput,
+) -> (ExecutionResult, HostOutput) {
     let result = async {
         let _permit = fail_fast.acquire(&semaphore).await?;
         pb.set_message(format!("{}", "Executing...".blue()));
-        let work = execute_on_node_with_jump_hosts(node.clone(), &command, &config);
+        let work = execute_on_node_with_jump_hosts(node.clone(), &command, &config, &mut output);
         fail_fast
             .run(index, &node, work, |result| result.exit_status)
             .await
     }
     .await;
+    // The result says already if something could not be written.
+    let _ = output.finish().await;
 
     match &result {
         Ok(cmd_result) => {
@@ -92,11 +97,12 @@ pub(crate) async fn execute_command_task(
         }
     }
 
-    ExecutionResult {
+    let result = ExecutionResult {
         node,
         result,
         is_main_rank: false, // Will be updated by caller
-    }
+    };
+    (result, output)
 }
 
 /// Upload a file task to a single node with progress tracking.

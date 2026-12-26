@@ -127,9 +127,10 @@ async fn ctrl_c_ends_a_run_that_cannot_write_to_its_log() {
     let mut client = Client::spawn(command, false);
     wait_until(has_received(&logs, "connected", 1)).await;
     pause(500).await;
+    // Ctrl+C lets the task go on until it is aborted, so this is the time to look.
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
     client.interrupt();
     assert_eq!(client.exit_code().await, Some(130));
-    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
 /// A named pipe on macOS counts as ready although a write to it then waits.
@@ -253,9 +254,10 @@ async fn ctrl_c_ends_a_run_that_cannot_write_to_a_full_stderr() {
     let mut client = Client::spawn(command, false);
     wait_until(has_received(&logs, "connected", 1)).await;
     pause(500).await;
+    // Ctrl+C lets the task go on until it is aborted, so this is the time to look.
+    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
     client.interrupt();
     assert_eq!(client.exit_code().await, Some(130));
-    assert!(!has_received(&logs, "flood", 1)(), "nothing was blocked");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -308,7 +310,9 @@ async fn a_closed_pipe_ends_the_hosts_without_a_message() {
     for (mode, hosts, expected) in [(STREAM, 2, 141), (SSH, 1, 255)] {
         let (work, logs) = two_hosts(TestServer::default()).await;
         let mut client = Client::start(&work, &[mode, &["flood"]].concat());
-        client.read_until("x").await;
+        client.read_until("xx").await;
+        // The other host may still be connecting.
+        wait_until(has_received(&logs, "flood", hosts)).await;
         drop(client.stdout.take());
         let end = client.exit_code_and_errors().await;
         assert_eq!(end, (Some(expected), String::new()), "{mode:?}");
@@ -322,6 +326,14 @@ async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
     for (mode, expected) in [(STREAM, 141), (SSH, 255)] {
         let (work, _) = two_hosts(TestServer::default()).await;
         let mut client = Client::start(&work, &[&["-vvv"], mode, &["flood"]].concat());
+        // Output waits for the reader before the messages do, also where Linux gives
+        // this user only small pipes because it has many.
+        #[cfg(target_os = "linux")]
+        nix::fcntl::fcntl(
+            client.stdout.as_ref().unwrap(),
+            nix::fcntl::FcntlArg::F_SETPIPE_SZ(4096),
+        )
+        .unwrap();
         let mut messages = client.stderr.take().unwrap();
         let has_output = Arc::new(AtomicBool::new(false));
         let is_enough = has_output.clone();
@@ -329,7 +341,7 @@ async fn a_closed_pipe_ends_a_run_whose_messages_nobody_reads() {
             while !is_enough.load(Ordering::Relaxed) && messages.read(&mut [0; 512]).unwrap() > 0 {}
             messages
         });
-        client.read_until("x").await;
+        client.read_until("xx").await;
         has_output.store(true, Ordering::Relaxed);
         let _unread = reader.await.unwrap();
         pause(500).await;
@@ -415,12 +427,30 @@ async fn a_closed_stderr_ends_nothing() {
 async fn another_write_error_is_reported_once_and_the_hosts_go_on() {
     let (work, logs) = two_hosts(TestServer::default()).await;
     let command = work.command(&["-H", "a,b", "--stream", "lines 100000"]);
-    let command = with_full_disk(&work, command);
+    let command = with_full_disk(&work, command, 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.contains("Could not write to standard output"));
     wait_until(has_received(&logs, "disconnected", 2)).await;
+}
+
+/// Also if the run has failed before, because the output of a host is incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_error_is_reported_after_another_failure() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let mut command = work.command(&["-H", "a,b", "lines 500000"]);
+    // Each host prints between 0.6 and 1 MB until there is no more room.
+    command.env("BSSH_MAX_TEMP_OUTPUT_MB", "1");
+    let command = with_full_disk(&work, command, 1_100_000);
+    let (code, _, stderr) = Client::spawn(command, false).finish().await;
+    let stdout = std::fs::read_to_string(work.root.join("full")).unwrap();
+    let errors = stdout.matches("Error: The output is too large").count();
+    assert_eq!((code, errors), (Some(1), 1), "{stderr}");
+    assert!(
+        stderr.contains("Could not write to standard output"),
+        "{stderr}"
+    );
 }
 
 /// A shared connection used to cut the output and to end with 0.
@@ -430,7 +460,7 @@ async fn a_write_error_is_reported_with_a_control_master() {
     let path = format!("ControlPath={}", work.root.join("s").display());
     let master = ["-o", &path, "-o", "ControlMaster=yes"];
     let own = [&master[..], &["a", "lines 100000"]].concat();
-    let command = with_full_disk(&work, work.command(&own));
+    let command = with_full_disk(&work, work.command(&own), 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
@@ -441,7 +471,7 @@ async fn a_write_error_is_reported_with_a_control_master() {
     let master = Client::start(&work, &[&master[..], &["-N", "a"]].concat());
     wait_until(|| work.root.join("s").exists()).await;
     let command = work.command(&["-o", &path, "a", "lines 100000"]);
-    let command = with_full_disk(&work, command);
+    let command = with_full_disk(&work, command, 100_000);
     let (code, _, stderr) = Client::spawn(command, false).finish().await;
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
@@ -458,17 +488,45 @@ async fn a_write_error_is_reported_with_a_control_master() {
     drop(master);
 }
 
-/// `command` with a file as standard output that takes only its first 100 kB.
-fn with_full_disk(work: &Workspace, mut command: std::process::Command) -> std::process::Command {
+/// The files say it as well, but a script may read only the summary.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_names_hosts_whose_output_is_not_saved() {
+    let (work, _) = two_hosts(TestServer::default()).await;
+    let ssh_config = std::fs::read_to_string(work.root.join("ssh_config")).unwrap();
+    // Without a command, each host runs its own one.
+    let commands = "Host a\n    RemoteCommand lines 100000\nHost b\n    RemoteCommand both\n";
+    work.write_private("ssh_config", &format!("{ssh_config}{commands}"));
+    let command = work.command(&["-H", "a,b", "--output-dir", "output"]);
+    let (code, _, stderr) = Client::spawn(with_full_disk(&work, command, 100_000), false)
+        .finish()
+        .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr.matches("Failed to write").count(), 1, "{stderr}");
+    let files = saved_files(&work.root.join("output"));
+    let summary = &files.iter().find(|(kind, _)| kind == "txt").unwrap().1;
+    let statuses: Vec<_> = summary
+        .lines()
+        .filter_map(|line| Some(line.split_once("Exit Status: ")?.1))
+        .collect();
+    let expected = ["0 ✓ (not all output could be saved)", "0 ✓"];
+    assert_eq!(statuses, expected, "{summary}");
+}
+
+/// `command` with a file as standard output that takes only its first `size` bytes.
+fn with_full_disk(
+    work: &Workspace,
+    mut command: std::process::Command,
+    size: libc::rlim_t,
+) -> std::process::Command {
     let file = std::fs::File::create(work.root.join("full")).unwrap();
     // SAFETY: all calls are async-signal-safe.
     unsafe {
         command.pre_exec(move || {
-            // Writes beyond the limit then fail, as on a full disk.
-            signal(Signal::SIGXFSZ, SigHandler::SigIgn)?;
+            // The client has to let writes beyond the limit fail, as on a full disk.
+            signal(Signal::SIGXFSZ, SigHandler::SigDfl)?;
             let limit = libc::rlimit {
-                rlim_cur: 100_000,
-                rlim_max: 100_000,
+                rlim_cur: size,
+                rlim_max: size,
             };
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
                 || libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), 1) < 0

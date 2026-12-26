@@ -640,3 +640,24 @@ async fn test_app_data_change_detection() {
     let changed = app.check_data_changes(manager.streams());
     assert!(changed, "Should detect data change");
 }
+
+/// The screen used to stay as it was once the buffer was full.
+#[tokio::test]
+async fn test_app_notices_output_when_the_buffer_is_full() {
+    use bssh::ui::tui::app::TuiApp;
+
+    const PIECE: usize = 1024 * 1024;
+    let mut app = TuiApp::new();
+    let mut manager = MultiNodeStreamManager::new();
+    let node = Node::new("host".to_string(), 22, "user".to_string());
+    let (tx, rx) = mpsc::channel::<CommandOutput>(1);
+    manager.add_stream(node, rx);
+    for number in 0..15 {
+        let data = Bytes::from(vec![b'x'; PIECE]);
+        tx.send(CommandOutput::StdOut(data)).await.unwrap();
+        manager.poll_all();
+        assert!(app.check_data_changes(manager.streams()), "{number}");
+        assert!(!app.check_data_changes(manager.streams()), "{number}");
+    }
+    assert_eq!(manager.streams()[0].stdout().len(), 10 * PIECE);
+}

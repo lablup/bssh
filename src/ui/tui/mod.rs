@@ -20,6 +20,8 @@
 
 pub mod app;
 pub mod event;
+#[cfg(unix)]
+mod keyboard;
 pub mod log_buffer;
 pub mod log_layer;
 pub mod progress;
@@ -31,7 +33,7 @@ use crate::ssh::tokio_client::login_prompt::{prompt_is_due, try_lock_terminal};
 use crate::utils::diagnostics::HeldFromTerminal;
 use crate::utils::get_log_buffer;
 #[cfg(unix)]
-use crate::utils::tty::{ENDING, SignalWatch};
+use crate::utils::tty::{ENDING, SignalWatch, is_gone};
 use anyhow::Result;
 use app::{TuiApp, ViewMode};
 use log_buffer::LogBuffer;
@@ -41,7 +43,7 @@ use std::mem::ManuallyDrop;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use terminal_guard::TerminalGuard;
 
 /// Result of TUI execution
@@ -140,7 +142,9 @@ struct EndingSignals {
 #[cfg(unix)]
 impl EndingSignals {
     fn hold() -> Self {
-        /// Far more than one round of the event loop takes.
+        /// Far more than one round of the event loop takes. It may hang, as macOS
+        /// waits without end when `/dev/tty` of a closed terminal is opened, which
+        /// crossterm does to look at the size.
         const LIMIT: Duration = Duration::from_secs(3);
 
         let watch = SignalWatch::install(&ENDING);
@@ -196,8 +200,16 @@ async fn run_event_loop(
     // Force initial render
     app.mark_needs_redraw();
     let mut screen: Option<Screen> = None;
+    let mut is_changed = false;
+    let mut has_key = false;
+    let mut next_draw = Instant::now();
+    let mut last_size = None;
 
     loop {
+        // Also while a question has the terminal, and nothing is drawn or read here.
+        #[cfg(unix)]
+        anyhow::ensure!(!is_gone(io::stdout()), "The terminal has been closed");
+
         // Poll all node streams for new output
         manager.poll_all();
 
@@ -237,7 +249,13 @@ async fn run_event_loop(
         let size_ok = size.width >= MIN_TERMINAL_WIDTH && size.height >= MIN_TERMINAL_HEIGHT;
 
         // Only render if needed (data changed, log changed, user input, or terminal resized)
-        if app.should_redraw() || data_changed || log_changed {
+        let is_resized = last_size.replace(size) != Some(size);
+        is_changed |= app.should_redraw() || data_changed || log_changed || is_resized;
+        let is_due = has_key || app.all_tasks_completed || Instant::now() >= next_draw;
+        if is_changed && is_due {
+            is_changed = false;
+            has_key = false;
+            let start = Instant::now();
             if !size_ok {
                 // Render minimal error message for small terminal
                 terminal.draw(render_size_error)?;
@@ -245,12 +263,16 @@ async fn run_event_loop(
                 // Render normal UI
                 terminal.draw(|f| render_ui(f, app, manager, cluster_name, command))?;
             }
+            // Drawing looks at up to 10 MB of a host, which must not take most of
+            // the time while the hosts wait for somebody to take their output.
+            next_draw = Instant::now() + 4 * start.elapsed();
         }
 
         // Handle keyboard input (with timeout)
         if let Some(key) = event::poll_event(Duration::from_millis(100))? {
             event::handle_key_event(app, key, manager.total_count());
             // Key events usually require redraw
+            has_key = true;
             app.mark_needs_redraw();
         }
 
@@ -270,9 +292,14 @@ async fn run_event_loop(
             return Ok(exit_reason);
         }
 
-        // Small delay to prevent CPU spinning
-        // This is our main loop interval
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if event::has_keys() {
+            // A key that is held down would otherwise go on after its release.
+            tokio::task::yield_now().await;
+        } else {
+            // Small delay to prevent CPU spinning
+            // This is our main loop interval
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

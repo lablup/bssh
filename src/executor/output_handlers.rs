@@ -27,7 +27,8 @@ use crate::node::Node;
 use crate::ssh::TimedOut;
 use crate::ssh::client::CommandResult;
 use crate::ui::tui::{self, TuiExitReason};
-use crate::utils::output::{PartialOutput, save_outputs, write_new};
+use crate::utils::open_files::blocking;
+use crate::utils::output::OutputFiles;
 
 use super::ctrl_c::{CtrlC, Jobs};
 use super::fail_fast::{Cancelled, FailFast};
@@ -388,6 +389,11 @@ impl ParallelExecutor {
 
         // Returns when the user quits, also after all hosts are done.
         let exit = tui::run_tui(manager, cluster_name, shown_command(command), self.batch).await;
+        #[cfg(unix)]
+        if exit.is_err() && crate::utils::tty::is_gone(std::io::stdout()) {
+            // Nobody can answer a question or end the run anymore.
+            crate::utils::tty::session::end_with_terminal();
+        }
         let listen = || CtrlC::listen_for_command(self.batch, self.nodes.len());
         self.finish_tui_mode(exit, manager, tasks, fail_fast, output, ctrl_c, listen)
             .await
@@ -408,6 +414,7 @@ impl ParallelExecutor {
         if let Err(error) = exit {
             // The hosts go on. Somebody has to take their output, or they wait
             // without end once the channels are full, and to show it.
+            manager.unshare_buffers();
             let ctrl_c = ctrl_c.insert(listen()?);
             let message = format!("The terminal UI failed, continuing as with --stream: {error:#}");
             let jobs = Jobs::new("jobs", &tasks);
@@ -447,15 +454,13 @@ impl ParallelExecutor {
         self.collect_results(results.into_iter().map(Ok).collect())
     }
 
-    /// Save the output of each host to files in `output_dir`, which
-    /// [`prepare_output_dir`] has checked.
+    /// Save the output of each host to `files` as it arrives.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_file_mode(
         &self,
         manager: &mut MultiNodeStreamManager,
         tasks: Vec<HostTask>,
-        output_dir: &Path,
-        command: &str,
+        mut files: OutputFiles,
         fail_fast: &FailFast,
         output: &OutputWriter,
         ctrl_c: &mut CtrlC,
@@ -464,14 +469,30 @@ impl ParallelExecutor {
         let mut hosts = Hosts::new(tasks);
         let mut stop_message = StopMessage::default();
         loop {
-            let mut messages = Vec::new();
-            for stream in manager.streams_mut() {
+            // The next host waits until this is written, so a slow disk makes the
+            // hosts wait instead of filling the memory.
+            for (host, stream) in manager.streams_mut().iter_mut().enumerate() {
                 stream.poll_silently();
-                messages.append(&mut stream.take_warnings());
+                let work = files.write(host, stream.take_stdout(), stream.take_stderr());
+                ctrl_c.wait_for(work, &jobs).await;
             }
             let style = LineStyle::Prefixed;
-            messages.extend(stop_message.take(fail_fast, style));
+            let mut messages = Vec::from_iter(stop_message.take(fail_fast, style));
             let failures = hosts.take_finished(manager).await;
+            let finish = async {
+                for (host, result) in hosts.results.iter().enumerate() {
+                    if let Some(result) = result
+                        && !files.has_ended(host)
+                    {
+                        files.finish_host(host, result).await;
+                    }
+                }
+            };
+            ctrl_c.wait_for(finish, &jobs).await;
+            for error in files.take_errors() {
+                output.set_failed();
+                messages.push(format!("Error: {error:#}"));
+            }
             messages.extend(failures.into_iter().filter_map(|host| host.message(style)));
             for message in messages {
                 ctrl_c.wait_for(output.diagnostic(message), &jobs).await?;
@@ -482,22 +503,8 @@ impl ParallelExecutor {
             wait_for_output(manager, &jobs, ctrl_c).await;
         }
 
-        // What a host printed before its connection broke or its time was over.
-        let partial: Vec<_> = manager
-            .streams_mut()
-            .iter_mut()
-            .map(|stream| PartialOutput {
-                stdout: stream.take_stdout(),
-                stderr: stream.take_stderr(),
-            })
-            .collect();
         let results = hosts.into_results(manager);
-        let saved = ctrl_c
-            .wait_for(
-                save_outputs(&results, &partial, output_dir, shown_command(command)),
-                &jobs,
-            )
-            .await;
+        let saved = ctrl_c.wait_for(files.finish(&results), &jobs).await;
         let report = async {
             if !self.quiet {
                 output.stdout(saved.report).await?;
@@ -533,7 +540,8 @@ pub(super) async fn prepare_output_dir(output_dir: &Path) -> Result<()> {
     // Not a fixed name, which could be a file of the user or of another run.
     let name = format!(".bssh_test_write_{:032x}", rand::random::<u128>());
     let test_file = output_dir.join(name);
-    let test = write_new(&test_file, bytes::Bytes::new());
+    let new = test_file.clone();
+    let test = blocking(move || std::fs::File::create_new(new));
     test.await.with_context(|| {
         format!(
             "Output directory '{}' is not writable",

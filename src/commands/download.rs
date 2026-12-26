@@ -88,7 +88,9 @@ pub async fn download_file(
     } else if params.recursive {
         download_recursively(&params, path, &validated_destination, &mut ctrl_c).await?
     } else {
-        print_header(source, params.nodes.len(), &validated_destination);
+        if !params.quiet {
+            print_header(source, params.nodes.len(), &validated_destination);
+        }
         let results = params
             .executor(params.nodes.clone())
             .download_files_until_interrupted(
@@ -98,7 +100,7 @@ pub async fn download_file(
                 &mut ctrl_c,
             )
             .await?;
-        print_results(&results, params.nodes.len(), 1)
+        print_results(&results, params.nodes.len(), 1, params.quiet)
     };
     stdout::finish();
     if failed > 0 {
@@ -119,17 +121,22 @@ fn print_header(source: &str, nodes: usize, destination: &Path) {
     );
 }
 
-/// Print what happened to `files` from `nodes`, and return how many failed.
-fn print_results(results: &[DownloadResult], nodes: usize, files: usize) -> usize {
+/// Print what happened to `files` from `nodes`, only errors with `quiet`, and return
+/// how many failed.
+fn print_results(results: &[DownloadResult], nodes: usize, files: usize, quiet: bool) -> usize {
     for result in results {
-        result.print_summary();
+        if !quiet || !result.is_success() {
+            result.print_summary();
+        }
     }
     let success = results.iter().filter(|result| result.is_success()).count();
     let failed = results.len() - success;
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_transfer_summary(nodes, files, success, failed)
-    );
+    if !quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_transfer_summary(nodes, files, success, failed)
+        );
+    }
     failed
 }
 
@@ -156,14 +163,17 @@ async fn download_recursively(
             kinds: params.nodes.iter().map(|_| None).collect(),
             directories: params.nodes.iter().map(|_| None).collect(),
             files: params.nodes.iter().map(|_| None).collect(),
+            quiet: params.quiet,
         };
         progress.show(source, destination, directories).await
     };
     let (success, failed) = hosts.finish("downloads", ctrl_c, show).await;
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_summary(params.nodes.len(), success, failed)
-    );
+    if !params.quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_summary(params.nodes.len(), success, failed)
+        );
+    }
     Ok(failed)
 }
 
@@ -176,6 +186,8 @@ struct RecursiveProgress {
     kinds: Vec<Option<Result<RemoteKind>>>,
     directories: Vec<Option<Result<usize>>>,
     files: Vec<Option<Result<PathBuf>>>,
+    /// Show only what failed.
+    quiet: bool,
 }
 
 impl RecursiveProgress {
@@ -216,7 +228,8 @@ impl RecursiveProgress {
         }
 
         let (mut success, mut failed) = (0, 0);
-        if !directories.is_empty() {
+        let quiet = self.quiet;
+        if !directories.is_empty() && !quiet {
             let (source, count) = (source.to_string(), directories.len());
             stdout::print_meanwhile(move || {
                 crate::outln!(
@@ -233,17 +246,19 @@ impl RecursiveProgress {
         for index in directories {
             let node = self.nodes[index].clone();
             let (name, local_path) = (node.to_string(), local_paths[index].clone());
-            stdout::print_meanwhile(move || {
-                crate::outln!(
-                    "\n{} {} {} {} {:?}",
-                    "▶".cyan(),
-                    "Downloading from".cyan(),
-                    name.bold(),
-                    "to".dimmed(),
-                    local_path
-                );
-            })
-            .await;
+            if !quiet {
+                stdout::print_meanwhile(move || {
+                    crate::outln!(
+                        "\n{} {} {} {} {:?}",
+                        "▶".cyan(),
+                        "Downloading from".cyan(),
+                        name.bold(),
+                        "to".dimmed(),
+                        local_path
+                    );
+                })
+                .await;
+            }
             self.receive_until(|this| this.directories[index].is_some())
                 .await;
             let result = self.directories[index].take();
@@ -253,9 +268,9 @@ impl RecursiveProgress {
             } else {
                 failed += 1;
             }
-            stdout::print_meanwhile(move || print_directory_result(&node, result)).await;
+            stdout::print_meanwhile(move || print_directory_result(&node, result, quiet)).await;
         }
-        if !files.is_empty() {
+        if !files.is_empty() && !quiet {
             let (source, count) = (source.to_string(), files.len());
             let destination = destination.to_path_buf();
             stdout::print_meanwhile(move || print_header(&source, count, &destination)).await;
@@ -273,7 +288,9 @@ impl RecursiveProgress {
         failed += results.iter().filter(|result| !result.is_success()).count();
         stdout::print_meanwhile(move || {
             for result in results {
-                result.print_summary();
+                if !quiet || !result.is_success() {
+                    result.print_summary();
+                }
             }
         })
         .await;
@@ -283,14 +300,16 @@ impl RecursiveProgress {
 
 /// Print what became of a directory of `node`. With success, this is how many entries
 /// were left out.
-fn print_directory_result(node: &Node, result: Result<usize>) {
+fn print_directory_result(node: &Node, result: Result<usize>, quiet: bool) {
     match result {
         Ok(skipped) => {
-            crate::outln!(
-                "  {} {}",
-                "●".green(),
-                "Successfully downloaded directory".green()
-            );
+            if !quiet {
+                crate::outln!(
+                    "  {} {}",
+                    "●".green(),
+                    "Successfully downloaded directory".green()
+                );
+            }
             if skipped > 0 {
                 crate::warningln!(
                     "Warning: {skipped} links or special files on {node} are not downloaded"
@@ -298,6 +317,10 @@ fn print_directory_result(node: &Node, result: Result<usize>) {
             }
         }
         Err(error) => {
+            if quiet {
+                // The line with the name of the host is not shown.
+                crate::outln!("{} {}:", "●".red(), node.to_string().bold());
+            }
             crate::outln!(
                 "  {} {} {}",
                 "●".red(),
@@ -317,10 +340,12 @@ async fn download_pattern(
     destination: &Path,
     ctrl_c: &mut CtrlC,
 ) -> Result<usize> {
-    crate::outln!(
-        "Resolving glob pattern '{source}' for {} nodes...",
-        params.nodes.len()
-    );
+    if !params.quiet {
+        crate::outln!(
+            "Resolving glob pattern '{source}' for {} nodes...",
+            params.nodes.len()
+        );
+    }
 
     // The first node decides which files all of them are asked for
     let first_node = params
@@ -352,7 +377,9 @@ async fn download_pattern(
         unreadable,
     } = listing.with_context(|| format!("Failed to list files on {first_node}"))?;
 
-    if let Some(path) = ignored.first() {
+    if let Some(path) = ignored.first()
+        && !params.quiet
+    {
         let start: String = path.chars().take(100).collect();
         crate::outln!(
             "{} {} path(s) on {first_node} that are not usable names of matching files, such as \"{}\"",
@@ -361,7 +388,7 @@ async fn download_pattern(
             escape_field(&start)
         );
     }
-    if directories > 0 {
+    if directories > 0 && !params.quiet {
         crate::outln!(
             "{} {directories} matching directories. Use -r with the path of a directory to download it.",
             "Skipping".yellow()
@@ -388,22 +415,29 @@ async fn download_pattern(
         );
     }
 
-    crate::outln!(
-        "\n{} {} {} file(s) matching pattern:",
-        "▶".cyan(),
-        "Found".bold(),
-        files.len().to_string().yellow()
-    );
-    for file in &files {
-        crate::outln!("  {} {}", "•".dimmed(), file.cyan());
+    if !params.quiet {
+        crate::outln!(
+            "\n{} {} {} file(s) matching pattern:",
+            "▶".cyan(),
+            "Found".bold(),
+            files.len().to_string().yellow()
+        );
+        for file in &files {
+            crate::outln!("  {} {}", "•".dimmed(), file.cyan());
+        }
+        crate::outln!("{} {}\n", "Destination:".bold(), destination.display());
     }
-    crate::outln!("{} {}\n", "Destination:".bold(), destination.display());
 
     let count = files.len();
     let results = executor
         .download_files_until_interrupted(files, destination, Some(session), ctrl_c)
         .await?;
-    Ok(print_results(&results, params.nodes.len(), count))
+    Ok(print_results(
+        &results,
+        params.nodes.len(),
+        count,
+        params.quiet,
+    ))
 }
 
 #[cfg(test)]
@@ -456,6 +490,7 @@ mod tests {
                 ssh_connection_config_resolver: SshConnectionConfigResolver::default(),
                 connect_timeout: None,
                 batch: false,
+                quiet: false,
             };
             assert_eq!(params.executor(Vec::new()).tty_mode, CliTtyMode::Disable);
             let error = download_file(params, source, directory.path())

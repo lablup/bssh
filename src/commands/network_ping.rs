@@ -393,6 +393,8 @@ async fn run_network_ping<P: NetworkProbe>(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+/// Send ICMP echo requests to every node and print what came back. With `quiet`, only
+/// the hosts that do not answer are shown.
 #[allow(clippy::too_many_arguments)]
 pub async fn network_ping_nodes(
     nodes: Vec<Node>,
@@ -401,6 +403,7 @@ pub async fn network_ping_nodes(
     interval: Duration,
     max_parallel: usize,
     resolver: SshConnectionConfigResolver,
+    quiet: bool,
 ) -> Result<NetworkPingOutcome> {
     anyhow::ensure!(max_parallel > 0, "--parallel must be greater than 0");
     anyhow::ensure!(
@@ -417,10 +420,12 @@ pub async fn network_ping_nodes(
         "--interval must be at least 0.2 seconds"
     );
 
-    crate::outln!(
-        "{}",
-        OutputFormatter::format_command_header("network-ping", nodes.len())
-    );
+    if !quiet {
+        crate::outln!(
+            "{}",
+            OutputFormatter::format_command_header("network-ping", nodes.len())
+        );
+    }
     if nodes.iter().any(|node| {
         !matches!(
             resolver.resolve_for_node(node).proxy_mode,
@@ -447,9 +452,16 @@ pub async fn network_ping_nodes(
     .await;
     let outcome = NetworkPingOutcome::from_results(&results);
 
-    crate::outln!("\n{} {}\n", "▶".cyan(), "Network Ping Test Results".bold());
+    if !quiet {
+        crate::outln!("\n{} {}\n", "▶".cyan(), "Network Ping Test Results".bold());
+    }
     for result in &results {
-        print_result(result);
+        if !quiet || result.statistics.is_none() {
+            print_result(result);
+        }
+    }
+    if quiet {
+        return Ok(outcome);
     }
     crate::outln!(
         "{}",
