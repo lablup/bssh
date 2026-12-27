@@ -16,6 +16,36 @@ use anyhow::{Context, Result};
 use glob::glob;
 use std::path::{Path, PathBuf};
 
+/// Let a write fail if the file would get larger than this process may write
+/// (`ulimit -f`). By default, the signal for it would end the process, and with it the
+/// output of all hosts. Programs that this one starts get the default action.
+#[cfg(unix)]
+pub fn report_size_limit() {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+
+    extern "C" fn ignore(_: libc::c_int) {}
+
+    // Unlike an ignored signal, one with a handler has its default action again in
+    // another program.
+    let action = SigAction::new(
+        SigHandler::Handler(ignore),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // SAFETY: the handler does nothing.
+    let previous = unsafe { sigaction(Signal::SIGXFSZ, &action) };
+    if let Ok(previous) = previous
+        && matches!(previous.handler(), SigHandler::SigIgn)
+    {
+        // SAFETY: this restores the action that was just replaced.
+        let _ = unsafe { sigaction(Signal::SIGXFSZ, &previous) };
+    }
+}
+
+/// Other systems have no such signal.
+#[cfg(not(unix))]
+pub fn report_size_limit() {}
+
 /// The files that a source stands for.
 #[derive(Debug, Default)]
 pub struct SourceFiles {

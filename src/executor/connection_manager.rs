@@ -19,15 +19,18 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
+use super::host_output::HostOutput;
 use crate::node::Node;
 use crate::security::{Password, SudoPassword};
+use crate::ssh::command_stop::run_until;
 use crate::ssh::{
     CliTtyMode, SessionPolicy, SshClient, SshConfig,
-    client::{ArrivedOutput, CommandResult, ConnectionConfig},
+    client::{CommandResult, ConnectionConfig},
     known_hosts::StrictHostKeyChecking,
     tokio_client::{
-        Client, CommandOutput, SshConnectionConfig, SshConnectionConfigResolver,
-        is_direct_proxy_jump,
+        Client, SshConnectionConfig, SshConnectionConfigResolver, is_direct_proxy_jump,
     },
 };
 
@@ -62,11 +65,17 @@ pub(crate) struct ExecutionConfig<'a> {
     pub ssh_connection_config_resolver: Option<&'a SshConnectionConfigResolver>,
 }
 
-/// Execute a command on a node with jump host support.
+/// Pieces of output that wait to be stored, each of up to 32 KB. The server waits
+/// when there are more, so this limits what a host needs in memory.
+const PIECES: usize = 16;
+
+/// Execute a command on a node with jump host support. What it prints goes to
+/// `output`, also if this fails or is dropped, and not to the result.
 pub(crate) async fn execute_on_node_with_jump_hosts(
     node: Node,
     command: &str,
     config: &ExecutionConfig<'_>,
+    output: &mut HostOutput,
 ) -> Result<CommandResult> {
     let mut client = SshClient::new(node.host.clone(), node.port, node.username.clone());
 
@@ -116,18 +125,19 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
         ssh_password: config.ssh_password.clone(),
     };
 
-    let (sender, mut arriving) = tokio::sync::mpsc::channel(1000);
-    let mut output = Vec::new();
-    let mut stderr = Vec::new();
+    let (sender, mut arriving) = tokio::sync::mpsc::channel(PIECES);
+    let is_full = CancellationToken::new();
     let collect = async {
+        let mut result = Ok(());
         while let Some(part) = arriving.recv().await {
-            match part {
-                CommandOutput::StdOut(data) => output.extend_from_slice(&data),
-                CommandOutput::StdErr(data) => stderr.extend_from_slice(&data),
-                // The execution returns it.
-                CommandOutput::ExitCode(_) => {}
+            if result.is_ok() {
+                result = output.add(part).await;
+                if result.is_err() {
+                    is_full.cancel();
+                }
             }
         }
+        result.and(output.finish().await)
     };
     let execution = async {
         match &config.sudo_password {
@@ -143,18 +153,18 @@ pub(crate) async fn execute_on_node_with_jump_hosts(
             }
         }
     };
+    // Without a place for its output, the command has to end.
+    let execution = run_until(Box::pin(execution), is_full.cancelled());
     // The command waits as long as nobody takes its output.
-    let (exit_status, ()) = tokio::join!(execution, collect);
-    match exit_status {
-        Ok(exit_status) => Ok(CommandResult {
-            host: node.host.clone(),
-            output,
-            stderr,
-            exit_status,
-        }),
-        Err(error) if output.is_empty() && stderr.is_empty() => Err(error),
-        Err(error) => Err(error.context(ArrivedOutput { output, stderr })),
-    }
+    let (exit_status, stored) = tokio::join!(execution, collect);
+    stored?;
+    let exit_status = exit_status.map_err(|_| anyhow::anyhow!("The command was ended"))??;
+    Ok(CommandResult {
+        host: node.host.clone(),
+        output: Vec::new(),
+        stderr: Vec::new(),
+        exit_status,
+    })
 }
 
 /// Log in to a node for work over SFTP, with the settings of a transfer.
@@ -619,7 +629,9 @@ Host *.example.com
             ssh_connection_config: Some(&target_config),
             ssh_connection_config_resolver: Some(resolver),
         };
-        let error = execute_on_node_with_jump_hosts(node.clone(), "true", &execution_config)
+        let mut output = HostOutput::default();
+        let target = node.clone();
+        let error = execute_on_node_with_jump_hosts(target, "true", &execution_config, &mut output)
             .await
             .unwrap_err();
         errors.push(("command", error));

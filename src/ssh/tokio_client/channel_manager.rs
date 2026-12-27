@@ -194,6 +194,12 @@ impl CommandOutputBuffer {
     }
 }
 
+/// `bytes` as text, without a copy if they are text already.
+pub(crate) fn into_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
 /// Result of a command execution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommandExecutedResult {
@@ -623,8 +629,8 @@ impl Client {
         })?;
 
         Ok(CommandExecutedResult {
-            stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+            stdout: into_text(stdout_bytes),
+            stderr: into_text(stderr_bytes),
             exit_status,
         })
     }

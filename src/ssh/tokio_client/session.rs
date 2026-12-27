@@ -21,7 +21,9 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ssh::{SessionPolicy, SessionRequest};
 
-use super::channel_manager::{CommandExecutedResult, CommandOutput, CommandOutputBuffer};
+use super::channel_manager::{
+    CommandExecutedResult, CommandOutput, CommandOutputBuffer, into_text,
+};
 use super::connection::Client;
 use super::exchange::{
     Ended, OutputQueue, Requested, RequestedSession, SessionOutput, StreamInput, exchange,
@@ -157,8 +159,8 @@ impl Client {
             .await
             .map_err(super::Error::JoinError)?;
         Ok(CommandExecutedResult {
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: into_text(stdout),
+            stderr: into_text(stderr),
             exit_status,
         })
     }

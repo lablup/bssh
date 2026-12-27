@@ -83,6 +83,22 @@ pub fn raise_limit() -> io::Result<()> {
     Ok(())
 }
 
+/// How many files this process may keep open beside the connections of `hosts` that
+/// run at a time.
+pub(crate) fn beside_connections(hosts: usize) -> usize {
+    /// For the connection, and for the pipes of a `ProxyCommand` and its process.
+    const PER_HOST: usize = 4;
+    /// For everything else, such as the agent and the terminal.
+    const OTHERS: usize = 64;
+
+    #[cfg(unix)]
+    let limit = limit::get().map_or(0, |limit| limit.rlim_cur);
+    #[cfg(not(unix))]
+    let limit = u64::MAX;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    limit.saturating_sub(hosts.saturating_mul(PER_HOST).saturating_add(OTHERS))
+}
+
 /// Whether the system had no descriptor, process or memory left, which may be
 /// different a moment later.
 pub(crate) fn is_from_shortage(error: &anyhow::Error) -> bool {
@@ -90,7 +106,7 @@ pub(crate) fn is_from_shortage(error: &anyhow::Error) -> bool {
     errors.any(is_shortage)
 }
 
-fn is_shortage(error: &io::Error) -> bool {
+pub(crate) fn is_shortage(error: &io::Error) -> bool {
     #[cfg(unix)]
     if let Some(code) = error.raw_os_error() {
         return [

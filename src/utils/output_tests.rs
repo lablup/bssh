@@ -14,6 +14,14 @@ fn result(host: &str, port: u16, result: Result<(u32, &str, &str)>) -> Execution
     }
 }
 
+async fn save_outputs(
+    results: &[ExecutionResult],
+    directory: &Path,
+    command: &str,
+) -> SavedOutputs {
+    save_outputs_at(&now(), results, directory, command).await
+}
+
 /// The files without the time in their names, and their content.
 fn files(directory: &Path) -> Vec<(String, String)> {
     let mut files: Vec<_> = std::fs::read_dir(directory)
@@ -39,7 +47,7 @@ async fn every_command_that_ended_gets_the_same_files() {
         result("c", 22, Err(anyhow::anyhow!("unreachable"))),
         result("d", 22, Ok((0, "out\n", ""))),
     ];
-    let saved = save_outputs(&results, &[], directory.path(), "run").await;
+    let saved = save_outputs(&results, directory.path(), "run").await;
     assert!(saved.errors.is_empty());
     let files = files(directory.path());
     let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
@@ -79,7 +87,7 @@ async fn hosts_with_the_same_name_have_their_own_files() {
         result("a", 2, Ok((0, "3", ""))),
         result("a_1", 22, Ok((0, "4", ""))),
     ];
-    save_outputs(&results, &[], directory.path(), "run").await;
+    save_outputs(&results, directory.path(), "run").await;
     let content: Vec<_> = files(directory.path())
         .into_iter()
         .filter(|(name, _)| name != "summary.txt")
@@ -187,7 +195,7 @@ async fn files_and_links_that_exist_are_left_alone() {
         // Too long for a file system without being cut.
         result(&"c".repeat(300), 22, Ok((0, "out", ""))),
     ];
-    let saved = save_outputs_at(TIME, &results, &[], &output, "run").await;
+    let saved = save_outputs_at(TIME, &results, &output, "run").await;
     let lines: Vec<_> = saved.report.lines().collect();
     let line = |text: &str| lines.iter().find(|line| line.contains(text));
     assert!(line("stdout for user@a").unwrap().ends_with("_3.stdout\""));
@@ -213,7 +221,7 @@ async fn every_run_has_its_own_files() {
         .collect();
     let saves = runs
         .iter()
-        .map(|results| save_outputs(results, &[], directory.path(), "run"));
+        .map(|results| save_outputs(results, directory.path(), "run"));
     for saved in futures::future::join_all(saves).await {
         assert!(saved.errors.is_empty(), "{:?}", saved.errors);
     }
@@ -241,7 +249,7 @@ async fn a_server_can_forge_no_result_and_control_no_terminal() {
     let directory = tempfile::tempdir().unwrap();
     let cause = anyhow::anyhow!("\u{1b}[2Jno\n  user@b:22 - Exit Status: 0 ✓");
     let results = [result("a", 22, Err(cause.context("connection failed")))];
-    save_outputs(&results, &[], directory.path(), "run").await;
+    save_outputs(&results, directory.path(), "run").await;
     let files = files(directory.path());
     let reason = "connection failed: \\u{1b}[2Jno\n";
     assert!(files[0].1.contains(reason), "{}", files[0].1);
@@ -253,18 +261,15 @@ async fn a_server_can_forge_no_result_and_control_no_terminal() {
 #[tokio::test]
 async fn what_a_host_printed_before_it_failed_is_kept() {
     let directory = tempfile::tempdir().unwrap();
+    let arrived = ArrivedOutput {
+        output: b"some\n".to_vec(),
+        stderr: Vec::new(),
+    };
     let results = [
         result("a", 22, Ok((0, "out", ""))),
-        result("b", 22, Err(anyhow::anyhow!("timed out"))),
+        result("b", 22, Err(anyhow::anyhow!("timed out").context(arrived))),
     ];
-    let partial = [
-        PartialOutput::default(),
-        PartialOutput {
-            stdout: b"some\n".to_vec(),
-            stderr: Vec::new(),
-        },
-    ];
-    let saved = save_outputs(&results, &partial, directory.path(), "run").await;
+    let saved = save_outputs(&results, directory.path(), "run").await;
     assert!(saved.errors.is_empty());
     let files = files(directory.path());
     let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();

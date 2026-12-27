@@ -17,11 +17,13 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, raise};
 use nix::sys::termios;
 use zeroize::Zeroizing;
@@ -39,6 +41,41 @@ pub(crate) mod session;
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Shorter in tests, because macOS does not accept longer lines from a terminal.
 pub(super) const MAX_ANSWER_BYTES: usize = if cfg!(test) { 300 } else { 1024 };
+
+/// What poll(2) says about input of `file` within `timeout`.
+pub(crate) fn events(file: BorrowedFd<'_>, timeout: Duration) -> PollFlags {
+    let mut request = [PollFd::new(file, PollFlags::POLLIN)];
+    let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
+    let events = poll(&mut request, timeout)
+        .ok()
+        .and_then(|_| request[0].revents());
+    events.unwrap_or(PollFlags::empty())
+}
+
+/// Whether `file` was a terminal that is closed now, or that macOS has taken away
+/// because the program has ended that it was made for. Nobody may send SIGHUP then,
+/// or it may be ignored.
+pub(crate) fn is_gone(file: impl AsFd) -> bool {
+    use std::io::IsTerminal as _;
+
+    let file = file.as_fd();
+    let events = events(file, Duration::ZERO);
+    let mode = nix::sys::stat::fstat(file).map(|status| status.st_mode & libc::S_IFMT);
+    if events.contains(PollFlags::POLLNVAL) {
+        // macOS always reports this for `/dev/tty` and `/dev/null`, and for a terminal
+        // that was taken away, which has no status either.
+        return mode.is_err() || file.is_terminal() && !has_dev_tty();
+    }
+    // The end of a pipe is none of a terminal.
+    mode == Ok(libc::S_IFCHR) && events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)
+}
+
+/// Whether `/dev/tty` still takes output, of which this writes none.
+fn has_dev_tty() -> bool {
+    let result = open_tty().and_then(|mut tty| tty.write(&[]));
+    let code = result.err().and_then(|error| error.raw_os_error());
+    !matches!(code, Some(libc::EIO | libc::ENXIO))
+}
 
 /// Holds back the signals that would end this process, so that another one can
 /// end first. Without [`Self::take_effect`], what arrives has no effect. What was
@@ -321,7 +358,7 @@ fn ask_once(
 
 /// poll(2) reports POLLNVAL for /dev/tty on macOS, so waits use nonblocking
 /// reads. O_NONBLOCK stays private to this open.
-pub(super) fn open_tty() -> io::Result<File> {
+pub(crate) fn open_tty() -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -399,6 +436,37 @@ mod tests {
     use super::*;
     use nix::sys::termios::{LocalFlags, SetArg};
     use std::sync::Arc;
+
+    #[test]
+    fn a_terminal_is_gone_when_it_is_closed() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+        assert!(!is_gone(&pty.slave));
+        nix::unistd::write(&pty.master, b"key\n").unwrap();
+        assert!(!is_gone(&pty.slave));
+        assert_eq!(
+            events(pty.slave.as_fd(), Duration::from_secs(30)),
+            PollFlags::POLLIN
+        );
+        drop(pty.master);
+        // A program that another test has just started may still have it.
+        let start = std::time::Instant::now();
+        while !is_gone(&pty.slave) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        let (ended_pipe, _) = io::pipe().unwrap();
+        for other in [
+            File::open("/dev/null").unwrap().into(),
+            File::open(".").unwrap().into(),
+            std::os::fd::OwnedFd::from(ended_pipe),
+        ] {
+            assert!(!is_gone(&other), "{other:?}");
+        }
+    }
 
     #[test]
     fn only_y_and_yes_are_affirmative() {

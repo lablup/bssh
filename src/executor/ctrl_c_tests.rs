@@ -164,7 +164,7 @@ async fn a_press_between_two_steps_of_a_transfer_is_handled() {
     let (runner, mut ctrl_c) = (executor(), pressed());
     let command = async move {
         let _ = runner
-            .execute_until_interrupted("mkdir -p x", &mut ctrl_c)
+            .execute_until_interrupted("mkdir -p x", None, &mut ctrl_c)
             .await;
     };
     assert!(ends_the_process(command).await);

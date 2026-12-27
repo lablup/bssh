@@ -18,6 +18,7 @@
 //! keeps neither Ctrl+C nor anything else waiting, and since nothing ever joins
 //! the thread, not even a write that never returns keeps the process alive.
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -175,7 +176,7 @@ impl OutputWriter {
     }
 
     /// Note that a part of the output could not be stored where it belongs.
-    pub(super) fn set_failed(&self) {
+    pub(crate) fn set_failed(&self) {
         self.state.failed.store(true, Ordering::Release);
     }
 
@@ -193,9 +194,11 @@ fn write_pieces(
     mut stderr: impl Write,
 ) {
     let mut stderr_closed = false;
+    let is_reported = Cell::new(false);
     let failed = |name: &str, error: io::Error| {
+        state.failed.store(true, Ordering::Release);
         // Said once, because the cause usually stays.
-        if !state.failed.swap(true, Ordering::AcqRel) {
+        if !is_reported.replace(true) {
             diagnosticln!("Could not write to standard {name}: {error}");
         }
     };
@@ -281,6 +284,10 @@ impl Write for Descriptor {
                 // Another process that shares the pipe may have made it
                 // non-blocking.
                 Some(libc::EAGAIN) => self.wait_until_writable(),
+                // A closed terminal is like a pipe that nobody reads.
+                Some(libc::EIO) if self.is_gone() => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 // Not open for writing, which `std` ignores as well.
                 Some(libc::EBADF) => return Ok(bytes.len()),
                 _ => return Err(error),
@@ -294,6 +301,11 @@ impl Write for Descriptor {
 }
 
 impl Descriptor {
+    fn is_gone(&self) -> bool {
+        // SAFETY: nobody closes the standard streams.
+        crate::utils::tty::is_gone(unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0) })
+    }
+
     fn wait_until_writable(&self) {
         let mut request = libc::pollfd {
             fd: self.0,

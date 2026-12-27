@@ -32,10 +32,6 @@ use super::fail_fast::Cancelled;
 /// This prevents memory exhaustion when nodes produce large amounts of output
 const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
-/// How far a buffer may exceed its limit before old data is moved out. Moving
-/// 10MB for every chunk would be slower than the network.
-const TRIM_THRESHOLD: usize = MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 4;
-
 /// Chunks that one poll takes from a channel. A host that sends faster than
 /// they are stored must not keep the caller from its other work, such as Ctrl+C.
 const MAX_CHUNKS_PER_POLL: usize = 1000;
@@ -44,20 +40,41 @@ const MAX_CHUNKS_PER_POLL: usize = 1000;
 /// poll must get all of it, so this is less than what a buffer keeps.
 const MAX_BYTES_PER_POLL: usize = MAX_BUFFER_SIZE / 2;
 
-/// Chunks that wait in the channel of a host, at most 4 MB at the usual size of
-/// up to 32 KB. Small, because each host needs that much while the reader is
-/// slow, and enough because [`MultiNodeStreamManager::arrival`] ends the pause
-/// as soon as there is something.
+/// Chunks that wait in the channels of all hosts together, about 64 MB at the usual
+/// size of up to 32 KB.
+const ALL_CHUNKS: usize = 2048;
+
+/// The most of them for one host, which is enough for a fast network because
+/// [`MultiNodeStreamManager::arrival`] ends the pause as soon as there is something.
 pub(crate) const CHANNEL: usize = 128;
 
-/// The same for the TUI, which looks for output only a few times per second. A
-/// smaller channel would slow the hosts down.
-pub(crate) const TUI_CHANNEL: usize = 1000;
+/// How many chunks may wait for each of `hosts`. Every host needs this much memory
+/// while the reader of the output is slow, also one that is done. The SSH library
+/// joins what arrives meanwhile, so many small chunks become a few large ones.
+pub(crate) fn channel_capacity(hosts: usize) -> usize {
+    (ALL_CHUNKS / hosts.max(1)).clamp(16, CHANNEL)
+}
+
+/// The same for the TUI, which looks for output only a few times per second. One look
+/// takes no more from a host than fits into its channel.
+pub(crate) fn tui_channel_capacity(hosts: usize) -> usize {
+    const ALL_CHUNKS: usize = 8192;
+    const MAX_CHUNKS: usize = MAX_BYTES_PER_POLL / (32 * 1024);
+
+    (ALL_CHUNKS / hosts.max(1)).clamp(16, MAX_CHUNKS)
+}
+
+/// What the buffers of all hosts together keep for the TUI, which shows them until the
+/// user ends it.
+const ALL_BUFFERS: usize = 512 * 1024 * 1024;
+const MIN_BUFFER_SIZE: usize = 256 * 1024;
 
 /// A rolling buffer that maintains a fixed maximum size
-/// When the buffer exceeds MAX_BUFFER_SIZE, old data is discarded
+/// When the buffer exceeds its limit, old data is discarded
 #[derive(Debug)]
 struct RollingBuffer {
+    /// At most [`MAX_BUFFER_SIZE`].
+    limit: usize,
     data: Vec<u8>,
     total_bytes_received: usize,
     bytes_dropped: usize,
@@ -66,6 +83,7 @@ struct RollingBuffer {
 impl RollingBuffer {
     fn new() -> Self {
         Self {
+            limit: MAX_BUFFER_SIZE,
             data: Vec::new(),
             total_bytes_received: 0,
             bytes_dropped: 0,
@@ -76,12 +94,13 @@ impl RollingBuffer {
     ///
     /// Returns whether this is the first time that data is lost.
     fn append(&mut self, new_data: &[u8]) -> bool {
-        let was_complete = self.bytes_dropped == 0 && self.data.len() <= MAX_BUFFER_SIZE;
+        let was_complete = self.bytes_dropped == 0 && self.data.len() <= self.limit;
         self.total_bytes_received += new_data.len();
         self.data.extend_from_slice(new_data);
 
-        let is_first_loss = was_complete && self.data.len() > MAX_BUFFER_SIZE;
-        if self.data.len() > TRIM_THRESHOLD {
+        let is_first_loss = was_complete && self.data.len() > self.limit;
+        // Moving everything for every chunk would be slower than the network.
+        if self.data.len() > self.limit + self.limit / 4 {
             self.trim();
         }
         is_first_loss
@@ -89,14 +108,14 @@ impl RollingBuffer {
 
     /// Keep only the most recent data.
     fn trim(&mut self) {
-        let overflow = self.data.len().saturating_sub(MAX_BUFFER_SIZE);
+        let overflow = self.data.len().saturating_sub(self.limit);
         self.bytes_dropped += overflow;
         self.data.drain(0..overflow);
     }
 
     /// Get the current buffer contents
     fn as_slice(&self) -> &[u8] {
-        &self.data[self.data.len().saturating_sub(MAX_BUFFER_SIZE)..]
+        &self.data[self.data.len().saturating_sub(self.limit)..]
     }
 
     /// Take the buffer contents and clear it
@@ -139,7 +158,8 @@ impl ExecutionStatus {
 /// independent processing of each node's output without blocking
 /// on other nodes.
 ///
-/// Buffers are limited to MAX_BUFFER_SIZE to prevent memory exhaustion.
+/// Buffers are limited to 10 MB, or less for the TUI with many nodes, to prevent
+/// memory exhaustion.
 /// When buffers exceed this limit, old data is automatically discarded.
 pub struct NodeStream {
     /// The node this stream is associated with
@@ -300,6 +320,15 @@ impl NodeStream {
         }
     }
 
+    /// How much has arrived on standard output and standard error. Unlike the size
+    /// of the buffers, it always grows.
+    pub(crate) fn received(&self) -> (usize, usize) {
+        (
+            self.stdout_buffer.total_bytes_received,
+            self.stderr_buffer.total_bytes_received,
+        )
+    }
+
     /// Get reference to stdout buffer
     pub fn stdout(&self) -> &[u8] {
         self.stdout_buffer.as_slice()
@@ -389,6 +418,26 @@ impl MultiNodeStreamManager {
         let mut stream = NodeStream::new(node, receiver);
         stream.end = end;
         self.streams.push(stream);
+    }
+
+    /// Let all streams together keep a fixed amount, for a caller that does not take
+    /// their output out of the buffers.
+    pub(crate) fn share_buffers(&mut self) {
+        let buffers = 2 * self.streams.len().max(1);
+        self.limit_buffers((ALL_BUFFERS / buffers).clamp(MIN_BUFFER_SIZE, MAX_BUFFER_SIZE));
+    }
+
+    /// The end of [`Self::share_buffers`]. A caller that takes the output after every
+    /// poll would otherwise not get all of it.
+    pub(crate) fn unshare_buffers(&mut self) {
+        self.limit_buffers(MAX_BUFFER_SIZE);
+    }
+
+    fn limit_buffers(&mut self, limit: usize) {
+        for stream in &mut self.streams {
+            stream.stdout_buffer.limit = limit;
+            stream.stderr_buffer.limit = limit;
+        }
     }
 
     /// Poll all streams for new output (non-blocking)
@@ -622,7 +671,7 @@ mod tests {
     fn a_full_buffer_keeps_the_most_recent_data() {
         let mut buffer = RollingBuffer::new();
         let mut warnings = 0;
-        for index in 0..=TRIM_THRESHOLD / 1024 {
+        for index in 0..=(MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 4) / 1024 {
             warnings += usize::from(buffer.append(&[index as u8; 1024]));
         }
         assert_eq!(warnings, 1);
@@ -641,6 +690,57 @@ mod tests {
             buffer.total_bytes_received
         );
         assert!(buffer.as_slice().is_empty());
+    }
+
+    /// The TUI keeps the output until it ends, so many hosts would need more memory than
+    /// there is.
+    #[tokio::test]
+    async fn many_hosts_share_the_memory_of_the_tui() {
+        const CHUNK: usize = 32 * 1024;
+        for (hosts, expected) in [
+            (1, MAX_BUFFER_SIZE),
+            (25, MAX_BUFFER_SIZE),
+            (100, ALL_BUFFERS / 200),
+        ] {
+            let mut manager = MultiNodeStreamManager::new();
+            let mut senders = Vec::new();
+            for host in 0..hosts {
+                let node = Node::new(format!("host{host}"), 22, "test".to_string());
+                let (sender, receiver) = mpsc::channel(tui_channel_capacity(hosts));
+                manager.add_stream(node, receiver);
+                senders.push(sender);
+            }
+            manager.share_buffers();
+            let sender = &senders[hosts - 1];
+            for index in 0..2 * MAX_BUFFER_SIZE / CHUNK {
+                let chunk = Bytes::from(vec![index as u8; CHUNK]);
+                while sender
+                    .try_send(CommandOutput::StdOut(chunk.clone()))
+                    .is_err()
+                {
+                    manager.poll_all();
+                }
+            }
+            manager.poll_all();
+            let stream = &mut manager.streams_mut()[hosts - 1];
+            assert_eq!(stream.stdout().len(), expected, "{hosts}");
+            assert!(stream.stdout_buffer.data.len() <= expected * 5 / 4);
+            assert_eq!(stream.stdout().last(), Some(&127));
+            // All together, as the server also waits when a channel is full.
+            assert!(hosts * tui_channel_capacity(hosts) * CHUNK <= 256 * 1024 * 1024);
+
+            // Another mode takes the output, and gets all of a poll.
+            manager.unshare_buffers();
+            let _ = manager.streams_mut()[hosts - 1].take_stdout();
+            for _ in 0..16 {
+                let chunk = Bytes::from(vec![0; 8 * CHUNK]);
+                senders[hosts - 1]
+                    .try_send(CommandOutput::StdOut(chunk))
+                    .unwrap();
+            }
+            manager.poll_all();
+            assert_eq!(manager.streams()[hosts - 1].stdout().len(), 128 * CHUNK);
+        }
     }
 
     /// The channel of a fast host is never empty.

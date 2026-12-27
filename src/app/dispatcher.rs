@@ -1278,6 +1278,7 @@ pub async fn dispatch_command_with_background(
                 ssh_password.clone(),
                 ssh_connection_config_resolver,
                 cli.batch,
+                is_quiet(cli, ctx),
             )
             .await?;
 
@@ -1299,6 +1300,7 @@ pub async fn dispatch_command_with_background(
                     ctx,
                     ctx.cluster_name.as_deref().or(cli.cluster.as_deref()),
                 ),
+                is_quiet(cli, ctx),
             )
             .await?;
             Ok(outcome.exit_code())
@@ -1335,6 +1337,7 @@ pub async fn dispatch_command_with_background(
                 ),
                 connect_timeout: cli.connect_timeout,
                 batch: cli.batch,
+                quiet: is_quiet(cli, ctx),
             };
             upload_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)
@@ -1371,6 +1374,7 @@ pub async fn dispatch_command_with_background(
                 ),
                 connect_timeout: cli.connect_timeout,
                 batch: cli.batch,
+                quiet: is_quiet(cli, ctx),
             };
             download_file(params, source, destination).await?;
             Ok(EXIT_SUCCESS)

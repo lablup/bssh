@@ -24,6 +24,7 @@ pub mod env_vars;
 pub mod fs;
 pub mod interruption;
 pub mod logging;
+pub(crate) mod open_files;
 pub mod output;
 pub(crate) mod progress;
 pub mod sanitize;

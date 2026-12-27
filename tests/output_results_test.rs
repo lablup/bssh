@@ -331,12 +331,7 @@ async fn a_closed_terminal_ends_the_tui() {
             }
             client::pause(50).await;
         };
-        if ignores_hangup {
-            // The hosts go on, but nobody sees their output.
-            assert_eq!(status.code(), Some(1), "{status:?}");
-        } else {
-            assert_eq!(status.signal(), Some(Signal::SIGHUP as i32), "{status:?}");
-        }
+        assert_eq!(status.signal(), Some(Signal::SIGHUP as i32), "{status:?}");
     }
 }
 

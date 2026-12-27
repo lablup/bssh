@@ -273,6 +273,7 @@ The strategies are for commands. The exit code of `bssh interactive` describes t
 | No host can be connected, or all connections are lost | 255 |
 | SIGINT from another program, or Ctrl+C at a question before the session | 130. Later, Ctrl+C at the terminal removes the line, or ends the remote shells at the second press |
 | SIGTERM, SIGHUP or SIGQUIT ends the program | 143, 129 or 131 |
+| The terminal is closed without a SIGHUP, or it is ignored | 255 with one host, 141 with several |
 
 A host that cannot be connected at the start is reported and changes nothing, as long as there is another one. Only with redirected input, the exit code is then 255 instead of 0, because nobody may have seen the report.
 

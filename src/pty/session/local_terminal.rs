@@ -36,6 +36,7 @@ use crate::pty::PtyMessage;
 use crate::pty::terminal::{TerminalStateGuard, force_terminal_cleanup};
 use crate::ssh::tokio_client::CommandOutput;
 use crate::ssh::{EscapeChar, SessionPolicy, SessionRequest};
+use crate::utils::tty::is_gone;
 use crate::utils::tty::session::{SessionEvents, SessionMode};
 
 /// How soon the reader looks again whether the session takes more input.
@@ -88,7 +89,8 @@ impl LocalTerminal {
         };
         // Input that is no terminal is passed on unchanged.
         let escape = is_raw.then_some(escape);
-        let input = LocalInput::start(events, guard.take_pending_input(), escape)?;
+        let pending = guard.take_pending_input();
+        let input = LocalInput::start(events, pending, escape, has_remote_terminal)?;
         Ok(Self {
             input,
             screen: LocalScreen {
@@ -214,7 +216,12 @@ pub(crate) struct LocalInput {
 }
 
 impl LocalInput {
-    fn start(events: SessionEvents, pending: Vec<u8>, escape: Option<EscapeChar>) -> Result<Self> {
+    fn start(
+        events: SessionEvents,
+        pending: Vec<u8>,
+        escape: Option<EscapeChar>,
+        needs_terminal: bool,
+    ) -> Result<Self> {
         let (sender, messages) = mpsc::channel(PTY_MESSAGE_CHANNEL_SIZE);
         let (resize, resized) = watch::channel(());
         let must_stop = Arc::new(AtomicBool::new(false));
@@ -224,6 +231,7 @@ impl LocalInput {
             resize,
             must_stop: Arc::clone(&must_stop),
             escape: escape.map(|escape| (escape, LocalEscapeDetector::new(escape))),
+            needs_terminal,
             unsent: Vec::new(),
             has_ended: false,
         };
@@ -275,6 +283,8 @@ struct Reader {
     resize: watch::Sender<()>,
     must_stop: Arc<AtomicBool>,
     escape: Option<(EscapeChar, LocalEscapeDetector)>,
+    /// The session ends with the terminal, unlike with other input.
+    needs_terminal: bool,
     /// Waits for room in the queue. Nothing is read meanwhile.
     unsent: Vec<PtyMessage>,
     has_ended: bool,
@@ -294,6 +304,10 @@ impl Reader {
                         let _ = self.resize.send(());
                     }
                     match happened.read {
+                        // Not every remote program ends with its input.
+                        Some(0) if self.needs_terminal && is_gone(io::stdin()) => {
+                            self.end(PtyMessage::Error("The terminal has been closed".into()));
+                        }
                         Some(0) => self.end(PtyMessage::InputEnd),
                         Some(count) => self.take(&buffer[..count]),
                         None => {}
