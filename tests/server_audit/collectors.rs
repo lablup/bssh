@@ -25,7 +25,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::{
 };
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Content;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -219,12 +219,21 @@ async fn sessions_do_not_wait_for_a_silent_logstash() {
 async fn a_logstash_that_closes_connections_is_told() {
     let (listener, port) = listen().await;
     let server = Server::start(with_logstash(port, false));
+    // Close the startup connection before any event is sent so the server sees EOF
+    // instead of a TCP reset from unread bytes.
+    let (mut first, _) = in_time(listener.accept()).await.unwrap();
+    let _ = first.shutdown().await;
+    drop(first);
     connect(&server, USER).await;
     // Each connection after the first one means that the end of the one before was
     // noticed.
     in_time(async {
         for _ in 0..4 {
-            let accepted = async { drop(listener.accept().await.unwrap()) };
+            let accepted = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.shutdown().await;
+                drop(stream);
+            };
             let events = async {
                 loop {
                     connect(&server, USER).await;
@@ -237,7 +246,7 @@ async fn a_logstash_that_closes_connections_is_told() {
         }
     })
     .await;
-    let log = server.log();
+    let log = server.log_with("has closed the connection");
     let count = log.matches("has closed the connection").count();
     assert_eq!(count, 1, "{log}");
 }

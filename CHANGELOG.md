@@ -128,6 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bssh -Hhost1,host2 grep -G pattern` and `bssh --cluster=NAME grep -G pattern` run the command. The `-G` was taken as the option of bssh (#433).
 - If an SSH agent does not answer, only the first logins of a run wait 5 seconds for it. Later ones wait 1 second, until it answers again. An agent that has listed its keys before in the run still has 30 seconds, for example for a `confirm` question (#433).
 - The limits for attempts per host and per address keep up to 65,536 of them. When there are more, the one that is nearest to its full number of attempts gives up its place (#433).
+- The passphrase of an encrypted key file is asked for once per run, also without an agent or `AddKeysToAgent`, and reused for the other hosts and jump hosts of the run (#433).
+- Forwarded connections of a process share one 16 MiB limit for data that waits outside the channel queues, in addition to the 256 KiB limit per channel (#433).
 - bssh does not ask for the passphrase of a key that the agent holds, also without `AddKeysToAgent`. The public key comes from the file or from `KEY.pub` (#432).
 - An RSA key takes one of the attempts that a server allows. bssh offered it with SHA-512 and SHA-256 (#432).
 - With `AddKeysToAgent`, bssh asks for the passphrase once for many hosts. It asked for each host that had started before the first answer (#432).

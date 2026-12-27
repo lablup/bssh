@@ -1120,6 +1120,8 @@ fn long_options_of_bssh_are_taken() {
         (&["--color=red"], "[possible values: auto, always, never]"),
         (&["--batch=yes"], "unexpected value 'yes' for '--batch'"),
         (&["--quiet=yes"], "Option '--quiet' takes no value"),
+        (&["--help=yes"], "Option '--help' takes no value"),
+        (&["--version=yes"], "Option '--version' takes no value"),
         (
             &["--any-failure", "--check-all-nodes"],
             "cannot be used with",
@@ -1139,6 +1141,7 @@ fn long_options_of_bssh_are_taken() {
     assert_eq!(output, version);
     for help in ["-h", "--help"] {
         assert_eq!(run(&["-G", help]), run(&[help]));
+        assert_eq!(run(&["-G", "--timeout=soon", help]), run(&[help]));
     }
 }
 

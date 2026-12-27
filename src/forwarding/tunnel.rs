@@ -122,7 +122,7 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (reader, writer) = ssh_channel.split();
-        let reader = ChannelOutput::new(reader);
+        let reader = ChannelOutput::for_forwarding(reader);
         let result = Self::relay(tcp_stream, reader, &writer, cancel_token).await;
         // This fails only if the whole connection to the server is gone.
         if let Err(error) = writer.close().await {

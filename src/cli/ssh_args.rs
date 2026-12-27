@@ -245,11 +245,17 @@ impl SshDumpInvocation {
                         "config" => anyhow::bail!(
                             "Option '--config' cannot be combined with -G, which does not show the settings of config.yaml"
                         ),
-                        "help" if is_flag => {
+                        "help" => {
+                            if !is_flag {
+                                anyhow::bail!("Option '--{name}' takes no value");
+                            }
                             help = Some(argument.clone());
                             break 'arguments;
                         }
-                        "version" if is_flag => {
+                        "version" => {
+                            if !is_flag {
+                                anyhow::bail!("Option '--{name}' takes no value");
+                            }
                             version = true;
                             break 'arguments;
                         }
@@ -448,7 +454,9 @@ impl SshDumpInvocation {
             anyhow::bail!("Resolved configuration invocation is missing -G");
         }
         let terminal = version || query.is_some() || help.is_some();
-        check_run_options(run_options)?;
+        if !terminal {
+            check_run_options(run_options)?;
+        }
         let destination = if terminal {
             destination.unwrap_or_default()
         } else {

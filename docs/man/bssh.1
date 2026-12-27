@@ -3270,7 +3270,7 @@ is given. A server ends the login after a number of keys (MaxAuthTries, 6 by def
 .B IdentitiesOnly yes
 leaves out those that are not named.
 .IP
-If a key is encrypted and the agent does not hold it, bssh asks for the passphrase after the server has accepted the public key. After a wrong passphrase it asks again, up to
+If a key is encrypted and the agent does not hold it, bssh asks for the passphrase after the server has accepted the public key, at most once per run for each key file across hosts and jump hosts. After a wrong passphrase it asks again, up to
 .B NumberOfPasswordPrompts
 times in all, and an empty answer goes on with the next key. A key in a PEM file needs KEY.pub for that, otherwise bssh asks first.
 .IP
