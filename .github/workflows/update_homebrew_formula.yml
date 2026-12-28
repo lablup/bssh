@@ -15,7 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   update-homebrew:
@@ -41,28 +41,29 @@ jobs:
     steps:
       - name: Checkout this repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install gnu-sed
         run: brew install gnu-sed
 
       - name: Determine version tag
         id: get_version
-        run: |
-          # Check workflow_dispatch input first, then workflow_call input
-          INPUT_TAG="${{ github.event.inputs.release_tag || inputs.release_tag }}"
-          if [ -n "$INPUT_TAG" ]; then
-            echo "VERSION=$INPUT_TAG" >> $GITHUB_ENV
-          else
-            # Get the latest official (non-pre-release) release
-            TAG=$(gh release view --json tagName --jq .tagName)
-            echo "VERSION=$TAG" >> $GITHUB_ENV
-          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$(gh release view --json tagName --jq .tagName)}"
+          if [[ ! "$tag" =~ ^v?[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+          echo "VERSION=$tag" >> "$GITHUB_ENV"
 
       - name: Clone Homebrew tap repository
         run: |
-          git clone https://x-access-token:${{ secrets.HOMEBREW_TAP_TOKEN }}@github.com/lablup/homebrew-tap.git
+          git clone https://github.com/lablup/homebrew-tap.git
           cd homebrew-tap
           git config user.name "GitHub Action"
           git config user.email "actions@github.com"
@@ -72,9 +73,9 @@ jobs:
           cd homebrew-tap
           set -euo pipefail
 
-          RAW_VERSION="${{ env.VERSION }}"
+          RAW_VERSION="${VERSION}"
           VERSION="${RAW_VERSION#v}"  # Remove leading 'v'
-          echo "VERSION_NO_V=$VERSION" >> $GITHUB_ENV  # Export version without 'v' to GitHub env
+          echo "VERSION_NO_V=$VERSION" >> "$GITHUB_ENV"  # Export version without 'v' to GitHub env
 
           BASE="https://github.com/lablup/bssh/releases/download/v${VERSION}"
           mkdir -p tmp
@@ -117,7 +118,7 @@ jobs:
           cd homebrew-tap
           set -euo pipefail
 
-          VERSION="${{ env.VERSION_NO_V }}"  # Use version without 'v'
+          VERSION="${VERSION_NO_V}"  # Use version without 'v'
 
           # Stanzas are located by name, never by line offset. This step used to
           # rewrite each checksum with
@@ -216,7 +217,7 @@ jobs:
           cd homebrew-tap
           set -euo pipefail
 
-          VERSION="${{ env.VERSION_NO_V }}"
+          VERSION="${VERSION_NO_V}"
 
           # `brew style` is the check the tap itself is expected to pass, and it
           # only applies formula cops to paths under Formula/. `ruby -c` is not
@@ -279,7 +280,19 @@ jobs:
             check Formula/bssh-keygen.rb "$keygen_mac_sha" "$keygen_linux_arm_sha" "$keygen_linux_x86_sha"
           fi
 
+      - name: Generate Homebrew tap installation token
+        id: tap-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: lablup
+          repositories: homebrew-tap
+          permission-contents: write
+
       - name: Commit and push changes to tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
         run: |
           cd homebrew-tap
           set -euo pipefail
@@ -293,9 +306,14 @@ jobs:
           # Re-running the workflow for a version already in the tap is not an
           # error; `git commit` would fail on an empty index otherwise.
           if git diff --cached --quiet; then
-            echo "Formulae already up to date for v${{ env.VERSION_NO_V }}, nothing to push."
+            echo "Formulae already up to date for v${VERSION_NO_V}, nothing to push."
             exit 0
           fi
 
-          git commit -m "bump: bssh, bssh-server, and bssh-keygen to v${{ env.VERSION_NO_V }}"
-          git push origin main
+          git commit -m "bump: bssh, bssh-server, and bssh-keygen to v${VERSION_NO_V}"
+          # Clear inherited helpers so the installation token stays out of the keychain.
+          # shellcheck disable=SC2016
+          git \
+            -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$HOMEBREW_TAP_TOKEN"; fi; }; f' \
+            push origin main
