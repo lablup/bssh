@@ -102,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The older method `zlib` is no longer offered with `Compression yes`, because it also compresses the login (#428).
 - `cache-stats` is no longer in the help, because the cache of each run is its own. It still works (#428).
 - Library: the fields of `InteractiveConfig` are optional, without `keybindings`, and `PtyConfig` has the new field `first_input` (#428).
+- Raised the minimum supported Rust version and the Debian/Launchpad build toolchain from 1.97 to 1.99.
 
 ### Improvements
 
