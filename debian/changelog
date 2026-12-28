@@ -1,3 +1,13 @@
+bssh (3.4.0-1~jammy1) jammy; urgency=medium
+
+  * Added keyboard-interactive authentication, SSH_ASKPASS, AddKeysToAgent, IdentityAgent, RequiredRSASize, and encrypted PKCS#8 key support.
+  * Enabled bssh-server transfer filtering, audit logging (file, OTLP, Logstash), check-config, and client stdin/PTY for commands.
+  * Aligned multi-host StrictHostKeyChecking, Match/Include, known_hosts, key ordering, and ControlMaster behavior with OpenSSH.
+  * Spool large outputs to temp files and stream --output-dir files to cut memory usage, and fixed bidirectional transport stalls.
+  * Updated russh to 0.67.1 and compatible Rust dependencies, and raised MSRV and the Launchpad PPA toolchain to Rust 1.99.
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Mon, 28 Dec 2026 10:42:00 +0900
+
 bssh (3.3.1-1~jammy1) jammy; urgency=medium
 
   * ssh_config ConnectTimeout now applies per host and jump hop.

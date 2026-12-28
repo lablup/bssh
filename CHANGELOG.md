@@ -5,7 +5,7 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.4.0] - 2026-12-28
 
 ### New Features
 
@@ -102,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The older method `zlib` is no longer offered with `Compression yes`, because it also compresses the login (#428).
 - `cache-stats` is no longer in the help, because the cache of each run is its own. It still works (#428).
 - Library: the fields of `InteractiveConfig` are optional, without `keybindings`, and `PtyConfig` has the new field `first_input` (#428).
-- Raised the minimum supported Rust version and the Debian/Launchpad build toolchain from 1.97 to 1.99.
+- Raised the minimum supported Rust version and the Debian/Launchpad build toolchain from 1.97 to 1.99 (#435).
 
 ### Improvements
 
@@ -125,7 +125,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library: `bssh::security::prompt_secret` asks for a secret on the terminal, `FileTransferParams` has a new public field `batch`, which code that builds the struct has to set, and `ping_nodes_with_batch_mode` is `ping_nodes` with a batch mode (#388).
 - "Unsupported SSH config option" warnings are limited to options in effect for a target or one of its jump hosts. Options in other `Host` and `Match` blocks no longer warn (#384).
 - `GSSAPIAuthentication yes`, which most Linux distributions set for all hosts, is reported only with `-v`. Options that only change a feature that is off, such as `ForwardX11Trusted` without `ForwardX11`, and `no` for a feature that bssh does not have, are not reported (#401).
-- The README and man page state that `IdentityAgent` and `FingerprintHash` are parsed but not applied yet (#384).
+- The README and man page state that `FingerprintHash` is parsed but not applied yet (#384, #432).
 - Library: `Error` has the variants `HostKeyTooSmall`, `RsaKeyTooSmall` and `KeyEncryptionUnsupported`, and `SshConnectionConfig` has the public field `required_rsa_size`, which code that lists all fields has to set (#407).
 
 ### Bug Fixes
@@ -531,6 +531,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-i` finds a file whose path starts with `~` in quotes, and `~user` works there and in `IdentityFile` (#428).
 - Options of ssh_config with values that ask for the present behavior, such as `Tunnel no` or `Protocol 2`, give no warning. `UseBlacklistedKeys yes` gives one (#428).
 - `-Q help` lists all queries (#428).
+
+### CI/CD Improvements
+
+- Reduced CI runner disk usage with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `Cargo.lock`-scoped target caching (#424).
+- Updated the Launchpad PPA packaging workflow and CI MSRV job to Rust 1.99 (`1.99.1`) (#435).
+
+### Dependencies
+
+- Updated `russh` from 0.66.2 to 0.67.1 (2026-12 security fixes and rekey host-key checks) (#406).
+- Updated `tokio` 1.54.1 to 1.55.1, `serde-saphyr` 3.0.0 to 3.2.0, `async-trait` 0.1.92 to 0.1.95, `signal-hook` 0.4.6 to 0.4.7, `jiff` 1.1.0 to 1.1.1, `serde` 1.0.229 to 1.0.230, `thiserror` 2.0.21 to 2.0.24, `tracing` 0.1.44 to 0.1.45, `tracing-subscriber` 0.3.23 to 0.3.24, `uuid` 1.29.3 to 1.30.0, `smallvec` 1.16.6 to 1.16.7, and compatible transitive crates (#406, #434).
+- Replaced `opentelemetry`, `opentelemetry_sdk`, and `opentelemetry-otlp` with `opentelemetry-proto` 0.33 and `tonic` 0.14 (#426).
+- Added `pkcs8` 0.11 (#421), `strsim` 0.11.1, `signal-hook-registry` 1.4 (Linux/Android), and `unicode-normalization` 0.1.25 (macOS, #422); removed `rpassword` and `async-compression`.
+
+### Known Issues
+
+- Multihop destination-constrained agent authentication remains blocked because russh cannot send `publickey-hostbound-v00@openssh.com` (#327).
+- `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` is not supported or advertised because neither ssh-key 0.7.1 nor russh 0.67.1 verifies WebAuthn signatures (#345).
+- `sk-*` UP and UV flags are not enforced until russh exposes the signature (#340).
+- `nix` 0.31.4 remains in the dependency tree through `russh-cryptovec` 0.66.2 and `rustyline` 19.0.0.
+- The Windows key-file publishing path (`MoveFileExW`) is compile-checked only; no Windows CI runner executes it.
 
 ## [3.3.1] - 2026-12-21
 
@@ -1942,6 +1962,7 @@ None
 - russh library for native SSH implementation
 - Cross-platform support (Linux and macOS)
 
+[3.4.0]: https://github.com/lablup/bssh/compare/v3.3.1...v3.4.0
 [3.3.1]: https://github.com/lablup/bssh/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/lablup/bssh/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/lablup/bssh/compare/v3.1.3...v3.2.0
