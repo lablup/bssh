@@ -25,17 +25,72 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use bytes::{Bytes, BytesMut};
 use russh::{ChannelMsg, ChannelReadHalf};
+use tokio::sync::Notify;
 
 /// The places in the queue of a channel. The memory for them is taken only as
 /// messages arrive. russh has 100 by default, which some megabytes of input fill.
 pub(super) const CHANNEL_MESSAGES: usize = 65_536;
 
-/// The most to keep outside the queue. A server can be this far ahead, and one
-/// window.
+/// The most to keep outside the queue in one channel. A server can be this far
+/// ahead, and one window.
 const MAX_KEPT: usize = 256 * 1024;
+
+/// The most to keep outside the queues of all forwarded connections of a process
+/// together. Each connection still has [`MAX_KEPT`] as its own limit.
+const MAX_FORWARDED_KEPT: usize = 16 * 1024 * 1024;
+
+/// A limit on kept bytes shared by several [`ChannelOutput`] instances.
+pub(crate) struct KeptLimit {
+    used: AtomicUsize,
+    max: usize,
+    room: Notify,
+}
+
+impl KeptLimit {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max,
+            room: Notify::new(),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.used.load(Ordering::Acquire) < self.max
+    }
+
+    fn add(&self, bytes: usize) {
+        if bytes > 0 {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            let before = self.used.fetch_sub(bytes, Ordering::AcqRel);
+            if before >= self.max && before - bytes < self.max {
+                self.room.notify_waiters();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+/// The shared limit for all forwarded connections of this process.
+fn forwarded_kept_limit() -> Arc<KeptLimit> {
+    static LIMIT: LazyLock<Arc<KeptLimit>> =
+        LazyLock::new(|| Arc::new(KeptLimit::new(MAX_FORWARDED_KEPT)));
+    Arc::clone(&LIMIT)
+}
 
 /// What a message takes without its data.
 const MESSAGE: usize = size_of::<Kept>();
@@ -52,6 +107,7 @@ pub(crate) struct ChannelOutput {
     kept: VecDeque<Kept>,
     /// About the memory for `kept`.
     size: usize,
+    shared: Option<Arc<KeptLimit>>,
     has_ended: bool,
 }
 
@@ -61,8 +117,44 @@ impl ChannelOutput {
             reader,
             kept: VecDeque::new(),
             size: 0,
+            shared: None,
             has_ended: false,
         }
+    }
+
+    /// Like [`Self::new`], sharing one process-wide limit with all other forwarded
+    /// connections.
+    pub(crate) fn for_forwarding(reader: ChannelReadHalf) -> Self {
+        Self::with_shared_limit(reader, forwarded_kept_limit())
+    }
+
+    pub(crate) fn with_shared_limit(reader: ChannelReadHalf, shared: Arc<KeptLimit>) -> Self {
+        Self {
+            reader,
+            kept: VecDeque::new(),
+            size: 0,
+            shared: Some(shared),
+            has_ended: false,
+        }
+    }
+
+    fn add_size(&mut self, bytes: usize) {
+        self.size += bytes;
+        if let Some(shared) = &self.shared {
+            shared.add(bytes);
+        }
+    }
+
+    fn release_size(&mut self, bytes: usize) {
+        let released = bytes.min(self.size);
+        self.size -= released;
+        if let Some(shared) = &self.shared {
+            shared.release(released);
+        }
+    }
+
+    fn clear_size(&mut self) {
+        self.release_size(self.size);
     }
 
     /// The next message, or `None` at the end of the connection or after the end of
@@ -74,34 +166,50 @@ impl ChannelOutput {
                 false => self.reader.wait().await,
             };
         };
-        if self.kept.is_empty() {
-            self.kept = VecDeque::new();
-            self.size = 0;
-        }
-        Some(match first {
+        let (taken, message) = match first {
             Kept::Data(ext, data) => {
-                self.size = self.size.saturating_sub(MESSAGE + data.len());
+                let taken = MESSAGE + data.len();
                 let data = data.freeze();
-                match ext {
+                let message = match ext {
                     None => ChannelMsg::Data { data },
                     Some(ext) => ChannelMsg::ExtendedData { data, ext },
-                }
+                };
+                (taken, message)
             }
-            Kept::Other(message) => {
-                self.size = self.size.saturating_sub(MESSAGE);
-                message
-            }
-        })
+            Kept::Other(message) => (MESSAGE, message),
+        };
+        self.release_size(taken);
+        if self.kept.is_empty() {
+            self.kept = VecDeque::new();
+            self.clear_size();
+        }
+        Some(message)
     }
 
     /// Wait for `work`, for which nothing has to arrive in this channel.
     pub(crate) async fn during<T>(&mut self, work: impl Future<Output = T>) -> T {
         let mut work = pin!(work);
         loop {
+            if self.has_ended || self.size >= MAX_KEPT {
+                return work.await;
+            }
+            if let Some(shared) = &self.shared
+                && !shared.has_room()
+            {
+                let mut room = pin!(shared.room.notified());
+                room.as_mut().enable();
+                if !shared.has_room() {
+                    tokio::select! {
+                        biased;
+                        result = &mut work => return result,
+                        () = &mut room => continue,
+                    }
+                }
+            }
             tokio::select! {
                 biased;
                 result = &mut work => return result,
-                message = self.reader.wait(), if !self.has_ended && self.size < MAX_KEPT => {
+                message = self.reader.wait() => {
                     match message {
                         Some(message) => self.keep(message),
                         None => self.has_ended = true,
@@ -114,7 +222,7 @@ impl ChannelOutput {
     /// Let `data` be the next message again.
     pub(crate) fn put_back(&mut self, data: Bytes) {
         if !data.is_empty() {
-            self.size += MESSAGE + data.len();
+            self.add_size(MESSAGE + data.len());
             self.kept.push_front(Kept::Data(None, data.into()));
         }
     }
@@ -127,20 +235,26 @@ impl ChannelOutput {
             ChannelMsg::WindowAdjusted { .. } => return,
             // Signals can come with long texts, which the connection limits.
             other => {
-                self.size += MESSAGE;
+                self.add_size(MESSAGE);
                 self.kept.push_back(Kept::Other(other));
                 return;
             }
         };
-        self.size += data.len();
         if let Some(Kept::Data(last_ext, last)) = self.kept.back_mut()
             && *last_ext == ext
         {
             last.extend_from_slice(&data);
+            self.add_size(data.len());
             return;
         }
-        self.size += MESSAGE;
+        self.add_size(MESSAGE + data.len());
         self.kept.push_back(Kept::Data(ext, data.into()));
+    }
+}
+
+impl Drop for ChannelOutput {
+    fn drop(&mut self) {
+        self.clear_size();
     }
 }
 
@@ -400,6 +514,104 @@ pub(crate) mod tests {
         assert_eq!(output.size, 0);
         let last = timeout(LIMIT, output.wait()).await.unwrap();
         assert!(matches!(last, Some(ChannelMsg::Data { data }) if data == b"end"[..]));
+    }
+
+    /// Several channels share one limit for kept bytes, wake when another frees
+    /// room, and never lose messages.
+    #[tokio::test]
+    async fn shared_limit_bounds_multiple_channels_and_wakes_when_room_returns() {
+        const MESSAGES: u32 = 2_000;
+        const SHARED: usize = 32 * 1024;
+        let program: Program = |channel, handle| {
+            Box::pin(async move {
+                for number in 0..MESSAGES {
+                    let status = handle.exit_status_request(channel.id(), number);
+                    status.await.unwrap();
+                }
+                channel.data_bytes(&b"end"[..]).await.unwrap();
+            })
+        };
+        let shared = Arc::new(KeptLimit::new(SHARED));
+        let (_client1, channel1) = start(program, MESSAGES as usize + 1).await;
+        let (_client2, channel2) = start(program, MESSAGES as usize + 1).await;
+        let (reader1, _writer1) = channel1.split();
+        let (reader2, _writer2) = channel2.split();
+        let mut output1 = ChannelOutput::with_shared_limit(reader1, Arc::clone(&shared));
+        let mut output2 = ChannelOutput::with_shared_limit(reader2, Arc::clone(&shared));
+
+        let fill = async {
+            while shared.used() < SHARED {
+                output1.during(tokio::task::yield_now()).await;
+            }
+        };
+        timeout(LIMIT, fill).await.unwrap();
+        assert!(shared.used() < SHARED + MESSAGE, "{}", shared.used());
+
+        // With the shared limit full, the second channel keeps nothing.
+        output2
+            .during(tokio::time::sleep(Duration::from_millis(50)))
+            .await;
+        assert_eq!(output2.size, 0);
+
+        // Once the first channel drops its kept messages, the second wakes inside
+        // `during` and fills up without waiting for its work to finish.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let shared_for_check = Arc::clone(&shared);
+        let fill_second = tokio::spawn(async move {
+            output2
+                .during(async {
+                    while shared_for_check.used() < SHARED {
+                        tokio::task::yield_now().await;
+                    }
+                    let _ = done_tx.send(());
+                })
+                .await;
+            output2
+        });
+        drop(output1);
+        timeout(LIMIT, done_rx).await.unwrap().unwrap();
+        let mut output2 = timeout(LIMIT, fill_second).await.unwrap().unwrap();
+        assert!(output2.size >= SHARED, "{}", output2.size);
+
+        for number in 0..MESSAGES {
+            match timeout(LIMIT, output2.wait()).await.unwrap() {
+                Some(ChannelMsg::ExitStatus { exit_status }) => assert_eq!(exit_status, number),
+                other => panic!("{number}: {other:?}"),
+            }
+        }
+        let last = timeout(LIMIT, output2.wait()).await.unwrap();
+        assert!(matches!(last, Some(ChannelMsg::Data { data }) if data == b"end"[..]));
+        assert_eq!(output2.size, 0);
+        assert_eq!(shared.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_channel_output_releases_shared_limit() {
+        const MESSAGES: u32 = 1_000;
+        let shared = Arc::new(KeptLimit::new(16 * 1024));
+        let (_client, channel) = start(
+            |channel, handle| {
+                Box::pin(async move {
+                    for number in 0..MESSAGES {
+                        let status = handle.exit_status_request(channel.id(), number);
+                        status.await.unwrap();
+                    }
+                })
+            },
+            MESSAGES as usize + 1,
+        )
+        .await;
+        let (reader, _writer) = channel.split();
+        let mut output = ChannelOutput::with_shared_limit(reader, Arc::clone(&shared));
+        let fill = async {
+            while shared.used() == 0 {
+                output.during(tokio::task::yield_now()).await;
+            }
+        };
+        timeout(LIMIT, fill).await.unwrap();
+        assert!(shared.used() > 0);
+        drop(output);
+        assert_eq!(shared.used(), 0);
     }
 
     #[test]

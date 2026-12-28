@@ -27,15 +27,15 @@
 use russh::MethodKind;
 use russh::client::{AuthResult, Handle, Handler};
 use russh::keys::ssh_key::public::KeyData;
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "windows"))]
 use super::agent_keys::{
     AddToAgent, AgentCopy, AgentSigner, agent_identities, find_agent_copy, has_answered,
-    is_agent_transport_failure,
+    is_agent_transport_failure, is_silent, note_silent,
 };
 use super::auth_session::{AttemptOutcome, AuthSession, is_same_certificate};
 use super::keyboard_interactive::{RoundLimit, authenticate_by_asking, failure};
@@ -772,9 +772,20 @@ where
         })?
 }
 
+/// How long a login waits for an agent that has not answered this process before.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn agent_limit(agent: &IdentityAgent) -> std::time::Duration {
+    if is_silent(agent) {
+        std::time::Duration::from_secs(1)
+    } else {
+        AGENT_OPERATION_TIMEOUT
+    }
+}
+
 /// [`bounded_agent_setup_operation`] for a login. An agent that has answered this
 /// process before is only busy, for example with a `confirm` question for another
-/// host, and gets as long as that may take.
+/// host, and gets as long as that may take. One that has only been silent gets a short
+/// time, so that it does not hold up every login of the run.
 #[cfg(not(target_os = "windows"))]
 pub(super) async fn bounded_agent_operation<T, F>(
     agent: &IdentityAgent,
@@ -785,17 +796,20 @@ where
     F: std::future::Future<Output = Result<T, super::Error>>,
 {
     let mut operation = std::pin::pin!(operation);
-    if let Ok(result) = tokio::time::timeout(AGENT_OPERATION_TIMEOUT, &mut operation).await {
+    let mut limit = agent_limit(agent);
+    let mut result = tokio::time::timeout(limit, &mut operation).await;
+    if result.is_err() && has_answered(agent) {
+        let rest = AUTH_PROMPT_TIMEOUT - limit;
+        limit = AUTH_PROMPT_TIMEOUT;
+        result = tokio::time::timeout(rest, operation).await;
+    }
+    if let Ok(result) = result {
+        if !matches!(result, Err(super::Error::AgentConnectionFailed)) {
+            note_silent(agent, false);
+        }
         return result;
     }
-    let mut limit = AGENT_OPERATION_TIMEOUT;
-    if has_answered(agent) {
-        let rest = AUTH_PROMPT_TIMEOUT - limit;
-        if let Ok(result) = tokio::time::timeout(rest, operation).await {
-            return result;
-        }
-        limit = AUTH_PROMPT_TIMEOUT;
-    }
+    note_silent(agent, !has_answered(agent));
     Err(super::Error::AgentOperationTimeout {
         action,
         seconds: limit.as_secs(),
@@ -935,6 +949,79 @@ where
         })?
 }
 
+/// Passphrases that have already unlocked a key file in this run, or files for
+/// which asking produced no usable passphrase.
+static KEY_PASSPHRASES: LazyLock<Mutex<HashMap<PathBuf, RememberedPassphrase>>> =
+    LazyLock::new(Mutex::default);
+
+#[derive(Clone)]
+enum RememberedPassphrase {
+    Secret(Zeroizing<String>),
+    Unavailable(&'static str),
+}
+
+fn passphrase_cache_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn remembered_passphrase(path: &Path) -> Option<RememberedPassphrase> {
+    let key = passphrase_cache_key(path);
+    KEY_PASSPHRASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+}
+
+fn remember_passphrase(path: &Path, entry: RememberedPassphrase) {
+    let key = passphrase_cache_key(path);
+    KEY_PASSPHRASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, entry);
+}
+
+fn forget_passphrase(path: &Path) {
+    let key = passphrase_cache_key(path);
+    KEY_PASSPHRASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key);
+}
+
+/// Try to unlock `path` with the passphrase remembered in this run.
+///
+/// Returns `Ok(None)` when nothing is remembered yet or a remembered passphrase
+/// no longer matches the file on disk (which drops the stale entry so the caller
+/// can ask again).
+async fn try_remembered_private_key(
+    path: &Path,
+) -> Result<Option<russh::keys::PrivateKey>, super::Error> {
+    let Some(entry) = remembered_passphrase(path) else {
+        return Ok(None);
+    };
+    match entry {
+        RememberedPassphrase::Secret(passphrase) => {
+            match private_key::load(path, Some(&passphrase)).await {
+                Ok(key) => Ok(Some(key)),
+                Err(error) if is_wrong_passphrase(&error) => {
+                    tracing::debug!(
+                        "Remembered passphrase could not decrypt '{}'; asking again",
+                        escape_path(path)
+                    );
+                    forget_passphrase(path);
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        RememberedPassphrase::Unavailable(reason) => Err(super::Error::KeyPassphraseUnavailable {
+            path: path.to_path_buf(),
+            reason,
+        }),
+    }
+}
+
 /// Read an encrypted private key after the user, or the keychain, has given its
 /// passphrase. The user has `attempts` for that.
 ///
@@ -946,6 +1033,10 @@ async fn ask_for_private_key(
     attempts: u32,
     use_keychain: bool,
 ) -> Result<russh::keys::PrivateKey, super::Error> {
+    if let Some(key) = try_remembered_private_key(key_file_path).await? {
+        return Ok(key);
+    }
+
     #[cfg(target_os = "macos")]
     let cached_passphrase = if use_keychain {
         #[cfg(test)]
@@ -978,7 +1069,7 @@ async fn ask_for_private_key(
         None
     };
 
-    decrypt_with_passphrase_fallback(
+    let result = decrypt_with_passphrase_fallback(
         key_file_path,
         cached_passphrase,
         attempts,
@@ -1014,7 +1105,29 @@ async fn ask_for_private_key(
             Ok(())
         },
     )
-    .await
+    .await;
+
+    match result {
+        Ok((key, passphrase)) => {
+            remember_passphrase(key_file_path, RememberedPassphrase::Secret(passphrase));
+            Ok(key)
+        }
+        Err(error) => {
+            if is_wrong_passphrase(&error)
+                || matches!(
+                    error,
+                    super::Error::AuthenticationPromptTimeout { .. }
+                        | super::Error::AuthenticationPromptFailed { .. }
+                )
+            {
+                remember_passphrase(
+                    key_file_path,
+                    RememberedPassphrase::Unavailable("the passphrase was not given"),
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 /// As in OpenSSH, an empty answer is the last one.
@@ -1024,7 +1137,7 @@ async fn decrypt_with_passphrase_fallback<P, PF, S, SF>(
     attempts: u32,
     prompt: P,
     store: S,
-) -> Result<russh::keys::PrivateKey, super::Error>
+) -> Result<(russh::keys::PrivateKey, Zeroizing<String>), super::Error>
 where
     P: Fn() -> PF,
     PF: std::future::Future<Output = Result<Zeroizing<String>, super::Error>>,
@@ -1033,7 +1146,7 @@ where
 {
     if let Some(passphrase) = cached_passphrase {
         match private_key::load(key_file_path, Some(&passphrase)).await {
-            Ok(key) => return Ok(key),
+            Ok(key) => return Ok((key, passphrase)),
             Err(error) => tracing::warn!(
                 "Stored Keychain passphrase could not decrypt '{}': {error}; prompting for a replacement",
                 escape_path(key_file_path)
@@ -1055,13 +1168,13 @@ where
             Err(_) => tracing::debug!("The passphrase was wrong; asking again"),
         }
     };
-    if let Err(error) = store(passphrase).await {
+    if let Err(error) = store(passphrase.clone()).await {
         tracing::warn!(
             "Failed to store passphrase for '{}' in Keychain: {error}",
             escape_path(key_file_path)
         );
     }
-    Ok(key)
+    Ok((key, passphrase))
 }
 
 fn is_wrong_passphrase(error: &super::Error) -> bool {
@@ -1357,45 +1470,57 @@ async fn authenticate_key_file<H: Handler>(
                     reason: "NumberOfPasswordPrompts is 0",
                 });
             }
-            // As in OpenSSH, the user is only asked about a key that the server takes.
-            // The question comes between two offers, because russh does not see the end
-            // of a connection whose server waits for a signature.
-            let can_ask = file.use_keychain || crate::utils::ask::availability().is_ok();
-            if can_ask && let Some(offer) = &known {
-                let hashes = offer.hashes(handle, accepted, session).await?;
-                match offer.is_wanted(handle, username, hashes, session).await? {
-                    Wanted::With(hash) => wanted_hash = Some(hash),
-                    Wanted::Answered(outcome) => return Ok(outcome),
+            if let Some(key) = try_remembered_private_key(&file.path).await? {
+                key
+            } else {
+                // As in OpenSSH, the user is only asked about a key that the server takes.
+                // The question comes between two offers, because russh does not see the end
+                // of a connection whose server waits for a signature.
+                let can_ask = file.use_keychain || crate::utils::ask::availability().is_ok();
+                if can_ask && let Some(offer) = &known {
+                    let hashes = offer.hashes(handle, accepted, session).await?;
+                    match offer.is_wanted(handle, username, hashes, session).await? {
+                        Wanted::With(hash) => wanted_hash = Some(hash),
+                        Wanted::Answered(outcome) => return Ok(outcome),
+                    }
+                }
+                let own_turn = Arc::new(take_turn(|| handle.is_closed()).await?);
+                // Another host may have added the key while this one waited for its turn.
+                #[cfg(not(target_os = "windows"))]
+                let own_turn = match &known {
+                    Some(offer)
+                        if setting.is_enabled()
+                            && offer.is_for_agent_now(handle, session).await =>
+                    {
+                        drop(own_turn);
+                        let copy = authenticate_with_agent_copy(
+                            handle,
+                            username,
+                            offer,
+                            accepted,
+                            &mut setting,
+                            session,
+                        );
+                        if let Some(result) = copy.await {
+                            return result;
+                        }
+                        Arc::new(take_turn(|| handle.is_closed()).await?)
+                    }
+                    _ => own_turn,
+                };
+                // Another host may have unlocked the key while this one waited for its turn.
+                if let Some(key) = try_remembered_private_key(&file.path).await? {
+                    turn = Some(own_turn);
+                    key
+                } else {
+                    let attempts = session.passphrase_attempts;
+                    let key =
+                        ask_for_private_key(&own_turn, &file.path, attempts, file.use_keychain);
+                    let key = key.await?;
+                    turn = Some(own_turn);
+                    key
                 }
             }
-            let own_turn = Arc::new(take_turn(|| handle.is_closed()).await?);
-            // Another host may have added the key while this one waited for its turn.
-            #[cfg(not(target_os = "windows"))]
-            let own_turn = match &known {
-                Some(offer)
-                    if setting.is_enabled() && offer.is_for_agent_now(handle, session).await =>
-                {
-                    drop(own_turn);
-                    let copy = authenticate_with_agent_copy(
-                        handle,
-                        username,
-                        offer,
-                        accepted,
-                        &mut setting,
-                        session,
-                    );
-                    if let Some(result) = copy.await {
-                        return result;
-                    }
-                    Arc::new(take_turn(|| handle.is_closed()).await?)
-                }
-                _ => own_turn,
-            };
-            let attempts = session.passphrase_attempts;
-            let key = ask_for_private_key(&own_turn, &file.path, attempts, file.use_keychain);
-            let key = key.await?;
-            turn = Some(own_turn);
-            key
         }
         result => result?,
     };
@@ -3567,7 +3692,7 @@ mod policy_execution_tests {
                 "cached={cached:?}, entered={entered:?}"
             );
             match result {
-                Ok(key) => assert_eq!(key.public_key(), expected.public_key()),
+                Ok((key, _)) => assert_eq!(key.public_key(), expected.public_key()),
                 Err(super::super::Error::AuthenticationPromptTimeout { .. }) => {
                     assert!(entered.is_none());
                 }

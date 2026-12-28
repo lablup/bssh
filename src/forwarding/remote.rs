@@ -139,7 +139,7 @@ impl RemoteForwardTarget {
         self.connections.spawn(async move {
             let _connection_permit = connection_permit;
             let (reader, writer) = channel.split();
-            let reader = ChannelOutput::new(reader);
+            let reader = ChannelOutput::for_forwarding(reader);
             let result = target
                 .serve(reader, &writer, peer_addr, cancel.clone())
                 .await;

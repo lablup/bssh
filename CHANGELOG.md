@@ -129,6 +129,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `bssh -G` takes the long options of bssh, such as `--timeout` and `--parallel`, so the command line of a run needs no changes to see its settings. `--strict-host-key-checking`, `--connect-timeout`, `--server-alive-interval` and `--server-alive-count-max` show in the output, and options without a counterpart in ssh_config do not. `-H`, `--cluster`, `--filter`, `--exclude` and `--config` are an error that says why. `-h` and `--help` print the help (#433).
+- `bssh -Hhost1,host2 grep -G pattern` and `bssh --cluster=NAME grep -G pattern` run the command. The `-G` was taken as the option of bssh (#433).
+- If an SSH agent does not answer, only the first logins of a run wait 5 seconds for it. Later ones wait 1 second, until it answers again. An agent that has listed its keys before in the run still has 30 seconds, for example for a `confirm` question (#433).
+- The limits for attempts per host and per address keep up to 65,536 of them. When there are more, the one that is nearest to its full number of attempts gives up its place (#433).
+- The passphrase of an encrypted key file is asked for once per run, also without an agent or `AddKeysToAgent`, and reused for the other hosts and jump hosts of the run (#433).
+- Forwarded connections of a process share one 16 MiB limit for data that waits outside the channel queues, in addition to the 256 KiB limit per channel (#433).
 - The TUI goes on showing new output after a host has printed 10 MB. The view stood still until a key was pressed (#431).
 - bssh ends when the terminal that it needs is closed, also if SIGHUP is ignored or does not arrive: the TUI with 129, even while a question is open, and a session on one host with 255. If a terminal closes to which bssh prints the output of commands, the run ends at the next output, as with a pipe that nobody reads. The TUI could go on with all of a processor or wait for the hosts, and a session without an end (#431).
 - With more than 25 hosts, the TUI keeps less than 10 MB of each output: all outputs share 512 MB, and each has at least 256 KB (#431).

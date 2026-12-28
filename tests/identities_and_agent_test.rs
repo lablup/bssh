@@ -907,6 +907,83 @@ async fn a_slow_agent_has_one_limit_for_all_its_answers() {
     assert!(shown.contains("does not answer"), "{shown}");
 }
 
+/// Only the first logins of a run wait the whole time for an agent that does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_agent_does_not_hold_up_every_host() {
+    let client = Client::new();
+    let server = client.own_server(&client.files.path("named")).await;
+    let names = ["a", "b", "c", "d", "e", "f"];
+    client.configure_ports(&names.map(|name| (name, server.port)), "");
+    let socket = client.files.path("home/silent.sock");
+    // Nobody accepts the connections.
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let environment = [("SSH_AUTH_SOCK", socket.as_path())];
+    let hosts = names.join(",");
+    let start = std::time::Instant::now();
+    let arguments = ["--parallel", "1", "-i", "named", "-H", &hosts, "true"];
+    let (code, shown) = client.run_with(&arguments, &environment);
+    let time = start.elapsed();
+    assert_eq!(code, Some(0), "{shown}");
+    // 5 seconds, and five times 1 second. Without the short limit, it takes 30.
+    assert!(time > Duration::from_secs(5), "{time:?}: {shown}");
+    assert!(time < Duration::from_secs(25), "{time:?}: {shown}");
+}
+
+/// The passphrase of an encrypted key file is asked for once per run, across
+/// parallel hosts, sequential hosts, symlinks, and jump hosts, without an agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_passphrase_of_a_key_file_is_asked_once_per_run() {
+    let client = Client::new();
+    let key = client.files.path("named");
+    let other = client.files.path("other");
+    let server = client.own_server(&key).await;
+    openssh::encrypt(&key, "secret");
+
+    let link = client.files.path("named_link");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+
+    client.answer("secret");
+
+    let names = ["a", "b", "c", "d"];
+    let mut extra = format!(
+        "IdentityAgent none\nIdentitiesOnly yes\nIdentityFile {}\n",
+        key.display()
+    );
+    extra.push_str(&format!("Host d\n  IdentityFile {}\n", link.display()));
+    client.configure_ports(&names.map(|name| (name, server.port)), &extra);
+
+    let hosts = names.join(",");
+    for args in [
+        vec!["--parallel", "4", "-H", &hosts, "true"],
+        vec!["--parallel", "1", "-H", &hosts, "true"],
+        vec!["-J", "a", "b", "true"],
+    ] {
+        let (code, shown) = client.run(&args);
+        assert_eq!(code, Some(0), "{args:?}: {shown}");
+        assert_eq!(client.questions(), 1, "{args:?}: {shown}");
+    }
+
+    // When the user fails to unlock a key the server accepts, later hosts do not
+    // ask for it again and fall back to the next identity.
+    let any_key_server = start_recording_server(Mode::AcceptKey, new_key(), None).await;
+    client.answer("wrong");
+    client.configure_ports(
+        &[
+            ("a", any_key_server.port),
+            ("b", any_key_server.port),
+            ("c", any_key_server.port),
+        ],
+        &format!(
+            "IdentityAgent none\nIdentitiesOnly yes\nNumberOfPasswordPrompts 1\nIdentityFile {}\nIdentityFile {}\n",
+            key.display(),
+            other.display()
+        ),
+    );
+    let (code, shown) = client.run(&["--parallel", "1", "-H", "a,b,c", "true"]);
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(client.questions(), 1, "{shown}");
+}
+
 /// A key that the agent refuses to sign with is not taken from its file either, so a login
 /// that fails for this reason has to say so.
 #[tokio::test(flavor = "multi_thread")]
