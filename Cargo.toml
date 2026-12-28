@@ -15,16 +15,16 @@ readme = "README.md"
 keywords = ["cli", "rust"]
 categories = ["command-line-utilities"]
 edition = "2024"
-# MSRV 1.97: aligned with the Launchpad PPA build toolchain (rustc-1.97 from
+# MSRV 1.99: aligned with the Launchpad PPA build toolchain (rustc-1.99 from
 # ~lablup/+archive/ubuntu/rustc-release on jammy/noble/resolute). Hard floor is 1.89
 # (`rustyline` 18 uses `File::lock`, stabilized in 1.89); `time` 0.3.47
 # (RUSTSEC-2026-0009) requires >= 1.88. The declared value tracks the PPA
 # build toolchain, not the hard floor.
-rust-version = "1.97"
+rust-version = "1.99"
 
 [dependencies]
 bytes = "1.12.2"
-tokio = { version = "1.55.0", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 # Upstream russh. 0.67.1 is the first version with the security fixes of
 # 2026-12 (0.67.0 is yanked), so do not go below it. Its `Config` structs are
 # non-exhaustive: start from the default and assign fields. The host key checks,
@@ -42,10 +42,10 @@ thiserror = "2.0.24"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde-saphyr = "3.1.0"
+serde-saphyr = "3.2.0"
 jiff = { version = "1.1.1", features = ["serde"] }
 futures = "0.3.34"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 indicatif = "0.18.6"
 dirs = "7.0"
 strsim = "0.11.1"
