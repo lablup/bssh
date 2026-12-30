@@ -166,7 +166,7 @@ async fn test_key_event_to_bytes_conversion() {
 
 // Helper function to test input event handling logic
 // This simulates what PtySession::handle_input_event does
-fn handle_input_event_test(event: Event) -> Option<SmallVec<[u8; 8]>> {
+fn handle_input_event_test(event: Event) -> Option<SmallVec<u8, 8>> {
     match event {
         Event::Key(key_event) => {
             // Only process key press events (not release)
@@ -186,7 +186,7 @@ fn handle_input_event_test(event: Event) -> Option<SmallVec<[u8; 8]>> {
 
 // Helper function to test key event to bytes conversion
 // This simulates what PtySession::key_event_to_bytes does
-fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<[u8; 8]>> {
+fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<u8, 8>> {
     match key_event {
         // Handle special key combinations
         KeyEvent {
@@ -195,21 +195,21 @@ fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<[u8; 8]>> {
             ..
         } => {
             match c {
-                'c' | 'C' => Some(SmallVec::from_slice(&[0x03])), // Ctrl+C (SIGINT)
-                'd' | 'D' => Some(SmallVec::from_slice(&[0x04])), // Ctrl+D (EOF)
-                'z' | 'Z' => Some(SmallVec::from_slice(&[0x1a])), // Ctrl+Z (SIGTSTP)
-                'a' | 'A' => Some(SmallVec::from_slice(&[0x01])), // Ctrl+A
-                'e' | 'E' => Some(SmallVec::from_slice(&[0x05])), // Ctrl+E
-                'u' | 'U' => Some(SmallVec::from_slice(&[0x15])), // Ctrl+U
-                'k' | 'K' => Some(SmallVec::from_slice(&[0x0b])), // Ctrl+K
-                'w' | 'W' => Some(SmallVec::from_slice(&[0x17])), // Ctrl+W
-                'l' | 'L' => Some(SmallVec::from_slice(&[0x0c])), // Ctrl+L
-                'r' | 'R' => Some(SmallVec::from_slice(&[0x12])), // Ctrl+R
+                'c' | 'C' => Some(SmallVec::from(&[0x03])), // Ctrl+C (SIGINT)
+                'd' | 'D' => Some(SmallVec::from(&[0x04])), // Ctrl+D (EOF)
+                'z' | 'Z' => Some(SmallVec::from(&[0x1a])), // Ctrl+Z (SIGTSTP)
+                'a' | 'A' => Some(SmallVec::from(&[0x01])), // Ctrl+A
+                'e' | 'E' => Some(SmallVec::from(&[0x05])), // Ctrl+E
+                'u' | 'U' => Some(SmallVec::from(&[0x15])), // Ctrl+U
+                'k' | 'K' => Some(SmallVec::from(&[0x0b])), // Ctrl+K
+                'w' | 'W' => Some(SmallVec::from(&[0x17])), // Ctrl+W
+                'l' | 'L' => Some(SmallVec::from(&[0x0c])), // Ctrl+L
+                'r' | 'R' => Some(SmallVec::from(&[0x12])), // Ctrl+R
                 _ => {
                     // General Ctrl+ handling: Ctrl+A is 0x01, Ctrl+B is 0x02, etc.
                     let byte = (c.to_ascii_lowercase() as u8).saturating_sub(b'a' - 1);
                     if byte <= 26 {
-                        Some(SmallVec::from_slice(&[byte]))
+                        Some(SmallVec::from(&[byte]))
                     } else {
                         None
                     }
@@ -224,47 +224,47 @@ fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<[u8; 8]>> {
             ..
         } => {
             let bytes = c.to_string().into_bytes();
-            Some(SmallVec::from_slice(&bytes))
+            Some(SmallVec::from(bytes.as_slice()))
         }
 
         // Handle special keys
         KeyEvent {
             code: KeyCode::Enter,
             ..
-        } => Some(SmallVec::from_slice(&[0x0d])), // Carriage return
+        } => Some(SmallVec::from(&[0x0d])), // Carriage return
 
         KeyEvent {
             code: KeyCode::Tab, ..
-        } => Some(SmallVec::from_slice(&[0x09])), // Tab
+        } => Some(SmallVec::from(&[0x09])), // Tab
 
         KeyEvent {
             code: KeyCode::Backspace,
             ..
-        } => Some(SmallVec::from_slice(&[0x7f])), // DEL
+        } => Some(SmallVec::from(&[0x7f])), // DEL
 
         KeyEvent {
             code: KeyCode::Esc, ..
-        } => Some(SmallVec::from_slice(&[0x1b])), // ESC
+        } => Some(SmallVec::from(&[0x1b])), // ESC
 
         // Arrow keys (ANSI escape sequences)
         KeyEvent {
             code: KeyCode::Up, ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x41])), // ESC[A
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x41])), // ESC[A
 
         KeyEvent {
             code: KeyCode::Down,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x42])), // ESC[B
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x42])), // ESC[B
 
         KeyEvent {
             code: KeyCode::Right,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x43])), // ESC[C
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x43])), // ESC[C
 
         KeyEvent {
             code: KeyCode::Left,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x44])), // ESC[D
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x44])), // ESC[D
 
         // Function keys
         KeyEvent {
@@ -272,19 +272,19 @@ fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<[u8; 8]>> {
             ..
         } => {
             match n {
-                1 => Some(SmallVec::from_slice(&[0x1b, 0x4f, 0x50])), // F1: ESC OP
-                2 => Some(SmallVec::from_slice(&[0x1b, 0x4f, 0x51])), // F2: ESC OQ
-                3 => Some(SmallVec::from_slice(&[0x1b, 0x4f, 0x52])), // F3: ESC OR
-                4 => Some(SmallVec::from_slice(&[0x1b, 0x4f, 0x53])), // F4: ESC OS
-                5 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x31, 0x35, 0x7e])), // F5: ESC[15~
-                6 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x31, 0x37, 0x7e])), // F6: ESC[17~
-                7 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x31, 0x38, 0x7e])), // F7: ESC[18~
-                8 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x31, 0x39, 0x7e])), // F8: ESC[19~
-                9 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x32, 0x30, 0x7e])), // F9: ESC[20~
-                10 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x32, 0x31, 0x7e])), // F10: ESC[21~
-                11 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x32, 0x33, 0x7e])), // F11: ESC[23~
-                12 => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x32, 0x34, 0x7e])), // F12: ESC[24~
-                _ => None,                                            // F13+ not commonly supported
+                1 => Some(SmallVec::from(&[0x1b, 0x4f, 0x50])), // F1: ESC OP
+                2 => Some(SmallVec::from(&[0x1b, 0x4f, 0x51])), // F2: ESC OQ
+                3 => Some(SmallVec::from(&[0x1b, 0x4f, 0x52])), // F3: ESC OR
+                4 => Some(SmallVec::from(&[0x1b, 0x4f, 0x53])), // F4: ESC OS
+                5 => Some(SmallVec::from(&[0x1b, 0x5b, 0x31, 0x35, 0x7e])), // F5: ESC[15~
+                6 => Some(SmallVec::from(&[0x1b, 0x5b, 0x31, 0x37, 0x7e])), // F6: ESC[17~
+                7 => Some(SmallVec::from(&[0x1b, 0x5b, 0x31, 0x38, 0x7e])), // F7: ESC[18~
+                8 => Some(SmallVec::from(&[0x1b, 0x5b, 0x31, 0x39, 0x7e])), // F8: ESC[19~
+                9 => Some(SmallVec::from(&[0x1b, 0x5b, 0x32, 0x30, 0x7e])), // F9: ESC[20~
+                10 => Some(SmallVec::from(&[0x1b, 0x5b, 0x32, 0x31, 0x7e])), // F10: ESC[21~
+                11 => Some(SmallVec::from(&[0x1b, 0x5b, 0x32, 0x33, 0x7e])), // F11: ESC[23~
+                12 => Some(SmallVec::from(&[0x1b, 0x5b, 0x32, 0x34, 0x7e])), // F12: ESC[24~
+                _ => None,                                      // F13+ not commonly supported
             }
         }
 
@@ -292,31 +292,31 @@ fn key_event_to_bytes_test(key_event: KeyEvent) -> Option<SmallVec<[u8; 8]>> {
         KeyEvent {
             code: KeyCode::Home,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x48])), // ESC[H
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x48])), // ESC[H
 
         KeyEvent {
             code: KeyCode::End, ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x46])), // ESC[F
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x46])), // ESC[F
 
         KeyEvent {
             code: KeyCode::PageUp,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x35, 0x7e])), // ESC[5~
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x35, 0x7e])), // ESC[5~
 
         KeyEvent {
             code: KeyCode::PageDown,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x36, 0x7e])), // ESC[6~
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x36, 0x7e])), // ESC[6~
 
         KeyEvent {
             code: KeyCode::Insert,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x32, 0x7e])), // ESC[2~
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x32, 0x7e])), // ESC[2~
 
         KeyEvent {
             code: KeyCode::Delete,
             ..
-        } => Some(SmallVec::from_slice(&[0x1b, 0x5b, 0x33, 0x7e])), // ESC[3~
+        } => Some(SmallVec::from(&[0x1b, 0x5b, 0x33, 0x7e])), // ESC[3~
 
         _ => None,
     }
@@ -533,7 +533,7 @@ async fn test_terminal_operations() {
 #[tokio::test]
 async fn test_pty_message_types() {
     // Test message creation and properties
-    let input_msg = PtyMessage::LocalInput(SmallVec::from_slice(b"test"));
+    let input_msg = PtyMessage::LocalInput(SmallVec::from(b"test"));
     match input_msg {
         PtyMessage::LocalInput(data) => {
             assert_eq!(data.as_slice(), b"test");
@@ -541,7 +541,7 @@ async fn test_pty_message_types() {
         _ => panic!("Wrong message type"),
     }
 
-    let output_msg = PtyMessage::RemoteOutput(SmallVec::from_slice(b"output"));
+    let output_msg = PtyMessage::RemoteOutput(SmallVec::from(b"output"));
     match output_msg {
         PtyMessage::RemoteOutput(data) => {
             assert_eq!(data.as_slice(), b"output");
@@ -577,7 +577,7 @@ async fn test_pty_message_types() {
 async fn test_buffer_overflow_protection() {
     // Test with large input data
     let large_input = vec![b'A'; 1024 * 10]; // 10KB
-    let input_msg = PtyMessage::LocalInput(SmallVec::from_slice(&large_input));
+    let input_msg = PtyMessage::LocalInput(SmallVec::from(large_input.as_slice()));
 
     match input_msg {
         PtyMessage::LocalInput(data) => {
@@ -589,7 +589,7 @@ async fn test_buffer_overflow_protection() {
 
     // Test with large output data
     let large_output = vec![b'B'; 1024 * 10]; // 10KB
-    let output_msg = PtyMessage::RemoteOutput(SmallVec::from_slice(&large_output));
+    let output_msg = PtyMessage::RemoteOutput(SmallVec::from(large_output.as_slice()));
 
     match output_msg {
         PtyMessage::RemoteOutput(data) => {
@@ -612,7 +612,7 @@ async fn test_malicious_input_handling() {
     ];
 
     for malicious_input in malicious_inputs {
-        let input_msg = PtyMessage::LocalInput(SmallVec::from_slice(&malicious_input));
+        let input_msg = PtyMessage::LocalInput(SmallVec::from(malicious_input.as_slice()));
 
         // Message should be created successfully (input validation happens elsewhere)
         match input_msg {
@@ -633,8 +633,7 @@ async fn test_channel_capacity_limits() {
     let mut successful_sends = 0;
 
     for i in 0..300 {
-        let msg =
-            PtyMessage::LocalInput(SmallVec::from_slice(format!("test message {i}").as_bytes()));
+        let msg = PtyMessage::LocalInput(SmallVec::from(format!("test message {i}").as_bytes()));
 
         match tx.try_send(msg) {
             Ok(_) => successful_sends += 1,
@@ -662,7 +661,7 @@ async fn test_channel_capacity_limits() {
     }
 
     // Should be able to send more messages now
-    let msg = PtyMessage::LocalInput(SmallVec::from_slice(b"additional message"));
+    let msg = PtyMessage::LocalInput(SmallVec::from(b"additional message"));
     assert!(
         tx.try_send(msg).is_ok(),
         "Should be able to send after draining"
@@ -680,7 +679,7 @@ async fn test_message_processing_performance() {
 
     for i in 0..message_count {
         let data = format!("message {i}");
-        let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+        let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
         messages.push(msg);
     }
 
@@ -718,7 +717,7 @@ async fn test_concurrent_message_processing() {
     let tx_input = tx.clone();
     handles.push(tokio::spawn(async move {
         for i in 0..100 {
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(format!("input-{i}").as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(format!("input-{i}").as_bytes()));
             let _ = tx_input.send(msg).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -728,8 +727,7 @@ async fn test_concurrent_message_processing() {
     let tx_output = tx.clone();
     handles.push(tokio::spawn(async move {
         for i in 0..100 {
-            let msg =
-                PtyMessage::RemoteOutput(SmallVec::from_slice(format!("output-{i}").as_bytes()));
+            let msg = PtyMessage::RemoteOutput(SmallVec::from(format!("output-{i}").as_bytes()));
             let _ = tx_output.send(msg).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

@@ -117,9 +117,8 @@ jobs:
         uses: actions/checkout@v7
 
       # Read the MSRV from Cargo.toml so this job never drifts from the
-      # declared rust-version. The hard floor is 1.89 (rustyline 18 uses
-      # File::lock, stabilized in 1.89); the declared value tracks the
-      # Launchpad PPA build toolchain.
+      # declared rust-version, which smallvec 2 requires and the Launchpad PPA
+      # builds with.
       - name: Read MSRV from Cargo.toml
         id: msrv
         run: |

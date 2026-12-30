@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 
 /// Handle input events and convert them to raw bytes
 /// Returns SmallVec to avoid heap allocations for small key sequences
-pub fn handle_input_event(event: Event) -> Option<SmallVec<[u8; 64]>> {
+pub fn handle_input_event(event: Event) -> Option<SmallVec<u8, 64>> {
     match event {
         Event::Key(key_event) => {
             // Only process key press events (not release)
@@ -51,10 +51,10 @@ pub fn handle_input_event(event: Event) -> Option<SmallVec<[u8; 64]>> {
             let bytes = text.into_bytes();
             if bytes.len() > MAX_PASTE_SIZE {
                 // Truncate to max size - this is a safety limit, not expected in normal use
-                Some(SmallVec::from_vec(bytes[..MAX_PASTE_SIZE].to_vec()))
+                Some(SmallVec::from(bytes[..MAX_PASTE_SIZE].to_vec()))
             } else {
-                // Use from_vec to avoid double memory copy
-                Some(SmallVec::from_vec(bytes))
+                // Take over the buffer to avoid double memory copy
+                Some(SmallVec::from(bytes))
             }
         }
         Event::Resize(_width, _height) => {
@@ -68,7 +68,7 @@ pub fn handle_input_event(event: Event) -> Option<SmallVec<[u8; 64]>> {
 
 /// Convert key events to raw byte sequences
 /// Uses SmallVec to avoid heap allocations for key sequences (typically 1-5 bytes)
-pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<[u8; 64]>> {
+pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<u8, 64>> {
     match key_event {
         // Handle special key combinations
         KeyEvent {
@@ -77,21 +77,21 @@ pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<[u8; 64]>> {
             ..
         } => {
             match c {
-                'c' | 'C' => Some(SmallVec::from_slice(CTRL_C_SEQUENCE)), // Ctrl+C (SIGINT)
-                'd' | 'D' => Some(SmallVec::from_slice(CTRL_D_SEQUENCE)), // Ctrl+D (EOF)
-                'z' | 'Z' => Some(SmallVec::from_slice(CTRL_Z_SEQUENCE)), // Ctrl+Z (SIGTSTP)
-                'a' | 'A' => Some(SmallVec::from_slice(CTRL_A_SEQUENCE)), // Ctrl+A
-                'e' | 'E' => Some(SmallVec::from_slice(CTRL_E_SEQUENCE)), // Ctrl+E
-                'u' | 'U' => Some(SmallVec::from_slice(CTRL_U_SEQUENCE)), // Ctrl+U
-                'k' | 'K' => Some(SmallVec::from_slice(CTRL_K_SEQUENCE)), // Ctrl+K
-                'w' | 'W' => Some(SmallVec::from_slice(CTRL_W_SEQUENCE)), // Ctrl+W
-                'l' | 'L' => Some(SmallVec::from_slice(CTRL_L_SEQUENCE)), // Ctrl+L
-                'r' | 'R' => Some(SmallVec::from_slice(CTRL_R_SEQUENCE)), // Ctrl+R
+                'c' | 'C' => Some(SmallVec::from(CTRL_C_SEQUENCE)), // Ctrl+C (SIGINT)
+                'd' | 'D' => Some(SmallVec::from(CTRL_D_SEQUENCE)), // Ctrl+D (EOF)
+                'z' | 'Z' => Some(SmallVec::from(CTRL_Z_SEQUENCE)), // Ctrl+Z (SIGTSTP)
+                'a' | 'A' => Some(SmallVec::from(CTRL_A_SEQUENCE)), // Ctrl+A
+                'e' | 'E' => Some(SmallVec::from(CTRL_E_SEQUENCE)), // Ctrl+E
+                'u' | 'U' => Some(SmallVec::from(CTRL_U_SEQUENCE)), // Ctrl+U
+                'k' | 'K' => Some(SmallVec::from(CTRL_K_SEQUENCE)), // Ctrl+K
+                'w' | 'W' => Some(SmallVec::from(CTRL_W_SEQUENCE)), // Ctrl+W
+                'l' | 'L' => Some(SmallVec::from(CTRL_L_SEQUENCE)), // Ctrl+L
+                'r' | 'R' => Some(SmallVec::from(CTRL_R_SEQUENCE)), // Ctrl+R
                 _ => {
                     // General Ctrl+ handling: Ctrl+A is 0x01, Ctrl+B is 0x02, etc.
                     let byte = (c.to_ascii_lowercase() as u8).saturating_sub(b'a' - 1);
                     if byte <= 26 {
-                        Some(SmallVec::from_slice(&[byte]))
+                        Some(SmallVec::from(&[byte]))
                     } else {
                         None
                     }
@@ -110,47 +110,47 @@ pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<[u8; 64]>> {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::META) =>
         {
             let bytes = c.to_string().into_bytes();
-            Some(SmallVec::from_slice(&bytes))
+            Some(SmallVec::from(bytes))
         }
 
         // Handle special keys
         KeyEvent {
             code: KeyCode::Enter,
             ..
-        } => Some(SmallVec::from_slice(ENTER_SEQUENCE)), // Carriage return
+        } => Some(SmallVec::from(ENTER_SEQUENCE)), // Carriage return
 
         KeyEvent {
             code: KeyCode::Tab, ..
-        } => Some(SmallVec::from_slice(TAB_SEQUENCE)), // Tab
+        } => Some(SmallVec::from(TAB_SEQUENCE)), // Tab
 
         KeyEvent {
             code: KeyCode::Backspace,
             ..
-        } => Some(SmallVec::from_slice(BACKSPACE_SEQUENCE)), // DEL (some terminals use 0x08 for backspace)
+        } => Some(SmallVec::from(BACKSPACE_SEQUENCE)), // DEL (some terminals use 0x08 for backspace)
 
         KeyEvent {
             code: KeyCode::Esc, ..
-        } => Some(SmallVec::from_slice(ESC_SEQUENCE)), // ESC
+        } => Some(SmallVec::from(ESC_SEQUENCE)), // ESC
 
         // Arrow keys (ANSI escape sequences)
         KeyEvent {
             code: KeyCode::Up, ..
-        } => Some(SmallVec::from_slice(UP_ARROW_SEQUENCE)), // ESC[A
+        } => Some(SmallVec::from(UP_ARROW_SEQUENCE)), // ESC[A
 
         KeyEvent {
             code: KeyCode::Down,
             ..
-        } => Some(SmallVec::from_slice(DOWN_ARROW_SEQUENCE)), // ESC[B
+        } => Some(SmallVec::from(DOWN_ARROW_SEQUENCE)), // ESC[B
 
         KeyEvent {
             code: KeyCode::Right,
             ..
-        } => Some(SmallVec::from_slice(RIGHT_ARROW_SEQUENCE)), // ESC[C
+        } => Some(SmallVec::from(RIGHT_ARROW_SEQUENCE)), // ESC[C
 
         KeyEvent {
             code: KeyCode::Left,
             ..
-        } => Some(SmallVec::from_slice(LEFT_ARROW_SEQUENCE)), // ESC[D
+        } => Some(SmallVec::from(LEFT_ARROW_SEQUENCE)), // ESC[D
 
         // Function keys
         KeyEvent {
@@ -158,19 +158,19 @@ pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<[u8; 64]>> {
             ..
         } => {
             match n {
-                1 => Some(SmallVec::from_slice(F1_SEQUENCE)), // F1: ESC OP
-                2 => Some(SmallVec::from_slice(F2_SEQUENCE)), // F2: ESC OQ
-                3 => Some(SmallVec::from_slice(F3_SEQUENCE)), // F3: ESC OR
-                4 => Some(SmallVec::from_slice(F4_SEQUENCE)), // F4: ESC OS
-                5 => Some(SmallVec::from_slice(F5_SEQUENCE)), // F5: ESC[15~
-                6 => Some(SmallVec::from_slice(F6_SEQUENCE)), // F6: ESC[17~
-                7 => Some(SmallVec::from_slice(F7_SEQUENCE)), // F7: ESC[18~
-                8 => Some(SmallVec::from_slice(F8_SEQUENCE)), // F8: ESC[19~
-                9 => Some(SmallVec::from_slice(F9_SEQUENCE)), // F9: ESC[20~
-                10 => Some(SmallVec::from_slice(F10_SEQUENCE)), // F10: ESC[21~
-                11 => Some(SmallVec::from_slice(F11_SEQUENCE)), // F11: ESC[23~
-                12 => Some(SmallVec::from_slice(F12_SEQUENCE)), // F12: ESC[24~
-                _ => None,                                    // F13+ not commonly supported
+                1 => Some(SmallVec::from(F1_SEQUENCE)),   // F1: ESC OP
+                2 => Some(SmallVec::from(F2_SEQUENCE)),   // F2: ESC OQ
+                3 => Some(SmallVec::from(F3_SEQUENCE)),   // F3: ESC OR
+                4 => Some(SmallVec::from(F4_SEQUENCE)),   // F4: ESC OS
+                5 => Some(SmallVec::from(F5_SEQUENCE)),   // F5: ESC[15~
+                6 => Some(SmallVec::from(F6_SEQUENCE)),   // F6: ESC[17~
+                7 => Some(SmallVec::from(F7_SEQUENCE)),   // F7: ESC[18~
+                8 => Some(SmallVec::from(F8_SEQUENCE)),   // F8: ESC[19~
+                9 => Some(SmallVec::from(F9_SEQUENCE)),   // F9: ESC[20~
+                10 => Some(SmallVec::from(F10_SEQUENCE)), // F10: ESC[21~
+                11 => Some(SmallVec::from(F11_SEQUENCE)), // F11: ESC[23~
+                12 => Some(SmallVec::from(F12_SEQUENCE)), // F12: ESC[24~
+                _ => None,                                // F13+ not commonly supported
             }
         }
 
@@ -178,38 +178,38 @@ pub fn key_event_to_bytes(key_event: KeyEvent) -> Option<SmallVec<[u8; 64]>> {
         KeyEvent {
             code: KeyCode::Home,
             ..
-        } => Some(SmallVec::from_slice(HOME_SEQUENCE)), // ESC[H
+        } => Some(SmallVec::from(HOME_SEQUENCE)), // ESC[H
 
         KeyEvent {
             code: KeyCode::End, ..
-        } => Some(SmallVec::from_slice(END_SEQUENCE)), // ESC[F
+        } => Some(SmallVec::from(END_SEQUENCE)), // ESC[F
 
         KeyEvent {
             code: KeyCode::PageUp,
             ..
-        } => Some(SmallVec::from_slice(PAGE_UP_SEQUENCE)), // ESC[5~
+        } => Some(SmallVec::from(PAGE_UP_SEQUENCE)), // ESC[5~
 
         KeyEvent {
             code: KeyCode::PageDown,
             ..
-        } => Some(SmallVec::from_slice(PAGE_DOWN_SEQUENCE)), // ESC[6~
+        } => Some(SmallVec::from(PAGE_DOWN_SEQUENCE)), // ESC[6~
 
         KeyEvent {
             code: KeyCode::Insert,
             ..
-        } => Some(SmallVec::from_slice(INSERT_SEQUENCE)), // ESC[2~
+        } => Some(SmallVec::from(INSERT_SEQUENCE)), // ESC[2~
 
         KeyEvent {
             code: KeyCode::Delete,
             ..
-        } => Some(SmallVec::from_slice(DELETE_SEQUENCE)), // ESC[3~
+        } => Some(SmallVec::from(DELETE_SEQUENCE)), // ESC[3~
 
         _ => None,
     }
 }
 
 /// Convert mouse events to raw byte sequences
-pub fn mouse_event_to_bytes(_mouse_event: MouseEvent) -> Option<SmallVec<[u8; 64]>> {
+pub fn mouse_event_to_bytes(_mouse_event: MouseEvent) -> Option<SmallVec<u8, 64>> {
     // TODO: Implement mouse event to bytes conversion
     // This requires implementing the terminal mouse reporting protocol
     None
