@@ -15,12 +15,11 @@ readme = "README.md"
 keywords = ["cli", "rust"]
 categories = ["command-line-utilities"]
 edition = "2024"
-# MSRV 1.99: aligned with the Launchpad PPA build toolchain (rustc-1.99 from
-# ~lablup/+archive/ubuntu/rustc-release on jammy/noble/resolute). Hard floor is 1.89
-# (`rustyline` 18 uses `File::lock`, stabilized in 1.89); `time` 0.3.47
-# (RUSTSEC-2026-0009) requires >= 1.88. The declared value tracks the PPA
-# build toolchain, not the hard floor.
-rust-version = "1.99"
+# MSRV 1.100: required by `smallvec` 2, and equal to the Launchpad PPA build
+# toolchain (rustc-1.100 from ~lablup/+archive/ubuntu/rustc-release on
+# jammy/noble/resolute). Raise both together: the packages are built with the
+# version that is declared here.
+rust-version = "1.100"
 
 [dependencies]
 bytes = "1.12.2"
@@ -38,7 +37,7 @@ russh = { version = "0.67.1", features = ["kex-sntrup"] }
 russh-sftp = "4.0.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 anyhow = "1.0.105"
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -63,8 +62,8 @@ ratatui = "0.30"
 regex = "1.13.2"
 signal-hook = "0.4"
 nix = { version = "0.32", features = ["dir", "fs", "poll", "process", "signal", "term", "user"] }
-smallvec = "1.16.7"
-lru = "0.19.2"
+smallvec = "2.0.0"
+lru = "0.19.3"
 uuid = { version = "1.30.0", features = ["v4"] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 socket2 = { version = "0.6", features = ["all"] }
@@ -88,7 +87,7 @@ x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
-ipnetwork = "0.21"
+ipnetwork = "0.22"
 # Decrypts PKCS#8 keys in src/ssh/private_key.rs; already in the russh graph.
 # `ssh-keygen -m PKCS8` derives keys with HMAC-SHA1. 3DES is for old keys.
 pkcs8 = { version = "0.11", features = ["3des", "encryption", "sha1-insecure"] }

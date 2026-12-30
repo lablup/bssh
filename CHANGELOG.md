@@ -5,6 +5,16 @@ All notable changes to bssh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Building bssh from source needs Rust 1.100 or newer, which `smallvec` 2 requires. The Debian and Launchpad PPA packages are built with Rust 1.100 (`1.100.1`).
+
+### Dependencies
+
+- Updated `smallvec` to 2.0.0 and `ipnetwork` to 0.22.0, and the other Rust packages to their latest compatible versions.
+
 ## [3.4.0] - 2026-12-28
 
 ### New Features

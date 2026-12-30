@@ -28,7 +28,7 @@ const CTRL_Z: u8 = 0x1a;
 /// What the user wants, in the order of the keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LocalAction {
-    Send(SmallVec<[u8; 64]>),
+    Send(SmallVec<u8, 64>),
     Suspend,
     Help,
     /// Later keys are not for this session anymore.
@@ -55,7 +55,7 @@ impl LocalEscapeDetector {
     /// Whatever was held back is lost when the input ends, as in OpenSSH.
     pub(super) fn process(&mut self, input: &[u8]) -> Vec<LocalAction> {
         let Some(escape) = self.escape else {
-            return vec![LocalAction::Send(SmallVec::from_slice(input))];
+            return vec![LocalAction::Send(SmallVec::from(input))];
         };
         let mut actions = Vec::new();
         let mut unchanged = SmallVec::new();
@@ -114,7 +114,7 @@ mod tests {
     use super::*;
 
     fn send(text: &str) -> LocalAction {
-        LocalAction::Send(SmallVec::from_slice(text.as_bytes()))
+        LocalAction::Send(SmallVec::from(text.as_bytes()))
     }
 
     fn detector() -> LocalEscapeDetector {

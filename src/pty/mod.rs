@@ -102,13 +102,13 @@ pub enum PtyState {
 #[derive(Debug)]
 pub enum PtyMessage {
     /// Data from local terminal to send to remote
-    /// SmallVec<[u8; 64]> handles both key sequences and paste content without allocation
-    LocalInput(SmallVec<[u8; 64]>),
+    /// SmallVec<u8, 64> handles both key sequences and paste content without allocation
+    LocalInput(SmallVec<u8, 64>),
     /// The local input has ended, as when it comes from a file
     InputEnd,
     /// Data from remote to display on local terminal
-    /// SmallVec<[u8; 64]> handles most terminal output without allocation
-    RemoteOutput(SmallVec<[u8; 64]>),
+    /// SmallVec<u8, 64> handles most terminal output without allocation
+    RemoteOutput(SmallVec<u8, 64>),
     /// Terminal resize event
     Resize { width: u32, height: u32 },
     /// PTY session should terminate

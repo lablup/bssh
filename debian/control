@@ -4,8 +4,8 @@ Priority: optional
 Maintainer: Jeongkyu Shin <jshin@lablup.com>
 Build-Depends: debhelper-compat (= 13),
                build-essential,
-               rustc-1.99 | rustc (>= 1.99),
-               cargo-1.99 | cargo (>= 1.99),
+               rustc-1.100 | rustc (>= 1.100),
+               cargo-1.100 | cargo (>= 1.100),
                pkg-config,
                cmake
 Standards-Version: 4.6.2

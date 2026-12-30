@@ -166,8 +166,8 @@ All timeouts and buffer sizes have been carefully chosen based on empirical test
 ### Memory Management Strategy
 
 **Stack-Allocated Optimizations:**
-- `SmallVec<[u8; 8]>` for key sequences - Most terminal key sequences are 1-5 bytes
-- `SmallVec<[u8; 64]>` for output messages - Typical terminal lines fit in 64 bytes
+- `SmallVec<u8, 8>` for key sequences - Most terminal key sequences are 1-5 bytes
+- `SmallVec<u8, 64>` for output messages - Typical terminal lines fit in 64 bytes
 - Pre-allocated constant arrays for common key sequences (Ctrl+C, arrows, function keys)
 
 **Bounded Channels:**

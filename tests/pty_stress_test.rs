@@ -45,7 +45,7 @@ async fn test_high_throughput_message_processing() {
     let producer = tokio::spawn(async move {
         for i in 0..message_count {
             let data = format!("High throughput message {i}");
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
             if tx.send(msg).await.is_err() {
                 break; // Channel closed
@@ -90,7 +90,7 @@ async fn test_memory_usage_under_load() {
         let mut messages = Vec::with_capacity(iterations);
         for i in 0..iterations {
             let data = format!("Memory test message {i} in round {round}");
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
             messages.push(msg);
         }
 
@@ -145,7 +145,7 @@ async fn test_resource_exhaustion_recovery() {
     // Fill the buffer first
     for i in 0..50 {
         let data = format!("Fill buffer {i}");
-        let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+        let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
         match tx.try_send(msg) {
             Ok(_) => successful_sends += 1,
@@ -156,8 +156,7 @@ async fn test_resource_exhaustion_recovery() {
                 if rx.try_recv().is_ok() {
                     // Now try sending again
                     let retry_data = format!("Retry after drain {i}");
-                    let retry_msg =
-                        PtyMessage::LocalInput(SmallVec::from_slice(retry_data.as_bytes()));
+                    let retry_msg = PtyMessage::LocalInput(SmallVec::from(retry_data.as_bytes()));
                     if tx.try_send(retry_msg).is_ok() {
                         successful_sends += 1;
                         // Don't decrease failed_sends as we want to track total failures
@@ -198,7 +197,7 @@ async fn test_concurrent_message_producers() {
         let handle = tokio::spawn(async move {
             for i in 0..messages_per_producer {
                 let data = format!("Producer {producer_id} message {i}");
-                let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+                let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
                 match timeout(Duration::from_millis(100), tx_clone.send(msg)).await {
                     Ok(Ok(_)) => {}
@@ -277,7 +276,7 @@ async fn test_long_running_message_stream() {
         let mut count = 0;
         while start_time.elapsed() < duration {
             let data = format!("Long running message {count}");
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
             match tx.send(msg).await {
                 Ok(_) => count += 1,
@@ -335,7 +334,7 @@ async fn test_massive_message_batches() {
         let mut messages = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
             let data = format!("Batch message {i} of {batch_size}");
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
             messages.push(msg);
         }
 
@@ -403,7 +402,7 @@ async fn test_error_propagation_under_stress() {
             } else {
                 sent_normal += 1;
                 let data = format!("Normal message {i}");
-                PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()))
+                PtyMessage::LocalInput(SmallVec::from(data.as_bytes()))
             };
 
             if tx.send(msg).await.is_err() {
@@ -477,7 +476,7 @@ async fn test_channel_backpressure_behavior() {
         for i in 0..50 {
             send_attempts += 1;
             let data = format!("Backpressure test {i}");
-            let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+            let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
             match timeout(Duration::from_millis(10), tx.send(msg)).await {
                 Ok(Ok(_)) => successful_sends += 1,
@@ -542,7 +541,7 @@ async fn test_message_size_stress() {
         let producer = tokio::spawn(async move {
             for i in 0..message_count {
                 let data = vec![b'A' + (i % 26) as u8; producer_size];
-                let msg = PtyMessage::LocalInput(SmallVec::from_slice(&data));
+                let msg = PtyMessage::LocalInput(SmallVec::from(data.as_slice()));
 
                 if tx.send(msg).await.is_err() {
                     break;
@@ -591,7 +590,7 @@ async fn test_stress_cleanup_after_panic_simulation() {
         let task = tokio::spawn(async move {
             for i in 0..1000 {
                 let data = format!("Cleanup test {i} round {round}");
-                let msg = PtyMessage::LocalInput(SmallVec::from_slice(data.as_bytes()));
+                let msg = PtyMessage::LocalInput(SmallVec::from(data.as_bytes()));
 
                 if tx.send(msg).await.is_err() {
                     break;
